@@ -75,7 +75,7 @@ def test_an_interrupted_writer_never_rejoins_and_only_its_commit_keeps_the_pair(
     writer = RecordingContainer("old", data_set_labels("site", "testing", "d1") | {PART_LABEL: "initializer"}, [], {}, status=state)
     monkeypatch.setattr(host, "find_container", Mock(return_value=writer))
     monkeypatch.setattr(host, "await_database", Mock())
-    monkeypatch.setattr(host.logins, "read_logins", Mock(return_value=[]))
+    host.logins.read_logins = Mock(return_value=[])
 
     def read_commit(_database: str, _command: list[str]) -> CommandResult:
         assert writer.status == "exited"
@@ -98,7 +98,7 @@ def test_a_known_initializer_error_is_reported_only_when_its_transaction_did_not
 ) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "bed")
     monkeypatch.setattr(host, "await_database", Mock())
-    monkeypatch.setattr(host.logins, "read_logins", Mock(return_value=[]))
+    host.logins.read_logins = Mock(return_value=[])
     responses = iter([False, committed])
     monkeypatch.setattr(host, "first_start_committed", Mock(side_effect=responses))
     install, aside = Mock(return_value="initialization refused"), Mock()
@@ -118,7 +118,6 @@ def test_a_known_initializer_error_is_reported_only_when_its_transaction_did_not
 def test_an_unreadable_completion_row_neither_starts_a_writer_nor_sets_the_pair_aside(monkeypatch: pytest.MonkeyPatch) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "bed")
     monkeypatch.setattr(host, "await_database", Mock())
-    monkeypatch.setattr(host.logins, "read_logins", Mock(return_value=[]))
     monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(1, "connection lost")))
     install, aside = Mock(), Mock()
     monkeypatch.setattr(host, "run_initializer", install)
@@ -185,7 +184,7 @@ def test_fresh_ask_after_volume_refusal_initializes_the_repaired_pair_before_web
 def test_a_listening_postgres_that_confirms_app_is_missing_sets_the_pair_aside(monkeypatch: pytest.MonkeyPatch) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "bed")
     monkeypatch.setattr(host, "await_database", Mock())
-    monkeypatch.setattr(host.logins, "read_logins", Mock(return_value=[]))
+    host.logins.read_logins = Mock(return_value=[])
     monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(0, "missing")))
     install, aside = Mock(), Mock()
     monkeypatch.setattr(host, "run_initializer", install)
@@ -234,8 +233,8 @@ def test_lost_reply_to_setting_a_pair_aside_cannot_leave_its_initializer_login_e
 
     monkeypatch.setattr(host, "await_database", Mock())
     monkeypatch.setattr(host, "first_start_committed", uncommitted)
-    monkeypatch.setattr(host.logins, "read_logins", read_logins)
-    monkeypatch.setattr(host.logins, "remove", remove)
+    host.logins.read_logins = Mock(side_effect=read_logins)
+    host.logins.remove = Mock(side_effect=remove)
     monkeypatch.setattr(host, "set_aside", Mock(side_effect=ContainerHostError("reply lost")))
     with pytest.raises(ContainerHostError, match="reply lost"):
         host.initialize(Initialize(BUILD_A, D1, ()), witness)
