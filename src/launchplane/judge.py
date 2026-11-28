@@ -338,7 +338,7 @@ def data_set_findings(found: DataSet, of: Judged) -> list[Found]:
     doubled = [
         Found(Weight.WRONG, subject, Kind.DOUBLED, f"{part} has {parts} where it must have one") for parts in doubled_parts(found)
     ]
-    if found.first_start_state is FirstStartState.SET_ASIDE and not any(each.data_set == subject for each in of.lane.instances):
+    if found.first_start_state() is FirstStartState.SET_ASIDE and not any(each.data_set == subject for each in of.lane.instances):
         return doubled
     missing = [
         (kind, word)
@@ -467,12 +467,14 @@ def background_service_findings(of: Judged) -> list[Found]:
 
 def login_findings(lane: LaneReading) -> list[Found]:
     findings: list[Found] = []
-    for database in (db for pair in lane.data_sets for db in pair.databases):
+    for database in lane.databases:
         subject, unheld = database.container, database.unheld_logins
         if database.state != InstanceState.RUNNING or not database.accepts_connections:
             continue
         if isinstance(unheld, tuple):
-            held_by_none = [f"The database {subject} has the login {login}, which no container holds" for login in unheld]
+            held_by_none = [
+                f"The database {subject} has the login {login}, which no container holds" for login in database.orphaned_logins
+            ]
             findings += [Found(Weight.UNFINISHED, subject, Kind.LOGIN_UNHELD, sentence) for sentence in held_by_none]
         else:
             sentence = str(unheld or Unread(asked=f"The logins of the database {subject}", why="they were not asked for"))

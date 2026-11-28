@@ -64,7 +64,7 @@ from launchplane.docker_answers import (
     tar_of,
 )
 from launchplane.host_images import HostImages
-from launchplane.host_logins import Filters, HostLogins
+from launchplane.host_logins import AccessRulesMismatch, Filters, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
 from launchplane.instance import (
     LANE_NETWORK,
@@ -312,7 +312,7 @@ class ContainerHost:
     def probed(self, found: DataSet, held: Set[str]) -> DataSet:
         databases = tuple(self.asked(each, held) if each.state == InstanceState.RUNNING else each for each in found.databases)
         commit: bool | Unread | None = None
-        if found.first_start_state is FirstStartState.SETTING_UP and not found.initializer and len(databases) == 1:
+        if found.first_start_state() is FirstStartState.SETTING_UP and not found.initializer and len(databases) == 1:
             database = databases[0]
             if database.accepts_connections:
                 try:
@@ -459,7 +459,7 @@ class ContainerHost:
                 refusal = self.run_initializer(step, name, database, by)
                 committed = self.first_start_committed(database, pair, login)
             if not committed:
-                if login in self.logins.read_logins(database):
+                if committed is False and login in self.logins.read_logins(database):
                     self.logins.remove(database, [login], by)
                 self.set_aside(step)
             self.retire_container(name, by)
@@ -493,7 +493,10 @@ class ContainerHost:
         use = DataSetUse(found.data_set, found.networks[0].name, database, found.files[0])
         options = self.instance_options(step.target, name, use, found.first_start_generation, "initializer")
         once = replace(options, networks={use.network: []}, command=list(step.command), restart=RUNS_ONCE)
-        writer = self.run_part(once, use, lambda on: self.logins.make(name, on, by), by)
+        try:
+            writer = self.run_part(once, use, lambda on: self.logins.make(name, on, by), by)
+        except AccessRulesMismatch:
+            return None
         while True:
             writer.reload()
             if writer.status in STOPPED:

@@ -27,7 +27,7 @@ from docker.models.containers import Container
 from launchplane import api
 from launchplane.act import Lanes
 from launchplane.container_host import ContainerHost, RunOptions
-from launchplane.data_set import SET_UP_PATH
+from launchplane.data_set import SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, tar_of
 from launchplane.host_logins import HostLogins
 from launchplane.proxy import PROXY_NAME, ROUTES_FOLDER, TraefikProxy
@@ -36,7 +36,7 @@ from launchplane.record import PostgresRecord
 HOLDS = Path(os.environ.get("LAUNCHPLANE_HOLDS", "/var/lib/launchplane/holds"))
 PORT = int(os.environ.get("LAUNCHPLANE_HOLDS_PORT", "8701"))
 POINT = re.compile(
-    r"(before|after|lose|fail|refuse)\.(host|logins|proxy|record|lanes)\.[a-z_]+|proxy-delivery|interrupt-switch|first-start-(?:before|after|refuse|postgres)"
+    r"(before|after|lose|fail|refuse)\.(host|logins|proxy|record|lanes)\.[a-z_]+|proxy-delivery|interrupt-switch|first-start-(?:before|after|refuse|postgres|rules)"
 )
 M3_BIN = "/tmp/launchplane-m3-bin"  # noqa: S108 inside the test proxy
 PROXY_DELIVERY = "proxy-delivery"
@@ -126,10 +126,19 @@ class HeldHost(Held, ContainerHost):
                     assert commit in command[-1]
                     options = replace(options, command=[*command[:-1], command[-1].replace(commit, replacement)])
         made = super().create(options)
-        if options.labels.get("launchplane.part") == "database" and held_once("first-start-postgres", options.container):
-            pause_setup = tar_of("00-pause.sh", b"touch /tmp/held-before-app\nsleep 300\n")
-            made.put_archive(str(SET_UP_PATH.parent), pause_setup)  # pyright: ignore[reportUnknownMemberType]
+        if options.labels.get("launchplane.part") == "database":
+            if held_once("first-start-postgres", options.container):
+                self.pause_postgres_setup(made, "")
+            elif held_once("first-start-rules", options.container):
+                prefix, separator, _ = SET_UP_SCRIPT.partition('cat > "$PGDATA/pg_hba.conf"')
+                assert separator
+                self.pause_postgres_setup(made, prefix)
         return made
+
+    @staticmethod
+    def pause_postgres_setup(database: Container, prefix: str) -> None:
+        pause = tar_of("00-pause.sh", f"{prefix}touch /tmp/held-setup\nsleep 300\n".encode())
+        database.put_archive(str(SET_UP_PATH.parent), pause)  # pyright: ignore[reportUnknownMemberType]
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
         if held_once("interrupt-switch", repr(command)):

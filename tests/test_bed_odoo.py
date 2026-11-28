@@ -307,8 +307,19 @@ def test_first_start_recovers_from_the_committed_row(when: str, interruption: st
         assert query_pair(pair, "select count(*) from ir_module_module where state = 'installed'") == modules
     else:
         assert [active["data_set"]] == [each["data_set"] for each in pairs] == [pair]
-    [card] = [each for each in ask("/running")[1]["cards"] if each["title"] == f"{ODOO} · testing"]
-    assert [pill["text"] for pill in card["pills"]] == ["good"]
+    point = "fail.logins.read_logins"
+    if when == "before":
+        [old_server] = old["databases"]
+        hold(f"{point}?only={old_server['container']}")
+    try:
+        running = ask("/running")[1]
+        if when == "before":
+            [old_pair] = [each for each in running["data_sets"] if each["data_set"] == pair]
+            assert "why" in old_pair["databases"][0]["unheld_logins"]
+        [card] = [each for each in running["cards"] if each["title"] == f"{ODOO} · testing"]
+        assert [pill["text"] for pill in card["pills"]] == ["good"]
+    finally:
+        let_go(point)
     print(f"{interruption} {when} commit. Started on {pair}, serving from {active['data_set']}.", flush=True)  # noqa: T201
 
 
@@ -381,14 +392,15 @@ def test_first_start_cancel_before_postgres_shows_the_set_aside_pair() -> None:
 
 
 @pytest.mark.usefixtures("described_first_starts")
-def test_first_start_replaces_a_cluster_restarted_before_postgres_created_app() -> None:
-    hold("first-start-postgres")
+@pytest.mark.parametrize("checkpoint", ["postgres", "rules"])
+def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(checkpoint: str) -> None:
+    hold(f"first-start-{checkpoint}")
     status, asked = ask(f"/lanes/{ODOO}/testing/move", {"run": RUN})
     assert status == 202
     select_database = f"docker ps -q --filter label=launchplane.product={ODOO} --filter label=launchplane.part=database"
 
-    def before_app() -> bool:
-        probe = 'test -s "$PGDATA/PG_VERSION" && test -e /tmp/held-before-app'
+    def setup_paused() -> bool:
+        probe = 'test -s "$PGDATA/PG_VERSION" && test -e /tmp/held-setup'
         return (
             on_scratch(
                 f'db=$({select_database}); [ -n "$db" ] && docker exec "$db" sh -c {shlex.quote(probe)} && echo held || true'
@@ -396,16 +408,46 @@ def test_first_start_replaces_a_cluster_restarted_before_postgres_created_app() 
             == "held"
         )
 
-    wait_for(before_app, 60)
+    wait_for(setup_paused, 60)
     [original] = first_start_pairs()
     [server] = original["databases"]
     check_app = "select datname from pg_database where datname = 'app'"
     read_app = f"docker exec {server['container']} psql -XAt -U postgres -d postgres -c {shlex.quote(check_app)}"
-    assert on_scratch(read_app).strip() == ""
+    assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
     on_scratch("systemctl restart docker")
     ended = request_ended(asked["id"])
     assert ended["stands"] == "done", ended["error"]
     [kept] = [pair for pair in first_start_pairs() if pair["set_aside"]]
     assert kept["data_set"] == original["data_set"] != ended["answer"]["data_set"]
     assert kept["volumes"] == original["volumes"] and kept["files"] == original["files"]
-    assert on_scratch(read_app).strip() == ""
+    assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
+
+
+@pytest.mark.usefixtures("described_first_starts")
+@pytest.mark.parametrize("ending", ["cancel", "retire"])
+def test_first_start_keeps_the_partial_pair_out_of_later_moves(ending: str) -> None:
+    move = f"/lanes/{ODOO}/testing/move"
+    refusal = "refuse.host.create_data_set_volume" if ending == "cancel" else "refuse.host.create_database"
+    hold(refusal)
+    assert ask_and_wait(move, {"run": RUN})[0] == 503
+    let_go(refusal)
+    [original] = first_start_pairs()
+    if ending == "cancel":
+        point = "after.host.create_data_set_volume"
+        hold(point)
+        status, retry = ask(move, {"run": RUN})
+        assert status == 202
+        wait_until_stopped_at(point)
+        [partial] = first_start_pairs()
+        assert partial["data_set"] == original["data_set"] and partial["volumes"] and not partial["initializer"]
+        assert ask(f"/requests/{retry['id']}/cancel", {})[0] == 202
+        let_go(point)
+        assert request_ended(retry["id"])["stands"] == "cancelled"
+    else:
+        assert original["volumes"] and original["files"] and not original["databases"]
+        assert retire(ODOO, LANE)[0] == 200
+    [kept] = first_start_pairs()
+    assert kept["data_set"] == original["data_set"] and kept["set_aside"]
+    status, served = ask_and_wait(move, {"run": RUN}, 240)
+    assert status == 200 and served["outcome"] == "switched", served
+    assert served["data_set"] != kept["data_set"]

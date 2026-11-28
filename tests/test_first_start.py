@@ -7,6 +7,8 @@ from pydantic import ValidationError
 from launchplane.act import Cancelled, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
+from launchplane.instance import Unread, new_generation
+from launchplane.judge import Condition
 from launchplane.page import cards, kept_notes
 from launchplane.plan import lane_data_set
 from launchplane.product import Product
@@ -136,9 +138,9 @@ def test_set_aside_data_is_named_on_a_healthy_lane_and_does_not_create_an_ambigu
     judged = given.judged(None, TK)
     assert not judged.findings
     assert "set aside" in kept_notes(judged, [])[aside.data_set].lower()
-    assert lane_data_set(given.reading(), None, "new") == D1.data_set
+    assert lane_data_set(Given(data_sets=(D1_WITH_FILES, aside)).reading(), "new") == D1.data_set
     outsider = aside.model_copy(update={"first_start_generation": None})
-    assert isinstance(lane_data_set(Given(data_sets=(outsider,)).reading(), None, "new"), Stop)
+    assert isinstance(lane_data_set(Given(data_sets=(outsider,)).reading(), "new"), Stop)
 
 
 def test_a_refused_first_start_leaves_the_lane_without_web_or_a_route(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -239,3 +241,60 @@ def test_lost_reply_to_setting_a_pair_aside_cannot_leave_its_initializer_login_e
     with pytest.raises(ContainerHostError, match="reply lost"):
         host.initialize(Initialize(BUILD_A, D1, ()), witness)
     assert enabled == {"i_other"}
+
+
+def test_cancelling_the_retry_sets_aside_the_pair_it_resumed(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = Given().proxy()
+    lanes = lanes_on(proxy, first_start_product())
+    with monkeypatch.context() as patch:
+        patch.setattr(proxy.host, "create_data_set_volume", Mock(side_effect=ContainerHostRefused("volume refused")))
+        with pytest.raises(ContainerHostRefused, match="volume refused"):
+            lanes.move(BUILD_A, EARLIER, 1)
+    [pair] = proxy.host.data_sets
+    with pytest.raises(Cancelled):
+        lanes.move(BUILD_A, GENERATION, 1, Witness(cancel_asked=lambda: bool(proxy.host.data_sets[pair].volumes)))
+    kept = proxy.host.data_sets[pair]
+    assert kept.set_aside and kept.volumes and not kept.databases
+    assert lanes.move(BUILD_A, new_generation(), 1).data_set != pair
+
+
+def test_retire_keeping_partial_volumes_never_initializes_them_on_a_later_move(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = Given().proxy()
+    lanes = lanes_on(proxy, first_start_product())
+    with monkeypatch.context() as patch:
+        patch.setattr(proxy.host, "create_database", Mock(side_effect=ContainerHostRefused("database refused")))
+        with pytest.raises(ContainerHostRefused, match="database refused"):
+            lanes.move(BUILD_A, EARLIER, 1)
+    [original] = proxy.host.data_sets.values()
+    assert original.volumes and original.files and not original.databases
+    lanes.retire(BUILD_A.product, BUILD_A.lane)
+    moved = lanes.move(BUILD_A, GENERATION, 1)
+    kept = proxy.host.data_sets[original.data_set]
+    assert moved.data_set != original.data_set
+    assert kept.set_aside and not kept.commit_seen
+    assert (kept.volumes, kept.files) == (original.volumes, original.files)
+
+
+def test_existing_app_without_its_access_rules_sets_aside_the_uncommitted_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "bed")
+    monkeypatch.setattr(host, "await_database", Mock())
+    monkeypatch.setattr(host, "first_start_committed", Mock(return_value=False))
+    monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(0, "")))
+    host.logins.read = Mock(return_value=[])
+    host.logins.read_logins = Mock(return_value=[])
+    aside = Mock()
+    monkeypatch.setattr(host, "set_aside", aside)
+    step = Initialize(BUILD_A, D1_WITH_FILES, ("install",))
+    host.initialize(step, NOBODY)
+    aside.assert_called_once_with(step)
+
+
+def test_unread_logins_on_a_set_aside_pair_leave_the_serving_lane_good() -> None:
+    unread = Unread(asked="Reading the old database logins", why="reply lost")
+    database = D1.databases[0].model_copy(update={"container": "old-server", "unheld_logins": unread})
+    aside = D1.model_copy(update={"data_set": "old", "set_aside": "marker", "databases": (database,)})
+    given = Given((OLD_WITH_FILES,), SERVING, data_sets=(D1_WITH_FILES, aside))
+    assert given.judged(None, TK).condition is Condition.GOOD
+    [card] = cards(lanes_on(given.proxy(), TK).read_status())
+    [row] = [row for row in card.rows if (row.note or "").startswith("old-server ")]
+    assert unread.why in (row.note or "")

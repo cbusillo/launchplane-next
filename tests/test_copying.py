@@ -164,7 +164,7 @@ def test_a_copier_still_running_is_stopped_before_the_volume_it_reads_is_written
 def test_a_lane_starts_on_its_own_data_set_and_never_on_a_copy_or_on_what_was_left_of_one() -> None:
     lane = Given(data_sets=(data_set_named("d1"), copy_of_d1())).reading()
     only_a_copy = Given(data_sets=(copy_of_d1(),)).reading()
-    assert (lane_data_set(lane, None, "fresh"), lane_data_set(only_a_copy, None, "fresh")) == ("d1", "fresh")
+    assert (lane_data_set(lane, "fresh"), lane_data_set(only_a_copy, "fresh")) == ("d1", "fresh")
 
 
 def test_an_unclean_stop_gives_the_copy_up_and_the_lane_comes_back_with_nothing_copied() -> None:

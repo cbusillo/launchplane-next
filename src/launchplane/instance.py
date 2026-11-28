@@ -98,6 +98,12 @@ class DataSetDatabase(BaseModel, frozen=True):
     # Asked only of a server that accepts connections. A list that was read and is empty is ().
     unheld_logins: Answered[tuple[str, ...]] = None
 
+    @property
+    def orphaned_logins(self) -> tuple[str, ...]:
+        if self.state == InstanceState.RUNNING and self.accepts_connections and isinstance(self.unheld_logins, tuple):
+            return self.unheld_logins
+        return ()
+
 
 class VolumeCopy(BaseModel, frozen=True):
     container: str
@@ -108,6 +114,7 @@ class VolumeCopy(BaseModel, frozen=True):
 
 class FirstStartState(StrEnum):
     SETTING_UP = "setting up"
+    IN_USE = "in use"
     COMMITTED = "committed"
     SET_ASIDE = "set aside"
 
@@ -130,15 +137,16 @@ class DataSet(BaseModel, frozen=True):
 
     commit_seen: bool | Unread | None = None
 
-    @property
-    def first_start_state(self) -> FirstStartState | Unread | None:
+    def first_start_state(self, *, selected: bool = False) -> FirstStartState | Unread | None:
         if self.set_aside:
             return FirstStartState.SET_ASIDE
         if self.first_start_generation is None:
             return None
         if isinstance(self.commit_seen, Unread):
             return self.commit_seen
-        return FirstStartState.COMMITTED if self.commit_seen else FirstStartState.SETTING_UP
+        if self.commit_seen:
+            return FirstStartState.COMMITTED
+        return FirstStartState.IN_USE if selected else FirstStartState.SETTING_UP
 
     # Each of its volumes was written by one copier that finished, and nothing began a copy that did not finish.
     @property
@@ -303,7 +311,7 @@ class LaneReading:
         return [
             database
             for found in self.data_sets
-            if found.first_start_state is not FirstStartState.SET_ASIDE
+            if found.first_start_state() is not FirstStartState.SET_ASIDE
             for database in found.databases
         ]
 

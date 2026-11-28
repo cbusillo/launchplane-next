@@ -73,7 +73,8 @@ SELECT EXISTS (SELECT FROM public.ir_config_parameter WHERE key = 'launchplane.f
 SELECT false;
 \endif
 \else
-SELECT 'missing';
+SELECT CASE WHEN EXISTS (SELECT FROM pg_roles WHERE rolname = :'login' AND rolcanlogin)
+            THEN 'app is missing and the initializer login still exists' ELSE 'missing' END;
 \endif
 \endif""",
     database="postgres",
@@ -86,8 +87,7 @@ READ_RULES = Ask(
 )
 READ_LOGINS = Ask(
     "SELECT coalesce(json_agg(rolname ORDER BY rolname), '[]') FROM pg_roles JOIN pg_auth_members ON member = pg_roles.oid "
-    "WHERE roleid = to_regrole('app') AND NOT rolsuper;",
-    database="postgres",
+    "WHERE roleid = 'app'::regrole AND NOT rolsuper;"
 )
 MAKE_LOGIN = Ask(
     """CREATE ROLE :"login" LOGIN IN ROLE app PASSWORD :'verifier';

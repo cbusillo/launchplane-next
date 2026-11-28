@@ -16,6 +16,7 @@ from launchplane.instance import (
     Verdict,
 )
 from launchplane.judge import LOGIN_KINDS, Finding, Judgement, Kind, subjects_of
+from launchplane.odoo import Odoo
 from launchplane.product import Product
 from launchplane.steps import (
     Abandon,
@@ -160,12 +161,13 @@ def problems_switching_to(judged: Judgement, instance: RunningInstance) -> list[
     return [*[finding.sentence for finding in in_the_way], *data_set_change(judged.lane, instance)]
 
 
-def lane_data_set(lane: LaneReading, receiving: RunningInstance | None, fresh: str) -> str | Stop:
+def lane_data_set(lane: LaneReading, fresh: str) -> str | Stop:
+    receiving = next((instance for instance in lane.instances if instance.container == lane.route.written), None)
     if receiving is not None and receiving.data_set is not None:
         return receiving.data_set
     # A copy kept offline is never the data a lane starts on by being there. One given a server may be what a release
     # switched to, so it counts.
-    eligible = [pair for pair in lane.data_sets if pair.first_start_state is not FirstStartState.SET_ASIDE]
+    eligible = [pair for pair in lane.data_sets if pair.first_start_state() is not FirstStartState.SET_ASIDE]
     if not eligible and lane.data_sets and not any(pair.first_start_generation for pair in lane.data_sets):
         return Stop("Every data set is set aside and this lane made none on first start. Retire the unwanted data by name.")
     names = sorted(pair.data_set for pair in eligible if pair.copy_of is None or pair.databases)
@@ -237,9 +239,10 @@ def left_for_a_move(judged: Judgement, serving: RunningInstance) -> list[Finding
 # It holds up only a move that ends well and `needs` its data set. No other call waits or fails for a list: its answer names it.
 def login_step(judged: Judgement, done: tuple[Event, ...], needs: DataSet | None = None) -> RemoveLogins | Wait | None:
     refused = {event.container: event.report for event in done if isinstance(event, LoginsUnread)}
-    unheld = [finding.subject for finding in judged.of_kind(Kind.LOGIN_UNHELD) if finding.subject not in refused]
-    if unheld:
-        return RemoveLogins(unheld[0])
+    for pair in judged.lane.data_sets:
+        for database in pair.databases:
+            if database.orphaned_logins and database.container not in refused:
+                return RemoveLogins(database.container)
     needed = [finding.sentence for finding in judged.about(subjects_of(needs)) if finding.kind in LOGINS_UNKNOWN]
     untold = "; ".join([*needed, *(report for database, report in refused.items() if database in subjects_of(needs))])
     return Wait(f"{untold}. Everything else is done and stays as it is. The call ends once they are read.") if untold else None
@@ -281,6 +284,11 @@ class Move:
     @property
     def lane(self) -> LaneReading:
         return self.judged.lane
+
+    def selected_data_set(self, fresh: str) -> str | Stop | None:
+        if self.product.database is None:
+            return None
+        return lane_data_set(self.lane, fresh)
 
     def instance(self, container: str | None) -> RunningInstance | None:
         return next((instance for instance in self.lane.instances if instance.container == container), None)
@@ -463,10 +471,10 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
         return finish(move, receiving)
     if (step := old_part_step(move, lane.route.written)) is not None:
         return step
-    return prepare_instance(move, receiving)
+    return prepare_instance(move)
 
 
-def prepare_instance(move: Move, receiving: RunningInstance | None) -> Action | Stop:
+def prepare_instance(move: Move) -> Action | Stop:
     lane, fresh = move.lane, move.fresh.data_set
     odoo = move.product.odoo
     if odoo and odoo.first_start:
@@ -474,21 +482,30 @@ def prepare_instance(move: Move, receiving: RunningInstance | None) -> Action | 
         while lane.data_set(f"first-{move.generation}-{number}"):
             number += 1
         fresh = f"first-{move.generation}-{number}"
-    data_set = None if move.product.database is None else lane_data_set(lane, receiving, fresh)
+    data_set = move.selected_data_set(fresh)
     if isinstance(data_set, Stop):
         return data_set
     use = prepared(move.judged, data_set, fresh, move.product, move.done, move.generation)
     if not (use is None or isinstance(use, DataSetUse)):
         return use
-    found = lane.data_set(data_set)
-    if found is not None:
-        state = found.first_start_state
-        if isinstance(state, Unread):
-            return Wait(str(state))
-        if state is FirstStartState.SETTING_UP:
-            command = odoo.initialize(found.data_set) if odoo and odoo.first_start else ()
-            return Initialize(move.target, found, command)
-    return StartInstance(move.target, move.fresh.container, use, move.generation)
+    return resolve_first_start(lane.data_set(data_set), move.target, selected=True, odoo=odoo) or StartInstance(
+        move.target, move.fresh.container, use, move.generation
+    )
+
+
+def resolve_first_start(
+    found: DataSet | None, target: LaneBuild, *, selected: bool = False, odoo: Odoo | None = None
+) -> Initialize | Wait | None:
+    if found is None:
+        return None
+    state = found.first_start_state(selected=selected)
+    if isinstance(state, Unread):
+        return Wait(str(state))
+    if state is FirstStartState.IN_USE and odoo and odoo.first_start:
+        return Initialize(target, found, odoo.initialize(found.data_set))
+    if state in (FirstStartState.IN_USE, FirstStartState.SETTING_UP):
+        return Initialize(target, found, ())
+    return None
 
 
 def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
@@ -535,12 +552,9 @@ def put_lane_back(move: Move) -> Step[PutBack] | CannotPutBack:
         return step
     if not any(isinstance(event, Abandon) for event in move.done):
         return Abandon(move.lane.web_address, move.generation)
-    for found in move.lane.data_sets:
-        state = found.first_start_state
-        if (found.first_start_generation == move.generation or found.initializer) and (
-            state is FirstStartState.SETTING_UP or isinstance(state, Unread)
-        ):
-            return Initialize(move.target, found, ())
+    selected = move.selected_data_set(move.fresh.data_set)
+    if isinstance(selected, str) and (resolution := resolve_first_start(move.lane.data_set(selected), move.target, selected=True)):
+        return resolution
     put_back = put_back_or_what_is_left(move.judged, move.generation)
     return (login_step(move.judged, move.done) or put_back) if isinstance(put_back, Done) else put_back
 
@@ -612,6 +626,9 @@ def retire_step(judged: Judgement, delete_data_set: str | None, done: tuple[Even
         )
     if named is not None:
         return DeleteDataSet(named)
+    for kept in lane.data_sets:
+        if resolution := resolve_first_start(kept, LaneBuild(product=lane.product, lane=lane.lane, build="")):
+            return resolution
     route_removed_to = next((event.was for event in done if isinstance(event, EditRoute)), None)
     deleted = next((event.found.data_set for event in done if isinstance(event, DeleteDataSet)), None)
     changed = any(isinstance(event, EditRoute) for event in done)
