@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 from pydantic import ValidationError
 
-from launchplane.act import Stopped
+from launchplane.act import Cancelled, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.page import cards, kept_notes
@@ -197,8 +197,13 @@ def test_a_listening_postgres_that_confirms_app_is_missing_sets_the_pair_aside(m
 
 
 def test_cancelled_network_only_pair_shows_as_set_aside_with_no_active_instance() -> None:
-    found = D1.model_copy(update={"set_aside": "marker", "databases": (), "volumes": ()})
-    [card] = cards(lanes_on(Given(data_sets=(found,)).proxy()).read_status())
+    proxy = Given().proxy()
+    lanes = lanes_on(proxy, first_start_product())
+    with pytest.raises(Cancelled):
+        lanes.move(BUILD_A, GENERATION, 1, Witness(cancel_asked=lambda: bool(proxy.host.data_sets)))
+    [found] = proxy.host.data_sets.values()
+    assert found.networks and not found.volumes and not found.databases
+    [card] = cards(lanes.read_status())
     [row] = [row for row in card.rows if row.name == "Data set"]
     assert "set aside" in [pill.text for pill in row.pills]
 
