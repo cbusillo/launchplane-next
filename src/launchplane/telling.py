@@ -86,6 +86,7 @@ NAMED: dict[type, Callable[[Any], str]] = {
     steps.StartDatabase: lambda step: f"start the database {step.container}",
     steps.AwaitDatabase: lambda step: f"wait for the database {step.container} to accept connections",
     steps.DeleteDataSet: lambda step: f"delete the data set {step.found.data_set}",
+    steps.PrepareBuild: lambda step: f"prepare build {step.target.build}",
     steps.StartInstance: lambda step: f"start the instance {step.container} of {step.target.build}",
     steps.StartBackgroundService: lambda step: f"start the background service of {step.instance}",
     steps.Retire: lambda step: f"retire {step.container}",

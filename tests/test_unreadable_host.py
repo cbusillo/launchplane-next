@@ -299,7 +299,7 @@ def test_giving_up_a_move_that_started_its_instance_and_has_not_switched_is_refu
     assert (worker.work_next(), (kept_of(record, request).answer or {}).get("outcome")) == (True, "switched")
 
 
-def test_giving_up_a_move_that_has_made_nothing_ends_it_as_failed_changes_nothing_and_its_late_switch_can_no_longer_rename(
+def test_giving_up_a_move_that_made_nothing_never_fetches_ends_it_as_failed_and_fences_its_late_switch(
     record: Record,
 ) -> None:
     worker, lanes, proxy = serving_a(record)
@@ -307,6 +307,7 @@ def test_giving_up_a_move_that_has_made_nothing_ends_it_as_failed_changes_nothin
     request = record.write(MOVE_B, CALLER, None)
     assert worker.work_next() is True
     read_again()
+    proxy.host.prepare_build = refuse
     given_up = TestClient(create_app(lanes.read_status, record, worker.wake, NO_SECRETS, lanes)).post(
         f"/requests/{request.id}/give-up"
     )

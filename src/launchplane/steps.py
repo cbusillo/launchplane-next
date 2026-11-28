@@ -171,6 +171,11 @@ class AwaitDatabase:
 
 
 @dataclass(frozen=True)
+class PrepareBuild:
+    target: LaneBuild
+
+
+@dataclass(frozen=True)
 class StartInstance:
     target: LaneBuild
     container: str
@@ -418,6 +423,7 @@ type Action = (
     | StartDatabase
     | AwaitDatabase
     | DeleteDataSet
+    | PrepareBuild
     | StartInstance
     | StartBackgroundService
     | Retire

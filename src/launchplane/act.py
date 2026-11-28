@@ -188,6 +188,7 @@ TAKE: dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]] = {
     steps.StartDatabase: lambda host, _proxy, step, _by: host.start_database(step.container),
     steps.AwaitDatabase: observing()(lambda host, _proxy, step, _by: host.await_database(step.container)),
     steps.DeleteDataSet: lambda host, _proxy, step, _by: host.delete_data_set(step.found),
+    steps.PrepareBuild: lambda host, _proxy, step, _by: host.prepare_build(step.target),
     steps.StartInstance: lambda host, _proxy, step, by: host.start_instance(
         step.target, step.container, step.use, step.generation, by
     ),
@@ -215,6 +216,8 @@ def taken_and_told(action: Action, take: Take, witness: Witness, *, back: bool) 
     except (ContainerHostError, ProxyError) as error:
         by.tell_of_step(named(action), str(error))
         raise
+    if isinstance(action, steps.PrepareBuild):
+        return event
     did, refusal = told(action, event)
     if not isinstance(action, OF_A_PART) or refusal is not None:
         by.tell_of_step(f"{did}{TO_PUT_BACK}" if back and plan.change_made_by(event) is not None else did, refusal)
@@ -374,8 +377,11 @@ class Lanes:
         product = self.read_product(target.product)
         of = (target.model_copy(update={"run": product.run}), product, generation, attempt, witness)
 
+        reserved: FreshNames | None = None
+
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
-            move = self.release(judged, done, *of)
+            nonlocal reserved
+            move = self.release(judged, done, *of, fresh=reserved)
             step = updating.decide(move, cancel)
             if (
                 not done
@@ -384,7 +390,10 @@ class Lanes:
                 and not move.lane.route.in_maintenance
                 and not isinstance(step, Done | Stop)
             ):
-                self.host.prepare_build(target)
+                # Preparing the build uses neither proposed lane name.
+                reserved = move.fresh
+                return steps.PrepareBuild(target)
+            reserved = None
             return step
 
         return settle(
@@ -395,10 +404,19 @@ class Lanes:
         )
 
     def release(
-        self, judged: Judgement, done: tuple[Event, ...], to: LaneBuild, product: Product, generation: str, attempt: int, by: Witness
+        self,
+        judged: Judgement,
+        done: tuple[Event, ...],
+        to: LaneBuild,
+        product: Product,
+        generation: str,
+        attempt: int,
+        by: Witness,
+        *,
+        fresh: FreshNames | None = None,
     ) -> plan.Move:
         verdict = self.gate(by).verdict(web_address_of(to.product, to.lane), generation)
-        return plan.Move(judged, to, product, self.name_fresh(to), done, generation, attempt, verdict)
+        return plan.Move(judged, to, product, fresh or self.name_fresh(to), done, generation, attempt, verdict)
 
     # The gate is a command in the proxy's container, so a proxy that is absent or stopped is started before a move asks.
     def gate(self, by: Witness = NOBODY) -> AskedGate:
@@ -539,7 +557,7 @@ class Lanes:
             # An old copy's deletion that Docker did not answer counts as one it refused, so it too is given up on.
             if isinstance(action, steps.DeleteDataSet):
                 return steps.DeletionRefused(action.found.data_set, str(error))
-            if not isinstance(error, ContainerHostRefused):
+            if isinstance(action, steps.PrepareBuild) or not isinstance(error, ContainerHostRefused):
                 raise
             if isinstance(action, steps.CopyVolume):
                 return steps.CopyRefused(action.destination, str(error))

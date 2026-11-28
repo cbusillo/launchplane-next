@@ -53,6 +53,13 @@ def test_a_move_reads_again_after_each_step_and_switches_in_order() -> None:
     assert (result.outcome, list(proxy.host.instances)) == (Outcome.SWITCHED, [new])
 
 
+def test_a_move_reads_what_is_serving_after_the_fetch_before_starting_a_candidate() -> None:
+    lanes, proxy = lanes_serving(BUILD_A, "a")
+    proxy.host.prepare_build = lambda target: proxy.host.place(target, "a")
+    result = lanes.move(BUILD_B, GENERATION, 1)
+    assert (result.outcome, result.container_receiving_visitors, proxy.host.actions) == (Outcome.UNCHANGED, "a", [])
+
+
 def test_an_instance_that_stops_while_its_route_is_awaited_is_replaced() -> None:
     lanes, proxy = lanes_serving(BUILD_A, "a")
     proxy.host.place(BUILD_B, "b")

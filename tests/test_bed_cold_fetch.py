@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import pytest
 
@@ -81,7 +82,8 @@ def remove_watch() -> None:
 
 
 @pytest.fixture
-def empty_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def empty_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    journal_id = f"{UNIT}-{uuid4().hex}"
     command = f"flock -n /run/lock/{UNIT}.lock sh -c 'echo locked; cat >/dev/null'"
     with ExitStack() as cleanup:
         lock = cleanup.enter_context(
@@ -112,7 +114,8 @@ def empty_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             f"env LAUNCHPLANE_DATABASE=postgresql:///{DATABASE} {SERVICE}/alembic upgrade head"
         )
         on_control(
-            f"systemd-run --unit={UNIT} --collect --uid=launchplane -p WorkingDirectory=/var/lib/launchplane "
+            f"systemd-run --unit={UNIT} --collect --uid=launchplane -p SyslogIdentifier={journal_id} "
+            "-p WorkingDirectory=/var/lib/launchplane "
             f"-p EnvironmentFile=/etc/launchplane/bed.env -p EnvironmentFile=-/etc/launchplane/publisher.env "
             f"-p EnvironmentFile={FOLDER}/host.env "
             f"-p EnvironmentFile={FOLDER}/deny.env {SERVICE}/launchplane"
@@ -120,24 +123,23 @@ def empty_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         url = urlsplit(bed.LAUNCHPLANE_URL)
         monkeypatch.setattr(bed, "LAUNCHPLANE_URL", url._replace(netloc=f"{url.hostname}:{PORT}").geturl())
         wait_for(launchplane_answers, 30)
-        yield
+        yield journal_id
 
 
-def check_delivery(publication: Publication, image: str) -> None:
+def check_delivery(publication: Publication, image: str, journal_id: str) -> None:
     status, kept = ask(publication.move, {"run": publication.run})
     assert status == 202 and kept["build"] == image, kept
     wait_for(lambda: ask(f"/requests/{kept['id']}")[1]["stands"] in ("failed", "done"), 600)
     received = json.loads(on_scratch(f"{DOCKER} image inspect --format '{{{{json .RepoDigests}}}}' {shlex.quote(image)}"))
     assert image in received, received
-    entries = on_control(f"journalctl -o cat --no-pager _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value {UNIT})")
+    entries = on_control(f"journalctl -o cat --no-pager -t {journal_id}")
     times = re.findall(rf"Fetched {re.escape(image)} in ([\d.]+) s", entries)
     assert times, f"The host has {image} but Launchplane did not report its pull time."
     host_image = next(ref for ref in received if ref == image)
     print(f"After {publication.repository} {publication.commit} publisher {image} host {host_image} {times[-1]} s", flush=True)  # noqa: T201
 
 
-@pytest.mark.usefixtures("empty_cache")
-def test_cold_published_build() -> None:
+def test_cold_published_build(empty_cache: str) -> None:
     builds = {each: each.published_image() for each in (SITE, ODOO)}
     for each, image in builds.items():
         assert not on_scratch(f"{DOCKER} image ls --quiet --filter reference={shlex.quote(image)}").strip()
@@ -157,5 +159,5 @@ def test_cold_published_build() -> None:
     on_control(f": > {FOLDER}/deny.env && systemctl restart {UNIT}")
     wait_for(launchplane_answers, 30)
     for each, image in builds.items():
-        check_delivery(each, image)
+        check_delivery(each, image, empty_cache)
     print(f"Refused pull {error}. Previous site still served its nginx page.", flush=True)  # noqa: T201
