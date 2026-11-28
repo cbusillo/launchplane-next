@@ -300,7 +300,8 @@ class PretendHost:
             initializer=None,
             set_aside=None if committed else f"{found.data_set}-set-aside",
         )
-        self.record(f"initialize {found.data_set}")
+        action = "initialize" if step.command and not found.initializer else "resolve first start of"
+        self.record(f"{action} {found.data_set}")
 
     def copy_volume(self, copy: CopyVolume) -> None:
         refused = copy.destination in self.copies_refused

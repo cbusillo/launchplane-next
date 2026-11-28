@@ -137,8 +137,8 @@ class HeldHost(Held, ContainerHost):
 
     @staticmethod
     def pause_postgres_setup(database: Container, prefix: str) -> None:
-        pause = tar_of("00-pause.sh", f"{prefix}touch /tmp/held-setup\nsleep 300\n".encode())
-        database.put_archive(str(SET_UP_PATH.parent), pause)  # pyright: ignore[reportUnknownMemberType]
+        archive = tar_of("00-pause.sh", f"{prefix}touch /tmp/held-setup\nsleep 300\n".encode())
+        database.put_archive(str(SET_UP_PATH.parent), archive)  # pyright: ignore[reportUnknownMemberType]
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
         if held_once("interrupt-switch", repr(command)):

@@ -272,6 +272,7 @@ def test_retire_keeping_partial_volumes_never_initializes_them_on_a_later_move(m
     kept = proxy.host.data_sets[original.data_set]
     assert moved.data_set != original.data_set
     assert kept.set_aside and not kept.commit_seen
+    assert f"initialize {original.data_set}" not in proxy.host.actions
     assert (kept.volumes, kept.files) == (original.volumes, original.files)
 
 
