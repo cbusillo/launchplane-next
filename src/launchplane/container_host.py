@@ -453,11 +453,14 @@ class ContainerHost:
                 self.start_database(database)
             self.await_database(database)
             refusal = None
-            committed = self.first_start_committed(database, pair, login_of(name))
+            login = login_of(name)
+            committed = self.first_start_committed(database, pair, login)
             if writer is None and step.command and committed is False:
                 refusal = self.run_initializer(step, name, database, by)
-                committed = self.first_start_committed(database, pair, login_of(name))
+                committed = self.first_start_committed(database, pair, login)
             if not committed:
+                if login in self.logins.read_logins(database):
+                    self.logins.remove(database, [login], by)
                 self.set_aside(step)
             self.retire_container(name, by)
         if refusal is not None and not committed and not by.cancel_asked():

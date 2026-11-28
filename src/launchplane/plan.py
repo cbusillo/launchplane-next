@@ -485,7 +485,7 @@ def prepare_instance(move: Move, receiving: RunningInstance | None) -> Action | 
         state = found.first_start_state
         if isinstance(state, Unread):
             return Wait(str(state))
-        if found.initializer or state is FirstStartState.SETTING_UP:
+        if state is FirstStartState.SETTING_UP:
             command = odoo.initialize(found.data_set) if odoo and odoo.first_start else ()
             return Initialize(move.target, found, command)
     return StartInstance(move.target, move.fresh.container, use, move.generation)
@@ -536,10 +536,9 @@ def put_lane_back(move: Move) -> Step[PutBack] | CannotPutBack:
     if not any(isinstance(event, Abandon) for event in move.done):
         return Abandon(move.lane.web_address, move.generation)
     for found in move.lane.data_sets:
-        if found.first_start_state is FirstStartState.SET_ASIDE:
-            continue
-        if found.initializer or (
-            found.first_start_generation == move.generation and found.first_start_state is not FirstStartState.COMMITTED
+        state = found.first_start_state
+        if (found.first_start_generation == move.generation or found.initializer) and (
+            state is FirstStartState.SETTING_UP or isinstance(state, Unread)
         ):
             return Initialize(move.target, found, ())
     put_back = put_back_or_what_is_left(move.judged, move.generation)
