@@ -290,6 +290,7 @@ class PretendHost:
 
     # As Docker keeps it: the copier stays, and says whether it ran to its end. One that is refused wrote a part.
     def initialize(self, step: Initialize, _by: Witness) -> None:
+        self.change_data_set(step.target.product, step.target.lane, step.found.data_set, commit_seen=True)
         self.record(f"initialize {step.found.data_set}")
 
     def copy_volume(self, copy: CopyVolume) -> None:

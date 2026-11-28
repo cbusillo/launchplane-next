@@ -58,15 +58,25 @@ class Ask:
 
 
 FIRST_START_COMMITTED = Ask(
-    r"""SELECT bool_and(pg_terminate_backend(pid, 5000)) IS NOT FALSE AS settled FROM pg_stat_activity WHERE usename = :'login' \gset
+    r"""\set settled true
+\if :settle
+SELECT bool_and(pg_terminate_backend(pid, 5000)) IS NOT FALSE AS settled FROM pg_stat_activity WHERE usename = :'login' \gset
+\endif
 \if :settled
+SELECT EXISTS (SELECT FROM pg_database WHERE datname = :'app') AS available \gset
+\if :available
+\connect :app
 SELECT to_regclass('public.ir_config_parameter') IS NOT NULL AS installed \gset
 \if :installed
 SELECT EXISTS (SELECT FROM public.ir_config_parameter WHERE key = 'launchplane.first_start' AND value = :'pair');
 \else
 SELECT false;
 \endif
-\endif"""
+\else
+SELECT 'missing';
+\endif
+\endif""",
+    database="postgres",
 )
 
 READ_RULES = Ask(
@@ -76,7 +86,8 @@ READ_RULES = Ask(
 )
 READ_LOGINS = Ask(
     "SELECT coalesce(json_agg(rolname ORDER BY rolname), '[]') FROM pg_roles JOIN pg_auth_members ON member = pg_roles.oid "
-    "WHERE roleid = 'app'::regrole AND NOT rolsuper;"
+    "WHERE roleid = to_regrole('app') AND NOT rolsuper;",
+    database="postgres",
 )
 MAKE_LOGIN = Ask(
     """CREATE ROLE :"login" LOGIN IN ROLE app PASSWORD :'verifier';

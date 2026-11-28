@@ -7,7 +7,16 @@ from pydantic import BaseModel
 
 from launchplane.act import Status
 from launchplane.gate import Answer as GateAnswer
-from launchplane.instance import BACK_SOON, DataSet, InstanceState, PartOfLane, RunningInstance, Verdict
+from launchplane.instance import (
+    BACK_SOON,
+    DataSet,
+    DataSetDatabase,
+    FirstStartState,
+    InstanceState,
+    PartOfLane,
+    RunningInstance,
+    Verdict,
+)
 from launchplane.judge import Condition, Finding, Judgement, Kind, Shown, Standing, WebAddressJudged, Work
 from launchplane.record import ENDED, Event, Kept, Request, Stands, how_cancel_won, how_cancelled, how_replaced
 from launchplane.steps import Outcome
@@ -310,12 +319,13 @@ BEING_MADE = "A request at work on the lane is making it."
 
 # Said only of a lane with an instance receiving visitors. A copy is old only where no request at work made it.
 def kept_notes(judged: Judgement | None, requests: Sequence[Kept]) -> dict[str, str]:
-    if judged is None or judged.lane.active is None:
+    if judged is None:
         return {}
     at_work = {each.generation for each in requests if each.stands is Stands.WORKING}
     return {
         found.data_set: why_kept(judged.lane, found) or (BEING_MADE if found.generation in at_work else GOES)
         for found in judged.lane.data_sets
+        if judged.lane.active or found.first_start_state is FirstStartState.SET_ASIDE
     }
 
 
@@ -327,6 +337,11 @@ def part_row(name: str, made_from: str, build: str | None, container: str, pills
 def lane_card(entry: WebAddressJudged, status: Status) -> Card:
     def of_lane[Part: PartOfLane](parts: list[Part]) -> list[Part]:
         return [part for part in parts if entry.product is not None and (part.product, part.lane) == (entry.product, entry.lane)]
+
+    def data_pills(found: DataSet, database: DataSetDatabase | None = None) -> list[Pill]:
+        if found.first_start_state is FirstStartState.SET_ASIDE:
+            return [Pill(text=FirstStartState.SET_ASIDE, tone=Standing.ON_PURPOSE)]
+        return [state_pill(database.state, database.container)] if database else []
 
     def state_pill(state: InstanceState, container: str) -> Pill:
         return Pill(text=state, tone=Standing.WRONG if judged is None else judged.parts.get(container, Standing.WRONG))
@@ -368,7 +383,10 @@ def lane_card(entry: WebAddressJudged, status: Status) -> Card:
             ],
             *[
                 Row(
-                    name="Data set", value=[code(found.data_set), Piece(text=without_a_server(found))], note=kept.get(found.data_set)
+                    name="Data set",
+                    value=[code(found.data_set), Piece(text=without_a_server(found))],
+                    pills=data_pills(found),
+                    note=kept.get(found.data_set),
                 )
                 for found in data_sets
                 if not found.databases
@@ -379,11 +397,7 @@ def lane_card(entry: WebAddressJudged, status: Status) -> Card:
                     "image",
                     each.image,
                     " ".join(filter(None, (each.container, kept.get(found.data_set)))),
-                    [
-                        Pill(text="set aside", tone=Standing.ON_PURPOSE)
-                        if found.set_aside
-                        else state_pill(each.state, each.container)
-                    ],
+                    data_pills(found, each),
                 )
                 for found in data_sets
                 for each in found.databases

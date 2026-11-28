@@ -19,6 +19,7 @@ from launchplane.data_set import (
     CLIENT_PASSWORD_VARIABLE,
     DATA_PATH,
     DATABASE_ADDRESS,
+    DATABASE_NAME,
     FIRST_START_COMMITTED,
     READY_COMMAND,
     SET_UP_PATH,
@@ -70,6 +71,7 @@ from launchplane.instance import (
     DataSet,
     DataSetDatabase,
     DataSetUse,
+    FirstStartState,
     InstanceState,
     LaneBuild,
     OnHost,
@@ -308,10 +310,16 @@ class ContainerHost:
             raise TornRead(f"{container} was listed, and Docker refused to describe it: {error}") from error
 
     def probed(self, found: DataSet, held: Set[str]) -> DataSet:
-        if found.set_aside:
-            return found
         databases = tuple(self.asked(each, held) if each.state == InstanceState.RUNNING else each for each in found.databases)
-        return found.model_copy(update={"databases": databases})
+        commit: bool | Unread | None = None
+        if found.first_start_state is FirstStartState.SETTING_UP and not found.initializer and len(databases) == 1:
+            database = databases[0]
+            if database.accepts_connections:
+                try:
+                    commit = self.first_start_committed(database.container, found.data_set)
+                except ContainerHostError as error:
+                    commit = Unread(asked=f"The first-start commit of {found.data_set}", why=str(error))
+        return found.model_copy(update={"databases": databases, "commit_seen": commit})
 
     def asked(self, database: DataSetDatabase, held: Set[str]) -> DataSetDatabase:
         if not self.accepts_connections(database.container):
@@ -445,18 +453,21 @@ class ContainerHost:
                 self.start_database(database)
             self.await_database(database)
             refusal = None
-            check = psql_command(FIRST_START_COMMITTED, pair=pair, login=login_of(name))
-            if writer is None and step.command and not self.first_start_committed(database, check):
+            committed = self.first_start_committed(database, pair, login_of(name))
+            if writer is None and step.command and committed is False:
                 refusal = self.run_initializer(step, name, database, by)
-            committed = self.first_start_committed(database, check)
+                committed = self.first_start_committed(database, pair, login_of(name))
             if not committed:
                 self.set_aside(step)
             self.retire_container(name, by)
         if refusal is not None and not committed and not by.cancel_asked():
             raise ContainerHostRefused(f"The first start of {pair} failed. The pair was set aside. {refusal}")
 
-    def first_start_committed(self, database: str, check: list[str]) -> bool:
+    def first_start_committed(self, database: str, pair: str, login: str = "") -> bool | None:
+        check = psql_command(FIRST_START_COMMITTED, app=DATABASE_NAME, pair=pair, settle=str(bool(login)), login=login)
         result = self.run_in(database, check)
+        if result.succeeded and result.output.strip() == "missing":
+            return None
         if not result.succeeded or result.output.strip() not in ("t", "f"):
             raise ContainerHostError(f"Reading the first-start commit in {database} failed: {result.output}")
         return result.output.strip() == "t"

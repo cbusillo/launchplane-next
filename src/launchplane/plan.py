@@ -6,6 +6,7 @@ from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
     DataSet,
     DataSetUse,
+    FirstStartState,
     InstanceState,
     LaneBuild,
     LaneReading,
@@ -164,7 +165,7 @@ def lane_data_set(lane: LaneReading, receiving: RunningInstance | None, fresh: s
         return receiving.data_set
     # A copy kept offline is never the data a lane starts on by being there. One given a server may be what a release
     # switched to, so it counts.
-    eligible = [pair for pair in lane.data_sets if not pair.set_aside]
+    eligible = [pair for pair in lane.data_sets if pair.first_start_state is not FirstStartState.SET_ASIDE]
     if not eligible and lane.data_sets and not any(pair.first_start_generation for pair in lane.data_sets):
         return Stop("Every data set is set aside and this lane made none on first start. Retire the unwanted data by name.")
     names = sorted(pair.data_set for pair in eligible if pair.copy_of is None or pair.databases)
@@ -480,16 +481,14 @@ def prepare_instance(move: Move, receiving: RunningInstance | None) -> Action | 
     if not (use is None or isinstance(use, DataSetUse)):
         return use
     found = lane.data_set(data_set)
-    if found and found.first_start_generation and not was_initialized(move, found):
-        if found.first_start_generation == move.generation and odoo and odoo.first_start:
-            return Initialize(move.target, found, odoo.initialize(found.data_set))
-        if found.initializer:
-            return Initialize(move.target, found, ())
+    if found is not None:
+        state = found.first_start_state
+        if isinstance(state, Unread):
+            return Wait(str(state))
+        if found.initializer or state is FirstStartState.SETTING_UP:
+            command = odoo.initialize(found.data_set) if odoo and odoo.first_start else ()
+            return Initialize(move.target, found, command)
     return StartInstance(move.target, move.fresh.container, use, move.generation)
-
-
-def was_initialized(move: Move, found: DataSet) -> bool:
-    return any(isinstance(step, Initialize) and step.found.data_set == found.data_set for step in move.done)
 
 
 def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
@@ -537,7 +536,11 @@ def put_lane_back(move: Move) -> Step[PutBack] | CannotPutBack:
     if not any(isinstance(event, Abandon) for event in move.done):
         return Abandon(move.lane.web_address, move.generation)
     for found in move.lane.data_sets:
-        if found.first_start_generation == move.generation and not found.set_aside and not was_initialized(move, found):
+        if found.first_start_state is FirstStartState.SET_ASIDE:
+            continue
+        if found.initializer or (
+            found.first_start_generation == move.generation and found.first_start_state is not FirstStartState.COMMITTED
+        ):
             return Initialize(move.target, found, ())
     put_back = put_back_or_what_is_left(move.judged, move.generation)
     return (login_step(move.judged, move.done) or put_back) if isinstance(put_back, Done) else put_back

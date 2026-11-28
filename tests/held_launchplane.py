@@ -27,7 +27,8 @@ from docker.models.containers import Container
 from launchplane import api
 from launchplane.act import Lanes
 from launchplane.container_host import ContainerHost, RunOptions
-from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
+from launchplane.data_set import SET_UP_PATH
+from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, tar_of
 from launchplane.host_logins import HostLogins
 from launchplane.proxy import PROXY_NAME, ROUTES_FOLDER, TraefikProxy
 from launchplane.record import PostgresRecord
@@ -35,7 +36,7 @@ from launchplane.record import PostgresRecord
 HOLDS = Path(os.environ.get("LAUNCHPLANE_HOLDS", "/var/lib/launchplane/holds"))
 PORT = int(os.environ.get("LAUNCHPLANE_HOLDS_PORT", "8701"))
 POINT = re.compile(
-    r"(before|after|lose|fail|refuse)\.(host|logins|proxy|record|lanes)\.[a-z_]+|proxy-delivery|interrupt-switch|first-start-(?:before|after|refuse)"
+    r"(before|after|lose|fail|refuse)\.(host|logins|proxy|record|lanes)\.[a-z_]+|proxy-delivery|interrupt-switch|first-start-(?:before|after|refuse|postgres)"
 )
 M3_BIN = "/tmp/launchplane-m3-bin"  # noqa: S108 inside the test proxy
 PROXY_DELIVERY = "proxy-delivery"
@@ -124,7 +125,11 @@ class HeldHost(Held, ContainerHost):
                 if held_once(f"first-start-{when}", options.container):
                     assert commit in command[-1]
                     options = replace(options, command=[*command[:-1], command[-1].replace(commit, replacement)])
-        return super().create(options)
+        made = super().create(options)
+        if options.labels.get("launchplane.part") == "database" and held_once("first-start-postgres", options.container):
+            pause_setup = tar_of("00-pause.sh", b"touch /tmp/held-before-app\nsleep 300\n")
+            made.put_archive(str(SET_UP_PATH.parent), pause_setup)  # pyright: ignore[reportUnknownMemberType]
+        return made
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
         if held_once("interrupt-switch", repr(command)):

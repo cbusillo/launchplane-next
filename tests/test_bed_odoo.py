@@ -286,6 +286,12 @@ def test_first_start_recovers_from_the_committed_row(when: str, interruption: st
         [left] = first_start_pairs()
         assert left["data_set"] == pair and bool(left["set_aside"]) == (when == "before")
         assert not any(each["product"] == ODOO for each in ask("/running")[1]["instances"])
+        assert (
+            query_pair(
+                pair, "select count(*) from pg_roles where rolcanlogin and pg_has_role(oid, 'app', 'member') and not rolsuper"
+            )
+            == "0"
+        )
         status, moved = ask_and_wait(f"/lanes/{ODOO}/testing/move", {"run": RUN}, 240)
         assert status == 200, moved
     else:
@@ -340,3 +346,66 @@ def test_first_start_preserves_existing_contents(planted: str) -> None:
     if planted == "row-and-file":
         assert query_pair(pair, "select value from planted.note") == "kept"
     assert query_pair(pair, "select to_regclass('ir_module_module') is null") == "t"
+
+
+@pytest.mark.usefixtures("described_first_starts")
+def test_first_start_fresh_ask_finishes_the_pair_after_docker_refuses_a_volume() -> None:
+    point = "refuse.host.create_data_set_volume"
+    hold(point)
+    move = f"/lanes/{ODOO}/testing/move"
+    status, refused = ask_and_wait(move, {"run": RUN})
+    assert status == 503 and "refused" in refused["error"], refused
+    [original] = first_start_pairs()
+    assert not original["volumes"] and not original["databases"]
+    let_go(point)
+    status, served = ask_and_wait(move, {"run": RUN}, 240)
+    assert status == 200 and served["outcome"] == "switched", served
+    assert served["data_set"] == original["data_set"]
+
+
+@pytest.mark.usefixtures("described_first_starts")
+def test_first_start_cancel_before_postgres_shows_the_set_aside_pair() -> None:
+    point = "before.host.create_data_set_volume"
+    hold(point)
+    status, asked = ask(f"/lanes/{ODOO}/testing/move", {"run": RUN})
+    assert status == 202
+    wait_until_stopped_at(point)
+    assert ask(f"/requests/{asked['id']}/cancel", {})[0] == 202
+    let_go(point)
+    assert request_ended(asked["id"])["stands"] == "cancelled"
+    [pair] = first_start_pairs()
+    assert not pair["databases"] and pair["set_aside"]
+    [card] = [each for each in ask("/running")[1]["cards"] if each["title"] == f"{ODOO} · testing"]
+    [row] = [each for each in card["rows"] if each["name"] == "Data set"]
+    assert [pill["text"] for pill in row["pills"]] == ["set aside"]
+
+
+@pytest.mark.usefixtures("described_first_starts")
+def test_first_start_replaces_a_cluster_restarted_before_postgres_created_app() -> None:
+    hold("first-start-postgres")
+    status, asked = ask(f"/lanes/{ODOO}/testing/move", {"run": RUN})
+    assert status == 202
+    select_database = f"docker ps -q --filter label=launchplane.product={ODOO} --filter label=launchplane.part=database"
+
+    def before_app() -> bool:
+        probe = 'test -s "$PGDATA/PG_VERSION" && test -e /tmp/held-before-app'
+        return (
+            on_scratch(
+                f'db=$({select_database}); [ -n "$db" ] && docker exec "$db" sh -c {shlex.quote(probe)} && echo held || true'
+            ).strip()
+            == "held"
+        )
+
+    wait_for(before_app, 60)
+    [original] = first_start_pairs()
+    [server] = original["databases"]
+    check_app = "select datname from pg_database where datname = 'app'"
+    read_app = f"docker exec {server['container']} psql -XAt -U postgres -d postgres -c {shlex.quote(check_app)}"
+    assert on_scratch(read_app).strip() == ""
+    on_scratch("systemctl restart docker")
+    ended = request_ended(asked["id"])
+    assert ended["stands"] == "done", ended["error"]
+    [kept] = [pair for pair in first_start_pairs() if pair["set_aside"]]
+    assert kept["data_set"] == original["data_set"] != ended["answer"]["data_set"]
+    assert kept["volumes"] == original["volumes"] and kept["files"] == original["files"]
+    assert on_scratch(read_app).strip() == ""

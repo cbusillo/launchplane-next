@@ -106,6 +106,12 @@ class VolumeCopy(BaseModel, frozen=True):
     stopped: bool
 
 
+class FirstStartState(StrEnum):
+    SETTING_UP = "setting up"
+    COMMITTED = "committed"
+    SET_ASIDE = "set aside"
+
+
 class DataSet(BaseModel, frozen=True):
     product: str
     lane: str | None
@@ -121,6 +127,18 @@ class DataSet(BaseModel, frozen=True):
     set_aside: str | None = None
     copy_of: str | None = None
     copies: tuple[VolumeCopy, ...] = ()
+
+    commit_seen: bool | Unread | None = None
+
+    @property
+    def first_start_state(self) -> FirstStartState | Unread | None:
+        if self.set_aside:
+            return FirstStartState.SET_ASIDE
+        if self.first_start_generation is None:
+            return None
+        if isinstance(self.commit_seen, Unread):
+            return self.commit_seen
+        return FirstStartState.COMMITTED if self.commit_seen else FirstStartState.SETTING_UP
 
     # Each of its volumes was written by one copier that finished, and nothing began a copy that did not finish.
     @property
@@ -282,7 +300,12 @@ class LaneReading:
 
     @property
     def databases(self) -> list[DataSetDatabase]:
-        return [database for found in self.data_sets if not found.set_aside for database in found.databases]
+        return [
+            database
+            for found in self.data_sets
+            if found.first_start_state is not FirstStartState.SET_ASIDE
+            for database in found.databases
+        ]
 
     def data_set(self, name: str | None) -> DataSet | None:
         return next((found for found in self.data_sets if found.data_set == name), None)

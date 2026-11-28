@@ -40,6 +40,8 @@ On an empty lane, a description with `first_start` installs its declared modules
 
 First start allows the PostgreSQL databases `template0`, `template1`, `postgres` and `app`. The three connectable databases must have the fresh schema (the built-in `pg_catalog`, `pg_toast`, `information_schema` and empty `public`) and contain no large objects. The files volume must be empty, including hidden entries. A restored or copied data set and data kept by retiring a lane go through the regular checks.
 
+If volume creation stops before initialization, a fresh move finishes the pair and initializes it before starting web. If PostgreSQL restarts before it creates `app`, the move keeps that incomplete pair and starts on a fresh one.
+
 After an interruption, Launchplane stops the initializer, waits for its database sessions to end, and reads the completion row. A committed pair continues to web and checks. An uncommitted pair is **set aside**, with its database and files kept intact. A cancellation leaves the route alone. The status page names each set-aside pair, and a later move skips it. Docker labels stay with the original objects, so a separately labelled volume on the same host marks the pair as set aside.
 
 To discard a damaged pair deliberately, retire the lane with `{"delete_data_set":"<pair shown on the status page>"}` and then move the lane again. Retiring with its data kept preserves it. [Retiring a lane](retiring-a-lane.md)

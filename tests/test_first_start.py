@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from launchplane.act import Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
-from launchplane.page import kept_notes
+from launchplane.page import cards, kept_notes
 from launchplane.plan import lane_data_set
 from launchplane.product import Product
 from launchplane.steps import Initialize, Stop
@@ -162,3 +162,47 @@ def test_retiring_a_set_aside_pair_still_refuses_to_delete_ambiguous_volumes() -
     with pytest.raises(Stopped, match="which is its data is not known"):
         lanes_on(proxy).retire(found.product, "testing", found.data_set)
     assert proxy.host.data_sets[found.data_set].volumes == found.volumes
+
+
+def test_fresh_ask_after_volume_refusal_initializes_the_repaired_pair_before_web(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = Given().proxy()
+    lanes = lanes_on(proxy, first_start_product())
+    with monkeypatch.context() as patch:
+        patch.setattr(proxy.host, "create_data_set_volume", Mock(side_effect=ContainerHostRefused("volume creation refused")))
+        with pytest.raises(ContainerHostRefused, match="volume creation refused"):
+            lanes.move(BUILD_A, EARLIER, 1)
+    [partial] = proxy.host.data_sets
+    result = lanes.move(BUILD_A, GENERATION, 1)
+    assert result.data_set == partial
+    assert proxy.host.actions.index(f"initialize {partial}") < proxy.host.actions.index(
+        f"start {result.container_receiving_visitors}"
+    )
+
+
+def test_a_listening_postgres_that_confirms_app_is_missing_sets_the_pair_aside(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "bed")
+    monkeypatch.setattr(host, "await_database", Mock())
+    monkeypatch.setattr(host, "run_in", Mock(return_value=CommandResult(0, "missing")))
+    install, aside = Mock(), Mock()
+    monkeypatch.setattr(host, "run_initializer", install)
+    monkeypatch.setattr(host, "set_aside", aside)
+    step = Initialize(BUILD_A, D1, ("install",))
+    host.initialize(step, NOBODY)
+    aside.assert_called_once_with(step)
+    install.assert_not_called()
+
+
+def test_cancelled_network_only_pair_shows_as_set_aside_with_no_active_instance() -> None:
+    found = D1.model_copy(update={"set_aside": "marker", "databases": (), "volumes": ()})
+    [card] = cards(lanes_on(Given(data_sets=(found,)).proxy()).read_status())
+    [row] = [row for row in card.rows if row.name == "Data set"]
+    assert "set aside" in [pill.text for pill in row.pills]
+
+
+def test_a_later_move_removes_an_unheld_initializer_login_from_a_set_aside_pair() -> None:
+    login = "i_interrupted"
+    database = D1.databases[0].model_copy(update={"unheld_logins": (login,)})
+    aside = D1.model_copy(update={"set_aside": "marker", "databases": (database,), "first_start_generation": EARLIER})
+    proxy = Given(data_sets=(aside,)).proxy()
+    lanes_on(proxy, first_start_product()).move(BUILD_A, GENERATION, 1)
+    assert proxy.host.unheld_logins(database.container) == []

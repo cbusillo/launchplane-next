@@ -12,6 +12,7 @@ from launchplane.instance import (
     Conflicting,
     DataSet,
     DataSetDatabase,
+    FirstStartState,
     InstanceState,
     LaneReading,
     LaneRoute,
@@ -337,7 +338,7 @@ def data_set_findings(found: DataSet, of: Judged) -> list[Found]:
     doubled = [
         Found(Weight.WRONG, subject, Kind.DOUBLED, f"{part} has {parts} where it must have one") for parts in doubled_parts(found)
     ]
-    if found.set_aside and not any(each.data_set == subject for each in of.lane.instances):
+    if found.first_start_state is FirstStartState.SET_ASIDE and not any(each.data_set == subject for each in of.lane.instances):
         return doubled
     missing = [
         (kind, word)
@@ -466,7 +467,7 @@ def background_service_findings(of: Judged) -> list[Found]:
 
 def login_findings(lane: LaneReading) -> list[Found]:
     findings: list[Found] = []
-    for database in lane.databases:
+    for database in (db for pair in lane.data_sets for db in pair.databases):
         subject, unheld = database.container, database.unheld_logins
         if database.state != InstanceState.RUNNING or not database.accepts_connections:
             continue
