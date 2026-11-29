@@ -76,6 +76,11 @@ def run_zfs(*command: str) -> str:
 
 if __name__ == "__main__":
     try:
-        clone(run_zfs, *sys.argv[1:])
+        if sys.argv[1:3] == ["zfs", "list"]:
+            sys.stdout.write(run_zfs(*sys.argv[1:]))
+        elif sys.argv[1] == "clone-data":
+            clone(run_zfs, *sys.argv[2:])
+        else:
+            sys.exit("Unknown storage helper operation.")
     except ValueError as refusal:
         sys.exit(str(refusal))

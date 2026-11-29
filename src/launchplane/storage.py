@@ -23,8 +23,9 @@ DATA = PurePosixPath("/srv/launchplane/data")
 def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
     reading = args[:2] == ("zfs", "list")
     command = list(args)
-    if args[0] == "clone-data":
-        command = ["python3", "-c", files("launchplane").joinpath("zfs_clone.py").read_text(), *args[1:]]
+    # The source inventory before maintenance must work in the same runtime that will clone it.
+    if reading or args[0] == "clone-data":
+        command = ["python3", "-c", files("launchplane").joinpath("zfs_clone.py").read_text(), *args]
     mount = Mount(str(DATA), str(DATA), type="bind", read_only=reading, propagation="rslave" if reading else "rshared")
     with attempting(f"Running {' '.join(args)} on the delegated storage", address):
         helper = client.containers.create(
