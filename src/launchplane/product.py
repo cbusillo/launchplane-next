@@ -1,11 +1,13 @@
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Self
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from launchplane.instance import Run
 from launchplane.odoo import Odoo
-from launchplane.steps import Check
+from launchplane.steps import Check, Stop
+from launchplane.workflow import Publisher
 
 
 class ProductError(Exception):
@@ -21,10 +23,26 @@ class BackgroundService(BaseModel, extra="forbid", frozen=True):
 
 
 class Product(BaseModel, extra="forbid", frozen=True):
+    publisher: Publisher | None = None
     health_path: str = Field(default="/", pattern=r"^/[^\s]*$")
     database: Database | None = None
     background_service: BackgroundService | None = None
     odoo: Odoo | None = None
+
+    @model_validator(mode="after")
+    def check_one_publisher(self) -> Self:
+        if self.publisher is not None and self.odoo is not None:
+            raise ValueError("Declare the Odoo publisher once, in odoo.")
+        return self
+
+    def named_build(self, name: str, image: str | None, run: int | None = None) -> str | tuple[Publisher, int] | Stop:
+        source = self.odoo or self.publisher
+        if source is not None and run is not None and image is None:
+            return source, run
+        if source is None and image is not None and run is None:
+            return image
+        named = '"build": "<image>"' if source is None else f'"run": <number>, of a run of {source.workflow} in {source.repository}'
+        return Stop(f"A move of {name} names its build as {{{named}}}, and in no other way. Nothing was changed.")
 
     @property
     def run(self) -> Run:

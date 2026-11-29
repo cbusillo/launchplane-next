@@ -62,6 +62,7 @@ type Lane = tuple[str, str]
 
 
 class InstanceHost(Protocol):
+    def prepare_build(self, target: LaneBuild) -> None: ...
     def read(self, lane: Lane | None = None) -> OnHost: ...
     def start_instance(self, to: LaneBuild, name: str, use: DataSetUse | None, generation: str | None, by: Witness, /) -> None: ...
     def start_background_service(
@@ -187,6 +188,7 @@ TAKE: dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]] = {
     steps.StartDatabase: lambda host, _proxy, step, _by: host.start_database(step.container),
     steps.AwaitDatabase: observing()(lambda host, _proxy, step, _by: host.await_database(step.container)),
     steps.DeleteDataSet: lambda host, _proxy, step, _by: host.delete_data_set(step.found),
+    steps.PrepareBuild: lambda host, _proxy, step, _by: host.prepare_build(step.target),
     steps.StartInstance: lambda host, _proxy, step, by: host.start_instance(
         step.target, step.container, step.use, step.generation, by
     ),
@@ -214,6 +216,8 @@ def taken_and_told(action: Action, take: Take, witness: Witness, *, back: bool) 
     except (ContainerHostError, ProxyError) as error:
         by.tell_of_step(named(action), str(error))
         raise
+    if isinstance(action, steps.PrepareBuild):
+        return event
     did, refusal = told(action, event)
     if not isinstance(action, OF_A_PART) or refusal is not None:
         by.tell_of_step(f"{did}{TO_PUT_BACK}" if back and plan.change_made_by(event) is not None else did, refusal)
@@ -372,18 +376,44 @@ class Lanes:
     def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY) -> MoveResult:
         product = self.read_product(target.product)
         of = (target.model_copy(update={"run": product.run}), product, generation, attempt, witness)
+
+        reserved: FreshNames | None = None
+
+        def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
+            nonlocal reserved
+            move = self.release(judged, done, *of, fresh=reserved)
+            step = updating.decide(move, cancel)
+            if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
+                if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
+                    return literal
+                if not isinstance(step, Done | Stop):
+                    # Preparing the build uses neither proposed lane name.
+                    reserved = move.fresh
+                    return steps.PrepareBuild(target)
+            reserved = None
+            return step
+
         return settle(
             *self.judging(target.product, target.lane, product, Work.MOVE),
-            lambda judged, done, cancel: updating.decide(self.release(judged, done, *of), cancel),
+            next_step,
             partial(self.take_behind_back_soon, web_address_of(target.product, target.lane), with_logs=True),
             witness,
         )
 
     def release(
-        self, judged: Judgement, done: tuple[Event, ...], to: LaneBuild, product: Product, generation: str, attempt: int, by: Witness
+        self,
+        judged: Judgement,
+        done: tuple[Event, ...],
+        to: LaneBuild,
+        product: Product,
+        generation: str,
+        attempt: int,
+        by: Witness,
+        *,
+        fresh: FreshNames | None = None,
     ) -> plan.Move:
         verdict = self.gate(by).verdict(web_address_of(to.product, to.lane), generation)
-        return plan.Move(judged, to, product, self.name_fresh(to), done, generation, attempt, verdict)
+        return plan.Move(judged, to, product, fresh or self.name_fresh(to), done, generation, attempt, verdict)
 
     # The gate is a command in the proxy's container, so a proxy that is absent or stopped is started before a move asks.
     def gate(self, by: Witness = NOBODY) -> AskedGate:
@@ -524,7 +554,7 @@ class Lanes:
             # An old copy's deletion that Docker did not answer counts as one it refused, so it too is given up on.
             if isinstance(action, steps.DeleteDataSet):
                 return steps.DeletionRefused(action.found.data_set, str(error))
-            if not isinstance(error, ContainerHostRefused):
+            if isinstance(action, steps.PrepareBuild) or not isinstance(error, ContainerHostRefused):
                 raise
             if isinstance(action, steps.CopyVolume):
                 return steps.CopyRefused(action.destination, str(error))

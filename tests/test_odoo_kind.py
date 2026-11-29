@@ -5,12 +5,12 @@ from types import SimpleNamespace
 import pytest
 
 from launchplane.data_set import DATABASE_NAME
-from launchplane.instance import LaneBuild, Mount, Run
+from launchplane.instance import Mount, Run
 from launchplane.judge import Kind, Shown
 from launchplane.odoo import FILES_PATH
 from launchplane.product import Product
 from launchplane.steps import Check, Outcome
-from tests.odoo_product import ADDONS_PATH, ATTACHMENT, ATTACHMENT_BYTES, ATTACHMENT_SHA256, MODULES, TK
+from tests.odoo_product import ADDONS_PATH, ATTACHMENT, ATTACHMENT_BYTES, ATTACHMENT_SHA256, BUILD_A, BUILD_B, MODULES, TK
 from tests.pretend_host import (
     D1,
     EARLIER,
@@ -23,9 +23,8 @@ from tests.pretend_host import (
     PretendProxy,
     lanes_on,
 )
+from tests.test_act import BUILD_A as WEBSITE_BUILD
 
-BUILD_A = LaneBuild(product="site", lane="testing", build="site:a")
-BUILD_B = LaneBuild(product="site", lane="testing", build="site:b")
 D1_WITH_FILES = D1.model_copy(update={"files": ("files-d1",)})
 OLD_WITH_FILES = OLD_ON_D1.model_copy(update={"mounts": (Mount(source="files-d1", path=FILES_PATH),)})
 SERVING = (OLD_WITH_FILES.container, OLD_WITH_FILES.container)
@@ -152,7 +151,7 @@ def test_a_candidate_that_answers_and_fails_the_check_of_its_kind_is_removed_and
 def test_a_product_that_is_no_odoo_is_not_asked_for_a_check_of_its_kind() -> None:
     proxy = PretendProxy(PretendHost())
     proxy.failing_its_kind = {f"site-testing-{number}" for number in range(100)}
-    assert lanes_on(proxy, WITH_DATA).move(BUILD_A, GENERATION, 1).outcome is Outcome.SWITCHED
+    assert lanes_on(proxy, WITH_DATA).move(WEBSITE_BUILD, GENERATION, 1).outcome is Outcome.SWITCHED
 
 
 def kinds_found(given: Given, product: Product) -> dict[Kind, tuple[str, Shown]]:
@@ -181,11 +180,11 @@ def test_a_second_files_volume_is_a_doubled_part_and_a_files_volume_is_never_tak
 
 
 def test_an_instance_that_runs_another_image_than_its_builds_digest_is_wrong_and_a_move_to_that_build_replaces_it() -> None:
-    other = OLD_WITH_FILES.model_copy(update={"other_image": "sha256:" + "f" * 64})
+    other = OLD_WITH_FILES.model_copy(update={"build": BUILD_A.build, "other_image": "sha256:" + "f" * 64})
     given = Given((other,), SERVING, data_sets=(D1_WITH_FILES,))
     sentence, shown = kinds_found(given, TK)[Kind.NOT_ITS_BUILD]
     assert (sentence, shown) == (f"The instance old runs sha256:{'f' * 64}, which is not its build", Shown.WRONG)
     proxy = given.proxy()
-    moved = lanes_on(proxy, TK).move(LaneBuild(product="site", lane="testing", build="a"), GENERATION, 1)
+    moved = lanes_on(proxy, TK).move(BUILD_A, GENERATION, 1)
     assert (moved.outcome, list(proxy.host.instances)) == (Outcome.SWITCHED, [moved.container_receiving_visitors])
     assert moved.container_receiving_visitors != "old"

@@ -1,17 +1,15 @@
 from typing import Any
 
 from launchplane.act import Lanes
-from launchplane.judge import Work
 from launchplane.page import Card, cards, in_one_line
 from launchplane.plan import failure_report
-from launchplane.record import Asked, Record, Stands
+from launchplane.record import Record, Stands
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
-from tests.odoo_product import TK
+from tests.odoo_product import BUILD_B, MOVE_B, TK
 from tests.pretend_host import NEW, OLD, Given, PretendHost, PretendProxy, numbered_names
 from tests.test_worker import CALLER, kept_of
 
-MOVE = Asked(product="site", lane="testing", work=Work.MOVE, build="site:b")
 NOT_ANSWERING = (
     "http://site-testing-1:80/web/login did not answer the proxy with success within 20 s: HTTP/1.1 500 INTERNAL SERVER ERROR"
 )
@@ -43,7 +41,7 @@ def after_a_failed_first_move(record: Record) -> tuple[Lanes, PretendProxy, int]
     proxy = PretendProxy(PretendHost())
     proxy.failing = {f"site-testing-{number}" for number in range(100)}
     lanes = Lanes(proxy.host, proxy, lambda _product: TK, numbered_names(), record.unfinished, record.ended_lately)
-    request = record.write(MOVE, CALLER, None)
+    request = record.write(MOVE_B, CALLER, None)
     assert Worker(record, lanes, NO_SECRETS).work_next() is True
     return lanes, proxy, request.id
 
@@ -76,7 +74,7 @@ def test_the_note_of_a_request_that_failed_its_check_is_one_line_and_its_answer_
     [row] = [row for row in card.rows if row.name == f"Request {request}"]
     assert row.note is not None
     assert ("\n" in row.note, row.note.startswith("Connection refused Its lines: ")) == (False, True)
-    assert "Connection refused\nIts last log lines:\nsite:b listening on :5678" in answer["error"]
+    assert f"Connection refused\nIts last log lines:\n{BUILD_B.build} listening on :5678" in answer["error"]
 
 
 def test_each_part_of_a_data_set_is_named_on_the_card_and_in_the_answer(record: Record) -> None:
@@ -95,7 +93,7 @@ def found_on(card: Card) -> list[tuple[str, str | None]]:
 def test_a_request_that_waits_behind_a_failed_check_leaves_the_card_saying_the_check_failed(record: Record) -> None:
     lanes, _, _ = after_a_failed_first_move(record)
     [failed] = cards(lanes.read_status())
-    waiting = record.write(MOVE, CALLER, None)
+    waiting = record.write(MOVE_B, CALLER, None)
     [card] = cards(lanes.read_status())
     assert kept_of(record, waiting.id).stands is Stands.WAITING
     assert (card.pills, found_on(card)) == (failed.pills, found_on(failed))

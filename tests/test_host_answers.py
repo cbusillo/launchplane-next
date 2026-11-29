@@ -309,6 +309,7 @@ def test_under_two_routers_for_its_web_address_this_call_changes_nothing_and_doe
 
 
 LOOKING = (
+    steps.PrepareBuild(BUILD_A),
     steps.AwaitRoute(WEB_ADDRESS, "a"),
     steps.AwaitDatabase("database"),
     steps.Check("a"),

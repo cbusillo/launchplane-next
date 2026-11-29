@@ -9,15 +9,15 @@ from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, Verdict
-from launchplane.judge import Condition, Work
+from launchplane.judge import Condition
 from launchplane.page import CHECKING, COPIED, ROUTE_WRITTEN, SWITCHED, UPDATE_STOPPED, UPDATED, UPDATING, cards
 from launchplane.plan import lane_data_set
-from launchplane.record import Asked, Kept, Record, Stands
+from launchplane.record import Kept, Record, Stands
 from launchplane.steps import CopyVolume, FreshNames, Outcome, Stop, Update
 from launchplane.telling import Witness
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
-from tests.odoo_product import TK, TK_UPDATING
+from tests.odoo_product import BUILD_A, BUILD_B, MOVE_B, TK, TK_UPDATING
 from tests.pretend_host import (
     EARLIER,
     GENERATION,
@@ -30,7 +30,6 @@ from tests.pretend_host import (
     lanes_on,
     numbered_names,
 )
-from tests.test_act import BUILD_A, BUILD_B
 from tests.test_copying import DATABASE, SOURCE, brought_back, copy_of_d1, copy_on, first, frozen
 from tests.test_copying import worked as copy_worked
 from tests.test_worker import CALLER, kept_of
@@ -146,7 +145,7 @@ def cards_read_during_a_release(record: Record, monkeypatch: pytest.MonkeyPatch)
         await_route(web_address, container, enabled=enabled)
 
     lanes.move(BUILD_A, EARLIER, 1)
-    request = record.write(Asked(product="site", lane="testing", work=Work.MOVE, build=BUILD_B.build), CALLER, None)
+    request = record.write(MOVE_B, CALLER, None)
     monkeypatch.setattr(proxy.host, "record", read_while_the_update_runs)
     monkeypatch.setattr(proxy.host, "start_instance", read_before_the_start)
     monkeypatch.setattr(proxy, "await_route", read_before_the_proxy_loads)
@@ -461,7 +460,7 @@ def worked(record: Record, change: Callable[[PretendProxy], None] = lambda _prox
     )
     lanes.move(BUILD_A, EARLIER, 1)
     change(proxy)
-    request = record.write(Asked(product="site", lane="testing", work=Work.MOVE, build=BUILD_B.build), CALLER, None)
+    request = record.write(MOVE_B, CALLER, None)
     assert Worker(record, lanes, NO_SECRETS).work_next()
     return kept_of(record, request.id), lanes, proxy
 
@@ -532,7 +531,7 @@ def test_once_switched_the_card_of_a_request_still_at_work_says_so_and_never_tha
     lanes = Lanes(proxy.host, proxy, lambda _product: TK_UPDATING, numbered_names(), read_unfinished=record.unfinished)
     lanes.move(BUILD_A, EARLIER, 1)
     old = proxy.written[WEB_ADDRESS]
-    request = record.write(Asked(product="site", lane="testing", work=Work.MOVE, build=BUILD_B.build), CALLER, None)
+    request = record.write(MOVE_B, CALLER, None)
     proxy.host.killed_after = len(proxy.host.actions) + 15
     with pytest.raises(LaunchplaneKilled):
         Worker(record, lanes, NO_SECRETS).work_next()

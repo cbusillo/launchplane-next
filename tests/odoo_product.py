@@ -1,6 +1,13 @@
+from launchplane.instance import LaneBuild
+from launchplane.judge import Work
 from launchplane.odoo import Odoo
 from launchplane.product import Database, Product
-from tests.recorded_git_host import IMAGE, REPOSITORY, WORKFLOW
+from launchplane.record import Asked
+from tests.recorded_git_host import IMAGE, LATER_RUN, REPOSITORY, RUN, WORKFLOW, build_of
+
+BUILD_A = LaneBuild(product="site", lane="testing", build=build_of(RUN), published=True)
+BUILD_B = LaneBuild(product="site", lane="testing", build=build_of(LATER_RUN), published=True)
+MOVE_B = Asked(product=BUILD_B.product, lane=BUILD_B.lane, work=Work.MOVE, build=BUILD_B.build, run=LATER_RUN)
 
 ADDONS_PATH = ["/opt/project/addons", "/opt/project/addons/shared", "/opt/launchplane/addons", "/odoo/addons", "/odoo/odoo/addons"]
 # As TK's manifest for the recorded run listed them.
