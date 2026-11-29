@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from launchplane.odoo import FILES_PATH, SERVER, USER
+from launchplane.odoo import FILES_PATH, SERVER, UPDATE_DEADLINE_SECONDS, USER
 from launchplane.product import Product
 from tests.bed import (
     ask,
@@ -293,7 +293,7 @@ def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, inter
         on_scratch("systemctl restart docker")
     else:
         assert ask(f"/requests/{requested['id']}/cancel", {})[0] == 202
-    ended = request_ended(requested["id"])
+    ended = request_ended(requested["id"], seconds=UPDATE_DEADLINE_SECONDS)
     if interruption == "cancel":
         assert ended["stands"] == "cancelled"
         [left] = first_start_pairs(odoo)

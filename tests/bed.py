@@ -129,11 +129,11 @@ def kill_launchplane_and_end_the_request_working_on(product: str, lane: str) -> 
     kill_launchplane_and_end(working)
 
 
-def request_ended(request: int) -> dict[str, Any]:
+def request_ended(request: int, *, seconds: float = 120) -> dict[str, Any]:
     def has_ended() -> bool:
         return ask(f"/requests/{request}")[1]["stands"] in ("done", "failed", "cancelled", "replaced")
 
-    wait_for(has_ended, seconds=120)
+    wait_for(has_ended, seconds=seconds)
     return ask(f"/requests/{request}")[1]
 
 
