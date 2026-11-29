@@ -22,7 +22,7 @@ Each of the five calls writes a request and answers `202` with the request and a
 - **`422`** with `error` also answers a call that carries a secret a container holds, in any part of it. Nothing is written.
 - **`503`** with `error` means the record could not be reached, and whether the request was written is then not known: the call may repeat a request already written, with a key or without one, and a write may have landed before the record was lost. If it was written, it will be worked. Asking again with the same key answers with it if it was, and `GET /requests` lists it.
 
-A website that declares a publisher takes a publishing run. If it gains a publisher while a literal image request is waiting, the worker refuses that request before fetching or switching. A request that named a verified run keeps its saved digest.
+A website that declares a publisher takes a publishing run. If it gains a publisher while a literal image request is waiting, the worker refuses that request before fetching or switching. A move already under way when the publisher is declared finishes under the description it started with; every later move follows the new one. A request that named a verified run keeps its saved digest.
 
 ## Reading
 
