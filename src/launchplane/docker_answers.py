@@ -5,12 +5,12 @@ from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 import requests
 from docker.errors import APIError, DockerException
 from docker.models.containers import Container
-from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, TypeAdapter, ValidationError
 
 from launchplane.instance import (
     DataSet,
@@ -135,12 +135,19 @@ class DockerMount(BaseModel, extra="ignore", frozen=True):
     writable: bool = Field(default=True, alias="RW")
 
 
+def empty_labels_if_null(value: object) -> object:
+    return {} if value is None else value
+
+
+type DockerLabels = Annotated[dict[str, str], BeforeValidator(empty_labels_if_null)]
+
+
 class DockerContainerSummary(BaseModel, extra="ignore", frozen=True):
     names: list[str] = Field(alias="Names", min_length=1)
     image: str = Field(alias="Image")
     image_id: str = Field(default="", alias="ImageID")
     state: DockerState = Field(alias="State")
-    labels: dict[str, str] = Field(alias="Labels")
+    labels: DockerLabels = Field(alias="Labels")
     network_settings: DockerAttachedNetworks = Field(alias="NetworkSettings")
     mounts: list[DockerMount] = Field(alias="Mounts")
 
@@ -160,7 +167,7 @@ class DockerVolumeSummary(BaseModel, extra="ignore", frozen=True):
     driver: str | None = Field(default=None, alias="Driver")
     options: dict[str, str] | None = Field(default=None, alias="Options")
     name: str = Field(alias="Name")
-    labels: dict[str, str] = Field(alias="Labels")
+    labels: DockerLabels = Field(alias="Labels")
 
 
 class DockerVolumeList(BaseModel, extra="ignore", frozen=True):

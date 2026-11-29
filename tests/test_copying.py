@@ -225,7 +225,7 @@ def test_an_unlabelled_writer_on_either_volume_or_its_backing_directory_refuses_
     def running(**_options: object) -> list[dict[str, object]]:
         return [writer]
 
-    api = SimpleNamespace(containers=running, volumes=lambda: {"Volumes": [alias | {"Labels": dict[str, str]()}]})
+    api = SimpleNamespace(containers=running, volumes=lambda: {"Volumes": [alias | {"Labels": None}]})
     host = ContainerHost(as_docker_client(SimpleNamespace(api=api)), "test")
     host.storage = Storage("pool/guest", lambda *_: "")
     copy = CloneDataSet("shop", "testing", "d1", "d2", GENERATION, ("database", "files"))
