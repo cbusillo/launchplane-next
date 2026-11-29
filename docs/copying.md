@@ -64,6 +64,8 @@ On November 29, the corrected watch on the same original measured **28.90 s** to
 
 In the successful request, 5.88 s elapsed from the maintenance route command to starting the updater, 10.47 s from updater start to stop, and 10.74 s from candidate start to recording its completed check. The final visitor result is one observation under the 30-second limit; the earlier timings above show the variation.
 
+A subsequent bed 3 run timed every visitor to the lane from the proxy's access log. It measured **17.91 s** to the new build and **27.40 s** back to the original after the candidate failed. The original lead and attachment were readable. These timings use the earliest completed maintenance 503 and the earliest completed 200 from the instance named by that request. The proxy records its selected service generation when it handles a request, so a slow 200 from the previous route cannot move either endpoint. The earlier trials used one serial visitor.
+
 ### Earlier measurements
 
 The following measurements describe the file copier and the hand-driven storage trial.
@@ -154,7 +156,7 @@ The first run pointed the copied lead's attachment at a missing file. The check 
 
 ## Provisioning the storage helper
 
-On a Debian 13 scratch host with OpenZFS tools installed, run `sh deploy/build-storage-helper` on the guest to build its local `launchplane-storage:2` image. The build uses the guest’s installed OpenZFS package versions. Create the host directory `/srv/launchplane/data` on a shared mount and set `LAUNCHPLANE_STORAGE_DATASET` in the paired control service's environment to the delegated parent dataset.
+On a Debian 13 scratch host with OpenZFS tools installed, run `sh deploy/build-storage-helper` on the guest to build its local `launchplane-storage:2` image. The build uses the guest’s installed OpenZFS package versions, installs Python 3 explicitly and exercises the interpreter before tagging the image. The source inventory before maintenance runs the clone module in that image. Create the host directory `/srv/launchplane/data` on a shared mount and set `LAUNCHPLANE_STORAGE_DATASET` in the paired control service's environment to the delegated parent dataset.
 
 The control uses its existing Docker connection to start a network-isolated helper for each storage command. Its root filesystem is read-only. Only the storage helper receives the ZFS device; a shared bind mount publishes the resulting data mounts to the guest. Site containers receive only their named database or files volume. The helper image must already be installed when a lane moves.
 
@@ -169,4 +171,6 @@ uv run python -m tests.test_bed_snapshot_release "$SIZE_COUNT_TABLE"
 LAUNCHPLANE_SIZE_WATCH=1 uv run pytest -q -s tests/test_bed_snapshot_release.py
 ```
 
-The watch verifies the original through its site. It removes the test attachment from the request’s verified, mounted clone, checks recovery through the site, then measures a successful release. The observer must see a 200 before the release’s first 503 and match the returning 200 to the same generation and the instance named by that request.
+On a dedicated watch bed, the size test enables Traefik's JSON access log before queuing either release. First-time setup briefly replaces the test proxy, preserving the routes volume. It keeps the narrow log enabled for repeat runs. The access records keep timing, status, router, selected service, backend and request count.
+
+The watch verifies the original through its site. It removes the test attachment from the request’s verified, mounted clone, checks recovery through the site, then measures a successful release. A pre-release access record must still be present when the timing is read back. The watch selects all records for this lane and generation, then compares the earliest response completions. Other visitors contribute even if the watch's own request is still in flight.

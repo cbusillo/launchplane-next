@@ -21,6 +21,7 @@ def visit(start: int, duration: int, generation: str, target: str, status: int) 
 def test_a_late_original_response_cannot_hide_another_visitors_first_503() -> None:
     # The first maintenance reply finished at :08. The old web request finished at :12.
     records = [
+        {"DownstreamStatus": 404},
         visit(0, 1, "copy", BACK_SOON, 503),
         visit(7, 1, "release", BACK_SOON, 503),
         visit(3, 9, "copy", "original", 200),

@@ -27,7 +27,7 @@ def outage(records: Iterable[dict[str, Any]], address: str, generation: str, tar
     routed = [
         row
         for row in records
-        if row["RouterName"] == address + FROM_ROUTES_FILE and row["ServiceName"] == generation + FROM_ROUTES_FILE
+        if row.get("RouterName") == address + FROM_ROUTES_FILE and row.get("ServiceName") == generation + FROM_ROUTES_FILE
     ]
     down = [finished_at(row) for row in routed if row["DownstreamStatus"] == 503 and row["ServiceURL"] == instance_url(BACK_SOON)]
     up = [finished_at(row) for row in routed if row["DownstreamStatus"] == 200 and row["ServiceURL"] == target]

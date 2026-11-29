@@ -11,7 +11,7 @@ import requests
 
 from launchplane.proxy import FROM_ROUTES_FILE, PROXY_NAME, instance_url
 from launchplane.storage import Storage
-from tests.bed import SCRATCH_ADDRESS, ask, ask_and_wait, needs_test_bed, on_scratch, request_ended, wait_for
+from tests.bed import SCRATCH_ADDRESS, ask, ask_and_wait, needs_test_bed, on_control, on_scratch, request_ended, wait_for
 from tests.bed_odoo import LEAD_FILE, UPDATING, SignedIn, describe, pull_builds, read_lane, seed, serve_recorded_git_host
 from tests.observe_release import access_records, outage
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
@@ -100,6 +100,11 @@ def timed_release(source: str, attachment: str = "") -> tuple[float, dict[str, A
 
 
 def test_an_opw_sized_release_serves_the_checked_copy_and_a_failed_check_returns_the_original() -> None:
+    on_control(
+        "cd /opt/launchplane && set -a && . /etc/launchplane/bed.env && set +a && "
+        "export LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS=/var/lib/launchplane/tls && "
+        "exec runuser -u launchplane --preserve-environment -- .venv/bin/python -m tests.bed_watch_proxy"
+    )
     original = read_lane(PRODUCT, LANE)
     assert original["build"] == build_of(RUN)
     witness = SignedIn(PRODUCT, LANE).witness()

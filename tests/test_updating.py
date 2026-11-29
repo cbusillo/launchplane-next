@@ -1,10 +1,13 @@
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
+from docker.errors import APIError
 
-from launchplane.act import Cancelled, Lanes, Status, Waiting
+from launchplane.act import Cancelled, Lanes, Status, Stopped, Waiting
+from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
@@ -30,6 +33,7 @@ from tests.pretend_host import (
     lanes_on,
     numbered_names,
 )
+from tests.recording_docker import as_docker_client
 from tests.test_copying import DATABASE, SOURCE, brought_back, copy_of_d1, copy_on, first, frozen
 from tests.test_copying import worked as copy_worked
 from tests.test_worker import CALLER, kept_of
@@ -46,6 +50,30 @@ def serving() -> tuple[Lanes, PretendProxy, str]:
     lanes.move(BUILD_A, EARLIER, 1)
     proxy.host.actions.clear()
     return lanes, proxy, proxy.written[WEB_ADDRESS]
+
+
+def test_an_unavailable_clone_interpreter_refuses_the_release_while_the_original_still_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lanes, proxy, old = serving()
+    client = Mock()
+
+    def make(_image: str, command: list[str], **_options: object) -> Mock:
+        helper = Mock()
+        if command[0] == "python3":
+            helper.start.side_effect = APIError("python3 executable missing")
+        helper.wait.return_value = {"StatusCode": 0}
+        helper.logs.return_value = b""
+        return helper
+
+    client.containers.create.side_effect = make
+    client.api.volumes.return_value = {"Volumes": []}
+    monkeypatch.setenv("LAUNCHPLANE_STORAGE_DATASET", "pool/guest")
+    host = ContainerHost(as_docker_client(client), "scratch")
+    monkeypatch.setattr(proxy.host, "inspect_data", host.inspect_data)
+    with pytest.raises(Stopped, match="python3 executable missing"):
+        lanes.move(BUILD_B, GENERATION, 1, first())
+    assert proxy.loaded_to(WEB_ADDRESS) == old and not proxy.host.actions
 
 
 def updater_of(proxy: PretendProxy, old: str) -> str:
