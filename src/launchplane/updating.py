@@ -92,7 +92,7 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
 # has switched. Nothing is known to go while no instance receives visitors on a data set of the lane.
 def why_kept(lane: LaneReading, found: DataSet) -> str | None:
     if found.first_start_state() is FirstStartState.SET_ASIDE:
-        return "Set aside. Retire this data set by name to delete it."
+        return "Set aside. Its data is kept."
     active = lane.active
     serving = None if active is None else lane.data_set(active.data_set)
     if serving is None:

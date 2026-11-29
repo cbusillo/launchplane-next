@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
@@ -7,8 +8,8 @@ from pydantic import ValidationError
 from launchplane.act import Cancelled, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
-from launchplane.instance import Unread, new_generation
-from launchplane.judge import Condition
+from launchplane.instance import FirstStartState, Unread, new_generation
+from launchplane.judge import Condition, Work
 from launchplane.page import cards, kept_notes
 from launchplane.plan import lane_data_set
 from launchplane.product import Product
@@ -160,12 +161,23 @@ def test_conflicting_first_start_labels_cannot_turn_an_existing_volume_into_a_vi
         read([], volumes=[database, files])
 
 
-def test_retiring_a_set_aside_pair_still_refuses_to_delete_ambiguous_volumes() -> None:
-    found = D1.model_copy(update={"set_aside": "marker", "volumes": ("one", "other")})
-    proxy = Given(data_sets=(found,)).proxy()
-    with pytest.raises(Stopped, match="which is its data is not known"):
-        lanes_on(proxy).retire(found.product, "testing", found.data_set)
-    assert proxy.host.data_sets[found.data_set].volumes == found.volumes
+def test_naming_a_set_aside_pair_for_deletion_keeps_the_serving_route_and_both_pairs() -> None:
+    aside = D1.model_copy(update={"data_set": "old", "set_aside": "marker"})
+    proxy = Given((OLD_WITH_FILES,), SERVING, data_sets=(D1_WITH_FILES, aside)).proxy()
+    with pytest.raises(Stopped, match="set aside"):
+        lanes_on(proxy).retire(aside.product, "testing", aside.data_set)
+    assert proxy.host.actions == []
+    assert proxy.host.data_sets == {D1_WITH_FILES.data_set: D1_WITH_FILES, aside.data_set: aside}
+    assert list(proxy.host.instances) == [OLD_WITH_FILES.container]
+
+
+def test_an_unfinished_pair_with_no_database_is_never_shown_as_in_use() -> None:
+    partial = D1.model_copy(update={"first_start_generation": GENERATION, "databases": (), "volumes": ()})
+    given = Given(data_sets=(partial,))
+    status = lanes_on(given.proxy(), first_start_product()).read_status()
+    [card] = cards(replace(status, lanes=[given.judged(Work.MOVE, first_start_product())]))
+    [row] = [row for row in card.rows if row.name == "Data set"]
+    assert FirstStartState.IN_USE not in [pill.text for pill in row.pills]
 
 
 def test_fresh_ask_after_volume_refusal_initializes_the_repaired_pair_before_web(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -634,7 +634,7 @@ class ContainerHost:
                 with suppress(NotFound):
                     self.client.networks.get(network.name).remove()
             # Last, since a copy is known as one by its volumes: one Docker refuses to delete whole is still read as a copy.
-            for volume in (*found.volumes, *found.files, *((found.set_aside,) if found.set_aside else ())):
+            for volume in (*found.volumes, *found.files):
                 with suppress(NotFound):
                     self.client.volumes.get(volume).remove()
 

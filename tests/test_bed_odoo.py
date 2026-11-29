@@ -4,13 +4,16 @@ import subprocess
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from typing import Any
 
 import pytest
+import requests
 
-from launchplane.odoo import FILES_PATH, USER
+from launchplane.odoo import FILES_PATH, SERVER, USER
 from launchplane.product import Product
 from tests.bed import (
+    SCRATCH_ADDRESS,
     ask,
     ask_and_wait,
     hold,
@@ -18,7 +21,6 @@ from tests.bed import (
     launchplane_held,
     let_go,
     needs_test_bed,
-    on_control,
     on_scratch,
     remove_product_copies,
     request_ended,
@@ -31,12 +33,11 @@ from tests.bed_odoo import (
     data_set_of,
     describe,
     pull_builds,
-    retire_with_its_data,
     seed,
     serve_recorded_git_host,
     stop_recorded_git_host,
 )
-from tests.odoo_product import ATTACHMENT_SHA256, first_start_product
+from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, ATTACHMENT_SHA256, first_start_product
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 
 pytestmark = needs_test_bed
@@ -181,48 +182,73 @@ def test_a_missing_attachment_file_fails_the_check_of_the_next_build_and_the_lan
     assert (with_the_file_back["outcome"], with_the_file_back["build"]) == ("switched", build_of(LATER_RUN))
 
 
-SITE, ODOO, FAILING = "step78-website", "step78-odoo", "step78-refused"
-
-
 @pytest.fixture
-def described_first_starts() -> Iterator[None]:
+def odoo() -> Iterator[str]:
+    product = f"step78-{uuid.uuid4().hex[:16]}"
     serve_recorded_git_host()
     try:
-        for product in (SITE, ODOO, FAILING):
-            retire_with_its_data(product, LANE)
-        describe(SITE, Product())
-        for product in (ODOO, FAILING):
-            describe(product, first_start_product())
+        describe(product, first_start_product())
         with launchplane_held():
-            yield
+            yield product
     finally:
-        for product in (SITE, ODOO, FAILING):
-            retire_with_its_data(product, LANE)
-            on_control(f"rm -f /var/lib/launchplane/products/{product}.json")
         stop_recorded_git_host()
 
 
-@pytest.mark.usefixtures("described_first_starts")
-def test_first_start_from_descriptions() -> None:
-    print(f"Website at testing.{SITE}.test and Odoo at testing.{ODOO}.test/web/login", flush=True)  # noqa: T201
-    assert ask_and_wait(f"/lanes/{SITE}/testing/move", {"build": "nginx:1.30.6-alpine"})[0] == 200
-    page = on_scratch(f"curl -fsS -H 'Host: testing.{SITE}.test' http://127.0.0.1/")
+class LoginForm(HTMLParser):
+    csrf = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        fields = dict(attrs)
+        if tag == "input" and fields.get("name") == "csrf_token":
+            self.csrf = fields.get("value") or ""
+
+
+def visit_attachment(product: str, container: str) -> bytes:
+    lookup = f"""attachment = env["ir.attachment"].search([("name", "=", {ATTACHMENT!r})])
+print(attachment.id, attachment._get_raw_access_token())
+"""
+    result = on_scratch(f"docker exec -i {container} {SERVER} shell --no-http --log-level=error", given=lookup)
+    record, authorization = result.strip().splitlines()[-1].split()
+    # Send the file authorization in the form body so it stays out of URLs and access logs.
+    with requests.Session() as visitor:
+        visitor.trust_env = False
+        visitor.headers["Host"] = f"{LANE}.{product}.test"
+        address = f"http://{SCRATCH_ADDRESS}"
+        login = visitor.get(f"{address}/web/login", timeout=30)
+        login.raise_for_status()
+        assert "password" in login.text
+        form = LoginForm()
+        form.feed(login.text)
+        assert form.csrf
+        file = visitor.post(
+            f"{address}/web/content/{int(record)}",
+            data={"csrf_token": form.csrf, "access_token": authorization},
+            allow_redirects=False,
+            timeout=30,
+        )
+        assert file.status_code == 200
+        return file.content
+
+
+def test_first_start_from_descriptions(odoo: str) -> None:
+    site, failing = f"{odoo}-website", f"{odoo}-refused"
+    describe(site, Product())
+    describe(failing, first_start_product())
+    print(f"New watch: website at testing.{site}.test and Odoo at testing.{odoo}.test/web/login", flush=True)  # noqa: T201
+    assert ask_and_wait(f"/lanes/{site}/testing/move", {"build": "nginx:1.30.6-alpine"})[0] == 200
+    page = on_scratch(f"curl -fsS -H 'Host: testing.{site}.test' http://127.0.0.1/")
     assert "Welcome to nginx!" in page
     print("Website serves its welcome page.", flush=True)  # noqa: T201
-    move = f"/lanes/{ODOO}/testing/move?wait=230"
+    move = f"/lanes/{odoo}/testing/move?wait=230"
     headers = {"Idempotency-Key": str(uuid.uuid4())}
     status, moved = ask(move, {"run": RUN}, 240, headers)
     assert status == 200 and moved.get("outcome") == "switched", moved
     container = moved["container_receiving_visitors"]
-    login_page = on_scratch(f"curl -fsS -H 'Host: testing.{ODOO}.test' http://127.0.0.1/web/login")
-    assert "password" in login_page
+    downloaded = visit_attachment(odoo, container)
+    assert downloaded == ATTACHMENT_BYTES
     with pytest.raises(SystemExit, match="Access Denied"):
-        SignedIn(ODOO, LANE)
-    database = f"{ODOO}-{LANE}-database-{moved['data_set']}"
-    path = on_scratch(f'docker exec {database} psql -U postgres -d app -Atc "{STORED_FILE}"').strip()
-    digest = on_scratch(f"docker exec {container} sha256sum {FILES_PATH}/filestore/app/{path}").split()[0]
-    assert digest == ATTACHMENT_SHA256
-    print(f"Odoo serves its login page, refuses admin/admin, and its attachment reads back as {digest}.", flush=True)  # noqa: T201
+        SignedIn(odoo, LANE)
+    print(f"Odoo served {ATTACHMENT} through testing.{odoo}.test: {downloaded.decode().strip()}. Factory login refused.", flush=True)  # noqa: T201
     assert ask(move, {"run": RUN}, 240, headers) == (200, moved)
     _, again = ask(move, {"run": RUN}, 240)
     assert (again["outcome"], again["data_set"], again["container_receiving_visitors"], again["did"]) == (
@@ -233,32 +259,31 @@ def test_first_start_from_descriptions() -> None:
     )
     print(f"Both repeat asks kept {container} on {moved['data_set']}.", flush=True)  # noqa: T201
     hold("first-start-refuse")
-    status, refused = ask(f"/lanes/{FAILING}/testing/move?wait=230", {"run": RUN}, 240)
+    status, refused = ask(f"/lanes/{failing}/testing/move?wait=230", {"run": RUN}, 240)
     assert status == 503 and "The bed refused the final transaction." in refused["error"], refused
-    assert on_scratch(f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Host: testing.{FAILING}.test' http://127.0.0.1/") == "404"
-    assert all(part["product"] != FAILING for part in ask("/running")[1]["instances"])
+    assert on_scratch(f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Host: testing.{failing}.test' http://127.0.0.1/") == "404"
+    assert all(part["product"] != failing for part in ask("/running")[1]["instances"])
     print("Forced initializer refusal left its data set aside and its address returned 404.", flush=True)  # noqa: T201
 
 
-def first_start_pairs() -> list[dict[str, Any]]:
-    return [pair for pair in ask("/running")[1]["data_sets"] if pair["product"] == ODOO]
+def first_start_pairs(odoo: str) -> list[dict[str, Any]]:
+    return [pair for pair in ask("/running")[1]["data_sets"] if pair["product"] == odoo]
 
 
-def query_pair(pair: str, sql: str) -> str:
-    database = f"{ODOO}-{LANE}-database-{pair}"
+def query_pair(odoo: str, pair: str, sql: str) -> str:
+    database = f"{odoo}-{LANE}-database-{pair}"
     return on_scratch(f"docker exec {database} psql -XAt -v ON_ERROR_STOP=1 -U postgres -d app -c {shlex.quote(sql)}").strip()
 
 
-@pytest.mark.usefixtures("described_first_starts")
 @pytest.mark.parametrize(
     ("when", "interruption"),
     [("before", "launchplane"), ("before", "docker"), ("after", "launchplane"), ("before", "cancel"), ("after", "cancel")],
 )
-def test_first_start_recovers_from_the_committed_row(when: str, interruption: str) -> None:
+def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, interruption: str) -> None:
     hold(f"first-start-{when}")
-    status, requested = ask(f"/lanes/{ODOO}/testing/move", {"run": RUN})
+    status, requested = ask(f"/lanes/{odoo}/testing/move", {"run": RUN})
     assert status == 202
-    select_writer = f"docker ps -q --filter label=launchplane.product={ODOO} --filter label=launchplane.part=initializer"
+    select_writer = f"docker ps -q --filter label=launchplane.product={odoo} --filter label=launchplane.part=initializer"
 
     def at_commit() -> bool:
         return (
@@ -270,9 +295,9 @@ def test_first_start_recovers_from_the_committed_row(when: str, interruption: st
         )
 
     wait_for(at_commit, 160)
-    [old] = first_start_pairs()
+    [old] = first_start_pairs(odoo)
     pair = old["data_set"]
-    modules = query_pair(pair, "select count(*) from ir_module_module where state = 'installed'")
+    modules = query_pair(odoo, pair, "select count(*) from ir_module_module where state = 'installed'")
     assert int(modules) > 0
     if interruption == "launchplane":
         kill_held_launchplane()
@@ -283,28 +308,28 @@ def test_first_start_recovers_from_the_committed_row(when: str, interruption: st
     ended = request_ended(requested["id"])
     if interruption == "cancel":
         assert ended["stands"] == "cancelled"
-        [left] = first_start_pairs()
+        [left] = first_start_pairs(odoo)
         assert left["data_set"] == pair and bool(left["set_aside"]) == (when == "before")
-        assert not any(each["product"] == ODOO for each in ask("/running")[1]["instances"])
+        assert not any(each["product"] == odoo for each in ask("/running")[1]["instances"])
         assert (
             query_pair(
-                pair, "select count(*) from pg_roles where rolcanlogin and pg_has_role(oid, 'app', 'member') and not rolsuper"
+                odoo, pair, "select count(*) from pg_roles where rolcanlogin and pg_has_role(oid, 'app', 'member') and not rolsuper"
             )
             == "0"
         )
-        status, moved = ask_and_wait(f"/lanes/{ODOO}/testing/move", {"run": RUN}, 240)
+        status, moved = ask_and_wait(f"/lanes/{odoo}/testing/move", {"run": RUN}, 240)
         assert status == 200, moved
     else:
         assert ended["stands"] == "done", ended["error"]
         moved = ended["answer"]
-    pairs = first_start_pairs()
+    pairs = first_start_pairs(odoo)
     [active] = [each for each in pairs if each["data_set"] == moved["data_set"]]
     assert not active["set_aside"]
     if when == "before":
         [kept] = [each for each in pairs if each["set_aside"]]
         assert kept["data_set"] == pair != active["data_set"]
         assert (kept["volumes"], kept["files"]) == (old["volumes"], old["files"])
-        assert query_pair(pair, "select count(*) from ir_module_module where state = 'installed'") == modules
+        assert query_pair(odoo, pair, "select count(*) from ir_module_module where state = 'installed'") == modules
     else:
         assert [active["data_set"]] == [each["data_set"] for each in pairs] == [pair]
     point = "fail.logins.read_logins"
@@ -316,57 +341,55 @@ def test_first_start_recovers_from_the_committed_row(when: str, interruption: st
         if when == "before":
             [old_pair] = [each for each in running["data_sets"] if each["data_set"] == pair]
             assert "why" in old_pair["databases"][0]["unheld_logins"]
-        [card] = [each for each in running["cards"] if each["title"] == f"{ODOO} · testing"]
+        [card] = [each for each in running["cards"] if each["title"] == f"{odoo} · testing"]
         assert [pill["text"] for pill in card["pills"]] == ["good"]
     finally:
         let_go(point)
     print(f"{interruption} {when} commit. Started on {pair}, serving from {active['data_set']}.", flush=True)  # noqa: T201
 
 
-@pytest.mark.usefixtures("described_first_starts")
 @pytest.mark.parametrize("planted", ["row-and-file", "files-only", "another-database", "empty-schema"])
-def test_first_start_preserves_existing_contents(planted: str) -> None:
+def test_first_start_preserves_existing_contents(odoo: str, planted: str) -> None:
     point = "before.host.initialize"
     hold(point)
-    status, request = ask(f"/lanes/{ODOO}/testing/move", {"run": RUN})
+    status, request = ask(f"/lanes/{odoo}/testing/move", {"run": RUN})
     assert status == 202
     wait_until_stopped_at(point)
-    [found] = first_start_pairs()
+    [found] = first_start_pairs(odoo)
     pair = found["data_set"]
     [volume] = found["files"]
     mount = f"docker run --rm --network none -v {volume}:/files --entrypoint sh postgres:18-alpine -c "
     if planted in ("row-and-file", "files-only"):
         on_scratch(mount + "'echo kept > /files/planted'")
     if planted == "another-database":
-        query_pair(pair, "create database imported")
+        query_pair(odoo, pair, "create database imported")
     if planted == "empty-schema":
-        query_pair(pair, "create schema imported")
+        query_pair(odoo, pair, "create schema imported")
     if planted == "row-and-file":
-        query_pair(pair, "create schema planted; create table planted.note as select 'kept'::text as value")
+        query_pair(odoo, pair, "create schema planted; create table planted.note as select 'kept'::text as value")
     let_go(point)
     ended = request_ended(request["id"])
     assert ended["stands"] == "failed" and "set aside" in ended["error"]
-    [kept] = first_start_pairs()
+    [kept] = first_start_pairs(odoo)
     assert kept["set_aside"] and kept["data_set"] == pair
     if planted in ("row-and-file", "files-only"):
         assert on_scratch(mount + "'cat /files/planted'").strip() == "kept"
     if planted == "another-database":
-        assert query_pair(pair, "select datname from pg_database where datname = 'imported'") == "imported"
+        assert query_pair(odoo, pair, "select datname from pg_database where datname = 'imported'") == "imported"
     if planted == "empty-schema":
-        assert query_pair(pair, "select nspname from pg_namespace where nspname = 'imported'") == "imported"
+        assert query_pair(odoo, pair, "select nspname from pg_namespace where nspname = 'imported'") == "imported"
     if planted == "row-and-file":
-        assert query_pair(pair, "select value from planted.note") == "kept"
-    assert query_pair(pair, "select to_regclass('ir_module_module') is null") == "t"
+        assert query_pair(odoo, pair, "select value from planted.note") == "kept"
+    assert query_pair(odoo, pair, "select to_regclass('ir_module_module') is null") == "t"
 
 
-@pytest.mark.usefixtures("described_first_starts")
-def test_first_start_fresh_ask_finishes_the_pair_after_docker_refuses_a_volume() -> None:
+def test_first_start_fresh_ask_finishes_the_pair_after_docker_refuses_a_volume(odoo: str) -> None:
     point = "refuse.host.create_data_set_volume"
     hold(point)
-    move = f"/lanes/{ODOO}/testing/move"
+    move = f"/lanes/{odoo}/testing/move"
     status, refused = ask_and_wait(move, {"run": RUN})
     assert status == 503 and "refused" in refused["error"], refused
-    [original] = first_start_pairs()
+    [original] = first_start_pairs(odoo)
     assert not original["volumes"] and not original["databases"]
     let_go(point)
     status, served = ask_and_wait(move, {"run": RUN}, 240)
@@ -374,30 +397,28 @@ def test_first_start_fresh_ask_finishes_the_pair_after_docker_refuses_a_volume()
     assert served["data_set"] == original["data_set"]
 
 
-@pytest.mark.usefixtures("described_first_starts")
-def test_first_start_cancel_before_postgres_shows_the_set_aside_pair() -> None:
+def test_first_start_cancel_before_postgres_shows_the_set_aside_pair(odoo: str) -> None:
     point = "before.host.create_data_set_volume"
     hold(point)
-    status, asked = ask(f"/lanes/{ODOO}/testing/move", {"run": RUN})
+    status, asked = ask(f"/lanes/{odoo}/testing/move", {"run": RUN})
     assert status == 202
     wait_until_stopped_at(point)
     assert ask(f"/requests/{asked['id']}/cancel", {})[0] == 202
     let_go(point)
     assert request_ended(asked["id"])["stands"] == "cancelled"
-    [pair] = first_start_pairs()
+    [pair] = first_start_pairs(odoo)
     assert not pair["databases"] and pair["set_aside"]
-    [card] = [each for each in ask("/running")[1]["cards"] if each["title"] == f"{ODOO} · testing"]
+    [card] = [each for each in ask("/running")[1]["cards"] if each["title"] == f"{odoo} · testing"]
     [row] = [each for each in card["rows"] if each["name"] == "Data set"]
     assert [pill["text"] for pill in row["pills"]] == ["set aside"]
 
 
-@pytest.mark.usefixtures("described_first_starts")
 @pytest.mark.parametrize("checkpoint", ["postgres", "rules"])
-def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(checkpoint: str) -> None:
+def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: str, checkpoint: str) -> None:
     hold(f"first-start-{checkpoint}")
-    status, asked = ask(f"/lanes/{ODOO}/testing/move", {"run": RUN})
+    status, asked = ask(f"/lanes/{odoo}/testing/move", {"run": RUN})
     assert status == 202
-    select_database = f"docker ps -q --filter label=launchplane.product={ODOO} --filter label=launchplane.part=database"
+    select_database = f"docker ps -q --filter label=launchplane.product={odoo} --filter label=launchplane.part=database"
 
     def setup_paused() -> bool:
         probe = 'test -s "$PGDATA/PG_VERSION" && test -e /tmp/held-setup'
@@ -409,7 +430,7 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(checkpoi
         )
 
     wait_for(setup_paused, 60)
-    [original] = first_start_pairs()
+    [original] = first_start_pairs(odoo)
     [server] = original["databases"]
     check_app = "select datname from pg_database where datname = 'app'"
     read_app = f"docker exec {server['container']} psql -XAt -U postgres -d postgres -c {shlex.quote(check_app)}"
@@ -417,36 +438,35 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(checkpoi
     on_scratch("systemctl restart docker")
     ended = request_ended(asked["id"])
     assert ended["stands"] == "done", ended["error"]
-    [kept] = [pair for pair in first_start_pairs() if pair["set_aside"]]
+    [kept] = [pair for pair in first_start_pairs(odoo) if pair["set_aside"]]
     assert kept["data_set"] == original["data_set"] != ended["answer"]["data_set"]
     assert kept["volumes"] == original["volumes"] and kept["files"] == original["files"]
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
 
 
-@pytest.mark.usefixtures("described_first_starts")
 @pytest.mark.parametrize("ending", ["cancel", "retire"])
-def test_first_start_keeps_the_partial_pair_out_of_later_moves(ending: str) -> None:
-    move = f"/lanes/{ODOO}/testing/move"
+def test_first_start_keeps_the_partial_pair_out_of_later_moves(odoo: str, ending: str) -> None:
+    move = f"/lanes/{odoo}/testing/move"
     refusal = "refuse.host.create_data_set_volume" if ending == "cancel" else "refuse.host.create_database"
     hold(refusal)
     assert ask_and_wait(move, {"run": RUN})[0] == 503
     let_go(refusal)
-    [original] = first_start_pairs()
+    [original] = first_start_pairs(odoo)
     if ending == "cancel":
         point = "after.host.create_data_set_volume"
         hold(point)
         status, retry = ask(move, {"run": RUN})
         assert status == 202
         wait_until_stopped_at(point)
-        [partial] = first_start_pairs()
+        [partial] = first_start_pairs(odoo)
         assert partial["data_set"] == original["data_set"] and partial["volumes"] and not partial["initializer"]
         assert ask(f"/requests/{retry['id']}/cancel", {})[0] == 202
         let_go(point)
         assert request_ended(retry["id"])["stands"] == "cancelled"
     else:
         assert original["volumes"] and original["files"] and not original["databases"]
-        assert retire(ODOO, LANE)[0] == 200
-    [kept] = first_start_pairs()
+        assert retire(odoo, LANE)[0] == 200
+    [kept] = first_start_pairs(odoo)
     assert kept["data_set"] == original["data_set"] and kept["set_aside"]
     status, served = ask_and_wait(move, {"run": RUN}, 240)
     assert status == 200 and served["outcome"] == "switched", served

@@ -580,6 +580,9 @@ def decide_retire(
         return unread
     if is_turned_back(cancel):
         return retire_step_back(judged, delete_data_set)
+    named = judged.lane.data_set(delete_data_set)
+    if named and named.first_start_state() is FirstStartState.SET_ASIDE:
+        return Stop(f"The data set {named.data_set} is set aside and kept. This request leaves the lane in place.")
     return retire_step(judged, None if cancel else delete_data_set, done)
 
 

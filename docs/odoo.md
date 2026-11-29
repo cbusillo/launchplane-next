@@ -44,7 +44,7 @@ If volume creation stops before initialization, a fresh move finishes the pair a
 
 After an interruption, Launchplane stops the initializer, waits for its database sessions to end, and reads the completion row. A committed pair continues to web and checks. An uncommitted pair is **set aside**, with its database and files kept intact. A cancellation leaves the route alone. The status page names each set-aside pair, and a later move skips it. Docker labels stay with the original objects, so a separately labelled volume on the same host marks the pair as set aside.
 
-To discard a damaged pair deliberately, retire the lane with `{"delete_data_set":"<pair shown on the status page>"}` and then move the lane again. Retiring with data kept sets aside an unfinished first-start pair. A committed pair stays available for ordinary checks on reuse. [Retiring a lane](retiring-a-lane.md)
+A set-aside pair stays on the host, including when the lane serves from a fresh pair. Its deletion belongs with backups. [Retiring a lane](retiring-a-lane.md) stops the site. Retiring with data kept preserves an unfinished pair and leaves a committed pair available for ordinary checks on reuse.
 
 ## A build is a publishing run
 

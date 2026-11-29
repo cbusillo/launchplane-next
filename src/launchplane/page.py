@@ -19,7 +19,6 @@ from launchplane.instance import (
     Verdict,
 )
 from launchplane.judge import Condition, Finding, Judgement, Kind, Shown, Standing, WebAddressJudged, Work
-from launchplane.plan import lane_data_set
 from launchplane.record import ENDED, Event, Kept, Request, Stands, how_cancel_won, how_cancelled, how_replaced
 from launchplane.steps import Outcome
 from launchplane.updating import why_kept
@@ -341,8 +340,8 @@ def lane_card(entry: WebAddressJudged, status: Status) -> Card:
         return [part for part in parts if entry.product is not None and (part.product, part.lane) == (entry.product, entry.lane)]
 
     def data_pills(found: DataSet, database: DataSetDatabase | None = None) -> list[Pill]:
-        state = found.first_start_state(selected=found.data_set == selected)
-        if state in (FirstStartState.SET_ASIDE, FirstStartState.IN_USE):
+        state = found.first_start_state()
+        if state is FirstStartState.SET_ASIDE:
             return [Pill(text=str(state), tone=Standing.ON_PURPOSE)]
         if isinstance(state, Unread):
             return [Pill(text=str(state), tone=Standing.UNREAD)]
@@ -359,7 +358,6 @@ def lane_card(entry: WebAddressJudged, status: Status) -> Card:
 
     on_host, active = status.reading.parts, entry.sends_to_container
     judged = next((each for each in status.lanes if (each.lane.product, each.lane.lane) == (entry.product, entry.lane)), None)
-    selected = lane_data_set(judged.lane, "") if judged and judged.work is Work.MOVE else None
     instances = sorted(of_lane(on_host.instances), key=lambda each: (each.container != active, each.container))
     data_sets = of_lane(on_host.data_sets)
     receiving = [Pill(text="active", tone=Standing.GOOD)]
