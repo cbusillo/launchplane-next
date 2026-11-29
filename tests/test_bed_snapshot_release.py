@@ -5,8 +5,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
-from tests.bed import ask, ask_and_wait, needs_test_bed, on_scratch, request_ended
+from tests.bed import LAUNCHPLANE_URL, ask, ask_and_wait, needs_test_bed, on_scratch
 from tests.bed_odoo import LEAD_FILE, UPDATING, SignedIn, describe, pull_builds, read_lane, seed, serve_recorded_git_host
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.test_bed_tk_update import PSQL, back_soon_seconds
@@ -19,9 +20,9 @@ MOVE = f"/lanes/{PRODUCT}/{LANE}/move"
 
 def timed_release() -> tuple[float, dict[str, Any]]:
     def release() -> dict[str, Any]:
-        status, queued = ask(MOVE, {"run": LATER_RUN})
-        assert status == 202, queued
-        return request_ended(queued["id"])
+        response = requests.post(f"{LAUNCHPLANE_URL}{MOVE}", params={"wait": 110}, json={"run": LATER_RUN}, timeout=120)
+        assert response.status_code in (200, 422), response.text
+        return ask(response.headers["Location"])[1]
 
     seconds, request = back_soon_seconds("/web/login", release, ADDRESS)
     [card] = [card for card in ask("/running")[1]["cards"] if card["title"] == f"{PRODUCT} · {LANE}"]
