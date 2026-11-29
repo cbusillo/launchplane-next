@@ -401,6 +401,27 @@ def test_an_instance_must_answer_steadily_so_one_answer_between_failures_does_no
     assert next(host.answers, None) is None
 
 
+def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ProxyHost({}, answers=[True, True, True])
+    http_checked = threading.Event()
+    kind_started = threading.Event()
+    run = host.run_in
+
+    def answer(container: str, command: list[str]) -> CommandResult:
+        if container != PROXY_NAME:
+            kind_started.set()
+            assert http_checked.wait(5)
+            return CommandResult(1, "attachment mismatch")
+        assert kind_started.wait(5)
+        http_checked.set()
+        return run(container, command)
+
+    monkeypatch.setattr(host, "run_in", answer)
+    with pytest.raises(CheckFailed, match="attachment mismatch"):
+        ticking(host, steady_seconds=2, check_deadline_seconds=5).check_instance("candidate", "/", ["verify"], updated_copy=True)
+    assert next(host.answers, None) is None
+
+
 def test_an_instance_that_never_answers_fails_its_check_with_the_proxys_error() -> None:
     host = ProxyHost({}, answers=[False] * 10)
     with pytest.raises(CheckFailed, match="Connection refused"):
