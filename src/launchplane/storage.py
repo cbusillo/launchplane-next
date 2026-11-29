@@ -106,10 +106,10 @@ class Storage:
         return item.origin == self.name(found.copy_of) + snapshot or item.name + snapshot in inventory
 
     def volume_options(self, product: str, lane: str, data_set: str, part: str, *, fresh: bool) -> dict[str, str]:
-        inventory = self.inventory()
         name = self.name(data_set)
         path = self.directory(data_set) / part
         if fresh:
+            inventory = self.inventory()
             if name not in inventory:
                 self.run("zfs", "create", "-o", f"{OWNER}={product}/{lane}", "-o", f"mountpoint={path.parent}", name)
                 inventory = self.inventory()
@@ -142,7 +142,8 @@ class Storage:
                 snapshot,
                 destination,
             )
-            inventory = self.inventory()
+            # The planner reads the mounted clone and its origin before starting anything on it.
+            return
         clone = inventory.get(destination)
         if (
             clone is None

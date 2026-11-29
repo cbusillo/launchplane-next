@@ -3,6 +3,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from importlib.resources import files
@@ -271,22 +272,26 @@ class TraefikProxy:
         return None if result.succeeded else result.output
 
     def check_instance(self, container: str, health_path: str, command: Sequence[str] = ()) -> None:
-        started = self.clock()
-        answering_since: float | None = None
-        while True:
-            result = self.request_instance(container, health_path)
-            now = self.clock()
-            if not result.succeeded:
-                answering_since = None
-                if now - started >= self.check_deadline_seconds:
-                    raise CheckFailed(
-                        f"{instance_url(container)}{health_path} did not answer the proxy with success "
-                        f"within {self.check_deadline_seconds:g} s: {result.output}"
-                    )
-            elif answering_since is None:
-                answering_since = now
-            elif now - answering_since >= self.steady_seconds:
-                break
-            self.sleep(POLL_SECONDS)
-        if command and not (ran := self.host.run_in(container, [*command])).succeeded:
-            raise CheckFailed(f"{container} answers the proxy, and the check of its kind, run in it, failed: {ran.output}")
+        with ThreadPoolExecutor(max_workers=1) as checks:
+            kind = None
+            started = self.clock()
+            answering_since: float | None = None
+            while True:
+                result = self.request_instance(container, health_path)
+                now = self.clock()
+                if not result.succeeded:
+                    answering_since = None
+                    if now - started >= self.check_deadline_seconds:
+                        raise CheckFailed(
+                            f"{instance_url(container)}{health_path} did not answer the proxy with success "
+                            f"within {self.check_deadline_seconds:g} s: {result.output}"
+                        )
+                elif answering_since is None:
+                    answering_since = now
+                    if command and kind is None:
+                        kind = checks.submit(self.host.run_in, container, list(command))
+                elif now - answering_since >= self.steady_seconds:
+                    break
+                self.sleep(POLL_SECONDS)
+            if kind is not None and not (ran := kind.result()).succeeded:
+                raise CheckFailed(f"{container} answers the proxy, and the check of its kind, run in it, failed: {ran.output}")

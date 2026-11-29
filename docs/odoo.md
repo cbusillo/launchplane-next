@@ -90,7 +90,7 @@ Defined once for the kind, in `src/launchplane/odoo.py`. The product declares on
 
 ## The check
 
-A candidate must answer `health_path` with success for 3 s, as any instance. Then Launchplane runs Odoo's own shell once inside it. The shell loads the registry for the lane's database as the server does, and the check fails unless:
+A candidate must answer `health_path` with success for 3 s, as any instance. Once HTTP first answers, Launchplane runs Odoo's own shell inside the candidate while the proxy continues checking HTTP. Both must pass. The shell loads the registry for the lane's database as the server does, and the check fails unless:
 
 - every declared module is installed
 - the declared attachment is there exactly once, and its bytes, read through Odoo from the files volume, have the declared SHA-256
