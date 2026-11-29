@@ -602,6 +602,9 @@ class PretendProxy:
         return self.gate.switch(web_address, generation, attempt, candidate)
 
     def check_instance(self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False) -> None:
+        if updated_copy:
+            pair = self.host.instances[container].data_set
+            assert pair is not None and self.host.data_sets[pair].copy_of is not None
         self.host.record(f"check {container}{health_path}")
         self.while_checking(container)
         if container in self.failing:
