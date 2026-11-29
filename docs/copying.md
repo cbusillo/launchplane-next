@@ -48,7 +48,21 @@ A standalone or refused copy can stay until the lane next switches. A release le
 
 ## Measured
 
-The November measurements below describe the file copier and the hand-driven storage trial.
+### Snapshot release through the API
+
+On November 28, the normal release API on bed 3 updated an Odoo lane with 843,024 invented files totaling 110,455,322,171 bytes, in addition to its seeded attachments and a PostgreSQL directory of about 1.27 GB. The pool held the database and files together. A failing trial broke the declared attachment on the candidate during its update. The observer timed the first visitor 503 to the first 200 at `/web/login`. After recovery it read the original lead and attachment through the site. After a successful switch it read the updated lead on the new build.
+
+| Trial | New build serving | Original serving after candidate check failed |
+| --- | ---: | ---: |
+| With other bed tests running | 31.20 s | 44.27 s |
+| With concurrent storage and database reads, other bed tests running | 34.11 s | 52.48 s |
+| Same release code, other bed tests finished, one waiting API call | 32.03 s | 46.35 s |
+
+All three successful releases exceeded the 30-second target. In the last one, 9.30 s elapsed from starting the update process to asking it to stop, and 13.80 s from starting the candidate web process to recording its completed check. The request card identified the attachment failure and the successful switch in the two trials.
+
+### Earlier measurements
+
+The following measurements describe the file copier and the hand-driven storage trial.
 
 On November 24, on the scratch host, with TK's build `sha256:0e2ad09f…` seeded as in [an Odoo product](odoo.md#measured) and one lead with an attachment added:
 
