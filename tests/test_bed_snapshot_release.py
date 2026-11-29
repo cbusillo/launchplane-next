@@ -6,14 +6,13 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import pytest
 
 from launchplane.instance import BACK_SOON
 from launchplane.proxy import PROXY, VOLUME_FOLDER, instance_url, route_file_of
 from launchplane.storage import Storage
-from tests.bed import ask, ask_and_wait, needs_test_bed, on_scratch, wait_for
+from tests.bed import ask, ask_and_wait, needs_test_bed, on_scratch, request_ended, wait_for
 from tests.bed_odoo import LEAD_FILE, UPDATING, SignedIn, describe, pull_builds, read_lane, seed, serve_recorded_git_host
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.test_bed_tk_update import PSQL
@@ -49,8 +48,7 @@ def damage_clone(source: str, generation: str, attachment: str) -> None:
 
 
 def timed_release(route: str, source: str, attachment: str = "") -> tuple[float, dict[str, Any]]:
-    key = {"Idempotency-Key": str(uuid4())}
-    status, queued = ask(MOVE, {"run": LATER_RUN}, headers=key)
+    status, queued = ask(MOVE, {"run": LATER_RUN})
     assert status == 202, queued
     generation = queued["generation"]
     script = Path(__file__).with_name("observe_release.py").read_text()
@@ -60,15 +58,12 @@ def timed_release(route: str, source: str, attachment: str = "") -> tuple[float,
         )
         if attachment:
             damage_clone(source, generation, attachment)
-        status, result = ask(f"{MOVE}?wait=110", {"run": LATER_RUN}, timeout=120, headers=key)
-        assert status in (200, 422), result
         seconds, target = json.loads(sample.result())
-        assert target == instance_url(result["container_receiving_visitors"])
-    request = ask(f"/requests/{queued['id']}")[1]
-    assert request["generation"] == generation and request["answer"] == result
+    request = request_ended(queued["id"])
+    result = request["answer"]
+    assert request["generation"] == generation and target == instance_url(result["container_receiving_visitors"])
     [card] = [card for card in ask("/running")[1]["cards"] if card["title"] == f"{PRODUCT} · {LANE}"]
     [note] = [row["note"] for row in card["rows"] if row["name"] == f"Request {request['id']}"]
-    result = request["answer"]
     print(f"First visitor 503 to first 200: {seconds:.2f} s. {result['outcome']}. {note}", flush=True)  # noqa: T201
     assert note and all(pill["text"] != "in maintenance" for pill in card["pills"])
     return seconds, result

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from launchplane import maintenance, plan, steps
@@ -15,6 +16,7 @@ class Copying:
     generation: str
     fresh: str
     done: tuple[steps.Event, ...]
+    inspect: Callable[[DataSet], DataSet] = lambda found: found
 
     @property
     def lane(self) -> LaneReading:
@@ -27,7 +29,7 @@ class Copying:
     @property
     def is_whole(self) -> bool:
         copy = self.copy
-        return copy is not None and copy.is_whole_copy
+        return copy is not None and self.inspect(copy).is_whole_copy
 
     @property
     def given_up(self) -> str | None:
@@ -58,6 +60,7 @@ def begin_step(copying: Copying) -> steps.Action | Stop:
             plan.sentences(found) or f"it has {len(lane.instances)} instances, and must have one, receiving visitors, on a data set"
         )
         return Stop(f"{lane.lane} of {lane.product} is not as it must be to be copied: {why}. {plan.changes_so_far(copying.done)}")
+    source = copying.inspect(source)
     if source.storage_error:
         return Stop(f"Storage could not be read before copying {source.data_set}: {source.storage_error}")
     if not source.storage_ready:
@@ -82,6 +85,7 @@ def copy_step(copying: Copying) -> steps.Action:
     found = [each for each in copying.judged.findings if each.kind not in LOGIN_KINDS and each.subject not in apart]
     if found:
         return GiveUp(f"The lane is not stopped as it must be for its data to be copied: {plan.sentences(found)}.")
+    source = copying.inspect(source)
     if source.storage_error or copy.storage_error:
         return GiveUp(f"Storage could not verify the copy of {source.data_set}: {source.storage_error or copy.storage_error}")
     if any(isinstance(step, CloneDataSet) for step in copying.done):

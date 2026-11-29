@@ -1,9 +1,11 @@
 import pytest
 
+from launchplane import zfs_clone
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import DataSet
 from launchplane.steps import CloneDataSet
-from launchplane.storage import BIRTH, DATA, OWNER, Storage
+from launchplane.storage import DATA, Storage
+from launchplane.zfs_clone import BIRTH, OWNER
 from tests.pretend_host import GENERATION
 
 
@@ -13,6 +15,12 @@ class Scratch:
         self.changed: list[str] = []
 
     def run(self, program: str, verb: str, *args: str) -> str:
+        if program == "clone-data":
+            try:
+                zfs_clone.clone(self.run, verb, *args)
+            except ValueError as error:
+                raise ContainerHostRefused(str(error)) from error
+            return ""
         if program == "mkdir":
             return ""
         if verb == "list":

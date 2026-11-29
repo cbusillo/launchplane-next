@@ -64,6 +64,8 @@ type Lane = tuple[str, str]
 class InstanceHost(Protocol):
     def prepare_build(self, target: LaneBuild) -> None: ...
     def read(self, lane: Lane | None = None) -> OnHost: ...
+    def read_for_move(self, lane: Lane) -> OnHost: ...
+    def inspect_data(self, found: DataSet) -> DataSet: ...
     def start_instance(self, to: LaneBuild, name: str, use: DataSetUse | None, generation: str | None, by: Witness, /) -> None: ...
     def start_background_service(
         self, target: LaneBuild, instance: str, use: DataSetUse | None, command: list[str], generation: str | None, by: Witness
@@ -144,6 +146,7 @@ class Scope:
     # The one lane whose containers, volumes and database servers are read, or every lane's.
     lane: Lane | None = None
     web_addresses: bool = False
+    storage: bool = True
 
 
 ROUTES_ONLY = Scope(parts=False)
@@ -316,7 +319,10 @@ class Lanes:
     @observing()
     def read(self, scope: Scope) -> Reading:
         read_at = datetime.now(UTC)
-        on_host = self.host.read(scope.lane) if scope.parts else None
+        if scope.lane and not scope.storage:
+            on_host = self.host.read_for_move(scope.lane)
+        else:
+            on_host = self.host.read(scope.lane) if scope.parts else None
         proxy = self.proxy.read()
         return Reading(read_at, proxy, on_host, self.web_address_failures(proxy, scope) if scope.web_addresses else {})
 
@@ -386,7 +392,7 @@ class Lanes:
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
             nonlocal reserved
             move = self.release(judged, done, *of, fresh=reserved)
-            step = updating.decide(move, cancel)
+            step = updating.decide(move, cancel, self.host.inspect_data)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
                     return literal
@@ -495,7 +501,7 @@ class Lanes:
     def judging(
         self, product: str, lane: str, description: Product | ProductError, work: Work, turned_back: Work | None = None
     ) -> tuple[Callable[[], LaneReading], Callable[[LaneReading, bool], Judgement]]:
-        scope = Scope(lane=(product, lane), web_addresses=work is Work.MOVE)
+        scope = Scope(lane=(product, lane), web_addresses=work is Work.MOVE, storage=work is not Work.MOVE)
         return (
             lambda: self.read(scope).lane(product, lane),
             lambda read, back: judge(read, description, (turned_back or work) if back else work),

@@ -1,49 +1,39 @@
-import csv
 import os
 import re
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
+from importlib.resources import files
 from pathlib import PurePosixPath
 
 import docker
 from docker.errors import NotFound
 from docker.types import Mount
 
+from launchplane import zfs_clone
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
 from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
+from launchplane.zfs_clone import OWNER, Inventory
 
-OWNER = "launchplane:lane"
-BIRTH = "launchplane:release"
 DATA = PurePosixPath("/srv/launchplane/data")
-
-
-@dataclass(frozen=True)
-class Filesystem:
-    name: str
-    origin: str
-    mounted: str
-    path: str
-    owner: str
-    birth: str
-
-
-type Inventory = dict[str, Filesystem]
 
 
 def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
     reading = args[:2] == ("zfs", "list")
+    command = list(args)
+    if args[0] == "clone-data":
+        command = ["python3", "-c", files("launchplane").joinpath("zfs_clone.py").read_text(), *args[1:]]
     mount = Mount(str(DATA), str(DATA), type="bind", read_only=reading, propagation="rslave" if reading else "rshared")
     with attempting(f"Running {' '.join(args)} on the delegated storage", address):
         helper = client.containers.create(
             "launchplane-storage:1",
-            list(args),
+            command,
             network_mode="none",
             read_only=True,
             cap_drop=["ALL"],
-            cap_add=["SYS_ADMIN"] if args[0] == "zfs" and not reading else [],
+            cap_add=["SYS_ADMIN"] if args[0] in ("zfs", "clone-data") and not reading else [],
             devices=["/dev/zfs:/dev/zfs:rw"],
             mounts=[mount],
         )
@@ -73,13 +63,10 @@ class Storage:
         return cls(root, partial(run_on, client, address))
 
     def inventory(self) -> Inventory:
-        fields = f"name,origin,mounted,mountpoint,{OWNER},{BIRTH}"
-        rows = self.run("zfs", "list", "-H", "-r", "-t", "filesystem,snapshot", "-o", fields, self.root)
         try:
-            entries = [Filesystem(*row) for row in csv.reader(rows.splitlines(), delimiter="\t")]
-        except TypeError as error:
-            raise ContainerHostError("Storage returned an incomplete inventory while reading lane data.") from error
-        return {entry.name: entry for entry in entries}
+            return zfs_clone.inventory(self.run, self.root)
+        except ValueError as error:
+            raise ContainerHostError(str(error)) from error
 
     def name(self, data_set: str) -> str:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", data_set):
@@ -91,7 +78,7 @@ class Storage:
 
     def mounted(self, inventory: Inventory, owner: str, data_set: str) -> bool:
         item = inventory.get(self.name(data_set))
-        return item is not None and item.owner == owner and item.mounted == "yes" and item.path == str(self.directory(data_set))
+        return item is not None and item.mounted_at(owner, str(self.directory(data_set)))
 
     def ready(self, inventory: Inventory, found: DataSet) -> bool:
         if not self.mounted(inventory, f"{found.product}/{found.lane}", found.data_set):
@@ -119,39 +106,18 @@ class Storage:
         return {"type": "none", "o": "bind", "device": str(path)}
 
     def clone(self, copy: CloneDataSet) -> None:
-        inventory = self.inventory()
-        owner = f"{copy.product}/{copy.lane}"
-        source, destination = self.name(copy.source), self.name(copy.destination)
-        if not is_generation(copy.generation) or not self.mounted(inventory, owner, copy.source):
-            raise ContainerHostRefused(f"The source of the copy of {copy.source} cannot be verified.")
-        snapshot = f"{source}@{copy.generation}"
-        if destination not in inventory:
-            if snapshot not in inventory:
-                self.run("zfs", "snapshot", "-o", f"{BIRTH}={copy.generation}", snapshot)
-            elif inventory[snapshot].birth != copy.generation:
-                raise ContainerHostRefused(f"The existing snapshot {snapshot} belongs to another operation.")
-            self.run(
-                "zfs",
-                "clone",
-                "-o",
-                f"{OWNER}={owner}",
-                "-o",
-                f"{BIRTH}={copy.generation}",
-                "-o",
-                f"mountpoint={self.directory(copy.destination)}",
-                snapshot,
-                destination,
-            )
-            # The planner reads the mounted clone and its origin before starting anything on it.
-            return
-        clone = inventory.get(destination)
-        if (
-            clone is None
-            or clone.origin != snapshot
-            or clone.birth != copy.generation
-            or not self.mounted(inventory, owner, copy.destination)
-        ):
-            raise ContainerHostRefused(f"The mount or origin of the copy {copy.destination} does not match {snapshot}.")
+        if not is_generation(copy.generation):
+            raise ContainerHostRefused(f"Invalid generation for the copy of {copy.source}.")
+        self.run(
+            "clone-data",
+            self.root,
+            self.name(copy.source),
+            self.name(copy.destination),
+            f"{copy.product}/{copy.lane}",
+            copy.generation,
+            str(self.directory(copy.source)),
+            str(self.directory(copy.destination)),
+        )
 
     def remove(self, found: DataSet) -> None:
         inventory = self.inventory()

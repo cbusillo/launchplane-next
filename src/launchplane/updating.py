@@ -1,4 +1,5 @@
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
 
 from launchplane import copying, plan, steps
@@ -88,7 +89,19 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
         and not any(isinstance(each, steps.EditRoute) and each.to == BACK_SOON for each in move.done)
     ):
         return GiveUp(NOT_FINISHED)
-    step = candidate_step(move, copy) if copy is not None and of.is_whole else copying.copy_step(of)
+    if copy is None or not any(isinstance(each, steps.CloneDataSet) and each.destination == copy.data_set for each in move.done):
+        return copying.copy_step(of)
+    step = candidate_step(move, copy)
+    # Stops, waits and HTTP checks do not attach or route data. Read storage as each consumer is about to use it.
+    if isinstance(
+        step,
+        steps.CreateDatabase | steps.StartDatabase | steps.Update | steps.StartInstance | steps.Switch,
+    ):
+        verified = of.inspect(copy)
+        if not verified.is_whole_copy:
+            return GiveUp(
+                verified.storage_error or f"The clone {copy.data_set} is not mounted with its expected origin and volumes."
+            )
     return GiveUp(step.reason) if type(step) is Stop else step
 
 
@@ -134,7 +147,7 @@ def not_updated(move: Move, why: str) -> Done[MoveResult]:
 
 # A release of a product that updates its data, to another build than the one serving, is made on a copy taken inside
 # the release's own freeze. Every other move is the ordinary one.
-def decide(move: Move, cancel: steps.Cancel | None = None) -> Decided:
+def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
         return finish_step(move, cancel)
@@ -142,7 +155,7 @@ def decide(move: Move, cancel: steps.Cancel | None = None) -> Decided:
         return plan.decide_move(move, cancel)
     if (step := plan.loading_step(move.judged)) is not None:
         return step
-    of = Copying(move.judged, move.product, move.generation, move.fresh.data_set, move.done)
+    of = Copying(move.judged, move.product, move.generation, move.fresh.data_set, move.done, inspect)
     if route.in_maintenance and route.installed_by.split(" ")[0] == move.generation:
         return frozen_step(move, of, cancel)
     refused = any(isinstance(each, steps.CheckRefused) for each in move.done)

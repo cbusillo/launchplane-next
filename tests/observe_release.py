@@ -50,5 +50,5 @@ def outage(samples: Iterable[Sample], generation: str, maintenance: str) -> tupl
 
 
 if __name__ == "__main__":
-    address, filename, owner, back_soon = sys.argv[1:]
-    print(json.dumps(outage(visits(address, Path(filename)), owner, back_soon)))  # noqa: T201
+    site, filename, owner, back_soon = sys.argv[1:]
+    print(json.dumps(outage(visits(site, Path(filename)), owner, back_soon)))  # noqa: T201

@@ -1,6 +1,6 @@
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 from docker.errors import APIError
@@ -150,6 +150,15 @@ class PretendHost:
         self.networks[network] = quiet
         found = self.instances[container]
         self.instances[container] = found.model_copy(update={"networks": (*found.networks, network)})
+
+    def inspect_data(self, found: DataSet) -> DataSet:
+        return self.data_sets[found.data_set]
+
+    def read_for_move(self, lane: Lane) -> OnHost:
+        host = self.read(lane)
+        return replace(
+            host, data_sets=[found.model_copy(update={"storage_ready": False, "storage_error": None}) for found in host.data_sets]
+        )
 
     def read(self, lane: Lane | None = None) -> OnHost:
         def of_lane[Part: PartOfLane](parts: Iterable[Part]) -> list[Part]:
