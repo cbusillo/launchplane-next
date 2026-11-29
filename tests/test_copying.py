@@ -1,23 +1,21 @@
-import builtins
-import re
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from launchplane.act import Cancelled, Lanes, Stopped, Waiting
-from launchplane.container_host import COPIER_IMAGE, COPY_COMMAND, ContainerHost
+from launchplane.container_host import ContainerHost
 from launchplane.copying import Copying, decide
-from launchplane.data_set import DATA_PATH
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.instance import BACK_SOON, DataSet, InstanceState, Reading, Verdict, VolumeCopy
+from launchplane.instance import BACK_SOON, DataSet, InstanceState, Reading, Verdict
 from launchplane.judge import Condition, Work, judge
 from launchplane.page import cards
 from launchplane.plan import lane_data_set
 from launchplane.product import Database, Product
 from launchplane.proxy import ProxyError
 from launchplane.record import Asked, Record, Stands
-from launchplane.steps import Cancel, CopyOutcome, CopyVolume, GiveUp, StopPart
+from launchplane.steps import CloneDataSet, CopyOutcome, GiveUp, StopPart
+from launchplane.storage import Storage
 from launchplane.telling import Witness
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
@@ -38,7 +36,7 @@ from tests.pretend_host import (
     on_data,
 )
 from tests.recording_docker import as_docker_client
-from tests.test_container_host import DATA_SET_LABELS, container, read
+from tests.test_container_host import container
 from tests.test_worker import CALLER, kept_of
 
 RUNNING, STOPPED = InstanceState.RUNNING, InstanceState.STOPPED
@@ -78,8 +76,7 @@ def test_a_whole_copy_is_made_of_both_stopped_volumes_and_visitors_return_to_the
     result = lanes.copy("site", "testing", GENERATION, first())
     copy = copy_on(proxy)
     made = [f"volume {copy.data_set}", f"files {copy.data_set}"]
-    copied = [f"copy {source} to {to}" for source, to in zip(SOURCE, (*copy.volumes, *copy.files), strict=True)]
-    assert proxy.host.actions == [*made, *frozen(web), *copied, *brought_back(web)]
+    assert proxy.host.actions == [*made, *frozen(web), f"clone data-1 to {copy.data_set}", *brought_back(web)]
     assert (result.outcome, result.container_receiving_visitors, result.data_set, result.copied_to, result.error) == (
         CopyOutcome.COPIED,
         web,
@@ -130,9 +127,9 @@ def test_a_database_server_that_did_not_stop_cleanly_is_never_copied() -> None:
     assert isinstance(step, GiveUp) and "did not stop cleanly: it exited with code 137" in step.why
 
 
-def test_each_volume_is_copied_from_the_data_set_the_copy_names_once_everything_is_stopped() -> None:
+def test_one_clone_uses_the_stopped_source_named_by_the_request() -> None:
     given = Given((lane_web(STOPPED),), IN_MAINTENANCE, data_sets=(data_set_named("d1", STOPPED), copy_of_d1()))
-    assert decide(frozen_by_this_request(given)) == CopyVolume("site", "testing", "d2", "volume-d1", "volume-d2")
+    assert decide(frozen_by_this_request(given)) == CloneDataSet("site", "testing", "d1", "d2", GENERATION, ("volume-d1",))
 
 
 def test_a_copy_whose_volume_is_a_volume_of_what_it_copies_is_given_up_before_anything_is_written() -> None:
@@ -140,25 +137,7 @@ def test_a_copy_whose_volume_is_a_volume_of_what_it_copies_is_given_up_before_an
         (lane_web(STOPPED),), IN_MAINTENANCE, data_sets=(data_set_named("d1", STOPPED), copy_of_d1(volumes=("volume-d1",)))
     )
     step = decide(frozen_by_this_request(given))
-    assert isinstance(step, GiveUp) and "are not one fresh volume, still to be written, for each volume of d1" in step.why
-
-
-def test_a_copy_another_attempt_began_is_given_up_and_never_gone_on_with() -> None:
-    half = VolumeCopy(container="volume-d2-copier", volume="volume-d2", finished=True, stopped=True)
-    files = {"files": ("files-d1",)}
-    given = Given(
-        (lane_web(STOPPED),),
-        IN_MAINTENANCE,
-        data_sets=(data_set_named("d1", STOPPED).model_copy(update=files), copy_of_d1(files=("files-d2",), copies=(half,))),
-    )
-    step = decide(frozen_by_this_request(given))
-    assert isinstance(step, GiveUp) and "An earlier attempt began the copy d2 and did not finish it" in step.why
-
-
-def test_a_copier_still_running_is_stopped_before_the_volume_it_reads_is_written_again() -> None:
-    running = VolumeCopy(container="volume-d2-copier", volume="volume-d2", finished=False, stopped=False)
-    given = Given((lane_web(STOPPED),), IN_MAINTENANCE, data_sets=(data_set_named("d1", STOPPED), copy_of_d1(copies=(running,))))
-    assert decide(frozen_by_this_request(given), Cancel()) == StopPart("volume-d2-copier")
+    assert isinstance(step, GiveUp) and "do not have distinct matching volumes" in step.why
 
 
 def test_a_lane_starts_on_its_own_data_set_and_never_on_a_copy_or_on_what_was_left_of_one() -> None:
@@ -172,53 +151,22 @@ def test_an_unclean_stop_gives_the_copy_up_and_the_lane_comes_back_with_nothing_
     proxy.host.databases_that_must_be_killed = {DATABASE}
     result = lanes.copy("site", "testing", GENERATION, first())
     assert proxy.host.actions[2:] == [*frozen(web_part), *brought_back(web_part)]
-    assert (result.outcome, proxy.loaded_to(WEB_ADDRESS), copy_on(proxy).copies) == (CopyOutcome.NOT_COPIED, web_part, ())
+    assert (result.outcome, proxy.loaded_to(WEB_ADDRESS), copy_on(proxy).is_whole_copy) == (CopyOutcome.NOT_COPIED, web_part, False)
     assert "did not stop cleanly" in (result.error or "")
 
 
-def test_a_copy_refused_at_its_second_volume_is_never_whole_and_the_lane_comes_back() -> None:
+def test_a_refused_clone_is_never_whole_and_the_lane_comes_back() -> None:
     lanes, proxy, web_part = serving()
-    proxy.host.copies_refused = {"files-data-21"}
+    proxy.host.copies_refused = {"data-21"}
     result = lanes.copy("site", "testing", GENERATION, first())
     assert proxy.host.actions[-5:] == brought_back(web_part)
     assert (result.outcome, copy_on(proxy).is_whole_copy) == (CopyOutcome.NOT_COPIED, False)
-    assert "ended with code 1" in (result.error or "")
-
-
-def killed_between_the_volumes() -> tuple[Lanes, PretendProxy, str]:
-    lanes, proxy, web_part = serving()
-    proxy.host.killed_after = 6
-    with pytest.raises(LaunchplaneKilled):
-        lanes.copy("site", "testing", GENERATION, first())
-    assert proxy.host.actions[-1] == "copy volume-data-1 to volume-data-21"
-    proxy.host.killed_after = None
-    proxy.host.actions.clear()
-    return lanes, proxy, web_part
-
-
-def test_after_a_kill_between_the_volumes_the_next_attempt_copies_nothing_more_and_brings_the_same_instance_back() -> None:
-    lanes, proxy, web_part = killed_between_the_volumes()
-    result = lanes.copy("site", "testing", GENERATION, first(2))
-    assert proxy.host.actions == brought_back(web_part)
-    assert (result.outcome, result.container_receiving_visitors, copy_on(proxy).is_whole_copy) == (
-        CopyOutcome.NOT_COPIED,
-        web_part,
-        False,
-    )
-    assert "An earlier attempt began the copy data-21 and did not finish it" in (result.error or "")
-
-
-def test_recovery_run_again_once_the_lane_is_back_stops_nothing_and_copies_nothing() -> None:
-    lanes, proxy, _ = killed_between_the_volumes()
-    lanes.copy("site", "testing", GENERATION, first(2))
-    proxy.host.actions.clear()
-    again = lanes.copy("site", "testing", GENERATION, first(3))
-    assert (again.outcome, proxy.host.actions) == (CopyOutcome.NOT_COPIED, [])
+    assert "no space left" in (result.error or "")
 
 
 def test_a_kill_after_both_volumes_were_copied_still_ends_as_copied_from_what_the_host_shows() -> None:
     lanes, proxy, web_part = serving()
-    proxy.host.killed_after = 7
+    proxy.host.killed_after = 6
     with pytest.raises(LaunchplaneKilled):
         lanes.copy("site", "testing", GENERATION, first())
     proxy.host.killed_after = None
@@ -231,12 +179,12 @@ def test_a_cancel_during_the_copy_brings_the_same_instance_back_and_keeps_what_w
     lanes, proxy, web_part = serving()
 
     def asked_once_a_volume_is_copied() -> bool:
-        return any(each.startswith("copy ") for each in proxy.host.actions)
+        return any(each.startswith("clone ") for each in proxy.host.actions)
 
     with pytest.raises(Cancelled) as cancelled:
         lanes.copy("site", "testing", GENERATION, first(cancel_asked=asked_once_a_volume_is_copied))
     assert proxy.host.actions[-5:] == brought_back(web_part)
-    assert (cancelled.value.put_back.data_sets_kept, copy_on(proxy).is_whole_copy) == (["data-21"], False)
+    assert (cancelled.value.put_back.data_sets_kept, copy_on(proxy).is_whole_copy) == (["data-21"], True)
     assert proxy.loaded_to(WEB_ADDRESS) == web_part
 
 
@@ -260,97 +208,29 @@ def test_while_the_instance_fails_its_check_the_back_soon_page_stays_and_the_req
     assert (result.outcome, proxy.loaded_to(WEB_ADDRESS)) == (CopyOutcome.COPIED, web_part)
 
 
-def details(name: str, status: str, exit_code: int = 0) -> dict[str, object]:
-    state = {"Running": status == "running", "Restarting": False, "Paused": False, "StartedAt": "2026-11-15T20:00:00Z"}
-    return {"Name": f"/{name}", "Config": {"Env": []}, "State": state | {"ExitCode": exit_code, "Status": status}}
+@pytest.mark.parametrize(
+    "mount",
+    [
+        {"Name": "files", "Source": "/var/lib/docker/volumes/files/_data"},
+        {"Source": "/srv/launchplane/data/d1/database"},
+        {"Name": "other-volume", "Source": "/var/lib/docker/volumes/other-volume/_data"},
+    ],
+)
+def test_an_unlabelled_writer_on_either_volume_or_its_backing_directory_refuses_the_entire_snapshot(mount: dict[str, str]) -> None:
+    writer: dict[str, object] = container("other-writer", "web", [], [mount | {"Destination": "/data"}]) | {
+        "Labels": dict[str, str]()
+    }
+    alias = {"Name": "other-volume", "Driver": "local", "Options": {"device": "/srv/launchplane/data/d1/files"}}
 
+    def running(**_options: object) -> list[dict[str, object]]:
+        return [writer]
 
-def test_a_copier_is_read_as_finished_only_once_its_description_says_it_exited_with_code_0_whatever_the_list_says() -> None:
-    mounts = [
-        {"Name": "source", "Source": "", "Destination": "/from", "RW": False},
-        {"Name": "copy", "Source": "", "Destination": "/to"},
-    ]
-    listed = [container(name, "copier", [], mounts) for name in ("done", "failed", "made", "running")]
-    described = [
-        details("done", "exited"),
-        details("failed", "exited", 1),
-        details("made", "created"),
-        details("running", "running"),
-    ]
-    volumes = [{"Name": "copy", "Labels": DATA_SET_LABELS | {"launchplane.copy-of": "d0", "launchplane.generation": GENERATION}}]
-    [found] = read(listed, volumes=volumes, described=described).data_sets
-    assert (found.copy_of, found.generation, found.is_whole_copy) == ("d0", GENERATION, False)
-    assert [(each.container, each.volume, each.finished, each.stopped) for each in found.copies] == [
-        ("done", "copy", True, True),
-        ("failed", "copy", False, True),
-        ("made", "copy", False, True),
-        ("running", "copy", False, False),
-    ]
-
-
-class Copier:
-    def __init__(self, exit_code: int) -> None:
-        self.exit_code = exit_code
-
-    def start(self) -> None:
-        pass
-
-    def wait(self, timeout: int) -> dict[str, int]:
-        assert timeout
-        return {"StatusCode": self.exit_code}
-
-    @staticmethod
-    def logs(tail: int) -> bytes:
-        assert tail
-        return b"cp: lost"
-
-
-class Copiers:
-    def __init__(self, writers: builtins.list[object], exit_code: int = 0) -> None:
-        self.writers, self.exit_code = writers, exit_code
-        self.made: builtins.list[tuple[object, ...]] = []
-        self.asked: dict[str, object] = {}
-
-    def list(self, filters: dict[str, object]) -> builtins.list[object]:
-        self.asked = filters
-        return self.writers
-
-    def create(self, image: str, command: builtins.list[str], **options: object) -> Copier:
-        self.made.append((image, command, options["volumes"], options["network_mode"]))
-        return Copier(self.exit_code)
-
-
-COPY = CopyVolume("shop", "testing", "d2", "source", "copy")
-
-
-def test_the_copier_can_only_read_what_it_copies_reaches_no_network_and_writes_the_fresh_volume_alone() -> None:
-    copiers = Copiers([])
-    ContainerHost(as_docker_client(SimpleNamespace(containers=copiers)), "test").copy_volume(COPY)
-    mounted = {"source": {"bind": "/from", "mode": "ro"}, "copy": {"bind": DATA_PATH, "mode": "rw"}}
-    assert copiers.made == [(COPIER_IMAGE, COPY_COMMAND, mounted, "none")]
-    assert copiers.asked == {"volume": "source", "status": "running"}
-
-
-def test_the_copier_is_named_by_digest_so_no_tag_moved_elsewhere_changes_what_copies_a_lane_s_data() -> None:
-    assert re.fullmatch(r"[a-z./]+@sha256:[0-9a-f]{64}", COPIER_IMAGE)
-
-
-def test_the_copier_asks_for_shared_blocks_where_it_can_and_still_reads_every_byte_of_both_again() -> None:
-    copy, compare, flush = COPY_COMMAND[2].split(" && ")
-    assert (copy.split()[:3], compare.split()[:2], flush) == (["cp", "-a", "--reflink=auto"], ["diff", "-r"], "sync")
-
-
-def test_a_volume_a_running_container_has_mounted_is_refused_and_no_copier_is_made() -> None:
-    copiers = Copiers([SimpleNamespace(name="a-writer")])
-    with pytest.raises(ContainerHostRefused, match="a-writer runs with the volume source mounted"):
-        ContainerHost(as_docker_client(SimpleNamespace(containers=copiers)), "test").copy_volume(COPY)
-    assert copiers.made == []
-
-
-def test_a_copier_that_ends_with_an_error_is_a_refusal_with_what_it_wrote_to_its_log() -> None:
-    copiers = Copiers([], exit_code=1)
-    with pytest.raises(ContainerHostRefused, match="ended with code 1: cp: lost"):
-        ContainerHost(as_docker_client(SimpleNamespace(containers=copiers)), "test").copy_volume(COPY)
+    api = SimpleNamespace(containers=running, volumes=lambda: {"Volumes": [alias | {"Labels": None}]})
+    host = ContainerHost(as_docker_client(SimpleNamespace(api=api)), "test")
+    host.storage = Storage("pool/guest", lambda *_: "")
+    copy = CloneDataSet("shop", "testing", "d1", "d2", GENERATION, ("database", "files"))
+    with pytest.raises(ContainerHostRefused, match="other-writer holds a mount"):
+        host.clone_data_set(copy)
 
 
 def worked(record: Record, refused: set[str]) -> tuple[Any, Lanes]:
@@ -380,9 +260,9 @@ def test_a_copy_asked_for_is_worked_as_a_request_and_ends_done_with_where_the_co
 
 
 def test_a_copy_that_was_not_finished_ends_its_request_as_failed_with_why_and_the_page_says_what_was_left(record: Record) -> None:
-    kept, lanes = worked(record, {"files-data-21"})
+    kept, lanes = worked(record, {"data-21"})
     assert (kept.stands, kept.answer and kept.answer["outcome"]) == (Stands.FAILED, "not copied")
-    assert "ended with code 1" in (kept.error or "")
+    assert "no space left" in (kept.error or "")
     assert "What was copied is kept, and no instance is started on it." in (kept.error or "")
     rows = [row for card in cards(lanes.read_status()) for row in card.rows if row.name == "Data set"]
     assert "is a copy, not whole, of data-1" in "".join(piece.text for piece in rows[0].value)

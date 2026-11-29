@@ -323,7 +323,7 @@ CHANGING = (
     steps.CreateDataSetNetwork("site", "testing", "d1"),
     steps.CreateDataSetVolume("site", "testing", "d1"),
     steps.CreateDatabase("site", "testing", "d1", "network", "volume", "image"),
-    steps.CopyVolume("site", "testing", "d2", "volume", "copy"),
+    steps.CloneDataSet("site", "testing", "d1", "d2", GENERATION, ("volume",)),
     steps.GiveUp("The database did not stop cleanly."),
     steps.Initialize(BUILD_A, D1, ()),
     steps.Update(BUILD_A, "a", DataSetUse("d1", "network", "database"), ("update",)),

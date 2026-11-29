@@ -231,7 +231,7 @@ def test_2_and_3_an_update_that_fails_on_the_copy_leaves_no_switch_and_the_origi
         )
         assert (frozen["reads"], frozen["web_address"]) == (["in maintenance", "work under way"], ["shows the back soon page"])
         assert "A copy of the lane's data is being made. It has no network of its own yet" in frozen["note"]
-        assert ([each["finished"] for each in copy["copies"]], copy["networks"], copy["databases"]) == ([True, True], [], [])
+        assert (copy["storage_ready"], copy["networks"], copy["databases"]) == (True, [], [])
         assert (in_the_copy["lead"], in_the_copy["attachment"]) == ("lead", SHA256)
         assert not set(in_the_copy["volumes"].split(",")) & set(kept["serving"]["volumes"].split(","))
 

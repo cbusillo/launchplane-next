@@ -1,10 +1,11 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from launchplane import maintenance, plan, steps
 from launchplane.instance import BACK_SOON, DataSet, LaneReading
 from launchplane.judge import LOGIN_KINDS, Judgement, Work, judge, subjects_of
 from launchplane.product import Product
-from launchplane.steps import CopyOutcome, CopyResult, CopyVolume, Done, GiveUp, Stop, Wait
+from launchplane.steps import CloneDataSet, CopyOutcome, CopyResult, Done, GiveUp, Stop, Wait
 
 
 # What an attempt after a kill must know is on the host: the copy is stamped with the request, and names what it copies.
@@ -15,6 +16,7 @@ class Copying:
     generation: str
     fresh: str
     done: tuple[steps.Event, ...]
+    inspect: Callable[[DataSet], DataSet] = lambda found: found
 
     @property
     def lane(self) -> LaneReading:
@@ -27,7 +29,7 @@ class Copying:
     @property
     def is_whole(self) -> bool:
         copy = self.copy
-        return copy is not None and copy.is_whole_copy
+        return copy is not None and self.inspect(copy).is_whole_copy
 
     @property
     def given_up(self) -> str | None:
@@ -37,7 +39,7 @@ class Copying:
     def answer(self) -> Done[CopyResult]:
         lane, copy, active = self.lane, self.copy, self.lane.active
         kept = "What was copied is kept, and no instance is started on it. Asking again makes a new copy."
-        left = "A copy was begun by an attempt of this request that did not finish it, and is never gone on with."
+        left = "The host could not confirm a mounted copy of the stopped data."
         result = CopyResult(
             outcome=CopyOutcome.COPIED if self.is_whole else CopyOutcome.NOT_COPIED,
             container_receiving_visitors=lane.route.sends_visitors_to,
@@ -58,6 +60,11 @@ def begin_step(copying: Copying) -> steps.Action | Stop:
             plan.sentences(found) or f"it has {len(lane.instances)} instances, and must have one, receiving visitors, on a data set"
         )
         return Stop(f"{lane.lane} of {lane.product} is not as it must be to be copied: {why}. {plan.changes_so_far(copying.done)}")
+    source = copying.inspect(source)
+    if source.storage_error:
+        return Stop(f"Storage could not be read before copying {source.data_set}: {source.storage_error}")
+    if not source.storage_ready:
+        return Stop(f"The data set {source.data_set} is not mounted on storage that can take a snapshot. The lane still serves.")
     name = copying.fresh if copy is None else copy.data_set
     for files in (False, True) if source.files else (False,):
         if copy is None or not (copy.files if files else copy.volumes):
@@ -70,10 +77,6 @@ def copy_step(copying: Copying) -> steps.Action:
     source = None if copy is None else lane.data_set(copy.copy_of)
     if copy is None or source is None or copying.product.database is None:
         return GiveUp("The copy this request began, or the data set it is a copy of, is not on the host.")
-    copied_now = {each.destination for each in copying.done if isinstance(each, CopyVolume)}
-    left = sorted(each.container for each in copy.copies if each.volume not in copied_now)
-    if left:
-        return GiveUp(f"An earlier attempt began the copy {copy.data_set} and did not finish it: {', '.join(left)} is of it.")
     if (stop := maintenance.next_to_stop(lane)) is not None:
         return stop
     # Another copy of the lane is not read or written here, and one left half deleted is never why this one is given up.
@@ -82,22 +85,19 @@ def copy_step(copying: Copying) -> steps.Action:
     found = [each for each in copying.judged.findings if each.kind not in LOGIN_KINDS and each.subject not in apart]
     if found:
         return GiveUp(f"The lane is not stopped as it must be for its data to be copied: {plan.sentences(found)}.")
+    source = copying.inspect(source)
+    if source.storage_error or copy.storage_error:
+        return GiveUp(f"Storage could not verify the copy of {source.data_set}: {source.storage_error or copy.storage_error}")
+    if any(isinstance(step, CloneDataSet) for step in copying.done):
+        return GiveUp(f"The host could not verify the mounted copy {copy.data_set} after making it.")
     sources, destinations = (*source.volumes, *source.files), (*copy.volumes, *copy.files)
-    to_copy = [pair for pair in zip(sources, destinations, strict=False) if pair[1] not in copied_now]
-    if len(sources) != len(destinations) or set(sources) & set(destinations) or not to_copy:
-        return GiveUp(
-            f"The volumes of the copy {copy.data_set} ({', '.join(destinations)}) are not one fresh volume, still to be "
-            f"written, for each volume of {source.data_set} ({', '.join(sources)})."
-        )
-    return CopyVolume(lane.product, lane.lane, copy.data_set, *to_copy[0])
+    if not source.storage_ready or len(sources) != len(destinations) or set(sources) & set(destinations):
+        return GiveUp(f"The source and copy of {source.data_set} do not have distinct matching volumes on the host.")
+    return CloneDataSet(lane.product, lane.lane, source.data_set, copy.data_set, copying.generation, sources)
 
 
 def bring_back(copying: Copying) -> steps.Action | Wait:
-    lane, copy = copying.lane, copying.copy
-    # A copier still reading would go on reading a volume that is being written again.
-    running = next((each.container for each in (() if copy is None else copy.copies) if not each.stopped), None)
-    if running is not None:
-        return steps.StopPart(running)
+    lane = copying.lane
     judged = judge(lane, copying.product, Work.END_MAINTENANCE)
     answer = maintenance.answer_for(lane.product, lane.lane, lane.route, steps.MaintenanceOutcome.ENDED)
     step = maintenance.bring_back(judged, copying.product, answer, copying.done)
@@ -108,15 +108,14 @@ def bring_back(copying: Copying) -> steps.Action | Wait:
 
 def open_step(copying: Copying, cancel: steps.Cancel | None) -> plan.Step[CopyResult] | plan.StepBack:
     lane, copy = copying.lane, copying.copy
-    if plan.is_turned_back(cancel) and copy is not None and copying.is_whole:
+    if plan.is_turned_back(cancel) and copy is not None and copying.is_whole and not copying.given_up:
         return steps.TooLate(
             f"The copy {copy.data_set} of {copy.copy_of} is whole and {lane.web_address} is out of maintenance again, so "
             "copying could not be cancelled and is finished as asked. The copy is kept."
         )
     if plan.is_turned_back(cancel):
         return plan.put_back_or_what_is_left(copying.judged, copying.generation)
-    began = copy is not None and bool(copy.copies)
-    return copying.answer() if began or copying.given_up else begin_step(copying)
+    return copying.answer() if copying.is_whole or copying.given_up else begin_step(copying)
 
 
 def decide(copying: Copying, cancel: steps.Cancel | None = None) -> plan.Step[CopyResult] | plan.StepBack:
@@ -131,6 +130,8 @@ def decide(copying: Copying, cancel: steps.Cancel | None = None) -> plan.Step[Co
             f"{lane.lane} of {lane.product} is in maintenance, and this request did not put it there, so it is left as "
             f"it is and its data was not copied. {plan.changes_so_far(copying.done)}"
         )
+    if plan.is_turned_back(cancel) and copying.is_whole and not copying.given_up:
+        return GiveUp("Cancellation was requested while the original was still in maintenance.")
     if plan.is_turned_back(cancel) or copying.given_up or copying.is_whole:
         return bring_back(copying)
     return copy_step(copying)

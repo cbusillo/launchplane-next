@@ -64,6 +64,8 @@ type Lane = tuple[str, str]
 class InstanceHost(Protocol):
     def prepare_build(self, target: LaneBuild) -> None: ...
     def read(self, lane: Lane | None = None) -> OnHost: ...
+    def read_for_move(self, lane: Lane) -> OnHost: ...
+    def inspect_data(self, found: DataSet) -> DataSet: ...
     def start_instance(self, to: LaneBuild, name: str, use: DataSetUse | None, generation: str | None, by: Witness, /) -> None: ...
     def start_background_service(
         self, target: LaneBuild, instance: str, use: DataSetUse | None, command: list[str], generation: str | None, by: Witness
@@ -73,7 +75,7 @@ class InstanceHost(Protocol):
     def create_data_set_volume(
         self, product: str, lane: str, data_set: str, files: bool = False, copy_of: str | None = None, generation: str | None = None
     ) -> None: ...
-    def copy_volume(self, copy: steps.CopyVolume) -> None: ...
+    def clone_data_set(self, copy: steps.CloneDataSet) -> None: ...
     def create_database(self, product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> None: ...
     def start_database(self, container: str) -> None: ...
     def await_database(self, container: str) -> None: ...
@@ -106,7 +108,9 @@ class Proxy(Protocol):
     def switch(self, web_address: str, generation: str, attempt: int, candidate: str) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
-    def check_instance(self, container: str, health_path: str, command: Sequence[str] = ()) -> None: ...
+    def check_instance(
+        self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False
+    ) -> None: ...
     def why_web_address_fails(self, web_address: str) -> str | None: ...
 
 
@@ -142,6 +146,7 @@ class Scope:
     # The one lane whose containers, volumes and database servers are read, or every lane's.
     lane: Lane | None = None
     web_addresses: bool = False
+    storage: bool = True
 
 
 ROUTES_ONLY = Scope(parts=False)
@@ -201,7 +206,7 @@ TAKE: dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]] = {
     steps.StopPart: lambda host, _proxy, step, by: host.stop_part(step.container, by),
     steps.StopDatabase: lambda host, _proxy, step, _by: host.stop_database(step.container),
     steps.GiveUp: lambda _host, _proxy, _step, _by: None,
-    steps.CopyVolume: lambda host, _proxy, step, _by: host.copy_volume(step),
+    steps.CloneDataSet: lambda host, _proxy, step, _by: host.clone_data_set(step),
     steps.Initialize: lambda host, _proxy, step, by: host.initialize(step, by),
     steps.Update: lambda host, _proxy, step, by: run_update(host, step, by),
 }
@@ -314,7 +319,10 @@ class Lanes:
     @observing()
     def read(self, scope: Scope) -> Reading:
         read_at = datetime.now(UTC)
-        on_host = self.host.read(scope.lane) if scope.parts else None
+        if scope.lane and not scope.storage:
+            on_host = self.host.read_for_move(scope.lane)
+        else:
+            on_host = self.host.read(scope.lane) if scope.parts else None
         proxy = self.proxy.read()
         return Reading(read_at, proxy, on_host, self.web_address_failures(proxy, scope) if scope.web_addresses else {})
 
@@ -384,7 +392,7 @@ class Lanes:
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
             nonlocal reserved
             move = self.release(judged, done, *of, fresh=reserved)
-            step = updating.decide(move, cancel)
+            step = updating.decide(move, cancel, self.host.inspect_data)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
                     return literal
@@ -493,7 +501,7 @@ class Lanes:
     def judging(
         self, product: str, lane: str, description: Product | ProductError, work: Work, turned_back: Work | None = None
     ) -> tuple[Callable[[], LaneReading], Callable[[LaneReading, bool], Judgement]]:
-        scope = Scope(lane=(product, lane), web_addresses=work is Work.MOVE)
+        scope = Scope(lane=(product, lane), web_addresses=work is Work.MOVE, storage=work is not Work.MOVE)
         return (
             lambda: self.read(scope).lane(product, lane),
             lambda read, back: judge(read, description, (turned_back or work) if back else work),
@@ -558,7 +566,7 @@ class Lanes:
                 return steps.DeletionRefused(action.found.data_set, str(error))
             if isinstance(action, steps.PrepareBuild) or not isinstance(error, ContainerHostRefused):
                 raise
-            if isinstance(action, steps.CopyVolume):
+            if isinstance(action, steps.CloneDataSet):
                 return steps.CopyRefused(action.destination, str(error))
             if not self.proxy.read().route_of(web_address).in_maintenance:
                 raise
@@ -598,7 +606,7 @@ class Lanes:
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
         try:
-            self.proxy.check_instance(check.container, check.health_path, check.command)
+            self.proxy.check_instance(check.container, check.health_path, check.command, updated_copy=check.first_process)
             if check.first_process and (restarts := self.host.restarts(check.container)):
                 raise CheckFailed(NOT_THE_FIRST.format(container=check.container, restarts=restarts))
         except CheckFailed as error:

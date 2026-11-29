@@ -741,8 +741,9 @@ def test_case_5_a_cancel_that_won_while_the_host_cannot_be_read_stays_working_an
     hold("before.proxy.request_instance")
     asked = asked_to_move(B)
     wait_until_stopped_at("before.proxy.request_instance")
+    hold("fail.host.read_once")
     assert cancel(asked["id"])[0] == 202
-    hold("fail.host.read")
+    assert verdict_of(SITE, asked["generation"]) == ABANDONED
     let_go("before.proxy.request_instance")
     wait_for(lambda: len(ask(f"/requests/{asked['id']}")[1]["attempts"]) >= 4, seconds=120)
     assert how_it_stands(asked["id"]) == "working"

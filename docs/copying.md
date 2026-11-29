@@ -10,53 +10,19 @@ curl -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/copy
 
 ## What it does
 
-It reads the host and the proxy again before every step and takes the first of these that applies.
+The call checks the serving instance, its mounts and the source data set before putting the address behind the back soon page. The database and files must occupy directories on one mounted data-only filesystem. A lane on older ordinary volumes needs its data staged on provisioned storage before its first snapshot release. An unsuitable source stops the request while the lane still serves.
 
-1. **While the proxy still sends visitors to it, read what is to come back.** The lane must have exactly one instance, it must receive visitors, and nothing may be found about it, its data set or its background service: its build is the image the host has for its digest, and its mounts and networks are as they must be. Otherwise the call answers `503`, with nothing stopped.
-2. **Make the copy's volumes,** `launchplane-data-<copy>-database` and, for a product that keeps files, `launchplane-data-<copy>-files`. Each carries `launchplane.copy-of`, the data set being copied, and `launchplane.generation`, the request. From here on the host says which data set this request copies, so an attempt after a kill reads it there.
-3. **Send the web address to the back soon page,** and wait until the proxy has loaded that. Nothing is stopped while the proxy still sends visitors to the instance.
-4. **Stop the background service, the web part and then the database server,** as [beginning maintenance](maintenance.md#into-maintenance) does. No login is removed or closed, so the instance comes back with the login it has.
-5. **Copy each volume,** the database's and then the files', only once every part is read as stopped, the database server with exit code 0, and nothing else is found on the lane.
-6. **Bring the lane back** as [ending maintenance](maintenance.md#out-of-maintenance) does: the database server, the one instance, its check, with [the check of its kind](odoo.md#the-check) for an Odoo product, its background service, and last the route.
-7. **Answer.**
+After the proxy loads the maintenance route, Launchplane stops the background service, the web part, then PostgreSQL. It reads PostgreSQL's exit code and checks for other containers holding either volume. One storage snapshot captures the stopped pair. A writable clone shares those blocks until either side writes. The pool checksums the data. Launchplane reads the clone's origin and mount before it uses the copy.
 
-**The copier.** Each volume is copied by a container named `<the copy's volume>-copier`, of one image that Launchplane names by digest: `debian:trixie-slim`, for its GNU `cp`. It has the volume it copies mounted read-only, the copy's volume as its only other mount, and no network. It runs `cp -a --reflink=auto`, which hands each file to the kernel to copy, so the file system shares the blocks where it can and copies them where it cannot. Either way the copy is then proved as before: `diff -r` reads every byte of both, so a file the copy lacks, has too many, or has other bytes for fails it, and `sync` follows. No cheaper proof is as strong: names, sizes and times do not show a byte that differs, and a checksum reads every byte as well. The image is fetched when the copy's first volume is made, while the lane still serves. Before it is made, Docker is asked for every running container that has the volume to be copied mounted, whatever its labels, and one such container refuses the copy. A copier has 300 s. It is not removed: Docker's description of it is the account of what was read, what was written and how it ended.
-
-**Giving up.** A database server that exited with another code than 0, a part that does not read as stopped, a back soon page that is not running, a copier Docker refused or that ended with an error, a copy another attempt began, or a copy's volumes that are not one fresh volume for each volume copied: each gives the copy up. The request writes the line `give the copy up:` with why, stops a copier that still runs, and takes step 6. A copy is never gone on with by another attempt than the one that began it, and never begun twice by one request.
-
-| `outcome` | Status | Meaning |
-| --- | --- | --- |
-| `copied` | 200 | The copy is whole and the web address sends visitors to the same instance again. `copied_to` names the copy and `data_set` the data set copied. |
-| `not copied` | 422 | The copy was given up and the lane is back. `error` says why. `copied_to` names what was made, which is kept. |
-
-It answers `503`, having stopped nothing, when the lane is not as step 1 needs it, and when the lane is in maintenance that this request did not begin: whose route it is, is read from the routes file's first line.
-
-Whether a refusal fails the request or is tried again is read from the routes file at the moment of the refusal: while it sends the web address to the back soon page, the refusal is tried again.
-
-**While the lane cannot be brought back** the request does not end. It stays `working`, the back soon page stays, `error` says what it waits for, such as a check that failed, and it is taken up again every 5 s. Docker's refusal of any step behind the back soon page is the same: a start Docker answers no to is tried again from a fresh reading, and only a refused copy gives the copy up. A refusal before the back soon page shows fails the request, with the lane still serving. A cancel does not end it either: a cancel brings the lane back the same way.
+A standalone copy starts nothing on the clone. It restarts and checks the original before routing visitors back. The answer is `200 copied` with `data_set` and `copied_to`, or `422 not copied` with the reason once the original is back. While recovery waits for the original's check, the request stays working and the back soon page stays up. The release path updates the clone before starting its web part; a failed candidate brings back the original.
 
 ## After a kill, a lost reply or a cancel
 
-Nothing is resumed. The request is taken up again and decides from the host:
-
-| The host shows | What the next attempt does |
-| --- | --- |
-| No copier yet | Goes on from where the lane is: stops what still runs, and copies. |
-| A copier that this attempt did not run, and the copy not whole | Gives the copy up, stops that copier if it runs, and brings the lane back. The request ends `not copied`. |
-| The copy whole, the back soon page still showing | Brings the lane back and answers `copied`. |
-| The lane back, and a copier of this request's copy | Changes nothing, and answers `copied` or `not copied` as the copy is. |
-
-A **cancel** asked while the back soon page shows brings the lane back and ends the request as `cancelled`. Its answer lists the copy under `data_sets_kept`. Asked before the route changed, it changes nothing. Asked once the copy is whole and the lane is back, it is too late and the request ends `done`.
+The request and source identify the snapshot. A retry can create a missing clone from that snapshot, or reuse the already mounted clone when its origin matches. A snapshot alone never starts a candidate. If the release may already have updated the clone, the existing release recovery brings back the original. A conflicting storage object is left intact.
 
 ## A copy on the host
 
-A copy is whole when each of its volumes was written by one copier whose description says it exited with code 0, and no copier of it ended otherwise. The state is read from the description, not from Docker's list, which can still say `running` just after a container has exited.
-
-- `GET /running` gives each data set `copy_of`, `generation` and `copies`: each copier's `container`, the `volume` it could write, `finished` and `stopped`.
-- The page shows a copy as `is a whole copy of <data set>, kept offline: no instance is started on it`, or `is a copy, not whole, of <data set>`. Neither is a finding: the lane stays `good`.
-- A copy has no network and no database server.
-- A [move](data-sets.md#a-move-with-data) never starts an instance on a copy made by this call, whole or not. A lane whose only data set is such a copy is given a new, empty data set, and the copy is left as it is.
-- [A retire that names a data set](data-sets.md#retiring-a-lane-with-data) does not delete one that has a copy before the copy: the copiers hold its volumes as what they read, and the retire answers `503` naming the copy.
+`GET /running` shows the copy's source and generation. The data set's `storage_ready` reading checks the filesystem and the backing directories of its Docker volumes. A standalone copy stays offline until a later switched release prunes it or an operator retires it by name.
 
 ## Old copies go
 
@@ -70,7 +36,7 @@ When a release has switched and has nothing else left to do, it deletes the lane
 | `Kept: it is no copy, and a release deletes only copies.` | Any other data set that is not labelled as a copy, such as the one a lane began on. |
 | `Kept: a part of the lane runs against it.` | A copy an instance or a background service still runs against. |
 
-Every other copy of the lane is deleted, whole or not: one asked for by itself, and one a release that gave up left. Each has its own line, `delete the data set <name>`, and is gone from the card and from `GET /running` with it. Its database server, its copiers, its network and its volumes go, the volumes last. The copiers of a copy made from it go too, since they hold its volumes and Docker deletes no volume a container holds; what they copied has served since, or is deleted as well.
+Every other copy of the lane is deleted, whole or not: one asked for by itself, and one a release that gave up left. Each has its own line, `delete the data set <name>`, and is gone from the card and from `GET /running` with it. Its database server, network, obsolete storage and volume references go. Storage promotion can transfer a dependency to a retained clone before the older filesystem is removed. The lane still identifies the data set the release copied.
 
 **A deletion Docker refuses, or does not answer,** is written on its line with Docker's own words or with what failed, and asked for once more. After the second, the copy is left, and the release ends `switched` as it would have. The next release of the lane that switches finds the copy on the host and deletes it then. Until one has, the card says of it `An old copy: the next release that switches deletes it.` Of a copy that a request still at work on the lane is making, it says `A request at work on the lane is making it.` A copy left half deleted, such as one whose database server is gone and whose network Docker would not remove, is a finding on the card and nothing more: a later release copies, updates and switches as if it were not there, and then deletes what is left of it.
 
@@ -78,26 +44,31 @@ While no instance of the lane receives visitors, nothing is deleted. A release t
 
 ## Known and not fixed
 
-- **A copy is on the host until a release of its lane switches.** A lane that is copied and never released keeps each copy, also one that was not finished, until a retire names it.
-- **The data set a lane began on is never deleted by a release.** It is no copy. After a second release it is neither served from nor what the last release replaced, and it stays until a retire names it.
-- **A copy the next release would delete cannot be kept.** No mark says a person wants one (cbusillo/launchplane-next#49).
-- **A restart just as Docker removed a copy's last volume loses that deletion's line.** The line is written once Docker has answered. Launchplane killed in between, or a reply lost there, leaves a release that ends `switched` with the copy gone and no `delete the data set` line for it.
-- **An old copy Docker twice refuses to delete, or does not answer for, waits for the next release that switches.** Nothing tries in between, and nobody is told but by the request's lines.
-- **The data set the last release replaced loses its copiers when the copy it was made from is deleted.** It has served, and nothing reads whether it is whole after that.
-- **The copier's image comes from Docker Hub,** the first time a host copies. A host that cannot fetch it fails the request before anything is stopped.
-- **Every byte is still read twice to prove a copy,** shared or not. See the measurements for what that costs beside the copy itself.
-- **On the small seeded TK lane, most of the interruption is Odoo starting again and its check.** At OPW's size, copying and comparing the files dominates. See the measurements, and [those of a release that updates](odoo.md#measured), which copies the same way.
-- **A copier has 300 s for a volume.** Both OPW-sized releases below timed out while comparing files. Each left visitors in maintenance for about 349 s and ended `not updated`. The standalone copy call has yet to be timed at this size. When it runs out, the request stays `working`, its next attempt stops the copier, gives the copy up and brings the lane back.
-- **A clean stop is read from the database server's exit code,** as maintenance reads it, not from PostgreSQL's own control file.
-- **`diff -r` compares names and bytes,** not owners, modes or times. `cp -a` keeps them.
-- **An unclean database stop followed by a kill just after the route back is written can freeze the lane a second time.** The copy was given up before any copier was made, and once the server has started again the host no longer shows why. The request, taken up again, finds no copier, begins the copy again, and can end `copied`. A copy that got as far as a copier is never begun again.
-- **A web part that exits just as the route back loads can be answered `copied`.** The check passes behind the back soon page, and the request's last reading does not ask again whether the instance runs or the web address answers. The lane then shows as wrong on the status page.
-- **Pruning unused Docker volumes during an interrupted copy can make a half copy read as whole.** Between the two volumes the copy's files volume is empty and no container holds it, so `docker volume prune --all` would remove it. Not tried. The copy then has one volume and one finished copier, which is what whole means. [A release that updates](odoo.md#a-release-that-updates) starts nothing on such a copy: it also holds the copy to one volume for each volume of the data set copied.
-- **A request whose lane cannot be brought back keeps its lane for as long as that lasts.** Nobody is told.
-- **Whether blocks are shared is the host's to decide,** and Launchplane does not read whether they were. The data set's own charged size grows by the copy's size even where the pool shares the blocks (cbusillo/launchplane-next#65).
-- **Untried on the test bed:** a product with a background service, a deletion Docker refuses, and a third release on a lane, which deletes a copy that the copy before the serving one was made from. The last two are held by `tests/test_updating.py` against a pretend host.
+A standalone or refused copy can stay until the lane next switches. A release leaves the original, non-copy data set in place. A refused deletion is reported on the request and retried on a later switch. PostgreSQL's clean stop is read from the server's exit code. An interruption after recovery from an unclean stop can still lose the reason for giving up. The lane waits in maintenance as long as the original cannot serve.
 
 ## Measured
+
+### Snapshot release through the API
+
+On November 28, the normal release API on bed 3 updated an Odoo lane with 843,024 invented files totaling 110,455,322,171 bytes, in addition to its seeded attachments and a PostgreSQL directory of about 1.27 GB. The pool held the database and files together. A failing trial broke the declared attachment on the candidate during its update. The observer timed the first visitor 503 to the first 200 at `/web/login`. After recovery it read the original lead and attachment through the site. After a successful switch it read the updated lead on the new build.
+
+| Trial | New build serving | Original serving after candidate check failed |
+| --- | ---: | ---: |
+| With other bed tests running | 31.20 s | 44.27 s |
+| With concurrent storage and database reads, other bed tests running | 34.11 s | 52.48 s |
+| Same release code, other bed tests finished, one waiting API call | 32.03 s | 46.35 s |
+
+All three successful releases exceeded the 30-second target. In the last one, 9.30 s elapsed from starting the update process to asking it to stop, and 13.80 s from starting the candidate web process to recording its completed check. The request card identified the attachment failure and the successful switch in the two trials.
+
+On November 29, the corrected watch on the same original measured **28.90 s** to the updated build and **45.22 s** to the original after the candidate failed its attachment check. The watch matched both HTTP transitions to the release generation in the gate's route file and checked the returning instance against the API answer. It damaged only the mounted clone whose origin was that generation's snapshot. The original lead and attachment were readable through the site afterward.
+
+In the successful request, 5.88 s elapsed from the maintenance route command to starting the updater, 10.47 s from updater start to stop, and 10.74 s from candidate start to recording its completed check. The final visitor result is one observation under the 30-second limit; the earlier timings above show the variation.
+
+Two subsequent bed 3 runs timed every visitor to the lane from the proxy's access log. They measured **17.91 s** and **17.72 s** to the new build, and **27.40 s** and **26.75 s** back to the original after the candidate failed. The original lead and attachment were readable. These timings use the earliest completed maintenance 503 and the earliest completed 200 from the instance named by that request. The proxy records its selected service generation when it handles a request, so a slow 200 from the previous route cannot move either endpoint. The earlier trials used one serial visitor.
+
+### Earlier measurements
+
+The following measurements describe the file copier and the hand-driven storage trial.
 
 On November 24, on the scratch host, with TK's build `sha256:0e2ad09f…` seeded as in [an Odoo product](odoo.md#measured) and one lead with an attachment added:
 
@@ -183,11 +154,23 @@ The first run pointed the copied lead's attachment at a missing file. The check 
 | Switch to candidate | — / 0.3 | — / 0.0 | — / 0.0 | — / 0.0 |
 | Total | 599.1 / 593.0 | 223,684.5 / 223,616.9 | 69.9 / 63.3 | 1,590.4 / -1,051.9 |
 
+## Provisioning the storage helper
+
+On a Debian 13 scratch host with OpenZFS tools installed, run `sh deploy/build-storage-helper` on the guest to build its local `launchplane-storage:2` image. The build uses the guest’s installed OpenZFS package versions, installs Python 3 explicitly and exercises the interpreter before tagging the image. The source inventory before maintenance runs the clone module in that image. Create the host directory `/srv/launchplane/data` on a shared mount and set `LAUNCHPLANE_STORAGE_DATASET` in the paired control service's environment to the delegated parent dataset.
+
+The control uses its existing Docker connection to start a network-isolated helper for each storage command. Its root filesystem is read-only. Only the storage helper receives the ZFS device; a shared bind mount publishes the resulting data mounts to the guest. Site containers receive only their named database or files volume. The helper image must already be installed when a lane moves.
+
 ## On the test bed
 
-```
-uv run pytest tests/test_copying.py -v
-LAUNCHPLANE_URL=http://launchplane.shiny:8700 uv run pytest tests/test_bed_copy.py -v -s
+Run `uv run pytest -q -s tests/test_bed_copy.py tests/test_bed_storage.py` with the paired bed URL, control and scratch shells, scratch address and delegated dataset set. The storage test writes to a clone, reads the original and removes a clone whose descendants are still needed.
+
+For the size watch, prepare an empty `step29-watch` fixture on the assigned bed. The input is the two-column size/count table used in the OPW-sized measurement above. The generator writes independent invented bytes. Preparation installs Odoo on the fixture, fills its data and leaves the original serving.
+
+```sh
+uv run python -m tests.test_bed_snapshot_release "$SIZE_COUNT_TABLE"
+LAUNCHPLANE_SIZE_WATCH=1 uv run pytest -q -s tests/test_bed_snapshot_release.py
 ```
 
-The bed test uses the lane `testing` of `test-bed-copy`, seeded as `tests/test_bed_odoo.py` seeds its lane, and removes what it made. With `-s` it prints the measured time and what was copied. Its second test runs under [the held Launchplane](the-move.md#holding-a-move-and-interrupting-it). [The copy watch](the-move.md#the-copy-watch) is the same two runs by hand.
+On a dedicated watch bed, the size test enables Traefik's JSON access log before queuing either release. First-time setup briefly replaces the test proxy, preserving the routes volume. It keeps the narrow log enabled for repeat runs. The access records keep timing, status, router, selected service, backend and request count.
+
+The watch verifies the original through its site. It removes the test attachment from the request’s verified, mounted clone, checks recovery through the site, then measures a successful release. A pre-release access record must still be present when the timing is read back. The watch selects all records for this lane and generation, then compares the earliest response completions. Response completion is the proxy's UTC start time plus its duration in nanoseconds. Other visitors contribute even if the watch's own request is still in flight. [Traefik access-log fields](https://doc.traefik.io/traefik/v3.7/reference/install-configuration/observability/logs-and-accesslogs/#available-fields)

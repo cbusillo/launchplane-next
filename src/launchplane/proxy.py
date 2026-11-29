@@ -3,6 +3,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from importlib.resources import files
@@ -124,10 +125,14 @@ def instance_url(container: str) -> str:
 
 # A first line, a comment to the proxy, says which installation a route is: one put back is not the file read before.
 def route_text(web_address: str, container: str, generation: str = "", attempt: int = 0) -> str:
-    router = {"rule": f"Host(`{web_address}`)", "entryPoints": [ENTRY_POINT], "service": web_address}
-    target = {"loadBalancer": {"servers": [{"url": instance_url(container)}]}}
-    route = json.dumps({"http": {"routers": {web_address: router}, "services": {web_address: target}}}, indent=2)
+    route = route_body(web_address, container, generation or web_address)
     return f"# {generation} {attempt}\n{route}" if generation else route
+
+
+def route_body(web_address: str, container: str, service: str) -> str:
+    router = {"rule": f"Host(`{web_address}`)", "entryPoints": [ENTRY_POINT], "service": service}
+    target = {"loadBalancer": {"servers": [{"url": instance_url(container)}]}}
+    return json.dumps({"http": {"routers": {web_address: router}, "services": {service: target}}}, indent=2)
 
 
 def container_behind(router: LoadedRouter, services: Mapping[str, object]) -> str:
@@ -170,7 +175,11 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
     first, _, rest = text.partition("\n")
     body = rest if first.startswith("#") else text
     found = INSTANCE_URL.search(body)
-    if found is None or body != route_text(web_address, found["container"]):
+    stamp = first.removeprefix("# ") if first.startswith("# ") else ""
+    generation = stamp.partition(" ")[0]
+    if found is None or not any(
+        body == route_body(web_address, found["container"], service) for service in (generation, web_address) if service
+    ):
         return Unread(asked=f"The routes file {route_file_of(web_address)}", why="it is not the route Launchplane writes")
     return WrittenRoute(found["container"], written_at, text, first.removeprefix("# ") if body is rest else "")
 
@@ -270,7 +279,7 @@ class TraefikProxy:
         result = self.fetch("--header", f"Host: {web_address}", WEB_ADDRESS_URL)
         return None if result.succeeded else result.output
 
-    def check_instance(self, container: str, health_path: str, command: Sequence[str] = ()) -> None:
+    def await_steady_http(self, container: str, health_path: str) -> None:
         started = self.clock()
         answering_since: float | None = None
         while True:
@@ -286,7 +295,20 @@ class TraefikProxy:
             elif answering_since is None:
                 answering_since = now
             elif now - answering_since >= self.steady_seconds:
-                break
+                return
             self.sleep(POLL_SECONDS)
-        if command and not (ran := self.host.run_in(container, [*command])).succeeded:
+
+    def check_instance(self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False) -> None:
+        if command and updated_copy:
+            # The update committed before this process started. The registry check needs the copy, not a web response.
+            with ThreadPoolExecutor(max_workers=1) as checks:
+                kind = checks.submit(self.host.run_in, container, list(command))
+                self.await_steady_http(container, health_path)
+                ran = kind.result()
+        else:
+            self.await_steady_http(container, health_path)
+            if not command:
+                return
+            ran = self.host.run_in(container, list(command))
+        if not ran.succeeded:
             raise CheckFailed(f"{container} answers the proxy, and the check of its kind, run in it, failed: {ran.output}")

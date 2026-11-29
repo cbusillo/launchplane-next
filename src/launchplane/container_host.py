@@ -36,6 +36,7 @@ from launchplane.docker_answers import (
     DOCKER_CONTAINER_DETAILS,
     DOCKER_NETWORK,
     DOCKER_SYSTEM_TIME,
+    DOCKER_VOLUME_LIST,
     GATEWAY_MODE_OPTION,
     GENERATION_LABEL,
     INSTANCE_LABEL,
@@ -64,7 +65,7 @@ from launchplane.docker_answers import (
     tar_of,
 )
 from launchplane.host_images import HostImages
-from launchplane.host_logins import AccessRulesMismatch, Filters, HostLogins
+from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
 from launchplane.instance import (
     LANE_NETWORK,
@@ -80,7 +81,8 @@ from launchplane.instance import (
     background_service_container_of,
     new_password,
 )
-from launchplane.steps import CopyVolume, Initialize, Update
+from launchplane.steps import CloneDataSet, Initialize, Update
+from launchplane.storage import Storage
 from launchplane.telling import NOBODY, Said, Witness
 
 DOCKER_API_VERSION = "1.47"
@@ -91,13 +93,6 @@ LOG_TAIL_LINES = 20
 DATABASE_DEADLINE_SECONDS = 60
 BACKGROUND_SERVICE_DEADLINE_MARGIN_SECONDS = 15
 POLL_SECONDS = 0.5
-# How long one volume may take to copy. Its lane shows the back soon page for that long.
-COPY_DEADLINE_SECONDS = 300
-# debian:trixie-slim. Its cp hands each file to the kernel to copy, which shares the blocks where the file system can.
-COPIER_IMAGE = "debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
-# Everything in the volume as it is, then every byte read again from both: a file the copy lacks or has too many fails it.
-# The copy is written where the database image keeps its one volume, so the copier is given no other volume to write.
-COPY_COMMAND = ["sh", "-c", f"cp -a --reflink=auto /from/. {DATA_PATH}/ && diff -r --no-dereference /from {DATA_PATH} && sync"]
 # How long the host waits for what is run once. A command that must end sooner ends itself.
 RUN_ONCE_DEADLINE_SECONDS = 900
 EMPTY_DATABASE = """\
@@ -222,6 +217,7 @@ class ContainerHost:
         self.sleep = sleep
         self.clock = clock
         self.secrets = HostSecrets()
+        self.storage = Storage.configured(client, address)
         self.images = HostImages(client, address, self.secrets)
         self.logins = HostLogins(client, address, self.secrets)
         # Every lane shares the proxy, the back soon page and their networks. Each is looked for and made while this is
@@ -260,7 +256,10 @@ class ContainerHost:
     def read(self, lane: Lane | None = None) -> OnHost:
         return read_whole(lambda: self.read_once(lane), self.address)
 
-    def read_once(self, lane: Lane | None) -> OnHost:
+    def read_for_move(self, lane: Lane) -> OnHost:
+        return read_whole(lambda: self.read_once(lane, storage=False), self.address)
+
+    def read_once(self, lane: Lane | None, *, storage: bool = True) -> OnHost:
         with attempting(f"Listing the containers and volumes marked {PRODUCT_LABEL}, and the networks", self.address):
             found = self.described(lane)
             networks, volumes = self.list_networks(), self.list_marked("volumes", lane)
@@ -269,7 +268,27 @@ class ContainerHost:
         data_sets = [self.probed(each, held.get((each.product, each.data_set), set())) for each in on_host.data_sets]
         images = {summary.name: summary.image_id for summary in found.summaries}
         instances = [self.held_to_its_build(each, images[each.container]) for each in on_host.instances]
+        if storage and data_sets:
+            data_sets = self.read_storage(data_sets, volumes)
         return replace(on_host, data_sets=data_sets, instances=instances)
+
+    def inspect_data(self, found: DataSet) -> DataSet:
+        lane = (found.product, found.lane) if found.lane is not None else None
+        with attempting(f"Reading the mounted volumes of {found.data_set}", self.address):
+            return self.read_storage([found], self.list_marked("volumes", lane))[0]
+
+    def read_storage(self, found: list[DataSet], volumes: object) -> list[DataSet]:
+        try:
+            storage = self.lane_storage()
+            inventory = storage.inventory()
+        except ContainerHostError as error:
+            return [item.model_copy(update={"storage_error": str(error)}) for item in found]
+        listed = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
+        options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
+        return [
+            item.model_copy(update={"storage_ready": storage.ready(inventory, item) and self.volumes_match(item, options)})
+            for item in found
+        ]
 
     # A build that names a digest is the image the host has for that digest, whatever the instance's label says.
     def held_to_its_build(self, instance: RunningInstance, image: str) -> RunningInstance:
@@ -543,6 +562,19 @@ class ContainerHost:
             labels = data_set_labels(product, lane, data_set) | stamp_of(generation)
             self.create_network(f"launchplane-data-{data_set}", labels, quiet=True)
 
+    def lane_storage(self) -> Storage:
+        if self.storage is None:
+            raise ContainerHostRefused("Set LAUNCHPLANE_STORAGE_DATASET to the product-data filesystem delegated to this host.")
+        return self.storage
+
+    def volumes_match(self, found: DataSet, options: dict[str, dict[str, str] | None]) -> bool:
+        path = self.lane_storage().directory(found.data_set)
+        return bool(found.volumes) and all(
+            options.get(volume) == {"type": "none", "o": "bind", "device": str(path / part)}
+            for part, volumes in (("database", found.volumes), ("files", found.files))
+            for volume in volumes
+        )
+
     def create_data_set_volume(
         self, product: str, lane: str, data_set: str, files: bool = False, copy_of: str | None = None, generation: str | None = None
     ) -> None:
@@ -550,32 +582,31 @@ class ContainerHost:
         with attempting(f"Making the {part} volume of the data set {data_set}", self.address):
             copy = {} if copy_of is None else {COPY_OF_LABEL: copy_of}
             labels = data_set_labels(product, lane, data_set) | marks | copy | stamp_of(generation)
-            # Fetched while the lane still serves, not behind the back soon page.
-            if copy_of is not None:
-                self.images.ensure(COPIER_IMAGE)
-            self.client.volumes.create(f"launchplane-data-{data_set}-{part}", labels=labels)
+            options = self.lane_storage().volume_options(product, lane, data_set, part, fresh=copy_of is None)
+            name = f"launchplane-data-{data_set}-{part}"
+            volume = self.client.volumes.create(name, driver="local", driver_opts=options, labels=labels)
+            if volume.attrs.get("Options") != options or volume.attrs.get("Labels") != labels:
+                raise ContainerHostRefused(f"The existing volume {name} has another owner or backing directory.")
 
-    # Whether anything can still write the volume is asked at the moment of the copy, of every container on the host.
-    def copy_volume(self, copy: CopyVolume) -> None:
-        with attempting(f"Copying the volume {copy.source} to {copy.destination}", self.address):
-            mounted: Filters = {"volume": copy.source, "status": "running"}
-            writers = self.client.containers.list(filters=mounted)
-            if writers:
-                names = ", ".join(sorted(str(each.name) for each in writers))
-                raise ContainerHostRefused(f"{names} runs with the volume {copy.source} mounted, so it was not copied.")
-            copier = self.client.containers.create(
-                COPIER_IMAGE,
-                COPY_COMMAND,
-                name=f"{copy.destination}-copier",
-                labels=data_set_labels(copy.product, copy.lane, copy.data_set) | {PART_LABEL: "copier"},
-                volumes={copy.source: {"bind": "/from", "mode": "ro"}, copy.destination: {"bind": DATA_PATH, "mode": "rw"}},
-                network_mode="none",
-            )
-            copier.start()
-            exit_code = copier.wait(timeout=COPY_DEADLINE_SECONDS)["StatusCode"]
-            if exit_code != 0:
-                said = copier.logs(tail=LOG_TAIL_LINES).decode(errors="replace").strip() or "no log"
-                raise ContainerHostRefused(f"The copy of {copy.source} to {copy.destination} ended with code {exit_code}: {said}")
+    def require_idle_storage(self, data_set: str, volumes: tuple[str, ...], *, stopped_too: bool = False) -> None:
+        directory = self.lane_storage().directory(data_set)
+        containers = container_summaries(self.client.api.containers(all=stopped_too))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+        listed = checked(DOCKER_VOLUME_LIST, self.client.api.volumes(), "volume list").volumes or []  # pyright: ignore[reportUnknownMemberType]
+        devices = {item.name: (item.options or {}).get("device") for item in listed if item.driver == "local"}
+        for container in containers:
+            for mount in container.mounts:
+                backing = devices.get(mount.name or "") or mount.source
+                path = PurePosixPath(backing)
+                holds_parent = mount.writable and container.state != "exited" and directory.is_relative_to(path)
+                if mount.name in volumes or path.is_relative_to(directory) or holds_parent:
+                    raise ContainerHostRefused(
+                        f"{container.name} holds a mount on data set {data_set}; its storage is still in use."
+                    )
+
+    def clone_data_set(self, copy: CloneDataSet) -> None:
+        with attempting(f"Cloning the data set {copy.source} to {copy.destination}", self.address):
+            self.require_idle_storage(copy.source, copy.volumes)
+            self.lane_storage().clone(copy)
 
     def create_database(self, product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> None:
         with attempting(f"Making the database of the data set {data_set}", self.address):
@@ -628,11 +659,14 @@ class ContainerHost:
         with attempting(f"Deleting the data set {found.data_set}", self.address):
             if found.initializer:
                 self.retire_container(found.initializer)
-            for part in (*found.databases, *found.copies):
+            for part in found.databases:
                 self.retire_container(part.container)
             for network in found.networks:
                 with suppress(NotFound):
                     self.client.networks.get(network.name).remove()
+            if self.storage is not None:
+                self.require_idle_storage(found.data_set, (*found.volumes, *found.files), stopped_too=True)
+                self.storage.remove(found)
             # Last, since a copy is known as one by its volumes: one Docker refuses to delete whole is still read as a copy.
             for volume in (*found.volumes, *found.files):
                 with suppress(NotFound):
