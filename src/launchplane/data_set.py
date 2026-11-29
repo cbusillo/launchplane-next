@@ -57,6 +57,29 @@ class Ask:
     in_one_transaction: bool = False
 
 
+FIRST_START_COMMITTED = Ask(
+    r"""\set settled true
+\if :settle
+SELECT bool_and(pg_terminate_backend(pid, 5000)) IS NOT FALSE AS settled FROM pg_stat_activity WHERE usename = :'login' \gset
+\endif
+\if :settled
+SELECT EXISTS (SELECT FROM pg_database WHERE datname = :'app') AS available \gset
+\if :available
+\connect :app
+SELECT to_regclass('public.ir_config_parameter') IS NOT NULL AS installed \gset
+\if :installed
+SELECT EXISTS (SELECT FROM public.ir_config_parameter WHERE key = 'launchplane.first_start' AND value = :'pair');
+\else
+SELECT false;
+\endif
+\else
+SELECT CASE WHEN EXISTS (SELECT FROM pg_roles WHERE rolname = :'login' AND rolcanlogin)
+            THEN 'app is missing and the initializer login still exists' ELSE 'missing' END;
+\endif
+\endif""",
+    database="postgres",
+)
+
 READ_RULES = Ask(
     "SELECT coalesce(json_agg(json_build_array(type, database, user_name, address, auth_method, error) ORDER BY line_number), '[]') "
     "FROM pg_hba_file_rules;",

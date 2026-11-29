@@ -12,6 +12,7 @@ from launchplane.instance import (
     Conflicting,
     DataSet,
     DataSetDatabase,
+    FirstStartState,
     InstanceState,
     LaneReading,
     LaneRoute,
@@ -334,6 +335,11 @@ def database_findings(found: DataSet, database: DataSetDatabase, of: Judged) -> 
 
 def data_set_findings(found: DataSet, of: Judged) -> list[Found]:
     part, subject = f"The data set {found.data_set}", found.data_set
+    doubled = [
+        Found(Weight.WRONG, subject, Kind.DOUBLED, f"{part} has {parts} where it must have one") for parts in doubled_parts(found)
+    ]
+    if found.first_start_state() is FirstStartState.SET_ASIDE and not any(each.data_set == subject for each in of.lane.instances):
+        return doubled
     missing = [
         (kind, word)
         for kind, word, parts in (
@@ -348,10 +354,7 @@ def data_set_findings(found: DataSet, of: Judged) -> list[Found]:
         missing.append((Kind.NO_FILES, "files volume"))
     return [
         *stamp_findings(subject, found.generation),
-        *[
-            Found(Weight.WRONG, subject, Kind.DOUBLED, f"{part} has {doubled} where it must have one")
-            for doubled in doubled_parts(found)
-        ],
+        *doubled,
         *[Found(Weight.UNFINISHED, subject, kind, f"{part} has no {word}") for kind, word in missing],
         *[
             Found(Weight.WRONG, subject, Kind.NOT_QUIET, f"{part}'s network {network.name} is not quiet")
@@ -469,7 +472,9 @@ def login_findings(lane: LaneReading) -> list[Found]:
         if database.state != InstanceState.RUNNING or not database.accepts_connections:
             continue
         if isinstance(unheld, tuple):
-            held_by_none = [f"The database {subject} has the login {login}, which no container holds" for login in unheld]
+            held_by_none = [
+                f"The database {subject} has the login {login}, which no container holds" for login in database.orphaned_logins
+            ]
             findings += [Found(Weight.UNFINISHED, subject, Kind.LOGIN_UNHELD, sentence) for sentence in held_by_none]
         else:
             sentence = str(unheld or Unread(asked=f"The logins of the database {subject}", why="they were not asked for"))

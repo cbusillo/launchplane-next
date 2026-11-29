@@ -1,6 +1,6 @@
 # Retiring a lane
 
-`POST /lanes/{product}/{lane}/retire` with the body `{}` retires one lane: the proxy stops sending its web address `{lane}.{product}.test` anywhere, then every background service and every instance of the lane is stopped and removed. It keeps no record.
+`POST /lanes/{product}/{lane}/retire` with the body `{}` retires one lane: the proxy stops sending its web address `{lane}.{product}.test` anywhere, then every background service and every instance of the lane is stopped and removed. It keeps no record. A request naming a set-aside first-start pair is refused before the route changes. Its data is kept.
 
 A web address left with no instance is retired by the product and lane it names. For example, `y-z.test-bed-x.test` is `/lanes/test-bed-x/y-z/retire`.
 

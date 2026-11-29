@@ -436,7 +436,7 @@ def test_a_refusal_before_the_back_soon_page_shows_fails_the_request_with_the_la
 def test_a_lane_with_no_instance_does_not_pick_between_its_data_set_and_a_copy_a_release_may_have_switched_to() -> None:
     served = copy_of_d1(databases=data_set_named("d2", STOPPED).databases)
     lane = Given(data_sets=(data_set_named("d1", STOPPED), served)).reading()
-    picked = lane_data_set(lane, None, "fresh")
+    picked = lane_data_set(lane, "fresh")
     assert isinstance(picked, Stop) and "has the data sets d1, d2" in picked.reason
 
 

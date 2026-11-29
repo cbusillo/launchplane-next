@@ -49,6 +49,10 @@ def of_data_set(product: str, data_set: str) -> list[str]:
     return [f"{PRODUCT_LABEL}={product}", f"{DATA_SET_LABEL}={data_set}"]
 
 
+class AccessRulesMismatch(ContainerHostRefused):
+    pass
+
+
 class HostLogins:
     def __init__(self, client: docker.DockerClient, address: str, secrets: HostSecrets) -> None:
         self.client = client
@@ -76,7 +80,7 @@ class HostLogins:
     def require_rules(self, use: DataSetUse) -> None:
         found = self.read(use.database_container, "Reading the access rules", READ_RULES, RULES_READ)
         if found != RULES_AS_READ:
-            raise ContainerHostRefused(
+            raise AccessRulesMismatch(
                 f"The database {use.database_container} of the data set {use.data_set} does not have Launchplane's access rules, "
                 f"so no instance was started on it. Nothing was deleted. It must have exactly:\n{RULES_FILE}\nIt has, as "
                 f"PostgreSQL reads them: {found}. Its set-up did not finish or its rules were changed. "

@@ -98,12 +98,25 @@ class DataSetDatabase(BaseModel, frozen=True):
     # Asked only of a server that accepts connections. A list that was read and is empty is ().
     unheld_logins: Answered[tuple[str, ...]] = None
 
+    @property
+    def orphaned_logins(self) -> tuple[str, ...]:
+        if self.state == InstanceState.RUNNING and self.accepts_connections and isinstance(self.unheld_logins, tuple):
+            return self.unheld_logins
+        return ()
+
 
 class VolumeCopy(BaseModel, frozen=True):
     container: str
     volume: str
     finished: bool
     stopped: bool
+
+
+class FirstStartState(StrEnum):
+    SETTING_UP = "setting up"
+    IN_USE = "in use"
+    COMMITTED = "committed"
+    SET_ASIDE = "set aside"
 
 
 class DataSet(BaseModel, frozen=True):
@@ -116,8 +129,24 @@ class DataSet(BaseModel, frozen=True):
     files: tuple[str, ...] = ()
     # Stamped on the first part of it that is made: its network, or the volumes of a copy.
     generation: Stamp = None
+    initializer: str | None = None
+    first_start_generation: str | None = None
+    set_aside: str | None = None
     copy_of: str | None = None
     copies: tuple[VolumeCopy, ...] = ()
+
+    commit_seen: bool | Unread | None = None
+
+    def first_start_state(self, *, selected: bool = False) -> FirstStartState | Unread | None:
+        if self.set_aside:
+            return FirstStartState.SET_ASIDE
+        if self.first_start_generation is None:
+            return None
+        if isinstance(self.commit_seen, Unread):
+            return self.commit_seen
+        if self.commit_seen:
+            return FirstStartState.COMMITTED
+        return FirstStartState.IN_USE if selected else FirstStartState.SETTING_UP
 
     # Each of its volumes was written by one copier that finished, and nothing began a copy that did not finish.
     @property
@@ -279,7 +308,12 @@ class LaneReading:
 
     @property
     def databases(self) -> list[DataSetDatabase]:
-        return [database for found in self.data_sets for database in found.databases]
+        return [
+            database
+            for found in self.data_sets
+            if found.first_start_state() is not FirstStartState.SET_ASIDE
+            for database in found.databases
+        ]
 
     def data_set(self, name: str | None) -> DataSet | None:
         return next((found for found in self.data_sets if found.data_set == name), None)

@@ -81,7 +81,8 @@ def wait_for(condition: Callable[[], bool], seconds: float) -> None:
 
 def launchplane_answers() -> bool:
     try:
-        return ask("/running", timeout=2)[0] == 200
+        with urllib.request.urlopen(f"{LAUNCHPLANE_URL}/", timeout=2) as page:  # noqa: S310 the configured test bed
+            return page.status == 200
     except OSError:
         return False
 
@@ -128,11 +129,11 @@ def kill_launchplane_and_end_the_request_working_on(product: str, lane: str) -> 
     kill_launchplane_and_end(working)
 
 
-def request_ended(request: int) -> dict[str, Any]:
+def request_ended(request: int, *, seconds: float = 120) -> dict[str, Any]:
     def has_ended() -> bool:
         return ask(f"/requests/{request}")[1]["stands"] in ("done", "failed", "cancelled", "replaced")
 
-    wait_for(has_ended, seconds=120)
+    wait_for(has_ended, seconds=seconds)
     return ask(f"/requests/{request}")[1]
 
 
