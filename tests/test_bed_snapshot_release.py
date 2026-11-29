@@ -53,7 +53,7 @@ def records_since(start: int) -> list[dict[str, Any]]:
 
 def visit(session: requests.Session) -> int:
     return session.get(
-        f"http://{SCRATCH_ADDRESS}/web/login", headers={"Host": ADDRESS}, timeout=15, allow_redirects=False
+        f"{instance_url(SCRATCH_ADDRESS)}/web/login", headers={"Host": ADDRESS}, timeout=15, allow_redirects=False
     ).status_code
 
 
