@@ -136,9 +136,13 @@ The first run pointed the copied lead's attachment at a missing file. The check 
 
 ## On the test bed
 
-```
-uv run pytest tests/test_copying.py -v
-LAUNCHPLANE_URL=http://launchplane.shiny:8700 uv run pytest tests/test_bed_copy.py -v -s
+Run `uv run pytest -q -s tests/test_bed_copy.py tests/test_bed_storage.py` with the paired bed URL, control and scratch shells, scratch address and delegated dataset set. The storage test writes to a clone, reads the original and removes a clone whose descendants are still needed.
+
+For the size watch, prepare an empty `step29-watch` fixture on the assigned bed. The input is the two-column size/count table used in the OPW-sized measurement above. The generator writes independent invented bytes. Preparation installs Odoo on the fixture, fills its data and leaves the original serving.
+
+```sh
+uv run python -m tests.test_bed_snapshot_release "$SIZE_COUNT_TABLE"
+LAUNCHPLANE_SIZE_WATCH=1 uv run pytest -q -s tests/test_bed_snapshot_release.py
 ```
 
-The bed test uses the lane `testing` of `test-bed-copy`, seeded as `tests/test_bed_odoo.py` seeds its lane, and removes what it made. With `-s` it prints the measured time and what was copied. Its second test runs under [the held Launchplane](the-move.md#holding-a-move-and-interrupting-it). [The copy watch](the-move.md#the-copy-watch) is the same two runs by hand.
+The watch verifies the original through its site, fails a candidate by damaging its attachment during the update on the clone, then runs a successful release. Both timings come from the visitor route.

@@ -1,10 +1,13 @@
 import os
+import shlex
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.bed import ask, ask_and_wait, needs_test_bed, on_scratch
-from tests.bed_odoo import LEAD_FILE, SignedIn, read_lane
+from tests.bed import ask, ask_and_wait, needs_test_bed, on_scratch, request_ended
+from tests.bed_odoo import LEAD_FILE, UPDATING, SignedIn, describe, pull_builds, read_lane, seed, serve_recorded_git_host
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.test_bed_tk_update import PSQL, back_soon_seconds
 
@@ -15,11 +18,17 @@ MOVE = f"/lanes/{PRODUCT}/{LANE}/move"
 
 
 def timed_release() -> tuple[float, dict[str, Any]]:
-    seconds, (_, result) = back_soon_seconds("/web/login", lambda: ask_and_wait(MOVE, {"run": LATER_RUN}, 120), ADDRESS)
+    def release() -> dict[str, Any]:
+        status, queued = ask(MOVE, {"run": LATER_RUN})
+        assert status == 202, queued
+        return request_ended(queued["id"])
+
+    seconds, request = back_soon_seconds("/web/login", release, ADDRESS)
     [card] = [card for card in ask("/running")[1]["cards"] if card["title"] == f"{PRODUCT} · {LANE}"]
-    notes = [row["note"] for row in card["rows"] if row["name"].startswith("Request ")]
-    print(f"First visitor 503 to first 200: {seconds:.2f} s. {result['outcome']}. {notes}", flush=True)  # noqa: T201
-    assert notes
+    [note] = [row["note"] for row in card["rows"] if row["name"] == f"Request {request['id']}"]
+    result = request["answer"]
+    print(f"First visitor 503 to first 200: {seconds:.2f} s. {result['outcome']}. {note}", flush=True)  # noqa: T201
+    assert note and all(pill["text"] != "in maintenance" for pill in card["pills"])
     return seconds, result
 
 
@@ -61,3 +70,39 @@ def test_an_opw_sized_release_serves_the_checked_copy_and_a_failed_check_returns
     assert SignedIn(PRODUCT, LANE).witness() == witness | {"type": "opportunity"}
     print(f"Failed candidate returned the original in {refused_seconds:.2f} s; new build served in {seconds:.2f} s.")  # noqa: T201
     assert seconds <= 30
+
+
+def prepare(size_table: Path) -> None:
+    running = ask("/running")[1]
+    if any(part["product"] == PRODUCT for part in [*running["instances"], *running["data_sets"]]):
+        raise ValueError(f"{PRODUCT} already has data on this bed. Use an empty watch lane.")
+    pull_builds()
+    serve_recorded_git_host()
+    describe(PRODUCT)
+    ask_and_wait(MOVE, {"run": RUN})
+    seed(PRODUCT, LANE)
+    status, moved = ask_and_wait(MOVE, {"run": RUN})
+    assert status == 200 and moved["outcome"] == "switched", moved
+    SignedIn(PRODUCT, LANE).make_lead()
+    describe(PRODUCT, UPDATING)
+    [source] = [part for part in ask("/running")[1]["data_sets"] if part["product"] == PRODUCT]
+    assert source["storage_ready"]
+    database = source["databases"][0]["container"]
+    sql = f"docker exec -i {database} {PSQL}"
+    on_scratch(sql, "create unlogged table step29_padding (n bigint, payload text)")
+    db_path, files_path = (
+        on_scratch(f"docker volume inspect --format '{{{{.Options.device}}}}' {volume}").strip()
+        for volume in (source["volumes"][0], source["files"][0])
+    )
+    while (missing := 1_268_299_891 - int(on_scratch(f"du -sb {shlex.quote(db_path)}").split()[0])) > 0:
+        rows = max(256, int(missing / 1171 * 0.99))
+        on_scratch(
+            f"{sql} --set=rows={rows:d}",
+            "insert into step29_padding select g, repeat(md5(g::text),32) from generate_series(1, :rows) g; checkpoint;",
+        )
+    script = Path(__file__).with_name("fill_snapshot_watch.py").read_text()
+    on_scratch(shlex.join(["python3", "-c", script, f"{files_path}/invented-size-fixture"]), given=size_table.read_text())
+
+
+if __name__ == "__main__":
+    prepare(Path(sys.argv[1]))
