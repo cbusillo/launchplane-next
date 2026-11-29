@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+docker compose run --rm -T -v "$PWD/sign-in.json:/run/sign-in.json:ro" odoo \
+    sh -ec 'exec odoo shell -c /etc/odoo.conf --addons-path="$ODOO_ADDONS_PATH" --data-dir=/volumes/data' <<'PY'
+import json
+from pathlib import Path
+
+settings = json.loads(Path("/run/sign-in.json").read_text())
+env["authentik.sso.config"].apply_from_values(settings["authentik"])
+env["authentik.sso.group.mapping"].ensure_default_mappings()
+parameters = env["ir.config_parameter"]
+parameters.set_str("web.base.url", settings["web_base_url"])
+parameters.set_bool("web.base.url.freeze", True)
+parameters.set_bool("authentik_sso.staff_login_only", True)
+env.cr.commit()
+PY

@@ -4,7 +4,6 @@ from collections.abc import Callable
 import pytest
 
 from launchplane.act import EVERY_LANE, MOST_STEPS, Lanes, Stopped, Waiting
-from launchplane.api import lane_answer
 from launchplane.container_host import Lane
 from launchplane.docker_answers import ContainerHostError
 from launchplane.gate import GateError
@@ -18,6 +17,7 @@ from launchplane.instance import (
 from launchplane.judge import Condition, Kind, Shown, Work
 from launchplane.product import Product, ProductError
 from launchplane.record import Asked, Kept, RecordError, Stands
+from launchplane.running import lane_answer
 from launchplane.steps import MaintenanceOutcome, Outcome, RetireOutcome
 from tests.pretend_host import (
     EARLIER,

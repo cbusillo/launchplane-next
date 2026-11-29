@@ -17,7 +17,7 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 INSPECTOR = Path("/Users/cbusillo/Applications/PyCharm.app/Contents/bin/inspect.sh")
 INSPECTOR_HOME = Path("/Volumes/Developer-Artifacts/host-caches/launchplane-pycharm")
 PROFILE = REPOSITORY / "scripts" / "inspection-profile.xml"
-INSPECTED_FOLDERS = ("src", "tests", "scripts")
+INSPECTED_FOLDERS = ("addons", "src", "tests", "scripts")
 ANALYZED_LINE_PREFIX = "Analyzing code in …/"
 AGGREGATE_REPORT_SUFFIX = "_aggregate.json"
 RESULTS_INDEX = ".descriptions.json"
@@ -166,6 +166,7 @@ def register_interpreter(name: str) -> None:
         Path(sysconfig.get_path("stdlib")),
         Path(sysconfig.get_path("stdlib")) / "lib-dynload",
         Path(sysconfig.get_path("purelib")),
+        REPOSITORY / ".venv" / "odoo-src",
         TYPESHED_STDLIB,
     )
     roots = "".join(f'<root url={quoteattr(root.as_uri())} type="simple" />' for root in library_roots)

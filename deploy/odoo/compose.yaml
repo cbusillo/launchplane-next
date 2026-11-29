@@ -1,0 +1,51 @@
+name: launchplane-odoo
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    command: ["postgres", "-c", "listen_addresses="]
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+    secrets: [postgres_password, odoo_password]
+    volumes:
+      - ./database.sql:/docker-entrypoint-initdb.d/odoo.sql:ro
+      - database:/var/lib/postgresql/data
+      - socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qx postgres /proc/1/comm && pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  odoo:
+    build:
+      context: ../..
+      dockerfile: deploy/odoo/Dockerfile
+      additional_contexts:
+        shared: https://github.com/cbusillo/odoo-shared-addons.git#d07d6add72bcaa6514a2f7bf47513a8050f0f94b
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec", 'export PGPASSWORD="$$(cat /run/secrets/odoo_password)" && exec "$$@"', "odoo"]
+    command: ["odoo", "-c", "/etc/odoo.conf"]
+    secrets: [odoo_password]
+    environment:
+      LAUNCHPLANE_CONTAINER_HOST: ${LAUNCHPLANE_CONTAINER_HOST:-}
+      LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS: /run/launchplane/tls
+    ports:
+      - "${ODOO_LISTEN_ADDRESS:-127.0.0.1}:8701:8069"
+    volumes:
+      - ./tls:/run/launchplane/tls:ro
+      - ./odoo.conf:/etc/odoo.conf:ro
+      - files:/volumes/data
+      - socket:/var/run/postgresql
+volumes:
+  database:
+  files:
+  socket:
+secrets:
+  postgres_password:
+    file: ./private/postgres-password
+  odoo_password:
+    file: ./private/odoo-password

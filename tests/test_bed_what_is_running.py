@@ -1,3 +1,4 @@
+import os
 import shlex
 import socket
 import time
@@ -6,7 +7,17 @@ from contextlib import contextmanager
 
 import pytest
 
-from tests.bed import CONTROL_ADDRESS, ask, needs_test_bed, on_scratch, read_running, remove_product_copies
+from launchplane.running import RunningAnswer
+from tests.bed import (
+    CONTROL_ADDRESS,
+    SCRATCH_ADDRESS,
+    ask,
+    needs_test_bed,
+    on_control,
+    on_scratch,
+    read_running,
+    remove_product_copies,
+)
 
 PRODUCT = "test-bed-placed"
 AWKWARD_BUILD = 'build "1", with a comma'
@@ -15,7 +26,9 @@ pytestmark = needs_test_bed
 
 
 def copies_by_lane() -> dict[str, dict[str, str]]:
-    return {copy["lane"]: copy for copy in read_running()["instances"] if copy["product"] == PRODUCT}
+    body = read_running()
+    RunningAnswer.model_validate(body)
+    return {copy["lane"]: copy for copy in body["instances"] if copy["product"] == PRODUCT}
 
 
 def place_copy(lane: str, build: str) -> None:
@@ -32,13 +45,19 @@ def clean_scratch() -> Iterator[None]:
 
 @contextmanager
 def control_cut_off_from_scratch() -> Generator[None]:
-    control_address = socket.gethostbyname(CONTROL_ADDRESS)
-    rule = f"INPUT --source {control_address} --protocol tcp --dport 2376 --jump DROP"
-    on_scratch(f"iptables --insert {rule}")
+    if container := os.environ.get("LAUNCHPLANE_CONTROL_CONTAINER"):
+        pid = int(on_control(f"docker inspect --format '{{{{.State.Pid}}}}' {shlex.quote(container)}"))
+        command, run = f"nsenter -t {pid} -n iptables", on_control
+        chain = f"OUTPUT --destination {socket.gethostbyname(SCRATCH_ADDRESS)}"
+    else:
+        command, run = "iptables", on_scratch
+        chain = f"INPUT --source {socket.gethostbyname(CONTROL_ADDRESS)}"
+    rule = f"{chain} --protocol tcp --dport 2376 --jump DROP"
+    run(f"{command} --insert {rule}")
     try:
         yield
     finally:
-        on_scratch(f"iptables --delete {rule}")
+        run(f"{command} --delete {rule}")
 
 
 @pytest.mark.usefixtures("clean_scratch")
