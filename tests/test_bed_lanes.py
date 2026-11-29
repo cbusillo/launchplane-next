@@ -7,7 +7,10 @@ import pytest
 
 from tests.bed import (
     ask,
-    kill_launchplane,
+    hold,
+    kill_held_launchplane,
+    launchplane_held,
+    let_go,
     move_lane,
     needs_test_bed,
     read_running,
@@ -16,6 +19,7 @@ from tests.bed import (
     retire,
     server_answering,
     wait_for,
+    wait_until_stopped_at,
 )
 
 pytestmark = needs_test_bed
@@ -89,12 +93,17 @@ def test_a_move_cancelled_by_hand_before_the_switch_leaves_the_lane_as_it_was() 
 
 @pytest.mark.usefixtures("lanes_on_a")
 def test_a_request_being_cancelled_when_launchplane_is_killed_is_still_cancelled_and_put_back_after_the_restart() -> None:
-    request = asked_to_move(LANE, BUILD_B)
-    wait_for(build_b_is_being_checked, seconds=30)
-    status, marked = ask(f"/requests/{request}/cancel", {})
-    kill_launchplane()
-    ended = request_ended(request)
-    assert (status, marked["stands"]) == (202, "working"), marked
+    with launchplane_held():
+        point = "after.proxy.request_instance"
+        hold(f"{point}?only={PRODUCT}-{LANE}-")
+        request = asked_to_move(LANE, BUILD_B)
+        wait_until_stopped_at(point)
+        status, marked = ask(f"/requests/{request}/cancel", {})
+        assert status == 202, marked
+        assert (marked["id"], marked["stands"]) == (request, "working"), marked
+        kill_held_launchplane()
+        let_go(point)
+        ended = request_ended(request)
     assert (ended["stands"], [attempt["ended"] for attempt in ended["attempts"]]) == ("cancelled", ["interrupted", "cancelled"]), (
         ended
     )
