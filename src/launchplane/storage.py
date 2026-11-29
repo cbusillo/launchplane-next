@@ -5,6 +5,7 @@ import shlex
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import PurePosixPath
 
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
@@ -29,6 +30,16 @@ class Filesystem:
 type Inventory = dict[str, Filesystem]
 
 
+def run_on(shell: str, *args: str) -> str:
+    try:
+        answer = subprocess.run([shell, shlex.join(args)], capture_output=True, text=True, timeout=15, check=False)  # noqa: S603
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ContainerHostError(f"Storage did not answer {args[0]}: {error}") from error
+    if answer.returncode:
+        raise ContainerHostRefused(f"Storage refused {shlex.join(args)}: {answer.stderr.strip()}")
+    return answer.stdout
+
+
 @dataclass(frozen=True)
 class Storage:
     root: str
@@ -41,16 +52,7 @@ class Storage:
         if not (root and shell):
             return None
 
-        def run(*args: str) -> str:
-            try:
-                answer = subprocess.run([shell, shlex.join(args)], capture_output=True, text=True, timeout=15, check=False)  # noqa: S603
-            except (OSError, subprocess.TimeoutExpired) as error:
-                raise ContainerHostError(f"Storage did not answer {args[0]}: {error}") from error
-            if answer.returncode:
-                raise ContainerHostRefused(f"Storage refused {shlex.join(args)}: {answer.stderr.strip()}")
-            return answer.stdout
-
-        return cls(root, run)
+        return cls(root, partial(run_on, shell))
 
     def inventory(self) -> Inventory:
         fields = f"name,origin,mounted,mountpoint,{OWNER},{BIRTH}"

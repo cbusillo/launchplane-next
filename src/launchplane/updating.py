@@ -81,13 +81,13 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
     refused = any(isinstance(each, steps.CheckRefused) for each in move.done)
     if move.gate.verdict is Verdict.ABANDONED or given_up(move) or refused:
         return back_step(move, of)
+    copy = of.copy
     if (
-        of.copy is not None
-        and of.copy.networks
+        copy is not None
+        and copy.networks
         and not any(isinstance(each, steps.EditRoute) and each.to == BACK_SOON for each in move.done)
     ):
         return GiveUp(NOT_FINISHED)
-    copy = of.copy
     step = candidate_step(move, copy) if copy is not None and of.is_whole else copying.copy_step(of)
     return GiveUp(step.reason) if type(step) is Stop else step
 
