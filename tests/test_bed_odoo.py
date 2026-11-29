@@ -1,19 +1,17 @@
+import base64
 import hashlib
 import shlex
 import subprocess
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
-from html.parser import HTMLParser
 from typing import Any
 
 import pytest
-import requests
 
 from launchplane.odoo import FILES_PATH, SERVER, USER
 from launchplane.product import Product
 from tests.bed import (
-    SCRATCH_ADDRESS,
     ask,
     ask_and_wait,
     hold,
@@ -194,40 +192,30 @@ def odoo() -> Iterator[str]:
         stop_recorded_git_host()
 
 
-class LoginForm(HTMLParser):
-    csrf = ""
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        fields = dict(attrs)
-        if tag == "input" and fields.get("name") == "csrf_token":
-            self.csrf = fields.get("value") or ""
-
-
 def visit_attachment(product: str, container: str) -> bytes:
     lookup = f"""attachment = env["ir.attachment"].search([("name", "=", {ATTACHMENT!r})])
 print(attachment.id, attachment._get_raw_access_token())
 """
-    result = on_scratch(f"docker exec -i {container} {SERVER} shell --no-http --log-level=error", given=lookup)
-    record, authorization = result.strip().splitlines()[-1].split()
-    # Send the file authorization in the form body so it stays out of URLs and access logs.
-    with requests.Session() as visitor:
-        visitor.trust_env = False
-        visitor.headers["Host"] = f"{LANE}.{product}.test"
-        address = f"http://{SCRATCH_ADDRESS}"
-        login = visitor.get(f"{address}/web/login", timeout=30)
-        login.raise_for_status()
-        assert "password" in login.text
-        form = LoginForm()
-        form.feed(login.text)
-        assert form.csrf
-        file = visitor.post(
-            f"{address}/web/content/{int(record)}",
-            data={"csrf_token": form.csrf, "access_token": authorization},
-            allow_redirects=False,
-            timeout=30,
-        )
-        assert file.status_code == 200
-        return file.content
+    # Only the visitor gets the file authorization, over stdin and then in the HTTP form body on loopback.
+    visit = f"""import base64, sys
+import requests
+from lxml import html
+record, authorization = sys.stdin.read().strip().splitlines()[-1].split()
+with requests.Session() as visitor:
+    visitor.trust_env = False
+    visitor.headers["Host"] = "{LANE}.{product}.test"
+    page = visitor.get("http://127.0.0.1/web/login", timeout=30)
+    page.raise_for_status()
+    [csrf] = html.fromstring(page.content).xpath("//form[.//input[@name='password']]//input[@name='csrf_token']/@value")
+    form = {{"csrf_token": csrf, "access_token": authorization}}
+    download = visitor.post(f"http://127.0.0.1/web/content/{{int(record)}}", data=form, allow_redirects=False, timeout=30)
+    if download.status_code != 200:
+        raise SystemExit(f"Odoo answered the attachment download with HTTP {{download.status_code}}.")
+    print(base64.b64encode(download.content).decode())
+"""
+    reader = shlex.join(["docker", "run", "--rm", "-i", "--network", "host", "--entrypoint", "python3", build_of(RUN), "-c", visit])
+    content = on_scratch(f"docker exec -i {container} {SERVER} shell --no-http --log-level=error | {reader}", given=lookup)
+    return base64.b64decode(content.strip(), validate=True)
 
 
 def test_first_start_from_descriptions(odoo: str) -> None:
