@@ -217,7 +217,7 @@ class ContainerHost:
         self.sleep = sleep
         self.clock = clock
         self.secrets = HostSecrets()
-        self.storage = Storage.configured()
+        self.storage = Storage.configured(client, address)
         self.images = HostImages(client, address, self.secrets)
         self.logins = HostLogins(client, address, self.secrets)
         # Every lane shares the proxy, the back soon page and their networks. Each is looked for and made while this is
@@ -557,7 +557,7 @@ class ContainerHost:
 
     def lane_storage(self) -> Storage:
         if self.storage is None:
-            raise ContainerHostRefused("The control service has no configured connection to the storage delegated to this host.")
+            raise ContainerHostRefused("Set LAUNCHPLANE_STORAGE_DATASET to the product-data filesystem delegated to this host.")
         return self.storage
 
     def volumes_match(self, found: DataSet, options: dict[str, dict[str, str] | None]) -> bool:
@@ -590,7 +590,8 @@ class ContainerHost:
             for mount in container.mounts:
                 backing = devices.get(mount.name or "") or mount.source
                 path = PurePosixPath(backing)
-                if mount.name in volumes or path.is_relative_to(directory) or directory.is_relative_to(path):
+                holds_parent = mount.writable and container.state != "exited" and directory.is_relative_to(path)
+                if mount.name in volumes or path.is_relative_to(directory) or holds_parent:
                     raise ContainerHostRefused(
                         f"{container.name} holds a mount on data set {data_set}; its storage is still in use."
                     )

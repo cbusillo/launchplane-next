@@ -1,0 +1,15 @@
+#!/bin/sh
+# Run inside the scratch guest so the helper uses its installed OpenZFS userspace version.
+set -eu
+context=$(mktemp -d)
+trap 'rm -rf -- "$context"' EXIT
+cd "$context"
+dpkg-query -W -f='${source:Package} ${Package}=${Version} ${db:Status-Status}\n' |
+    awk '$1 == "zfs-linux" && $3 == "installed" && $2 ~ /^(lib|zfsutils-linux=)/ {print $2}' |
+    xargs -r apt-get download
+cat > Dockerfile <<'DOCKERFILE'
+FROM debian:trixie-slim
+COPY *.deb /tmp/packages/
+RUN apt-get update && apt-get install -y --no-install-recommends /tmp/packages/*.deb mount && rm -rf /tmp/packages /var/lib/apt/lists/*
+DOCKERFILE
+docker build --tag launchplane-storage:1 .

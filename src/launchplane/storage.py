@@ -1,14 +1,17 @@
 import csv
 import os
 import re
-import shlex
-import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import PurePosixPath
 
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
+import docker
+from docker.errors import NotFound
+from docker.types import Mount
+
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
 from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
 
@@ -30,14 +33,30 @@ class Filesystem:
 type Inventory = dict[str, Filesystem]
 
 
-def run_on(shell: str, *args: str) -> str:
-    try:
-        answer = subprocess.run([shell, shlex.join(args)], capture_output=True, text=True, timeout=15, check=False)  # noqa: S603
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise ContainerHostError(f"Storage did not answer {args[0]}: {error}") from error
-    if answer.returncode:
-        raise ContainerHostRefused(f"Storage refused {shlex.join(args)}: {answer.stderr.strip()}")
-    return answer.stdout
+def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
+    reading = args[:2] == ("zfs", "list")
+    mount = Mount(str(DATA), str(DATA), type="bind", read_only=reading, propagation="rslave" if reading else "rshared")
+    with attempting(f"Running {' '.join(args)} on the delegated storage", address):
+        helper = client.containers.create(
+            "launchplane-storage:1",
+            list(args),
+            network_mode="none",
+            read_only=True,
+            cap_drop=["ALL"],
+            cap_add=["SYS_ADMIN"] if args[0] == "zfs" and not reading else [],
+            devices=["/dev/zfs:/dev/zfs:rw"],
+            mounts=[mount],
+        )
+        try:
+            helper.start()
+            status = helper.wait(timeout=15)["StatusCode"]
+            output = helper.logs().decode(errors="replace").strip()
+            if status:
+                raise ContainerHostRefused(f"Storage refused {' '.join(args)}: {output}")
+            return output
+        finally:
+            with suppress(NotFound):
+                helper.remove(force=True)
 
 
 @dataclass(frozen=True)
@@ -46,13 +65,12 @@ class Storage:
     run: Callable[..., str]
 
     @classmethod
-    def configured(cls) -> Storage | None:
+    def configured(cls, client: docker.DockerClient, address: str) -> Storage | None:
         root = os.environ.get("LAUNCHPLANE_STORAGE_DATASET")
-        shell = os.environ.get("LAUNCHPLANE_STORAGE_SHELL")
-        if not (root and shell):
+        if not root:
             return None
 
-        return cls(root, partial(run_on, shell))
+        return cls(root, partial(run_on, client, address))
 
     def inventory(self) -> Inventory:
         fields = f"name,origin,mounted,mountpoint,{OWNER},{BIRTH}"
