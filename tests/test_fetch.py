@@ -14,10 +14,10 @@ from launchplane import host_images
 from launchplane.container_host import DOCKER_API_VERSION, ContainerHost
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import LaneBuild
-from launchplane.judge import Work
-from launchplane.record import Asked, Record, Stands
+from launchplane.record import Record, Stands
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
+from tests.odoo_product import BUILD_B, MOVE_B
 from tests.pretend_host import WEB_ADDRESS
 from tests.recorded_git_host import RUN, build_of
 from tests.test_updating import serving
@@ -114,8 +114,8 @@ def test_a_failed_fetch_ends_the_updating_move_with_its_reason_while_the_origina
     registry.failure = failure
     proxy.host.prepare_build = host.prepare_build
     monkeypatch.setattr(host_images, "PULL_SECONDS", 0.25 if failure == "stall" else 3.0)
-    image = build_of(RUN)
-    request = record.write(Asked(product="site", lane="testing", work=Work.MOVE, build=image, run=RUN), CALLER, None)
+    image = BUILD_B.build
+    request = record.write(MOVE_B, CALLER, None)
     assert Worker(record, lanes, NO_SECRETS).work_next()
     kept = kept_of(record, request.id)
     assert kept.stands is Stands.FAILED and len(kept.attempts) == 1

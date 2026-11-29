@@ -16,11 +16,13 @@ curl -X POST http://launchplane.shiny:8700/requests/<id>/cancel
 Each of the five calls writes a request and answers `202` with the request and a `Location` header, `/requests/<id>`. Nothing on the host has changed yet.
 
 - **`?wait=<seconds>`**, up to 3600. The call answers when the request ends, with the status and body the call had before requests were kept: `200` with the result, `422` with the result for an outcome that is not a success, or `503` with `error` when it stopped. A request that was cancelled answers `409` with `error`, saying by what and what was put back, and one that was replaced answers `409` saying by which request. If the request has not ended in that time, the answer is `202` with the request. The `Location` header is there either way.
-- **Asking the same thing of a lane while a request for it is waiting or working** writes nothing, replaces nothing and answers with that request, without a key or with one not used before. The same thing is the same call, lane, build and data set named for deleting. If that request is being cancelled, the call writes a new one.
+- **Asking the same thing of a lane while a request for it is waiting or working** writes nothing, replaces nothing and answers with that request, without a key or with one not used before. The same thing is the same call, lane, build, publishing run and data set named for deleting. If that request is being cancelled, the call writes a new one.
 - **Asking anything else of a lane** writes a new request, which waits. A lane has at most one request at work and one waiting, and the new request takes the waiting place. The request at work is not touched by it: it ends only by finishing, by failing, or by a [cancel](#cancelling) or a [give-up](#giving-up) a person asks for. The request that was waiting ends as `replaced`, with nothing done, and its `replaced_by` names the new request. The new request is worked once the one at work has ended. The record itself refuses a lane a second request that waits.
 - **`Idempotency-Key: <text>`**. The same key with the same call and body answers with the request already written, whether or not it has ended. The same key with anything else answers `409` and writes nothing. A key is never forgotten and never shown: the record keeps only its SHA-256 digest. A key says only that a call is one sent before: a call with a key not used before is held to its lane's rule like any other. When it is answered with a request already waiting or working, the key is kept against that request, so the same key sent again at any later time answers with that request, however it has ended.
 - **`422`** with `error` also answers a call that carries a secret a container holds, in any part of it. Nothing is written.
 - **`503`** with `error` means the record could not be reached, and whether the request was written is then not known: the call may repeat a request already written, with a key or without one, and a write may have landed before the record was lost. If it was written, it will be worked. Asking again with the same key answers with it if it was, and `GET /requests` lists it.
+
+A website that declares a publisher takes a publishing run. If it gains a publisher while a literal image request is waiting, the worker refuses that request before fetching or switching. A request that named a verified run keeps its saved digest.
 
 ## Reading
 
@@ -32,7 +34,7 @@ Each of the five calls writes a request and answers `202` with the request and a
 | `generation` | The number of the release this request is, stamped on what it makes: see [the move](the-move.md#what-it-does). No other request has it, also after the record is lost and made again. |
 | `work` | `moving`, `retiring`, `beginning maintenance`, `ending maintenance` or `copying`. |
 | `build`, `delete_data_set` | Exactly what was asked: the build of a move, the data set a retire named for deleting. |
-| `run` | The publishing run a move of [an Odoo product](odoo.md#a-build-is-a-publishing-run) named. Its `build` is then the image that run was verified to have published. |
+| `run` | The [publishing run](odoo.md#a-build-is-a-publishing-run) a website or Odoo move named. Its `build` is then the image that run was verified to have published. |
 | `asked_by`, `asked_at` | The address the call came from, and when. Nobody is known by name yet. |
 | `stands` | `waiting`, `working`, `done`, `failed`, `cancelled` or `replaced`. |
 | `ended_at`, `answer`, `error` | When it ended; the result the call answers with `?wait=`, or for a cancelled request what [cancelling](#cancelling) left; the real error of a request that failed, or why a request that is still working is not finished yet. |

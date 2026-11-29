@@ -383,16 +383,13 @@ class Lanes:
             nonlocal reserved
             move = self.release(judged, done, *of, fresh=reserved)
             step = updating.decide(move, cancel)
-            if (
-                not done
-                and cancel is None
-                and move.gate.verdict is Verdict.NONE
-                and not move.lane.route.in_maintenance
-                and not isinstance(step, Done | Stop)
-            ):
-                # Preparing the build uses neither proposed lane name.
-                reserved = move.fresh
-                return steps.PrepareBuild(target)
+            if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
+                if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
+                    return literal
+                if not isinstance(step, Done | Stop):
+                    # Preparing the build uses neither proposed lane name.
+                    reserved = move.fresh
+                    return steps.PrepareBuild(target)
             reserved = None
             return step
 

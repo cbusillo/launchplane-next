@@ -21,7 +21,7 @@ from launchplane.steps import Cancel, CopyOutcome, CopyVolume, GiveUp, StopPart
 from launchplane.telling import Witness
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
-from tests.odoo_product import TK
+from tests.odoo_product import BUILD_A, TK
 from tests.pretend_host import (
     EARLIER,
     GENERATION,
@@ -38,7 +38,6 @@ from tests.pretend_host import (
     on_data,
 )
 from tests.recording_docker import as_docker_client
-from tests.test_act import BUILD_A
 from tests.test_container_host import DATA_SET_LABELS, container, read
 from tests.test_worker import CALLER, kept_of
 

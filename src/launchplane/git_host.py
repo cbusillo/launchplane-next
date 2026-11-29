@@ -10,6 +10,7 @@ from githubkit.exception import GitHubException
 from pydantic import AliasPath, BaseModel, Field, ValidationError
 
 from launchplane.product import Product
+from launchplane.steps import Stop
 
 TOKEN_VARIABLE = "LAUNCHPLANE_GIT_HOST_TOKEN"  # noqa: S105 the name of the variable, not a token
 
@@ -41,14 +42,13 @@ class Builds:
     git_host: GitHub[Any] = field(default_factory=from_environment)
 
     def asked(self, product: str, build: str | None, run: int | None) -> str:
-        description = self.read_product(product)
-        source = description.odoo or description.publisher
-        if source is not None and run is not None and build is None:
-            return self.published(source.repository, source.workflow, source.image, run)
-        if source is None and build is not None and run is None:
-            return build
-        named = '"build": "<image>"' if source is None else f'"run": <number>, of a run of {source.workflow} in {source.repository}'
-        raise NotABuild(f"A move of {product} names its build as {{{named}}}, and in no other way. Nothing was changed.")
+        named = self.read_product(product).named_build(product, build, run)
+        if isinstance(named, Stop):
+            raise NotABuild(named.reason)
+        if isinstance(named, str):
+            return named
+        source, number = named
+        return self.published(source.repository, source.workflow, source.image, number)
 
     # A run can pass and publish nothing. One that published has a manifest for its attempt, which names the image by digest.
     def published(self, repository: str, workflow: str, image: str, run: int) -> str:

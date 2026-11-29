@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from launchplane.instance import Run
 from launchplane.odoo import Odoo
-from launchplane.steps import Check
+from launchplane.steps import Check, Stop
 from launchplane.workflow import Publisher
 
 
@@ -34,6 +34,15 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.publisher is not None and self.odoo is not None:
             raise ValueError("Declare the Odoo publisher once, in odoo.")
         return self
+
+    def named_build(self, name: str, image: str | None, run: int | None = None) -> str | tuple[Publisher, int] | Stop:
+        source = self.odoo or self.publisher
+        if source is not None and run is not None and image is None:
+            return source, run
+        if source is None and image is not None and run is None:
+            return image
+        named = '"build": "<image>"' if source is None else f'"run": <number>, of a run of {source.workflow} in {source.repository}'
+        return Stop(f"A move of {name} names its build as {{{named}}}, and in no other way. Nothing was changed.")
 
     @property
     def run(self) -> Run:

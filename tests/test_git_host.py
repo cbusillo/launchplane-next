@@ -13,10 +13,11 @@ from launchplane.act import Lanes
 from launchplane.api import create_app
 from launchplane.container_host import ContainerHost
 from launchplane.git_host import TOKEN_VARIABLE, Builds, GitHostError, NotABuild
-from launchplane.product import Product
+from launchplane.product import Product, ProductFolder
 from launchplane.record import Record
+from launchplane.worker import Worker
 from launchplane.workflow import Publisher
-from tests.given_secrets import GivenSecrets
+from tests.given_secrets import NO_SECRETS, GivenSecrets
 from tests.odoo_product import TK
 from tests.pretend_host import PretendHost, PretendProxy
 from tests.pretend_record import PretendRecord
@@ -255,3 +256,26 @@ def test_a_literal_digest_and_each_publishing_run_keep_their_own_request_and_ret
         rows.append(first.json()["id"])
     assert len(set(rows)) == 3
     assert app.post(move, json={"build": digest}, headers=KEY).json()["id"] == rows[0]
+
+
+def test_a_queued_literal_cannot_prepare_or_switch_after_the_website_declares_a_publisher(record: Record, tmp_path: Path) -> None:
+    products = ProductFolder(tmp_path)
+
+    host = PretendHost()
+    proxy = PretendProxy(host)
+    lanes = Lanes(host, proxy, products.read)
+    worker = Worker(record, lanes, NO_SECRETS)
+    app = TestClient(create_app(lanes.read_status, record, worker.wake, NO_SECRETS, lanes, Builds(products.read)))
+    move = "/lanes/site/testing/move"
+    tag = {"build": "site:latest"}
+    prepared: list[str] = []
+    host.prepare_build = lambda target: prepared.append(target.build)
+    queued = app.post(move, json=tag)
+    assert queued.status_code == 202
+    (tmp_path / "site.json").write_text(WEBSITE.model_dump_json(exclude_defaults=True))
+    refused = app.post(move, json=tag)
+    assert refused.status_code == 422
+    assert worker.work_next()
+    kept = app.get(queued.headers["location"]).json()
+    assert kept["stands"] == "failed" and refused.json()["error"] in kept["error"]
+    assert prepared == [] and not host.instances and not proxy.written
