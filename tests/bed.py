@@ -81,7 +81,8 @@ def wait_for(condition: Callable[[], bool], seconds: float) -> None:
 
 def launchplane_answers() -> bool:
     try:
-        return ask("/running", timeout=2)[0] == 200
+        with urllib.request.urlopen(f"{LAUNCHPLANE_URL}/", timeout=2) as page:  # noqa: S310 the configured test bed
+            return page.status == 200
     except OSError:
         return False
 
