@@ -386,19 +386,24 @@ def test_first_start_fresh_ask_finishes_the_pair_after_docker_refuses_a_volume(o
 
 
 def test_first_start_cancel_before_postgres_shows_the_set_aside_pair(odoo: str) -> None:
+    def pair_badges() -> list[str]:
+        [card] = [each for each in ask("/running")[1]["cards"] if each["title"] == f"{odoo} · testing"]
+        [row] = [each for each in card["rows"] if each["name"] == "Data set"]
+        return [pill["text"] for pill in row["pills"]]
+
     point = "before.host.create_data_set_volume"
     hold(point)
     status, asked = ask(f"/lanes/{odoo}/testing/move", {"run": RUN})
     assert status == 202
     wait_until_stopped_at(point)
+    [partial] = first_start_pairs(odoo)
+    assert not partial["databases"] and "in use" not in pair_badges()
     assert ask(f"/requests/{asked['id']}/cancel", {})[0] == 202
     let_go(point)
     assert request_ended(asked["id"])["stands"] == "cancelled"
     [pair] = first_start_pairs(odoo)
     assert not pair["databases"] and pair["set_aside"]
-    [card] = [each for each in ask("/running")[1]["cards"] if each["title"] == f"{odoo} · testing"]
-    [row] = [each for each in card["rows"] if each["name"] == "Data set"]
-    assert [pill["text"] for pill in row["pills"]] == ["set aside"]
+    assert pair_badges() == ["set aside"]
 
 
 @pytest.mark.parametrize("checkpoint", ["postgres", "rules"])
