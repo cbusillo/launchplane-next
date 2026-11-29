@@ -60,6 +60,10 @@ On November 28, the normal release API on bed 3 updated an Odoo lane with 843,02
 
 All three successful releases exceeded the 30-second target. In the last one, 9.30 s elapsed from starting the update process to asking it to stop, and 13.80 s from starting the candidate web process to recording its completed check. The request card identified the attachment failure and the successful switch in the two trials.
 
+On November 29, the corrected watch on the same original measured **28.90 s** to the updated build and **45.22 s** to the original after the candidate failed its attachment check. The watch matched both HTTP transitions to the release generation in the gate's route file and checked the returning instance against the API answer. It damaged only the mounted clone whose origin was that generation's snapshot. The original lead and attachment were readable through the site afterward.
+
+In the successful request, 5.88 s elapsed from the maintenance route command to starting the updater, 10.47 s from updater start to stop, and 10.74 s from candidate start to recording its completed check. The final visitor result is one observation under the 30-second limit; the earlier timings above show the variation.
+
 ### Earlier measurements
 
 The following measurements describe the file copier and the hand-driven storage trial.
@@ -165,4 +169,4 @@ uv run python -m tests.test_bed_snapshot_release "$SIZE_COUNT_TABLE"
 LAUNCHPLANE_SIZE_WATCH=1 uv run pytest -q -s tests/test_bed_snapshot_release.py
 ```
 
-The watch verifies the original through its site, fails a candidate by damaging its attachment during the update on the clone, then runs a successful release. Both timings come from the visitor route.
+The watch verifies the original through its site. It removes the test attachment from the request’s verified, mounted clone, checks recovery through the site, then measures a successful release. The observer must see a 200 before the release’s first 503 and match the returning 200 to the same generation and the instance named by that request.
