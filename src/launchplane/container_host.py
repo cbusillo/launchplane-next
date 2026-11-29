@@ -269,16 +269,17 @@ class ContainerHost:
         return replace(on_host, data_sets=data_sets, instances=instances)
 
     def read_storage(self, found: list[DataSet], volumes: object) -> list[DataSet]:
-        if not self.storage or not found:
+        if not found:
             return found
         try:
-            inventory = self.storage.inventory()
+            storage = self.lane_storage()
+            inventory = storage.inventory()
         except ContainerHostError as error:
             return [item.model_copy(update={"storage_error": str(error)}) for item in found]
         listed = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
         options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
         return [
-            item.model_copy(update={"storage_ready": self.storage.ready(inventory, item) and self.volumes_match(item, options)})
+            item.model_copy(update={"storage_ready": storage.ready(inventory, item) and self.volumes_match(item, options)})
             for item in found
         ]
 
@@ -556,7 +557,7 @@ class ContainerHost:
 
     def lane_storage(self) -> Storage:
         if self.storage is None:
-            raise ContainerHostRefused("Configure the delegated product storage on the scratch host before making lane data.")
+            raise ContainerHostRefused("The control service has no configured connection to the storage delegated to this host.")
         return self.storage
 
     def volumes_match(self, found: DataSet, options: dict[str, dict[str, str] | None]) -> bool:
