@@ -10,6 +10,6 @@ dpkg-query -W -f='${source:Package} ${Package}=${Version} ${db:Status-Status}\n'
 cat > Dockerfile <<'DOCKERFILE'
 FROM debian:trixie-slim
 COPY *.deb /tmp/packages/
-RUN apt-get update && apt-get install -y --no-install-recommends /tmp/packages/*.deb mount && rm -rf /tmp/packages /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends /tmp/packages/*.deb mount python3 && python3 -c 'type Inventory = dict; import csv, dataclasses, subprocess' && rm -rf /tmp/packages /var/lib/apt/lists/*
 DOCKERFILE
-docker build --tag launchplane-storage:1 .
+docker build --tag launchplane-storage:2 .

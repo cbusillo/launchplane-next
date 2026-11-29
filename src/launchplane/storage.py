@@ -28,7 +28,7 @@ def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
     mount = Mount(str(DATA), str(DATA), type="bind", read_only=reading, propagation="rslave" if reading else "rshared")
     with attempting(f"Running {' '.join(args)} on the delegated storage", address):
         helper = client.containers.create(
-            "launchplane-storage:1",
+            "launchplane-storage:2",
             command,
             network_mode="none",
             read_only=True,

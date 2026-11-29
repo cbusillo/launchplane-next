@@ -154,7 +154,7 @@ The first run pointed the copied lead's attachment at a missing file. The check 
 
 ## Provisioning the storage helper
 
-On a Debian 13 scratch host with OpenZFS tools installed, run `sh deploy/build-storage-helper` on the guest to build its local `launchplane-storage:1` image. The build uses the guest’s installed OpenZFS package versions. Create the host directory `/srv/launchplane/data` on a shared mount and set `LAUNCHPLANE_STORAGE_DATASET` in the paired control service's environment to the delegated parent dataset.
+On a Debian 13 scratch host with OpenZFS tools installed, run `sh deploy/build-storage-helper` on the guest to build its local `launchplane-storage:2` image. The build uses the guest’s installed OpenZFS package versions. Create the host directory `/srv/launchplane/data` on a shared mount and set `LAUNCHPLANE_STORAGE_DATASET` in the paired control service's environment to the delegated parent dataset.
 
 The control uses its existing Docker connection to start a network-isolated helper for each storage command. Its root filesystem is read-only. Only the storage helper receives the ZFS device; a shared bind mount publishes the resulting data mounts to the guest. Site containers receive only their named database or files volume. The helper image must already be installed when a lane moves.
 

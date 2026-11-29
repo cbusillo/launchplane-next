@@ -1,54 +1,36 @@
-"""Sample one request's visitor outage from the scratch host."""
+"""Read the visitor interval for one release from the serving proxy's access log."""
 
-import http.client
 import json
-import sys
-import time
-from collections.abc import Iterable, Iterator
-from pathlib import Path
+from collections.abc import Iterable
+from datetime import datetime
+from typing import Any
 
-type Route = tuple[str, str]
-type Sample = tuple[float, int, Route, Route]
-
-
-def installed(route: Path, address: str) -> Route:
-    stamp, body = route.read_bytes().split(b"\n", 1)
-    target = json.loads(body)["http"]["services"][address]["loadBalancer"]["servers"][0]["url"]
-    return stamp.decode().split()[1], target
+from launchplane.instance import BACK_SOON
+from launchplane.proxy import FROM_ROUTES_FILE, instance_url
 
 
-def visits(address: str, route: Path) -> Iterator[Sample]:
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        before = installed(route, address)
-        connection = http.client.HTTPConnection("127.0.0.1", timeout=10)
-        try:
-            connection.request("GET", "/web/login", headers={"Host": address})
-            response = connection.getresponse()
-            response.read()
-            yield time.monotonic(), response.status, before, installed(route, address)
-        finally:
-            connection.close()
-        time.sleep(0.05)
+def access_records(log: str) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for line in log.splitlines():
+        if line.startswith("{"):
+            entry = json.loads(line)
+            if "DownstreamStatus" in entry:
+                records.append(entry)
+    return records
 
 
-def outage(samples: Iterable[Sample], generation: str, maintenance: str) -> tuple[float, str]:
-    first = previous = None
-    for now, status, before, after in samples:
-        if first is None and status == 503 and after == (generation, maintenance):
-            assert previous == 200 and (before == after or before[1] != maintenance), (
-                "Missed the release's first maintenance response."
-            )
-            first = now
-        elif first is not None:
-            assert after[0] == generation, "Another request took the route during the measured outage."
-            if status == 200:
-                assert after[1] != maintenance and before[0] == generation
-                return now - first, after[1]
-        previous = status
-    raise TimeoutError(f"No complete visitor outage for generation {generation}.")
+def finished_at(record: dict[str, Any]) -> float:
+    return datetime.fromisoformat(record["StartUTC"]).timestamp() + record["Duration"] / 1_000_000_000
 
 
-if __name__ == "__main__":
-    site, filename, owner, back_soon = sys.argv[1:]
-    print(json.dumps(outage(visits(site, Path(filename)), owner, back_soon)))  # noqa: T201
+def outage(records: Iterable[dict[str, Any]], address: str, generation: str, target: str) -> float:
+    routed = [
+        row
+        for row in records
+        if row["RouterName"] == address + FROM_ROUTES_FILE and row["ServiceName"] == generation + FROM_ROUTES_FILE
+    ]
+    down = [finished_at(row) for row in routed if row["DownstreamStatus"] == 503 and row["ServiceURL"] == instance_url(BACK_SOON)]
+    up = [finished_at(row) for row in routed if row["DownstreamStatus"] == 200 and row["ServiceURL"] == target]
+    if not down or not up or min(up) <= min(down):
+        raise ValueError("The proxy did not record both ends of this release's visitor outage.")
+    return min(up) - min(down)

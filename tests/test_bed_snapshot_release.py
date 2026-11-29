@@ -1,4 +1,3 @@
-import json
 import os
 import re
 import shlex
@@ -8,12 +7,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
-from launchplane.instance import BACK_SOON
-from launchplane.proxy import PROXY, VOLUME_FOLDER, instance_url, route_file_of
+from launchplane.proxy import FROM_ROUTES_FILE, PROXY_NAME, instance_url
 from launchplane.storage import Storage
-from tests.bed import ask, ask_and_wait, needs_test_bed, on_scratch, request_ended, wait_for
+from tests.bed import SCRATCH_ADDRESS, ask, ask_and_wait, needs_test_bed, on_scratch, request_ended, wait_for
 from tests.bed_odoo import LEAD_FILE, UPDATING, SignedIn, describe, pull_builds, read_lane, seed, serve_recorded_git_host
+from tests.observe_release import access_records, outage
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.test_bed_tk_update import PSQL
 
@@ -47,21 +47,51 @@ def damage_clone(source: str, generation: str, attachment: str) -> None:
     wait_for(damage_if_mounted, seconds=90)
 
 
-def timed_release(route: str, source: str, attachment: str = "") -> tuple[float, dict[str, Any]]:
+def records_since(start: int) -> list[dict[str, Any]]:
+    return access_records(on_scratch(f"docker logs --since {start:d} {PROXY_NAME}"))
+
+
+def visit(session: requests.Session) -> int:
+    return session.get(
+        f"http://{SCRATCH_ADDRESS}/web/login", headers={"Host": ADDRESS}, timeout=15, allow_redirects=False
+    ).status_code
+
+
+def drive_visitors(start: int, generation: str) -> None:
+    with requests.Session() as session:
+
+        def returned() -> bool:
+            return visit(session) == 200 and any(
+                row["ServiceName"] == generation + FROM_ROUTES_FILE and row["DownstreamStatus"] == 200
+                for row in records_since(start)
+                if row.get("RouterName") == ADDRESS + FROM_ROUTES_FILE
+            )
+
+        wait_for(returned, seconds=120)
+
+
+def timed_release(source: str, attachment: str = "") -> tuple[float, dict[str, Any]]:
+    start = int(on_scratch("date +%s")) - 1
+    with requests.Session() as session:
+        assert visit(session) == 200
+    baseline = [
+        r for r in records_since(start) if r.get("RouterName") == ADDRESS + FROM_ROUTES_FILE and r["DownstreamStatus"] == 200
+    ]
+    assert baseline, "Enable the watch proxy's JSON access log before starting the size watch."
     status, queued = ask(MOVE, {"run": LATER_RUN})
     assert status == 202, queued
     generation = queued["generation"]
-    script = Path(__file__).with_name("observe_release.py").read_text()
-    with ThreadPoolExecutor(max_workers=1) as observer:
-        sample = observer.submit(
-            on_scratch, shlex.join(["python3", "-", ADDRESS, route, generation, instance_url(BACK_SOON)]), script
-        )
+    with ThreadPoolExecutor(max_workers=1) as visitors:
+        traffic = visitors.submit(drive_visitors, start, generation)
         if attachment:
             damage_clone(source, generation, attachment)
-        seconds, target = json.loads(sample.result())
+        traffic.result()
     request = request_ended(queued["id"])
     result = request["answer"]
-    assert request["generation"] == generation and target == instance_url(result["container_receiving_visitors"])
+    assert request["generation"] == generation
+    records = records_since(start)
+    assert baseline[-1] in records, "The proxy log no longer covers the start of the watch."
+    seconds = outage(records, ADDRESS, generation, instance_url(result["container_receiving_visitors"]))
     [card] = [card for card in ask("/running")[1]["cards"] if card["title"] == f"{PRODUCT} · {LANE}"]
     [note] = [row["note"] for row in card["rows"] if row["name"] == f"Request {request['id']}"]
     print(f"First visitor 503 to first 200: {seconds:.2f} s. {result['outcome']}. {note}", flush=True)  # noqa: T201
@@ -86,13 +116,10 @@ def test_an_opw_sized_release_serves_the_checked_copy_and_a_failed_check_returns
     database_bytes = int(on_scratch(f"du -sb {database_path}").split()[0])
     assert 1_268_299_891 <= database_bytes < 1_400_000_000, database_bytes
     filesystem = on_scratch(shlex.join(["findmnt", "-n", "-o", "SOURCE", "-T", fixture])).strip()
-    [route_volume] = PROXY.volumes
-    proxy_files = on_scratch(f"docker volume inspect --format '{{{{.Mountpoint}}}}' {route_volume}").strip()
-    route = str(Path(proxy_files) / route_file_of(ADDRESS).relative_to(VOLUME_FOLDER))
-    refused_seconds, failed = timed_release(route, filesystem, SignedIn(PRODUCT, LANE).stored_as())
+    refused_seconds, failed = timed_release(filesystem, SignedIn(PRODUCT, LANE).stored_as())
     assert failed["outcome"] == "check failed" and LEAD_FILE in failed["error"], failed
     assert read_lane(PRODUCT, LANE) == original and SignedIn(PRODUCT, LANE).witness() == witness
-    seconds, moved = timed_release(route, filesystem)
+    seconds, moved = timed_release(filesystem)
     after = read_lane(PRODUCT, LANE)
     assert moved["outcome"] == "switched" and after["build"] == build_of(LATER_RUN)
     assert SignedIn(PRODUCT, LANE).witness() == witness | {"type": "opportunity"}
