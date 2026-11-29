@@ -1,6 +1,5 @@
 import hashlib
 import subprocess
-import threading
 from collections.abc import Iterator
 from typing import Any
 
@@ -44,11 +43,6 @@ WEB_ADDRESS = f"{LANE}.{PRODUCT}.test"
 COPY = f"/lanes/{PRODUCT}/{LANE}/copy"
 ATTACHMENT = hashlib.sha256(LEAD_BYTES).hexdigest()
 BACK_SOON = "503"
-# By the scratch host's own clock, as the time a copier finished is: when the web address first answered as the back soon page.
-FIRST_BACK_SOON = (
-    f"for each in $(seq 1200); do [ \"$(curl --silent --output /dev/null --write-out '%{{http_code}}' --max-time 2 "
-    f"--header 'Host: {WEB_ADDRESS}' http://127.0.0.1/)\" = {BACK_SOON} ] && date +%s.%N && exit; sleep 0.05; done; exit 1"
-)
 
 
 def site_status() -> str:
@@ -56,22 +50,8 @@ def site_status() -> str:
     return on_scratch(asked).strip()
 
 
-def finished_at(container: str) -> float:
-    return float(on_scratch(f"date --date=\"$(docker inspect --format '{{{{.State.FinishedAt}}}}' {container})\" +%s.%N"))
-
-
 def started_at(container: str) -> str:
     return on_scratch(f"docker inspect --format '{{{{.State.StartedAt}}}}' {container}").strip()
-
-
-def files_in(volume: str) -> str:
-    return on_scratch(f"docker run --rm --network none --volume {volume}:/copy:ro busybox:1.37 ls -A /copy").strip()
-
-
-# What was copied: the files and bytes of each volume, as the copier found them.
-def size_of(volume: str) -> str:
-    count = 'echo "$(find /copy -type f | wc -l) files, $(find /copy -type f -exec cat {} + | wc -c) bytes"'
-    return on_scratch(f"docker run --rm --network none --volume {volume}:/copy:ro busybox:1.37 sh -c '{count}'").strip()
 
 
 def clear_the_lane() -> None:
@@ -115,22 +95,14 @@ def test_a_whole_copy_holds_the_lead_and_its_bytes_in_volumes_of_its_own_and_the
     lane: None,
 ) -> None:
     serving = read_lane(PRODUCT, LANE)
-    seen: list[float] = []
-    watching = threading.Thread(target=lambda: seen.append(float(on_scratch(FIRST_BACK_SOON))))
-    watching.start()
     status, answer = ask_and_wait(COPY, {})
-    watching.join()
     assert (status, answer["outcome"], answer["container_receiving_visitors"]) == (200, "copied", serving["instance"]), answer
     [copy] = [each for each in copies_of(PRODUCT, LANE) if each["data_set"] == answer["copied_to"]]
-    confirmed = max(finished_at(each["container"]) for each in copy["copies"])
-    sizes = "; ".join(f"{volume}: {size_of(volume)}" for volume in (*copy["volumes"], *copy["files"]))
-    print(f"\nfrom the first back soon answer to both copies confirmed: {confirmed - seen[0]:.1f} s. {sizes}")  # noqa: T201
-    assert 0 < confirmed - seen[0] < 60
     in_the_copy = read_copy(copy)
     assert (in_the_copy["lead"], in_the_copy["attachment"]) == ("lead", ATTACHMENT) == (serving["lead"], serving["attachment"])
     assert len(in_the_copy["volumes"].split(",")) == 2
     assert not set(in_the_copy["volumes"].split(",")) & set(serving["volumes"].split(","))
-    assert ([each["finished"] for each in copy["copies"]], copy["networks"], copy["databases"]) == ([True, True], [], [])
+    assert (copy["storage_ready"], copy["networks"], copy["databases"]) == (True, [], [])
     assert read_lane(PRODUCT, LANE) == serving
     SignedIn(PRODUCT, LANE).write("after the whole copy")
     assert read_lane(PRODUCT, LANE)["written"].split(",")[-1] == f"{WRITTEN}after the whole copy"
@@ -140,19 +112,18 @@ def test_a_whole_copy_holds_the_lead_and_its_bytes_in_volumes_of_its_own_and_the
     assert (judged["condition"], judged["findings"]) == ("good", [])
 
 
-def test_a_copy_killed_between_its_volumes_is_left_unused_and_the_same_instance_serves_again_and_keeps_a_write_made_then(
-    lane: None,
-) -> None:
+def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original_twice(lane: None) -> None:
     serving = read_lane(PRODUCT, LANE)
     with launchplane_held():
-        hold("before.host.copy_volume?only=-files")
+        hold("after.host.clone_data_set")
         status, kept = ask(COPY, {})
         assert status == 202, kept
-        wait_until_stopped_at("before.host.copy_volume")
-        [half] = [each for each in copies_of(PRODUCT, LANE) if each["generation"] == kept["generation"]]
-        assert (site_status(), [each["finished"] for each in half["copies"]], files_in(half["files"][0])) == (BACK_SOON, [True], "")
+        wait_until_stopped_at("after.host.clone_data_set")
+        [clone] = [each for each in copies_of(PRODUCT, LANE) if each["generation"] == kept["generation"]]
+        assert site_status() == BACK_SOON and clone["storage_ready"]
         hold(f"after.proxy.edit?only={WEB_ADDRESS}")
         kill_held_launchplane()
+        let_go("after.host.clone_data_set")
         wait_until_stopped_at("after.proxy.edit", seconds=120)
         wait_for(lambda: site_status() == "200", seconds=30)
         assert read_lane(PRODUCT, LANE) == serving
@@ -161,13 +132,11 @@ def test_a_copy_killed_between_its_volumes_is_left_unused_and_the_same_instance_
         kill_held_launchplane()
         let_go()
         ended = request_ended(kept["id"])
-    assert (ended["stands"], ended["answer"]["outcome"]) == ("failed", "not copied"), ended
-    assert [each["ended"] for each in ended["attempts"]] == ["interrupted", "interrupted", "failed"]
-    assert f"An earlier attempt began the copy {half['data_set']} and did not finish it" in lines_of(ended, 2)[0]
+    assert (ended["stands"], ended["answer"]["outcome"], ended["answer"]["copied_to"]) == ("done", "copied", clone["data_set"])
     assert lines_of(ended, 3) == []
     after = read_lane(PRODUCT, LANE)
     assert (after["instance"], after["build"], after["volumes"]) == (serving["instance"], serving["build"], serving["volumes"])
     assert (after["lead"], after["attachment"], after["written"].split(",")[-1]) == ("lead", ATTACHMENT, f"{WRITTEN}after the kill")
     assert started_at(serving["instance"]) == started
-    [left] = [each for each in copies_of(PRODUCT, LANE) if each["data_set"] == half["data_set"]]
-    assert ([each["finished"] for each in left["copies"]], files_in(left["files"][0]), left["databases"]) == ([True], "", [])
+    [left] = [each for each in copies_of(PRODUCT, LANE) if each["data_set"] == clone["data_set"]]
+    assert left["storage_ready"] and not left["databases"]

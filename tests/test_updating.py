@@ -13,7 +13,7 @@ from launchplane.judge import Condition
 from launchplane.page import CHECKING, COPIED, ROUTE_WRITTEN, SWITCHED, UPDATE_STOPPED, UPDATED, UPDATING, cards
 from launchplane.plan import lane_data_set
 from launchplane.record import Kept, Record, Stands
-from launchplane.steps import CopyVolume, FreshNames, Outcome, Stop, Update
+from launchplane.steps import CloneDataSet, FreshNames, Outcome, Stop, Update
 from launchplane.telling import Witness
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
@@ -64,7 +64,7 @@ def started(proxy: PretendProxy, old: str) -> list[str]:
 def copied(proxy: PretendProxy) -> list[str]:
     copy = copy_on(proxy)
     made = [f"volume {copy.data_set}", f"files {copy.data_set}"]
-    return [*made, *[f"copy {source} to {to}" for source, to in zip(SOURCE, (*copy.volumes, *copy.files), strict=True)]]
+    return [*made, f"clone data-1 to {copy.data_set}"]
 
 
 def test_a_release_to_another_build_updates_once_on_a_copy_made_in_its_own_freeze_and_switches_once() -> None:
@@ -321,15 +321,14 @@ def test_a_copy_whose_files_volume_is_gone_is_never_given_a_server_though_its_da
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     lanes, proxy, old = serving()
-    copy_volume = proxy.host.copy_volume
+    clone = proxy.host.clone_data_set
 
-    def copy_and_lose_the_files_volume(copy: CopyVolume) -> None:
-        copy_volume(copy)
-        if copy.destination.startswith("files-"):
-            found = proxy.host.data_sets[copy.data_set]
-            proxy.host.data_sets[copy.data_set] = found.model_copy(update={"files": (), "copies": found.copies[:1]})
+    def lose_files_after_clone(copy: CloneDataSet) -> None:
+        clone(copy)
+        found = proxy.host.data_sets[copy.destination]
+        proxy.host.data_sets[copy.destination] = found.model_copy(update={"files": ()})
 
-    monkeypatch.setattr(proxy.host, "copy_volume", copy_and_lose_the_files_volume)
+    monkeypatch.setattr(proxy.host, "clone_data_set", lose_files_after_clone)
     result = lanes.move(BUILD_B, GENERATION, 1, first())
     half = copy_on(proxy)
     assert (half.is_whole_copy, half.networks, half.databases) == (True, (), ())
@@ -339,7 +338,7 @@ def test_a_copy_whose_files_volume_is_gone_is_never_given_a_server_though_its_da
 
 def killed_during_the_update() -> tuple[Lanes, PretendProxy, str]:
     lanes, proxy, old = serving()
-    proxy.host.killed_after = 11
+    proxy.host.killed_after = 10
     with pytest.raises(LaunchplaneKilled):
         lanes.move(BUILD_B, GENERATION, 1, first())
     assert proxy.host.actions[-1].startswith("update ")
@@ -532,7 +531,7 @@ def test_once_switched_the_card_of_a_request_still_at_work_says_so_and_never_tha
     lanes.move(BUILD_A, EARLIER, 1)
     old = proxy.written[WEB_ADDRESS]
     request = record.write(MOVE_B, CALLER, None)
-    proxy.host.killed_after = len(proxy.host.actions) + 15
+    proxy.host.killed_after = len(proxy.host.actions) + 14
     with pytest.raises(LaunchplaneKilled):
         Worker(record, lanes, NO_SECRETS).work_next()
     kept = kept_of(record, request.id)
@@ -620,7 +619,7 @@ def test_an_old_copy_docker_will_not_or_does_not_delete_is_asked_for_twice_never
     assert not set(old) & set(proxy.host.data_sets)
 
 
-def test_an_old_copy_is_deleted_with_the_copiers_of_the_copy_made_from_it_which_still_hold_its_volumes(
+def test_a_third_release_deletes_the_oldest_clone_and_keeps_its_serving_descendants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     lanes, proxy, _ = serving()
@@ -635,11 +634,9 @@ def test_an_old_copy_is_deleted_with_the_copiers_of_the_copy_made_from_it_which_
     lanes.move(BUILD_B, GENERATION, 1, first())
     first_copy = copy_on(proxy)
     second = lanes.move(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1)).data_set or ""
-    readers = {each.container for each in proxy.host.data_sets[second].copies}
-    assert (gone, readers) == ([], {f"{each}-copier" for each in (f"volume-{second}", f"files-{second}")})
+    assert not gone
     third = lanes.move(BUILD_B, copy_generation(9), 1, Witness(generation=copy_generation(9), attempt=1)).data_set or ""
     assert [each.data_set for each in gone] == [first_copy.data_set]
-    assert readers < {each.container for each in gone[0].copies}
     assert sorted(proxy.host.data_sets) == sorted(["data-1", second, third])
 
 

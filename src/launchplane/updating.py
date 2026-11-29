@@ -81,7 +81,11 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
     refused = any(isinstance(each, steps.CheckRefused) for each in move.done)
     if move.gate.verdict is Verdict.ABANDONED or given_up(move) or refused:
         return back_step(move, of)
-    if not any(isinstance(each, steps.EditRoute) and each.to == BACK_SOON for each in move.done):
+    if (
+        of.copy is not None
+        and of.copy.networks
+        and not any(isinstance(each, steps.EditRoute) and each.to == BACK_SOON for each in move.done)
+    ):
         return GiveUp(NOT_FINISHED)
     copy = of.copy
     step = candidate_step(move, copy) if copy is not None and of.is_whole else copying.copy_step(of)
@@ -110,16 +114,11 @@ def why_kept(lane: LaneReading, found: DataSet) -> str | None:
     return None
 
 
-# A copier of a copy made from it still holds its volumes, and Docker deletes no volume a container holds, so those
-# copiers go with it. What they copied has served since, or goes too.
 def old_copy_step(move: Move) -> steps.DeleteDataSet | None:
     lane = move.lane
     refused = Counter(each.container for each in move.done if isinstance(each, steps.DeletionRefused))
     old = next((each for each in lane.data_sets if why_kept(lane, each) is None and refused[each.data_set] < MOST_DELETIONS), None)
-    if old is None:
-        return None
-    readers = tuple(copier for each in lane.data_sets if each.copy_of == old.data_set for copier in each.copies)
-    return steps.DeleteDataSet(old.model_copy(update={"copies": (*old.copies, *readers)}))
+    return steps.DeleteDataSet(old) if old is not None else None
 
 
 # Old copies go last, once the release that switched has nothing else left to do, and never keep it from its answer.
@@ -149,8 +148,7 @@ def decide(move: Move, cancel: steps.Cancel | None = None) -> Decided:
     refused = any(isinstance(each, steps.CheckRefused) for each in move.done)
     if move.gate.verdict is Verdict.ABANDONED or plan.is_turned_back(cancel) or refused:
         return plan.decide_move(move, cancel)
-    copy = of.copy
-    why = given_up(move) or (NOT_FINISHED if copy is not None and copy.copies else None)
+    why = given_up(move) or (NOT_FINISHED if of.is_whole else None)
     if why is not None:
         return not_updated(move, why)
     receiving = move.instance(route.written)

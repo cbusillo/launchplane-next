@@ -73,7 +73,7 @@ class InstanceHost(Protocol):
     def create_data_set_volume(
         self, product: str, lane: str, data_set: str, files: bool = False, copy_of: str | None = None, generation: str | None = None
     ) -> None: ...
-    def copy_volume(self, copy: steps.CopyVolume) -> None: ...
+    def clone_data_set(self, copy: steps.CloneDataSet) -> None: ...
     def create_database(self, product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> None: ...
     def start_database(self, container: str) -> None: ...
     def await_database(self, container: str) -> None: ...
@@ -201,7 +201,7 @@ TAKE: dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]] = {
     steps.StopPart: lambda host, _proxy, step, by: host.stop_part(step.container, by),
     steps.StopDatabase: lambda host, _proxy, step, _by: host.stop_database(step.container),
     steps.GiveUp: lambda _host, _proxy, _step, _by: None,
-    steps.CopyVolume: lambda host, _proxy, step, _by: host.copy_volume(step),
+    steps.CloneDataSet: lambda host, _proxy, step, _by: host.clone_data_set(step),
     steps.Initialize: lambda host, _proxy, step, by: host.initialize(step, by),
     steps.Update: lambda host, _proxy, step, by: run_update(host, step, by),
 }
@@ -558,7 +558,7 @@ class Lanes:
                 return steps.DeletionRefused(action.found.data_set, str(error))
             if isinstance(action, steps.PrepareBuild) or not isinstance(error, ContainerHostRefused):
                 raise
-            if isinstance(action, steps.CopyVolume):
+            if isinstance(action, steps.CloneDataSet):
                 return steps.CopyRefused(action.destination, str(error))
             if not self.proxy.read().route_of(web_address).in_maintenance:
                 raise

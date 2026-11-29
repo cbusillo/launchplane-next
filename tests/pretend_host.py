@@ -41,7 +41,6 @@ from launchplane.instance import (
     RunningInstance,
     Unread,
     Verdict,
-    VolumeCopy,
     WrittenRoute,
     background_service_container_of,
 )
@@ -50,7 +49,7 @@ from launchplane.product import BackgroundService, Database, Product, ProductErr
 from launchplane.proxy import CheckFailed, ProxyError
 from launchplane.steps import (
     CopyResult,
-    CopyVolume,
+    CloneDataSet,
     FreshNames,
     Initialize,
     MaintenanceResult,
@@ -281,14 +280,13 @@ class PretendHost:
     def create_data_set_volume(
         self, product: str, lane: str, data_set: str, files: bool = False, copy_of: str | None = None, generation: str | None = None
     ) -> None:
-        marks = {} if copy_of is None else {"copy_of": copy_of, "generation": generation}
+        marks = {"storage_ready": True} if copy_of is None else {"copy_of": copy_of, "generation": generation}
         if files:
             self.change_data_set(product, lane, data_set, files=(f"files-{data_set}",), **marks)
         else:
             self.change_data_set(product, lane, data_set, volumes=(f"volume-{data_set}",), **marks)
         self.record(f"{'files' if files else 'volume'} {data_set}")
 
-    # As Docker keeps it: the copier stays, and says whether it ran to its end. One that is refused wrote a part.
     def initialize(self, step: Initialize, _by: Witness) -> None:
         found = step.found
         committed = found.commit_seen is True or bool(step.command and not found.initializer)
@@ -303,14 +301,11 @@ class PretendHost:
         action = "initialize" if step.command and not found.initializer else "resolve first start of"
         self.record(f"{action} {found.data_set}")
 
-    def copy_volume(self, copy: CopyVolume) -> None:
-        refused = copy.destination in self.copies_refused
-        copier = VolumeCopy(container=f"{copy.destination}-copier", volume=copy.destination, finished=not refused, stopped=True)
-        found = self.data_sets[copy.data_set]
-        self.data_sets[copy.data_set] = found.model_copy(update={"copies": (*found.copies, copier)})
-        self.record(f"copy {copy.source} to {copy.destination}")
-        if refused:
-            raise ContainerHostRefused(f"The copy of the volume {copy.source} to {copy.destination} ended with code 1")
+    def clone_data_set(self, copy: CloneDataSet) -> None:
+        if copy.destination in self.copies_refused:
+            raise ContainerHostRefused(f"Cloning {copy.source} was refused: no space left")
+        self.change_data_set(copy.product, copy.lane, copy.destination, storage_ready=True)
+        self.record(f"clone {copy.source} to {copy.destination}")
 
     def create_database(self, product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> None:
         database = DataSetDatabase(
@@ -641,6 +636,7 @@ def data_set_named(
     servers = databases if databases is not None else (() if state is None else (f"database-{name}",))
     running = state == InstanceState.RUNNING
     return DataSet(
+        storage_ready=True,
         product="site",
         lane="testing",
         data_set=name,

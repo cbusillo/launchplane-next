@@ -15,6 +15,7 @@ from launchplane.instance import DataSet, DataSetUse, LaneBuild
 from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS
 from launchplane.proxy import CheckFailed
 from launchplane.steps import Update
+from launchplane.storage import Storage
 from tests.odoo_product import TK, TK_UPDATING
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker, as_docker_client
@@ -31,6 +32,7 @@ from tests.test_container_host import (
 )
 from tests.test_container_host import container as listed
 from tests.test_proxy import ProxyHost, ticking
+from tests.test_storage import Scratch
 
 DATABASE_VOLUME, FILES_VOLUME = "launchplane-data-d1-database", "launchplane-data-d1-files"
 FILES_LABELS = DATA_SET_LABELS | {"launchplane.part": "files"}
@@ -51,8 +53,10 @@ def test_a_files_volume_is_read_as_the_data_sets_files_and_never_as_a_second_dat
 class Volumes:
     made: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
 
-    def create(self, name: str, labels: dict[str, str]) -> None:
+    def create(self, name: str, driver: str, driver_opts: dict[str, str], labels: dict[str, str]) -> SimpleNamespace:
+        assert driver == "local"
         self.made[name] = labels
+        return SimpleNamespace(attrs={"Options": driver_opts, "Labels": labels})
 
     def get(self, name: str) -> object:
         return SimpleNamespace(remove=lambda: self.made.pop(name))
@@ -67,6 +71,7 @@ class DockerWithVolumes(RecordingDocker):
 def test_the_files_volume_is_marked_as_files_and_the_database_volume_is_made_as_it_always_was() -> None:
     docker = DockerWithVolumes()
     host = ContainerHost(docker.as_client(), "test")
+    host.storage = Storage("pool/guest", Scratch().run)
     host.create_data_set_volume("shop", "testing", "d1")
     host.create_data_set_volume("shop", "testing", "d1", files=True)
     assert docker.volumes.made == {DATABASE_VOLUME: DATA_SET_LABELS, FILES_VOLUME: FILES_LABELS}
@@ -75,6 +80,7 @@ def test_the_files_volume_is_marked_as_files_and_the_database_volume_is_made_as_
 def test_deleting_a_data_set_deletes_its_files_with_its_database() -> None:
     docker = DockerWithVolumes()
     host = ContainerHost(docker.as_client(), "test")
+    host.storage = Storage("pool/guest", Scratch().run)
     host.create_data_set_volume("shop", "testing", "d1")
     host.create_data_set_volume("shop", "testing", "d1", files=True)
     found = DataSet(product="shop", lane="testing", data_set="d1", networks=(), volumes=(DATABASE_VOLUME,), databases=())

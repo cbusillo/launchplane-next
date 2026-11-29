@@ -137,12 +137,13 @@ class CreateDataSetVolume:
 
 
 @dataclass(frozen=True)
-class CopyVolume:
+class CloneDataSet:
     product: str
     lane: str
-    data_set: str
     source: str
     destination: str
+    generation: str
+    volumes: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -424,7 +425,7 @@ type Action = (
     | Abandon
     | CreateDataSetNetwork
     | CreateDataSetVolume
-    | CopyVolume
+    | CloneDataSet
     | GiveUp
     | CreateDatabase
     | StartDatabase

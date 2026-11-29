@@ -105,13 +105,6 @@ class DataSetDatabase(BaseModel, frozen=True):
         return ()
 
 
-class VolumeCopy(BaseModel, frozen=True):
-    container: str
-    volume: str
-    finished: bool
-    stopped: bool
-
-
 class FirstStartState(StrEnum):
     SETTING_UP = "setting up"
     IN_USE = "in use"
@@ -133,7 +126,8 @@ class DataSet(BaseModel, frozen=True):
     first_start_generation: str | None = None
     set_aside: str | None = None
     copy_of: str | None = None
-    copies: tuple[VolumeCopy, ...] = ()
+    storage_ready: bool = False
+    storage_error: str | None = None
 
     commit_seen: bool | Unread | None = None
 
@@ -148,11 +142,9 @@ class DataSet(BaseModel, frozen=True):
             return FirstStartState.COMMITTED
         return FirstStartState.IN_USE if selected else FirstStartState.SETTING_UP
 
-    # Each of its volumes was written by one copier that finished, and nothing began a copy that did not finish.
     @property
     def is_whole_copy(self) -> bool:
-        written = sorted(each.volume for each in self.copies if each.finished)
-        return bool(self.volumes) and len(written) == len(self.copies) and written == sorted((*self.volumes, *self.files))
+        return self.copy_of is not None and self.storage_ready
 
 
 # How a kind starts its web part, where the build does not say. The files of its data set are mounted at `files`.

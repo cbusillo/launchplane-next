@@ -74,10 +74,10 @@ for each row when (new.type = 'opportunity') execute function refuse_the_pipelin
 
 # By the scratch host's own clock: when the web address first answered as the back soon page, and when it first answered
 # with success after that.
-def sample(path: str) -> str:
+def sample(path: str, web_address: str) -> str:
     return (
         "first=; for each in $(seq 6000); do "
-        f"code=$(curl --silent --output /dev/null --write-out '%{{http_code}}' --max-time 20 --header 'Host: {WEB_ADDRESS}' "
+        f"code=$(curl --silent --output /dev/null --write-out '%{{http_code}}' --max-time 20 --header 'Host: {web_address}' "
         f"http://127.0.0.1{path}); now=$(date +%s.%N); "
         'if [ -z "$first" ]; then [ "$code" != 503 ] || first=$now; elif [ "$code" = 200 ]; then echo "$first $now"; exit; fi; '
         f"sleep {SAMPLED_EVERY}; done; exit 1"
@@ -85,9 +85,9 @@ def sample(path: str) -> str:
 
 
 # How long visitors got the back soon page at `path` while `release` ran: from its first answer to the first success after.
-def back_soon_seconds[Answer](path: str, release: Callable[[], Answer]) -> tuple[float, Answer]:
+def back_soon_seconds[Answer](path: str, release: Callable[[], Answer], web_address: str = WEB_ADDRESS) -> tuple[float, Answer]:
     sampled: list[str] = []
-    sampling = threading.Thread(target=lambda: sampled.append(on_scratch(sample(path))))
+    sampling = threading.Thread(target=lambda: sampled.append(on_scratch(sample(path, web_address))))
     sampling.start()
     answer = release()
     sampling.join()
@@ -231,7 +231,7 @@ def test_2_and_3_an_update_that_fails_on_the_copy_leaves_no_switch_and_the_origi
         )
         assert (frozen["reads"], frozen["web_address"]) == (["in maintenance", "work under way"], ["shows the back soon page"])
         assert "A copy of the lane's data is being made. It has no network of its own yet" in frozen["note"]
-        assert ([each["finished"] for each in copy["copies"]], copy["networks"], copy["databases"]) == ([True, True], [], [])
+        assert (copy["storage_ready"], copy["networks"], copy["databases"]) == (True, [], [])
         assert (in_the_copy["lead"], in_the_copy["attachment"]) == ("lead", SHA256)
         assert not set(in_the_copy["volumes"].split(",")) & set(kept["serving"]["volumes"].split(","))
 

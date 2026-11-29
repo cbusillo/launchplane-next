@@ -23,7 +23,6 @@ from launchplane.instance import (
     RunningInstance,
     Stamp,
     Unread,
-    VolumeCopy,
     is_generation,
 )
 from launchplane.steps import Verb
@@ -158,6 +157,8 @@ class DockerNetworkSummary(BaseModel, extra="ignore", frozen=True):
 
 
 class DockerVolumeSummary(BaseModel, extra="ignore", frozen=True):
+    driver: str | None = Field(default=None, alias="Driver")
+    options: dict[str, str] | None = Field(default=None, alias="Options")
     name: str = Field(alias="Name")
     labels: dict[str, str] = Field(alias="Labels")
 
@@ -327,14 +328,6 @@ def database_part(summary: DockerContainerSummary, details: Mapping[str, DockerC
     )
 
 
-# Its state is read from its description: the list can still say running just after it has exited.
-def volume_copy(summary: DockerContainerSummary, details: Mapping[str, DockerContainerDetails]) -> VolumeCopy:
-    written = [mount.name or mount.source for mount in summary.mounts if mount.writable]
-    state = described(summary, details, "copier").state
-    finished = (state.status, state.exit_code) == ("exited", 0)
-    return VolumeCopy(container=summary.name, volume="".join(written[:1]), finished=finished, stopped=not state.running)
-
-
 def network_from(network: DockerNetworkSummary) -> HostNetwork:
     return HostNetwork(name=network.name, is_quiet=is_quiet(network))
 
@@ -343,7 +336,6 @@ def data_sets_from(
     databases: Iterable[tuple[DataSetKey, DataSetDatabase]],
     networks: Iterable[DockerNetworkSummary],
     volumes: Iterable[DockerVolumeSummary],
-    copies: Iterable[tuple[DataSetKey, VolumeCopy]],
     initializers: Mapping[DataSetKey, str],
 ) -> list[DataSet]:
     marked = [(data_set_key(network.labels or {}, f"the network {network.name}"), network) for network in networks]
@@ -360,7 +352,6 @@ def data_sets_from(
         generation = labels.get(GENERATION_LABEL, "")
         if key in first and (not is_generation(generation) or not key[2].startswith(f"first-{generation}-")):
             raise ContainerHostError(f"The first-start labels of data set {key[2]} disagree. Its data was left alone.")
-    by_copier = grouped(copies)
     by_volume = grouped((key, volume.name) for key, volume in keyed if volume.labels.get(PART_LABEL) not in ("files", "set-aside"))
     by_files = grouped((key, volume.name) for key, volume in keyed if volume.labels.get(PART_LABEL) == "files")
     by_database = grouped(databases)
@@ -378,7 +369,6 @@ def data_sets_from(
             set_aside=aside.get(key),
             files=tuple(sorted(by_files.get(key, []))),
             copy_of=copy_of.get(key),
-            copies=tuple(sorted(by_copier.get(key, []), key=lambda copy: copy.container)),
         )
         for key in sorted(by_network.keys() | by_volume.keys() | by_files.keys() | by_database.keys() | aside.keys(), key=str)
     ]
@@ -417,12 +407,11 @@ def on_host_from(found: Listed, networks: object, volumes: object, system: objec
         now = checked(DOCKER_SYSTEM_TIME, system, "system information").system_time
         background_services = [background_service_from(summary, details, now) for summary in by_part["background-service"]]
     databases = [(data_set_key(summary.labels, summary.name), database_part(summary, details)) for summary in by_part["database"]]
-    copies = [(data_set_key(summary.labels, summary.name), volume_copy(summary, details)) for summary in by_part["copier"]]
     initializers = {data_set_key(summary.labels, summary.name): summary.name for summary in by_part["initializer"]}
     return OnHost(
         instances=[instance_from(summary) for summary in (*by_part["web"], *by_part["update"])],
         background_services=background_services,
-        data_sets=data_sets_from(databases, marked_networks, volume_list, copies, initializers),
+        data_sets=data_sets_from(databases, marked_networks, volume_list, initializers),
         networks=[network_from(network) for network in every_network],
     )
 

@@ -33,7 +33,6 @@ Everything is tied by labels and by networks, never by container names. A data s
 | Files volume, for a product that keeps files | `launchplane-data-<data set>-files` | the same, `launchplane.part=files` |
 | Database server | `<product>-<lane>-database-<data set>` | the same, `launchplane.part=database`, `launchplane.secret-variables` |
 | Volume of [a copy](copying.md) | as the volume it is a copy of | the same as that volume, `launchplane.copy-of`, `launchplane.generation` |
-| Copier of a copy's volume | `<the copy's volume>-copier` | the copy's product, lane and data set, `launchplane.part=copier` |
 | Web part of an instance | `<product>-<lane>-<12 hex>` | product, lane, build, `launchplane.part=web`, `launchplane.data-set`, `launchplane.secret-variables` |
 | Background service of an instance | `<web part's container>-background-service` | the same with `launchplane.part=background-service`, and `launchplane.instance=<web part's container>` |
 
