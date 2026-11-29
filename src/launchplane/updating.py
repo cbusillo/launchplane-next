@@ -74,7 +74,7 @@ def back_step(move: Move, of: Copying) -> steps.Action | Wait:
 
 
 # Behind the back soon page nothing ends the request but the switch: whatever else happens, the lane is brought back
-# first. Only the attempt that put the lane there goes on, so no update whose outcome is not known is looked into.
+# first. A new attempt can finish making the clone until its network exists and the update might have started.
 def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided:
     if plan.is_turned_back(cancel) and move.gate.verdict is Verdict.NONE:
         return steps.Abandon(move.lane.web_address, move.generation)

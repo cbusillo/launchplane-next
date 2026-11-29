@@ -37,7 +37,7 @@ class Copying:
     def answer(self) -> Done[CopyResult]:
         lane, copy, active = self.lane, self.copy, self.lane.active
         kept = "What was copied is kept, and no instance is started on it. Asking again makes a new copy."
-        left = "A copy was begun by an attempt of this request that did not finish it, and is never gone on with."
+        left = "The host could not confirm a mounted copy of the stopped data."
         result = CopyResult(
             outcome=CopyOutcome.COPIED if self.is_whole else CopyOutcome.NOT_COPIED,
             container_receiving_visitors=lane.route.sends_visitors_to,
@@ -111,8 +111,7 @@ def open_step(copying: Copying, cancel: steps.Cancel | None) -> plan.Step[CopyRe
         )
     if plan.is_turned_back(cancel):
         return plan.put_back_or_what_is_left(copying.judged, copying.generation)
-    began = copying.is_whole
-    return copying.answer() if began or copying.given_up else begin_step(copying)
+    return copying.answer() if copying.is_whole or copying.given_up else begin_step(copying)
 
 
 def decide(copying: Copying, cancel: steps.Cancel | None = None) -> plan.Step[CopyResult] | plan.StepBack:

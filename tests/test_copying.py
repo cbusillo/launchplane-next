@@ -208,11 +208,6 @@ def test_while_the_instance_fails_its_check_the_back_soon_page_stays_and_the_req
     assert (result.outcome, proxy.loaded_to(WEB_ADDRESS)) == (CopyOutcome.COPIED, web_part)
 
 
-def details(name: str, status: str, exit_code: int = 0) -> dict[str, object]:
-    state = {"Running": status == "running", "Restarting": False, "Paused": False, "StartedAt": "2026-11-15T20:00:00Z"}
-    return {"Name": f"/{name}", "Config": {"Env": []}, "State": state | {"ExitCode": exit_code, "Status": status}}
-
-
 @pytest.mark.parametrize(
     "mount",
     [
