@@ -48,8 +48,8 @@ from launchplane.judge import Judgement, Work, judge
 from launchplane.product import BackgroundService, Database, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError
 from launchplane.steps import (
-    CopyResult,
     CloneDataSet,
+    CopyResult,
     FreshNames,
     Initialize,
     MaintenanceResult,
@@ -592,7 +592,7 @@ class PretendProxy:
     def switch(self, web_address: str, generation: str, attempt: int, candidate: str) -> GateAnswer:
         return self.gate.switch(web_address, generation, attempt, candidate)
 
-    def check_instance(self, container: str, health_path: str, command: Sequence[str] = ()) -> None:
+    def check_instance(self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False) -> None:
         self.host.record(f"check {container}{health_path}")
         self.while_checking(container)
         if container in self.failing:

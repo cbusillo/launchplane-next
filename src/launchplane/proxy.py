@@ -271,27 +271,36 @@ class TraefikProxy:
         result = self.fetch("--header", f"Host: {web_address}", WEB_ADDRESS_URL)
         return None if result.succeeded else result.output
 
-    def check_instance(self, container: str, health_path: str, command: Sequence[str] = ()) -> None:
-        with ThreadPoolExecutor(max_workers=1) as checks:
-            kind = None
-            started = self.clock()
-            answering_since: float | None = None
-            while True:
-                result = self.request_instance(container, health_path)
-                now = self.clock()
-                if not result.succeeded:
-                    answering_since = None
-                    if now - started >= self.check_deadline_seconds:
-                        raise CheckFailed(
-                            f"{instance_url(container)}{health_path} did not answer the proxy with success "
-                            f"within {self.check_deadline_seconds:g} s: {result.output}"
-                        )
-                elif answering_since is None:
-                    answering_since = now
-                    if command and kind is None:
-                        kind = checks.submit(self.host.run_in, container, list(command))
-                elif now - answering_since >= self.steady_seconds:
-                    break
-                self.sleep(POLL_SECONDS)
-            if kind is not None and not (ran := kind.result()).succeeded:
-                raise CheckFailed(f"{container} answers the proxy, and the check of its kind, run in it, failed: {ran.output}")
+    def await_steady_http(self, container: str, health_path: str) -> None:
+        started = self.clock()
+        answering_since: float | None = None
+        while True:
+            result = self.request_instance(container, health_path)
+            now = self.clock()
+            if not result.succeeded:
+                answering_since = None
+                if now - started >= self.check_deadline_seconds:
+                    raise CheckFailed(
+                        f"{instance_url(container)}{health_path} did not answer the proxy with success "
+                        f"within {self.check_deadline_seconds:g} s: {result.output}"
+                    )
+            elif answering_since is None:
+                answering_since = now
+            elif now - answering_since >= self.steady_seconds:
+                return
+            self.sleep(POLL_SECONDS)
+
+    def check_instance(self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False) -> None:
+        if command and updated_copy:
+            # The update committed before this process started. The registry check needs the copy, not a web response.
+            with ThreadPoolExecutor(max_workers=1) as checks:
+                kind = checks.submit(self.host.run_in, container, list(command))
+                self.await_steady_http(container, health_path)
+                ran = kind.result()
+        else:
+            self.await_steady_http(container, health_path)
+            if not command:
+                return
+            ran = self.host.run_in(container, list(command))
+        if not ran.succeeded:
+            raise CheckFailed(f"{container} answers the proxy, and the check of its kind, run in it, failed: {ran.output}")

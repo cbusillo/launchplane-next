@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shlex
@@ -9,7 +10,8 @@ from uuid import uuid4
 
 import pytest
 
-from launchplane.proxy import PROXY, VOLUME_FOLDER, route_file_of
+from launchplane.instance import BACK_SOON
+from launchplane.proxy import PROXY, VOLUME_FOLDER, instance_url, route_file_of
 from launchplane.storage import Storage
 from tests.bed import ask, ask_and_wait, needs_test_bed, on_scratch, wait_for
 from tests.bed_odoo import LEAD_FILE, UPDATING, SignedIn, describe, pull_builds, read_lane, seed, serve_recorded_git_host
@@ -53,12 +55,15 @@ def timed_release(route: str, source: str, attachment: str = "") -> tuple[float,
     generation = queued["generation"]
     script = Path(__file__).with_name("observe_release.py").read_text()
     with ThreadPoolExecutor(max_workers=1) as observer:
-        sample = observer.submit(on_scratch, shlex.join(["python3", "-", ADDRESS, route, generation]), script)
+        sample = observer.submit(
+            on_scratch, shlex.join(["python3", "-", ADDRESS, route, generation, instance_url(BACK_SOON)]), script
+        )
         if attachment:
             damage_clone(source, generation, attachment)
         status, result = ask(f"{MOVE}?wait=110", {"run": LATER_RUN}, timeout=120, headers=key)
         assert status in (200, 422), result
-        seconds = float(sample.result())
+        seconds, target = json.loads(sample.result())
+        assert target == instance_url(result["container_receiving_visitors"])
     request = ask(f"/requests/{queued['id']}")[1]
     assert request["generation"] == generation and request["answer"] == result
     [card] = [card for card in ask("/running")[1]["cards"] if card["title"] == f"{PRODUCT} · {LANE}"]

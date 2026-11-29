@@ -106,7 +106,9 @@ class Proxy(Protocol):
     def switch(self, web_address: str, generation: str, attempt: int, candidate: str) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
-    def check_instance(self, container: str, health_path: str, command: Sequence[str] = ()) -> None: ...
+    def check_instance(
+        self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False
+    ) -> None: ...
     def why_web_address_fails(self, web_address: str) -> str | None: ...
 
 
@@ -598,7 +600,7 @@ class Lanes:
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
         try:
-            self.proxy.check_instance(check.container, check.health_path, check.command)
+            self.proxy.check_instance(check.container, check.health_path, check.command, updated_copy=check.first_process)
             if check.first_process and (restarts := self.host.restarts(check.container)):
                 raise CheckFailed(NOT_THE_FIRST.format(container=check.container, restarts=restarts))
         except CheckFailed as error:
