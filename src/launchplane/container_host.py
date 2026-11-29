@@ -2,6 +2,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Set
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -82,7 +83,7 @@ from launchplane.instance import (
     new_password,
 )
 from launchplane.steps import CloneDataSet, Initialize, Update
-from launchplane.storage import Storage
+from launchplane.storage import Inventory, Storage
 from launchplane.telling import NOBODY, Said, Witness
 
 DOCKER_API_VERSION = "1.47"
@@ -262,20 +263,21 @@ class ContainerHost:
             networks, volumes = self.list_networks(), self.list_marked("volumes", lane)
             system = self.system_information() if found.has_part("background-service") else None
         on_host, held = on_host_from(found, networks, volumes, system), logins_held(found)
-        data = self.read_storage(on_host.data_sets, volumes)
-        data_sets = [self.probed(each, held.get((each.product, each.data_set), set())) for each in data]
-        images = {summary.name: summary.image_id for summary in found.summaries}
-        instances = [self.held_to_its_build(each, images[each.container]) for each in on_host.instances]
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            inventory = reader.submit(lambda: self.lane_storage().inventory()) if on_host.data_sets else None
+            data_sets = [self.probed(each, held.get((each.product, each.data_set), set())) for each in on_host.data_sets]
+            images = {summary.name: summary.image_id for summary in found.summaries}
+            instances = [self.held_to_its_build(each, images[each.container]) for each in on_host.instances]
+            if inventory is not None:
+                data_sets = self.read_storage(data_sets, volumes, inventory)
         return replace(on_host, data_sets=data_sets, instances=instances)
 
-    def read_storage(self, found: list[DataSet], volumes: object) -> list[DataSet]:
-        if not found:
-            return found
+    def read_storage(self, found: list[DataSet], volumes: object, reading: Future[Inventory]) -> list[DataSet]:
         try:
-            storage = self.lane_storage()
-            inventory = storage.inventory()
+            inventory = reading.result()
         except ContainerHostError as error:
             return [item.model_copy(update={"storage_error": str(error)}) for item in found]
+        storage = self.lane_storage()
         listed = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
         options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
         return [
