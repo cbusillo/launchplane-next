@@ -3,7 +3,7 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from launchplane.act import Status
-from launchplane.instance import DataSet, HostNetwork, RunningBackgroundService, RunningInstance
+from launchplane.instance import DataSet, HostNetwork, Reading, RunningBackgroundService, RunningInstance
 from launchplane.judge import Condition, Finding, Judgement, Shown, Standing, WebAddressJudged, Work
 from launchplane.page import Card, cards
 from launchplane.record import Kept, Stands
@@ -29,13 +29,16 @@ class LaneAnswer(BaseModel):
     parts: dict[str, Standing]
 
 
-class RunningAnswer(BaseModel):
+class HostInventory(BaseModel):
     read_at: datetime
     instances: list[InstanceAnswer]
     background_services: list[RunningBackgroundService]
     data_sets: list[DataSet]
     networks: list[HostNetwork]
     web_addresses: list[WebAddressJudged]
+
+
+class RunningAnswer(HostInventory):
     lanes: list[LaneAnswer]
     requests: list[Kept]
     cancels: list[KeptRequest]
@@ -65,13 +68,11 @@ def lane_answer(judged: Judgement) -> LaneAnswer:
     )
 
 
-def running_answer(status: Status) -> RunningAnswer:
-    on_host = status.reading.parts
-    receives = {entry.sends_to_container: entry.web_address for entry in status.web_addresses}
-    # A request that only ended is on its lane's card for a while, and not in `cancels`.
-    cancels = (each for each in status.cancels if each.cancel_asked_at is not None or each.stands is Stands.REPLACED)
-    return RunningAnswer(
-        read_at=status.reading.read_at,
+def host_inventory(reading: Reading, web_addresses: list[WebAddressJudged]) -> HostInventory:
+    on_host = reading.parts
+    receives = {entry.sends_to_container: entry.web_address for entry in web_addresses}
+    return HostInventory(
+        read_at=reading.read_at,
         instances=[
             InstanceAnswer(**instance.model_dump(), receives_visitors_for=receives.get(instance.container))
             for instance in on_host.instances
@@ -79,7 +80,15 @@ def running_answer(status: Status) -> RunningAnswer:
         background_services=on_host.background_services,
         data_sets=on_host.data_sets,
         networks=on_host.networks,
-        web_addresses=status.web_addresses,
+        web_addresses=web_addresses,
+    )
+
+
+def running_answer(status: Status) -> RunningAnswer:
+    # A request that only ended is on its lane's card for a while, and not in `cancels`.
+    cancels = (each for each in status.cancels if each.cancel_asked_at is not None or each.stands is Stands.REPLACED)
+    return RunningAnswer(
+        **dict(host_inventory(status.reading, status.web_addresses)),
         lanes=[lane_answer(judged) for judged in status.lanes],
         requests=status.requests,
         cancels=list[KeptRequest](cancels),

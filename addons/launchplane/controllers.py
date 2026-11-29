@@ -22,10 +22,10 @@ class Launchplane(http.Controller):
 
     @http.route("/requests", type="http", auth="public", methods=["GET"], readonly=True, save_session=False)
     def requests(self) -> http.Response:
-        return json_response({"unfinished": [], "ended": []})
+        return json_response({"error": "This addon cannot read the request record yet."}, HTTPStatus.NOT_IMPLEMENTED)
 
     @http.route(
         "/requests/<int:request_id>/cancel", type="json2", auth="public", methods=["POST"], readonly=True, save_session=False
     )
     def cancel(self, request_id: int) -> http.Response:
-        return json_response({"error": f"Launchplane's record holds no request {request_id}."}, HTTPStatus.NOT_FOUND)
+        return json_response({"error": f"This addon cannot cancel request {request_id} yet."}, HTTPStatus.NOT_IMPLEMENTED)

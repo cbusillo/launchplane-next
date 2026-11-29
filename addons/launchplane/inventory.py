@@ -1,13 +1,15 @@
+import json
 import os
 from contextlib import closing
 
 from docker.errors import DockerException
 
-from launchplane.act import Lanes, Stopped
+from launchplane.act import EVERY_LANE, Lanes
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
+from launchplane.judge import web_addresses_judged
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.running import running_answer
+from launchplane.running import host_inventory
 from launchplane.secret_boundary import cleaned, cleaned_body
 
 
@@ -25,8 +27,10 @@ def read_running() -> bytes:
     with closing(host.client):
         try:
             host.read_secrets()
-            status = Lanes(host, TraefikProxy(host)).read_status()
-            body = running_answer(status).model_dump_json().encode()
-        except (ContainerHostError, ProxyError, Stopped) as error:
+            reading = Lanes(host, TraefikProxy(host)).read(EVERY_LANE)
+            facts = host_inventory(reading, web_addresses_judged(reading)).model_dump(mode="json")
+            facts["lanes"] = [{"product": product, "lane": lane} for product, lane in reading.lanes()]
+            body = json.dumps(facts).encode()
+        except (ContainerHostError, ProxyError) as error:
             raise HostUnreadable(cleaned(str(error), host.secrets_seen())) from error
         return cleaned_body(body, "application/json", host.secrets_seen())

@@ -8,9 +8,9 @@ To start, people see two pages: the Client's accept page and one status page. Th
 
 ## Watch Launchplane in Odoo on bed 1
 
-Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
+Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). The installed Community 20 addon reports containers, data sets, routes and the lanes seen on scratch. Request history and release judgments become available when the addon can read the request record. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
 
-From this checkout, run the watch below. It starts a marked container, stops and restarts it, adds a second lane and removes the fixtures. Its outage test interrupts only the Odoo container’s connection to scratch and restores it. The second module checks the requests collection and sends raw JSON to cancel a missing request. The addon currently has no request admission.
+From this checkout, run the watch below. It starts a marked container, stops and restarts it, adds a second lane and removes the fixtures. Its outage test interrupts only the Odoo container’s connection to scratch. The interruption ends when the watch exits, including if it is killed. The second module checks that listing requests and posting a raw JSON cancellation both return HTTP 501 with an explanation.
 
 ```sh
 bed=/Volumes/Developer-Artifacts/task-evidence/direction/builder-watch/sbin

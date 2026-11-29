@@ -3,8 +3,6 @@ import os
 import pytest
 import requests
 
-from launchplane.api import RequestsAnswer
-
 
 @pytest.fixture
 def odoo_url() -> str:
@@ -14,19 +12,17 @@ def odoo_url() -> str:
     return url
 
 
-def test_request_collection_answers_anonymous_http_clients(odoo_url: str) -> None:
+def test_unavailable_request_record_is_reported_as_a_plain_http_error(odoo_url: str) -> None:
     response = requests.get(f"{odoo_url}/requests", timeout=10)
-    response.raise_for_status()
-    body = response.json()
-    RequestsAnswer.model_validate(body)
-    assert body.keys() == RequestsAnswer.model_fields.keys()
+    assert response.status_code == 501
+    assert "request record" in response.json()["error"]
 
 
-def test_raw_json_post_for_an_absent_request_returns_a_plain_http_error(odoo_url: str) -> None:
-    missing = 987654321
-    response = requests.post(f"{odoo_url}/requests/{missing}/cancel", json={}, timeout=10, allow_redirects=False)
-    assert response.status_code == 404
-    assert str(missing) in response.json()["error"]
+def test_raw_json_cancel_reports_that_the_addon_cannot_cancel(odoo_url: str) -> None:
+    request_id = 987654321
+    response = requests.post(f"{odoo_url}/requests/{request_id}/cancel", json={}, timeout=10, allow_redirects=False)
+    assert response.status_code == 501
+    assert str(request_id) in response.json()["error"]
 
 
 @pytest.mark.parametrize("password", ["admin", ""])

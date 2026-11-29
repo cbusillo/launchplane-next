@@ -31,7 +31,7 @@ jobs:
           openssl rand -hex 32 > private/odoo-password
           docker compose run --rm -T odoo odoo -c /etc/odoo.conf -i launchplane --without-demo=True --test-tags=/launchplane,/authentik_sso:TestAuthentikSignin --stop-after-init
           docker compose up -d odoo
-          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/requests >/dev/null
+          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
           mkdir -p ../../.venv/odoo-src
           docker compose exec -T odoo tar -C /odoo --exclude=odoo/addons -cf - odoo | tar -C ../../.venv/odoo-src -xf -
       - run: uv run pyright
