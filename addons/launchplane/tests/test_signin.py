@@ -20,10 +20,10 @@ class TestClientSignin(TransactionCase):
             }
         )
 
-    def _name_client(self, contact_id: int) -> models.BaseModel:
+    def _name_client(self, contact_id: int, name: str = "Company product") -> models.BaseModel:
         return self.env["launchplane.product"].create(
             {
-                "name": "Company product",
+                "name": name,
                 "client_id": contact_id,
                 "responsible_id": self.env.ref("base.user_admin").id,
             }
@@ -40,7 +40,7 @@ class TestClientSignin(TransactionCase):
         partners = self.env["res.partner"]
         contact = partners.create({"name": "Recorded Client", "email": "Client@Example.Test", "phone": "5550100"})
         partners.create({"name": "Unrelated contact", "email": contact["email"]})
-        products = self._name_client(contact.ids[0]) | self._name_client(contact.ids[0])
+        products = self._name_client(contact.ids[0]) | self._name_client(contact.ids[0], "Second company product")
         count = partners.search_count([])
         login = self._signin(email="client@example.test", email_verified=True)
         self.assertEqual(self._signin(email="client@example.test", email_verified=True), login)
@@ -57,7 +57,8 @@ class TestClientSignin(TransactionCase):
         partners = self.env["res.partner"].with_context(active_test=False)  # pyright: ignore[reportUnknownMemberType]
         users = self.env["res.users"].with_context(active_test=False)  # pyright: ignore[reportUnknownMemberType]
         for email in ("ambiguous@example.test", "ambiguous@example.test", "unverified@example.test"):
-            self._name_client(partners.create({"name": "Named Client", "email": email}).ids[0])
+            partner = partners.create({"name": "Named Client", "email": email})
+            self._name_client(partner.ids[0], f"Product for {partner.id}")
         partners.create({"name": "Never named", "email": "outside@example.test"})
         before = (partners.search_count([]), users.search_count([]))
         for claims in (

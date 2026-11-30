@@ -1,11 +1,4 @@
 <odoo>
-    <record id="client_messages" model="ir.access">
-        <field name="name">Client report conversation</field>
-        <field name="model_id" ref="mail.model_mail_message"/>
-        <field name="group_id" ref="group_client"/>
-        <field name="operation">r</field>
-        <field name="domain">[('launchplane_ticket_id', 'access', 'read'), ('is_internal', '=', False), ('subtype_id', '!=', False), ('subtype_id.internal', '=', False)]</field>
-    </record>
     <record id="client_partners" model="ir.access">
         <field name="name">People on Client reports and products</field>
         <field name="model_id" ref="base.model_res_partner"/>
@@ -36,10 +29,15 @@
         <field name="group_id" ref="group_client"/>
         <field name="operation">r</field>
     </record>
+    <record id="client_ticket_portal_entry" model="ir.access">
+        <field name="name">Helpdesk portal navigation</field><field name="model_id" ref="portal.model_portal_entry"/>
+        <field name="group_id" ref="group_client"/><field name="operation">r</field>
+        <field name="domain" eval="&quot;[('id', '=', %d)]&quot; % ref('helpdesk_mgmt.portal_entry_tickets')"/>
+    </record>
     <record id="client_menus" model="ir.access">
-        <field name="name">Launchplane navigation</field>
+        <field name="name">Customer Helpdesk navigation</field>
         <field name="model_id" ref="base.model_ir_ui_menu"/>
-        <field name="domain" eval="&quot;[('id', 'child_of', %d), '|', ('group_ids', '=', False), ('group_ids', 'in', user.all_group_ids.ids)]&quot; % ref('menu_launchplane')"/>
+        <field name="domain" eval="&quot;[('id', 'in', [%d, %d])]&quot; % (ref('helpdesk_mgmt.helpdesk_ticket_main_menu'), ref('helpdesk_mgmt_team_portal_scope.menu_customer_tickets'))"/>
         <field name="group_id" ref="group_client"/>
         <field name="operation">r</field>
     </record>

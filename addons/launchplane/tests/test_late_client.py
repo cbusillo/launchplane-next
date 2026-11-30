@@ -41,7 +41,7 @@ class TestLateClient(TransactionCase):
     def _product(self, email: str) -> models.BaseModel:
         contact = self.contacts.create({"name": "Named Client", "email": email, "phone": "5550100"})
         return self.products.create(
-            {"name": "Client's product", "client_id": contact.id, "responsible_id": self.env.ref("base.user_admin").id}
+            {"name": f"Product for {contact.id}", "client_id": contact.id, "responsible_id": self.env.ref("base.user_admin").id}
         )
 
     def _release_fixture_references(self) -> None:

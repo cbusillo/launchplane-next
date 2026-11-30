@@ -1,0 +1,17 @@
+<odoo>
+    <record id="team_form" model="ir.ui.view">
+        <field name="name">helpdesk.ticket.team.portal.customer</field>
+        <field name="model">helpdesk.ticket.team</field>
+        <field name="inherit_id" ref="helpdesk_mgmt.view_helpdesk_team_form"/>
+        <field name="arch" type="xml">
+            <field name="show_in_portal" position="after"><field name="portal_partner_id"/></field>
+        </field>
+    </record>
+    <record id="action_customer_tickets" model="ir.actions.act_url">
+        <field name="name">My tickets</field><field name="url">/my/tickets</field><field name="target">self</field>
+    </record>
+    <record id="helpdesk_mgmt.helpdesk_ticket_main_menu" model="ir.ui.menu">
+        <field name="group_ids" eval="[Command.link(ref('group_team_customer'))]"/>
+    </record>
+    <menuitem id="menu_customer_tickets" name="My tickets" parent="helpdesk_mgmt.helpdesk_ticket_main_menu" action="action_customer_tickets" groups="group_team_customer" sequence="90"/>
+</odoo>

@@ -69,6 +69,57 @@ class TestReports(HttpCase):
         self.assertEqual(bytes(report.attachment_ids.raw), screenshot)
         return report
 
+    def test_naming_a_customer_on_an_unregistered_team_does_not_make_it_a_product(self) -> None:
+        client, product = self.accounts[0]
+        teams = self.env["helpdesk.ticket.team"]
+        other = teams.create({"name": "Unregistered support", "portal_partner_id": client["partner_id"].id})
+        ticket = self.env["helpdesk.ticket"].create({"name": "Unregistered ticket", "description": "Fixture", "team_id": other.id})
+        self.assertFalse(ticket.with_user(client).has_access("read"))
+        self.assertEqual(teams.with_user(client).search([]), product["team_id"])
+
+    def test_request_links_file_and_find_only_tickets_for_that_request(self) -> None:
+        client, product = self.accounts[0]
+        self._sign_in(client)
+        ordinary = self._file_report(product)
+        row = self.env["launchplane.request"].create(
+            {
+                "product_id": product.id,
+                "product": product["name"],
+                "lane": "testing",
+                "work": "moving",
+                "asked_by": "fixture",
+                "stands": "done",
+            }
+        )
+        action = self._rpc("launchplane.request", "action_file_issue", [row.ids])["result"]
+        form = self._open(action["url"])
+        form.raise_for_status()
+        self.assertIn('name="move_request"', form.text)
+        self.assertIn(product["name"], form.text)
+        self.assertNotIn(self.accounts[1][1]["name"], form.text)
+        response = self._open(
+            "/submitted/ticket",
+            data={
+                "subject": "Report from a request",
+                "description": "Testing",
+                "team": product["team_id"].id,
+                "move_request": row.id,
+                "filing_key": uuid4().hex,
+                "csrf_token": self.csrf_token(),
+            },
+        )
+        response.raise_for_status()
+        ticket = self.env["helpdesk.ticket"].search([("launchplane_request_id", "=", row.id)])
+        self.assertEqual(ticket["launchplane_product_id"], product)
+        self.assertIn(f'href="/odoo/launchplane-requests/{row.id}"', response.text)
+        related = self._rpc("launchplane.request", "action_issues", [row.ids])["result"]
+        listing = self._open(related["url"])
+        listing.raise_for_status()
+        self.assertIn(ticket["name"], listing.text)
+        self.assertNotIn(ordinary["name"], listing.text)
+        ticket.with_user(self.staff).write({"team_id": self.accounts[1][1]["team_id"].id})
+        self.assertFalse(ticket["launchplane_request_id"])
+
     def test_authentik_client_claim_opens_the_restricted_backend(self) -> None:
         caller = self._make_user("company.watch", "base.group_user")
         provider = self.env["auth.oauth.provider"].create(
@@ -98,13 +149,20 @@ class TestReports(HttpCase):
         for user, product in self.accounts:
             self._sign_in(user)
             other = next(record for _, record in self.accounts if record != product)
+            listing = self._open("/my/tickets")
+            listing.raise_for_status()
+            self.assertIn("/new/ticket", listing.text)
+            form = self._open("/new/ticket")
+            form.raise_for_status()
+            self.assertIn(product["name"], form.text)
+            self.assertNotIn(other["name"], form.text)
             self.assertNotIn(self.env.ref("base.group_portal"), user["all_group_ids"])
             self.assertIn(self.env.ref("base.group_user"), user["all_group_ids"])
             self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], product.ids)
-            for method, args in (("read", [other.ids, ["name"]]), ("action_start_report", [other.ids])):
-                self.assertEqual(
-                    self._rpc("launchplane.product", method, args)["error"]["data"]["name"], "odoo.exceptions.AccessError"
-                )
+            self.assertEqual(
+                self._rpc("launchplane.product", "read", [other.ids, ["name"]])["error"]["data"]["name"],
+                "odoo.exceptions.AccessError",
+            )
             for model, allowed in (("res.partner", user["partner_id"] | self.staff["partner_id"]), ("res.users", user | self.staff)):
                 self.assertCountEqual(self._rpc(model, "search", [[]])["result"], allowed.ids)
                 other_user = next(account for account, record in self.accounts if record == other)
@@ -117,7 +175,7 @@ class TestReports(HttpCase):
             for model in ("document.page", "helpdesk.ticket.tag", "ir.module.module"):
                 self.assertEqual(self._rpc(model, "search", [[]])["error"]["data"]["name"], "odoo.exceptions.AccessError")
             menus = self._rpc("ir.ui.menu", "load_menus", [False])["result"]
-            self.assertEqual(menus["root"]["children"], self.env.ref("launchplane.menu_launchplane").ids)
+            self.assertEqual(menus["root"]["children"], self.env.ref("helpdesk_mgmt.helpdesk_ticket_main_menu").ids)
         observer = self._make_user("reports.unassigned", "base.group_user")
         self._sign_in(observer)
         team_ids = [product["team_id"].id for _, product in self.accounts]

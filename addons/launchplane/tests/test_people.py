@@ -44,7 +44,10 @@ class TestPeople(TransactionCase):
                 "stands": "done",
             }
         )
+        retired_team = original["team_id"]
         original.unlink()
+        self.assertFalse(retired_team["portal_partner_id"])
+        self.assertFalse(retired_team["show_in_portal"])
         replacement = products.create(values | {"client_id": client["partner_id"].id})
         self.assertTrue(replacement.with_user(client).has_access("read"))
         self.assertTrue(request.exists())

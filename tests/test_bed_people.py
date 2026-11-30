@@ -164,20 +164,39 @@ def test_reassigning_a_product_changes_access_in_existing_sessions(people: dict[
     def assign(partner: int) -> None:
         odoo_shell(f'env["launchplane.product"].browse({first["product"]:d}).write({{"client_id": {partner:d}}})\nenv.cr.commit()')
 
+    ticket = int(
+        odoo_shell(
+            f'p = env["launchplane.product"].browse({first["product"]:d})\n'
+            't = env["helpdesk.ticket"].create({"name": p.name, "description": "Reassignment watch", '
+            '"team_id": p.team_id.id, "partner_id": p.client_id.id})\n'
+            "print(t.id)\nenv.cr.commit()"
+        )
+    )
     with signed_in(first) as old, signed_in(second) as new:
         path = f"{LAUNCHPLANE_URL}/requests/{first['request']}"
         assert old.get(path, timeout=15).status_code == 200
         assert new.get(path, timeout=15).status_code == 404
+        assert rpc(old, "helpdesk.ticket", "search", [[["id", "=", ticket]]])["result"] == [ticket]
+        assert rpc(new, "helpdesk.ticket", "search", [[["id", "=", ticket]]])["result"] == []
         try:
             assign(second["partner"])
             assert old.get(path, timeout=15).status_code == 404
             assert new.get(path, timeout=15).status_code == 200
             for session, visible in ((old, False), (new, True)):
+                assert rpc(session, "helpdesk.ticket", "search", [[["id", "=", ticket]]])["result"] == ([ticket] if visible else [])
                 read = session.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
                 read.raise_for_status()
                 assert (first["login"] in read.text) == visible
+            odoo_shell(
+                f'p = env["launchplane.product"].browse({first["product"]:d})\n'
+                f'p.team_id.write({{"portal_partner_id": {first["partner"]:d}}})\nenv.cr.commit()'
+            )
+            for session, visible in ((old, True), (new, False)):
+                assert session.get(path, timeout=15).status_code == (200 if visible else 404)
+                assert rpc(session, "helpdesk.ticket", "search", [[["id", "=", ticket]]])["result"] == ([ticket] if visible else [])
         finally:
             assign(first["partner"])
+            odoo_shell(f'env["helpdesk.ticket"].browse({ticket:d}).unlink()\nenv.cr.commit()')
 
 
 def test_a_signed_in_user_without_product_access_cannot_read_either_collection(people: dict[str, Any]) -> None:

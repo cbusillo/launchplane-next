@@ -72,24 +72,13 @@ class MoveRequest(models.Model):
         product.check_access("read")
         return product
 
-    def action_file_issue(self) -> dict[str, Any]:
-        product = self._report_product()
-        # noinspection PyUnresolvedReferences,PyUnnecessaryCast
-        action = cast(dict[str, Any], product.action_start_report())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        self.env[action["res_model"]].browse(action["res_id"]).write({"lane": self.lane, "release": self.generation})
-        return action
+    def action_file_issue(self) -> dict[str, str]:
+        self._report_product()
+        return {"type": "ir.actions.act_url", "url": f"/new/ticket?move_request={self.id}", "target": "self"}
 
-    def action_issues(self) -> dict[str, Any]:
-        product = self._report_product()
-        actions = self.env["ir.actions.actions"]
-        # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
-        action = cast(dict[str, Any], actions._for_xml_id("launchplane.action_client_reports"))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        action["domain"] = [
-            ("launchplane_product_id", "=", product.id),
-            ("report_lane", "=", self.lane),
-            ("report_release", "=", self.generation),
-        ]
-        return action
+    def action_issues(self) -> dict[str, str]:
+        self._report_product()
+        return {"type": "ir.actions.act_url", "url": f"/my/tickets?search_in=request&search={self.id}", "target": "self"}
 
 
 class RequestKey(models.Model):

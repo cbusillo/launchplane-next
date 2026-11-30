@@ -1,7 +1,7 @@
 <odoo>
     <record id="group_client" model="res.groups">
         <field name="name">Launchplane Client</field>
-        <field name="implied_ids" eval="[Command.set([ref('base.group_user')])]"/>
+        <field name="implied_ids" eval="[Command.set([ref('base.group_user'), ref('helpdesk_mgmt_team_portal_scope.group_team_customer')])]"/>
     </record>
     <record id="group_staff" model="res.groups">
         <field name="name">Launchplane Staff</field>
@@ -22,60 +22,18 @@
         <field name="operation">r</field>
         <field name="domain">[('client_id', '=', user.partner_id.id)]</field>
     </record>
-    <record id="read_client_reports" model="ir.access">
-        <field name="name">Client reads own product reports</field>
+    <record id="client_registered_teams" model="ir.access">
+        <field name="name">Client Helpdesk teams follow readable registrations</field>
+        <field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket_team"/>
+        <field name="operation">crud</field>
+        <field name="domain">([('launchplane_product_ids', 'any', [('id', 'access', 'read')])]
+            if user.has_groups('launchplane.group_client,!launchplane.group_staff,!base.group_system') else [])</field>
+    </record>
+    <record id="client_registered_tickets" model="ir.access">
+        <field name="name">Client tickets follow the registered product</field>
         <field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket"/>
-        <field name="group_id" ref="group_client"/>
-        <field name="operation">r</field>
-        <field name="domain">[('launchplane_product_id.client_id', '=', user.partner_id.id)]</field>
-    </record>
-    <record id="restrict_reports" model="ir.access">
-        <field name="name">Report access follows the product even for ticket followers</field>
-        <field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket"/>
         <field name="operation">crud</field>
-        <field name="domain">([] if user.has_group('launchplane.group_staff') or user.has_group('base.group_system') else
-            ['|', ('launchplane_product_id', '=', False), ('team_id.launchplane_product_ids', 'any', [('id', 'access', 'read')])])</field>
-    </record>
-    <record id="restrict_report_messages" model="ir.access">
-        <field name="name">Report replies require access to the ticket</field>
-        <field name="model_id" ref="mail.model_mail_message"/>
-        <field name="operation">crud</field>
-        <field name="domain">['|', ('model', '!=', 'helpdesk.ticket'), ('launchplane_ticket_id', 'access', 'read')]</field>
-    </record>
-    <record id="restrict_report_attachments" model="ir.access">
-        <field name="name">Report files require access to their document</field>
-        <field name="model_id" ref="base.model_ir_attachment"/>
-        <field name="operation">crud</field>
-        <field name="domain">['|', '&amp;', ('res_model', '!=', 'helpdesk.ticket'),
-            '|', ('res_model', '!=', 'mail.message'), ('launchplane_message_id.model', '!=', 'helpdesk.ticket'), ('res_access_read', '=', True)]</field>
-    </record>
-    <record id="read_report_attachments" model="ir.access">
-        <field name="name">Clients can read the files of their reports</field>
-        <field name="model_id" ref="base.model_ir_attachment"/>
-        <field name="group_id" ref="group_client"/>
-        <field name="operation">r</field>
-        <field name="domain">[('res_field', '=', False), '|', ('launchplane_ticket_id.launchplane_product_id', '!=', False),
-            ('launchplane_message_id.launchplane_ticket_id.launchplane_product_id', '!=', False)]</field>
-    </record>
-    <record id="restrict_product_teams" model="ir.access">
-        <field name="name">Product teams follow product visibility</field>
-        <field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket_team"/><field name="operation">crud</field>
-        <field name="domain">([] if user.has_group('launchplane.group_staff') or user.has_group('base.group_system') else
-            ['|', ('launchplane_product_ids', '=', False), ('launchplane_product_ids', 'any', [('id', 'access', 'read')])])</field>
-    </record>
-    <record id="admin_reports" model="ir.access">
-        <field name="name">Director reads all product tickets</field><field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket"/>
-        <field name="group_id" ref="base.group_system"/><field name="operation">r</field>
-        <field name="domain">[('launchplane_product_id', '!=', False)]</field>
-    </record>
-    <record id="client_teams" model="ir.access">
-        <field name="name">Own product teams</field><field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket_team"/>
-        <field name="group_id" ref="group_client"/><field name="operation">r</field>
-        <field name="domain">[('launchplane_product_ids.client_id', '=', user.partner_id.id)]</field>
-    </record>
-    <record id="client_stages" model="ir.access">
-        <field name="name">Stages available to the Client's product teams</field><field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket_stage"/>
-        <field name="group_id" ref="group_client"/><field name="operation">r</field>
-        <field name="domain">['|', ('team_ids', '=', False), ('team_ids.launchplane_product_ids.client_id', '=', user.partner_id.id)]</field>
+        <field name="domain">([('team_id.launchplane_product_ids', 'any', [('id', 'access', 'read')])]
+            if user.has_groups('launchplane.group_client,!launchplane.group_staff,!base.group_system') else [])</field>
     </record>
 </odoo>

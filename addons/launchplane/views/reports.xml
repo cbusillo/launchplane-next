@@ -3,7 +3,7 @@
         <field name="name">launchplane.product.form</field>
         <field name="model">launchplane.product</field>
         <field name="arch" type="xml">
-            <form><header><button groups="launchplane.group_client" name="action_start_report" string="File report" type="object" class="btn-primary"/></header><sheet><group><field name="name"/><field name="client_id"/><field name="responsible_id"/></group></sheet></form>
+            <form><sheet><group><field name="name"/><field name="client_id"/><field name="responsible_id"/></group></sheet></form>
         </field>
     </record>
     <record id="product_list" model="ir.ui.view">
@@ -19,33 +19,34 @@
         <field name="view_mode">list,form</field>
         <field name="path">launchplane-products</field>
     </record>
-    <record id="portal_tickets" model="ir.actions.act_url">
-        <field name="name">Issue reports</field><field name="url">/my/tickets</field><field name="target">self</field>
-    </record>
-    <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="group_client,group_staff,base.group_system" sequence="4"/>
-    <menuitem id="menu_client_reports" parent="menu_launchplane" action="portal_tickets" groups="group_client" sequence="5"/>
-    <template id="product_filing" inherit_id="helpdesk_mgmt.portal_create_ticket">
+    <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="-group_client,group_staff,base.group_system" sequence="4"/>
+    <template id="ticket_request" inherit_id="helpdesk_mgmt.portal_create_ticket">
         <xpath expr="//input[@name='csrf_token']" position="after">
-            <input type="hidden" name="filing_key" t-att-value="filing_key"/>
-        </xpath>
-        <xpath expr="//label[@for='team']" position="replace"><label for="team">Product</label></xpath>
-        <xpath expr="//option[@t-attf-value='#{team.id}']" position="attributes">
-            <attribute name="t-att-selected">len(teams) == 1 or str(team.id) == selected_team</attribute>
+            <div t-if="move_request" class="mb-3">
+                <input type="hidden" name="move_request" t-att-value="move_request.id"/>
+                <span t-field="move_request.display_name"/> · <span t-field="move_request.lane"/>
+                <span t-if="move_request.build"> · <span t-field="move_request.build"/></span>
+            </div>
         </xpath>
     </template>
-    <template id="ticket_files" inherit_id="helpdesk_mgmt.portal_helpdesk_ticket_page">
+    <record id="ticket_reported_request_form" model="ir.ui.view">
+        <field name="name">helpdesk.ticket.reported.request</field>
+        <field name="model">helpdesk.ticket</field>
+        <field name="inherit_id" ref="helpdesk_mgmt.ticket_view_form"/>
+        <field name="arch" type="xml">
+            <field name="team_id" position="after">
+                <field name="launchplane_request_id" invisible="not launchplane_request_id" readonly="1"
+                       groups="launchplane.group_staff,base.group_system"/>
+            </field>
+        </field>
+    </record>
+    <template id="ticket_request_link" inherit_id="helpdesk_mgmt.portal_helpdesk_ticket_page">
         <xpath expr="//div[@t-if='ticket.description or ticket.attachment_ids']" position="before">
-            <t t-set="product_ticket" t-value="ticket.launchplane_product_id"/>
-            <t t-set="files" t-value="(ticket.with_user(request.env.user) if product_ticket else ticket).attachment_ids"/>
-        </xpath>
-        <xpath expr="//div[@t-if='ticket.attachment_ids']" position="attributes">
-            <attribute name="t-if">files</attribute>
-        </xpath>
-        <xpath expr="//t[@t-foreach='ticket.attachment_ids']" position="attributes">
-            <attribute name="t-foreach">files</attribute>
-        </xpath>
-        <xpath expr="//a[contains(@t-attf-href, '/web/content/')]" position="attributes">
-            <attribute name="t-attf-href">/web/content/#{attachment.id}?download=true#{'' if product_ticket else '&amp;access_token=' + (attachment.access_token or '')}</attribute>
+            <t t-set="reported" t-value="ticket.launchplane_request_id.with_user(request.env.user)"/>
+            <p t-if="reported and reported.has_access('read')">
+                Reported request: <a t-attf-href="/odoo/launchplane-requests/#{reported.id}"><span t-field="reported.display_name"/></a>
+                · <span t-field="reported.lane"/><span t-if="reported.build"> · <span t-field="reported.build"/></span>
+            </p>
         </xpath>
     </template>
 </odoo>

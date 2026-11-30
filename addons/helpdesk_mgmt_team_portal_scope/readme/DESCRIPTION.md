@@ -1,0 +1,1 @@
+A team can name a portal customer. That customer can read the team’s tickets even when another person filed them. Following a ticket does not give a different customer access to its conversation or files.

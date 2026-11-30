@@ -29,7 +29,7 @@ jobs:
           install -d -m 0700 private
           openssl rand -hex 32 > private/postgres-password
           openssl rand -hex 32 > private/odoo-password
-          docker compose run --rm -T odoo odoo -c /etc/odoo.conf -i launchplane --without-demo=True --test-tags=/launchplane,/authentik_sso:TestAuthentikSignin --stop-after-init
+          docker compose run --rm -T odoo odoo -c /etc/odoo.conf -i launchplane --without-demo=True --test-tags=/launchplane,/helpdesk_mgmt_team_portal_scope,/authentik_sso:TestAuthentikSignin --stop-after-init
           docker compose up -d odoo
           curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
           test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
@@ -37,6 +37,7 @@ jobs:
           docker compose exec -T odoo tar -C /odoo --exclude=odoo/addons -cf - odoo | tar -C ../../.venv/odoo-src -xf -
           mkdir -p ../../.venv/odoo-src/odoo/addons
           docker compose exec -T odoo tar -cf - -C /opt/launchplane/addons helpdesk_mgmt/controllers -C /odoo/addons portal/controllers | tar -C ../../.venv/odoo-src/odoo/addons -xf -
+          ln -s "$GITHUB_WORKSPACE/addons/helpdesk_mgmt_team_portal_scope" ../../.venv/odoo-src/odoo/addons/
       - run: uv run pyright
       - run: uv run pytest
       - run: uv run python -m tests.watch --local-http

@@ -1,0 +1,86 @@
+<odoo>
+    <record id="group_team_customer" model="res.groups"><field name="name">Helpdesk: Customer team tickets only</field></record>
+    <record id="read_client_reports" model="ir.access">
+        <field name="name">Customer reads team tickets</field>
+        <field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket"/>
+        <field name="group_id" ref="group_team_customer"/>
+        <field name="operation">r</field>
+        <field name="domain">[('team_id.portal_partner_id', '=', user.partner_id.id)]</field>
+    </record>
+    <record id="restrict_reports" model="ir.access">
+        <field name="name">Ticket followers respect the team customer</field>
+        <field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket"/>
+        <field name="operation">crud</field>
+        <field name="domain">([] if user.has_group('helpdesk_mgmt.group_helpdesk_user_own') or user.has_group('base.group_system') else
+            [('team_id.portal_partner_id', '=', user.partner_id.id)] if user.has_group('helpdesk_mgmt_team_portal_scope.group_team_customer') else
+            ['|', '|', ('team_id', '=', False), ('team_id.portal_partner_id', '=', False),
+             ('team_id.portal_partner_id', 'in', user.partner_id.ids if user.has_group('base.group_portal') else [])])</field>
+    </record>
+    <record id="restrict_report_messages" model="ir.access">
+        <field name="name">Report replies require access to the ticket</field>
+        <field name="model_id" ref="mail.model_mail_message"/>
+        <field name="operation">crud</field>
+        <field name="domain">['|', ('helpdesk_scope_ticket_id', 'not any', [('team_id.portal_partner_id', '!=', False)]),
+            ('helpdesk_scope_ticket_id', 'access', 'read')]</field>
+    </record>
+    <record id="restrict_report_attachments" model="ir.access">
+        <field name="name">Report files require access to their document</field>
+        <field name="model_id" ref="base.model_ir_attachment"/>
+        <field name="operation">crud</field>
+        <field name="domain">['|', ('res_access_read', '=', True), '&amp;',
+            ('helpdesk_scope_ticket_id', 'not any', [('team_id.portal_partner_id', '!=', False)]),
+            ('helpdesk_scope_message_id', 'not any', [('helpdesk_scope_ticket_id.team_id.portal_partner_id', '!=', False)])]</field>
+    </record>
+    <record id="read_report_attachments" model="ir.access">
+        <field name="name">Clients can read the files of their reports</field>
+        <field name="model_id" ref="base.model_ir_attachment"/>
+        <field name="group_id" ref="group_team_customer"/>
+        <field name="operation">r</field>
+        <field name="domain">[('res_field', '=', False), '|', ('helpdesk_scope_ticket_id.team_id.portal_partner_id', '=', user.partner_id.id),
+            ('helpdesk_scope_message_id.helpdesk_scope_ticket_id.team_id.portal_partner_id', '=', user.partner_id.id)]</field>
+    </record>
+    <record id="restrict_customer_teams" model="ir.access">
+        <field name="name">Customer-scoped teams</field>
+        <field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket_team"/><field name="operation">crud</field>
+        <field name="domain">([] if user.has_group('helpdesk_mgmt.group_helpdesk_user_own') or user.has_group('base.group_system') else
+            [('portal_partner_id', '=', user.partner_id.id)] if user.has_group('helpdesk_mgmt_team_portal_scope.group_team_customer') else
+            ['|', ('portal_partner_id', '=', False),
+             ('portal_partner_id', 'in', user.partner_id.ids if user.has_group('base.group_portal') else [])])</field>
+    </record>
+    <record id="admin_reports" model="ir.access">
+        <field name="name">Administrators read customer-scoped tickets</field><field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket"/>
+        <field name="group_id" ref="base.group_system"/><field name="operation">r</field>
+        <field name="domain">[('team_id.portal_partner_id', '!=', False)]</field>
+    </record>
+    <record id="client_teams" model="ir.access">
+        <field name="name">Own customer teams</field><field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket_team"/>
+        <field name="group_id" ref="group_team_customer"/><field name="operation">r</field>
+        <field name="domain">[('portal_partner_id', '=', user.partner_id.id)]</field>
+    </record>
+    <record id="client_stages" model="ir.access">
+        <field name="name">Stages available to the customer's teams</field><field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket_stage"/>
+        <field name="group_id" ref="group_team_customer"/><field name="operation">r</field>
+        <field name="domain">['|', ('team_ids', '=', False), ('team_ids.portal_partner_id', '=', user.partner_id.id)]</field>
+    </record>
+    <record id="client_messages" model="ir.access">
+        <field name="name">Client report conversation</field>
+        <field name="model_id" ref="mail.model_mail_message"/>
+        <field name="group_id" ref="group_team_customer"/>
+        <field name="operation">r</field>
+        <field name="domain">[('helpdesk_scope_ticket_id', 'access', 'read'), ('is_internal', '=', False), ('subtype_id', '!=', False), ('subtype_id.internal', '=', False)]</field>
+    </record>
+    <record id="portal_team_tickets" model="ir.access">
+        <field name="name">Portal customer reads tickets of their team</field>
+        <field name="model_id" ref="helpdesk_mgmt.model_helpdesk_ticket"/>
+        <field name="group_id" ref="base.group_portal"/><field name="operation">r</field>
+        <field name="domain">[('team_id.portal_partner_id', '=', user.partner_id.id)]</field>
+    </record>
+    <record id="private_notes" model="ir.access">
+        <field name="name">Only Helpdesk staff see internal messages on customer-scoped tickets</field>
+        <field name="model_id" ref="mail.model_mail_message"/><field name="operation">r</field>
+        <field name="domain">([] if user.has_group('helpdesk_mgmt.group_helpdesk_user_own') or user.has_group('base.group_system') else
+            ['|', ('model', '!=', 'helpdesk.ticket'), '|', ('helpdesk_scope_ticket_id.team_id', '=', False),
+             '|', ('helpdesk_scope_ticket_id.team_id.portal_partner_id', '=', False), '&amp;', '&amp;',
+             ('is_internal', '=', False), ('subtype_id', '!=', False), ('subtype_id.internal', '=', False)])</field>
+    </record>
+</odoo>
