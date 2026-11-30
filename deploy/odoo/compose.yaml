@@ -1,7 +1,7 @@
 name: launchplane-odoo
 services:
   db:
-    image: postgres:16
+    image: postgres:19
     restart: unless-stopped
     command: ["postgres", "-c", "listen_addresses="]
     environment:
