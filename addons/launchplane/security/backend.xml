@@ -1,24 +1,10 @@
 <odoo>
-    <record id="client_filing" model="ir.access">
-        <field name="name">Own report forms</field>
-        <field name="model_id" ref="model_launchplane_report_filing"/>
-        <field name="group_id" ref="group_client"/>
-        <field name="operation">cru</field>
-        <field name="domain">[('create_uid', '=', user.id), ('product_id', 'access', 'read')]</field>
-    </record>
-    <record id="client_filing_files" model="ir.access">
-        <field name="name">Own draft files</field>
-        <field name="model_id" ref="base.model_ir_attachment"/>
-        <field name="group_id" ref="group_client"/>
-        <field name="operation">cru</field>
-        <field name="domain">[('res_model', '=', 'launchplane.report.filing'), ('res_field', '=', False), ('create_uid', '=', user.id), ('public', '=', False), ('res_access_write', '=', True)]</field>
-    </record>
     <record id="client_messages" model="ir.access">
         <field name="name">Client report conversation</field>
         <field name="model_id" ref="mail.model_mail_message"/>
         <field name="group_id" ref="group_client"/>
         <field name="operation">r</field>
-        <field name="domain">[('launchplane_task_id', 'access', 'read'), ('is_internal', '=', False), ('subtype_id', '!=', False), ('subtype_id.internal', '=', False)]</field>
+        <field name="domain">[('launchplane_ticket_id', 'access', 'read'), ('is_internal', '=', False), ('subtype_id', '!=', False), ('subtype_id.internal', '=', False)]</field>
     </record>
     <record id="client_partners" model="ir.access">
         <field name="name">People on Client reports and products</field>
@@ -60,7 +46,7 @@
     <record id="client_filter" model="ir.access">
         <field name="name">Personal Launchplane filters</field><field name="model_id" ref="base.model_ir_filters"/>
         <field name="group_id" ref="group_client"/><field name="operation">r</field>
-        <field name="domain">[('user_ids', 'in', [user.id]), ('model_id', 'in', ['launchplane.product', 'project.task'])]</field>
+        <field name="domain">[('user_ids', 'in', [user.id]), ('model_id', 'in', ['launchplane.product', 'helpdesk.ticket'])]</field>
     </record>
     <record id="client_channels" model="ir.access">
         <field name="name">Empty Discuss channel list</field><field name="model_id" ref="mail.model_discuss_channel"/>
@@ -72,29 +58,14 @@
         <field name="group_id" ref="group_client"/><field name="operation">r</field>
         <field name="domain">[('id', '&lt;', 0)]</field>
     </record>
-    <record id="client_activity" model="ir.access">
-        <field name="name">Activities on Client reports</field><field name="model_id" ref="mail.model_mail_activity"/>
-        <field name="group_id" ref="group_client"/><field name="operation">r</field>
-        <field name="domain">[('launchplane_task_id', 'access', 'read')]</field>
-    </record>
     <record id="client_notifications" model="ir.access">
         <field name="name">Own notifications about Client reports</field><field name="model_id" ref="mail.model_mail_notification"/>
         <field name="group_id" ref="group_client"/><field name="operation">r</field>
         <field name="domain">[('res_partner_id', '=', user.partner_id.id), ('mail_message_id', 'access', 'read')]</field>
     </record>
-    <record id="client_followers" model="ir.access">
-        <field name="name">Visible people following a Client report</field><field name="model_id" ref="mail.model_mail_followers"/>
+        <record id="client_activity" model="ir.access">
+        <field name="name">Empty backend activity menu</field><field name="model_id" ref="mail.model_mail_activity"/>
         <field name="group_id" ref="group_client"/><field name="operation">r</field>
-        <field name="domain">[('launchplane_task_id', 'access', 'read'), ('partner_id', 'access', 'read')]</field>
-    </record>
-    <record id="client_scheduled" model="ir.access">
-        <field name="name">Own scheduled replies on Client reports</field><field name="model_id" ref="mail.model_mail_scheduled_message"/>
-        <field name="group_id" ref="group_client"/><field name="operation">r</field>
-        <field name="domain">[('launchplane_task_id', 'access', 'read'), ('author_id', '=', user.partner_id.id)]</field>
-    </record>
-    <record id="client_activity_type" model="ir.access">
-        <field name="name">Activity types used on Client reports</field><field name="model_id" ref="mail.model_mail_activity_type"/>
-        <field name="group_id" ref="group_client"/><field name="operation">r</field>
-        <field name="domain">[('launchplane_activity_ids', 'any', [('id', 'access', 'read')])]</field>
+        <field name="domain">[('id', '&lt;', 0)]</field>
     </record>
 </odoo>

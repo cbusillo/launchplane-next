@@ -122,29 +122,29 @@ class TestLateClient(TransactionCase):
         self.assertTrue(self.old.exists())
         self.assertEqual(action["res_id"], self.old.id)
 
-    def test_late_claim_keeps_contact_selected_in_a_task_property(self) -> None:
+    def test_late_claim_keeps_contact_selected_in_a_ticket_property(self) -> None:
         product = self._product(self.email)
         self._release_fixture_references()
-        project = self.env["project.project"].create(
+        team = self.env["helpdesk.ticket.team"].create(
             {
                 "name": "Property test",
-                "task_properties_definition": [
+                "ticket_properties": [
                     {"name": "school", "type": "many2one", "string": "School contact", "comodel": "res.partner"},
                 ],
             }
         )
-        task = self.env["project.task"].create(
-            {"name": "School repair", "project_id": project.id, "task_properties": {"school": self.old.id}}
+        ticket = self.env["helpdesk.ticket"].create(
+            {"name": "School repair", "description": "Fixture", "team_id": team.id, "properties": {"school": self.old.id}}
         )
         self.assertEqual(self._signin()["partner_id"], product["client_id"])
         self.assertTrue(self.old.exists())
-        self.assertEqual(task["task_properties"]["school"], self.old)
+        self.assertEqual(ticket["properties"]["school"], self.old)
 
     def test_late_claim_keeps_contact_selected_as_a_default(self) -> None:
         product = self._product(self.email)
         self._release_fixture_references()
         defaults: Any = self.env["ir.default"]
-        defaults.set("project.task", "partner_id", self.old.id)
+        defaults.set("helpdesk.ticket", "partner_id", self.old.id)
         self.assertEqual(self._signin()["partner_id"], product["client_id"])
         self.assertTrue(self.old.exists())
 

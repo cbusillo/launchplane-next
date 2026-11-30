@@ -1,8 +1,9 @@
-from typing import Any, cast
+from typing import Any, Literal, Self, cast
 
-from odoo import fields, models
+from odoo import api, fields, models
+from odoo.exceptions import ValidationError
 
-from .client import is_client
+
 from .description import Description
 
 
@@ -11,47 +12,85 @@ class Product(models.Model):
     _description = "Launchplane Product"
     _order = "name, id"
 
-    name = fields.Char(required=True)
+    team_id = fields.Many2one("helpdesk.ticket.team", required=True, ondelete="restrict", copy=False)
+    name = fields.Char(compute="_compute_name", inverse="_inverse_name", store=True, required=True, copy=True)
     description = Description()
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
-
     client_id = fields.Many2one("res.partner", string="Client", required=True, ondelete="restrict")
-    responsible_id = fields.Many2one("res.users", string="Report owner", required=True, domain=[("share", "=", False)])
+    responsible_id = fields.Many2one(
+        related="team_id.user_id", string="Report owner", readonly=False, store=True, required=True, copy=True
+    )
+    _unique_team = models.Constraint("UNIQUE(team_id)", "A Helpdesk team can represent only one product.")
 
-    def action_start_report(self) -> dict[str, Any]:
+    @api.depends("team_id.name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_name(self) -> None:
+        for product in self:
+            product["name"] = product["team_id"].with_context(lang="en_US").name
+
+    def _inverse_name(self) -> None:
+        for product in self:
+            product["team_id"].with_context(lang="en_US").name = product["name"]
+
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        vals_list = [self._add_missing_default_values(values) for values in vals_list]
+        for values in vals_list:
+            if not values.get("team_id"):
+                team = self.env["helpdesk.ticket.team"].create({"name": values.get("name"), "user_id": values.get("responsible_id")})
+                values["team_id"] = team.id
+        # noinspection PyTypeChecker
+        return super().create(vals_list)
+
+    def write(self, vals: dict[str, Any]) -> Literal[True]:
+        if "team_id" in vals and self.filtered_domain([("team_id", "!=", vals["team_id"])]):
+            # noinspection PyProtectedMember
+            raise ValidationError(self.env._("Edit the name or owner on this product to update its team."))  # pyright: ignore[reportUnknownMemberType]
+        return super().write(vals)
+
+    def action_start_report(self) -> dict[str, str]:
         self.ensure_one()
         self.check_access("read")
-        filings = self.env["launchplane.report.filing"]
-        values = filings.default_get(["lane", "release"])
-        values["product_id"] = self.id
-        filing = filings.with_context({}).create(values)  # pyright: ignore[reportUnknownMemberType]
-        # noinspection PyProtectedMember
-        title = self.env._("File an issue report")  # pyright: ignore[reportUnknownMemberType]
-        return {
-            "type": "ir.actions.act_window",
-            "name": title,
-            "res_model": "launchplane.report.filing",
-            "res_id": filing.id,
-            "views": [(False, "form")],
-            "target": "current",
-        }
+        return {"type": "ir.actions.act_url", "url": f"/new/ticket?team={self['team_id'].id}", "target": "self"}
 
 
-class Task(models.Model):
-    _inherit = "project.task"
+class Team(models.Model):
+    _inherit = "helpdesk.ticket.team"
 
-    launchplane_product_id = fields.Many2one("launchplane.product", string="Product", ondelete="restrict", index=True)
-    report_lane = fields.Char(string="Reported lane")
-    report_release = fields.Char(string="Reported release")
+    launchplane_product_ids = fields.One2many("launchplane.product", "team_id", bypass_search_access=True)
 
-    filing_key = fields.Char(copy=False, groups="base.group_system")
-    _filing_once = models.Constraint("UNIQUE (launchplane_product_id, create_uid, filing_key)", "This filing already has a report.")
 
-    def _portal_ensure_token(self) -> str | bool:
-        if self.sudo()["launchplane_product_id"]:
-            return False
-        # noinspection PyProtectedMember,PyUnresolvedReferences
-        return super()._portal_ensure_token()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+class Ticket(models.Model):
+    _inherit = "helpdesk.ticket"
+
+    launchplane_product_id = fields.Many2one(
+        "launchplane.product", compute="_compute_product", store=True, ondelete="restrict", index=True
+    )
+
+    @api.depends("team_id.launchplane_product_ids")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_product(self) -> None:
+        for ticket in self:
+            ticket["launchplane_product_id"] = ticket["team_id"]["launchplane_product_ids"]
+
+    filing_key = fields.Char(copy=False, groups=fields.NO_ACCESS)
+    _filing_once = models.Constraint("UNIQUE(create_uid, filing_key)", "This filing already has a ticket.")
+
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        tickets = super().create(vals_list)
+        for ticket in tickets:
+            if ticket.sudo()["filing_key"] and ticket["user_id"]:
+                owner_ticket: Any = ticket
+                owner_ticket.activity_schedule("mail.mail_activity_data_todo", user_id=ticket["user_id"].id)
+        # noinspection PyTypeChecker
+        return tickets
+
+    def write(self, vals: dict[str, Any]) -> Literal[True]:
+        if "team_id" in vals and self.sudo()["launchplane_product_id"]:
+            team = self.env["helpdesk.ticket.team"].sudo().browse(vals["team_id"] or [])
+            if not team["launchplane_product_ids"]:
+                # noinspection PyProtectedMember
+                raise ValidationError(self.env._("Choose a product team for this report."))  # pyright: ignore[reportUnknownMemberType]
+        return super().write(vals)
 
     def _notify_get_recipients(self, message: models.Model, **kwargs: object) -> list[dict[str, Any]]:
         # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
@@ -67,14 +106,8 @@ class Task(models.Model):
         ]
 
     def _get_thread_with_access(self, thread_id: int, **kwargs: object) -> models.BaseModel:
-        task = self.browse(thread_id)
-        if task.sudo().exists() and task.sudo()["launchplane_product_id"] and not task.sudo(False).has_access("read"):
+        ticket = self.browse(thread_id)
+        if ticket.sudo().exists() and ticket.sudo()["launchplane_product_id"] and not ticket.sudo(False).has_access("read"):
             return self.browse()
         # noinspection PyProtectedMember,PyUnresolvedReferences
         return super()._get_thread_with_access(thread_id, **kwargs)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
-
-    def _message_get_suggested_recipients(self, *args: object, **kwargs: object) -> list[dict[str, Any]]:
-        if is_client(self.env):
-            return []
-        # noinspection PyProtectedMember,PyUnresolvedReferences
-        return super()._message_get_suggested_recipients(*args, **kwargs)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAttributeAccessIssue]

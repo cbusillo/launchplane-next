@@ -1,6 +1,3 @@
 <odoo>
-    <record id="report_project" model="project.project">
-        <field name="name">Launchplane reports</field>
-        <field name="privacy_visibility">employees</field>
-    </record>
+    <function model="res.company" name="write" eval="[[ref('base.main_company')], {'helpdesk_mgmt_portal_select_team': True}]"/>
 </odoo>

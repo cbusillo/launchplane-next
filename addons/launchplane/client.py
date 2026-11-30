@@ -30,5 +30,5 @@ class Users(models.Model):
     _inherit = "res.users"
 
     launchplane_product_ids = fields.One2many("launchplane.product", "responsible_id", readonly=True)
-    launchplane_assigned_ids = fields.Many2many("project.task", "project_task_user_rel", "user_id", "task_id", readonly=True)
+    launchplane_assigned_ids = fields.One2many("helpdesk.ticket", "user_id", readonly=True)
     launchplane_posted_ids = fields.One2many("mail.message", "create_uid", readonly=True)

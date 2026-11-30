@@ -13,73 +13,39 @@
             <list><field name="name"/><field name="client_id"/><field name="responsible_id"/></list>
         </field>
     </record>
-    <record id="report_form" model="ir.ui.view">
-        <field name="name">project.task.launchplane.form</field>
-        <field name="model">project.task</field>
-        <field name="inherit_id" ref="project.view_task_form2"/>
-        <field name="arch" type="xml">
-            <xpath expr="//field[@name='project_id'][1]" position="after">
-                <field name="launchplane_product_id" invisible="not launchplane_product_id" readonly="1"/>
-                <field name="report_lane" invisible="not report_lane" readonly="1"/>
-                <field name="report_release" invisible="not report_release" readonly="1"/>
-            </xpath>
-        </field>
-    </record>
     <record id="action_products" model="ir.actions.act_window">
         <field name="name">Products</field>
         <field name="res_model">launchplane.product</field>
         <field name="view_mode">list,form</field>
         <field name="path">launchplane-products</field>
     </record>
-    <record id="action_reports" model="ir.actions.act_window">
-        <field name="name">Issue reports</field>
-        <field name="res_model">project.task</field>
-        <field name="view_mode">list,form</field>
-        <field name="domain">[('launchplane_product_id', '!=', False)]</field>
-        <field name="context">{'create': False}</field>
-        <field name="path">launchplane-reports</field>
+    <record id="portal_tickets" model="ir.actions.act_url">
+        <field name="name">Issue reports</field><field name="url">/my/tickets</field><field name="target">self</field>
     </record>
     <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="group_client,group_staff,base.group_system" sequence="4"/>
-    <menuitem id="menu_reports" parent="menu_launchplane" action="action_reports" groups="group_staff,base.group_system" sequence="5"/>
-    <record id="filing_form" model="ir.ui.view">
-        <field name="name">launchplane.report.filing.form</field>
-        <field name="model">launchplane.report.filing</field>
-        <field name="arch" type="xml">
-            <form create="0" duplicate="0"><header><button type="object" name="action_file" string="File report" class="btn-primary"/></header>
-                <sheet><group><field name="product_id" readonly="1"/><field name="name" required="1"/><field name="details"/>
-                <field name="attachment_ids" widget="many2many_binary"/><field name="lane"/><field name="release"/></group></sheet>
-            </form>
-        </field>
-    </record>
-    <record id="client_report_form" model="ir.ui.view">
-        <field name="name">launchplane.client.report.form</field>
-        <field name="model">project.task</field>
-        <field name="priority">100</field>
-        <field name="arch" type="xml">
-            <form create="0" edit="0" duplicate="0" delete="0"><sheet><h1><field name="name"/></h1>
-                <group><field name="launchplane_product_id"/><field name="user_ids" widget="many2many_tags"/>
-                <field name="report_lane" invisible="not report_lane"/><field name="report_release" invisible="not report_release"/></group></sheet>
-                <chatter/>
-            </form>
-        </field>
-    </record>
-    <record id="client_report_list" model="ir.ui.view">
-        <field name="name">launchplane.client.report.list</field>
-        <field name="model">project.task</field>
-        <field name="priority">100</field>
-        <field name="arch" type="xml"><list create="0" delete="0"><field name="name"/><field name="launchplane_product_id"/></list></field>
-    </record>
-    <record id="action_client_reports" model="ir.actions.act_window">
-        <field name="name">Issue reports</field><field name="res_model">project.task</field>
-        <field name="path">launchplane-client-reports</field>
-    </record>
-    <record id="client_reports_list_binding" model="ir.actions.act_window.view">
-        <field name="act_window_id" ref="action_client_reports"/><field name="view_mode">list</field>
-        <field name="view_id" ref="client_report_list"/><field name="sequence">1</field>
-    </record>
-    <record id="client_reports_form_binding" model="ir.actions.act_window.view">
-        <field name="act_window_id" ref="action_client_reports"/><field name="view_mode">form</field>
-        <field name="view_id" ref="client_report_form"/><field name="sequence">2</field>
-    </record>
-    <menuitem id="menu_client_reports" parent="menu_launchplane" action="action_client_reports" groups="group_client" sequence="5"/>
+    <menuitem id="menu_client_reports" parent="menu_launchplane" action="portal_tickets" groups="group_client" sequence="5"/>
+    <template id="product_filing" inherit_id="helpdesk_mgmt.portal_create_ticket">
+        <xpath expr="//input[@name='csrf_token']" position="after">
+            <input type="hidden" name="filing_key" t-att-value="filing_key"/>
+        </xpath>
+        <xpath expr="//label[@for='team']" position="replace"><label for="team">Product</label></xpath>
+        <xpath expr="//option[@t-attf-value='#{team.id}']" position="attributes">
+            <attribute name="t-att-selected">len(teams) == 1 or str(team.id) == selected_team</attribute>
+        </xpath>
+    </template>
+    <template id="ticket_files" inherit_id="helpdesk_mgmt.portal_helpdesk_ticket_page">
+        <xpath expr="//div[@t-if='ticket.description or ticket.attachment_ids']" position="before">
+            <t t-set="product_ticket" t-value="ticket.launchplane_product_id"/>
+            <t t-set="files" t-value="(ticket.with_user(request.env.user) if product_ticket else ticket).attachment_ids"/>
+        </xpath>
+        <xpath expr="//div[@t-if='ticket.attachment_ids']" position="attributes">
+            <attribute name="t-if">files</attribute>
+        </xpath>
+        <xpath expr="//t[@t-foreach='ticket.attachment_ids']" position="attributes">
+            <attribute name="t-foreach">files</attribute>
+        </xpath>
+        <xpath expr="//a[contains(@t-attf-href, '/web/content/')]" position="attributes">
+            <attribute name="t-attf-href">/web/content/#{attachment.id}?download=true#{'' if product_ticket else '&amp;access_token=' + (attachment.access_token or '')}</attribute>
+        </xpath>
+    </template>
 </odoo>

@@ -35,6 +35,8 @@ jobs:
           test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
           mkdir -p ../../.venv/odoo-src
           docker compose exec -T odoo tar -C /odoo --exclude=odoo/addons -cf - odoo | tar -C ../../.venv/odoo-src -xf -
+          mkdir -p ../../.venv/odoo-src/odoo/addons
+          docker compose exec -T odoo tar -cf - -C /opt/launchplane/addons helpdesk_mgmt/controllers -C /odoo/addons portal/controllers | tar -C ../../.venv/odoo-src/odoo/addons -xf -
       - run: uv run pyright
       - run: uv run pytest
       - run: uv run python -m tests.watch --local-http

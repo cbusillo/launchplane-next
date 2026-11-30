@@ -21,53 +21,27 @@ def document_link(name: str, model_field: str, target: str) -> fields.Many2one:
 class Message(models.Model):
     _inherit = "mail.message"
 
-    launchplane_task_id = document_link("launchplane_task_id", "model", "project.task")
+    launchplane_ticket_id = document_link("launchplane_ticket_id", "model", "helpdesk.ticket")
 
     def _get_with_access(self, mode: str = "read", **kwargs: object) -> models.BaseModel:
-        if self and self.sudo()["launchplane_task_id"]["launchplane_product_id"] and not self.sudo(False).has_access("read"):
+        if self and self.sudo()["launchplane_ticket_id"]["launchplane_product_id"] and not self.sudo(False).has_access("read"):
             return self.browse()
         # noinspection PyProtectedMember,PyUnresolvedReferences
         return super()._get_with_access(mode, **kwargs)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
 
-class Activity(models.Model):
-    _inherit = "mail.activity"
-
-    launchplane_task_id = document_link("launchplane_task_id", "res_model", "project.task")
-
-
-class ActivityType(models.Model):
-    _inherit = "mail.activity.type"
-
-    launchplane_activity_ids = fields.One2many("mail.activity", "activity_type_id")
-
-
-class Follower(models.Model):
-    _inherit = "mail.followers"
-
-    launchplane_task_id = document_link("launchplane_task_id", "res_model", "project.task")
-
-
-class ScheduledMessage(models.Model):
-    _inherit = "mail.scheduled.message"
-
-    launchplane_task_id = document_link("launchplane_task_id", "model", "project.task")
-
-
 def is_report_file(file: models.BaseModel) -> bool:
     attachment = file.sudo()
-    if attachment["res_model"] == "launchplane.report.filing":
-        return True
-    task = attachment["launchplane_task_id"] or attachment["launchplane_message_id"]["launchplane_task_id"]
+    ticket = attachment["launchplane_ticket_id"] or attachment["launchplane_message_id"]["launchplane_ticket_id"]
     return bool(
-        task["launchplane_product_id"] or attachment["launchplane_message_ids"]["launchplane_task_id"]["launchplane_product_id"]
+        ticket["launchplane_product_id"] or attachment["launchplane_message_ids"]["launchplane_ticket_id"]["launchplane_product_id"]
     )
 
 
 class Attachment(models.Model):
     _inherit = "ir.attachment"
 
-    launchplane_task_id = document_link("launchplane_task_id", "res_model", "project.task")
+    launchplane_ticket_id = document_link("launchplane_ticket_id", "res_model", "helpdesk.ticket")
     launchplane_message_id = document_link("launchplane_message_id", "res_model", "mail.message")
     launchplane_message_ids = fields.Many2many(
         "mail.message",
@@ -85,8 +59,8 @@ class Attachment(models.Model):
             return allowed
         hidden = fields.Domain(
             [
-                ("model", "=", "project.task"),
-                ("launchplane_task_id.launchplane_product_id", "!=", False),
+                ("model", "=", "helpdesk.ticket"),
+                ("launchplane_ticket_id.launchplane_product_id", "!=", False),
                 "!",
                 ("id", "access", "read"),
             ]
