@@ -410,7 +410,7 @@ uv run python -m tests.bed_odoo tear-down watch-tk
 
 ### The copy watch
 
-On a provisioned bed, run `uv run pytest -q -s tests/test_bed_copy.py` with its control URL and paired bed shells. The first test reads the lead and attachment from the copy and writes through the original. The second loses the reply to the clone and checks that the same copy is used and the original serves again.
+Run the [paired copy and recovery watch](copying.md#on-the-test-bed) against the Odoo worker on a bed with delegated storage.
 
 ### The update watch
 

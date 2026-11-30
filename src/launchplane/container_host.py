@@ -44,6 +44,7 @@ from launchplane.docker_answers import (
     PART_LABEL,
     PRODUCT_LABEL,
     QUIET_GATEWAY_MODE,
+    RELEASE_COPY_LABEL,
     CommandResult,
     ContainerHostError,
     ContainerHostRefused,
@@ -576,12 +577,21 @@ class ContainerHost:
         )
 
     def create_data_set_volume(
-        self, product: str, lane: str, data_set: str, files: bool = False, copy_of: str | None = None, generation: str | None = None
+        self,
+        product: str,
+        lane: str,
+        data_set: str,
+        files: bool = False,
+        copy_of: str | None = None,
+        generation: str | None = None,
+        release_copy: bool = False,
     ) -> None:
         part, marks = ("files", {PART_LABEL: "files"}) if files else ("database", {})
         with attempting(f"Making the {part} volume of the data set {data_set}", self.address):
             copy = {} if copy_of is None else {COPY_OF_LABEL: copy_of}
             labels = data_set_labels(product, lane, data_set) | marks | copy | stamp_of(generation)
+            if release_copy and generation:
+                labels[RELEASE_COPY_LABEL] = generation
             options = self.lane_storage().volume_options(product, lane, data_set, part, fresh=copy_of is None)
             name = f"launchplane-data-{data_set}-{part}"
             volume = self.client.volumes.create(name, driver="local", driver_opts=options, labels=labels)
@@ -605,6 +615,7 @@ class ContainerHost:
 
     def clone_data_set(self, copy: CloneDataSet) -> None:
         with attempting(f"Cloning the data set {copy.source} to {copy.destination}", self.address):
+            self.lane_storage().stop_snapshot(self.client, copy.source)
             self.require_idle_storage(copy.source, copy.volumes)
             self.lane_storage().clone(copy)
 
@@ -621,8 +632,9 @@ class ContainerHost:
             self.start_set_up(self.client.containers.get(container))
 
     # A server made and never started has no set-up yet, and one with data does not run it again.
-    @staticmethod
-    def start_set_up(database: Container) -> None:
+    def start_set_up(self, database: Container) -> None:
+        if self.storage is not None:
+            self.storage.stop_snapshot(self.client, database.labels[DATA_SET_LABEL])
         database.put_archive(str(SET_UP_PATH.parent), tar_of(SET_UP_PATH.name, SET_UP_SCRIPT.encode()))  # pyright: ignore[reportUnknownMemberType]
         database.start()
 

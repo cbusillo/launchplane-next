@@ -8,7 +8,7 @@ from importlib.resources import files
 from pathlib import PurePosixPath
 
 import docker
-from docker.errors import NotFound
+from docker.errors import DockerException, NotFound
 from docker.types import Mount
 
 from launchplane import zfs_clone
@@ -17,6 +17,7 @@ from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
 from launchplane.zfs_clone import OWNER, Inventory
 
+HELPER_IMAGE = "launchplane-storage:2"
 DATA = PurePosixPath("/srv/launchplane/data")
 
 
@@ -29,7 +30,7 @@ def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
     mount = Mount(str(DATA), str(DATA), type="bind", read_only=reading, propagation="rslave" if reading else "rshared")
     with attempting(f"Running {' '.join(args)} on the delegated storage", address):
         helper = client.containers.create(
-            "launchplane-storage:2",
+            HELPER_IMAGE,
             command,
             network_mode="none",
             read_only=True,
@@ -91,7 +92,9 @@ class Storage:
             return False
         snapshot = f"@{found.generation}"
         # After promotion the clone owns its birth snapshot.
-        return item.origin == self.name(found.copy_of) + snapshot or item.name + snapshot in inventory
+        birth_name = item.origin if item.origin == self.name(found.copy_of) + snapshot else item.name + snapshot
+        birth = inventory.get(birth_name)
+        return birth is not None and birth.birth == found.generation and birth.owner == item.owner
 
     def volume_options(self, product: str, lane: str, data_set: str, part: str, *, fresh: bool) -> dict[str, str]:
         name = self.name(data_set)
@@ -105,6 +108,22 @@ class Storage:
                 raise ContainerHostRefused(f"The existing storage for {data_set} cannot supply a fresh lane volume.")
             self.run("mkdir", "-p", "--", str(path))
         return {"type": "none", "o": "bind", "device": str(path)}
+
+    def stop_snapshot(self, client: docker.DockerClient, data_set: str) -> None:
+        source = self.name(data_set)
+        # A helper created by a dead worker can still receive a delayed start by container ID.
+        try:
+            filters: dict[str, str | list[str] | bool] = {"volume": str(DATA)}
+            for helper in client.containers.list(all=True, filters=filters, ignore_removed=True):
+                config = helper.attrs["Config"]
+                if config["Image"] != HELPER_IMAGE:
+                    continue
+                command: list[str] = config["Cmd"] or []
+                if command[:2] == ["python3", "-c"] and command[3:6] == ["clone-data", self.root, source]:
+                    with suppress(NotFound):
+                        helper.remove(force=True)
+        except DockerException as error:
+            raise ContainerHostError(f"Could not confirm the previous snapshot of {data_set} has stopped: {error}") from error
 
     def clone(self, copy: CloneDataSet) -> None:
         if not is_generation(copy.generation):

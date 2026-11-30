@@ -239,12 +239,19 @@ class Worker:
             if not held():
                 raise Interrupted(f"The turn of {request.lane} of {request.product} is no longer held, so nothing more was done.")
 
+        def wait_for_read() -> None:
+            if self.stopping:
+                raise Interrupted(f"The worker stopped while waiting to read the clone for request {request.id}.")
+            self.sleep(SECONDS_BEFORE_TAKING_UP_AGAIN)
+
         def refuse_cancel(why: str) -> None:
             self.record.refuse_cancel(request.id, why)
 
         look = self.reading_back(request, attempt) if again else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
-        return Witness(tell, hold, asked, refuse_cancel, request.generation, attempt, look=look, write=written)
+        return Witness(
+            tell, hold, asked, refuse_cancel, request.generation, attempt, look=look, write=written, wait_for_read=wait_for_read
+        )
 
     # One round of any request: the call, then for a move the gate's word on its ending, then the record. A move's ending
     # that is no release is written once the attempt is fenced with no verdict and, where it failed, what the release made

@@ -9,6 +9,7 @@ x-odoo: &odoo
   secrets: [odoo_password]
   environment:
     ODOO_SERVER_WIDE_MODULES: base,web,launchplane
+    LAUNCHPLANE_STORAGE_DATASET: ${LAUNCHPLANE_STORAGE_DATASET:-}
     LAUNCHPLANE_CONTAINER_HOST: ${LAUNCHPLANE_CONTAINER_HOST:-}
     LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS: /run/launchplane/tls
   volumes:

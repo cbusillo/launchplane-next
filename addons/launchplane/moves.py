@@ -60,11 +60,23 @@ def located(body: BaseModel, number: int, status: HTTPStatus = HTTPStatus.ACCEPT
 class Moves(http.Controller):
     @http.route("/lanes/<product>/<lane>/move", **BEARER_POST)
     def move(self, product: str, lane: str, build: str | None = None, **other: object) -> http.Response:
-        if not current.env.is_admin():
-            return error_response("Only the administrator can run a bed move.", HTTPStatus.FORBIDDEN)
-        if not SLUG.fullmatch(product) or not SLUG.fullmatch(lane) or other or not isinstance(build, str) or not build:
+        if other or not isinstance(build, str) or not build:
             return error_response("Name a product, lane and website build.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        if lane == "production":
+        return self._admit(Asked(product=product, lane=lane, work=Work.MOVE, build=build))
+
+    @http.route("/lanes/<product>/<lane>/copy", **BEARER_POST)
+    def copy(self, product: str, lane: str, **body: object) -> http.Response:
+        if body:
+            return error_response("A copy takes no build or other input.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        return self._admit(Asked(product=product, lane=lane, work=Work.COPY))
+
+    @staticmethod
+    def _admit(asked: Asked) -> http.Response:
+        if not current.env.is_admin():
+            return error_response("Only the administrator can operate a bed lane.", HTTPStatus.FORBIDDEN)
+        if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
+            return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        if asked.lane == "production":
             return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
         key = current.httprequest.headers.get("Idempotency-Key")
         if key is None:
@@ -73,7 +85,6 @@ class Moves(http.Controller):
         try:
             with execution() as (store, _lanes):
                 store.gate.secrets.read_secrets()
-                asked = Asked(product=product, lane=lane, work=Work.MOVE, build=build)
                 admitted = store.admit(asked, actor, key)
                 return located(admitted, admitted.id)
         except Refused as error:
@@ -120,7 +131,7 @@ class Moves(http.Controller):
                 row = store.cancel(number, actor)
                 if row is None:
                     return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-                if row.stands == Stands.WORKING and not row.cancel_refused:
+                if row.work == Work.MOVE and row.stands == Stands.WORKING and not row.cancel_refused:
                     reason = lanes.abandon(row.product, row.lane, row.generation)
                     if reason:
                         store.refuse_cancel(row.id, reason)

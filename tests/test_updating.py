@@ -1,11 +1,11 @@
 from collections.abc import Callable
-from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 from docker.errors import APIError
 
+from launchplane import steps, updating
 from launchplane.act import Cancelled, Lanes, Status, Stopped, Waiting
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
@@ -14,10 +14,11 @@ from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, Verdict
 from launchplane.judge import Condition
 from launchplane.page import CHECKING, COPIED, ROUTE_WRITTEN, SWITCHED, UPDATE_STOPPED, UPDATED, UPDATING, cards
-from launchplane.plan import lane_data_set
+from launchplane.plan import Move, lane_data_set
 from launchplane.record import Kept, Record, Stands
 from launchplane.steps import CloneDataSet, FreshNames, Outcome, Stop, Update
 from launchplane.telling import Witness
+from launchplane.updating import why_kept
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
 from tests.odoo_product import BUILD_A, BUILD_B, MOVE_B, TK, TK_UPDATING
@@ -74,6 +75,44 @@ def test_an_unavailable_clone_interpreter_refuses_the_release_while_the_original
     with pytest.raises(Stopped, match="python3 executable missing"):
         lanes.move(BUILD_B, GENERATION, 1, first())
     assert proxy.loaded_to(WEB_ADDRESS) == old and not proxy.host.actions
+
+
+@pytest.mark.parametrize("consumer", [steps.StartDatabase, steps.Update, steps.StartInstance, steps.Switch])
+def test_a_lost_storage_read_after_database_creation_does_not_repeat_the_update(
+    consumer: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lanes, proxy, _ = serving()
+    choose = updating.candidate_step
+    inspect = proxy.host.inspect_data
+    chosen: list[steps.Action | Stop] = []
+    lost_reads: list[str] = []
+
+    if consumer is steps.StartDatabase:
+        create = proxy.host.create_database
+
+        def stopped_server(product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> None:
+            create(product, lane, data_set, network, volume, image)
+            [server] = proxy.host.data_sets[data_set].databases
+            proxy.host.stop_database(server.container)
+
+        monkeypatch.setattr(proxy.host, "create_database", stopped_server)
+
+    def at_consumer(move: Move, copy: DataSet) -> steps.Action | Stop:
+        step = choose(move, copy)
+        chosen.append(step)
+        return step
+
+    def lose_once(copy: DataSet) -> DataSet:
+        if chosen and isinstance(chosen[-1], consumer) and not lost_reads:
+            lost_reads.append(copy.data_set)
+            return copy.model_copy(update={"storage_error": "lost clone inventory"})
+        return inspect(copy)
+
+    monkeypatch.setattr(updating, "candidate_step", at_consumer)
+    monkeypatch.setattr(proxy.host, "inspect_data", lose_once)
+    result = lanes.move(BUILD_B, GENERATION, 1, first(wait_for_read=lambda: None))
+    assert lost_reads and result.outcome == Outcome.SWITCHED
+    assert len(updates(proxy)) == 1
 
 
 def updater_of(proxy: PretendProxy, old: str) -> str:
@@ -392,6 +431,19 @@ def test_an_attempt_that_finds_the_lane_already_back_changes_nothing_and_begins_
     assert (again.outcome, proxy.host.actions, len(proxy.host.data_sets)) == (Outcome.NOT_UPDATED, [], 2)
 
 
+def test_a_restored_route_is_not_frozen_again_when_the_copy_cannot_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, old = killed_during_the_update()
+    given_up(lanes, proxy, old, attempt=2)
+
+    def unread(found: DataSet) -> DataSet:
+        return found.model_copy(update={"storage_error": "inventory unavailable"})
+
+    monkeypatch.setattr(proxy.host, "inspect_data", unread)
+    proxy.host.actions.clear()
+    result = lanes.move(BUILD_B, GENERATION, 3, first(3))
+    assert (result.outcome, proxy.host.actions) == (Outcome.NOT_UPDATED, [])
+
+
 def test_a_request_asked_after_a_failed_one_makes_a_fresh_copy_and_switches() -> None:
     lanes, proxy, old = serving()
     proxy.host.updates_that_fail = {BUILD_B.build}
@@ -577,19 +629,23 @@ def copy_generation(number: int) -> str:
     return f"01900000-0000-7000-8000-0000000000{number:02}"
 
 
-# One serving lane of TK with three whole copies of its data, each asked for by itself, and the release that comes next.
 def released_with_three_old_copies(record: Record) -> tuple[Kept, Lanes, PretendProxy, list[str]]:
-    def copy_three_times(of: PretendProxy) -> None:
-        fresh = FreshNames("site-testing-old", "old")
-        asking = Lanes(
-            of.host, of, lambda _product: TK_UPDATING, lambda _target: replace(fresh, data_set=f"old-{len(of.host.data_sets)}")
-        )
-        for number in range(3):
-            generation = copy_generation(number)
-            assert asking.copy("site", "testing", generation, Witness(generation=generation, attempt=1)).error is None
+    names = ["old-1", "old-2", "old-3"]
 
-    kept, lanes, proxy = worked(record, copy_three_times)
-    return kept, lanes, proxy, ["old-1", "old-2", "old-3"]
+    def earlier_releases(proxy: PretendProxy) -> None:
+        for number, name in enumerate(names):
+            proxy.host.data_sets[name] = copy_of_d1(
+                data_set=name,
+                copy_of="data-1",
+                generation=copy_generation(number),
+                release_copy=True,
+                volumes=(f"volume-{name}",),
+                files=(f"files-{name}",),
+                storage_ready=True,
+            )
+
+    kept, lanes, serving_proxy = worked(record, earlier_releases)
+    return kept, lanes, serving_proxy, names
 
 
 def deleted(kept: Kept) -> list[tuple[str, str | None]]:
@@ -610,11 +666,13 @@ def test_a_release_that_switched_leaves_what_the_lane_serves_from_and_what_it_re
     }
 
 
-def test_until_a_release_switches_the_card_says_of_an_old_copy_that_the_next_one_deletes_it() -> None:
-    lanes, _, _ = serving()
+def test_the_card_identifies_standalone_copies_that_require_named_retirement() -> None:
+    lanes, proxy, _ = serving()
     lanes.copy("site", "testing", GENERATION, first())
-    notes = [row.note for card in cards(lanes.read_status()) for row in card.rows if row.name == "Data set"]
-    assert notes == ["An old copy: the next release that switches deletes it.", "database-data-1 Kept: the lane serves from it."]
+    status = lanes.read_status()
+    clone = copy_on(proxy)
+    reason = why_kept(status.reading.lane("site", "testing"), clone)
+    assert reason and data_set_rows(status)[clone.data_set] == reason
 
 
 def test_a_release_that_fails_deletes_nothing_and_the_copy_it_made_is_kept_until_one_switches(record: Record) -> None:

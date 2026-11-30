@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 LANE_NETWORK = "launchplane-lanes"
 LANE_DOMAIN = "test"
@@ -126,6 +126,7 @@ class DataSet(BaseModel, frozen=True):
     first_start_generation: str | None = None
     set_aside: str | None = None
     copy_of: str | None = None
+    release_copy: bool = Field(default=False, exclude=True)
     storage_ready: bool = False
     storage_error: str | None = None
 

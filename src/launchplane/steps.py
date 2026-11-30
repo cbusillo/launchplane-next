@@ -130,6 +130,7 @@ class CreateDataSetVolume:
     files: bool = False
     copy_of: str | None = None
     generation: str | None = None
+    release_copy: bool = False
 
     @property
     def volume(self) -> str:
@@ -399,6 +400,11 @@ class Wait(Stop):
 
 
 # A cancel won at the gate and a part of its release could not be removed: the lane cannot be put back.
+# A live attempt can retry the observation without losing an acknowledged update.
+class Reread(Wait):
+    pass
+
+
 @dataclass(frozen=True)
 class CannotPutBack:
     reason: str

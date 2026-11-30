@@ -1,0 +1,69 @@
+#!/bin/bash
+# Install the addon and its test probe beside the prototype on a throwaway control guest.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+control=${LAUNCHPLANE_CONTROL_SHELL:?Set the assigned control shell}
+scratch=${LAUNCHPLANE_SCRATCH_SHELL:?Set the assigned scratch shell}
+if ! "$scratch" 'docker image inspect launchplane-storage:2 >/dev/null 2>&1'; then
+    "$scratch" 'sh -s' < deploy/build-storage-helper
+fi
+printf -v root %q "$1"
+"$control" "mkdir -p $root"
+COPYFILE_DISABLE=1 tar --exclude=__pycache__ -czf - src/launchplane addons/launchplane tests/odoo_probe pyproject.toml uv.lock \
+  deploy/odoo/{Dockerfile,Dockerfile.dockerignore,compose.yaml,odoo.conf,database.sql} |
+  "$control" "tar --no-same-owner -xzf - -C $root"
+"$control" "bash -se -- $root" <<'CONTROL'
+cd "$1/deploy/odoo"
+set -a
+. /etc/launchplane/bed.env
+set +a
+: "${LAUNCHPLANE_STORAGE_DATASET:?The scratch host needs delegated storage}"
+umask 077
+mkdir -p private tls holds
+for secret in postgres-password odoo-password; do
+    if ! test -s "private/$secret"; then openssl rand -hex 32 > "private/$secret"; fi
+    chmod 0444 "private/$secret"
+done
+printf 'LAUNCHPLANE_CONTAINER_HOST=%s\nLAUNCHPLANE_STORAGE_DATASET=%s\n' "$LAUNCHPLANE_CONTAINER_HOST" "$LAUNCHPLANE_STORAGE_DATASET" > .env
+cat > compose.override.yaml <<YAML
+name: launchplane-storage-watch
+x-probe: &probe
+  image: launchplane-storage-watch
+  labels:
+    launchplane.test-probe: "$(sha256sum ../../tests/odoo_probe/__init__.py | cut -d' ' -f1)"
+  environment:
+    ODOO_SERVER_WIDE_MODULES: base,web,launchplane,launchplane_probe
+  volumes:
+    - ../../tests/odoo_probe:/opt/project/addons/launchplane_probe:ro
+    - ./holds:/run/launchplane-proof
+services:
+  odoo:
+    <<: *probe
+    ports: !override
+      - "127.0.0.1::8069"
+  worker: *probe
+YAML
+docker compose build odoo </dev/null
+uid=$(docker run --rm --network none --entrypoint id launchplane-storage-watch -u)
+gid=$(docker run --rm --network none --entrypoint id launchplane-storage-watch -g)
+for file in cert.pem ca.pem key.pem; do
+    install -o "$uid" -g "$gid" -m 0400 "/var/lib/launchplane/tls/$file" "tls/$file"
+done
+chown "$uid:$gid" tls holds
+docker compose up -d --wait db </dev/null
+installed=$(docker compose exec -T db sh -ec 'export PGPASSWORD=$(cat /run/secrets/postgres_password); exec psql -XAt -U postgres -d launchplane_odoo' <<'SQL'
+SELECT to_regclass('public.ir_module_module') IS NOT NULL AS has_catalog \gset
+\if :has_catalog
+SELECT EXISTS(SELECT FROM ir_module_module WHERE name = 'launchplane_probe' AND state = 'installed');
+\else
+\echo f
+\endif
+SQL
+)
+if [[ "$installed" == f ]]; then
+    docker compose stop worker odoo </dev/null
+    docker compose run --rm -T --no-deps odoo odoo -c /etc/odoo.conf -d launchplane_odoo -i launchplane_probe --without-demo --no-http --stop-after-init </dev/null
+fi
+docker compose up -d --no-deps --no-build odoo worker </dev/null
+curl -fsS --retry 30 --retry-all-errors --retry-delay 1 --max-time 10 "http://$(docker compose port odoo 8069)/requests" >/dev/null
+CONTROL

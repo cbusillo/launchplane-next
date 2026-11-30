@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -226,7 +227,7 @@ def test_an_unlabelled_writer_on_either_volume_or_its_backing_directory_refuses_
         return [writer]
 
     api = SimpleNamespace(containers=running, volumes=lambda: {"Volumes": [alias | {"Labels": None}]})
-    host = ContainerHost(as_docker_client(SimpleNamespace(api=api)), "test")
+    host = ContainerHost(as_docker_client(SimpleNamespace(api=api, containers=SimpleNamespace(list=Mock(return_value=[])))), "test")
     host.storage = Storage("pool/guest", lambda *_: "")
     copy = CloneDataSet("shop", "testing", "d1", "d2", GENERATION, ("database", "files"))
     with pytest.raises(ContainerHostRefused, match="other-writer holds a mount"):
@@ -322,3 +323,14 @@ def test_a_refusal_before_the_back_soon_page_shows_fails_the_request_with_the_la
     with pytest.raises(ContainerHostRefused, match="no space left"):
         lanes.copy("site", "testing", GENERATION, first())
     assert (proxy.host.actions, proxy.loaded_to(WEB_ADDRESS)) == ([], web_part)
+
+
+def test_retry_after_traffic_returns_keeps_serving_when_the_clones_files_volume_is_missing() -> None:
+    lanes, proxy, web = serving()
+    result = lanes.copy("site", "testing", GENERATION, first())
+    copy = copy_on(proxy)
+    proxy.host.change_data_set("site", "testing", copy.data_set, files=())
+    proxy.host.actions.clear()
+    retry = lanes.copy("site", "testing", GENERATION, first(2))
+    assert (retry.outcome, retry.copied_to, retry.container_receiving_visitors) == (CopyOutcome.NOT_COPIED, result.copied_to, web)
+    assert not proxy.host.actions

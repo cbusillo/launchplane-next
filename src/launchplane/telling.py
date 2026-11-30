@@ -40,6 +40,7 @@ class Witness:
     credit: Callable[[Command], None] = lambda _command: None
     purpose: str = ""
     unmade: bool = False
+    wait_for_read: Callable[[], None] | None = None
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

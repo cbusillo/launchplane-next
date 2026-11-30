@@ -287,9 +287,20 @@ class PretendHost:
         self.record(f"network {data_set}")
 
     def create_data_set_volume(
-        self, product: str, lane: str, data_set: str, files: bool = False, copy_of: str | None = None, generation: str | None = None
+        self,
+        product: str,
+        lane: str,
+        data_set: str,
+        files: bool = False,
+        copy_of: str | None = None,
+        generation: str | None = None,
+        release_copy: bool = False,
     ) -> None:
-        marks = {"storage_ready": True} if copy_of is None else {"copy_of": copy_of, "generation": generation}
+        marks = (
+            {"storage_ready": True}
+            if copy_of is None
+            else {"copy_of": copy_of, "generation": generation, "release_copy": release_copy}
+        )
         if files:
             self.change_data_set(product, lane, data_set, files=(f"files-{data_set}",), **marks)
         else:

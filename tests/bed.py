@@ -20,6 +20,7 @@ import pytest
 LAUNCHPLANE_URL = os.environ.get("LAUNCHPLANE_URL", "")
 SCRATCH_SHELL = shlex.split(os.environ.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
 SCRATCH_ADDRESS = os.environ.get("LAUNCHPLANE_SCRATCH_ADDRESS", "docker-lp-scratch.shiny")
+SCRATCH_PORT = int(os.environ.get("LAUNCHPLANE_SCRATCH_PORT", "80"))
 CONTROL_SHELL = shlex.split(os.environ.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
 CONTROL = urlsplit(LAUNCHPLANE_URL)
 CONTROL_ADDRESS, CONTROL_PORT = CONTROL.hostname or "", CONTROL.port or 80
@@ -95,7 +96,31 @@ def wait_for(condition: Callable[[], bool], seconds: float) -> None:
         time.sleep(0.1)
 
 
-ODOO_COMPOSE = "cd /opt/launchplane-odoo/deploy/odoo && docker compose"
+def odoo_directory() -> str:
+    return os.environ.get("LAUNCHPLANE_ODOO_DEPLOY", "/opt/launchplane-odoo/deploy/odoo")
+
+
+def odoo_compose() -> str:
+    return f"cd {shlex.quote(odoo_directory())} && docker compose"
+
+
+def describe_bed_product(product: str, description: dict[str, Any]) -> None:
+    if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        file = shlex.quote(f"/var/lib/launchplane/products/{product}.json")
+        on_control(
+            f"install -d -o launchplane /var/lib/launchplane/products && cat > {file} && chmod 644 {file}",
+            given=json.dumps(description),
+        )
+        return
+    code = f"""product = env["launchplane.product"].search([("name", "=", {product!r})], limit=1)
+if not product:
+    env["launchplane.product"].create({{"name": {product!r}, "description": {description!r}}})
+elif (product.description or {{}}) != {description!r}:
+    product.description = {description!r}
+env.cr.commit()
+"""
+    shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --log-level=error"
+    on_control(f"{odoo_compose()} exec -T odoo sh -ec {shlex.quote(shell)}", given=code)
 
 
 def launchplane_answers() -> bool:
@@ -111,7 +136,7 @@ def odoo_pid(service: str) -> int:
     name = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER" if service == "odoo" else "LAUNCHPLANE_WORKER_CONTAINER")
     if name:
         return int(on_control(f'docker inspect --format "{{{{.State.Pid}}}}" {shlex.quote(name)}').strip())
-    return int(on_control(f'{ODOO_COMPOSE} ps -aq {service} | xargs docker inspect --format "{{{{.State.Pid}}}}"').strip())
+    return int(on_control(f'{odoo_compose()} ps -aq {service} | xargs docker inspect --format "{{{{.State.Pid}}}}"').strip())
 
 
 def crash_odoo_service(service: Literal["odoo", "worker"]) -> None:
@@ -219,7 +244,7 @@ def read_running() -> dict[str, Any]:
 
 # The Server header of a whole answer of success to one visit of the web address.
 def server_answering(web_address: str) -> str:
-    connection = http.client.HTTPConnection(SCRATCH_ADDRESS, 80, timeout=5)
+    connection = http.client.HTTPConnection(SCRATCH_ADDRESS, SCRATCH_PORT, timeout=5)
     try:
         connection.request("GET", "/", headers={"Host": web_address})
         response = connection.getresponse()

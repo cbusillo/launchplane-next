@@ -1,11 +1,11 @@
 # A copy of a lane's data
 
-`POST /lanes/{product}/{lane}/copy` puts a serving lane behind the back soon page, copies its database volume and its files volume into a new data set while everything of the lane is stopped, and brings the same instance back on its own data. It takes no body. It is kept as a [request](requests.md), and answers as below when it ends.
+`POST /lanes/{product}/{lane}/copy` puts a serving lane behind the back soon page, copies its database volume and its files volume into a new data set while everything of the lane is stopped, and brings the same instance back on its own data. On the proof bed, send an empty JSON object for a registered product’s non-production lane with a scoped administrator bearer. The addon returns 202 and a Location. Poll that request to read the result.
 
 Nothing uses the copy this call makes. No module is updated on it, no instance is started on it, visitors are never sent to it, and no release is committed. [A release that updates](odoo.md#a-release-that-updates) makes a copy of its own the same way, inside its own freeze, and never uses one made here: the copy's request changes the route twice, to the back soon page and back, and both are edits at [the gate](the-move.md#the-gate).
 
 ```
-curl -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/copy
+curl -i -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_URL/lanes/$PRODUCT/$LANE/copy"
 ```
 
 ## What it does
@@ -14,29 +14,30 @@ The call checks the serving instance, its mounts and the source data set before 
 
 After the proxy loads the maintenance route, Launchplane stops the background service, the web part, then PostgreSQL. It reads PostgreSQL's exit code and checks for other containers holding either volume. One storage snapshot captures the stopped pair. A writable clone shares those blocks until either side writes. The pool checksums the data. Launchplane reads the clone's origin and mount before it uses the copy.
 
-A standalone copy starts nothing on the clone. It restarts and checks the original before routing visitors back. The answer is `200 copied` with `data_set` and `copied_to`, or `422 not copied` with the reason once the original is back. While recovery waits for the original's check, the request stays working and the back soon page stays up. The release path updates the clone before starting its web part; a failed candidate brings back the original.
+A standalone copy starts nothing on the clone. It restarts and checks the original before routing visitors back. The request ends with `copied`, `data_set` and `copied_to`, or `not copied` with the reason once the original is back. While recovery waits for the original's check, the request stays working and the back soon page stays up. The release path updates the clone before starting its web part; a failed candidate brings back the original.
 
 ## After a kill, a lost reply or a cancel
 
-The request and source identify the snapshot. A retry can create a missing clone from that snapshot, or reuse the already mounted clone when its origin matches. A snapshot alone never starts a candidate. If the release may already have updated the clone, the existing release recovery brings back the original. A conflicting storage object is left intact.
+The request and source identify the snapshot. Before retrying a snapshot or restarting the source database, the host removes any surviving snapshot helper for that source and waits for removal. If the clone’s inventory reply is lost, the request stays working and reads it again. A confirmed missing or mismatched mount still prevents use of the copy. A retry can create a missing clone from that snapshot, or reuse the already mounted clone when its origin matches. A snapshot alone never starts a candidate. If the release may already have updated the clone, the existing release recovery brings back the original. A conflicting storage object is left intact.
 
 ## A copy on the host
 
-`GET /running` shows the copy's source and generation. The data set's `storage_ready` reading checks the filesystem and the backing directories of its Docker volumes. A standalone copy stays offline until a later switched release prunes it or an operator retires it by name.
+`GET /running` shows the copy's source and generation. The data set's `storage_ready` reading checks the filesystem and the backing directories of its Docker volumes. A standalone copy belongs to the person who asked for it. Later moves preserve its writable data until an operator retires the copy by name.
 
 ## Old copies go
 
-When a release has switched and has nothing else left to do, it deletes the lane's older copies before it answers. This is every [move](the-move.md) the gate has committed, whether or not it copied. The lane and the proxy are read again before each deletion, and the lane keeps:
+When a release has switched and has nothing else left to do, it prunes older copies its releases created before it answers. This is every [move](the-move.md) the gate has committed, whether or not it copied. The lane and the proxy are read again before each deletion, and the lane keeps:
 
 | The card says | Which data set |
 | --- | --- |
 | `Kept: the lane serves from it.` | The one the instance receiving visitors runs against. |
 | `Kept: the last release replaced it.` | The one the serving data set is a copy of, by its label `launchplane.copy-of`, where the release that made that copy also started the instance that serves. |
 | `Kept: the lane's data was copied from it by an earlier release.` | The same data set, once a later release has switched and kept the lane's data. |
+| `Kept: retire this copy by name to delete it.` | A standalone copy or one without a verifiable release marker. |
 | `Kept: it is no copy, and a release deletes only copies.` | Any other data set that is not labelled as a copy, such as the one a lane began on. |
 | `Kept: a part of the lane runs against it.` | A copy an instance or a background service still runs against. |
 
-Every other copy of the lane is deleted, whole or not: one asked for by itself, and one a release that gave up left. Each has its own line, `delete the data set <name>`, and is gone from the card and from `GET /running` with it. Its database server, network, obsolete storage and volume references go. Storage promotion can transfer a dependency to a retained clone before the older filesystem is removed. The lane still identifies the data set the release copied.
+Only volumes marked at creation as copies for a release are eligible for automatic pruning. A standalone copy, or an older copy whose purpose cannot be proved, stays until retired by name. Eligible copies include an older release copy left unfinished. Each has its own line, `delete the data set <name>`, and is gone from the card and from `GET /running` with it. Its database server, network, obsolete storage and volume references go. Storage promotion can transfer a dependency to a retained clone before the older filesystem is removed. The lane still identifies the data set the release copied.
 
 **A deletion Docker refuses, or does not answer,** is written on its line with Docker's own words or with what failed, and asked for once more. After the second, the copy is left, and the release ends `switched` as it would have. The next release of the lane that switches finds the copy on the host and deletes it then. Until one has, the card says of it `An old copy: the next release that switches deletes it.` Of a copy that a request still at work on the lane is making, it says `A request at work on the lane is making it.` A copy left half deleted, such as one whose database server is gone and whose network Docker would not remove, is a finding on the card and nothing more: a later release copies, updates and switches as if it were not there, and then deletes what is left of it.
 
@@ -44,9 +45,11 @@ While no instance of the lane receives visitors, nothing is deleted. A release t
 
 ## Known and not fixed
 
-A standalone or refused copy can stay until the lane next switches. A release leaves the original, non-copy data set in place. A refused deletion is reported on the request and retried on a later switch. PostgreSQL's clean stop is read from the server's exit code. An interruption after recovery from an unclean stop can still lose the reason for giving up. The lane waits in maintenance as long as the original cannot serve.
+A refused deletion of a release copy can stay until the lane next switches. A release leaves the original, non-copy data set in place. A refused deletion is reported on the request and retried on a later switch. PostgreSQL's clean stop is read from the server's exit code. An interruption after recovery from an unclean stop can still lose the reason for giving up. The lane waits in maintenance as long as the original cannot serve.
 
 ## Measured
+
+The following timings come from the prototype before the addon port.
 
 ### Snapshot release through the API
 
@@ -162,7 +165,9 @@ The control uses its existing Docker connection to start a network-isolated help
 
 ## On the test bed
 
-Run `uv run pytest -q -s tests/test_bed_copy.py tests/test_bed_storage.py` with the paired bed URL, control and scratch shells, scratch address and delegated dataset set. The storage test writes to a clone, reads the original and removes a clone whose descendants are still needed.
+Run `uv run pytest -v tests/test_bed_copy.py tests/test_bed_storage.py` with the assigned bed’s `LAUNCHPLANE_URL`, `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_SCRATCH_ADDRESS`. On a fresh throwaway bed the watches use its existing TLS attachment and delegated dataset to install the addon beside the prototype. They open a loopback connection to the addon, create a short-lived scoped test key and remove it when finished. For an already configured addon proof, the existing Odoo URL, control container and bearer can be supplied instead.
+
+The Odoo fixture runs CRM on the same pinned house runtime as the addon and creates an invented lead and attachment. The watches interrupt a real scratch helper immediately before its snapshot, interrupt the executor, lose a final inventory reply, and write to a standalone clone before switching the source lane. The release-pruning watch reads a row through the lane’s web address throughout the removal of a release ancestor and writes again afterward.
 
 For the size watch, prepare an empty `step29-watch` fixture on the assigned bed. The input is the two-column size/count table used in the OPW-sized measurement above. The generator writes independent invented bytes. Preparation installs Odoo on the fixture, fills its data and leaves the original serving.
 
