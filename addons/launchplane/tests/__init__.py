@@ -1,3 +1,3 @@
-from . import test_people, test_publishing, test_reports, test_running, test_signin
+from . import test_late_client, test_people, test_publishing, test_reports, test_running, test_signin
 
-__all__ = ["test_people", "test_publishing", "test_reports", "test_running", "test_signin"]
+__all__ = ["test_late_client", "test_people", "test_publishing", "test_reports", "test_running", "test_signin"]

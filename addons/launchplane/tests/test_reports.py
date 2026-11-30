@@ -96,6 +96,9 @@ class TestReports(HttpCase):
                 "validation_endpoint": "https://id.example.test/userinfo",
             }
         )
+        product = self.env["launchplane.product"].create(
+            {"name": "Existing assignment", "client_id": caller["partner_id"].id, "responsible_id": self.staff.id}
+        )
         caller.write({"oauth_provider_id": provider.id, "oauth_uid": caller["login"]})
         users: Any = self.env["res.users"]
         login = users._auth_oauth_signin(
@@ -105,8 +108,8 @@ class TestReports(HttpCase):
         self.assertIn(self.env.ref("launchplane.group_client"), caller["all_group_ids"])
         self.assertFalse(caller["share"])
         self._sign_in(caller)
-        self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], [])
-        self.assertEqual(self._rpc("res.users", "search", [[]])["result"], caller.ids)
+        self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], product.ids)
+        self.assertCountEqual(self._rpc("res.users", "search", [[]])["result"], (caller | self.staff).ids)
 
     def test_clients_only_see_and_file_against_their_named_products(self) -> None:
         for user, product in self.accounts:
