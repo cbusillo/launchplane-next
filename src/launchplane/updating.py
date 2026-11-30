@@ -2,9 +2,9 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 
-from launchplane import copying, plan, steps
+from launchplane import copying, maintenance, plan, steps
 from launchplane.copying import Copying
-from launchplane.instance import BACK_SOON, DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict
+from launchplane.instance import DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict
 from launchplane.judge import Work, judge
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
@@ -74,8 +74,12 @@ def back_step(move: Move, of: Copying) -> steps.Action | Wait:
     return copying.bring_back(replace(of, done=seen))
 
 
-# Behind the back soon page nothing ends the request but the switch: whatever else happens, the lane is brought back
-# first. A new attempt can finish making the clone until its network exists and the update might have started.
+def update_outcome_is_unknown(move: Move, copy: DataSet) -> bool:
+    if any(isinstance(step, steps.CreateDatabase) and step.data_set == copy.data_set for step in move.done):
+        return False
+    return bool(copy.databases) or any(part.data_set == copy.data_set for part in move.lane.instances)
+
+
 def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided:
     if plan.is_turned_back(cancel) and move.gate.verdict is Verdict.NONE:
         return steps.Abandon(move.lane.web_address, move.generation)
@@ -83,14 +87,20 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
     if move.gate.verdict is Verdict.ABANDONED or given_up(move) or refused:
         return back_step(move, of)
     copy = of.copy
-    if (
-        copy is not None
-        and copy.networks
-        and not any(isinstance(each, steps.EditRoute) and each.to == BACK_SOON for each in move.done)
-    ):
-        return GiveUp(NOT_FINISHED)
-    if copy is None or not any(isinstance(each, steps.CloneDataSet) and each.destination == copy.data_set for each in move.done):
+    if copy is None:
         return copying.copy_step(of)
+    if update_outcome_is_unknown(move, copy):
+        return GiveUp(NOT_FINISHED)
+    cloned = any(isinstance(step, steps.CloneDataSet) and step.destination == copy.data_set for step in move.done)
+    if not cloned and not copy.databases:
+        if not copy.networks:
+            return copying.copy_step(of)
+        if maintenance.next_to_stop(move.lane) is not None:
+            return GiveUp("The original is restarting, so its earlier copy is left offline.")
+    return checked_candidate_step(move, of, copy)
+
+
+def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
     step = candidate_step(move, copy)
     # Stops, waits and HTTP checks do not attach or route data. Read storage as each consumer is about to use it.
     if isinstance(
@@ -99,7 +109,8 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
     ):
         verified = of.inspect(copy)
         if verified.storage_error:
-            return Wait(verified.storage_error)
+            # Until the server exists, a fresh attempt can establish the same facts. Later, keep the acknowledged update result.
+            return steps.Reread(verified.storage_error) if copy.databases else Wait(verified.storage_error)
         if not of.has_expected_volumes(verified) or not verified.is_whole_copy:
             return GiveUp(f"The clone {copy.data_set} is not mounted with its expected origin and volumes.")
     return GiveUp(step.reason) if type(step) is Stop else step
@@ -147,6 +158,20 @@ def not_updated(move: Move, why: str) -> Done[MoveResult]:
     return Done(move.answer(outcome=Outcome.NOT_UPDATED, error=f"{what} {KEPT}{line_end}{log}"))
 
 
+def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
+    if why := given_up(move):
+        return not_updated(move, why)
+    if move.lane.route.installed_by.split(" ")[0] == move.generation:
+        return not_updated(move, NOT_FINISHED)
+    if (copy := of.copy) is not None:
+        verified = of.inspect(copy)
+        if verified.storage_error:
+            return Wait(verified.storage_error)
+        if of.has_expected_volumes(verified) and verified.is_whole_copy:
+            return not_updated(move, NOT_FINISHED)
+    return None
+
+
 # A release of a product that updates its data, to another build than the one serving, is made on a copy taken inside
 # the release's own freeze. Every other move is the ordinary one.
 def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[DataSet], DataSet] = lambda found: found) -> Decided:
@@ -163,9 +188,8 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
     refused = any(isinstance(each, steps.CheckRefused) for each in move.done)
     if move.gate.verdict is Verdict.ABANDONED or plan.is_turned_back(cancel) or refused:
         return plan.decide_move(move, cancel)
-    why = given_up(move) or (NOT_FINISHED if of.is_whole else None)
-    if why is not None:
-        return not_updated(move, why)
+    if (stopped := open_copy_result(move, of)) is not None:
+        return stopped
     receiving = move.instance(route.written)
     if receiving is None or receiving.build == move.target.build:
         return plan.decide_move(move, cancel)

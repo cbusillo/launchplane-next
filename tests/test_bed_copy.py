@@ -2,6 +2,7 @@ import hashlib
 import shlex
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -37,6 +38,7 @@ pytestmark = [needs_test_bed, pytest.mark.usefixtures("storage_worker")]
 
 PRODUCT, LANE = f"test-copy-{uuid4().hex[:10]}", "testing"
 WEB_ADDRESS = f"{LANE}.{PRODUCT}.test"
+UPDATE_IMAGE = f"{PRODUCT}:update"
 COPY = f"/lanes/{PRODUCT}/{LANE}/copy"
 ATTACHMENT = hashlib.sha256(LEAD_BYTES).hexdigest()
 BACK_SOON = "503"
@@ -109,6 +111,7 @@ def lane() -> Iterator[None]:
     on_scratch(f"docker image inspect {build} >/dev/null 2>&1 || docker pull -q {build}")
     description = TK.model_dump(mode="json")
     description["odoo"]["modules"] = ["crm"]
+    description["odoo"]["update"] = ["crm"]
     description["odoo"]["addons_path"] = ["/odoo/addons", "/odoo/odoo/addons"]
     describe_bed_product(PRODUCT, description)
     prepare = f"""target = LaneBuild(product=name, lane=lane, build={build!r}, published=True)
@@ -121,6 +124,7 @@ print(lanes.move(target, generation, 1, witness).outcome.value)"""
         yield
     finally:
         remove_fixture_lane(PRODUCT, LANE)
+        on_scratch(f"if docker image inspect {UPDATE_IMAGE} >/dev/null 2>&1; then docker image rm {UPDATE_IMAGE}; fi")
         odoo_shell(f'env["launchplane.product"].search([("name", "=", {PRODUCT!r})]).unlink()\nenv.cr.commit()')
 
 
@@ -247,6 +251,20 @@ def test_killing_the_worker_inside_the_snapshot_cannot_reopen_the_database_under
         assert (ended["stands"], ended["answer"]["outcome"]) == ("done", "copied"), ended
 
 
+def lose_next_inventory(holds: ExitStack) -> None:
+    holds.enter_context(armed_for_address("lose-inventory", WEB_ADDRESS))
+    holds.enter_context(armed_for_address("reread-inventory", WEB_ADDRESS))
+
+
+def assert_waiting_for_inventory(number: int) -> None:
+    reached("lose-inventory")
+    detail = f"/requests/{number}"
+    wait_for(lambda: point_reached("reread-inventory") or ask(detail)[1]["stands"] != "working", seconds=120)
+    pending = ask(detail)[1]
+    assert pending["stands"] == "working", (pending["stands"], pending["answer"])
+    assert point_reached("reread-inventory")
+
+
 def test_losing_the_final_inventory_reply_rechecks_the_existing_clone(lane: None) -> None:
     with ExitStack() as holds:
         with armed_for_address("after-resume", WEB_ADDRESS):
@@ -256,14 +274,57 @@ def test_losing_the_final_inventory_reply_rechecks_the_existing_clone(lane: None
             wait_for(lambda: site_status() == "200", seconds=30)
             [mounted] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
             assert mounted["storage_ready"]
-            holds.enter_context(armed_for_address("lose-inventory", WEB_ADDRESS))
-            holds.enter_context(armed_for_address("reread-inventory", WEB_ADDRESS))
-        reached("lose-inventory")
-        detail = f"/requests/{asked['id']}"
-        wait_for(lambda: point_reached("reread-inventory") or ask(detail)[1]["stands"] != "working", seconds=60)
-        pending = ask(detail)[1]
-        assert pending["stands"] == "working", (pending["stands"], pending["answer"])
-        assert point_reached("reread-inventory")
+            lose_next_inventory(holds)
+        assert_waiting_for_inventory(asked["id"])
     ended = request_ended(asked["id"])
     [clone] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
     assert (ended["stands"], ended["answer"]["outcome"], ended["answer"]["copied_to"]) == ("done", "copied", clone["data_set"])
+
+
+def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its_database_starts(lane: None) -> None:
+    serving = read_lane(PRODUCT, LANE)
+    on_scratch(
+        f"docker build -q --network none -t {UPDATE_IMAGE} -", given=f"FROM {serving['build']}\nLABEL launchplane.test=update\n"
+    )
+    # This branch admits literal website builds. Supply the resolved Odoo build to the real worker's first turn.
+    first_turn = f"""from odoo.addons.launchplane.store import RequestStore
+from launchplane.record import Gate
+from launchplane.worker import Worker
+store = RequestStore(env.registry, Gate(host))
+worker = Worker(store, lanes, host)
+with store.turn(name, lane) as held:
+    assert held is not None
+    values = {{"product": name, "lane": lane, "work": "moving", "build": {UPDATE_IMAGE!r}, "asked_by": "storage watch"}}
+    row = env["launchplane.request"].create(values)
+    env.cr.commit()
+    asked = store.read(row.id).model_copy(update={{"run": 1}})
+    taken = store.take_up(row.id)
+    witness = worker.witness_of(asked, taken.attempt, held, again=taken.again)
+    worker.ended_or_left_open(asked, taken.attempt, witness, taken.again)
+"""
+    with ThreadPoolExecutor(max_workers=1) as pool, ExitStack() as after_update:
+        with armed_for_address("after-Update", WEB_ADDRESS):
+            with ExitStack() as before_database:
+                with armed_for_address("after-CreateDataSetNetwork", WEB_ADDRESS):
+                    first = pool.submit(on_fixture_lane, PRODUCT, LANE, first_turn)
+                    reached("after-CreateDataSetNetwork")
+                    [asked] = [row for row in ask("/requests")[1]["unfinished"] if row["product"] == PRODUCT]
+                    [clone] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
+                    assert len(clone["networks"]) == 1 and clone["databases"] == [] and clone["storage_ready"]
+                    lose_next_inventory(before_database)
+                assert_waiting_for_inventory(asked["id"])
+                assert site_status() == BACK_SOON
+                [waiting] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
+                assert (waiting["data_set"], waiting["databases"]) == (clone["data_set"], [])
+            wait_for(lambda: point_reached("after-Update"), seconds=180)
+            lose_next_inventory(after_update)
+        assert_waiting_for_inventory(asked["id"])
+    first.result()
+    ended = request_ended(asked["id"], seconds=240)
+    assert ended["stands"] == "done", ended
+    assert (ended["answer"]["outcome"], ended["answer"]["data_set"]) == ("switched", clone["data_set"])
+    starts = [event["command"] for event in ended["events"] if event["command"] and event["command"]["verb"] == "start"]
+    assert len([cmd for cmd in starts if cmd["container"].endswith("-update")]) == 1
+    after = read_lane(PRODUCT, LANE)
+    assert (after["build"], after["lead"], after["attachment"]) == (UPDATE_IMAGE, serving["lead"], serving["attachment"])
+    print(f"Request {asked['id']} reread clone {clone['data_set']} before database creation and switched after one update.")  # noqa: T201

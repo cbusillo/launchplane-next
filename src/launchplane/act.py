@@ -259,9 +259,14 @@ type Decided[Answer] = Action | Done[Answer] | Done[PutBack] | Stop | TooLate | 
 type Decide[Answer] = Callable[[Judgement, tuple[Event, ...], Cancel | None], Decided[Answer]]
 
 
-# The host is read first and the cancel after it, so no step is decided from a reading older than the cancel it missed.
-# From a cancel on, the same planner takes the steps back, with the lane judged for that, and the call ends by saying so;
-# unless the host shows it is too late: then the cancel is refused and the call goes on as asked.
+def finished_answer[Answer](answer: Answer | PutBack, judged: Judgement, unread: list[str]) -> Answer:
+    if isinstance(answer, steps.Result):
+        answer.logins_not_read = [*(finding.sentence for finding in judged.of_kind(*plan.LOGINS_UNKNOWN)), *unread]
+    if isinstance(answer, PutBack):
+        raise Cancelled(answer)
+    return answer
+
+
 def settle[Answer](
     read: Callable[[], LaneReading],
     judged_as: Callable[[LaneReading, bool], Judgement],
@@ -272,27 +277,31 @@ def settle[Answer](
     done: list[Event] = []
     witness = replace(witness, credit=done.append)
     cancel: Cancel | None = None
+    last_read_error: str | None = None
     while True:
         lane = read()
         witness.look(lane.route, lane.made_by(witness.generation))
-        # Two answers where a lane has room for one hold it: no winner is chosen, neither is touched, no call answers success.
         if isinstance(lane.route.loaded, Conflicting):
             raise Waiting(f"{lane.route.loaded}. The lane is held as it is until the proxy has one. Nothing more was done.")
         cancel = cancel or (Cancel() if witness.cancel_asked() else None)
         back = plan.is_turned_back(cancel)
         judged = judged_as(lane, back)
         step = next_step(judged, tuple(done), cancel)
+        if isinstance(step, steps.Reread) and witness.wait_for_read is not None:
+            witness.hold()
+            if step.reason != last_read_error:
+                witness.tell("read the clone storage", step.reason)
+                last_read_error = step.reason
+            witness.wait_for_read()
+            continue
+        last_read_error = None
         if isinstance(step, TooLate):
             witness.refuse_cancel(step.reason)
             cancel = Cancel(refused=True)
             continue
         unread = [each.report for each in done if isinstance(each, steps.LoginsUnread)]
         if isinstance(step, Done):
-            if isinstance(step.answer, steps.Result):
-                step.answer.logins_not_read = [*(finding.sentence for finding in judged.of_kind(*plan.LOGINS_UNKNOWN)), *unread]
-            if isinstance(step.answer, PutBack):
-                raise Cancelled(step.answer)
-            return step.answer
+            return finished_answer(step.answer, judged, unread)
         if isinstance(step, Stop):
             raise (Waiting if isinstance(step, steps.Wait) else Stopped)(" ".join([step.reason, *unread]))
         if isinstance(step, steps.CannotPutBack):

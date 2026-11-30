@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 from docker.errors import APIError
 
+from launchplane import steps, updating
 from launchplane.act import Cancelled, Lanes, Status, Stopped, Waiting
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
@@ -13,7 +14,7 @@ from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, Verdict
 from launchplane.judge import Condition
 from launchplane.page import CHECKING, COPIED, ROUTE_WRITTEN, SWITCHED, UPDATE_STOPPED, UPDATED, UPDATING, cards
-from launchplane.plan import lane_data_set
+from launchplane.plan import Move, lane_data_set
 from launchplane.record import Kept, Record, Stands
 from launchplane.steps import CloneDataSet, FreshNames, Outcome, Stop, Update
 from launchplane.telling import Witness
@@ -74,6 +75,44 @@ def test_an_unavailable_clone_interpreter_refuses_the_release_while_the_original
     with pytest.raises(Stopped, match="python3 executable missing"):
         lanes.move(BUILD_B, GENERATION, 1, first())
     assert proxy.loaded_to(WEB_ADDRESS) == old and not proxy.host.actions
+
+
+@pytest.mark.parametrize("consumer", [steps.StartDatabase, steps.Update, steps.StartInstance, steps.Switch])
+def test_a_lost_storage_read_after_database_creation_does_not_repeat_the_update(
+    consumer: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lanes, proxy, _ = serving()
+    choose = updating.candidate_step
+    inspect = proxy.host.inspect_data
+    chosen: list[steps.Action | Stop] = []
+    lost_reads: list[str] = []
+
+    if consumer is steps.StartDatabase:
+        create = proxy.host.create_database
+
+        def stopped_server(product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> None:
+            create(product, lane, data_set, network, volume, image)
+            [server] = proxy.host.data_sets[data_set].databases
+            proxy.host.stop_database(server.container)
+
+        monkeypatch.setattr(proxy.host, "create_database", stopped_server)
+
+    def at_consumer(move: Move, copy: DataSet) -> steps.Action | Stop:
+        step = choose(move, copy)
+        chosen.append(step)
+        return step
+
+    def lose_once(copy: DataSet) -> DataSet:
+        if chosen and isinstance(chosen[-1], consumer) and not lost_reads:
+            lost_reads.append(copy.data_set)
+            return copy.model_copy(update={"storage_error": "lost clone inventory"})
+        return inspect(copy)
+
+    monkeypatch.setattr(updating, "candidate_step", at_consumer)
+    monkeypatch.setattr(proxy.host, "inspect_data", lose_once)
+    result = lanes.move(BUILD_B, GENERATION, 1, first(wait_for_read=lambda: None))
+    assert lost_reads and result.outcome == Outcome.SWITCHED
+    assert len(updates(proxy)) == 1
 
 
 def updater_of(proxy: PretendProxy, old: str) -> str:
@@ -390,6 +429,19 @@ def test_an_attempt_that_finds_the_lane_already_back_changes_nothing_and_begins_
     proxy.host.actions.clear()
     again = lanes.move(BUILD_B, GENERATION, 3, first(3))
     assert (again.outcome, proxy.host.actions, len(proxy.host.data_sets)) == (Outcome.NOT_UPDATED, [], 2)
+
+
+def test_a_restored_route_is_not_frozen_again_when_the_copy_cannot_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, old = killed_during_the_update()
+    given_up(lanes, proxy, old, attempt=2)
+
+    def unread(found: DataSet) -> DataSet:
+        return found.model_copy(update={"storage_error": "inventory unavailable"})
+
+    monkeypatch.setattr(proxy.host, "inspect_data", unread)
+    proxy.host.actions.clear()
+    result = lanes.move(BUILD_B, GENERATION, 3, first(3))
+    assert (result.outcome, proxy.host.actions) == (Outcome.NOT_UPDATED, [])
 
 
 def test_a_request_asked_after_a_failed_one_makes_a_fresh_copy_and_switches() -> None:
