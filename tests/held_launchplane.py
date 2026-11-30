@@ -66,7 +66,7 @@ def answer(to: BaseHTTPRequestHandler, status: HTTPStatus, body: object) -> None
 def what_is_held() -> dict[str, object]:
     held: list[str] = []
     stopped: list[str] = []
-    for path in sorted(HOLDS.iterdir()):
+    for path in HOLDS.iterdir():
         try:
             with path.open() as handle:
                 held.append(path.name)
@@ -75,7 +75,7 @@ def what_is_held() -> dict[str, object]:
             stopped.append(path.name)
         except FileNotFoundError:
             continue
-    return {"held": held, "stopped_at": stopped}
+    return {"held": sorted(held), "stopped_at": sorted(stopped)}
 
 
 def point_named(to: BaseHTTPRequestHandler) -> str | None:

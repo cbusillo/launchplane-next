@@ -2,8 +2,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from launchplane import maintenance, plan, steps
-from launchplane.instance import BACK_SOON, DataSet, LaneReading
-from launchplane.judge import LOGIN_KINDS, Judgement, Work, judge, subjects_of
+from launchplane.instance import BACK_SOON, DataSet, LaneReading, PageState, WrittenRoute
+from launchplane.judge import LOGIN_KINDS, Judgement, Kind, Work, is_loaded_as_written, judge, subjects_of
 from launchplane.product import Product
 from launchplane.steps import CloneDataSet, CopyOutcome, CopyResult, Done, GiveUp, Stop, Wait
 
@@ -60,6 +60,17 @@ def begin_step(copying: Copying, *, release_copy: bool = False) -> steps.Action 
     lane, copy, active = copying.lane, copying.copy, copying.lane.active
     source = None if active is None else lane.data_set(active.data_set)
     found = [] if active is None else plan.left_for_a_move(copying.judged, active)
+    if (failure := lane.web_address_failure) and failure.unconfirmed:
+        file = lane.route.file
+        if (
+            failure.state is PageState.NO_HEADER
+            and isinstance(file, WrittenRoute)
+            and not file.identified
+            and is_loaded_as_written(lane.route)
+        ):
+            found = [finding for finding in found if finding.kind != Kind.PUBLIC_PAGE]
+        else:
+            return steps.ReadPageAgain(failure.why)
     if active is None or source is None or len(lane.instances) != 1 or found:
         why = (
             plan.sentences(found) or f"it has {len(lane.instances)} instances, and must have one, receiving visitors, on a data set"

@@ -365,7 +365,7 @@ def test_a_record_unread_on_either_reading_leaves_what_a_request_would_explain_n
     assert any("is not known" in sentence for sentence in judged.shown_as(Shown.UNREAD))
 
 
-def web_addresses_read(proxy: PretendProxy) -> dict[str, tuple[str | None, bool, str | None]]:
+def web_addresses_read(proxy: PretendProxy) -> dict[str, tuple[str | None, bool | None, str | None]]:
     status = Lanes(proxy.host, proxy).read_status()
     return {entry.web_address: (entry.sends_to_container, entry.answers, entry.error) for entry in status.web_addresses}
 

@@ -7,7 +7,7 @@ import pytest
 
 from launchplane.act import Lanes
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
-from launchplane.instance import DataSetUse, LaneBuild, OnHost
+from launchplane.instance import DataSetUse, LaneBuild, OnHost, PageFailure, PageState
 from launchplane.judge import Condition, Work
 from launchplane.page import INTERRUPTED, RECORD_UNREAD, cards
 from launchplane.record import ENDED, Asked, Interrupted, Kept, PostgresRecord, Record, RecordError, Stands
@@ -430,10 +430,12 @@ def test_two_workers_that_want_one_lane_work_it_one_at_a_time_and_take_each_of_i
 
 def test_wrong_public_page_fails_the_committed_move_before_the_old_instance_is_retired(record: Record) -> None:
     worker, _, proxy = serving_a(record)
-    visitor = proxy.why_web_address_fails
 
-    def wrong_page(web_address: str, container: str, port: int = 80) -> str | None:
-        return visitor(web_address, container, port) if container == "a" else "The public page is the previous build."
+    def wrong_page(web_address: str, container: str, port: int = 80) -> PageFailure | None:
+        assert web_address == WEB_ADDRESS and port == 80
+        if container != "a":
+            return PageFailure(PageState.WRONG, "The public page is the previous build.", "a")
+        return None
 
     proxy.why_web_address_fails = wrong_page
     request = record.write(MOVE_B, CALLER, None)
@@ -441,6 +443,6 @@ def test_wrong_public_page_fails_the_committed_move_before_the_old_instance_is_r
     kept = kept_of(record, request.id)
     assert kept.stands == Stands.FAILED and kept.release_verdict == "committed"
     assert kept.answer and kept.answer["outcome"] == "public check failed"
-    assert kept.answer["container_receiving_visitors"] is None
+    assert kept.answer["container_receiving_visitors"] == "a"
     assert kept.error and "previous build" in kept.error
     assert "a" in proxy.host.instances

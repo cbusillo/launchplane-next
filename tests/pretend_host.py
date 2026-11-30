@@ -33,6 +33,8 @@ from launchplane.instance import (
     LoadedRoute,
     Mount,
     OnHost,
+    PageFailure,
+    PageState,
     PartOfLane,
     ProxySeen,
     Reading,
@@ -635,14 +637,14 @@ class PretendProxy:
         if command and container in self.failing_its_kind:
             raise CheckFailed("The check of its kind failed")
 
-    def why_web_address_fails(self, web_address: str, container: str, port: int = 80) -> str | None:
+    def why_web_address_fails(self, web_address: str, container: str, port: int = 80) -> PageFailure | None:
         self.asked.append(web_address)
         if self.loaded.get(web_address) != LoadedRoute(container, RouteStatus.ENABLED, port=port):
-            return "The visitor reached a different instance or port."
-        return self.not_answering.get(web_address)
+            return PageFailure(PageState.WRONG, "The visitor reached a different instance or port.")
+        return PageFailure(PageState.DOWN, why) if (why := self.not_answering.get(web_address)) else None
 
     # noinspection PyUnusedParameter
-    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, str | None]:
+    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, PageFailure | None]:
         return {address: self.why_web_address_fails(address, *target) for address, target in routes.items()}
 
 
@@ -761,7 +763,8 @@ class Given:
     def reading(self) -> LaneReading:
         proxy = self.proxy()
         seen = proxy.read()
-        asked = {each: self.web_address_fails for each, to in seen.sends_visitors_to().items() if to != BACK_SOON}
+        failure = PageFailure(PageState.DOWN, self.web_address_fails) if self.web_address_fails else None
+        asked = {each: failure for each, to in seen.sends_visitors_to().items() if to != BACK_SOON}
         return Reading(SINCE, seen, proxy.host.read(), asked).lane("site", "testing")
 
     def judged(self, work: Work | None, product: Product | ProductError = WITH_DATA) -> Judgement:

@@ -17,6 +17,8 @@ from launchplane.instance import (
     InstanceState,
     LoadedRoute,
     OnHost,
+    PageFailure,
+    PageState,
     ProxySeen,
     Reading,
     RouteStatus,
@@ -76,7 +78,9 @@ def proxy_sending(routes: dict[str, str] | None) -> ProxySeen:
 
 
 def status_of(instances: list[RunningInstance], proxy: ProxySeen, failures: Mapping[str, str | None] | None = None) -> Status:
-    answered: dict[str, str | None] = {**dict.fromkeys(proxy.sends_visitors_to()), **(failures or {})}
+    answered: dict[str, PageFailure | None] = dict.fromkeys(proxy.sends_visitors_to())
+    for address, why in (failures or {}).items():
+        answered[address] = PageFailure(PageState.DOWN, why) if why is not None else None
     reading = Reading(SINCE, proxy, OnHost(instances, [], []), answered)
     judged = [judge(reading.lane(product, lane), Product(), None) for product, lane in reading.lanes()]
     return Status(reading, judged, web_addresses_judged(reading))
@@ -176,7 +180,7 @@ def test_a_web_address_that_was_routed_and_not_asked_is_not_said_to_answer() -> 
     unasked = Status(Reading(SINCE, status.reading.proxy, status.reading.on_host), [], [])
     [entry] = web_addresses_judged(unasked.reading)
     assert (entry.answers, entry.standing, entry.error) == (
-        False,
+        None,
         Standing.UNREAD,
         "testing.site.test was not asked, so whether it answers is unknown.",
     )

@@ -1,3 +1,4 @@
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from launchplane.instance import (
     LaneBuild,
     LaneReading,
     OnHost,
+    PageFailure,
     ProxySeen,
     Reading,
     Unread,
@@ -39,7 +41,7 @@ from launchplane.judge import (
     web_addresses_judged,
 )
 from launchplane.product import Product, ProductError
-from launchplane.proxy import CheckFailed, ProxyError
+from launchplane.proxy import POLL_SECONDS, CheckFailed, ProxyError
 from launchplane.record import Kept, RecordError, Stands
 from launchplane.steps import (
     Action,
@@ -133,8 +135,8 @@ class Proxy(Protocol):
         *,
         updated_copy: bool = False,
     ) -> None: ...
-    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT) -> str | None: ...
-    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, str | None]: ...
+    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT) -> PageFailure | None: ...
+    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, PageFailure | None]: ...
 
 
 type ProductReader = Callable[[str], Product]
@@ -286,6 +288,17 @@ def finished_answer[Answer](answer: Answer | PutBack, judged: Judgement, unread:
     return answer
 
 
+def require_step_budget(lane: LaneReading, done: list[Event], rereads: int, step: Action | str) -> None:
+    if rereads + sum(not isinstance(each, steps.Command) for each in done) >= MOST_STEPS:
+        raise Waiting(
+            f"{lane.lane} of {lane.product} was not finished after {MOST_STEPS} steps, so Launchplane "
+            f"stopped before {step}. What was done stays done, and asking again goes on from there."
+        )
+
+
+# The host is read first and the cancel after it, so no step is decided from a reading older than the cancel it missed.
+# From a cancel on, the same planner takes the steps back, with the lane judged for that, and the call ends by saying so;
+# unless the host shows it is too late: then the cancel is refused and the call goes on as asked.
 def settle[Answer](
     read: Callable[[], LaneReading],
     judged_as: Callable[[LaneReading, bool], Judgement],
@@ -297,6 +310,7 @@ def settle[Answer](
     witness = replace(witness, credit=done.append)
     cancel: Cancel | None = None
     last_read_error: str | None = None
+    rereads = 0
     while True:
         lane = read()
         witness.look(lane.route, lane.made_by(witness.generation))
@@ -321,15 +335,17 @@ def settle[Answer](
         unread = [each.report for each in done if isinstance(each, steps.LoginsUnread)]
         if isinstance(step, Done):
             return finished_answer(step.answer, judged, unread)
+        if isinstance(step, steps.ReadPageAgain):
+            require_step_budget(lane, done, rereads, step.reason)
+            witness.hold()
+            time.sleep(POLL_SECONDS)
+            rereads += 1
+            continue
         if isinstance(step, Stop):
             raise (Waiting if isinstance(step, steps.Wait) else Stopped)(" ".join([step.reason, *unread]))
         if isinstance(step, steps.CannotPutBack):
             raise CouldNotPutBack(step.reason)
-        if sum(not isinstance(each, steps.Command) for each in done) == MOST_STEPS:
-            raise Waiting(
-                f"{lane.lane} of {lane.product} was not finished after {MOST_STEPS} steps, so Launchplane "
-                f"stopped before {step}. What was done stays done, and asking again goes on from there."
-            )
+        require_step_budget(lane, done, rereads, step)
         done.append(taken_and_told(step, take, witness, back=back))
 
 
@@ -363,7 +379,7 @@ class Lanes:
         proxy = self.proxy.read()
         return Reading(read_at, proxy, on_host, self.web_address_failures(proxy, scope, deadline) if scope.web_addresses else {})
 
-    def web_address_failures(self, proxy: ProxySeen, scope: Scope, deadline: float) -> dict[str, str | None]:
+    def web_address_failures(self, proxy: ProxySeen, scope: Scope, deadline: float) -> dict[str, PageFailure | None]:
         only = None if scope.lane is None else web_address_of(*scope.lane)
         to_a_product = {
             web_address: (route.container, route.port)

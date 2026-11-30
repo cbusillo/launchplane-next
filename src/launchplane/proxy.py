@@ -18,7 +18,7 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, C
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.container_host import AddressCheck, FileRead, HelperContainer, RunCheck
-from launchplane.docker_answers import CommandResult, observing
+from launchplane.docker_answers import CommandResult, ContainerHostError, observing
 from launchplane.gate import Answer, Gate
 from launchplane.instance import (
     BACK_SOON,
@@ -26,6 +26,8 @@ from launchplane.instance import (
     LANE_NETWORK,
     Conflicting,
     LoadedRoute,
+    PageFailure,
+    PageState,
     ProxySeen,
     RouteStatus,
     Unread,
@@ -262,39 +264,57 @@ async def page_text(response: ClientResponse) -> str:
     return body.decode(errors="replace").strip()
 
 
-async def public_page_failure(web_address: str, container: str, read_candidate: Callable[[str], Awaitable[str]]) -> str | None:
+async def compare_page(
+    page: str, container: str, path: str, read_candidate: Callable[[str], Awaitable[str | None]], identified: bool
+) -> PageFailure | None:
+    responding = container if identified else None
+    signature = page_identity(page)
+    if not any(signature) or "<title>welcome to nginx!</title>" in page.casefold():
+        return PageFailure(PageState.WRONG, "The public address returned an empty or stock nginx page.", responding)
+    candidate = await read_candidate(path)
+    if candidate is None:
+        return PageFailure(PageState.UNCOMPARED, f"The public page answered, but the page from {container} could not be read.")
+    if signature != page_identity(candidate):
+        return PageFailure(PageState.WRONG, f"The public page differs from the page served by {container}.", responding)
+    if not identified:
+        return PageFailure(PageState.NO_HEADER, "The public page answered without an instance header to confirm its build.")
+    return None
+
+
+async def public_page_failure(
+    web_address: str, container: str, read_candidate: Callable[[str], Awaitable[str | None]]
+) -> PageFailure | None:
     origin = os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
     scratch = urlsplit(os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     public = urlunsplit(("http", web_address, "/", "", ""))
     ingress = origin or (urlunsplit(("http", scratch, "", "", "")) if scratch and web_address.endswith(".test") else None)
     headers = {"Host": web_address, "Cache-Control": "no-cache"}
+    identified = True
     timeout = ClientTimeout(total=None, connect=CHECK_REQUEST_SECONDS, sock_read=CHECK_REQUEST_SECONDS)
     try:
         async with ClientSession(timeout=timeout, cookie_jar=CookieJar(unsafe=True)) as visitor:
             for _ in range(6):
                 target = urlsplit(public)
                 if target.netloc != web_address or target.scheme not in ("http", "https"):
-                    return "The public page redirected away from the lane."
+                    return PageFailure(PageState.REDIRECTED, "The public page redirected away from the lane.")
                 url = urlsplit(ingress)._replace(path=target.path, query=target.query).geturl() if ingress else public
                 async with visitor.get(url, headers=headers, allow_redirects=False) as response:
-                    if response.headers.get(INSTANCE_HEADER) != container:
-                        return f"The public page did not come through the route to {container}."
-                    if "Location" in response.headers and response.status in (301, 302, 303, 307, 308):
+                    redirect = "Location" in response.headers and response.status in (301, 302, 303, 307, 308)
+                    if not redirect and response.status != 200:
+                        return PageFailure(PageState.DOWN, f"The public page returned HTTP {response.status}.")
+                    stamp = response.headers.get(INSTANCE_HEADER)
+                    identified = identified and stamp is not None
+                    if stamp is not None and stamp != container:
+                        return PageFailure(PageState.WRONG, f"The public page did not come through the route to {container}.", stamp)
+                    if redirect:
                         public = urljoin(public, response.headers["Location"])
                         continue
-                    if response.status != 200:
-                        return f"The public page returned HTTP {response.status}."
                     page = await page_text(response)
-                    signature = page_identity(page)
-                    if not any(signature) or "<title>welcome to nginx!</title>" in page.casefold():
-                        return "The public address returned an empty or stock nginx page."
                     path = target._replace(scheme="", netloc="", fragment="").geturl()
-                    if signature != page_identity(await read_candidate(path)):
-                        return f"The public page differs from the page served by {container}."
-                    return None
+                    return await compare_page(page, container, path, read_candidate, identified)
     except ClientError, OSError:
-        return "The public page could not be fetched."
-    return "The public page kept redirecting."
+        return PageFailure(PageState.UNREAD, "The public page could not be fetched to confirm which build is serving.")
+    return PageFailure(PageState.REDIRECTED, "The public page kept redirecting.")
 
 
 @dataclass(frozen=True)
@@ -405,22 +425,22 @@ wget -q -O - -T "$1" "$2" | awk '
         if not result.succeeded:
             raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
 
-    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT) -> str | None:
+    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT) -> PageFailure | None:
         async def run(command: list[str]) -> CommandResult:
             return self.host.run_in(PROXY_NAME, command)
 
         return asyncio.run(public_page_failure(web_address, container, self.candidate_reader(web_address, container, port, run)))
 
-    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, str | None]:
-        async def visit(address: str, run: RunCheck) -> str | None:
+    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, PageFailure | None]:
+        async def visit(address: str, run: RunCheck) -> PageFailure | None:
             container, port = routes[address]
             return await public_page_failure(address, container, self.candidate_reader(address, container, port, run))
 
         return asyncio.run(self.host.check_addresses(PROXY_NAME, routes, visit, deadline))
 
     @staticmethod
-    def candidate_reader(web_address: str, container: str, port: int, run: RunCheck) -> Callable[[str], Awaitable[str]]:
-        async def candidate_page(path: str) -> str:
+    def candidate_reader(web_address: str, container: str, port: int, run: RunCheck) -> Callable[[str], Awaitable[str | None]]:
+        async def candidate_page(path: str) -> str | None:
             command = [
                 "sh",
                 "-ec",
@@ -430,8 +450,11 @@ wget -q -O - -T "$1" "$2" | awk '
                 f"Host: {web_address}",
                 instance_url(container, port) + path,
             ]
-            response = await run(command)
-            return response.output if response.succeeded else ""
+            try:
+                response = await run(command)
+            except ContainerHostError:
+                return None
+            return response.output if response.succeeded else None
 
         return candidate_page
 

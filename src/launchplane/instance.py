@@ -291,6 +291,30 @@ class OnHost:
     networks: list[HostNetwork] = field(default_factory=list[HostNetwork])
 
 
+class PageState(StrEnum):
+    DOWN = "not answering"
+    WRONG = "wrong page"
+    REDIRECTED = "redirected"
+    NO_HEADER = "missing instance header"
+    UNCOMPARED = "candidate page unread"
+    UNREAD = "not yet confirmed"
+
+
+@dataclass(frozen=True)
+class PageFailure:
+    state: PageState
+    why: str
+    responding_container: str | None = None
+
+    @property
+    def unconfirmed(self) -> bool:
+        return self.state in (PageState.NO_HEADER, PageState.UNCOMPARED, PageState.UNREAD)
+
+    @property
+    def answers(self) -> bool | None:
+        return None if self.state is PageState.UNREAD else self.state is not PageState.DOWN
+
+
 @dataclass(frozen=True)
 class LaneReading:
     product: str
@@ -300,8 +324,7 @@ class LaneReading:
     background_services: tuple[RunningBackgroundService, ...] = ()
     data_sets: tuple[DataSet, ...] = ()
     network_quiet: Mapping[str, bool] = field(default_factory=dict[str, bool])
-    # Why the web address did not answer, where it was asked and did not.
-    web_address_failure: str | None = None
+    web_address_failure: PageFailure | None = None
 
     @property
     def web_address(self) -> str:
@@ -378,8 +401,7 @@ class Reading:
     proxy: ProxySeen
     # Absent when only the routes were asked for.
     on_host: OnHost | None = None
-    # Why each web address asked through the proxy did not answer, or None where it did.
-    web_address_failures: Mapping[str, str | None] = field(default_factory=dict[str, str | None])
+    web_address_failures: Mapping[str, PageFailure | None] = field(default_factory=dict[str, PageFailure | None])
 
     @property
     def parts(self) -> OnHost:

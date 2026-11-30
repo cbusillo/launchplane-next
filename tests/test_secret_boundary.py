@@ -25,6 +25,8 @@ from launchplane.instance import (
     LoadedRoute,
     Mount,
     OnHost,
+    PageFailure,
+    PageState,
     ProxySeen,
     Reading,
     RouteStatus,
@@ -62,7 +64,7 @@ def leaking_instance() -> RunningInstance:
 
 
 def running_with_leaks() -> Status:
-    reading = Reading(SINCE, PROXY, OnHost([leaking_instance()], [], []), {"testing.site.test": LEAK})
+    reading = Reading(SINCE, PROXY, OnHost([leaking_instance()], [], []), {"testing.site.test": PageFailure(PageState.DOWN, LEAK)})
     return Status(reading, [judge(reading.lane("site", "testing"), Product(), None)], web_addresses_judged(reading))
 
 

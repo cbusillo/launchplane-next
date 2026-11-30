@@ -31,6 +31,7 @@ from launchplane.proxy import (
     ROUTES_FOLDER,
     VOLUME_FOLDER,
     CheckFailed,
+    HelperHost,
     ProxyError,
     TraefikProxy,
     instance_url,
@@ -89,7 +90,7 @@ def loaded_from(files: dict[PurePosixPath, str]) -> str:
     return json.dumps({"routers": routers, "services": services})
 
 
-class ProxyHost:
+class ProxyHost(HelperHost):
     def __init__(self, routes: dict[str, str], answers: list[bool] | None = None, running: bool = True) -> None:
         self.files = {route_file_of(web_address): route_text(web_address, container) for web_address, container in routes.items()}
         self.loaded = loaded_from(self.files)
@@ -541,7 +542,7 @@ def test_public_page_must_come_from_the_candidate_and_match_its_content(
     if expected is None:
         assert failure is None
     else:
-        assert failure and expected in failure
+        assert failure and expected in failure.why
 
 
 def test_a_nonstandard_port_survives_writing_and_loading_the_route() -> None:

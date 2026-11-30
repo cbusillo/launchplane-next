@@ -48,6 +48,7 @@ from launchplane.steps import (
     MoveResult,
     Outcome,
     PutBack,
+    ReadPageAgain,
     RemovalRefused,
     RemoveLogins,
     Result,
@@ -423,6 +424,20 @@ def background_service_step(move: Move, serving: RunningInstance, use: DataSetUs
 # would fail another move stops this one where it is, to be taken up again.
 def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPutBack:
     judged, done = move.judged, move.done
+    if failure := move.lane.web_address_failure:
+        if failure.unconfirmed:
+            return ReadPageAgain(failure.why)
+        if move.gate.verdict is Verdict.COMMITTED:
+            why = f"The route switched to {serving.container}, but the public page failed verification: {failure.why}"
+            receiving = move.instance(failure.responding_container)
+            return Done(
+                move.answer(
+                    outcome=Outcome.PUBLIC_CHECK_FAILED,
+                    container_receiving_visitors=receiving.container if receiving else None,
+                    data_set=receiving.data_set if receiving else None,
+                    error=why,
+                )
+            )
     if (step := old_part_step(move, serving.container, background_services_only=True)) is not None:
         return step
     use = prepared(judged, serving.data_set, None, move.product, done)
@@ -459,9 +474,6 @@ def finish_committed(move: Move) -> Step[MoveResult] | CannotPutBack:
             enabled=True,
             port=lane.route.file.port if isinstance(lane.route.file, WrittenRoute) else move.product.port,
         )
-    if lane.web_address_failure:
-        why = f"The route switched to {serving.container}, but the public page failed verification: {lane.web_address_failure}"
-        return Done(move.answer(outcome=Outcome.PUBLIC_CHECK_FAILED, container_receiving_visitors=None, error=why))
     return finish(move, serving)
 
 
