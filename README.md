@@ -53,6 +53,14 @@ systemctl enable --now launchplane-control-host
 
 On an enrolled host, `launchplane-control-host.service` supervises the selected deployment across restarts. `PYTHONPATH=/opt/launchplane-odoo/src python3 self/host.py --active` reads the selected container name from the gate. The independent Compose installation is the operator’s emergency recovery path. Emergency takeover requires stopping the gate supervisor and its application roles first. Restoring a backup over a live database requires the Director’s decision.
 
+## Client issue reports
+
+Sign in and open **Launchplane → Products**. Select your product and click **File report**. Enter a title, describe the issue, and attach screenshots or files. The selected product carries into the form. You can include the lane and release you were using. An Odoo action can prefill them with the standard context defaults `default_lane` and `default_release`. Submitting the form opens the task. Retrying the same filing opens the same task. Open **Launchplane → Issue reports** to return to its chatter.
+
+Each product has a named Client and a staff report owner. Filing assigns the owner a to-do. Staff can reply using **External** in chatter. A report and its screenshots require a signed-in user with access to the report. Files on a staff-only note stay with the note, including in the attachment pane.
+
+The Authentik groups `Launchplane Clients` and `Launchplane Staff` map to Odoo backend groups. Client model permissions must be explicitly assigned to `launchplane.group_client`. Clients see their own products and reports and the people on them. Staff and administrators who are also Clients keep their staff access. On first company sign-in as a Client, Authentik must supply a verified email matching exactly one existing contact named on a product. The new login uses that contact. If the match is missing or ambiguous, sign-in stops without creating a user or contact and staff resolve the link.
+
 ## Words
 
 - **Director:** Chris. Decides design, and holds admin.
