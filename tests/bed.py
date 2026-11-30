@@ -142,7 +142,7 @@ def launchplane_answers() -> bool:
     try:
         with urllib.request.urlopen(f"{LAUNCHPLANE_URL}/", timeout=2) as page:  # noqa: S310 the configured test bed
             return page.status == 200
-    except OSError:
+    except OSError, ValueError:
         return False
 
 

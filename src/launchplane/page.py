@@ -474,11 +474,11 @@ def record_card(status: Status) -> list[Card]:
     ]
 
 
-def cards(status: Status) -> list[Card]:
+def cards(status: Status, empty_title: str = NOTHING_ON_THE_HOST) -> list[Card]:
     drawn = [
         *record_card(status),
         *[lane_card(entry, status) for entry in status.web_addresses],
         *request_cards(status),
         *no_lane_card(status),
     ]
-    return drawn or [Card(title=NOTHING_ON_THE_HOST)]
+    return drawn or [Card(title=empty_title)]

@@ -10,6 +10,7 @@ from typing import Any
 from launchplane import worker
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import BACK_SOON
+from launchplane.host_logins import HostLogins
 from launchplane.record import Asked
 from launchplane.steps import Action, EditRoute
 
@@ -129,7 +130,22 @@ def lose_inventory(inventory: Callable[..., Any]) -> Callable[..., Any]:
     return read
 
 
+def refuse_login_read(read: Callable[[HostLogins, str], list[str]]) -> Callable[[HostLogins, str], list[str]]:
+    @wraps(read)
+    def checked(logins: HostLogins, database: str) -> list[str]:
+        try:
+            selected = (HOLDS / "lifecycle" / "fail.logins.read_logins").read_text()
+        except FileNotFoundError:
+            selected = None
+        if database == selected:
+            raise ContainerHostError("The bed refused the login read.")
+        return read(logins, database)
+
+    return checked
+
+
 def install() -> None:
+    HostLogins.read_logins = refuse_login_read(HostLogins.read_logins)  # pyright: ignore[reportAttributeAccessIssue]
     store = import_module("odoo.addons.launchplane.store").RequestStore
     proxy = import_module("launchplane.proxy").TraefikProxy
     store.admit = track_lane(store.admit, admitting)

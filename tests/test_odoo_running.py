@@ -14,13 +14,15 @@ def odoo_url() -> str:
     return url
 
 
-def test_request_collection_tells_anonymous_visitors_to_sign_in(odoo_url: str) -> None:
-    response = requests.get(f"{odoo_url}/requests", timeout=10)
+@pytest.mark.parametrize("path", ["/running", "/requests"])
+def test_anonymous_reader_cannot_read_launchplane_data(odoo_url: str, path: str) -> None:
+    response = requests.get(f"{odoo_url}{path}", timeout=10, allow_redirects=False)
     assert response.status_code == 401
-    assert response.json() == {"error": "Sign in to see requests."}
+    if path == "/requests":
+        assert response.json() == {"error": "Sign in to see requests."}
 
 
-def test_request_collection_answers_a_scoped_bearer(odoo_url: str) -> None:
+def test_request_collection_answers_an_authorized_reader(odoo_url: str) -> None:
     if not (token := os.getenv("LAUNCHPLANE_TEST_BEARER")):
         pytest.skip("needs a scoped bed administrator bearer")
     response = requests.get(f"{odoo_url}/requests", headers={"Authorization": f"Bearer {token}"}, timeout=10)

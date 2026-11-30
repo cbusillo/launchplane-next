@@ -4,11 +4,13 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-import psycopg2  # pyright: ignore[reportMissingModuleSource]
 from odoo import api, models
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.sql_db import connection_info_for  # pyright: ignore[reportUnknownVariableType]
+
+# noinspection PyUnresolvedReferences
+from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSource]
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
@@ -71,17 +73,18 @@ def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher
 
 
 class RequestStore:
-    def __init__(self, registry: Registry, gate: Gate) -> None:
+    def __init__(self, registry: Registry, gate: Gate, reader: api.Environment | None = None) -> None:
         self.registry = registry
         self.gate = gate
+        self.reader = reader
 
     @contextmanager
     def transaction(self) -> Generator[api.Environment]:
         try:
             with self.registry.cursor() as cr:
                 cr.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")  # pyright: ignore[reportUnknownMemberType]
-                yield api.Environment(cr, SUPERUSER_ID, {})
-        except psycopg2.OperationalError as error:
+                yield self.reader(cr=cr) if self.reader is not None else api.Environment(cr, SUPERUSER_ID, {})
+        except OperationalError as error:
             raise RecordError("Launchplane's record could not be reached while processing a request.") from error
 
     @staticmethod
@@ -160,7 +163,8 @@ class RequestStore:
                 waiting = active.filtered(lambda r: r.stands == "waiting")
                 waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
                 waiting.flush_recordset(["stands"])
-                matching = model.create(asked.model_dump(mode="json") | {"build": build, "run": run, "asked_by": by})
+                product = records(env, ProductRecord).search([("name", "=", asked.product)], limit=1)
+                matching = model.create(asked.model_dump(mode="json") | {"build": build, "run": run, "asked_by": by, "product_id": product.id})
                 waiting.replaced_by_id = matching
             records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
             return as_request(matching)

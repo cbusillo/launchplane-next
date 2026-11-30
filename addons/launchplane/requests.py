@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from odoo import api, fields, models
+from odoo.exceptions import UserError
 
 from launchplane.instance import new_generation
 from launchplane.judge import Work
@@ -32,15 +33,16 @@ class MoveRequest(models.Model):
     _rec_name = "generation"
 
     product = fields.Char(required=True)
+    product_id = fields.Many2one("launchplane.product", readonly=True, index=True)
     lane = fields.Char(required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
     run = fields.Char(string="Publishing run")
-    work = fields.Selection([(work.value, work.name) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
+    work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
     asked_by = fields.Char(required=True)
     stands = fields.Selection(
-        [(state.value, state.name) for state in Stands],  # pyright: ignore[reportArgumentType]
+        [(state.value, state.name.capitalize()) for state in Stands],  # pyright: ignore[reportArgumentType]
         required=True,
         default=Stands.WAITING.value,
     )
@@ -56,6 +58,40 @@ class MoveRequest(models.Model):
 
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
     _place = models.UniqueIndex("(product, lane, stands) WHERE stands IN ('waiting', 'working')")
+
+    def _compute_display_name(self) -> None:
+        for row in self:
+            # noinspection PyProtectedMember
+            row.display_name = self.env._("Request %s", row.id) if row.id else self.env._("New request")  # pyright: ignore[reportUnknownMemberType]
+
+    def _report_product(self) -> models.BaseModel:
+        self.ensure_one()
+        self.check_access("read")
+        product: models.BaseModel = self["product_id"]
+        if not product:
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("This request has no registered product."))  # pyright: ignore[reportUnknownMemberType]
+        product.check_access("read")
+        return product
+
+    def action_file_issue(self) -> dict[str, Any]:
+        product = self._report_product()
+        # noinspection PyUnresolvedReferences,PyUnnecessaryCast
+        action = cast(dict[str, Any], product.action_start_report())  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self.env[action["res_model"]].browse(action["res_id"]).write({"lane": self.lane, "release": self.generation})
+        return action
+
+    def action_issues(self) -> dict[str, Any]:
+        product = self._report_product()
+        actions = self.env["ir.actions.actions"]
+        # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
+        action = cast(dict[str, Any], actions._for_xml_id("launchplane.action_client_reports"))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        action["domain"] = [
+            ("launchplane_product_id", "=", product.id),
+            ("report_lane", "=", self.lane),
+            ("report_release", "=", self.generation),
+        ]
+        return action
 
 
 class RequestKey(models.Model):

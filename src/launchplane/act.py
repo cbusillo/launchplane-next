@@ -409,12 +409,14 @@ class Lanes:
         except RecordError as error:
             return [], str(error)
 
-    def read_status(self, only: Lane | None = None, *, deadline: float | None = None) -> Status:
+    def read_status(self, only: Lane | None = None, *, select: Callable[[Reading], Reading] | None = None, deadline: float | None = None) -> Status:
         # A request taken up or ended while the host is read is at work on what was read.
         if deadline is None:
             deadline = monotonic() + INVENTORY_SECONDS
         before, unread_before = self.kept_or_why_not(self.read_unfinished)
         reading = self.read(EVERY_LANE if only is None else Scope(lane=only, web_addresses=True), deadline)
+        if select is not None:
+            reading = select(reading)
         requests, unread_after = self.kept_or_why_not(self.read_unfinished, unread_before)
         cancels, record_error = self.kept_or_why_not(self.read_ended, unread_after)
         # A request that ended between the two readings is shown once, as ended.

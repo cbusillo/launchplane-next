@@ -1,9 +1,35 @@
 import json
+from datetime import UTC, datetime
+from typing import cast
+from unittest import TestCase
 from unittest.mock import patch
 
+from odoo import api, fields
+from odoo.exceptions import AccessError
 from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 
+from launchplane.act import Status
+from launchplane.instance import (
+    Conflicting,
+    DataSet,
+    HostNetwork,
+    InstanceState,
+    LoadedRoute,
+    Mount,
+    OnHost,
+    ProxySeen,
+    Reading,
+    RouteStatus,
+    RunningInstance,
+    web_address_of,
+)
+from launchplane.judge import judge, web_addresses_judged
+from launchplane.product import Product
+from launchplane.running import running_answer
+
 from .. import inventory
+from ..people import visible_products
+from ..status import select_products
 
 
 class TestRunning(TransactionCase):
@@ -17,12 +43,73 @@ class TestRunning(TransactionCase):
             model_name = self.env.ref(f"launchplane.{action}")["res_model"]
             model = self.env[model_name].with_user(admin)
             with self.subTest(action=action), patch.object(inventory, "read_running") as read:
-                read.return_value = b'{"lanes": [], "instances": [], "data_sets": []}'
+                snapshot: dict[str, list[dict[str, str]]] = {"lanes": [], "instances": [], "data_sets": [], "web_addresses": []}
+                read.return_value = json.dumps(snapshot).encode()
                 self.assertEqual(model.search_count([]), 0)
-                read.return_value = json.dumps({collection: [{field: "from-host"}]}).encode()
+                snapshot[collection] = [{"product": "fixture", "lane": "testing", field: "from-host"}]
+                read.return_value = json.dumps(snapshot).encode()
                 self.assertEqual(model.search([])[field], "from-host")
                 for operation in ("create", "write", "unlink"):
                     self.assertFalse(model.has_access(operation), operation)
+
+    def test_a_privileged_lane_read_does_not_grant_a_client_the_other_products_row(self) -> None:
+        group = self.env.ref("launchplane.group_client")
+        admin = self.env.ref("base.user_admin")
+        client = self.env["res.users"].create(
+            {"name": "Client", "login": "inventory-client", "group_ids": [fields.Command.set(group.ids)]}
+        )
+        self.env["launchplane.product"].create(
+            [
+                {"name": "assigned", "client_id": client["partner_id"].id, "responsible_id": admin.id},
+                {"name": "private", "client_id": admin["partner_id"].id, "responsible_id": admin.id},
+            ]
+        )
+
+        def live_rows(env: api.Environment) -> bytes:
+            visible = visible_products(env)
+            marks = [{"product": name, "lane": "testing"} for name in ("assigned", "private") if visible is None or name in visible]
+            return json.dumps({"lanes": marks, "instances": [], "web_addresses": []}).encode()
+
+        with patch.object(inventory, "read_running", side_effect=live_rows):
+            lanes = self.env["launchplane.lane"].search([])
+            self.assertEqual(set(lanes.mapped("product")), {"assigned", "private"})
+            self.assertEqual(lanes.filtered_domain([("product", "=", "assigned")]).with_user(client)["product"], "assigned")
+            with cast(TestCase, self).assertRaises(AccessError):
+                lanes.filtered_domain([("product", "=", "private")]).with_user(client).read(["product"])
+
+    def test_a_crossed_route_or_mount_reports_the_conflict_without_identifying_the_other_product(self) -> None:
+        owned = RunningInstance(
+            product="own",
+            lane="testing",
+            build="one",
+            container="web",
+            state=InstanceState.RUNNING,
+            networks=("foreign-network",),
+            mounts=(Mount(source="foreign-volume", path="/files"),),
+        )
+        peer = owned.model_copy(update={"product": "peer", "container": "foreign-web", "networks": (), "mounts": ()})
+        network = HostNetwork(name="foreign-network", is_quiet=False)
+        data = DataSet(
+            product="peer", lane="testing", data_set="foreign-data", networks=(network,), volumes=("foreign-volume",), databases=()
+        )
+        address = web_address_of("own", "testing")
+        routes = Conflicting(
+            "Where the address leads",
+            (
+                LoadedRoute("web", RouteStatus.ENABLED, "own-router"),
+                LoadedRoute("foreign-web", RouteStatus.ENABLED, "foreign-router"),
+            ),
+        )
+        source = Reading(
+            datetime.now(UTC), ProxySeen(True, True, loaded={address: routes}), OnHost([owned, peer], [], [data], [network])
+        )
+        shown = select_products(source, {"own"})
+        lane = judge(shown.lane("own", "testing"), Product(), None)
+        answer = running_answer(Status(shown, [lane], web_addresses_judged(shown)), product_scoped=True)
+        self.assertEqual(answer.web_addresses[0].says, "conflicting")
+        self.assertEqual(answer.instances[0].mounts[0].path, "/files")
+        self.assertEqual(len(answer.instances[0].networks), 1)
+        self.assertNotIn("foreign-", answer.model_dump_json())
 
 
 @tagged("post_install", "-at_install")

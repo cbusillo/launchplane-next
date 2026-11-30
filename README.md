@@ -4,7 +4,7 @@ Launchplane is the control layer that puts a product's builds onto its sites, ke
 
 A product can be maintained without anyone touching Launchplane. That is the test of every change here.
 
-To start, people see two pages: the Client's accept page and one status page. The full interface comes after the product works.
+Clients file and discuss issues, see their products, and accept their releases. The full interface comes after the product works.
 
 ## Watch Launchplane in Odoo on bed 1
 
@@ -27,7 +27,7 @@ The addon lives in `addons/launchplane`, the project addons path in the house im
 
 The Odoo web process admits a move for a registered product. A separate worker from the same image reads the committed request and switches the lane through the host gate. Use a bed administrator’s Odoo bearer with the `launchplane` scope for `GET /requests`, `POST /lanes/<product>/<lane>/move`, `GET /requests/<id>` and `POST /requests/<id>/cancel`. Send `{"build":"<image>"}` for a website without a publisher, or `{"run":<number>}` for a published website or Odoo product. The run must verify against the publisher in the product’s Odoo record. Under the same lane URL, POST an empty object to `copy`, `maintenance/begin`, `maintenance/end`, or `retire`. Retirement keeps the data unless the body names one `delete_data_set`. Admission returns 202. Poll its Location for the result. The Odoo deployment starts two HTTP workers per available core plus one, separately from the move worker. Replay an `Idempotency-Key` to read the same request. Production release requires its gated path. [Publisher setup and first start](docs/odoo.md#publisher-credentials-for-the-addon)
 
-If control PostgreSQL stops, `/running` can still read the bed’s scratch host. It shows the record warning and leaves the lane’s work unknown. If PostgreSQL hangs during Odoo dispatch, Launchplane is down. The service has no outside inventory reader.
+Launchplane requires a signed-in, authorized caller to read its data. When control PostgreSQL is stopped, `/running` and `/requests` return 503. If PostgreSQL hangs during Odoo dispatch, Launchplane is down.
 
 ## Release the control site on bed 3
 

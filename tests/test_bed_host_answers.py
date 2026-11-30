@@ -1,6 +1,8 @@
 import json
+import os
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -31,19 +33,19 @@ PRODUCT = "test-bed-answers"
 LANE = "testing"
 WEB_ADDRESS = f"{LANE}.{PRODUCT}.test"
 BUILD_A, BUILD_B = "launchplane-test-ledger:a", "launchplane-test-ledger:b"
-LOGIN_READ, WATCHED = "fail.logins.read_logins", "after.host.await_background_service"
+WATCHED = "after.host.await_background_service"
 BACK_SOON_UP, LANE_READ = "after.proxy.edit", f"fail.host.read?only={PRODUCT}"
 IMPOSTOR, ANOTHER_VOLUME = "test-bed-answers-impostor", "test-bed-answers-another-volume"
 LONGER_THAN_A_REQUEST_IS_LEFT_BEFORE_IT_IS_TAKEN_UP_AGAIN = 12
 
 
-def of_lane(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [part for part in parts if (part["product"], part["lane"]) == (PRODUCT, LANE)]
+def of_lane(parts: list[dict[str, Any]], product: str = PRODUCT, lane: str = LANE) -> list[dict[str, Any]]:
+    return [part for part in parts if (part["product"], part["lane"]) == (product, lane)]
 
 
-def judged() -> dict[str, Any]:
-    [lane] = of_lane(read_running()["lanes"])
-    return lane
+def judged(product: str = PRODUCT, lane: str = LANE) -> dict[str, Any]:
+    [entry] = of_lane(read_running()["lanes"], product, lane)
+    return entry
 
 
 def retire_lane_and_its_data() -> None:
@@ -54,7 +56,7 @@ def retire_lane_and_its_data() -> None:
     assert status == 200, body
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(scope="module")
 def held_launchplane_and_the_pretend_product() -> Iterator[None]:
     build_pretend_product(BUILD_A, "a")
     build_pretend_product(BUILD_B, "b")
@@ -66,7 +68,7 @@ def held_launchplane_and_the_pretend_product() -> Iterator[None]:
 
 
 @pytest.fixture
-def lane_on_a() -> Iterator[None]:
+def lane_on_a(held_launchplane_and_the_pretend_product: None) -> Iterator[None]:
     retire_lane_and_its_data()
     status, body = move_lane(PRODUCT, LANE, BUILD_A)
     assert status == 200, body
@@ -84,6 +86,16 @@ def beats_written(database: str) -> int:
     return int(on_scratch(f"docker exec {database} {count}"))
 
 
+@contextmanager
+def unreadable_logins(database: str) -> Generator[None]:
+    point = f"fail.logins.read_logins?only={database}"
+    hold(point)
+    try:
+        yield
+    finally:
+        let_go("fail.logins.read_logins")
+
+
 @pytest.mark.usefixtures("lane_on_a")
 def test_a_repair_whose_login_read_is_refused_keeps_its_background_service_writing_and_ends_done_once_the_read_answers() -> None:
     [data_set], [before] = of_lane(read_running()["data_sets"]), of_lane(read_running()["background_services"])
@@ -92,25 +104,24 @@ def test_a_repair_whose_login_read_is_refused_keeps_its_background_service_writi
     hold(WATCHED)
     asked = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_A})[1]
     wait_until_stopped_at(WATCHED)
-    hold(LOGIN_READ)
-    let_go(WATCHED)
+    with unreadable_logins(database["container"]):
+        let_go(WATCHED)
 
-    def left_working_over_the_login_read() -> bool:
-        now = ask(f"/requests/{asked['id']}")[1]
-        assert now["stands"] == "working", now
-        return "The logins of the database" in (now["error"] or "")
+        def left_working_over_the_login_read() -> bool:
+            now = ask(f"/requests/{asked['id']}")[1]
+            assert now["stands"] == "working", now
+            return "The logins of the database" in (now["error"] or "")
 
-    wait_for(left_working_over_the_login_read, seconds=30)
-    [repaired] = of_lane(read_running()["background_services"])
-    started, beats = container_id(repaired["container"]), beats_written(database["container"])
-    time.sleep(LONGER_THAN_A_REQUEST_IS_LEFT_BEFORE_IT_IS_TAKEN_UP_AGAIN)
-    kept, shown = read_between_attempts(asked["id"]), judged()
-    assert (kept["stands"], {each["ended"] for each in kept["attempts"]}) == ("working", {"unfinished"}), kept
-    assert (container_id(repaired["container"]), repaired["generation"]) == (started, asked["generation"])
-    assert started.endswith("true") and beats_written(database["container"]) > beats + 20
-    assert shown["condition"] == "could not be read"
-    assert any(f"The logins of the database {database['container']} could not be read" in each for each in shown["problems"])
-    let_go(LOGIN_READ)
+        wait_for(left_working_over_the_login_read, seconds=30)
+        [repaired] = of_lane(read_running()["background_services"])
+        started, beats = container_id(repaired["container"]), beats_written(database["container"])
+        time.sleep(LONGER_THAN_A_REQUEST_IS_LEFT_BEFORE_IT_IS_TAKEN_UP_AGAIN)
+        kept, shown = read_between_attempts(asked["id"]), judged()
+        assert (kept["stands"], {each["ended"] for each in kept["attempts"]}) == ("working", {"unfinished"}), kept
+        assert (container_id(repaired["container"]), repaired["generation"]) == (started, asked["generation"])
+        assert started.endswith("true") and beats_written(database["container"]) > beats + 20
+        assert shown["condition"] == "could not be read"
+        assert any(f"The logins of the database {database['container']} could not be read" in each for each in shown["problems"])
     ended = request_ended(asked["id"])
     assert (ended["stands"], container_id(repaired["container"]), judged()["condition"]) == ("done", started, "good"), ended
     did = [f"make {repaired['container']}", f"start {repaired['container']}"]
@@ -178,7 +189,7 @@ def test_beginning_maintenance_whose_first_read_behind_back_soon_fails_stays_wor
         def left_working_over_the_read() -> bool:
             now = ask(f"/requests/{asked['id']}")[1]
             assert now["stands"] == "working", now
-            return "host.read failed" in (now["error"] or "")
+            return "host.read" in (now["error"] or "")
 
         wait_for(left_working_over_the_read, seconds=30)
         time.sleep(LONGER_THAN_A_REQUEST_IS_LEFT_BEFORE_IT_IS_TAKEN_UP_AGAIN)
@@ -198,8 +209,8 @@ def test_beginning_maintenance_whose_first_read_behind_back_soon_fails_stays_wor
     assert (status, back["outcome"]) == (200, "ended"), back
 
 
-def second_router(name: str, container: str) -> str:
-    router = {"rule": f"Host(`{WEB_ADDRESS}`)", "entryPoints": ["web"], "service": name}
+def second_router(name: str, container: str, address: str) -> str:
+    router = {"rule": f"Host(`{address}`)", "entryPoints": ["web"], "service": name}
     service = {"loadBalancer": {"servers": [{"url": instance_url(container)}]}}
     return json.dumps({"http": {"routers": {name: router}, "services": {name: service}}})
 
@@ -210,28 +221,48 @@ SECOND_ROUTERS = {
 }
 
 
-@pytest.mark.usefixtures("lane_on_a")
+@pytest.fixture
+def router_lane(request: pytest.FixtureRequest) -> Iterator[tuple[str, str, str]]:
+    if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        request.getfixturevalue("lane_on_a")
+        yield PRODUCT, LANE, BUILD_B
+        return
+    product, lane = "executor-proof", "website"
+    [original] = of_lane(read_running()["instances"], product, lane)
+    next_build = next(build for build in ("nginx:1.30.6-alpine", "nginx:1.31.8-alpine") if build != original["build"])
+    try:
+        yield product, lane, next_build
+    finally:
+        assert move_lane(product, lane, original["build"])[0] == 200
+
+
 @pytest.mark.parametrize(("name", "target"), SECOND_ROUTERS.values(), ids=SECOND_ROUTERS.keys())
 def test_two_routers_on_one_web_address_show_as_one_conflict_naming_both_and_a_move_changes_nothing_until_there_is_one(
-    name: str, target: str | None
+    name: str, target: str | None, router_lane: tuple[str, str, str]
 ) -> None:
-    [serving] = of_lane(read_running()["instances"])
+    product, lane, build = router_lane
+    address = f"{lane}.{product}.test"
+    [serving] = of_lane(read_running()["instances"], product, lane)
     file = ROUTES_FOLDER / f"{name}.yaml"
-    given = second_router(name, target or serving["container"])
+    given = second_router(name, target or serving["container"], address)
     on_scratch(f"docker exec --interactive {PROXY_NAME} sh -c 'cat > {file}'", given=given)
     try:
-        wait_for(lambda: judged()["condition"] == "conflicting", seconds=30)
-        status, kept = ask_and_wait(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_B}, timeout=25)
+        wait_for(lambda: judged(product, lane)["condition"] == "conflicting", seconds=30)
+        status, admitted = ask(f"/lanes/{product}/{lane}/move", {"build": build})
+        assert status == 202, admitted
+        location = f"/requests/{admitted['id']}"
+        wait_for(lambda: bool(ask(location)[1].get("error")), seconds=30)
+        kept = ask(location)[1]
         shown = read_running()
-        [conflict] = [each["sentence"] for each in judged()["findings"] if each["shown"] == "conflicting"]
-        [web_address] = [each for each in shown["web_addresses"] if each["web_address"] == WEB_ADDRESS]
-        [card] = [each for each in shown["cards"] if each["title"] == f"{PRODUCT} · {LANE}"]
+        [conflict] = [each["sentence"] for each in judged(product, lane)["findings"] if each["shown"] == "conflicting"]
+        [web_address] = [each for each in shown["web_addresses"] if each["web_address"] == address]
+        [card] = [each for each in shown["cards"] if each["title"] == f"{product} · {lane}"]
         assert f"the router {name}@file to {target or serving['container']}" in conflict
-        assert f"the router {WEB_ADDRESS}@file to {serving['container']}" in conflict
+        assert f"the router {address}@file to {serving['container']}" in conflict
         assert (web_address["says"], web_address["error"], card["rows"][0]["note"]) == ("conflicting", conflict, conflict)
         assert (status, kept["stands"], kept["answer"], conflict in kept["error"]) == (202, "working", None, True), kept
-        assert of_lane(shown["instances"]) == [serving | {"receives_visitors_for": None}]
+        assert of_lane(shown["instances"], product, lane) == [serving | {"receives_visitors_for": None}]
     finally:
         on_scratch(f"docker exec {PROXY_NAME} rm -f {file}")
     ended = request_ended(kept["id"])
-    assert (ended["stands"], ended["answer"]["outcome"], judged()["condition"]) == ("done", "switched", "good"), ended
+    assert (ended["stands"], ended["answer"]["outcome"], judged(product, lane)["condition"]) == ("done", "switched", "good"), ended
