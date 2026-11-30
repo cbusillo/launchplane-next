@@ -121,12 +121,19 @@ def cancel_working_and_kill(request: int, kill: Callable[[], None]) -> None:
     kill()
 
 
+def check_recovered_cancellation(request: int) -> None:
+    ended = request_ended(request)
+    assert (ended["stands"], [attempt["ended"] for attempt in ended["attempts"]]) == ("cancelled", ["interrupted", "cancelled"]), (
+        ended
+    )
+
+
 @pytest.mark.usefixtures("lanes_on_a")
 def test_a_request_being_cancelled_when_launchplane_is_killed_is_still_cancelled_and_put_back_after_the_restart() -> None:
     if ODOO_BED:
         with before_switch() as request:
             cancel_working_and_kill(request, kill_launchplane)
-        ended = request_ended(request)
+        check_recovered_cancellation(request)
     else:
         with launchplane_held():
             point = "after.proxy.request_instance"
@@ -135,8 +142,5 @@ def test_a_request_being_cancelled_when_launchplane_is_killed_is_still_cancelled
             wait_until_stopped_at(point)
             cancel_working_and_kill(request, kill_held_launchplane)
             let_go(point)
-            ended = request_ended(request)
-    assert (ended["stands"], [attempt["ended"] for attempt in ended["attempts"]]) == ("cancelled", ["interrupted", "cancelled"]), (
-        ended
-    )
+            check_recovered_cancellation(request)
     assert builds_of(LANE) == [BUILD_A]

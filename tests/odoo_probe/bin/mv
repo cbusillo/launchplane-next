@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+pause_gate() {
+    marker=/run/launchplane-proof/$1
+    if [ -f "$marker" ] && [ "$(cat "$marker")" = control ] && /usr/bin/mv "$marker" "$marker.reached"; then
+        i=0
+        while [ -e "$marker.reached" ]; do
+            i=$((i+1)); test "$i" -lt 2400 || exit 1
+            sleep 0.05
+        done
+    fi
+}
+if [ "$#" = 2 ] && [ "$2" = /run/launchplane-self/gate/routes/control.yml ]; then
+    pause_gate self-before-rename
+    /usr/bin/mv "$@"
+    pause_gate self-after-rename
+else
+    exec /usr/bin/mv "$@"
+fi

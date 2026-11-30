@@ -13,7 +13,7 @@ from launchplane.data_set import RULES_AS_READ
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import InstanceState, Verdict
 from launchplane.page import line_of, lines_of, request_note
-from launchplane.record import Event, Interrupted, Kept, Record, RecordError, Reply, Sent, Stands
+from launchplane.record import Event, Interrupted, Kept, Record, RecordError, Reply, Sent, Stands, WorkerRecord
 from launchplane.steps import Command
 from launchplane.telling import Answered, Said, Witness
 from tests.pretend_host import EARLIER, GENERATION, LaunchplaneKilled, PretendProxy
@@ -266,11 +266,11 @@ def killed_once_it_wrote(monkeypatch: pytest.MonkeyPatch, record: Record, is_the
     def write_and_die(attempt: int, did: str, action: Sent | Command) -> int:
         line = about_to(attempt, did, action)
         if is_the_line(did):
-            monkeypatch.setattr(record, "about_to", about_to)
+            monkeypatch.setattr(record, WorkerRecord.about_to.__name__, about_to)
             raise LaunchplaneKilled
         return line
 
-    monkeypatch.setattr(record, "about_to", write_and_die)
+    monkeypatch.setattr(record, WorkerRecord.about_to.__name__, write_and_die)
 
 
 def is_the_start_of_a_background_service(did: str) -> bool:
@@ -307,13 +307,13 @@ def killed_before_it_answered(monkeypatch: pytest.MonkeyPatch, record: Record, i
 
     def die_before_the_answer(attempt: int, line: int, outcome: Reply, error: str | None = None) -> None:
         if line in lines:
-            monkeypatch.setattr(record, "about_to", about_to)
-            monkeypatch.setattr(record, "complete", complete)
+            monkeypatch.setattr(record, WorkerRecord.about_to.__name__, about_to)
+            monkeypatch.setattr(record, WorkerRecord.complete.__name__, complete)
             raise LaunchplaneKilled(attempt, line, outcome, error)
         complete(attempt, line, outcome, error)
 
-    monkeypatch.setattr(record, "about_to", write_and_remember)
-    monkeypatch.setattr(record, "complete", die_before_the_answer)
+    monkeypatch.setattr(record, WorkerRecord.about_to.__name__, write_and_remember)
+    monkeypatch.setattr(record, WorkerRecord.complete.__name__, die_before_the_answer)
 
 
 def test_a_make_with_no_answer_is_the_requests_own_once_a_reading_shows_its_container_under_the_requests_generation(
@@ -544,10 +544,10 @@ def test_a_retire_killed_once_its_last_removal_was_answered_lists_that_removal_a
     end = record.end
 
     def killed_before_it_ends(*ending: object, **decided: object) -> bool:
-        monkeypatch.setattr(record, "end", end)
+        monkeypatch.setattr(record, WorkerRecord.end.__name__, end)
         raise LaunchplaneKilled(ending, decided)
 
-    monkeypatch.setattr(record, "end", killed_before_it_ends)
+    monkeypatch.setattr(record, WorkerRecord.end.__name__, killed_before_it_ends)
     with pytest.raises(LaunchplaneKilled):
         worker.work_next()
     assert (worker.work_next(), proxy.host.instances) == (True, {})

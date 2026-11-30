@@ -2,7 +2,7 @@ import re
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from http import HTTPStatus
-from typing import Any
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -20,10 +20,16 @@ from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused
 
 from .controllers import current, json_response
 from .requests import MoveRequest, records, with_history
+from .self_move import BedLanes
 from .store import RequestStore
 
-BEARER_POST: dict[str, Any] = {"methods": ["POST"], "bearer_scope": "launchplane"}
-BEARER_GET: dict[str, Any] = {"methods": ["GET"], "bearer_scope": "launchplane", "readonly": True}
+if TYPE_CHECKING:
+    from odoo.http.routing_map import RoutingOpts
+
+BEARER_POST = cast("RoutingOpts", {"type": "json2", "auth": "bearer", "methods": ["POST"], "bearer_scope": "launchplane"})
+BEARER_GET = cast(
+    "RoutingOpts", {"type": "http", "auth": "bearer", "methods": ["GET"], "bearer_scope": "launchplane", "readonly": True}
+)
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 
 
@@ -38,7 +44,7 @@ def execution() -> Generator[tuple[RequestStore, Lanes]]:
     host = ContainerHost.from_environment()
     with closing(host.client):
         store = RequestStore(registry, Gate(host))
-        yield store, Lanes(host, TraefikProxy(host), store.product)
+        yield store, BedLanes(host, TraefikProxy(host), store.product)
 
 
 def answer(body: BaseModel, status: HTTPStatus) -> http.Response:
@@ -52,7 +58,7 @@ def located(body: BaseModel, number: int, status: HTTPStatus = HTTPStatus.ACCEPT
 
 
 class Moves(http.Controller):
-    @http.route("/lanes/<product>/<lane>/move", type="json2", auth="bearer", **BEARER_POST)
+    @http.route("/lanes/<product>/<lane>/move", **BEARER_POST)
     def move(self, product: str, lane: str, build: str | None = None, **other: object) -> http.Response:
         if not current.env.is_admin():
             return error_response("Only the administrator can run a bed move.", HTTPStatus.FORBIDDEN)
@@ -80,7 +86,7 @@ class Moves(http.Controller):
     @http.route(
         ["/lanes/<path:operation>", "/requests/<path:operation>"], type="json2", auth="none", methods=["POST"], save_session=False
     )
-    def unavailable(self, operation: str, **_body: object) -> http.Response:
+    def unavailable(self, **_body: object) -> http.Response:
         if current.db:
             return error_response("The lane operation is unknown.", HTTPStatus.NOT_FOUND)
         return error_response(
@@ -88,12 +94,12 @@ class Moves(http.Controller):
         )
 
     @http.route("/requests/<path:resource>", type="http", auth="none", methods=["GET"], save_session=False)
-    def record_unavailable(self, resource: str) -> http.Response:
+    def record_unavailable(self, **_params: object) -> http.Response:
         if current.db:
             return error_response("The request URL is unknown.", HTTPStatus.NOT_FOUND)
         return error_response("Launchplane's record could not be reached while reading the request.", HTTPStatus.SERVICE_UNAVAILABLE)
 
-    @http.route("/requests/<int:number>", type="http", auth="bearer", **BEARER_GET)
+    @http.route("/requests/<int:number>", **BEARER_GET)
     def detail(self, number: int) -> http.Response:
         if not current.env.is_admin():
             return error_response("Only the administrator can read bed requests.", HTTPStatus.FORBIDDEN)
@@ -102,7 +108,7 @@ class Moves(http.Controller):
             return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
         return answer(with_history(row), HTTPStatus.OK)
 
-    @http.route("/requests/<int:number>/cancel", type="json2", auth="bearer", **BEARER_POST)
+    @http.route("/requests/<int:number>/cancel", **BEARER_POST)
     def cancel(self, number: int) -> http.Response:
         if not current.env.is_admin():
             return error_response("Only the administrator can cancel a bed request.", HTTPStatus.FORBIDDEN)

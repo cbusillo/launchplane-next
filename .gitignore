@@ -7,4 +7,5 @@ __pycache__/
 deploy/odoo/.env
 deploy/odoo/tls/
 deploy/odoo/private/
+deploy/odoo/self-state/
 deploy/odoo/sign-in.json

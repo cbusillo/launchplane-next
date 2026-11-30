@@ -3,7 +3,7 @@ import shlex
 import sys
 import time
 from collections.abc import Generator, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from typing import Any, Literal
@@ -124,7 +124,18 @@ def serving_lanes() -> Iterator[None]:
     yield
 
 
-@pytest.mark.parametrize("point", ["before-commit", "after-commit", "before-switch", "after-switch"])
+def admission_location(posted: Future[requests.Response], admitted: set[int], web_interrupted: bool) -> str:
+    try:
+        reply = posted.result()
+        if reply.status_code not in (502, 503, 504):
+            return location(reply)
+    except requests.ConnectionError:
+        pass
+    assert web_interrupted
+    return f"/requests/{next(iter(admitted))}" if admitted else ""
+
+
+@pytest.mark.parametrize("point", ["before-commit", "after-commit", "before-switch", "after-switch-reply"])
 @pytest.mark.parametrize("service", ["odoo", "worker"])
 def test_killing_one_process_preserves_the_admission_and_the_single_host_switch(
     point: str, service: Literal["odoo", "worker"]
@@ -146,14 +157,10 @@ def test_killing_one_process_preserves_the_admission_and_the_single_host_switch(
                 assert len(at_boundary) == int(point != "before-commit")
                 if point in ("before-commit", "before-switch"):
                     assert renames(monitor, LEFT) == 0
-                if point == "after-switch":
+                if point == "after-switch-reply":
                     assert renames(monitor, LEFT) == 1
                 crash_odoo_service(service)
-            try:
-                path = location(posted.result())
-            except requests.ConnectionError:
-                assert service == "odoo" and point in ("before-commit", "after-commit")
-                path = f"/requests/{next(iter(at_boundary))}" if at_boundary else ""
+            path = admission_location(posted, at_boundary, service == "odoo" and point in ("before-commit", "after-commit"))
         if rollback:
             assert request_ids(LEFT) == before
             assert server_answering(web(LEFT)) == original
@@ -173,18 +180,19 @@ def test_killing_one_process_preserves_the_admission_and_the_single_host_switch(
     )
 
 
-@pytest.mark.parametrize("point", ["before-switch", "after-switch"])
-def test_cancel_and_the_route_rename_agree_while_the_executor_lacks_the_reply(point: str) -> None:
+@pytest.mark.parametrize("point", ["before-switch", "after-switch-reply"])
+def test_cancel_before_switch_or_after_its_reply_agrees_with_the_host_rename(point: str) -> None:
     original = server_answering(web(LEFT))
     build = B if original == SERVERS[A] else A
-    committed = point == "after-switch"
+    committed = point == "after-switch-reply"
     with route_monitor() as monitor, request_loop(partial(server_answering, web(LEFT))) as visitors:
         with armed(point, LEFT):
             path = location(call(f"/lanes/{PRODUCT}/{LEFT}/move?wait=20", {"build": build}))
             reached(point)
             assert renames(monitor, LEFT) == int(committed)
             if not committed:
-                wave = 2 * int(on_control(f"{ODOO_COMPOSE} exec -T odoo nproc")) + 2
+                web_container = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
+                wave = 2 * int(on_control(f"docker exec {web_container} nproc")) + 2
                 with ThreadPoolExecutor(max_workers=wave) as callers:
                     replays = [callers.submit(call, f"/lanes/{PRODUCT}/{LEFT}/move?wait=20", {"build": build}) for _ in range(wave)]
                     assert all(location(reply.result(timeout=10)) == path for reply in replays)

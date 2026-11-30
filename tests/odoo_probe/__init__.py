@@ -1,41 +1,17 @@
-import time
+import os
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from importlib import import_module
-from pathlib import Path
 from typing import Any
 
 from launchplane.record import Asked
 
-HOLDS = Path("/run/launchplane-proof")
+from .holds import consume, pause
+
 admitting = ContextVar("admitting", default="")
 delayed = ContextVar("delayed", default=False)
-
-
-def consume(point: str, target: str) -> bool:
-    armed = HOLDS / point
-    reached = armed.with_suffix(".reached")
-    try:
-        if armed.read_text() != target:
-            return False
-        armed.rename(reached)
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def pause(point: str, target: str) -> bool:
-    if not consume(point, target):
-        return False
-    reached = (HOLDS / point).with_suffix(".reached")
-    deadline = time.monotonic() + 120
-    while reached.exists():
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"The bed watch did not release {point}.")
-        time.sleep(0.03)
-    return True
 
 
 def track_admission(admit: Callable[..., Any]) -> Callable[..., Any]:
@@ -70,7 +46,7 @@ def hold_switch(switch: Callable[..., Any]) -> Callable[..., Any]:
         pause("before-switch", web_address)
         with delayed.set(consume("delay-switch", web_address)):
             answer = switch(proxy, web_address, *args, **kwargs)
-        pause("after-switch", web_address)
+        pause("after-switch-reply", web_address)
         return answer
 
     return held
@@ -99,3 +75,7 @@ def install() -> None:
     proxy.switch = hold_switch(proxy.switch)
     host = import_module("launchplane.container_host").ContainerHost
     host.run_in = delay_delivery(host.run_in)
+    if os.getenv("LAUNCHPLANE_CONTROL_BUILD"):
+        from . import self_release
+
+        self_release.install()

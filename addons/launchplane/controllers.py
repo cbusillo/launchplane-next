@@ -1,6 +1,8 @@
+import os
 from collections.abc import Mapping, MutableMapping
 from datetime import UTC, datetime
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any, Protocol, cast
 
 from odoo import api, http
@@ -31,10 +33,27 @@ def json_response(body: object, status: HTTPStatus = HTTPStatus.OK) -> http.Resp
 
 def authenticate_reader() -> None:
     if current.httprequest.headers.get("Authorization"):
+        # noinspection PyProtectedMember,PyUnresolvedReferences
         current.env["ir.http"]._auth_method_bearer({"bearer_scope": "launchplane"})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
 
 class Launchplane(http.Controller):
+    @http.route("/launchplane/build", type="http", auth="public", methods=["GET"], readonly=True, save_session=False)
+    def serving_build(self) -> http.Response:
+        if not (build := os.environ.get("LAUNCHPLANE_CONTROL_BUILD")):
+            return json_response({"error": "This deployment has no control build binding."}, HTTPStatus.NOT_FOUND)
+        slot = os.environ["LAUNCHPLANE_CONTROL_SLOT"]
+        own = records(current.env, MoveRequest).sudo().search([("generation", "=", slot)], limit=1)
+        if own and own.stands in ("cancelled", "failed", "replaced"):
+            return json_response({"error": "This private control candidate is no longer needed."}, HTTPStatus.GONE)
+        return json_response(
+            {
+                "build": build,
+                "slot": os.environ.get("LAUNCHPLANE_CONTROL_SLOT"),
+                "revision": Path("/opt/project/revision").read_text().strip(),
+            }
+        )
+
     @http.route("/running", type="http", auth="none", methods=["GET"], readonly=True, save_session=False)
     def running(self) -> http.Response:
         try:

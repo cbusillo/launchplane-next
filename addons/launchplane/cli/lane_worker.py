@@ -12,26 +12,32 @@ from odoo.tools import config
 class LaneWorker(Command):
     name = "lane_worker"
 
-    def run(self, args: list[str]) -> None:
+    @staticmethod
+    def run(args: list[str]) -> None:
         config.parse_config(args, setup_logging=True)
         if TYPE_CHECKING:
+            from ..self_move import BedLanes
             from ..store import RequestStore
         else:
+            from odoo.addons.launchplane.self_move import BedLanes
             from odoo.addons.launchplane.store import RequestStore
 
-        from launchplane.act import Lanes
         from launchplane.container_host import ContainerHost
         from launchplane.proxy import TraefikProxy
         from launchplane.record import Gate
         from launchplane.worker import Worker
 
+        # noinspection PyUnnecessaryCast
         [database] = cast(list[str], config["db_name"])
+        # noinspection PyUnnecessaryCast
         registry = cast(Registry, Registry(database))
         host = ContainerHost.from_environment()
         with closing(host.client):
             store = RequestStore(registry, Gate(host))
-            worker = Worker(store, Lanes(host, TraefikProxy(host), store.product), host)
             stopped = Event()
+            lanes = BedLanes(host, TraefikProxy(host), store.product)
+            lanes.stopping = stopped
+            worker = Worker(store, lanes, host)
 
             def stop(_signal: int, _frame: FrameType | None) -> None:
                 stopped.set()

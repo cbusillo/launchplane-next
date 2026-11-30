@@ -1,3 +1,4 @@
+import os
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from odoo.sql_db import connection_info_for  # pyright: ignore[reportUnknownVariableType]
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
+from launchplane.control_release import DIGEST, is_control
 from launchplane.instance import Verdict
 from launchplane.product import Product, ProductError
 from launchplane.record import (
@@ -67,7 +69,7 @@ class RequestStore:
         with self.transaction() as env:
             env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
             keys = records(env, RequestKey)
-            previous = cast(MoveRequest, keys.search([("digest", "=", digest)], limit=1)["request_id"])
+            previous: MoveRequest = keys.search([("digest", "=", digest)], limit=1)["request_id"]
             if previous:
                 answer = as_request(previous)
                 if answer.asked().named() != asked.named():
@@ -77,7 +79,10 @@ class RequestStore:
             if not product:
                 raise ProductError("The product has no description in Launchplane.")
             description = Product.model_validate(product["description"] or {})
-            if description.odoo or isinstance(description.named_build(asked.product, asked.build), Stop):
+            if is_control(asked.product, asked.lane):
+                if not os.getenv("LAUNCHPLANE_CONTROL_BUILD") or not DIGEST.fullmatch(asked.build or ""):
+                    raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
+            elif description.odoo or isinstance(description.named_build(asked.product, asked.build), Stop):
                 raise ProductError("This website move requires a website that takes a literal build.")
             env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{asked.product}/{asked.lane}"])  # pyright: ignore[reportUnknownMemberType]
             model = records(env, MoveRequest)
@@ -136,6 +141,7 @@ class RequestStore:
             return [as_request(lane[0]) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
 
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
+        # noinspection PyUnnecessaryCast
         parameters = cast(dict[str, str], connection_info_for(self.registry.db_name)[1])
         return lane_turn(make_dsn(**parameters), self.gate, product, lane)
 
@@ -146,12 +152,13 @@ class RequestStore:
             if row.stands not in ("working", "waiting"):
                 return None
             again = row.stands == "working"
-            cast(AttemptRecord, row["attempt_ids"]).filtered(lambda a: not a.ended).write(
+            history: AttemptRecord = row["attempt_ids"]
+            history.filtered(lambda a: not a.ended).write(
                 {"ended": "interrupted", "ended_at": datetime.now(UTC).replace(tzinfo=None)}
             )
             row.stands = "working"
             attempt = records(env, AttemptRecord).create({"request_id": request})
-            return Taken(cast(int, attempt.id), again)
+            return Taken(attempt["id"], again)
 
     @contextmanager
     def open_attempt(self, attempt: int) -> Generator[AttemptRecord]:
@@ -183,7 +190,7 @@ class RequestStore:
                     "action": self.gate.clean(action.model_dump(mode="json")),
                 }
             )
-            return cast(int, event.id)
+            return event["id"]
 
     def complete(self, attempt: int, line: int, outcome: Reply, error: str | None = None) -> None:
         with self.open_attempt(attempt) as row:
@@ -201,7 +208,7 @@ class RequestStore:
         self, attempt: int, stands: Stands, answer: dict[str, Any] | None, error: str | None, *, decided: Verdict | None = None
     ) -> bool:
         with self.open_attempt(attempt) as row:
-            request = cast(MoveRequest, row["request_id"])
+            request: MoveRequest = row["request_id"]
             if request.work == "moving" and request.cancel_asked_at and decided not in (Verdict.COMMITTED, Verdict.ABANDONED):
                 return False
             now = datetime.now(UTC).replace(tzinfo=None)

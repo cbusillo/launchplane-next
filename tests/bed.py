@@ -108,6 +108,9 @@ def launchplane_answers() -> bool:
 
 
 def odoo_pid(service: str) -> int:
+    name = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER" if service == "odoo" else "LAUNCHPLANE_WORKER_CONTAINER")
+    if name:
+        return int(on_control(f'docker inspect --format "{{{{.State.Pid}}}}" {shlex.quote(name)}').strip())
     return int(on_control(f'{ODOO_COMPOSE} ps -aq {service} | xargs docker inspect --format "{{{{.State.Pid}}}}"').strip())
 
 

@@ -1,6 +1,6 @@
 name: launchplane-odoo
 x-odoo: &odoo
-  image: launchplane-odoo-odoo
+  image: ${LAUNCHPLANE_ODOO_IMAGE:-launchplane-odoo-odoo}
   restart: unless-stopped
   depends_on:
     db:

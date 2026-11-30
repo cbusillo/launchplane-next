@@ -16,6 +16,7 @@ def values(row: models.BaseModel, names: Sequence[str]) -> dict[str, Any]:
 
 
 def records[T: models.BaseModel](env: api.Environment, model: type[T]) -> T:
+    # noinspection PyProtectedMember,PyUnnecessaryCast
     return cast(T, env[model._name])  # pyright: ignore[reportPrivateUsage]
 
 
@@ -123,10 +124,12 @@ def as_request(row: MoveRequest) -> Request:
 def with_history(row: MoveRequest) -> Kept:
     attempts: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
-    for number, attempt in enumerate(cast(AttemptRecord, row["attempt_ids"]), 1):
+    history: AttemptRecord = row["attempt_ids"]
+    for number, attempt in enumerate(history, 1):
         data = values(attempt, ("id", "create_date", "ended_at", "ended"))
         attempts.append(data | {"number": number, "began_at": data["create_date"]})
-        for event in cast(EventRecord, attempt["event_ids"]):
+        lines: EventRecord = attempt["event_ids"]
+        for event in lines:
             data = values(event, ("id", "create_date", "did", "error", "action", "outcome"))
             events.append(data | {"at": data["create_date"], "attempt": number})
     return Kept.model_validate(

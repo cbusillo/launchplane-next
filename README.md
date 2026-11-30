@@ -27,6 +27,27 @@ The Odoo web process admits a move for a registered website. A separate worker f
 
 If control PostgreSQL stops, `/running` can still read the bed’s scratch host. It shows the record warning and leaves the lane’s work unknown. If PostgreSQL hangs during Odoo dispatch, Launchplane is down. The service has no outside inventory reader.
 
+## Release the control site on bed 3
+
+The installed control site accepts an administrator’s `POST /lanes/launchplane/testing/move` with `{"build":"sha256:<image ID>"}` and returns 202 with the request location. The normal release path is this API call, including a return to an earlier compatible image. `GET /launchplane/build` identifies the web image actually answering. A successful request ends only after the selected web serves through the proxy and the executor from the selected slot has taken over.
+
+The worker backs up its own Odoo database and filestore. The control host opens the backup in an isolated PostgreSQL instance, checks the candidate’s installed modules and attachments, and rehearses the addon update there. The candidate’s own executor must also take up work on the private restore and report the unavailable product host. Only its isolated database socket is supplied for that check. A compatible candidate serves against the original database and filestore, so records committed after the backup survive the switch. A candidate that requires a module or schema migration is refused on this path. The host gate’s atomic route rename selects the new web. The deployment stops the old executor before starting the new one, then retires the previous web.
+
+The deployment account stages eligible artifacts locally on this bed. The tag `launchplane-approved:<64 hex digits>` must resolve to that exact immutable image ID. The deployment host asks Odoo which control release is working before it prepares that image. Both application roles keep their existing scratch connection. The control host’s Docker socket stays on the host. The release answer identifies the backup. Its sealed Odoo archive and restore result live under `deploy/odoo/self-state/sealed` and `deploy/odoo/self-state/results` on control.
+
+For initial enrollment, use a release-capable web and executor image, register the `launchplane` product, and stage the initial image. From the installed `deploy/odoo` directory, run the following as the deployment account. The initial bootstrap keeps the existing database, filestore and address. Repeating it honors the existing gate.
+
+```sh
+export PYTHONPATH=/opt/launchplane-odoo/src
+python3 self/host.py --bootstrap "$INITIAL_IMAGE_ID" \
+  --uid "$(docker compose exec -T odoo id -u)" --gid "$(docker compose exec -T odoo id -g)"
+install -m 0644 self/launchplane-control-host.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now launchplane-control-host
+```
+
+On an enrolled host, `launchplane-control-host.service` supervises the selected deployment across restarts. `PYTHONPATH=/opt/launchplane-odoo/src python3 self/host.py --active` reads the selected container name from the gate. The independent Compose installation is the operator’s emergency recovery path. Emergency takeover requires stopping the gate supervisor and its application roles first. Restoring a backup over a live database requires the Director’s decision.
+
 ## Words
 
 - **Director:** Chris. Decides design, and holds admin.
