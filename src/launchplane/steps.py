@@ -130,6 +130,7 @@ class CreateDataSetVolume:
     files: bool = False
     copy_of: str | None = None
     generation: str | None = None
+    release_copy: bool = False
 
     @property
     def volume(self) -> str:

@@ -1,10 +1,14 @@
+from unittest.mock import Mock
+
 import pytest
+from docker.errors import APIError
 
 from launchplane import zfs_clone
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane.container_host import ContainerHost
+from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused
 from launchplane.instance import DataSet
 from launchplane.steps import CloneDataSet
-from launchplane.storage import DATA, Storage
+from launchplane.storage import DATA, HELPER_IMAGE, Storage
 from launchplane.zfs_clone import BIRTH, OWNER
 from tests.pretend_host import GENERATION
 
@@ -91,3 +95,23 @@ def test_a_promoted_clone_requires_its_birth_snapshot_to_belong_to_the_same_oper
     assert storage.ready(storage.inventory(), found)
     snapshot[-1] = "-"
     assert not storage.ready(storage.inventory(), found)
+
+
+def test_a_source_database_waits_if_its_old_snapshot_cannot_be_stopped_and_leaves_other_helpers_alone() -> None:
+    storage = Storage("pool/guest", Scratch().run)
+
+    def helper(data_set: str) -> Mock:
+        command = ["python3", "-c", "helper", "clone-data", storage.root, storage.name(data_set)]
+        return Mock(attrs={"Config": {"Image": HELPER_IMAGE, "Cmd": command}})
+
+    other, pending = helper("other"), helper("source")
+    pending.remove.side_effect = APIError("storage helper removal is still pending")
+    client = Mock()
+    client.containers.list.return_value = [other, pending]
+    host = ContainerHost(client, "scratch")
+    host.storage = storage
+    database = Mock(labels={DATA_SET_LABEL: "source"})
+    with pytest.raises(ContainerHostError, match="Could not confirm"):
+        host.start_set_up(database)
+    other.remove.assert_not_called()
+    database.start.assert_not_called()

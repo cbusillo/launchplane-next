@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock
 
@@ -18,6 +17,7 @@ from launchplane.plan import lane_data_set
 from launchplane.record import Kept, Record, Stands
 from launchplane.steps import CloneDataSet, FreshNames, Outcome, Stop, Update
 from launchplane.telling import Witness
+from launchplane.updating import why_kept
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
 from tests.odoo_product import BUILD_A, BUILD_B, MOVE_B, TK, TK_UPDATING
@@ -577,19 +577,23 @@ def copy_generation(number: int) -> str:
     return f"01900000-0000-7000-8000-0000000000{number:02}"
 
 
-# One serving lane of TK with three whole copies of its data, each asked for by itself, and the release that comes next.
 def released_with_three_old_copies(record: Record) -> tuple[Kept, Lanes, PretendProxy, list[str]]:
-    def copy_three_times(of: PretendProxy) -> None:
-        fresh = FreshNames("site-testing-old", "old")
-        asking = Lanes(
-            of.host, of, lambda _product: TK_UPDATING, lambda _target: replace(fresh, data_set=f"old-{len(of.host.data_sets)}")
-        )
-        for number in range(3):
-            generation = copy_generation(number)
-            assert asking.copy("site", "testing", generation, Witness(generation=generation, attempt=1)).error is None
+    names = ["old-1", "old-2", "old-3"]
 
-    kept, lanes, proxy = worked(record, copy_three_times)
-    return kept, lanes, proxy, ["old-1", "old-2", "old-3"]
+    def earlier_releases(proxy: PretendProxy) -> None:
+        for number, name in enumerate(names):
+            proxy.host.data_sets[name] = copy_of_d1(
+                data_set=name,
+                copy_of="data-1",
+                generation=copy_generation(number),
+                release_copy=True,
+                volumes=(f"volume-{name}",),
+                files=(f"files-{name}",),
+                storage_ready=True,
+            )
+
+    kept, lanes, serving_proxy = worked(record, earlier_releases)
+    return kept, lanes, serving_proxy, names
 
 
 def deleted(kept: Kept) -> list[tuple[str, str | None]]:
@@ -610,11 +614,13 @@ def test_a_release_that_switched_leaves_what_the_lane_serves_from_and_what_it_re
     }
 
 
-def test_until_a_release_switches_the_card_says_of_an_old_copy_that_the_next_one_deletes_it() -> None:
-    lanes, _, _ = serving()
+def test_the_card_identifies_standalone_copies_that_require_named_retirement() -> None:
+    lanes, proxy, _ = serving()
     lanes.copy("site", "testing", GENERATION, first())
-    notes = [row.note for card in cards(lanes.read_status()) for row in card.rows if row.name == "Data set"]
-    assert notes == ["An old copy: the next release that switches deletes it.", "database-data-1 Kept: the lane serves from it."]
+    status = lanes.read_status()
+    clone = copy_on(proxy)
+    reason = why_kept(status.reading.lane("site", "testing"), clone)
+    assert reason and data_set_rows(status)[clone.data_set] == reason
 
 
 def test_a_release_that_fails_deletes_nothing_and_the_copy_it_made_is_kept_until_one_switches(record: Record) -> None:

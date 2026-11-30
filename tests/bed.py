@@ -96,7 +96,12 @@ def wait_for(condition: Callable[[], bool], seconds: float) -> None:
         time.sleep(0.1)
 
 
-ODOO_COMPOSE = "cd /opt/launchplane-odoo/deploy/odoo && docker compose"
+def odoo_directory() -> str:
+    return os.environ.get("LAUNCHPLANE_ODOO_DEPLOY", "/opt/launchplane-odoo/deploy/odoo")
+
+
+def odoo_compose() -> str:
+    return f"cd {shlex.quote(odoo_directory())} && docker compose"
 
 
 def describe_bed_product(product: str, description: dict[str, Any]) -> None:
@@ -115,7 +120,7 @@ elif (product.description or {{}}) != {description!r}:
 env.cr.commit()
 """
     shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --log-level=error"
-    on_control(f"{ODOO_COMPOSE} exec -T odoo sh -ec {shlex.quote(shell)}", given=code)
+    on_control(f"{odoo_compose()} exec -T odoo sh -ec {shlex.quote(shell)}", given=code)
 
 
 def launchplane_answers() -> bool:
@@ -131,7 +136,7 @@ def odoo_pid(service: str) -> int:
     name = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER" if service == "odoo" else "LAUNCHPLANE_WORKER_CONTAINER")
     if name:
         return int(on_control(f'docker inspect --format "{{{{.State.Pid}}}}" {shlex.quote(name)}').strip())
-    return int(on_control(f'{ODOO_COMPOSE} ps -aq {service} | xargs docker inspect --format "{{{{.State.Pid}}}}"').strip())
+    return int(on_control(f'{odoo_compose()} ps -aq {service} | xargs docker inspect --format "{{{{.State.Pid}}}}"').strip())
 
 
 def crash_odoo_service(service: Literal["odoo", "worker"]) -> None:

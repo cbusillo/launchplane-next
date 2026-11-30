@@ -16,7 +16,6 @@ import pytest
 
 from launchplane.secret_boundary import SECRET_REMOVED
 from tests.bed import (
-    ODOO_COMPOSE,
     SCRATCH_ADDRESS,
     SCRATCH_PORT,
     UnexpectedAnswer,
@@ -25,6 +24,7 @@ from tests.bed import (
     crash_odoo_service,
     move_lane,
     needs_test_bed,
+    odoo_compose,
     on_control,
     on_scratch,
     on_scratch_with_bytes,
@@ -200,7 +200,7 @@ def beats(database_container: str) -> list[str]:
 
 def shown_by_launchplane() -> str:
     logs = (
-        f"{ODOO_COMPOSE} logs --since 1h --no-color worker odoo"
+        f"{odoo_compose()} logs --since 1h --no-color worker odoo"
         if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")
         else "journalctl --unit launchplane --no-pager --since '-1 hour'"
     )
@@ -299,7 +299,7 @@ def test_a_good_release_is_shown_as_a_release_under_way_and_never_as_something_w
 
 def test_a_release_that_failed_halfway_shows_at_once_as_left_unfinished_not_as_under_way(lane_on_a: LaneView) -> None:
     with held_move(BUILD_B, "before-switch") as number:
-        on_control(f"{ODOO_COMPOSE} stop -t 0 worker")
+        on_control(f"{odoo_compose()} stop -t 0 worker")
         try:
             odoo_shell(f"""from odoo import fields
 row = env["launchplane.request"].browse({number:d})
@@ -310,7 +310,7 @@ row.write({{"stands": "failed", "ended_at": now, "error": "The bed interrupted t
 env.cr.commit()
 """)
         finally:
-            on_control(f"{ODOO_COMPOSE} start worker")
+            on_control(f"{odoo_compose()} start worker")
     left = json.loads(verdict_now())
     assert (left["moving"], left["release"], left["wrong"]) == (False, [], [])
     assert any("runs beside the active one" in state for state in left["unfinished"])

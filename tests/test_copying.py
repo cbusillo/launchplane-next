@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -226,7 +227,7 @@ def test_an_unlabelled_writer_on_either_volume_or_its_backing_directory_refuses_
         return [writer]
 
     api = SimpleNamespace(containers=running, volumes=lambda: {"Volumes": [alias | {"Labels": None}]})
-    host = ContainerHost(as_docker_client(SimpleNamespace(api=api)), "test")
+    host = ContainerHost(as_docker_client(SimpleNamespace(api=api, containers=SimpleNamespace(list=Mock(return_value=[])))), "test")
     host.storage = Storage("pool/guest", lambda *_: "")
     copy = CloneDataSet("shop", "testing", "d1", "d2", GENERATION, ("database", "files"))
     with pytest.raises(ContainerHostRefused, match="other-writer holds a mount"):

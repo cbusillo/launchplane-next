@@ -7,6 +7,7 @@ from importlib import import_module
 from typing import Any
 
 from launchplane import worker
+from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import BACK_SOON
 from launchplane.record import Asked
 from launchplane.steps import Action, EditRoute
@@ -90,6 +91,42 @@ def hold_step(take: Callable[..., Any]) -> Callable[..., Any]:
     return held
 
 
+SNAPSHOT_HELD = "Waiting immediately before zfs snapshot"
+SNAPSHOT_GATE = "/run/launchplane-snapshot-proof"
+PAUSE_SNAPSHOT = f"""\
+import os, sys, time
+def stop_before_snapshot(event, args):
+    if event == "subprocess.Popen" and list(args[1][:2]) == ["zfs", "snapshot"]:
+        print({SNAPSHOT_HELD!r}, flush=True)
+        while not os.path.exists("{SNAPSHOT_GATE}/release"):
+            time.sleep(0.05)
+sys.addaudithook(stop_before_snapshot)
+"""
+
+
+def hold_snapshot(create: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(create)
+    def held(collection: Any, image: object, command: Any = None, **kwargs: Any) -> Any:  # noqa: ANN401
+        if isinstance(command, list) and command[3:4] == ["clone-data"] and consume("inside-snapshot", working.get()):
+            kwargs["labels"] = (kwargs.get("labels") or {}) | {"launchplane.test-snapshot": working.get()}
+            kwargs["tmpfs"] = {SNAPSHOT_GATE: "size=4k,mode=0700"}
+            command = [*command[:2], PAUSE_SNAPSHOT + command[2], *command[3:]]
+        return create(collection, image, command, **kwargs)
+
+    return held
+
+
+def lose_inventory(inventory: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(inventory)
+    def read(storage: Any) -> Any:  # noqa: ANN401
+        if consume("lose-inventory", working.get()):
+            raise ContainerHostError("The bed lost the storage inventory reply.")
+        pause("reread-inventory", working.get())
+        return inventory(storage)
+
+    return read
+
+
 def install() -> None:
     store = import_module("odoo.addons.launchplane.store").RequestStore
     proxy = import_module("launchplane.proxy").TraefikProxy
@@ -98,6 +135,10 @@ def install() -> None:
     proxy.switch = hold_switch(proxy.switch)
     host = import_module("launchplane.container_host").ContainerHost
     host.run_in = delay_delivery(host.run_in)
+    containers = import_module("docker.models.containers").ContainerCollection
+    containers.create = hold_snapshot(containers.create)
+    storage = import_module("launchplane.storage").Storage
+    storage.inventory = lose_inventory(storage.inventory)
     worker.carried_out = track_lane(worker.carried_out, working)
     lanes = import_module("launchplane.act").Lanes
     lanes.take = hold_step(lanes.take)

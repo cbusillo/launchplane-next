@@ -1,4 +1,5 @@
 import os
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from alembic import command
 from alembic.config import Config
 
 from launchplane.record import Gate, PostgresRecord, Record
+from tests.bed_data import STORAGE_ROOT, storage_control
 from tests.given_secrets import GivenSecrets
 from tests.pretend_record import PretendRecord
 
@@ -53,3 +55,18 @@ def record(request: pytest.FixtureRequest, secrets: GivenSecrets) -> Record:
 @pytest.fixture(autouse=True)
 def taken_up_again_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("launchplane.worker.SECONDS_BEFORE_TAKING_UP_AGAIN", 0)
+
+
+@pytest.fixture(scope="session")
+def installed_storage_control() -> None:
+    if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        subprocess.run([Path(__file__).with_name("install-storage-control"), str(STORAGE_ROOT)], check=True)  # noqa: S603
+
+
+@pytest.fixture(scope="module")
+def storage_worker(installed_storage_control: None) -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+            patch.setenv("LAUNCHPLANE_ODOO_DEPLOY", str(STORAGE_ROOT / "deploy/odoo"))
+        with storage_control():
+            yield

@@ -36,6 +36,7 @@ DATA_SET_LABEL = "launchplane.data-set"
 INSTANCE_LABEL = "launchplane.instance"
 GENERATION_LABEL = "launchplane.generation"
 COPY_OF_LABEL = "launchplane.copy-of"
+RELEASE_COPY_LABEL = "launchplane.release-copy"
 GATEWAY_MODE_OPTION = "com.docker.network.bridge.gateway_mode_ipv4"
 QUIET_GATEWAY_MODE = "isolated"
 MOST_READS = 3
@@ -352,6 +353,13 @@ def data_sets_from(
     stamped = [(key, volume) for key, volume in keyed if GENERATION_LABEL in volume.labels]
     made_by = {key: generation_in(volume.labels, f"the volume {volume.name}") for key, volume in stamped} | made_by
     copy_of = {key: volume.labels[COPY_OF_LABEL] for key, volume in keyed if COPY_OF_LABEL in volume.labels}
+    unmarked = {
+        key
+        for key, volume in keyed
+        if not volume.labels.get(RELEASE_COPY_LABEL)
+        or volume.labels[RELEASE_COPY_LABEL] != made_by.get(key)
+        or volume.labels.get(GENERATION_LABEL) != made_by.get(key)
+    }
     aside = {key: volume.name for key, volume in keyed if volume.labels.get(PART_LABEL) == "set-aside"}
     parts = [(key, part.labels or {}) for key, part in (*marked, *keyed) if key[2].startswith("first-")]
     first = {key: labels[GENERATION_LABEL] for key, labels in parts if GENERATION_LABEL in labels}
@@ -376,6 +384,7 @@ def data_sets_from(
             set_aside=aside.get(key),
             files=tuple(sorted(by_files.get(key, []))),
             copy_of=copy_of.get(key),
+            release_copy=key in copy_of and key not in unmarked,
         )
         for key in sorted(by_network.keys() | by_volume.keys() | by_files.keys() | by_database.keys() | aside.keys(), key=str)
     ]

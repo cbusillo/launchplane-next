@@ -19,7 +19,9 @@ class StorageWatch:
     def bind_volumes(self, pair: DataSet) -> None:
         assert isinstance(pair.generation, str)
         for files in (False, True):
-            self.host.create_data_set_volume(pair.product, "testing", pair.data_set, files, pair.copy_of, pair.generation)
+            self.host.create_data_set_volume(
+                pair.product, "testing", pair.data_set, files, pair.copy_of, pair.generation, release_copy=True
+            )
 
     def expose_ancestors(self) -> None:
         self.bind_volumes(self.ancestor)
@@ -82,7 +84,8 @@ class StorageWatch:
 
 def watch(product: str, generations: list[str]) -> StorageWatch:
     pairs: list[DataSet] = []
-    for number, generation in enumerate([None, *generations]):
+    births: list[str | None] = [None, *generations]
+    for number, generation in enumerate(births):
         pairs.append(
             DataSet(
                 product=product,

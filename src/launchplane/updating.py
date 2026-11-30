@@ -98,10 +98,10 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
         steps.CreateDatabase | steps.StartDatabase | steps.Update | steps.StartInstance | steps.Switch,
     ):
         verified = of.inspect(copy)
+        if verified.storage_error:
+            return Wait(verified.storage_error)
         if not of.has_expected_volumes(verified) or not verified.is_whole_copy:
-            return GiveUp(
-                verified.storage_error or f"The clone {copy.data_set} is not mounted with its expected origin and volumes."
-            )
+            return GiveUp(f"The clone {copy.data_set} is not mounted with its expected origin and volumes.")
     return GiveUp(step.reason) if type(step) is Stop else step
 
 
@@ -124,6 +124,8 @@ def why_kept(lane: LaneReading, found: DataSet) -> str | None:
         return "Kept: it is no copy, and a release deletes only copies."
     if any(each.data_set == found.data_set for each in (*lane.instances, *lane.background_services)):
         return "Kept: a part of the lane runs against it."
+    if not found.release_copy:
+        return "Kept: retire this copy by name to delete it."
     return None
 
 
@@ -167,4 +169,4 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
     receiving = move.instance(route.written)
     if receiving is None or receiving.build == move.target.build:
         return plan.decide_move(move, cancel)
-    return plan.in_service(move) or copying.begin_step(of)
+    return plan.in_service(move) or copying.begin_step(of, release_copy=True)

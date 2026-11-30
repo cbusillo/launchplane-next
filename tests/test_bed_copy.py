@@ -1,7 +1,9 @@
 import hashlib
 import shlex
+import time
 from collections.abc import Iterator
-from pathlib import PurePosixPath
+from contextlib import ExitStack
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 import pytest
@@ -23,16 +25,15 @@ from tests.bed_odoo import (
     WRITTEN,
     SignedIn,
     copies_of,
-    pull_builds,
     read_copy,
     read_lane,
     seed,
 )
+from tests.odoo_probe import SNAPSHOT_GATE, SNAPSHOT_HELD
 from tests.odoo_product import TK
-from tests.recorded_git_host import RUN, build_of
-from tests.test_bed_odoo_executor import armed_for_address, reached
+from tests.test_bed_odoo_executor import armed_for_address, point_reached, reached
 
-pytestmark = needs_test_bed
+pytestmark = [needs_test_bed, pytest.mark.usefixtures("storage_worker")]
 
 PRODUCT, LANE = f"test-copy-{uuid4().hex[:10]}", "testing"
 WEB_ADDRESS = f"{LANE}.{PRODUCT}.test"
@@ -42,7 +43,7 @@ BACK_SOON = "503"
 
 
 def site_status() -> str:
-    asked = f"curl --silent --output /dev/null --write-out '%{{http_code}}' --max-time 20 --header 'Host: {WEB_ADDRESS}' http://127.0.0.1/"
+    asked = f"curl --silent --output /dev/null --write-out '%{{http_code}}' --max-time 20 --header 'Host: {WEB_ADDRESS}' http://127.0.0.1/web/login"
     return on_scratch(asked).strip()
 
 
@@ -101,16 +102,20 @@ printf %s changed > "/files/filestore/app/$stored"
     )
 
 
-# One seeded lane of TK, serving, with the invented lead and its attachment written through Odoo at its web address.
 @pytest.fixture(scope="module")
 def lane() -> Iterator[None]:
-    pull_builds()
-    describe_bed_product(PRODUCT, TK.model_dump(mode="json"))
-    prepare = f"""target = LaneBuild(product=name, lane=lane, build={build_of(RUN)!r}, published=True)
+    dockerfile = Path(__file__).resolve().parents[1] / "deploy/odoo/Dockerfile"
+    build = next(line.split()[1] for line in dockerfile.read_text().splitlines() if line.startswith("FROM "))
+    on_scratch(f"docker image inspect {build} >/dev/null 2>&1 || docker pull -q {build}")
+    description = TK.model_dump(mode="json")
+    description["odoo"]["modules"] = ["crm"]
+    description["odoo"]["addons_path"] = ["/odoo/addons", "/odoo/odoo/addons"]
+    describe_bed_product(PRODUCT, description)
+    prepare = f"""target = LaneBuild(product=name, lane=lane, build={build!r}, published=True)
 print(lanes.move(target, generation, 1, witness).outcome.value)"""
     try:
         assert on_fixture_lane(PRODUCT, LANE, prepare).strip().endswith("check failed")
-        seed(PRODUCT, LANE)
+        seed(PRODUCT, LANE, ["crm"], build=build)
         assert on_fixture_lane(PRODUCT, LANE, prepare).strip().endswith("switched")
         SignedIn(PRODUCT, LANE).make_lead()
         yield
@@ -199,3 +204,66 @@ def test_an_unlabelled_writer_on_the_filestore_refuses_the_whole_copy_and_the_or
         assert read_lane(PRODUCT, LANE) == serving
     finally:
         on_scratch(f"docker rm -f {writer}")
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["retry", "cancel"])
+def test_killing_the_worker_inside_the_snapshot_cannot_reopen_the_database_under_the_old_helper(lane: None, cancel: bool) -> None:
+    databases = f"docker ps -q --filter label=launchplane.product={PRODUCT} --filter label=launchplane.part=database"
+    [database] = on_scratch(databases).split()
+    helpers = f"docker ps -q --filter label=launchplane.test-snapshot={WEB_ADDRESS}"
+    with armed_for_address("inside-snapshot", WEB_ADDRESS):
+        status, asked = ask(COPY, {})
+        assert status == 202, asked
+        reached("inside-snapshot")
+        wait_for(lambda: bool(on_scratch(helpers).strip()), seconds=10)
+        [helper] = on_scratch(helpers).split()
+        try:
+            wait_for(lambda: SNAPSHOT_HELD in on_scratch(f"docker logs {helper}"), seconds=10)
+            assert on_scratch(f"docker inspect -f '{{{{.State.Running}}}}' {database}").strip() == "false"
+            if cancel:
+                assert ask(f"/requests/{asked['id']}/cancel", {})[0] == 202
+            crash_odoo_service("worker")
+            release_at = time.monotonic() + 45
+
+            def safe_to_release() -> bool:
+                running = database in on_scratch(databases).split()
+                if not on_scratch(helpers).strip():
+                    return True
+                assert not running, "The database reopened while the old helper could still snapshot."
+                return time.monotonic() >= release_at
+
+            wait_for(safe_to_release, seconds=60)
+            if on_scratch(helpers).strip():
+                on_scratch(f"docker exec {helper} touch {SNAPSHOT_GATE}/release")
+            ended = request_ended(asked["id"])
+        finally:
+            if on_scratch(helpers).strip():
+                on_scratch(f"docker rm -f {helper}")
+            request_ended(asked["id"])
+    assert site_status() == "200"
+    if cancel:
+        assert ended["stands"] == "cancelled", ended
+    else:
+        assert (ended["stands"], ended["answer"]["outcome"]) == ("done", "copied"), ended
+
+
+def test_losing_the_final_inventory_reply_rechecks_the_existing_clone(lane: None) -> None:
+    with ExitStack() as holds:
+        with armed_for_address("after-resume", WEB_ADDRESS):
+            status, asked = ask(COPY, {})
+            assert status == 202, asked
+            reached("after-resume")
+            wait_for(lambda: site_status() == "200", seconds=30)
+            [mounted] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
+            assert mounted["storage_ready"]
+            holds.enter_context(armed_for_address("lose-inventory", WEB_ADDRESS))
+            holds.enter_context(armed_for_address("reread-inventory", WEB_ADDRESS))
+        reached("lose-inventory")
+        detail = f"/requests/{asked['id']}"
+        wait_for(lambda: point_reached("reread-inventory") or ask(detail)[1]["stands"] != "working", seconds=60)
+        pending = ask(detail)[1]
+        assert pending["stands"] == "working", (pending["stands"], pending["answer"])
+        assert point_reached("reread-inventory")
+    ended = request_ended(asked["id"])
+    [clone] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
+    assert (ended["stands"], ended["answer"]["outcome"], ended["answer"]["copied_to"]) == ("done", "copied", clone["data_set"])
