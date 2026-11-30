@@ -1,8 +1,8 @@
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
+from time import monotonic
 from typing import Any, Protocol
 
 from launchplane import copying, maintenance, plan, steps, updating
@@ -58,6 +58,7 @@ from launchplane.telling import NOBODY, OF_A_PART, TO_PUT_BACK, Said, Witness, n
 
 MOST_STEPS = 50
 LOG_TAIL_LINES = 20
+INVENTORY_SECONDS = 15
 type Lane = tuple[str, str]
 
 
@@ -119,6 +120,7 @@ class Proxy(Protocol):
         self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False
     ) -> None: ...
     def why_web_address_fails(self, web_address: str) -> str | None: ...
+    def check_web_addresses(self, addresses: Sequence[str], deadline: float) -> dict[str, str | None]: ...
 
 
 type ProductReader = Callable[[str], Product]
@@ -334,17 +336,18 @@ class Lanes:
 
     # The containers are read before the proxy, so what is secret on the host is known before anything can be said of it.
     @observing()
-    def read(self, scope: Scope) -> Reading:
+    def read(self, scope: Scope, deadline: float | None = None) -> Reading:
+        if deadline is None:
+            deadline = monotonic() + INVENTORY_SECONDS
         read_at = datetime.now(UTC)
         if scope.lane and not scope.storage:
             on_host = self.host.read_for_move(scope.lane)
         else:
             on_host = self.host.read(scope.lane) if scope.parts else None
         proxy = self.proxy.read()
-        return Reading(read_at, proxy, on_host, self.web_address_failures(proxy, scope) if scope.web_addresses else {})
+        return Reading(read_at, proxy, on_host, self.web_address_failures(proxy, scope, deadline) if scope.web_addresses else {})
 
-    # Asked at once, so ones that hang cost one limit and not one each. One the proxy sends to no product is not asked.
-    def web_address_failures(self, proxy: ProxySeen, scope: Scope) -> dict[str, str | None]:
+    def web_address_failures(self, proxy: ProxySeen, scope: Scope, deadline: float) -> dict[str, str | None]:
         only = None if scope.lane is None else web_address_of(*scope.lane)
         to_a_product = sorted(
             web_address
@@ -353,8 +356,9 @@ class Lanes:
         )
         if not (proxy.runs and to_a_product):
             return {}
-        with ThreadPoolExecutor(max_workers=len(to_a_product)) as pool:
-            return dict(zip(to_a_product, pool.map(self.proxy.why_web_address_fails, to_a_product), strict=True))
+        if only is not None:
+            return {only: self.proxy.why_web_address_fails(only)}
+        return self.proxy.check_web_addresses(to_a_product, deadline)
 
     def description_of(self, product: str) -> Product | ProductError:
         try:
@@ -373,10 +377,12 @@ class Lanes:
         except RecordError as error:
             return [], str(error)
 
-    def read_status(self, only: Lane | None = None) -> Status:
+    def read_status(self, only: Lane | None = None, *, deadline: float | None = None) -> Status:
         # A request taken up or ended while the host is read is at work on what was read.
+        if deadline is None:
+            deadline = monotonic() + INVENTORY_SECONDS
         before, unread_before = self.kept_or_why_not(self.read_unfinished)
-        reading = self.read(EVERY_LANE if only is None else Scope(lane=only, web_addresses=True))
+        reading = self.read(EVERY_LANE if only is None else Scope(lane=only, web_addresses=True), deadline)
         requests, unread_after = self.kept_or_why_not(self.read_unfinished, unread_before)
         cancels, record_error = self.kept_or_why_not(self.read_ended, unread_after)
         # A request that ended between the two readings is shown once, as ended.

@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import os
@@ -6,13 +7,17 @@ import tarfile
 import tempfile
 import threading
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 import pytest
+from aiodocker.containers import DockerContainer
+from docker import DockerClient
 
-from launchplane.container_host import ContainerHost, FileRead, HelperContainer
-from launchplane.docker_answers import CommandResult
+from launchplane import container_host
+from launchplane.container_host import DOCKER_API_VERSION, ContainerHost, FileRead, HelperContainer
+from launchplane.docker_answers import CommandResult, ContainerHostError
 from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateError
 from launchplane.instance import BACK_SOON, Conflicting, LaneRoute, LoadedRoute, RouteStatus, Unread, Verdict, WrittenRoute
 from launchplane.proxy import (
@@ -35,6 +40,31 @@ OTHER = "production.site.test"
 WRITTEN_AT = datetime(2026, 11, 16, 14, 2, tzinfo=UTC)
 INTERNAL_ROUTERS = {"api@internal": {"rule": "PathPrefix(`/api`)", "service": "api@internal", "status": "enabled"}}
 INTERNAL_SERVICES = {"api@internal": {"status": "enabled"}}
+
+
+def test_a_host_full_of_slow_web_addresses_stops_at_one_deadline_with_no_checks_left_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: set[str] = set()
+    stopped: set[str] = set()
+
+    async def held(_proxy: DockerContainer, command: list[str]) -> CommandResult:
+        [address] = command
+        started.add(address)
+        try:
+            await asyncio.Future[None]()
+        finally:
+            stopped.add(address)
+        return CommandResult(0, "")
+
+    monkeypatch.setattr(container_host, "run_check", held)
+    commands = {str(number): [str(number)] for number in range(40)}
+    with closing(DockerClient(base_url="tcp://127.0.0.1:2376", version=DOCKER_API_VERSION)) as client:
+        host = ContainerHost(client, "scratch")
+        with pytest.raises(ContainerHostError, match="inventory deadline"):
+            asyncio.run(host.check_addresses(PROXY_NAME, commands, time.monotonic() + 0.2))
+    assert 0 < len(started) < len(commands)
+    assert stopped == started
 
 
 def loaded_from(files: dict[PurePosixPath, str]) -> str:
@@ -97,6 +127,13 @@ class ProxyHost:
             kept = (each for each in Path(folder).rglob("*") if each.is_file())
             self.files = {VOLUME_FOLDER / each.relative_to(folder): each.read_text() for each in kept}
         return CommandResult(exit_code=ran.returncode, output=(ran.stdout or ran.stderr).strip())
+
+    # noinspection PyUnusedParameter
+    async def check_addresses(self, container: str, commands: dict[str, list[str]], deadline: float) -> dict[str, str | None]:
+        return {
+            address: None if (result := self.run_in(container, command)).succeeded else result.output
+            for address, command in commands.items()
+        }
 
     def read_folder(self, container: str, folder: PurePosixPath) -> dict[str, FileRead]:
         assert container == PROXY_NAME

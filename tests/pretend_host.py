@@ -627,6 +627,10 @@ class PretendProxy:
         self.asked.append(web_address)
         return self.not_answering.get(web_address)
 
+    # noinspection PyUnusedParameter
+    def check_web_addresses(self, addresses: Sequence[str], deadline: float) -> dict[str, str | None]:
+        return {address: self.why_web_address_fails(address) for address in addresses}
+
 
 def numbered_names() -> Callable[[LaneBuild], FreshNames]:
     numbers = iter(range(1000))
