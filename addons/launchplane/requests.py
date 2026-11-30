@@ -10,7 +10,6 @@ from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
 
 
-
 def values(row: models.BaseModel, names: Sequence[str]) -> dict[str, Any]:
     row.ensure_one()
     result = {name: row[name] or None for name in names}

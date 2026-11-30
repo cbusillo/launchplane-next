@@ -99,7 +99,7 @@ def scoped_host(host: OnHost, owners: Owners) -> OnHost:
     ]
     data_sets = [part for part in host.data_sets if visible(part)]
     hidden = [data for data in host.data_sets if not visible(data)]
-    other_sets = {data.data_set for data in hidden} - {data.data_set for data in data_sets}
+    other_sets = {data.data_set for data in hidden}
     data_sets = [
         data.model_copy(update={"copy_of": "another product's data set"}) if data.copy_of in other_sets else data
         for data in data_sets
@@ -115,10 +115,15 @@ def scoped_host(host: OnHost, owners: Owners) -> OnHost:
         name: f"another product's network {number}" for number, name in enumerate(sorted(crossed, key=str), 1)
     }
     return OnHost(
-        [scoped_connections(part, aliases, volumes) for part in instances],
-        [scoped_connections(part, aliases, volumes) for part in background],
+        [scoped_connections(part, aliases, volumes, other_sets) for part in instances],
+        [scoped_connections(part, aliases, volumes, other_sets) for part in background],
         [
-            data.model_copy(update={"databases": tuple(scoped_connections(db, aliases, volumes) for db in data.databases)})
+            data.model_copy(
+                update={
+                    "databases": tuple(scoped_connections(db, aliases, volumes, other_sets) for db in data.databases),
+                    "storage_error": "Could not verify the data set storage." if data.storage_error else None,
+                }
+            )
             for data in data_sets
         ],
         [net.model_copy(update={"name": aliases.get(net.name, net.name)}) for net in host.networks if net.name in networks],
@@ -126,13 +131,16 @@ def scoped_host(host: OnHost, owners: Owners) -> OnHost:
 
 
 def scoped_connections[T: (RunningInstance, RunningBackgroundService, DataSetDatabase)](
-    part: T, networks: dict[str, str], volumes: set[str]
+    part: T, networks: dict[str, str], volumes: set[str], other_sets: set[str]
 ) -> T:
     mounts = tuple(
         mount.model_copy(update={"source": "another product's volume"}) if mount.source in volumes else mount
         for mount in part.mounts
     )
-    return part.model_copy(update={"networks": tuple(networks.get(name, name) for name in part.networks), "mounts": mounts})
+    updated = part.model_copy(update={"networks": tuple(networks.get(name, name) for name in part.networks), "mounts": mounts})
+    if isinstance(part, (RunningInstance, RunningBackgroundService)) and part.data_set in other_sets:
+        return updated.model_copy(update={"data_set": "another product's data set"})
+    return updated
 
 
 def scoped_proxy(proxy: ProxySeen, addresses: set[str], containers: set[str]) -> ProxySeen:

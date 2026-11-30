@@ -9,7 +9,8 @@ from uuid import uuid4
 import pytest
 import requests
 
-from tests.bed import LAUNCHPLANE_URL, odoo_compose, TEST_WEBSITE, move_lane, on_control, on_scratch, wait_for
+from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, move_lane, odoo_compose, on_control, on_scratch, wait_for
+from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -206,7 +207,7 @@ def test_the_machine_moves_a_website_but_cannot_start_production(people: dict[st
         response = client.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
         response.raise_for_status()
         [original] = [part["build"] for part in response.json()["instances"] if (part["product"], part["lane"]) == (product, lane)]
-        other = next(build for build in ("nginx:1.30.6-alpine", "nginx:1.31.8-alpine") if build != original)
+        other = next(build for build in (WEBSITE_A, WEBSITE_B) if build != original)
 
         def move(build: str) -> None:
             admitted = client.post(f"{LAUNCHPLANE_URL}/lanes/{product}/{lane}/move", json={"build": build}, timeout=15)
@@ -291,8 +292,8 @@ def test_replacement_registration_cannot_read_the_old_host_resources() -> None:
                 assert rpc(staff, model, "search_count", [domain])["result"] == 1
 
 
-@pytest.fixture(scope="module")
-def postgres_website(people: dict[str, Any]) -> Iterator[str]:
+@contextmanager
+def registered_website(people: dict[str, Any], *, legacy: bool = False) -> Generator[str]:
     person = people["first"]
     name = person["login"]
     image = f"{name}:health"
@@ -305,11 +306,12 @@ def postgres_website(people: dict[str, Any]) -> Iterator[str]:
             f"docker build -q -t {image} -",
             given="FROM nginx:1.30.6-alpine\n"
             "RUN echo 'server { listen 80; location = /health { return 200; } "
-            "location / { if (-f /tmp/private-root) { return 401; } return 200; } }'"
+            "location = /replacement { return 404; } "
+            'location / { if (-f /tmp/private-root) { return 401; } return 200 "Launchplane fixture page"; } }\''
             " > /etc/nginx/conf.d/default.conf\n",
         )
         cleanup.callback(on_scratch, f"docker image rm {image}")
-        cleanup.callback(odoo_shell, f'{product}["description"] = {original!r}\nenv.cr.commit()')
+        cleanup.callback(odoo_shell, f'{product}.exists().write({{"description": {original!r}}})\nenv.cr.commit()')
         odoo_shell(f'{product}["description"] = {description!r}\nenv.cr.commit()')
         cleanup.callback(
             odoo_shell,
@@ -326,12 +328,27 @@ for pair in host.read(target).data_sets:
 lanes.retire(*target)
 """,
         )
+        if legacy:
+            odoo_shell(
+                "from odoo.addons.launchplane.tests.people import move_with_unstamped_volume\n"
+                f"move_with_unstamped_volume(env, {name!r}, {lane!r}, {image!r})"
+            )
         status, answer = move_lane(name, lane, image)
         assert status == 200, answer
         yield image
 
 
+@pytest.fixture(scope="module")
+def postgres_website(people: dict[str, Any]) -> Iterator[str]:
+    with registered_website(people) as image:
+        yield image
+
+
 def test_client_sees_the_data_set_of_a_normal_move_and_staff_see_its_result(people: dict[str, Any], postgres_website: str) -> None:
+    check_client_data_set_and_last_move(people, postgres_website)
+
+
+def check_client_data_set_and_last_move(people: dict[str, Any], image: str) -> None:
     product, lane = people["first"]["login"], "database-watch"
     domain = [["product", "=", product], ["lane", "=", lane]]
     with signed_in(people["first"]) as client, signed_in(people["staff"]) as staff:
@@ -342,7 +359,7 @@ def test_client_sees_the_data_set_of_a_normal_move_and_staff_see_its_result(peop
         [moved] = rpc(staff, "launchplane.lane", "search_read", [domain, ["last_move_id", "last_move_status"]])["result"]
         assert (len(sets), [row["data_set"] for row in rows], moved["last_move_status"]) == (1, sets, "done")
         [request] = rpc(staff, "launchplane.request", "read", [[moved["last_move_id"][0]], ["build"]])["result"]
-        assert request["build"] == postgres_website
+        assert request["build"] == image
 
 
 def test_a_site_with_a_private_root_serves_the_build_that_passes_its_health_path(
@@ -362,3 +379,47 @@ def test_a_site_with_a_private_root_serves_the_build_that_passes_its_health_path
         assert row["serving_build"] == postgres_website
         status, answer = move_lane(product, lane, postgres_website)
         assert status == 200, answer
+
+
+def test_the_creating_request_keeps_an_unstamped_volume_visible_after_a_later_move() -> None:
+    with sample_people() as people, registered_website(people, legacy=True) as image:
+        product = people["first"]["login"]
+        labels = f"--filter label=launchplane.product={product} --filter label=launchplane.lane=database-watch"
+        [volume] = on_scratch(f"docker volume ls -q {labels}").split()
+        assert not on_scratch(f"docker volume inspect -f '{{{{index .Labels \"launchplane.generation\"}}}}' {volume}").strip()
+        check_client_data_set_and_last_move(people, image)
+        odoo_shell(
+            "from launchplane.steps import CreateDataSetVolume\nfrom launchplane.telling import named\n"
+            f'rows = env["launchplane.request"].search([("product_id", "=", {people["first"]["product"]:d}), '
+            '("lane", "=", "database-watch")], order="id")\n'
+            'first, later = rows\nassert first["answer"]["data_set"] == later["answer"]["data_set"]\n'
+            'note = named(CreateDataSetVolume(first["product"], first["lane"], first["answer"]["data_set"]))\n'
+            'proof = first["attempt_ids"]["event_ids"].filtered(lambda event: event["did"] == note)\n'
+            "proof.ensure_one()\nproof.unlink()\nenv.cr.commit()"
+        )
+        with signed_in(people["first"]) as client:
+            domain = [["product", "=", product], ["lane", "=", "database-watch"]]
+            assert rpc(client, "launchplane.data.set", "search_count", [domain])["result"] == 0
+            body = client.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
+            body.raise_for_status()
+            assert not any(d["product"] == product and d["lane"] == "database-watch" for d in body.json()["data_sets"])
+
+
+def test_a_replacement_description_cannot_change_which_build_staff_see_serving() -> None:
+    with sample_people() as people, registered_website(people) as image, signed_in(people["staff"]) as staff:
+        person = people["first"]
+        product, lane = person["login"], "database-watch"
+        container = on_scratch(f"docker ps -q --filter label=launchplane.build={image}").strip()
+        on_scratch(f"docker exec {container} touch /tmp/private-root")
+        odoo_shell(
+            f'products = env["launchplane.product"]\nproducts.browse({person["product"]:d}).unlink()\n'
+            f'products.create({{"name": {product!r}, "description": {{"health_path": "/replacement"}}, '
+            f'"client_id": {people["second"]["partner"]:d}, "responsible_id": {people["staff"]["user"]:d}}})\nenv.cr.commit()'
+        )
+        visit = f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Host: {lane}.{product}.test'"
+        assert [on_scratch(f"{visit} http://127.0.0.1{p}") for p in ("/", "/health", "/replacement")] == ["401", "200", "404"]
+        domain = [["product", "=", product], ["lane", "=", lane]]
+        [row] = rpc(staff, "launchplane.lane", "search_read", [domain, ["serving_build"]])["result"]
+        assert row["serving_build"] == image
+        with signed_in(people["second"]) as replacement:
+            assert rpc(replacement, "launchplane.instance", "search_count", [domain])["result"] == 0

@@ -19,7 +19,15 @@ class IncomingHTTP(Protocol):
     environ: MutableMapping[str, Any]
 
 
+class ReaderSession(Protocol):
+    uid: int | None
+
+
 class RoutedRequest(Protocol):
+    session: ReaderSession
+
+    def update_env(self, *, user: int) -> None: ...
+
     db: str | None
     env: api.Environment
     httprequest: IncomingHTTP
@@ -73,8 +81,10 @@ class Launchplane(http.Controller):
         if not current.db:
             return self.unavailable("requests")
         try:
+            if current.session.uid:
+                current.update_env(user=current.session.uid)
             # noinspection PyProtectedMember,PyUnresolvedReferences
-            current.env["ir.http"]._auth_method_bearer({"bearer_scope": "launchplane"})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            current.env["ir.http"]._authenticate_explicit({"auth": "bearer", "bearer_scope": "launchplane"})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         except Unauthorized:
             return json_response({"error": "Sign in to see requests."}, HTTPStatus.UNAUTHORIZED)
         model = records(current.env, MoveRequest)

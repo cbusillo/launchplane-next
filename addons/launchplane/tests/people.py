@@ -70,3 +70,42 @@ def remove(env: api.Environment, prefix: str) -> None:
     users.unlink()
     partners.unlink()
     env.cr.commit()
+
+
+def move_with_unstamped_volume(env: api.Environment, name: str, lane: str, build: str) -> None:
+    from contextlib import closing, nullcontext
+    from unittest.mock import patch
+
+    from launchplane.act import Lanes
+    from launchplane.container_host import ContainerHost
+    from launchplane.product import Product
+    from launchplane.proxy import TraefikProxy
+    from launchplane.record import Asked, Gate
+    from launchplane.worker import Worker
+
+    from ..store import RequestStore
+
+    host = ContainerHost.from_environment()
+    store = RequestStore(env.registry, Gate(host))
+    description = Product.model_validate(env["launchplane.product"].search([("name", "=", name)])["description"])
+    worker = Worker(store, Lanes(host, TraefikProxy(host), lambda _: description), host)
+    create = host.create_data_set_volume
+
+    def legacy_volume(
+        product: str, lane_name: str, data_set: str, files: bool, copy_of: str | None, _generation: str | None, release_copy: bool
+    ) -> None:
+        create(product, lane_name, data_set, files, copy_of, release_copy=release_copy)
+
+    with closing(host.client), store.turn(name, lane) as held:
+        if held is None:
+            raise RuntimeError("The legacy fixture lane is already in use.")
+        row = store.admit(Asked(product=name, lane=lane, build=build, work=Work.MOVE), "legacy fixture", secrets.token_hex(16))
+        with (
+            patch.object(host, "create_data_set_volume", legacy_volume),
+            patch.object(store, "turn", return_value=nullcontext(held)),
+        ):
+            if not worker.worked(row):
+                raise RuntimeError("The legacy worker did not take its request.")
+        result = store.read(row.id)
+        if not result or result.stands != "done":
+            raise RuntimeError(f"The legacy move did not finish: {result}")

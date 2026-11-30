@@ -167,6 +167,7 @@ class DockerNetworkSummary(BaseModel, extra="ignore", frozen=True):
 class DockerVolumeSummary(BaseModel, extra="ignore", frozen=True):
     driver: str | None = Field(default=None, alias="Driver")
     options: dict[str, str] | None = Field(default=None, alias="Options")
+    created_at: datetime | None = Field(default=None, alias="CreatedAt")
     name: str = Field(alias="Name")
     labels: DockerLabels = Field(alias="Labels")
 
@@ -352,6 +353,10 @@ def data_sets_from(
     keyed = [(data_set_key(volume.labels, f"the volume {volume.name}"), volume) for volume in volumes]
     stamped = [(key, volume) for key, volume in keyed if GENERATION_LABEL in volume.labels]
     made_by = {key: generation_in(volume.labels, f"the volume {volume.name}") for key, volume in stamped} | made_by
+    unstamped: dict[DataSetKey, dict[str, datetime | None]] = {}
+    for key, volume in keyed:
+        if GENERATION_LABEL not in volume.labels and isinstance(made_by.get(key), str):
+            unstamped.setdefault(key, {})[volume.name] = volume.created_at
     generations: dict[DataSetKey, set[str | None]] = {}
     for key, resource in (*marked, *keyed):
         generations.setdefault(key, set()).add((resource.labels or {}).get(GENERATION_LABEL))
@@ -383,6 +388,7 @@ def data_sets_from(
             databases=tuple(sorted(by_database.get(key, []), key=lambda database: database.container)),
             generation=made_by.get(key),
             other_generations=tuple(sorted((stamp for stamp in generations.get(key, ()) if stamp != made_by.get(key)), key=str)),
+            unstamped_volumes=unstamped.get(key, {}),
             first_start_generation=first.get(key),
             initializer=initializers.get(key),
             set_aside=aside.get(key),

@@ -119,7 +119,8 @@ def describe_bed_product(product: str, description: dict[str, Any]) -> None:
     code = f"""product = env["launchplane.product"].search([("name", "=", {product!r})], limit=1)
 if not product:
     admin = env.ref("base.user_admin")
-    env["launchplane.product"].create({{"name": {product!r}, "description": {description!r}, "client_id": admin.partner_id.id, "responsible_id": admin.id}})
+    env["launchplane.product"].create({{"name": {product!r}, "description": {description!r},
+                                     "client_id": admin.partner_id.id, "responsible_id": admin.id}})
 elif (product.description or {{}}) != {description!r}:
     product.description = {description!r}
 env.cr.commit()
@@ -275,9 +276,6 @@ def visitor_address() -> tuple[str, int]:
     if visitor:
         url = urlsplit(visitor)
         return socket.gethostbyname(url.hostname or SCRATCH_ADDRESS), url.port or 80
-    if visitor := os.getenv("LAUNCHPLANE_VISITOR_URL"):
-        url = urlsplit(visitor)
-        return url.hostname or SCRATCH_ADDRESS, url.port or 80
     return socket.gethostbyname(SCRATCH_ADDRESS), SCRATCH_PORT
 
 

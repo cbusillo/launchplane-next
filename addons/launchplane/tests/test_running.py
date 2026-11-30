@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest import TestCase
 from unittest.mock import patch
@@ -29,6 +29,7 @@ from launchplane.running import running_answer
 
 from .. import inventory
 from ..people import visible_products
+from ..provenance import recorded_volume
 from ..status import select_products
 
 
@@ -82,6 +83,16 @@ class TestRunning(TransactionCase):
             with cast(TestCase, self).assertRaises(AccessError):
                 lanes.filtered_domain([("product", "=", "private")]).with_user(client).read(["product"])
 
+    def test_a_recreated_volume_cannot_inherit_an_earlier_creation_receipt(self) -> None:
+        start = datetime(2026, 1, 1, microsecond=500_000, tzinfo=UTC)
+        end = start + timedelta(seconds=2)
+        windows = [(start.replace(tzinfo=None), end.replace(tzinfo=None))]
+        first = start.replace(tzinfo=UTC, microsecond=0)
+        self.assertTrue(recorded_volume(first, windows))
+        self.assertFalse(recorded_volume(first - timedelta(seconds=1), windows))
+        self.assertFalse(recorded_volume(first + timedelta(seconds=3), windows))
+        self.assertFalse(recorded_volume(None, windows))
+
     def test_data_set_parts_from_different_registrations_are_staff_only(self) -> None:
         data = DataSet(
             product="same",
@@ -104,6 +115,7 @@ class TestRunning(TransactionCase):
             product="own",
             lane="testing",
             build="one",
+            data_set="foreign-data",
             container="web",
             generation="owned-move",
             state=InstanceState.RUNNING,

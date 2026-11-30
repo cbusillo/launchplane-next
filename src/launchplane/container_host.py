@@ -84,6 +84,8 @@ from launchplane.instance import (
     RunningInstance,
     Unread,
     background_service_container_of,
+    data_network_name,
+    data_volume_name,
     new_password,
 )
 from launchplane.steps import CloneDataSet, Initialize, Update
@@ -587,7 +589,7 @@ class ContainerHost:
     def create_data_set_network(self, product: str, lane: str, data_set: str, generation: str | None = None) -> None:
         with attempting(f"Making the network of the data set {data_set}", self.address):
             labels = data_set_labels(product, lane, data_set) | stamp_of(generation)
-            self.create_network(f"launchplane-data-{data_set}", labels, quiet=True)
+            self.create_network(data_network_name(data_set), labels, quiet=True)
 
     def lane_storage(self) -> Storage:
         if self.storage is None:
@@ -612,14 +614,15 @@ class ContainerHost:
         generation: str | None = None,
         release_copy: bool = False,
     ) -> None:
-        part, marks = ("files", {PART_LABEL: "files"}) if files else ("database", {})
+        part = "files" if files else "database"
+        marks = {PART_LABEL: "files"} if files else {}
         with attempting(f"Making the {part} volume of the data set {data_set}", self.address):
             copy = {} if copy_of is None else {COPY_OF_LABEL: copy_of}
             labels = data_set_labels(product, lane, data_set) | marks | copy | stamp_of(generation)
             if release_copy and generation:
                 labels[RELEASE_COPY_LABEL] = generation
             options = self.lane_storage().volume_options(product, lane, data_set, part, fresh=copy_of is None)
-            name = f"launchplane-data-{data_set}-{part}"
+            name = data_volume_name(data_set, files)
             volume = self.client.volumes.create(name, driver="local", driver_opts=options, labels=labels)
             if volume.attrs.get("Options") != options or volume.attrs.get("Labels") != labels:
                 raise ContainerHostRefused(f"The existing volume {name} has another owner or backing directory.")

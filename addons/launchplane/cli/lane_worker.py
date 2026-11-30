@@ -35,7 +35,7 @@ class LaneWorker(Command):
         with closing(host.client):
             store = RequestStore(registry, Gate(host))
             stopped = Event()
-            lanes = BedLanes(host, TraefikProxy(host), store.product)
+            lanes = BedLanes(host, TraefikProxy(host), read_move_product=store.product_for_move)
             lanes.stopping = stopped
             worker = Worker(store, lanes, host)
 

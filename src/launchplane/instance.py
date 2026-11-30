@@ -124,6 +124,7 @@ class DataSet(BaseModel, frozen=True):
     # Stamped on the first part of it that is made: its network, or the volumes of a copy.
     generation: Stamp = None
     other_generations: tuple[str | None, ...] = Field(default=(), exclude=True)
+    unstamped_volumes: dict[str, datetime | None] = Field(default_factory=dict, exclude=True)
     initializer: str | None = None
     first_start_generation: str | None = None
     set_aside: str | None = None
@@ -447,6 +448,14 @@ class Reading:
 
 def new_container_name(target: LaneBuild) -> str:
     return f"{target.product}-{target.lane}-{secrets.token_hex(6)}"
+
+
+def data_network_name(data_set: str) -> str:
+    return f"launchplane-data-{data_set}"
+
+
+def data_volume_name(data_set: str, files: bool) -> str:
+    return f"launchplane-data-{data_set}-{'files' if files else 'database'}"
 
 
 def new_data_set_name() -> str:

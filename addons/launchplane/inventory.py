@@ -5,21 +5,22 @@ from time import monotonic
 from typing import cast
 
 from docker.errors import DockerException
-from odoo import api, fields
+from odoo import api
 from odoo.http import request
 
-from launchplane.act import INVENTORY_SECONDS, Lanes, Status, Stopped
+from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import InstanceState, Reading
+from launchplane.judge import Standing
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
 from launchplane.running import running_answer
 from launchplane.secret_boundary import cleaned, cleaned_body
 
 from .people import visible_products
-from .requests import MoveRequest, records
-from .status import Owners, host_generations, lane_owners, part_owner, select_products
+from .provenance import resolve
+from .status import Owners, lane_owners, part_owner
 from .store import RequestStore
 
 
@@ -37,7 +38,7 @@ class Snapshot:
 
 
 def serving_builds(status: Status, secrets: frozenset[str]) -> dict[tuple[str, str], str]:
-    answering = {address.web_address for address in status.web_addresses if address.answers}
+    answering = {address.web_address for address in status.web_addresses if address.standing is Standing.GOOD}
     builds: dict[tuple[str, str], str] = {}
     for judged in status.lanes:
         lane = judged.lane
@@ -73,21 +74,10 @@ def read_snapshot(env: api.Environment) -> Snapshot:
     return readings[key]
 
 
-def registration_owners(store: RequestStore, reading: Reading, products: set[int] | None) -> Owners:
-    stamps = host_generations(reading)
-    registered = (
-        fields.Domain("product_id", "!=", False) if products is None else fields.Domain("product_id", "in", sorted(products))
-    )
-    with store.transaction() as env:
-        requests = records(env, MoveRequest).search(
-            fields.Domain.AND([registered, fields.Domain("generation", "in", sorted(stamps))])  # pyright: ignore[reportUnknownMemberType]
-        )
-        return {(str(row.product), str(row.lane), str(row.generation)): row["product_id"].id for row in requests}
-
-
 def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
     deadline = monotonic() + INVENTORY_SECONDS
     owners: Owners = {}
+    settings: dict[tuple[str, str], LaneDescription] = {}
 
     if not os.environ.get("LAUNCHPLANE_CONTAINER_HOST"):
         raise HostUnreadable("Reading the scratch host failed because no host is configured.")
@@ -101,11 +91,14 @@ def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
             store = RequestStore(env.registry, Gate(host), env)
 
             def select(reading: Reading) -> Reading:
-                owners.update(registration_owners(store, reading, products))
-                return reading if products is None else select_products(reading, owners)
+                with store.transaction() as reader:
+                    resolved = resolve(reader, reading, products)
+                owners.update(resolved.owners)
+                settings.update(resolved.settings)
+                return resolved.reading
 
-            lanes = Lanes(host, TraefikProxy(host), store.product, read_unfinished=store.unfinished, read_ended=store.ended_lately)
-            status = lanes.read_status(select=select, deadline=deadline)
+            lanes = Lanes(host, TraefikProxy(host), read_unfinished=store.unfinished, read_ended=store.ended_lately)
+            status = lanes.read_status(select=select, deadline=deadline, describe_lane=lambda product, lane: settings[product, lane])
             if status.record_error:
                 raise HostUnreadable("Launchplane cannot read the request record. Try again when its database is available.")
             body = running_answer(status, product_scoped=products is not None).model_dump_json().encode()

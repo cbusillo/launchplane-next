@@ -76,9 +76,9 @@ class Lane(models.Model):
 
     def _compute_problems(self) -> None:
         snapshot = read_inventory(self.env)
-        problems = {(row["product"], row["lane"]): "\n".join(row["problems"]) for row in snapshot["lanes"]}
+        problems = {(row["product_id"], row["product"], row["lane"]): "\n".join(row["problems"]) for row in snapshot["lanes"]}
         for lane in self:
-            lane.problems = problems.get((lane["product"], lane["lane"]), "")
+            lane.problems = problems.get((lane["product_id"].id or None, lane["product"], lane["lane"]), "")
 
     def _compute_last_move(self) -> None:
         model = records(self.env, MoveRequest)

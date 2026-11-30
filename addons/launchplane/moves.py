@@ -38,7 +38,7 @@ def execution() -> Generator[tuple[RequestStore, Lanes]]:
     host = ContainerHost.from_environment()
     with closing(host.client):
         store = RequestStore(registry, Gate(host))
-        yield store, BedLanes(host, TraefikProxy(host), store.product)
+        yield store, BedLanes(host, TraefikProxy(host), read_move_product=store.product_for_move)
 
 
 def answer(body: BaseModel, status: HTTPStatus) -> http.Response:
@@ -85,7 +85,9 @@ class Moves(http.Controller):
     def _admit(asked: Asked) -> http.Response:
         if not can_operate(current.env):
             return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
-        if not current.env.is_admin() and (asked.work is not Work.MOVE or is_control(asked.product, asked.lane) or asked.run is not None):
+        if not current.env.is_admin() and (
+            asked.work is not Work.MOVE or is_control(asked.product, asked.lane) or asked.run is not None
+        ):
             return error_response("Only the administrator can operate this lane or admit a publishing run.", HTTPStatus.FORBIDDEN)
         if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
             return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
@@ -142,7 +144,9 @@ class Moves(http.Controller):
         visible = records(current.env, MoveRequest).search([("id", "=", number)], limit=1)
         if not visible:
             return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-        if not current.env.is_admin() and (visible.work != Work.MOVE.value or visible.run or is_control(str(visible.product), str(visible.lane))):
+        if not current.env.is_admin() and (
+            visible.work != Work.MOVE.value or visible.run or is_control(str(visible.product), str(visible.lane))
+        ):
             return error_response("Only the administrator can cancel this operation.", HTTPStatus.FORBIDDEN)
         actor = current.env.user["login"]
         try:

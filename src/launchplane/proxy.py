@@ -281,8 +281,62 @@ async def compare_page(
     return None
 
 
+async def routed_health(
+    visitor: ClientSession, origin: str, headers: dict[str, str], container: str, health_path: str
+) -> tuple[str, bool] | PageFailure:
+    path, _, query = health_path.partition("?")
+    url = urlsplit(origin)._replace(path=path, query=query).geturl()
+    async with visitor.get(url, headers=headers, allow_redirects=False) as response:
+        if not 200 <= response.status < 300:
+            return PageFailure(PageState.DOWN, f"The configured health check returned HTTP {response.status}.")
+        stamp = response.headers.get(INSTANCE_HEADER)
+        if stamp is not None and stamp != container:
+            return PageFailure(PageState.WRONG, f"The health check did not come through the route to {container}.", stamp)
+        return await page_text(response), stamp is not None
+
+
+def root_status_command(url: str, headers: list[str]) -> list[str]:
+    return [
+        "sh",
+        "-c",
+        r"""limit=$1; shift
+wget -S -O /dev/null -T "$limit" "$@" 2>&1 | awk '/^[[:space:]]*HTTP\// { code=$2 } END { print code }'""",
+        "root-status",
+        str(CHECK_REQUEST_SECONDS),
+        *headers,
+        url,
+    ]
+
+
+async def compare_health(
+    container: str,
+    body: str,
+    read_candidate: Callable[[str], Awaitable[str | None]],
+    path: str,
+    identified: bool,
+    public_status: int,
+    root_status: Callable[[], Awaitable[str]] | None,
+) -> PageFailure | None:
+    if not identified:
+        return PageFailure(PageState.NO_HEADER, "The protected page answered without a confirmed instance header.")
+    if root_status is None or not (status := await root_status()):
+        return PageFailure(PageState.UNCOMPARED, f"The protected page from {container} could not be checked.")
+    if status != str(public_status):
+        return PageFailure(PageState.WRONG, f"The public root returned a different status from {container}.", container)
+    candidate = await read_candidate(path)
+    if candidate is None:
+        return PageFailure(PageState.UNCOMPARED, f"The health check from {container} could not be read.")
+    if body != candidate.strip():
+        return PageFailure(PageState.WRONG, f"The public health response differs from the one served by {container}.", container)
+    return None
+
+
 async def public_page_failure(
-    web_address: str, container: str, read_candidate: Callable[[str], Awaitable[str | None]], health_path: str = "/"
+    web_address: str,
+    container: str,
+    read_candidate: Callable[[str], Awaitable[str | None]],
+    health_path: str = "/",
+    root_status: Callable[[], Awaitable[str]] | None = None,
 ) -> PageFailure | None:
     origin = os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
     scratch = urlsplit(os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
@@ -293,15 +347,12 @@ async def public_page_failure(
     timeout = ClientTimeout(total=None, connect=CHECK_REQUEST_SECONDS, sock_read=CHECK_REQUEST_SECONDS)
     try:
         async with ClientSession(timeout=timeout, cookie_jar=CookieJar(unsafe=True)) as visitor:
+            health_body = None
             if health_path != "/":
-                health_url = urlsplit(ingress or public)._replace(path=health_path.partition("?")[0], query=health_path.partition("?")[2]).geturl()
-                async with visitor.get(health_url, headers=headers, allow_redirects=False) as health:
-                    if not 200 <= health.status < 300:
-                        return PageFailure(PageState.DOWN, f"The configured health check returned HTTP {health.status}.")
-                    stamp = health.headers.get(INSTANCE_HEADER)
-                    if stamp is not None and stamp != container:
-                        return PageFailure(PageState.WRONG, f"The health check did not come through the route to {container}.", stamp)
-                    identified = stamp is not None
+                health = await routed_health(visitor, ingress or public, headers, container, health_path)
+                if isinstance(health, PageFailure):
+                    return health
+                health_body, identified = health
             for _ in range(6):
                 target = urlsplit(public)
                 if target.netloc != web_address or target.scheme not in ("http", "https"):
@@ -309,20 +360,17 @@ async def public_page_failure(
                 url = urlsplit(ingress)._replace(path=target.path, query=target.query).geturl() if ingress else public
                 async with visitor.get(url, headers=headers, allow_redirects=False) as response:
                     redirect = "Location" in response.headers and response.status in (301, 302, 303, 307, 308)
-                    private_root = health_path != "/" and target.path == "/" and response.status in (401, 403)
+                    private_root = health_body is not None and target.path == "/" and response.status in (401, 403)
                     if not redirect and response.status != 200 and not private_root:
                         return PageFailure(PageState.DOWN, f"The public page returned HTTP {response.status}.")
                     stamp = response.headers.get(INSTANCE_HEADER)
                     identified = identified and stamp is not None
                     if stamp is not None and stamp != container:
                         return PageFailure(PageState.WRONG, f"The public page did not come through the route to {container}.", stamp)
-                    if private_root:
-                        if not identified:
-                            return PageFailure(PageState.NO_HEADER, "The protected page answered without a confirmed instance header.")
-                        candidate_health = await read_candidate(health_path)
-                        if candidate_health is None:
-                            return PageFailure(PageState.UNCOMPARED, f"The health check from {container} could not be read.")
-                        return None
+                    if private_root and health_body is not None:
+                        return await compare_health(
+                            container, health_body, read_candidate, health_path, identified, response.status, root_status
+                        )
                     if redirect:
                         public = urljoin(public, response.headers["Location"])
                         continue
@@ -440,24 +488,32 @@ wget -q -O - -T "$1" "$2" | awk '
             ],
         )
         if not result.succeeded and health_path != "/":
-            result = self.host.run_in(PROXY_NAME, [
-                "sh", "-c",
-                """wget -S -O /dev/null -T "$1" "$2" 2>&1 | awk '/^[[:space:]]*HTTP\// { code=$2 } END { exit !(code==401 || code==403) }'""",
-                "check-private-root", str(CHECK_REQUEST_SECONDS), instance_url(container, port) + "/",
-            ])
+            status = self.host.run_in(PROXY_NAME, root_status_command(instance_url(container, port) + "/", []))
+            if status.succeeded and status.output.strip() in {"401", "403"}:
+                return
         if not result.succeeded:
             raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
 
-    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/") -> PageFailure | None:
+    def why_web_address_fails(
+        self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/"
+    ) -> PageFailure | None:
         async def run(command: list[str]) -> CommandResult:
             return self.host.run_in(PROXY_NAME, command)
 
-        return asyncio.run(public_page_failure(web_address, container, self.candidate_reader(web_address, container, port, run), health_path))
+        return asyncio.run(self.visit(web_address, container, port, health_path, run))
+
+    async def visit(self, address: str, container: str, port: int, path: str, run: RunCheck) -> PageFailure | None:
+        async def root_status() -> str:
+            command = root_status_command(instance_url(container, port) + "/", ["--header", f"Host: {address}"])
+            result = await run(command)
+            return result.output.strip() if result.succeeded else ""
+
+        return await public_page_failure(address, container, self.candidate_reader(address, container, port, run), path, root_status)
 
     def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]:
         async def visit(address: str, run: RunCheck) -> PageFailure | None:
             container, port, health_path = routes[address]
-            return await public_page_failure(address, container, self.candidate_reader(address, container, port, run), health_path)
+            return await self.visit(address, container, port, health_path, run)
 
         return asyncio.run(self.host.check_addresses(PROXY_NAME, routes, visit, deadline))
 

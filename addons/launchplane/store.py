@@ -80,40 +80,60 @@ class RequestStore:
             raise RecordError("Launchplane's record could not be reached while processing a request.") from error
 
     @staticmethod
-    def description(env: api.Environment, name: str) -> Product:
+    def registration(env: api.Environment, name: str, verified_id: int | None = None) -> ProductRecord:
         row = records(env, ProductRecord).search([("name", "=", name)], limit=1)
         if not row:
             raise ProductError("The product has no description in Launchplane.")
+        if verified_id is not None and row.id != verified_id:
+            raise Refused("The product registration changed during verification. Retry the move.")
+        return row
+
+    @staticmethod
+    def description(row: ProductRecord) -> Product:
         try:
             return product_description(row["description"])
         except ProductError as error:
-            raise ProductError(f"Correct the invalid description of {name} in its Launchplane product record. {error}") from error
+            raise ProductError(
+                f"Correct the invalid description of {row.name} in its Launchplane product record. {error}"
+            ) from error
 
     def product(self, name: str) -> Product:
         with self.transaction() as env:
-            return self.description(env, name)
+            return self.description(self.registration(env, name))
 
     @staticmethod
-    def replay(env: api.Environment, digest: str | None, asked: Asked) -> Request | None:
+    def replay(env: api.Environment, digest: str | None, asked: Asked, product: ProductRecord) -> Request | None:
         keys = records(env, RequestKey)
         row: MoveRequest = keys.search([("digest", "=", digest)], limit=1)["request_id"]
         if not row:
             return None
+        if row["product_id"] != product:
+            raise Refused("This key belongs to a different product registration. Use a new key.")
         kept = as_request(row)
         if kept.asked().named() != asked.named():
             raise key_reused(kept)
         return kept
+
+    def product_for_move(self, generation: str) -> Product:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)["product_id"]
+            if not row:
+                raise ProductError("The registration that requested this move no longer exists.")
+            return self.description(row)
 
     def admit(self, asked: Asked, by: str, key: str) -> Request:
         self.gate.refuse(*said(asked), by)
         digest = key_digest(key)
         source: Publisher | None = None
         build = asked.build
+        verified_product_id: int | None = None
         if asked.run is not None:
             with self.transaction() as env:
-                if previous := self.replay(env, digest, asked):
+                product = self.registration(env, asked.product)
+                verified_product_id = product["id"]
+                if previous := self.replay(env, digest, asked, product):
                     return previous
-                named = requested_build(asked, self.description(env, asked.product))
+                named = requested_build(asked, self.description(product))
             if not isinstance(named, tuple):
                 raise NotABuild(named.reason if isinstance(named, Stop) else "This product takes a literal build.")
             publisher, number = named
@@ -122,19 +142,22 @@ class RequestStore:
                 build = git_host.published_build(publisher, number)
             except GitHostError:
                 with self.transaction() as env:
-                    if previous := self.replay(env, digest, asked):
+                    if previous := self.replay(env, digest, asked, self.registration(env, asked.product, verified_product_id)):
                         return previous
                 raise
             self.gate.refuse(build)
 
-        return self.keep(asked, by, digest, build, source)
+        return self.keep(asked, by, digest, build, source, verified_product_id)
 
-    def keep(self, asked: Asked, by: str, digest: str | None, build: str | None, source: Publisher | None) -> Request:
+    def keep(
+        self, asked: Asked, by: str, digest: str | None, build: str | None, source: Publisher | None, verified_product_id: int | None
+    ) -> Request:
         with self.transaction() as env:
             env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
-            if previous := self.replay(env, digest, asked):
+            product = self.registration(env, asked.product, verified_product_id)
+            if previous := self.replay(env, digest, asked, product):
                 return previous
-            description = self.description(env, asked.product)
+            description = self.description(product)
             if asked.work is Work.MOVE or (is_control(asked.product, asked.lane) and asked.work is not Work.COPY):
                 named = requested_build(asked, description)
                 if isinstance(named, Stop):
@@ -149,15 +172,21 @@ class RequestStore:
             run = str(asked.run) if asked.run is not None else False
             verified = asked.model_copy(update={"build": build})
             matching = active.filtered(
-                lambda r: r.stands in ("working", "waiting") and not r.cancel_asked_at and as_request(r).asked() == verified
+                lambda r: (
+                    r["product_id"] == product
+                    and r.stands in ("working", "waiting")
+                    and not r.cancel_asked_at
+                    and as_request(r).asked() == verified
+                )
             )[:1]
             if not matching:
                 waiting = active.filtered(lambda r: r.stands == "waiting")
                 waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
                 waiting.flush_recordset(["stands"])
-                product = records(env, ProductRecord).search([("name", "=", asked.product)], limit=1)
-                matching = model.create(asked.model_dump(mode="json") | {"build": build, "run": run, "asked_by": by, "product_id": product.id})
-                waiting.replaced_by_id = matching
+                matching = model.create(
+                    asked.model_dump(mode="json") | {"build": build, "run": run, "asked_by": by, "product_id": product.id}
+                )
+                waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
             records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
             return as_request(matching)
 
@@ -180,10 +209,10 @@ class RequestStore:
         since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=MINUTES_AN_ENDED_REQUEST_IS_SHOWN)
         with self.transaction() as env:
             rows = records(env, MoveRequest).search([("ended_at", ">", since)], order="ended_at desc, id desc")
-            seen: set[tuple[str, str]] = set()
+            seen: set[tuple[int, str, str]] = set()
             kept: list[Kept] = []
             for row in rows:
-                lane = (str(row.product), str(row.lane))
+                lane = (row["product_id"].id, str(row.product), str(row.lane))
                 if row.stands == "replaced":
                     kept.append(with_history(row))
                     continue

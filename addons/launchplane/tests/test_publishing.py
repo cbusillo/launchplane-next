@@ -31,7 +31,14 @@ class TestPublishing(TransactionCase):
         self.products = records(self.env, ProductRecord)
         self.source = {"repository": "owner/site", "workflow": ".github/workflows/build.yml", "image": "ghcr.io/owner/site"}
         admin = self.env.ref("base.user_admin")
-        self.site = self.products.create({"name": "site", "description": {"publisher": self.source}, "client_id": admin["partner_id"].id, "responsible_id": admin.id})
+        self.site = self.products.create(
+            {
+                "name": "site",
+                "description": {"publisher": self.source},
+                "client_id": admin["partner_id"].id,
+                "responsible_id": admin.id,
+            }
+        )
         self.asked = Asked(product="site", lane="testing", work=Work.MOVE, run=45_278_647_986)
         self.image = self.source["image"] + "@sha256:" + "a" * 64
 
@@ -70,6 +77,24 @@ class TestPublishing(TransactionCase):
         with patch.object(git_host, "published_build", replace_publisher), self.raises(Refused):
             self.store.admit(self.asked, "operator", "changed")
         self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", self.asked.product)]), 0)
+
+    def test_a_verified_run_cannot_enqueue_against_a_replacement_registration(self) -> None:
+        def replace_registration(*_args: object) -> str:
+            self.site.unlink()
+            admin = self.env.ref("base.user_admin")
+            self.products.create(
+                {
+                    "name": "site",
+                    "client_id": admin["partner_id"].id,
+                    "responsible_id": admin.id,
+                    "description": {"publisher": self.source},
+                }
+            )
+            return self.image
+
+        with patch.object(git_host, "published_build", replace_registration), self.raises(Refused):
+            self.store.admit(self.asked, "operator", "replaced-during-verification")
+        self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", "site")]), 0)
 
     def test_the_registered_product_owns_its_kind_and_rejects_invalid_descriptions(self) -> None:
         with self.raises(ProductError):
