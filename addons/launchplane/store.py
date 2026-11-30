@@ -10,9 +10,9 @@ from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.sql_db import connection_info_for  # pyright: ignore[reportUnknownVariableType]
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
-from pydantic import ValidationError
 
 from launchplane.control_release import DIGEST, is_control
+from launchplane.git_host import GitHostError, NotABuild, published_build
 from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
@@ -25,6 +25,7 @@ from launchplane.record import (
     Interrupted,
     Kept,
     RecordError,
+    Refused,
     Reply,
     Request,
     Stands,
@@ -35,8 +36,19 @@ from launchplane.record import (
     said,
 )
 from launchplane.steps import Command, PutBack, Sent, Stop
+from launchplane.workflow import Publisher
 
-from .requests import AttemptRecord, EventRecord, MoveRequest, ProductRecord, RequestKey, as_request, records, with_history
+from .requests import (
+    AttemptRecord,
+    EventRecord,
+    MoveRequest,
+    ProductRecord,
+    RequestKey,
+    as_request,
+    product_description,
+    records,
+    with_history,
+)
 
 
 def lock_requests(rows: models.BaseModel) -> None:
@@ -44,11 +56,17 @@ def lock_requests(rows: models.BaseModel) -> None:
     rows.invalidate_recordset()
 
 
-def product_description(row: ProductRecord) -> Product:
-    try:
-        return Product.model_validate(row["description"] or {})
-    except ValidationError as error:
-        raise ProductError(f"Correct the invalid description of {row.name} in its Launchplane product record.") from error
+def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher, int] | Stop:
+    if is_control(asked.product, asked.lane):
+        if (
+            not os.getenv("LAUNCHPLANE_CONTROL_BUILD")
+            or not asked.build
+            or not DIGEST.fullmatch(asked.build)
+            or asked.run is not None
+        ):
+            raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
+        return asked.build
+    return description.named_build(asked.product, asked.build, asked.run)
 
 
 class RequestStore:
@@ -65,51 +83,84 @@ class RequestStore:
         except psycopg2.OperationalError as error:
             raise RecordError("Launchplane's record could not be reached while processing a request.") from error
 
+    @staticmethod
+    def description(env: api.Environment, name: str) -> Product:
+        row = records(env, ProductRecord).search([("name", "=", name)], limit=1)
+        if not row:
+            raise ProductError("The product has no description in Launchplane.")
+        try:
+            return product_description(row["description"])
+        except ProductError as error:
+            raise ProductError(f"Correct the invalid description of {name} in its Launchplane product record. {error}") from error
+
     def product(self, name: str) -> Product:
         with self.transaction() as env:
-            row = records(env, ProductRecord).search([("name", "=", name)], limit=1)
-            if not row:
-                raise ProductError("The product has no description in Launchplane.")
-            return product_description(row)
+            return self.description(env, name)
+
+    @staticmethod
+    def replay(env: api.Environment, digest: str | None, asked: Asked) -> Request | None:
+        keys = records(env, RequestKey)
+        row: MoveRequest = keys.search([("digest", "=", digest)], limit=1)["request_id"]
+        if not row:
+            return None
+        kept = as_request(row)
+        if kept.asked().named() != asked.named():
+            raise key_reused(kept)
+        return kept
 
     def admit(self, asked: Asked, by: str, key: str) -> Request:
         self.gate.refuse(*said(asked), by)
         digest = key_digest(key)
+        source: Publisher | None = None
+        build = asked.build
+        if asked.run is not None:
+            with self.transaction() as env:
+                if previous := self.replay(env, digest, asked):
+                    return previous
+                named = requested_build(asked, self.description(env, asked.product))
+            if not isinstance(named, tuple):
+                raise NotABuild(named.reason if isinstance(named, Stop) else "This product takes a literal build.")
+            source, number = named
+            try:
+                build = published_build(source, number)
+            except GitHostError:
+                with self.transaction() as env:
+                    if previous := self.replay(env, digest, asked):
+                        return previous
+                raise
+            self.gate.refuse(build)
+
+        return self.keep(asked, by, digest, build, source)
+
+    def keep(self, asked: Asked, by: str, digest: str | None, build: str | None, source: Publisher | None) -> Request:
         with self.transaction() as env:
             env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
-            keys = records(env, RequestKey)
-            previous: MoveRequest = keys.search([("digest", "=", digest)], limit=1)["request_id"]
-            if previous:
-                answer = as_request(previous)
-                if answer.asked().named() != asked.named():
-                    raise key_reused(answer)
-                return answer
-            product = records(env, ProductRecord).search([("name", "=", asked.product)], limit=1)
-            if not product:
-                raise ProductError("The product has no description in Launchplane.")
-            description = product_description(product)
-            if is_control(asked.product, asked.lane) and asked.work is not Work.COPY:
-                if not os.getenv("LAUNCHPLANE_CONTROL_BUILD") or not DIGEST.fullmatch(asked.build or ""):
-                    raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
-            elif asked.work == Work.MOVE and (
-                description.odoo or isinstance(description.named_build(asked.product, asked.build), Stop)
-            ):
-                raise ProductError("This website move requires a website that takes a literal build.")
+            if previous := self.replay(env, digest, asked):
+                return previous
+            description = self.description(env, asked.product)
+            if asked.work is Work.MOVE or (is_control(asked.product, asked.lane) and asked.work is not Work.COPY):
+                named = requested_build(asked, description)
+                if isinstance(named, Stop):
+                    raise NotABuild(named.reason)
+                if isinstance(named, tuple) and named[0] != source:
+                    raise Refused("The publisher changed during verification. Retry the move.")
             env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{asked.product}/{asked.lane}"])  # pyright: ignore[reportUnknownMemberType]
             model = records(env, MoveRequest)
             lane = [("product", "=", asked.product), ("lane", "=", asked.lane)]
             active = model.search([*lane, ("stands", "in", ["working", "waiting"])], order="id")
             lock_requests(active)
+            run = str(asked.run) if asked.run is not None else False
+            verified = asked.model_copy(update={"build": build})
             matching = active.filtered(
-                lambda r: r.stands in ("working", "waiting") and not r.cancel_asked_at and as_request(r).asked() == asked
+                lambda r: r.stands in ("working", "waiting") and not r.cancel_asked_at and as_request(r).asked() == verified
             )[:1]
             if not matching:
                 waiting = active.filtered(lambda r: r.stands == "waiting")
                 waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
                 waiting.flush_recordset(["stands"])
-                matching = model.create(asked.model_dump(mode="json", exclude={"run"}) | {"asked_by": by})
+                matching = model.create(asked.model_dump(mode="json") | {"build": build, "run": run, "asked_by": by})
                 waiting.replaced_by_id = matching
-            keys.create({"digest": digest, "request_id": matching.id})
+            records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
             return as_request(matching)
 
     def read(self, request: int) -> Kept | None:

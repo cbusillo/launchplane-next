@@ -3,9 +3,12 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from odoo import api, fields, models
+from odoo.exceptions import ValidationError
+from pydantic import ValidationError as InvalidDescription
 
 from launchplane.instance import new_generation
 from launchplane.judge import Work
+from launchplane.product import Product, ProductError
 from launchplane.record import Kept, Request, Stands
 
 
@@ -33,6 +36,7 @@ class MoveRequest(models.Model):
     lane = fields.Char(required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
+    run = fields.Char(string="Publishing run")
     work = fields.Selection([(work.value, work.name) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
     asked_by = fields.Char(required=True)
@@ -88,12 +92,32 @@ class EventRecord(models.Model):
     outcome = fields.Json()
 
 
+def product_description(value: object) -> Product:
+    try:
+        return Product.model_validate({} if value is False or value is None else value)
+    except InvalidDescription as error:
+        problems = [
+            f"{'.'.join(map(str, entry['loc'])) or 'description'}: {entry['msg']}" for entry in error.errors(include_input=False)
+        ]
+        raise ProductError(". ".join(problems)) from None
+
+
+class Description(fields.Json):
+    def convert_to_cache(self, value: object, records: models.BaseModel, validate: bool = True) -> Any:  # noqa: ANN401
+        if validate:
+            try:
+                product_description(value)
+            except ProductError as error:
+                raise ValidationError(records.env._("Invalid product description. %(error)s", error=str(error))) from None  # pyright: ignore[reportUnknownMemberType]
+        return super().convert_to_cache(value, records, validate)  # pyright: ignore[reportUnknownMemberType]
+
+
 class ProductRecord(models.Model):
     _name = "launchplane.product"
     _description = "Product"
 
     name = fields.Char(required=True)
-    description = fields.Json()
+    description = Description()
 
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
 
@@ -108,6 +132,7 @@ def as_request(row: MoveRequest) -> Request:
             "work",
             "build",
             "delete_data_set",
+            "run",
             "generation",
             "asked_by",
             "stands",

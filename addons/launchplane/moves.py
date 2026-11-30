@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from launchplane.act import Lanes
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
+from launchplane.git_host import GitHostError, NotABuild
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
@@ -58,10 +59,12 @@ def located(body: BaseModel, number: int, status: HTTPStatus = HTTPStatus.ACCEPT
 
 class Moves(http.Controller):
     @http.route("/lanes/<product>/<lane>/move", **BEARER_POST)
-    def move(self, product: str, lane: str, build: str | None = None, **other: object) -> http.Response:
-        if other or not isinstance(build, str) or not build:
-            return error_response("Name a product, lane and website build.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        return self._admit(Asked(product=product, lane=lane, work=Work.MOVE, build=build))
+    def move(self, product: str, lane: str, build: str | None = None, run: int | None = None, **other: object) -> http.Response:
+        literal = isinstance(build, str) and bool(build) and run is None
+        published = type(run) is int and run > 0 and build is None
+        if other or not (literal or published):
+            return error_response("Supply one build or one positive publishing run number.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        return self._admit(Asked(product=product, lane=lane, work=Work.MOVE, build=build, run=run))
 
     @http.route("/lanes/<product>/<lane>/copy", **BEARER_POST)
     def copy(self, product: str, lane: str, **body: object) -> http.Response:
@@ -103,8 +106,10 @@ class Moves(http.Controller):
                 return located(admitted, admitted.id)
         except Refused as error:
             return error_response(str(error), HTTPStatus.CONFLICT)
-        except (CarriesASecret, ProductError) as error:
+        except (CarriesASecret, NotABuild, ProductError) as error:
             return error_response(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
+        except GitHostError as error:
+            return error_response(str(error), HTTPStatus.SERVICE_UNAVAILABLE)
         except RecordError, ContainerHostError, DockerException, OSError:
             return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
 

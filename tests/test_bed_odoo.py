@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import os
 import shlex
 import subprocess
 import uuid
@@ -11,20 +12,16 @@ import pytest
 
 from launchplane.odoo import FILES_PATH, SERVER, UPDATE_DEADLINE_SECONDS, USER
 from launchplane.product import Product
+from tests import bed
 from tests.bed import (
     ask,
     ask_and_wait,
-    hold,
-    kill_held_launchplane,
-    launchplane_held,
-    let_go,
     needs_test_bed,
     on_scratch,
     remove_product_copies,
     request_ended,
     retire,
     wait_for,
-    wait_until_stopped_at,
 )
 from tests.bed_odoo import (
     SignedIn,
@@ -35,7 +32,7 @@ from tests.bed_odoo import (
     serve_recorded_git_host,
     stop_recorded_git_host,
 )
-from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, ATTACHMENT_SHA256, first_start_product
+from tests.odoo_product import ATTACHMENT_SHA256, first_start_product
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 
 pytestmark = needs_test_bed
@@ -180,20 +177,69 @@ def test_a_missing_attachment_file_fails_the_check_of_the_next_build_and_the_lan
     assert (with_the_file_back["outcome"], with_the_file_back["build"]) == ("switched", build_of(LATER_RUN))
 
 
+def probe_command(command: str, *arguments: str) -> str:
+    container = os.environ["LAUNCHPLANE_CONTROL_CONTAINER"]
+    script = 'cd "${LAUNCHPLANE_HOLDS:?}"; ' + command
+    return bed.on_control(shlex.join(["docker", "exec", container, "sh", "-ec", script, "holds", *arguments]))
+
+
+def hold(point: str) -> None:
+    if not os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
+        bed.hold(point)
+        return
+    name, _, only = point.partition("?only=")
+    probe_command('printf %s "$2" > "$1"', name, only)
+
+
+def let_go(point: str = "") -> None:
+    if not os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
+        bed.let_go(point)
+        return
+    if point:
+        probe_command('rm -f -- "$1"', point)
+    else:
+        probe_command("rm -f -- first-start-* before.host.* after.host.* refuse.host.* fail.logins.*")
+
+
+def wait_until_stopped_at(point: str) -> None:
+    if not os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
+        bed.wait_until_stopped_at(point)
+        return
+    wait_for(
+        lambda: probe_command('test -f "$1" && ! flock -xn "$1" true && echo reached || true', point).strip() == "reached",
+        seconds=90,
+    )
+
+
+def watch_description() -> Product:
+    supplied = os.getenv("LAUNCHPLANE_FIRST_START_DESCRIPTION")
+    return Product.model_validate_json(supplied) if supplied else first_start_product()
+
+
 @pytest.fixture
 def odoo() -> Iterator[str]:
     product = f"step78-{uuid.uuid4().hex[:16]}"
+    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        if not os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
+            pytest.fail("Install and enable the first-start test probe on the assigned throwaway before running this watch.")
+        describe(product, watch_description())
+        let_go()
+        try:
+            yield product
+        finally:
+            let_go()
+        return
     serve_recorded_git_host()
     try:
         describe(product, first_start_product())
-        with launchplane_held():
+        with bed.launchplane_held():
             yield product
     finally:
         stop_recorded_git_host()
 
 
-def visit_attachment(product: str, container: str) -> bytes:
-    lookup = f"""attachment = env["ir.attachment"].search([("name", "=", {ATTACHMENT!r})])
+def visit_attachment(product: str, container: str, build: str, attachment: str) -> bytes:
+    lookup = f"""attachment = env["ir.attachment"].search([("name", "=", {attachment!r})])
 print(attachment.id, attachment._get_raw_access_token())
 """
     # Only the visitor gets the file authorization, over stdin and then in the HTTP form body on loopback.
@@ -213,7 +259,7 @@ with requests.Session() as visitor:
         raise SystemExit(f"Odoo answered the attachment download with HTTP {{download.status_code}}.")
     print(base64.b64encode(download.content).decode())
 """
-    reader = shlex.join(["docker", "run", "--rm", "-i", "--network", "host", "--entrypoint", "python3", build_of(RUN), "-c", visit])
+    reader = shlex.join(["docker", "run", "--rm", "-i", "--network", "host", "--entrypoint", "python3", build, "-c", visit])
     content = on_scratch(f"docker exec -i {container} {SERVER} shell --no-http --log-level=error | {reader}", given=lookup)
     return base64.b64decode(content.strip(), validate=True)
 
@@ -221,24 +267,34 @@ with requests.Session() as visitor:
 def test_first_start_from_descriptions(odoo: str) -> None:
     site, failing = f"{odoo}-website", f"{odoo}-refused"
     describe(site, Product())
-    describe(failing, first_start_product())
+    describe(failing, watch_description())
     print(f"New watch: website at testing.{site}.test and Odoo at testing.{odoo}.test/web/login", flush=True)  # noqa: T201
     assert ask_and_wait(f"/lanes/{site}/testing/move", {"build": "nginx:1.30.6-alpine"})[0] == 200
     page = on_scratch(f"curl -fsS -H 'Host: testing.{site}.test' http://127.0.0.1/")
     assert "Welcome to nginx!" in page
     print("Website serves its welcome page.", flush=True)  # noqa: T201
-    move = f"/lanes/{odoo}/testing/move?wait=230"
+    move = f"/lanes/{odoo}/testing/move"
     headers = {"Idempotency-Key": str(uuid.uuid4())}
-    status, moved = ask(move, {"run": RUN}, 240, headers)
-    assert status == 200 and moved.get("outcome") == "switched", moved
+    status, admitted = ask(move, {"run": RUN}, headers=headers)
+    assert status == 202, admitted
+    finished = request_ended(admitted["id"], seconds=240)
+    assert finished["stands"] == "done", finished["error"]
+    moved = finished["answer"]
+    assert moved["outcome"] == "switched", moved
     container = moved["container_receiving_visitors"]
-    downloaded = visit_attachment(odoo, container)
-    assert downloaded == ATTACHMENT_BYTES
+    kind = watch_description().odoo
+    assert kind and kind.first_start
+    downloaded = visit_attachment(odoo, container, admitted["build"], kind.attachment)
+    assert downloaded == kind.first_start.attachment
     with pytest.raises(SystemExit, match="Access Denied"):
         SignedIn(odoo, LANE)
-    print(f"Odoo served {ATTACHMENT} through testing.{odoo}.test: {downloaded.decode().strip()}. Factory login refused.", flush=True)  # noqa: T201
-    assert ask(move, {"run": RUN}, 240, headers) == (200, moved)
-    _, again = ask(move, {"run": RUN}, 240)
+    print(  # noqa: T201
+        f"Odoo served all {len(downloaded)} bytes of {kind.attachment} through testing.{odoo}.test. Factory login refused.",
+        flush=True,
+    )
+    status, replay = ask(move, {"run": RUN}, headers=headers)
+    assert status == 202 and replay["id"] == admitted["id"], replay
+    _, again = ask_and_wait(move, {"run": RUN}, 240)
     assert (again["outcome"], again["data_set"], again["container_receiving_visitors"], again["did"]) == (
         "unchanged",
         moved["data_set"],
@@ -247,10 +303,12 @@ def test_first_start_from_descriptions(odoo: str) -> None:
     )
     print(f"Both repeat asks kept {container} on {moved['data_set']}.", flush=True)  # noqa: T201
     hold("first-start-refuse")
-    status, refused = ask(f"/lanes/{failing}/testing/move?wait=230", {"run": RUN}, 240)
+    status, refused = ask_and_wait(f"/lanes/{failing}/testing/move", {"run": RUN}, 240)
     assert status == 503 and "The bed refused the final transaction." in refused["error"], refused
     assert on_scratch(f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Host: testing.{failing}.test' http://127.0.0.1/") == "404"
     assert all(part["product"] != failing for part in ask("/running")[1]["instances"])
+    [preserved] = first_start_pairs(failing)
+    assert preserved["set_aside"] and preserved["files"] and preserved["volumes"]
     print("Forced initializer refusal left its data set aside and its address returned 404.", flush=True)  # noqa: T201
 
 
@@ -285,10 +343,15 @@ def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, inter
     wait_for(at_commit, 160)
     [old] = first_start_pairs(odoo)
     pair = old["data_set"]
+    completion = "select value from ir_config_parameter where key = 'launchplane.first_start'"
+    assert query_pair(odoo, pair, completion) == (pair if when == "after" else "")
     modules = query_pair(odoo, pair, "select count(*) from ir_module_module where state = 'installed'")
     assert int(modules) > 0
     if interruption == "launchplane":
-        kill_held_launchplane()
+        if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+            bed.crash_odoo_service("worker")
+        else:
+            bed.kill_held_launchplane()
     elif interruption == "docker":
         on_scratch("systemctl restart docker")
     else:
@@ -313,6 +376,7 @@ def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, inter
     pairs = first_start_pairs(odoo)
     [active] = [each for each in pairs if each["data_set"] == moved["data_set"]]
     assert not active["set_aside"]
+    assert query_pair(odoo, active["data_set"], completion) == active["data_set"]
     if when == "before":
         [kept] = [each for each in pairs if each["set_aside"]]
         assert kept["data_set"] == pair != active["data_set"]

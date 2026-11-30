@@ -1,10 +1,18 @@
+import json
+import secrets
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+import httpx2
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from fastapi.testclient import TestClient
 from githubkit import GitHub
 
@@ -12,7 +20,7 @@ from launchplane import api
 from launchplane.act import Lanes
 from launchplane.api import create_app
 from launchplane.container_host import ContainerHost
-from launchplane.git_host import TOKEN_VARIABLE, Builds, GitHostError, NotABuild
+from launchplane.git_host import TOKEN_VARIABLE, Builds, GitHostError, NotABuild, reader
 from launchplane.product import Product, ProductFolder
 from launchplane.record import Record
 from launchplane.worker import Worker
@@ -21,7 +29,7 @@ from tests.given_secrets import NO_SECRETS, GivenSecrets
 from tests.odoo_product import TK
 from tests.pretend_host import PretendHost, PretendProxy
 from tests.pretend_record import PretendRecord
-from tests.recorded_git_host import IMAGE, LATER_RUN, REPOSITORY, RUN, WORKFLOW, answers, build_of, serve
+from tests.recorded_git_host import IMAGE, LATER_RUN, REPOSITORY, RUN, WORKFLOW, answers, build_of, serve, zipped
 from tests.recording_docker import RecordingDocker
 
 type Runs = dict[int, dict[str, Any]]
@@ -120,6 +128,14 @@ def test_what_cannot_be_read_as_a_run_and_its_manifest_verifies_nothing(name: st
     runs, run = UNREAD[name]
     with pytest.raises(GitHostError, match="no build was verified and nothing was changed") as refused:
         builds_from(runs).asked("tk", None, run)
+    assert not isinstance(refused.value, NotABuild)
+
+
+def test_an_expired_manifest_leaves_the_published_digest_unknown(builds_from: Callable[[Runs], Builds]) -> None:
+    runs = answers()
+    runs[RUN]["artifacts"]["artifacts"][0]["expired"] = True
+    with pytest.raises(GitHostError, match="expired") as refused:
+        builds_from(runs).asked("tk", None, RUN)
     assert not isinstance(refused.value, NotABuild)
 
 
@@ -279,3 +295,42 @@ def test_a_queued_literal_cannot_prepare_or_switch_after_the_website_declares_a_
     kept = app.get(queued.headers["location"]).json()
     assert kept["stands"] == "failed" and refused.json()["error"] in kept["error"]
     assert prepared == [] and not host.instances and not proxy.written
+
+
+def test_reader_signs_in_and_uses_repository_scoped_read_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    app_id = str(uuid4().int >> 96)
+    (tmp_path / "private-key.pem").write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    (tmp_path / "app-id").write_text(app_id)
+    (tmp_path / "installation-id").write_text("12")
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv(TOKEN_VARIABLE, "unused-legacy-credential")
+    token = secrets.token_urlsafe()
+    installations: list[str] = []
+    run = answers()[RUN]
+    artifact = run["artifacts"]["artifacts"][0]["id"]
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if request.method == "POST" and path == "/app/installations/12/access_tokens":
+            claims = jwt.decode(request.headers["Authorization"].removeprefix("Bearer "), key.public_key(), algorithms=["RS256"])
+            assert claims["iss"] == app_id
+            assert json.loads(request.content) == {"repositories": [REPOSITORY.split("/")[1]], "permissions": {"actions": "read"}}
+            installations.append(path)
+            return httpx2.Response(201, json={"token": token, "expires_at": "2099-01-01T00:00:00Z"})
+        if request.url.host == "artifact.invalid":
+            assert "Authorization" not in request.headers
+            return httpx2.Response(200, content=zipped(run["manifest"]))
+        assert request.headers["Authorization"] == f"token {token}"
+        if path.endswith(f"/artifacts/{artifact}/zip"):
+            return httpx2.Response(302, headers={"Location": "https://artifact.invalid/download"})
+        if path.endswith("/artifacts"):
+            return httpx2.Response(200, json=run["artifacts"])
+        assert path.endswith(f"/runs/{RUN}")
+        return httpx2.Response(200, json=run["run"])
+
+    client = reader(REPOSITORY)
+    client.config = replace(client.config, transport=httpx2.MockTransport(respond))
+    with client:
+        assert Builds(lambda _: TK, client).asked("site", None, RUN) == build_of(RUN)
+    assert len(installations) == 1

@@ -1,0 +1,87 @@
+from contextlib import nullcontext
+from typing import cast
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from odoo.exceptions import ValidationError
+from odoo.tests import TransactionCase
+
+from launchplane.git_host import GitHostError, NotABuild
+from launchplane.judge import Work
+from launchplane.product import ProductError
+from launchplane.record import Asked, Gate, Refused
+from launchplane.workflow import Publisher
+
+from .. import store
+from ..requests import ProductRecord, records
+
+
+class TestPublishing(TransactionCase):
+    def setUp(self) -> None:
+        super().setUp()
+        secrets = Mock()
+        secrets.secrets_seen.return_value = frozenset()
+        self.store = store.RequestStore(self.env.registry, Gate(secrets))
+        checks = cast(TestCase, self)
+        self.raises = checks.assertRaises
+        checks.enterContext(patch.object(self.store, "transaction", return_value=nullcontext(self.env)))
+        self.products = records(self.env, ProductRecord)
+        self.source = {"repository": "owner/site", "workflow": ".github/workflows/build.yml", "image": "ghcr.io/owner/site"}
+        self.site = self.products.create({"name": "site", "description": {"publisher": self.source}})
+        self.asked = Asked(product="site", lane="testing", work=Work.MOVE, run=45_278_647_986)
+        self.image = self.source["image"] + "@sha256:" + "a" * 64
+
+    def test_request_keeps_the_verified_digest_and_replays_before_reading_the_publisher(self) -> None:
+        with patch.object(store, "published_build", return_value=self.image):
+            first = self.store.admit(self.asked, "operator", "first")
+            another = self.store.admit(self.asked, "operator", "another")
+            self.assertEqual(first.id, another.id)
+            later_run = self.asked.model_copy(update={"run": 45_291_692_474})
+            second = self.store.admit(later_run, "operator", "second")
+        self.assertNotEqual(second.id, first.id)
+        self.site.write({"description": {}})
+        with patch.object(store, "published_build", side_effect=AssertionError("Replay contacted the publisher")):
+            self.assertEqual(self.store.admit(self.asked, "operator", "first").build, self.image)
+            self.assertEqual(self.store.admit(self.asked, "operator", "another").run, self.asked.run)
+            with self.raises(Refused):
+                self.store.admit(later_run, "operator", "first")
+            literal = self.store.admit(self.asked.model_copy(update={"run": None, "build": self.image}), "operator", "literal")
+        self.assertNotEqual(literal.id, second.id)
+        self.assertIsNone(literal.run)
+        kept = self.store.read(first.id)
+        self.assertIsNotNone(kept)
+        if kept is not None:
+            self.assertEqual((kept.run, kept.build, kept.replaced_by), (self.asked.run, self.image, second.id))
+
+    def test_verification_failure_or_changed_publisher_leaves_the_lane_queue_alone(self) -> None:
+        with self.raises(NotABuild):
+            self.store.admit(self.asked.model_copy(update={"build": self.image, "run": None}), "operator", "literal")
+        with patch.object(store, "published_build", side_effect=GitHostError("Publisher unavailable")), self.raises(GitHostError):
+            self.store.admit(self.asked, "operator", "unread")
+
+        def replace_publisher(*_args: object) -> str:
+            self.site.write({"description": {"publisher": self.source | {"workflow": ".github/workflows/replacement.yml"}}})
+            return self.image
+
+        with patch.object(store, "published_build", replace_publisher), self.raises(Refused):
+            self.store.admit(self.asked, "operator", "changed")
+        self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", self.asked.product)]), 0)
+
+    def test_the_registered_product_owns_its_kind_and_rejects_invalid_descriptions(self) -> None:
+        with self.raises(ProductError):
+            self.store.product("unregistered")
+        with self.raises(ValidationError):
+            self.site.write({"description": []})
+        with self.raises(ValidationError):
+            self.site.write({"description": {"publisher": self.source | {"repository": "missing-owner"}}})
+        self.assertEqual(self.store.product("site").publisher, Publisher(**self.source))
+        odoo = self.source | {
+            "addons_path": ["/opt/project/addons"],
+            "modules": ["base"],
+            "attachment": "fixture",
+            "sha256": "0" * 64,
+        }
+        with self.raises(ValidationError):
+            self.site.write({"description": {"odoo": odoo}})
+        self.site.write({"description": {"database": {"image": "postgres"}, "odoo": odoo}})
+        self.assertIsNotNone(self.store.product("site").odoo)

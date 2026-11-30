@@ -148,6 +148,11 @@ def install() -> None:
         from . import self_release
 
         self_release.install()
+    if os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
+        from .host_holds import HeldHost
+
+        host.from_environment = HeldHost.from_environment
+
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")
     if "lane_worker" in sys.argv:

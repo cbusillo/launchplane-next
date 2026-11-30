@@ -30,13 +30,17 @@ class Product(BaseModel, extra="forbid", frozen=True):
     odoo: Odoo | None = None
 
     @model_validator(mode="after")
-    def check_one_publisher(self) -> Self:
+    def check_odoo_description(self) -> Self:
         if self.publisher is not None and self.odoo is not None:
             raise ValueError("Declare the Odoo publisher once, in odoo.")
+        if self.odoo is not None and self.database is None:
+            raise ValueError("Declare the database image for the Odoo product.")
         return self
 
     def named_build(self, name: str, image: str | None, run: int | None = None) -> str | tuple[Publisher, int] | Stop:
-        source = self.odoo or self.publisher
+        source = self.publisher
+        if odoo := self.odoo:
+            source = Publisher(odoo.repository, odoo.workflow, odoo.image)
         if source is not None and run is not None and image is None:
             return source, run
         if source is None and image is not None and run is None:

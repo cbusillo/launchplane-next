@@ -1,13 +1,14 @@
-import asyncio
 import json
 import logging
 import os
+import signal
 import ssl
+import subprocess
+import sys
 import time
 from contextlib import suppress
 
-from aiodocker import Docker, DockerError
-from aiohttp import ClientError
+from aiodocker import Docker
 from docker import DockerClient
 from docker.auth import resolve_repository_name
 from docker.errors import ImageNotFound
@@ -48,18 +49,36 @@ class HostImages:
             return
         started = time.monotonic()
         try:
-            asyncio.run(self.pull(image, published=published))
+            self.pull(image, published=published)
             with attempting(f"Verifying fetched image {image}", self.address):
                 self.client.images.get(image)
-        except TimeoutError:
+        except subprocess.TimeoutExpired:
             raise ContainerHostRefused(f"{action} exceeded its {PULL_SECONDS:g} s deadline.") from None
-        except (DockerError, ClientError, ContainerHostError, OSError, json.JSONDecodeError) as error:
+        except (ContainerHostError, OSError) as error:
             raise ContainerHostRefused(f"{action} failed: {cleaned(str(error), self.secrets.seen)}") from None
         logging.getLogger(__name__).info("Fetched %s in %.2f s", image, time.monotonic() - started)
 
-    async def pull(self, image: str, *, published: bool) -> None:
+    def pull(self, image: str, *, published: bool) -> None:
         registry, _ = resolve_repository_name(image)
-        login = self.login if published and registry == self.registry else None
-        async with asyncio.timeout(PULL_SECONDS), async_client(self.client) as docker:
-            async for _ in docker.images.pull(image, auth=login, stream=True):
-                pass
+        api = self.client.api
+        options = {
+            "image": image,
+            "address": self.address,
+            "version": api.api_version,
+            "cert": api.cert,
+            "verify": api.verify,
+            "login": self.login if published and registry == self.registry else {},
+            "seconds": PULL_SECONDS,
+        }
+        result = subprocess.run(
+            [sys.executable, "-m", "launchplane.pull"],
+            input=json.dumps(options),
+            capture_output=True,
+            text=True,
+            timeout=PULL_SECONDS,
+            check=False,
+        )
+        if result.returncode == -signal.SIGALRM:
+            raise subprocess.TimeoutExpired("image pull", PULL_SECONDS)
+        if result.returncode:
+            raise ContainerHostRefused(result.stderr.strip() or f"Image pull exited with status {result.returncode}.")
