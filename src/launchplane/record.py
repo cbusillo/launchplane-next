@@ -252,13 +252,8 @@ class Taken(NamedTuple):
     again: bool
 
 
-class Record(Protocol):
-    def write(self, asked: Asked, asked_by: str, idempotency_key: str | None) -> Request: ...
-    def kept_for(self, asked: Asked, idempotency_key: str) -> Request | None: ...
+class WorkerRecord(Protocol):
     def read(self, request: int) -> Kept | None: ...
-    def unfinished(self) -> list[Kept]: ...
-    def recently_ended(self) -> list[Request]: ...
-    def ended_lately(self) -> list[Kept]: ...
     def next_up(self) -> list[Request]: ...
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]: ...
     def take_up(self, request: int) -> Taken | None: ...
@@ -269,10 +264,18 @@ class Record(Protocol):
     def end(
         self, attempt: int, stands: Stands, answer: dict[str, Any] | None, error: str | None, *, decided: Verdict | None = None
     ) -> bool: ...
-    def give_up(self, request: int, last: int) -> Request | None: ...
-    def cancel(self, request: int, by: str) -> Request | None: ...
     def cancel_asked(self, request: int) -> bool: ...
     def refuse_cancel(self, request: int, why: str) -> None: ...
+
+
+class Record(WorkerRecord, Protocol):
+    def write(self, asked: Asked, asked_by: str, idempotency_key: str | None) -> Request: ...
+    def kept_for(self, asked: Asked, idempotency_key: str) -> Request | None: ...
+    def unfinished(self) -> list[Kept]: ...
+    def recently_ended(self) -> list[Request]: ...
+    def ended_lately(self) -> list[Kept]: ...
+    def give_up(self, request: int, last: int) -> Request | None: ...
+    def cancel(self, request: int, by: str) -> Request | None: ...
 
 
 def database() -> str:
@@ -505,6 +508,27 @@ def with_history(session: Session, gate: Gate, rows: Sequence[DictRow]) -> list[
     ]
 
 
+# A lane's turn is a lock held by a connection of its own, so it is let go when the work ends or this Launchplane dies,
+# and never apart from the work. What is given asks that connection whether it still holds the lock.
+@contextmanager
+def lane_turn(database_name: str, gate: Gate, product: str, lane: str) -> Generator[Held | None]:
+    try:
+        connection = psycopg.connect(database_name, autocommit=True)
+    except psycopg.Error as error:
+        raise unreachable("taking a lane's turn", error) from error
+    with closing(connection), connection.cursor(row_factory=dict_row) as cursor:
+        session = Session(cursor)
+
+        def held() -> bool:
+            try:
+                return asked_once(session, "asking whether a lane's turn is held", Sql.TURN_HELD, None)["held"] > 0
+            except RecordError:
+                return False
+
+        ours = asked_once(session, "taking a lane's turn", Sql.TAKE_TURN, gate.made(f"{product}/{lane}"))["ours"]
+        yield held if ours else None
+
+
 class PostgresRecord(Record):
     def __init__(self, database_named: str, secrets: Secrets, seconds_to_reach: float = SECONDS_TO_REACH_THE_DATABASE) -> None:
         self.database = database_named
@@ -602,27 +626,7 @@ class PostgresRecord(Record):
             return [Request.model_validate(row) for row in session.execute(Sql.NEXT_UP).fetchall()]
 
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
-        return self.turn_held(product, lane)
-
-    # A lane's turn is a lock held by a connection of its own, so it is let go when the work ends or this Launchplane dies,
-    # and never apart from the work. What is given asks that connection whether it still holds the lock.
-    @contextmanager
-    def turn_held(self, product: str, lane: str) -> Generator[Held | None]:
-        try:
-            connection = psycopg.connect(self.database, autocommit=True)
-        except psycopg.Error as error:
-            raise unreachable("taking a lane's turn", error) from error
-        with closing(connection), connection.cursor(row_factory=dict_row) as cursor:
-            session = Session(cursor)
-
-            def held() -> bool:
-                try:
-                    return asked_once(session, "asking whether a lane's turn is held", Sql.TURN_HELD, None)["held"] > 0
-                except RecordError:
-                    return False
-
-            ours = asked_once(session, "taking a lane's turn", Sql.TAKE_TURN, self.gate.made(f"{product}/{lane}"))["ours"]
-            yield held if ours else None
+        return lane_turn(self.database, self.gate, product, lane)
 
     # A request found working with nobody holding its lane was interrupted, and is taken up again however often that was.
     def take_up(self, request: int) -> Taken | None:

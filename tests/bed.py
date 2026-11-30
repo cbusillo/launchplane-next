@@ -11,8 +11,9 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import pytest
 
@@ -47,6 +48,8 @@ def ask(
 ) -> tuple[int, dict[str, Any]]:
     data = None if body is None else json.dumps(body).encode()
     headers = {"Content-Type": "application/json"} | (headers or {})
+    if bearer := os.environ.get("LAUNCHPLANE_TEST_BEARER"):
+        headers["Authorization"] = f"Bearer {bearer}"
     request = urllib.request.Request(f"{LAUNCHPLANE_URL}{path}", data=data, headers=headers)  # noqa: S310
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
@@ -57,7 +60,20 @@ def ask(
 
 # A call that changes a lane is kept as a request. The tests wait for it to end, and so read the answer it ended with.
 def ask_and_wait(path: str, body: dict[str, Any], timeout: float = 120) -> tuple[int, dict[str, Any]]:
-    return ask(f"{path}?wait={timeout - 10:g}", body, timeout)
+    if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        return ask(f"{path}?wait={timeout - 10:g}", body, timeout)
+    key = {"Idempotency-Key": str(uuid4())}
+    deadline = time.monotonic() + timeout
+    status, admitted = ask(path, body, headers=key)
+    while status == 503 and time.monotonic() < deadline:
+        time.sleep(0.1)
+        status, admitted = ask(path, body, headers=key)
+    if status != 202:
+        return status, admitted
+    result = request_ended(admitted["id"], seconds=timeout)
+    if result["stands"] == "done":
+        return 200, result["answer"]
+    return (422, result["answer"]) if result["answer"] is not None else (503, {"error": result["error"]})
 
 
 def remove_product_copies(product: str) -> None:
@@ -79,12 +95,31 @@ def wait_for(condition: Callable[[], bool], seconds: float) -> None:
         time.sleep(0.1)
 
 
+ODOO_COMPOSE = "cd /opt/launchplane-odoo/deploy/odoo && docker compose"
+
+
 def launchplane_answers() -> bool:
+    path = "/requests" if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER") else "/"
     try:
-        with urllib.request.urlopen(f"{LAUNCHPLANE_URL}/", timeout=2) as page:  # noqa: S310 the configured test bed
+        with urllib.request.urlopen(f"{LAUNCHPLANE_URL}{path}", timeout=2) as page:  # noqa: S310 the configured test bed
             return page.status == 200
     except OSError:
         return False
+
+
+def odoo_pid(service: str) -> int:
+    return int(on_control(f'{ODOO_COMPOSE} ps -aq {service} | xargs docker inspect --format "{{{{.State.Pid}}}}"').strip())
+
+
+def crash_odoo_service(service: Literal["odoo", "worker"]) -> None:
+    peer = "worker" if service == "odoo" else "odoo"
+    before, survivor = odoo_pid(service), odoo_pid(peer)
+    assert min(before, survivor) > 1
+    on_control(f"kill -KILL {before:d}")
+    wait_for(lambda: odoo_pid(service) not in (0, before), seconds=30)
+    assert odoo_pid(peer) == survivor
+    if service == "odoo":
+        wait_for(launchplane_answers, seconds=60)
 
 
 # What docs/requests.md gives to put back a Launchplane systemd has stopped restarting. It forgets the starts counted so far.
@@ -94,6 +129,9 @@ FORGET_STARTS = "systemctl reset-failed launchplane"
 
 # The starts before it are forgotten first, so no test is refused a restart for the kills of the tests before it.
 def kill_launchplane() -> None:
+    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        crash_odoo_service("worker")
+        return
     on_control(f"{FORGET_STARTS}; systemctl kill --signal=KILL launchplane")
     wait_for(launchplane_answers, seconds=30)
 
@@ -130,11 +168,18 @@ def kill_launchplane_and_end_the_request_working_on(product: str, lane: str) -> 
 
 
 def request_ended(request: int, *, seconds: float = 120) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+
     def has_ended() -> bool:
-        return ask(f"/requests/{request}")[1]["stands"] in ("done", "failed", "cancelled", "replaced")
+        nonlocal result
+        status, result = ask(f"/requests/{request}")
+        if status == 503:
+            return False
+        assert status == 200, result
+        return result["stands"] in ("done", "failed", "cancelled", "replaced")
 
     wait_for(has_ended, seconds=seconds)
-    return ask(f"/requests/{request}")[1]
+    return result
 
 
 def kill_once(call: Callable[[], object], seen: Callable[[], bool], kill: Callable[[], None] = kill_launchplane) -> None:

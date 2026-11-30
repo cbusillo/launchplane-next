@@ -1,6 +1,6 @@
 # The move
 
-`POST /lanes/{product}/{lane}/move` with `{"build": "<image>"}` moves one lane to one build. The call is kept as a [request](requests.md) and answered `202` at once; with `?wait=<seconds>` it answers as below when the move ends. The lane answers at the web address `{lane}.{product}.test`. Product and lane are lowercase letters, digits and hyphens.
+`POST /lanes/{product}/{lane}/move` with `{"build": "<image>"}` moves one lane to one build. The call is kept as a [request](requests.md) and answered `202` at once. On Odoo, poll its Location for the outcome described below. The port 8700 watch commands exercise the prototype. The lane answers at the web address `{lane}.{product}.test`. Product and lane are lowercase letters, digits and hyphens.
 
 A move of a product that declares an update, to another build than the one serving, is [a release that updates](odoo.md#a-release-that-updates): it copies the lane's data behind the back soon page, updates the copy, and switches to it. What is below is every other move.
 

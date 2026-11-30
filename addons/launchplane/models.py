@@ -1,16 +1,16 @@
 import json
 from typing import LiteralString
 
-from odoo import fields, models
+from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools import SQL
 
 from . import inventory
 
 
-def inventory_rows(collection: str, columns: LiteralString, identity: LiteralString) -> SQL:
+def inventory_rows(env: api.Environment, collection: str, columns: LiteralString, identity: LiteralString) -> SQL:
     try:
-        rows = json.loads(inventory.read_running())[collection]
+        rows = json.loads(inventory.read_running(env))[collection]
     except inventory.HostUnreadable as error:
         raise UserError(str(error)) from error
     return SQL(
@@ -32,7 +32,7 @@ class Lane(models.Model):
 
     @property
     def _table_sql(self) -> SQL:
-        return inventory_rows("lanes", "product text, lane text", "ROW(product, lane)::text")
+        return inventory_rows(self.env, "lanes", "product text, lane text", "ROW(product, lane)::text")
 
 
 class Instance(models.Model):
@@ -47,7 +47,7 @@ class Instance(models.Model):
 
     @property
     def _table_sql(self) -> SQL:
-        return inventory_rows("instances", "container text, build text, state text", "container")
+        return inventory_rows(self.env, "instances", "container text, build text, state text", "container")
 
 
 class DataSet(models.Model):
@@ -60,4 +60,4 @@ class DataSet(models.Model):
 
     @property
     def _table_sql(self) -> SQL:
-        return inventory_rows("data_sets", "product text, lane text, data_set text", "ROW(product, lane, data_set)::text")
+        return inventory_rows(self.env, "data_sets", "product text, lane text, data_set text", "ROW(product, lane, data_set)::text")

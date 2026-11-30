@@ -17,7 +17,7 @@ from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
-from launchplane.record import Event, Held, Interrupted, Kept, Record, RecordError, Reply, Request, Stands, put_back_told
+from launchplane.record import Event, Held, Interrupted, Kept, RecordError, Reply, Request, Stands, WorkerRecord, put_back_told
 from launchplane.secret_boundary import Secrets
 from launchplane.steps import Command, MaintenanceOutcome, MaintenanceResult, MoveResult, Outcome, RetireOutcome, RetireResult, Sent
 from launchplane.telling import LOOKS, NOBODY, Answered, Said, Witness
@@ -124,7 +124,7 @@ def accounted(answer: Answer, read: Callable[[], Kept | None]) -> Answer:
 # Several threads each take the oldest request of a lane none of them is on, so a lane has one worker and its requests
 # run in the order they came, while different lanes are worked at once.
 class Worker:
-    def __init__(self, record: Record, lanes: Carries, secrets: Secrets, sleep: Callable[[float], None] = time.sleep) -> None:
+    def __init__(self, record: WorkerRecord, lanes: Carries, secrets: Secrets, sleep: Callable[[float], None] = time.sleep) -> None:
         self.sleep = sleep
         self.record = record
         self.lanes = lanes

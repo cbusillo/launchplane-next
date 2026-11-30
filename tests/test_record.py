@@ -3,7 +3,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
-from typing import Any, LiteralString, get_args, get_origin, get_type_hints
+from typing import Any, LiteralString, get_args, get_origin, get_protocol_members, get_type_hints
 
 import psycopg
 import pytest
@@ -537,7 +537,7 @@ def called_with_the_secret_everywhere(record: Record, method: str) -> None:
 
 
 def calls_that_keep_the_secret(record: Record) -> set[str]:
-    calls = [name for name, member in vars(Record).items() if callable(member) and not name.startswith("_")]
+    calls = sorted(get_protocol_members(Record))
     kept: set[str] = set()
     for call in calls:
         called_with_the_secret_everywhere(record, call)
