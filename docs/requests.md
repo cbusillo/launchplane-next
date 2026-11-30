@@ -15,7 +15,7 @@ curl -X POST http://launchplane.shiny:8700/requests/<id>/cancel
 
 Each of the five calls writes a request and answers `202` with the request and a `Location` header, `/requests/<id>`. Nothing on the host has changed yet.
 
-- **`?wait=<seconds>`**, up to 3600. The call answers when the request ends, with the status and body the call had before requests were kept: `200` with the result, `422` with the result for an outcome that is not a success, or `503` with `error` when it stopped. A request that was cancelled answers `409` with `error`, saying by what and what was put back, and one that was replaced answers `409` saying by which request. If the request has not ended in that time, the answer is `202` with the request. The `Location` header is there either way.
+- Odoo answers admission with `202` and the request’s `Location`, including an idempotent replay. Poll that location until `stands` is terminal, then read `answer` or `error`. A legacy `wait` query parameter has no effect.
 - **Asking the same thing of a lane while a request for it is waiting or working** writes nothing, replaces nothing and answers with that request, without a key or with one not used before. The same thing is the same call, lane, build, publishing run and data set named for deleting. If that request is being cancelled, the call writes a new one.
 - **Asking anything else of a lane** writes a new request, which waits. A lane has at most one request at work and one waiting, and the new request takes the waiting place. The request at work is not touched by it: it ends only by finishing, by failing, or by a [cancel](#cancelling) or a [give-up](#giving-up) a person asks for. The request that was waiting ends as `replaced`, with nothing done, and its `replaced_by` names the new request. The new request is worked once the one at work has ended. The record itself refuses a lane a second request that waits.
 - **`Idempotency-Key: <text>`**. The same key with the same call and body answers with the request already written, whether or not it has ended. The same key with anything else answers `409` and writes nothing. A key is never forgotten and never shown: the record keeps only its SHA-256 digest. A key says only that a call is one sent before: a call with a key not used before is held to its lane's rule like any other. When it is answered with a request already waiting or working, the key is kept against that request, so the same key sent again at any later time answers with that request, however it has ended.
@@ -37,7 +37,7 @@ A website that declares a publisher takes a publishing run. If it gains a publis
 | `run` | The [publishing run](odoo.md#a-build-is-a-publishing-run) a website or Odoo move named. Its `build` is then the image that run was verified to have published. |
 | `asked_by`, `asked_at` | The address the call came from, and when. Nobody is known by name yet. |
 | `stands` | `waiting`, `working`, `done`, `failed`, `cancelled` or `replaced`. |
-| `ended_at`, `answer`, `error` | When it ended; the result the call answers with `?wait=`, or for a cancelled request what [cancelling](#cancelling) left; the real error of a request that failed, or why a request that is still working is not finished yet. |
+| `ended_at`, `answer`, `error` | When it ended; the result a caller reads at the request’s location, or for a cancelled request what [cancelling](#cancelling) left; the real error of a request that failed, or why a request that is still working is not finished yet. |
 | `cancel_asked_at`, `cancel_asked_by` | When a cancel was asked, and by what: `a call from the address <address>`. `null` when none was asked. A request written before November 20, 2026 may say `request <id>`: a newer request then cancelled the older. |
 | `replaced_by` | The newer request for the lane that took the waiting place from this one. `null` unless it stands as `replaced`. |
 | `cancel_refused` | Why a cancel that was asked was not carried out: see [cancelling](#cancelling). For a move it is written by whoever learns it at the gate, the call that cancels or the worker. |
@@ -127,7 +127,7 @@ Putting a lane back never deletes data: a data set the request made, and a datab
 | `404` | `error` | The record holds no such request. |
 | `503` | `error` | The record could not be reached, or the cancel is recorded and the gate gave no answer. The answer says which. |
 
-With `?wait=<seconds>` the call answers as soon as the answer is known: the request is cancelled and its lane put back, its cancel was refused, or it has ended.
+Odoo authenticates cancellation before looking up the ID. An anonymous caller receives 401. An authorized caller receives a plain JSON 404 for a missing ID. Poll the request location after a 202 to see when cleanup finishes.
 
 ## Giving up
 
@@ -201,7 +201,7 @@ A value is judged as an answer is: on the value itself, whatever characters the 
 - While the last request taken up for a lane is a move that answered `check failed`, the card reads `move failed` where it would read `unfinished` or `left unfinished` for a lane no instance serves, and says that asking for that build again fails the same way until what the check found is put right. Nothing of that move was left part way: its instance is gone and nothing was switched. A request that waits for the lane does not change this until it is taken up. Anything else found on the lane, a stopped proxy among them, reads as `left unfinished` as it would without that move. Once the request has left the page, 10 minutes after it ended, the same lane reads as `left unfinished` again.
 - A request for a lane with nothing on the host yet has a card of its own.
 - A lane is `work under way` while a request for it stands as working in the record. `work` and `a_move_is_at_work` in `/running` come from there too.
-- When the record cannot be read, or does not answer a reading within 6 s (3 s to reach the database and 3 s more to answer), the first card says so with the error. The host is still shown, and no request is. Whether a request is at work on a lane is then not known, on either of the two readings of the record a status makes: each lane says so, its condition is `could not be read` unless something in it is wrong whatever a request is doing, and a finding that would be under way or left unfinished shows as `could not be read`. `/running` has the error in `record_error`, an empty `requests`, and `a_move_is_at_work` as `null` for every lane.
+- With Odoo’s PostgreSQL stopped, the inventory route reads the bed host and shows the record warning. Its `record_error` explains the outage, and each lane’s `a_move_is_at_work` is unknown. If PostgreSQL hangs during Odoo dispatch, Launchplane is down. An unanswered request supplies no current status.
 
 ## The database
 

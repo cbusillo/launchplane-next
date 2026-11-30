@@ -1,0 +1,378 @@
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Generator, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import partial
+from typing import Any, Literal
+from uuid import uuid4
+
+import pytest
+import requests
+
+from tests.bed import (
+    CONTROL_SHELL,
+    LAUNCHPLANE_URL,
+    ODOO_COMPOSE,
+    SCRATCH_ADDRESS,
+    crash_odoo_service,
+    odoo_pid,
+    on_control,
+    on_scratch,
+    request_loop,
+    server_answering,
+    wait_for,
+)
+
+pytestmark = pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="needs the isolated Odoo executor probe")
+HOLDS = "/opt/launchplane-odoo/deploy/odoo/holds"
+PRODUCT = "executor-proof"
+LEFT, RIGHT = "matrix-left", "matrix-right"
+A, B = "nginx:1.30.6-alpine", "nginx:1.31.8-alpine"
+SERVERS = {A: "nginx/1.30.6", B: "nginx/1.31.8"}
+DELAY, ARRIVED, RETURNED = (f"/tmp/launchplane-proof-{name}" for name in ("delay", "arrived", "returned"))  # noqa: S108
+
+
+def web(lane: str) -> str:
+    return f"{lane}.{PRODUCT}.test"
+
+
+def call(path: str, body: dict[str, str] | None = None, key: str | None = None) -> requests.Response:
+    headers = {"Authorization": f"Bearer {os.environ['LAUNCHPLANE_TEST_BEARER']}"}
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    return requests.request("GET" if body is None else "POST", f"{LAUNCHPLANE_URL}{path}", headers=headers, json=body, timeout=30)
+
+
+def move(lane: str, build: str, key: str | None = None) -> requests.Response:
+    return call(f"/lanes/{PRODUCT}/{lane}/move", {"build": build}, key)
+
+
+def location(reply: requests.Response) -> str:
+    assert reply.status_code == 202, reply.text
+    path = reply.headers["Location"]
+    assert path == f"/requests/{reply.json()['id']}"
+    return path
+
+
+def terminal(path: str) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+
+    def ended() -> bool:
+        nonlocal result
+        reply = call(path)
+        reply.raise_for_status()
+        result = reply.json()
+        return result["stands"] in ("done", "failed", "cancelled", "replaced")
+
+    wait_for(ended, seconds=90)
+    return result
+
+
+def sql(query: str, **variables: str) -> str:
+    args = " ".join(f"-v {shlex.quote(f'{name}={value}')}" for name, value in variables.items())
+    command = (
+        "export PGPASSWORD=$(cat /run/secrets/postgres_password); "
+        f"exec psql -XAt -v ON_ERROR_STOP=1 -U postgres -d launchplane_odoo {args}"
+    )
+    return on_control(f"{ODOO_COMPOSE} exec -T db sh -ec {shlex.quote(command)}", given=query).strip()
+
+
+def request_ids(lane: str) -> set[int]:
+    rows = sql("SELECT id FROM launchplane_request WHERE product = :'product' AND lane = :'lane';", product=PRODUCT, lane=lane)
+    return {int(value) for value in rows.splitlines()}
+
+
+@contextmanager
+def armed(point: str, lane: str) -> Generator[None]:
+    path = shlex.quote(f"{HOLDS}/{point}")
+    on_control(f"printf %s {shlex.quote(web(lane))} > {path}")
+    try:
+        yield
+    finally:
+        on_control(f"rm -f {path} {path}.reached")
+
+
+def reached(point: str) -> None:
+    wait_for(lambda: on_control(f"test -f {HOLDS}/{point}.reached && echo reached || true").strip() == "reached", seconds=60)
+
+
+@contextmanager
+def route_monitor() -> Generator[str]:
+    monitor = f"executor-renames-{uuid4().hex[:12]}"
+    on_scratch(
+        f"docker run -d --name {monitor} --network none -v launchplane-proxy-routes:/watch:ro busybox:1.37 "
+        "inotifyd - /watch/routes:y"
+    )
+    try:
+        wait_for(
+            lambda: on_scratch(f"""docker exec {monitor} sh -c 'grep -l "^inotify" /proc/1/fdinfo/* || true'""").strip() != "",
+            seconds=10,
+        )
+        yield monitor
+    finally:
+        on_scratch(f"docker rm -f {monitor}")
+
+
+def renames(monitor: str, lane: str) -> int:
+    return sum(line.split()[-1:] == [f"{web(lane)}.yml"] for line in on_scratch(f"docker logs {monitor}").splitlines())
+
+
+@pytest.fixture(scope="module", autouse=True)
+def serving_lanes() -> Iterator[None]:
+    for lane in (LEFT, RIGHT):
+        assert terminal(location(move(lane, A)))["stands"] == "done"
+        assert server_answering(web(lane)) == SERVERS[A]
+    yield
+
+
+def admission_location(posted: Future[requests.Response], admitted: set[int], web_interrupted: bool) -> str:
+    try:
+        reply = posted.result()
+        if reply.status_code not in (502, 503, 504):
+            return location(reply)
+    except requests.ConnectionError:
+        pass
+    assert web_interrupted
+    return f"/requests/{next(iter(admitted))}" if admitted else ""
+
+
+@pytest.mark.parametrize("point", ["before-commit", "after-commit", "before-switch", "after-switch-reply"])
+@pytest.mark.parametrize("service", ["odoo", "worker"])
+def test_killing_one_process_preserves_the_admission_and_the_single_host_switch(
+    point: str, service: Literal["odoo", "worker"]
+) -> None:
+    original = server_answering(web(LEFT))
+    build = B if original == SERVERS[A] else A
+    rollback = (service, point) == ("odoo", "before-commit")
+    before = request_ids(LEFT)
+    with (
+        route_monitor() as monitor,
+        request_loop(partial(server_answering, web(LEFT))) as moving,
+        request_loop(partial(server_answering, web(RIGHT))) as peer,
+    ):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with armed(point, LEFT):
+                posted = pool.submit(move, LEFT, build, str(uuid4()))
+                reached(point)
+                at_boundary = request_ids(LEFT) - before
+                assert len(at_boundary) == int(point != "before-commit")
+                if point in ("before-commit", "before-switch"):
+                    assert renames(monitor, LEFT) == 0
+                if point == "after-switch-reply":
+                    assert renames(monitor, LEFT) == 1
+                crash_odoo_service(service)
+            path = admission_location(posted, at_boundary, service == "odoo" and point in ("before-commit", "after-commit"))
+        if rollback:
+            assert request_ids(LEFT) == before
+            assert server_answering(web(LEFT)) == original
+        else:
+            result = terminal(path)
+            assert (result["stands"], result["release_verdict"]) == ("done", "committed"), result
+            assert request_ids(LEFT) - before == {result["id"]}
+            wait_for(lambda: server_answering(web(LEFT)) == SERVERS[build], seconds=10)
+        count = renames(monitor, LEFT)
+        assert (count, renames(monitor, RIGHT)) == (int(not rollback), 0)
+    assert not moving.failures and not peer.failures
+    assert moving.answers_in_order() == ([original] if rollback else [original, SERVERS[build]])
+    assert peer.answers_in_order() == [SERVERS[A]]
+    sys.stdout.write(
+        f"{service} killed at {point}. {count} route renames, {len(moving.answers)} moving-lane visits, "
+        f"{len(peer.answers)} peer visits.\n"
+    )
+
+
+@contextmanager
+def block_gate_replies(pid: int, address: str) -> Generator[str]:
+    table = f"reply_watch_{uuid4().hex[:12]}"
+    namespace = f"nsenter -t {pid} -n"
+    peer = f"ip saddr {address} tcp sport 2376"
+    # An owner table disappears even if the watch dies while Docker is replying.
+    command = [*CONTROL_SHELL, f"exec {namespace} timeout 45 stdbuf -oL nft -i -e"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:  # noqa: S603
+        assert owner.stdin is not None and owner.stdout is not None
+        owner.stdin.write(
+            f"create table ip {table} {{ flags owner; set ports {{ type inet_service; flags dynamic; size 128; }}; "
+            f"chain input {{ type filter hook input priority filter; {peer} tcp flags & psh == psh add @ports {{ tcp dport }}; "
+            f"{peer} drop; }}; }}\n"
+        )
+        owner.stdin.flush()
+        assert table in owner.stdout.readline()
+        yield table
+
+
+def blocked_ports(pid: int, table: str) -> list[int]:
+    rules = json.loads(on_control(f"nsenter -t {pid} -n nft -j list set ip {table} ports"))
+    ports = next(item["set"] for item in rules["nftables"] if "set" in item)
+    return [int(port) for port in ports.get("elem", [])]
+
+
+def drop_switch_reply(pid: int, path: str, monitor: str, build: str) -> None:
+    proxy = "docker exec launchplane-proxy"
+    address = socket.gethostbyname(SCRATCH_ADDRESS)
+    wait_for(lambda: on_scratch(f"{proxy} test -f {ARRIVED} && echo yes || true").strip() == "yes", seconds=45)
+    assert renames(monitor, LEFT) == 0
+    with block_gate_replies(pid, address) as table:
+        assert not blocked_ports(pid, table)
+        on_scratch(f"{proxy} rm {DELAY}")
+        wait_for(lambda: on_scratch(f"{proxy} test -f {RETURNED} && echo yes || true").strip() == "yes", seconds=15)
+        assert renames(monitor, LEFT) == 1 and call(path).json()["stands"] == "working"
+        wait_for(lambda: bool(blocked_ports(pid, table)), seconds=8)
+        wait_for(lambda: server_answering(web(LEFT)) == SERVERS[build], seconds=10)
+        assert server_answering(web(RIGHT)) == SERVERS[A]
+        [port] = blocked_ports(pid, table)
+        match = f"'( dst {address} and dport = :2376 and sport = :{port} )'"
+        reset = on_control(f"nsenter -t {pid} -n ss -HntK state established {match}")
+        assert f":{port} " in reset and f"{address}:2376" in reset, reset
+        sys.stdout.write(f"{path}: gate returned on scratch, one rename, worker {pid} reply blocked; reset {reset.strip()}\n")
+
+
+def test_a_switch_reply_lost_in_transit_is_reconciled_by_the_same_odoo_worker() -> None:
+    original = server_answering(web(LEFT))
+    build = B if original == SERVERS[A] else A
+    before, pid = request_ids(LEFT), odoo_pid("worker")
+    assert pid > 1
+    proxy = "docker exec launchplane-proxy"
+    with (
+        route_monitor() as monitor,
+        request_loop(partial(server_answering, web(LEFT))) as moving,
+        request_loop(partial(server_answering, web(RIGHT))) as peer,
+        armed("delay-switch", LEFT),
+    ):
+        on_scratch(f"{proxy} sh -ec 'set -C; : > {DELAY}; rm -f {ARRIVED} {RETURNED}'")
+        try:
+            path = location(move(LEFT, build, str(uuid4())))
+            drop_switch_reply(pid, path, monitor, build)
+            result = terminal(path)
+            assert (result["stands"], result["release_verdict"]) == ("done", "committed"), result
+            assert path == f"/requests/{result['id']}" and request_ids(LEFT) - before == {result["id"]}
+            [switch] = [event for event in result["events"] if event["did"].startswith(f"switch {web(LEFT)} to ")]
+            assert switch["outcome"]["made"] is None and switch["outcome"]["read_back_at"], switch
+            assert (odoo_pid("worker"), renames(monitor, LEFT), renames(monitor, RIGHT)) == (pid, 1, 0)
+        finally:
+            on_scratch(f"{proxy} rm -f {DELAY} {ARRIVED} {RETURNED}")
+    assert not moving.failures and not peer.failures
+    assert moving.answers_in_order() == [original, SERVERS[build]] and peer.answers_in_order() == [SERVERS[A]]
+    sys.stdout.write(
+        f"{path} finished committed, worker {pid}, no switch reply recorded, read back at {switch['outcome']['read_back_at']}. "
+        f"One rename, {len(moving.answers)} moving-lane and {len(peer.answers)} peer visits, zero failures.\n"
+    )
+
+
+@pytest.mark.parametrize("point", ["before-switch", "after-switch-reply"])
+def test_cancel_before_switch_or_after_its_reply_agrees_with_the_host_rename(point: str) -> None:
+    original = server_answering(web(LEFT))
+    build = B if original == SERVERS[A] else A
+    committed = point == "after-switch-reply"
+    with route_monitor() as monitor, request_loop(partial(server_answering, web(LEFT))) as visitors:
+        with armed(point, LEFT):
+            path = location(call(f"/lanes/{PRODUCT}/{LEFT}/move?wait=20", {"build": build}))
+            reached(point)
+            assert renames(monitor, LEFT) == int(committed)
+            if not committed:
+                web_container = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
+                wave = 2 * int(on_control(f"docker exec {web_container} nproc")) + 2
+                with ThreadPoolExecutor(max_workers=wave) as callers:
+                    replays = [callers.submit(call, f"/lanes/{PRODUCT}/{LEFT}/move?wait=20", {"build": build}) for _ in range(wave)]
+                    assert all(location(reply.result(timeout=10)) == path for reply in replays)
+                assert call(path).json()["stands"] == "working"
+                sys.stdout.write(f"{wave} callers received the location while the switch was held.\n")
+            began = time.monotonic()
+            reply = call(f"{path}/cancel?wait=20", {})
+            took = time.monotonic() - began
+            assert reply.status_code == (409 if committed else 202), reply.text
+            assert took < 10, took
+            if not committed:
+                assert reply.headers["Location"] == path
+        result = terminal(path)
+        assert (result["stands"], result["release_verdict"]) == (("done", "committed") if committed else ("cancelled", "abandoned"))
+        assert renames(monitor, LEFT) == int(committed)
+    assert not visitors.failures and visitors.answers_in_order() == ([original, SERVERS[build]] if committed else [original])
+    sys.stdout.write(f"Cancel at {point} answered {reply.status_code} in {took:.3f} s, with {int(committed)} renames.\n")
+
+
+def test_odoo_replays_a_serialization_failure_after_the_move_ended_without_admitting_again() -> None:
+    original = server_answering(web(LEFT))
+    build = B if original == SERVERS[A] else A
+    before = request_ids(LEFT)
+    with route_monitor() as monitor, ThreadPoolExecutor(max_workers=1) as pool:
+        with armed("retry", LEFT):
+            posted = pool.submit(move, LEFT, build)
+            reached("retry")
+            [number] = request_ids(LEFT) - before
+            assert terminal(f"/requests/{number}")["stands"] == "done"
+        assert location(posted.result()) == f"/requests/{number}"
+        assert request_ids(LEFT) - before == {number}
+        assert renames(monitor, LEFT) == 1
+        sys.stdout.write(f"Odoo replayed the unkeyed HTTP call after request {number} finished. One admission and one rename.\n")
+
+
+def test_a_lane_still_checking_its_build_does_not_hold_another_lanes_switch() -> None:
+    old_left, old_right = (server_answering(web(lane)) for lane in (LEFT, RIGHT))
+    left_build, right_build = (B if old == SERVERS[A] else A for old in (old_left, old_right))
+    with (
+        route_monitor() as monitor,
+        request_loop(partial(server_answering, web(LEFT))) as left,
+        request_loop(partial(server_answering, web(RIGHT))) as right,
+    ):
+        with armed("before-switch", LEFT):
+            left_path = location(move(LEFT, left_build))
+            reached("before-switch")
+            right_path = location(move(RIGHT, right_build))
+            assert terminal(right_path)["release_verdict"] == "committed"
+            assert call(left_path).json()["stands"] == "working"
+            assert (renames(monitor, LEFT), renames(monitor, RIGHT)) == (0, 1)
+        assert terminal(left_path)["release_verdict"] == "committed"
+        assert (renames(monitor, LEFT), renames(monitor, RIGHT)) == (1, 1)
+    assert not left.failures and not right.failures
+    assert left.answers_in_order() == [old_left, SERVERS[left_build]]
+    assert right.answers_in_order() == [old_right, SERVERS[right_build]]
+    sys.stdout.write(f"Independent switches. {len(left.answers)} and {len(right.answers)} successful outside visits.\n")
+
+
+def test_a_switch_already_on_scratch_cannot_change_a_later_release_after_its_lock_connection_dies() -> None:
+    old = server_answering(web(LEFT))
+    original, candidate = (A, B) if old == SERVERS[A] else (B, A)
+    proxy = "docker exec launchplane-proxy"
+    second = f"executor-recovery-{uuid4().hex[:10]}"
+    hold, arrived, returned = DELAY, ARRIVED, RETURNED
+    on_scratch(f"{proxy} rm -f {arrived} {returned}")
+    on_scratch(f"{proxy} touch {hold}")
+    with route_monitor() as monitor, request_loop(partial(server_answering, web(LEFT))) as visitors:
+        try:
+            with armed("delay-switch", LEFT):
+                path = location(move(LEFT, candidate))
+                wait_for(lambda: on_scratch(f"{proxy} test -f {arrived} && echo arrived || true").strip() == "arrived", seconds=60)
+                assert renames(monitor, LEFT) == 0
+                killed = sql(
+                    """
+                    SELECT pg_terminate_backend(pid) FROM pg_locks
+                    WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                      AND objsubid = 1 AND granted AND classid = (hashtextextended(:'lane', 0) >> 32)::oid
+                      AND objid = (hashtextextended(:'lane', 0) & 4294967295)::oid;
+                    """,
+                    lane=f"{PRODUCT}/{LEFT}",
+                )
+                assert killed == "t", killed
+                on_control(f"{ODOO_COMPOSE} run --no-deps -d --name {second} worker")
+                recovered = terminal(path)
+                assert recovered["release_verdict"] == "committed" and len(recovered["attempts"]) > 1, recovered
+                assert terminal(location(move(LEFT, original)))["release_verdict"] == "committed"
+                before = renames(monitor, LEFT)
+                on_scratch(f"{proxy} rm -f {hold}")
+                wait_for(lambda: on_scratch(f"{proxy} test -f {returned} && echo done || true").strip() == "done", seconds=15)
+                after = renames(monitor, LEFT)
+                assert (before, after, server_answering(web(LEFT))) == (2, 2, old)
+        finally:
+            on_scratch(f"{proxy} rm -f {hold} {arrived} {returned}")
+            on_control(f"docker rm -f {second} >/dev/null 2>&1 || true")
+    assert not visitors.failures
+    assert visitors.answers_in_order() == [old, SERVERS[candidate], old]
+    sys.stdout.write(
+        f"Terminated the lock session. Late switch returned after two releases. {after} renames, {len(visitors.answers)} visits.\n"
+    )

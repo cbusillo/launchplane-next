@@ -1,0 +1,140 @@
+#!/bin/sh
+set -eu
+unset DOCKER_CONTEXT
+export DOCKER_HOST=unix:///var/run/docker.sock
+# The database, socket and filestore below belong exclusively to this restore.
+generation=$1
+build=$2
+archive=$3
+backups=$4
+actor=$5
+source_build=$6
+db=lp-restore-$generation
+check=lp-check-$generation
+worker=lp-verify-worker-$generation
+socket=$db-socket
+files=$db-files
+pg=$(docker inspect --format '{{.Image}}' launchplane-odoo-db-1)
+owner=launchplane.control.restore
+for name in "$worker" "$check" "$db"; do
+    if docker container inspect "$name" >/dev/null 2>&1; then
+        test "$(docker inspect -f '{{index .Config.Labels "launchplane.control.restore"}}' "$name")" = "$generation" || exit 1
+    fi
+done
+for name in "$socket" "$files"; do
+    if docker volume inspect "$name" >/dev/null 2>&1; then
+        test "$(docker volume inspect -f '{{index .Labels "launchplane.control.restore"}}' "$name")" = "$generation" || exit 1
+    fi
+done
+cleanup() {
+    docker rm -fv "$worker" "$check" "$db" >/dev/null 2>&1 || true
+    docker volume rm "$socket" "$files" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+cleanup
+docker volume create --label "$owner=$generation" "$socket" >/dev/null
+docker volume create --label "$owner=$generation" "$files" >/dev/null
+docker run --pull never -d --label "$owner=$generation" --name "$db" --network none -e POSTGRES_USER=odoo -e POSTGRES_DB=postgres -e POSTGRES_HOST_AUTH_METHOD=trust \
+    --mount "type=volume,source=$socket,target=/var/run/postgresql" "$pg" -c listen_addresses= >/dev/null
+i=0
+until docker exec "$db" sh -ec 'test "$(cat /proc/1/comm)" = postgres && pg_isready -q -U odoo -d postgres'; do
+    i=$((i+1)); test "$i" -lt 40
+    sleep 1
+done
+candidate() {
+    image=$1; shift
+    docker run --pull never --label "$owner=$generation" --name "$check" --rm -i --network none \
+        --mount "type=volume,source=$socket,target=/var/run/postgresql" --mount "type=volume,source=$files,target=/volumes/data" \
+        --mount "type=bind,source=$backups/$archive,target=/tmp/control-backup.zip,readonly" --mount "type=bind,source=$PWD/odoo.conf,target=/etc/odoo.conf,readonly" \
+        --user "$actor" -e HOME=/volumes/data \
+        -e "LP_CHECK_GENERATION=$generation" -e "LP_CHECK_BUILD=$build" \
+        --entrypoint odoo "$image" "$@"
+}
+docker run --pull never --rm --label "$owner=$generation" --network none --user 0:0 -v "$files:/volumes/data" --entrypoint sh "$pg" \
+    -ec 'mkdir -p /volumes/data/sessions; chown -R "$1" /volumes/data' sh "$actor"
+if candidate "$source_build" db -c /etc/odoo.conf load launchplane_odoo /tmp/control-backup.zip --move </dev/null >/dev/null; then :
+else
+    code=$?
+    test "$code" -lt 125 || exit "$code"
+    echo '{"refused":"Odoo refused to restore the sealed control archive."}'
+    exit 0
+fi
+schema() {
+    docker exec "$db" pg_dump -U odoo -d launchplane_odoo --schema-only --no-owner --no-privileges \
+        --restrict-key=LaunchplaneControlRelease --file=/tmp/launchplane-schema.sql &&
+        docker exec "$db" sha256sum /tmp/launchplane-schema.sql
+}
+before=$(schema)
+report=$(candidate "$build" shell -c /etc/odoo.conf --no-http --log-level=error <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+def verify():
+    row = env["launchplane.request"].search([("generation", "=", os.environ["LP_CHECK_GENERATION"])])
+    if len(row) != 1 or (row.product, row.lane, row.build, row.stands) != ("launchplane", "testing", os.environ["LP_CHECK_BUILD"], "working"):
+        return {"refused": "The restored database does not contain this working control release."}
+    modules = env["ir.module.module"].search([("state", "=", "installed")])
+    for module in modules:
+        if not module.get_module_info(module.name) or module.latest_version != module.installed_version:
+            return {"refused": f"The candidate needs a module upgrade for {module.name} on the restored control database."}
+    stored = env["ir.attachment"].search([("store_fname", "!=", False)])
+    for attachment in stored:
+        try:
+            with Path(attachment._full_path(attachment.store_fname)).open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha1").hexdigest()
+        except OSError:
+            return {"refused": "An attachment in the restored control database has no readable file."}
+        if actual != attachment.checksum:
+            return {"refused": "A restored control attachment failed its checksum."}
+    requests = env["launchplane.request"]
+    return {"request": row.id, "requests": requests.search_count([]), "attachments": len(stored),
+            "last_request_id": requests.search([], order="id desc", limit=1).id,
+            "last_attachment_id": env["ir.attachment"].search([], order="id desc", limit=1).id}
+print(json.dumps(verify()))
+PY
+)
+if printf '%s' "$report" | python3 -c 'import json,sys;sys.exit(0 if "refused" in json.load(sys.stdin) else 1)'; then
+    printf '%s\n' "$report"
+    exit 0
+fi
+if candidate "$build" -c /etc/odoo.conf -d launchplane_odoo -u launchplane --stop-after-init --no-http --max-cron-threads=0 \
+    --log-level=error </dev/null >/dev/null; then :
+else
+    code=$?
+    test "$code" -lt 125 || exit "$code"
+    echo '{"refused":"The candidate Odoo could not complete the addon upgrade on the restored copy."}'
+    exit 0
+fi
+after=$(schema)
+if test "$before" != "$after"; then
+    echo '{"refused":"The candidate would change the control database schema."}'
+    exit 0
+fi
+private_sql() {
+    docker exec "$db" psql -XqAt -v ON_ERROR_STOP=1 -U odoo -d launchplane_odoo -c "$1"
+}
+before_attempt=$(private_sql 'SELECT coalesce(max(id),0) FROM launchplane_attempt')
+docker run --pull never -d --label "$owner=$generation" --name "$worker" --network none --user "$actor" -e HOME=/volumes/data \
+    -v "$socket:/var/run/postgresql" -v "$files:/volumes/data" -v "$PWD/odoo.conf:/etc/odoo.conf:ro" \
+    --entrypoint sh "$build" -ec '
+        umask 077
+        certs=$(mktemp -d)
+        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=isolated-control-check \
+            -keyout "$certs/key.pem" -out "$certs/cert.pem" >/dev/null 2>&1
+        ln "$certs/cert.pem" "$certs/ca.pem"
+        export LAUNCHPLANE_CONTAINER_HOST=tcp://127.0.0.1:2376 LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS="$certs"
+        exec odoo lane_worker -c /etc/odoo.conf
+    ' >/dev/null
+i=0
+while test "$i" -lt 40; do
+    attempt=$(private_sql "SELECT id FROM launchplane_attempt WHERE id > $before_attempt AND ended='unfinished' ORDER BY id LIMIT 1")
+    if test -n "$attempt"; then
+        printf '%s\n' "$report" | python3 -c 'import json,sys; print(json.dumps(dict(json.load(sys.stdin), worker_attempt=int(sys.argv[1]))))' "$attempt"
+        exit 0
+    fi
+    test "$(docker inspect -f '{{.State.Running}}' "$worker")" = true || break
+    i=$((i+1))
+    sleep 1
+done
+echo '{"refused":"The candidate executor could not take up and safely suspend work on the isolated restore."}'

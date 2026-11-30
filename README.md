@@ -10,7 +10,7 @@ To start, people see two pages: the Client's accept page and one status page. Th
 
 Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). The installed Community 20 addon reports containers, data sets, routes and the lanes seen on scratch. Request history and release judgments become available when the addon can read the request record. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
 
-From this checkout, run the watch below. It starts a marked container, stops and restarts it, adds a second lane and removes the fixtures. Its outage test interrupts only the Odoo container’s connection to scratch. The interruption ends when the watch exits, including if it is killed. The second module checks that listing requests and posting a raw JSON cancellation both return HTTP 501 with an explanation.
+From this checkout, run the watch below. It starts a marked container, stops and restarts it, adds a second lane and removes the fixtures. Its outage test interrupts only the Odoo container’s connection to scratch. The interruption ends when the watch exits, including if it is killed. The second module checks the request collection and the authorization and error responses for raw JSON cancellation.
 
 ```sh
 bed=/Volumes/Developer-Artifacts/task-evidence/direction/builder-watch/sbin
@@ -20,6 +20,33 @@ LAUNCHPLANE_CONTROL_SHELL="$bed/lp-control-1" LAUNCHPLANE_SCRATCH_SHELL="$bed/lp
 ```
 
 The addon lives in `addons/launchplane`, the project addons path in the house image. Bed 1 starts it independently with `launchplane-odoo.service`. On control, `systemctl restart launchplane-odoo` restarts Odoo and its dedicated PostgreSQL. The serving configuration is in `/opt/launchplane-odoo/deploy/odoo`. The Compose project keeps database `launchplane_odoo` and the Odoo filestore in separate named volumes. Its `private/` files supply the database passwords and its `tls/` directory supplies the scratch client certificate and key. The factory administrator’s password login is disabled. To apply the bed’s sign-in settings, run `./configure-sign-in` there. It reads `sign-in.json` with `web_base_url` and an `authentik` object containing `base_url`, `client_id`, `admin_group`, and `group_claim`. Chris signs in at [Launchplane on bed 1](http://launchplane.shiny:8701/odoo/launchplane-instances).
+
+## Website move on the worker proof beds
+
+The Odoo web process admits a move for a registered website. A separate worker from the same image reads the committed request and switches the lane through the host gate. Use a bed administrator’s Odoo bearer with the `launchplane` scope for `POST /lanes/<product>/<lane>/move`, `GET /requests/<id>` and `POST /requests/<id>/cancel`. Send a JSON object with `build` for a move. Admission returns 202. Poll its Location for the result. The Odoo deployment starts two HTTP workers per available core plus one, separately from the move worker. Replay an `Idempotency-Key` to read the same request. Production release and publisher-run admission await their gated paths.
+
+If control PostgreSQL stops, `/running` can still read the bed’s scratch host. It shows the record warning and leaves the lane’s work unknown. If PostgreSQL hangs during Odoo dispatch, Launchplane is down. The service has no outside inventory reader.
+
+## Release the control site on bed 3
+
+The installed control site accepts an administrator’s `POST /lanes/launchplane/testing/move` with `{"build":"sha256:<image ID>"}` and returns 202 with the request location. The normal release path is this API call, including a return to an earlier compatible image. `GET /launchplane/build` identifies the web image actually answering. A successful request ends only after the selected web serves through the proxy and the executor from the selected slot has taken over.
+
+The worker backs up its own Odoo database and filestore. The control host opens the backup in an isolated PostgreSQL instance, checks the candidate’s installed modules and attachments, and rehearses the addon update there. The candidate’s own executor must also take up work on the private restore and report the unavailable product host. Only its isolated database socket is supplied for that check. A compatible candidate serves against the original database and filestore, so records committed after the backup survive the switch. A candidate that requires a module or schema migration is refused on this path. The host gate’s atomic route rename selects the new web. The deployment stops the old executor before starting the new one, then retires the previous web.
+
+The deployment account stages eligible artifacts locally on this bed. The tag `launchplane-approved:<64 hex digits>` must resolve to that exact immutable image ID. The deployment host asks Odoo which control release is working before it prepares that image. Both application roles keep their existing scratch connection. The control host’s Docker socket stays on the host. The release answer identifies the backup. Its sealed Odoo archive and restore result live under `deploy/odoo/self-state/sealed` and `deploy/odoo/self-state/results` on control.
+
+For initial enrollment, use a release-capable web and executor image, register the `launchplane` product, and stage the initial image. From the installed `deploy/odoo` directory, run the following as the deployment account. The initial bootstrap keeps the existing database, filestore and address. Repeating it honors the existing gate.
+
+```sh
+export PYTHONPATH=/opt/launchplane-odoo/src
+python3 self/host.py --bootstrap "$INITIAL_IMAGE_ID" \
+  --uid "$(docker compose exec -T odoo id -u)" --gid "$(docker compose exec -T odoo id -g)"
+install -m 0644 self/launchplane-control-host.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now launchplane-control-host
+```
+
+On an enrolled host, `launchplane-control-host.service` supervises the selected deployment across restarts. `PYTHONPATH=/opt/launchplane-odoo/src python3 self/host.py --active` reads the selected container name from the gate. The independent Compose installation is the operator’s emergency recovery path. Emergency takeover requires stopping the gate supervisor and its application roles first. Restoring a backup over a live database requires the Director’s decision.
 
 ## Words
 
@@ -128,7 +155,9 @@ One command, with nobody touching anything:
 
 The first step is the one exception to the finish line: it proves the tools. Ruff, the type checker, the tests, CI and inspection each catch a deliberate mistake and pass its fix.
 
-Not part of this finish line, and not built until Chris says: scheduled backups and disaster restore, Launchplane releasing itself, telling the Director when a lane goes red, setting up hosts, the full interface, and Client agents.
+Launchplane must release its own web and worker build on a test bed through the same gated move. Back up its control database before switching and preserve its request history across interruption. The outside deployment path is for emergency recovery.
+
+Not part of this finish line, and not built until Chris says: scheduled backups and disaster restore, telling the Director when a lane goes red, setting up hosts, the full interface, and Client agents.
 
 ## Open, and who settles it
 

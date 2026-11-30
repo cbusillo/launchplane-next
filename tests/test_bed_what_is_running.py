@@ -28,7 +28,7 @@ pytestmark = needs_test_bed
 
 def copies_by_lane() -> dict[str, dict[str, str]]:
     body = read_running()
-    if os.environ.get("LAUNCHPLANE_CONTROL_CONTAINER"):
+    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER") and not os.getenv("LAUNCHPLANE_TEST_BEARER"):
         HostInventory.model_validate(body)
         assert {"requests", "cancels", "cards"}.isdisjoint(body)
         for lane in body["lanes"]:

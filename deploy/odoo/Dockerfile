@@ -12,4 +12,7 @@ COPY --from=shared /authentik_sso /opt/extra_addons/authentik_sso
 COPY --from=shared /authentik_sso_login /opt/extra_addons/authentik_sso_login
 COPY --from=shared /test_support /opt/extra_addons/test_support
 ENV PYTHONPATH=/opt/project/src:/opt/extra_addons
+ARG LAUNCHPLANE_REVISION=development
+RUN printf '%s\n' "$LAUNCHPLANE_REVISION" > /opt/project/revision
+LABEL org.opencontainers.image.revision=$LAUNCHPLANE_REVISION
 USER ubuntu
