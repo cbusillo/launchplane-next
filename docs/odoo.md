@@ -32,7 +32,7 @@ A release to another build of a product that declares `update` is made on [a cop
 | `first_start.attachment` | Optional. Supply the initial attachment bytes in base64 to have an ordinary first move install the modules and lock the factory login. The bytes must match `sha256`. |
 | `update` | The modules a release to another build updates. It may be left out: such a product's releases run on the data the lane has, and nothing is copied or updated. |
 
-`database` is as for [any lane with a database](data-sets.md) and must be there. Every other field of `odoo` but `update` and `first_start` is required, and a field Launchplane does not know makes the file unreadable.
+`database` is as for [any lane with a database](data-sets.md) and must be there. Every other field of `odoo` but `update` and `first_start` is required. On the addon, create or edit a `launchplane.product` record with the product slug in `name` and the JSON object in `description`. Odoo validates the description. An empty description registers a website that accepts a literal build.
 
 ## First start
 
@@ -45,6 +45,14 @@ If volume creation stops before initialization, a fresh move finishes the pair a
 After an interruption, Launchplane stops the initializer, waits for its database sessions to end, and reads the completion row. A committed pair continues to web and checks. An uncommitted pair is **set aside**, with its database and files kept intact. A cancellation leaves the route alone. The status page names each set-aside pair, and a later move skips it. Docker labels stay with the original objects, so a separately labelled volume on the same host marks the pair as set aside.
 
 A set-aside pair stays on the host, including when the lane serves from a fresh pair. Its deletion belongs with backups. [Retiring a lane](retiring-a-lane.md) stops the site. Retiring with data kept preserves an unfinished pair and leaves a committed pair available for ordinary checks on reuse.
+
+### Watch first start on a throwaway bed
+
+Install the test addon in `tests/odoo_probe` as `launchplane_probe` alongside Launchplane. Set `LAUNCHPLANE_FIRST_START_PROBE=1` in web, worker and the test runner. Mount the control directory `/opt/launchplane-odoo/deploy/odoo/first-start-holds` into both containers and set their `LAUNCHPLANE_HOLDS` to that mount. The ordinary deployment leaves the probe out.
+
+With the bed URL, both bed shells, scratch address, web container name and scoped bed bearer set, run `uv run pytest -vs tests/test_bed_odoo.py -k first_start`. Each case registers a fresh product through the ORM. The description case reads the attachment at the lane address and tries the factory login. The interruption cases kill the worker, restart scratch Docker or cancel the request while the initializer is at its final commit. The retained-data case that retires the lane also needs the addon's retire route.
+
+The runner accepts an invented Odoo product description as JSON in `LAUNCHPLANE_FIRST_START_DESCRIPTION`. Its configured publisher must answer the fixture run and its image must be available to scratch. This lets the first-start watch run independently of the private-registry cold-fetch watch.
 
 ## A build is a publishing run
 
@@ -65,11 +73,15 @@ A website declares the same three source fields under `publisher` at the top of 
 
 Odoo keeps its existing declaration under `odoo`. Declare the source once. A website without a publisher still accepts a literal build.
 
-Launchplane reads GitHub with the token in `LAUNCHPLANE_GIT_HOST_TOKEN`. `LAUNCHPLANE_GIT_HOST` names another address in place of `https://api.github.com`.
+### Publisher credentials for the addon
 
-On the control host, systemd reads the optional root-only (0600) file `/etc/launchplane/publisher.env`. The GitHub credential needs Actions read access to the publishing repositories. For private images set `LAUNCHPLANE_REGISTRY` to the registry hostname, `LAUNCHPLANE_REGISTRY_USER` to its login and `LAUNCHPLANE_REGISTRY_PASSWORD` to its read-only package token. Restart the service after changing these settings. The Docker client sends the registry login over the authenticated connection to the scratch daemon only for a build verified from a publishing run on that registry. A cache hit makes no registry request. The move fetches and verifies its build before taking a serving lane into maintenance. A fetch that fails or exceeds 180 seconds ends the request with its reason while the original keeps serving. The service journal reports the elapsed time of a completed pull.
+Mount the existing read-only reader App identity on the Odoo web process. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Restrict them to the operator and the web process. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A literal move and a known-key replay need no App lookup.
 
-With the bed settings loaded, run `uv run pytest -q -s tests -k cold_published_build`. The watch uses the signed-in GitHub CLI on the operator's machine to read the publisher's independent answer. It runs the deployed service beside the ordinary bed service with a disposable empty Docker cache and a separate request database.
+For private images, provide the executor with `deploy/odoo/private/registry.env` containing `LAUNCHPLANE_REGISTRY` (registry hostname), `LAUNCHPLANE_REGISTRY_USER` and `LAUNCHPLANE_REGISTRY_PASSWORD` (read-only package credential). Recreate the worker after changing that file. The worker sends this login only for a verified publishing run on the matching registry. A cache hit makes no registry request. Before maintenance the worker fetches the image, checks it by digest and logs elapsed pull time. A refused or timed-out pull ends the request while the previous site continues to serve. The cold pull has a 180-second wall-clock deadline.
+
+On the addon, admission and same-key replay answer 202 with a Location. Read that location for the verified run, digest and eventual outcome. The description's optional integer `port` (1–65535, default 80) names the product listener next to `health_path`. The published website in the watch specifies port 3000.
+
+On the assigned throwaway bed, set the control URL, both outer bed shells, scratch hostname and web container name. Run `uv run python -m tests.cold_watch`. The launcher starts the installed image against a separate PostgreSQL database, worker, and empty scratch daemon. Each replay replaces only this watch's dedicated fixtures. The anonymous literal pull of the private digest must fail while outside visits still get the original build-specific page. A move by verified run then uses the worker's normal registry login. Both published products must switch, and outside visitors must get the website's pinned revision and homepage, and Odoo's login page and attachment. The factory login must be refused.
 
 **What runs is held to the digest.** At every reading, an instance whose build names a digest is compared with the image the host has for that digest. One that runs another image, or whose image the host no longer has, shows as wrong with `runs <image>, which is not its build`. A move to that build replaces it, and no move switches to it.
 
@@ -132,7 +144,6 @@ The data set of an Odoo lane has a files volume beside the database's: `launchpl
 
 ## Known and not fixed
 
-- **Launchplane on the test bed holds no key to GitHub.** The bed tests and the watch read the answers GitHub gave for two of TK's runs, served on the control container by `tests/recorded_git_host.py`. From the builder's Mac the same code read both runs from GitHub itself, 1.2 s a run. Granting the bed a key is Chris's.
 - **The shared Odoo tools cannot start Odoo on a lane's login.** `run_odoo_startup.py` of `odoo-devkit` connects to the database `postgres`, which a lane's login is refused. It waited there until stopped, with 66 refusals in the server's log. So an instance runs Odoo's server directly, and none of that script's work is done: no install of missing modules, no website settings, no admin password. Its module update will meet the same refusal.
 - **Without `first_start`, the seed above is a person's work.** The update of a release updates modules that are installed, and installs none.
 - **A build that needs its modules updated fails its check where the product declares no `update`.** TK's run 45359350705, four commits after the first, answered `500` at `/web/login` on data seeded from the first build. The lane kept serving.

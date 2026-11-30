@@ -18,12 +18,15 @@ from launchplane.instance import (
     LaneRoute,
     LoadedRoute,
     Mount,
+    PageFailure,
+    PageState,
     Reading,
     RouteStatus,
     RunningBackgroundService,
     RunningInstance,
     Stamp,
     Unread,
+    WrittenRoute,
     web_address_of,
 )
 from launchplane.product import Product, ProductError
@@ -54,6 +57,7 @@ class Kind(StrEnum):
     ROUTE_DISABLED = "the proxy reports the route not enabled"
     ROUTE_UNREAD = "the routes file is not one Launchplane writes"
     ROUTES_CONFLICT = "the proxy has more than one route for the web address"
+    PUBLIC_PAGE = "public page verification"
     NOT_ANSWERING = "the web address does not answer"
     BACK_SOON_STOPPED = "the back soon page is not running"
     NO_BUILD = "no build label"
@@ -484,11 +488,15 @@ def login_findings(lane: LaneReading) -> list[Found]:
 
 
 def is_loaded_as_written(route: LaneRoute) -> bool:
+    if isinstance(route.loaded, LoadedRoute) and isinstance(route.file, WrittenRoute):
+        return (route.loaded.container, route.loaded.port) == (route.file.container, route.file.port)
     return (route.loaded.container if isinstance(route.loaded, LoadedRoute) else route.loaded) == route.written
 
 
-def does_not_answer(web_address: str, failure: str) -> str:
-    return f"{web_address} does not answer with success: {failure}"
+def page_finding(web_address: str, container: str, failure: PageFailure) -> Found:
+    if failure.state is PageState.DOWN:
+        return Found(Weight.WRONG, container, Kind.NOT_ANSWERING, f"{web_address} does not answer with success: {failure.why}")
+    return Found(Weight.UNREAD if failure.unconfirmed else Weight.WRONG, web_address, Kind.PUBLIC_PAGE, failure.why)
 
 
 def proxy_findings(lane: LaneReading) -> list[Found]:
@@ -539,11 +547,7 @@ def route_findings(lane: LaneReading) -> list[Found]:
         *([Found(Weight.FAULT, lane.web_address, Kind.ROUTE_UNREAD, str(file))] if isinstance(file, Unread) else []),
         *proxy_findings(lane),
         *([Found(Weight.FAULT, BACK_SOON, Kind.BACK_SOON_STOPPED, page)] if page_down else []),
-        *(
-            []
-            if active is None or failure is None
-            else [Found(Weight.WRONG, active.container, Kind.NOT_ANSWERING, does_not_answer(lane.web_address, failure))]
-        ),
+        *([] if active is None or failure is None else [page_finding(lane.web_address, active.container, failure)]),
     ]
 
 
@@ -653,7 +657,7 @@ class WebAddressJudged(BaseModel):
     product: str | None
     lane: str | None
     sends_to_container: str | None
-    answers: bool
+    answers: bool | None
     shows_back_soon_page: bool
     error: str | None
     says: str
@@ -663,34 +667,37 @@ class WebAddressJudged(BaseModel):
 ANSWERING, BACK_SOON_SHOWN, UNASKED = "answering", "shows the back soon page", "was not asked"
 
 
-def why_not_answering(web_address: str, reading: Reading, sends_to: str | None) -> str | None:
+def address_answer(web_address: str, reading: Reading, sends_to: str | None) -> tuple[str, Standing, str | None, bool | None]:
+    loaded = reading.proxy.loaded.get(web_address)
+    if isinstance(loaded, Conflicting):
+        return Standing.CONFLICTING, Standing.CONFLICTING, str(loaded), None
     if not reading.proxy.runs:
-        return f"The proxy is not running, so {web_address} answers nothing."
+        return "not answering", Standing.WRONG, f"The proxy is not running, so {web_address} answers nothing.", False
     if sends_to is None:
-        return f"The proxy sends {web_address} to no instance."
+        return "not answering", Standing.WRONG, f"The proxy sends {web_address} to no instance.", False
     if sends_to == BACK_SOON:
-        return None if reading.proxy.back_soon_runs else f"The back soon page's container {BACK_SOON} is not running."
+        if reading.proxy.back_soon_runs:
+            return BACK_SOON_SHOWN, Standing.ON_PURPOSE, None, False
+        return "not answering", Standing.WRONG, f"The back soon page's container {BACK_SOON} is not running.", False
+    if web_address not in reading.web_address_failures:
+        return UNASKED, Standing.UNREAD, f"{web_address} was not asked, so whether it answers is unknown.", None
     failure = reading.web_address_failures[web_address]
-    return None if failure is None else does_not_answer(web_address, failure)
+    if failure is None:
+        return ANSWERING, Standing.GOOD, None, True
+    finding = page_finding(web_address, sends_to, failure)
+    says = ANSWERING if failure.state in (PageState.NO_HEADER, PageState.UNCOMPARED) else failure.state.value
+    return says, Standing.UNREAD if failure.unconfirmed else Standing.WRONG, finding.sentence, failure.answers
 
 
 def web_address_judged(web_address: str, owner: tuple[str, str | None] | None, reading: Reading) -> WebAddressJudged:
     sends_to = reading.proxy.sends_visitors_to().get(web_address) if reading.proxy.runs else None
-    loaded = reading.proxy.loaded.get(web_address)
-    if isinstance(loaded, Conflicting):
-        error, says, standing = str(loaded), Standing.CONFLICTING, Standing.CONFLICTING
-    elif sends_to not in (None, BACK_SOON) and web_address not in reading.web_address_failures:
-        error, says, standing = f"{web_address} was not asked, so whether it answers is unknown.", UNASKED, Standing.UNREAD
-    else:
-        error = why_not_answering(web_address, reading, sends_to)
-        answering = (BACK_SOON_SHOWN, Standing.ON_PURPOSE) if sends_to == BACK_SOON else (ANSWERING, Standing.GOOD)
-        says, standing = answering if error is None else ("not answering", Standing.WRONG)
+    says, standing, error, answers = address_answer(web_address, reading, sends_to)
     return WebAddressJudged(
         web_address=web_address,
         product=None if owner is None else owner[0],
         lane=None if owner is None else owner[1],
         sends_to_container=sends_to,
-        answers=says == ANSWERING,
+        answers=answers,
         shows_back_soon_page=says == BACK_SOON_SHOWN,
         error=error,
         says=says,

@@ -8,6 +8,8 @@ from launchplane.instance import new_generation
 from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
 
+from .description import Description
+
 
 def values(row: models.BaseModel, names: Sequence[str]) -> dict[str, Any]:
     row.ensure_one()
@@ -33,6 +35,7 @@ class MoveRequest(models.Model):
     lane = fields.Char(required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
+    run = fields.Char(string="Publishing run")
     work = fields.Selection([(work.value, work.name) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
     asked_by = fields.Char(required=True)
@@ -93,7 +96,7 @@ class ProductRecord(models.Model):
     _description = "Product"
 
     name = fields.Char(required=True)
-    description = fields.Json()
+    description = Description()
 
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
 
@@ -108,6 +111,7 @@ def as_request(row: MoveRequest) -> Request:
             "work",
             "build",
             "delete_data_set",
+            "run",
             "generation",
             "asked_by",
             "stands",

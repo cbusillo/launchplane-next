@@ -213,9 +213,11 @@ def test_ending_maintenance_still_fails_over_another_finding_and_says_the_lookup
     proxy.host.holders_unread.add(DATABASE)
     edit = proxy.edit
 
-    def back_with_a_way_out(web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str:
+    def back_with_a_way_out(
+        web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = 80
+    ) -> str:
         proxy.host.attach(container or "", "bridge", quiet=False)
-        return edit(web_address, generation, attempt, read, container)
+        return edit(web_address, generation, attempt, read, container, port)
 
     proxy.edit = back_with_a_way_out
     request = record.write(END, CALLER, None)

@@ -31,16 +31,17 @@ from tests.bed import (
 )
 from tests.test_bed_gate import ScratchHost
 from tests.test_bed_odoo_executor import armed, reached
+from tests.website_builds import WEBSITE_A, WEBSITE_B
 
-pytestmark = needs_test_bed
+pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
 ODOO_BED = bool(os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"))
 PROBED = ODOO_BED and bool(os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"))
 PRODUCT = "executor-proof" if ODOO_BED else "test-bed-site"
 LANES = ("matrix-left", "matrix-right") if ODOO_BED else ("side-one", "side-two")
 LANE = LANES[0]
-BUILD_A = "nginx:1.30.6-alpine"
-BUILD_B = "nginx:1.31.8-alpine"
+BUILD_A = WEBSITE_A
+BUILD_B = WEBSITE_B
 ANSWER_A = "nginx/1.30.6"
 
 

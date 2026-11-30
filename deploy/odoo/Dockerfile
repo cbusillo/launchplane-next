@@ -4,7 +4,7 @@ WORKDIR /opt/project
 COPY pyproject.toml uv.lock ./
 RUN uv export --frozen --no-dev --no-emit-project --no-hashes --output-file /tmp/versions.txt >/dev/null \
     && uv pip install --python /venv/bin/python --only-binary :all: -c /tmp/versions.txt \
-       -c /opt/launchplane/base-python-constraints.txt docker aiodocker pydantic 'psycopg[pool]' scramp \
+       -c /opt/launchplane/base-python-constraints.txt docker aiodocker 'githubkit[auth-app]' 'hishel[httpx2]' pydantic 'psycopg[pool]' scramp \
     && rm /tmp/versions.txt
 COPY src/launchplane /opt/project/src/launchplane
 COPY addons /opt/project/addons

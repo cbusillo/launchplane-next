@@ -4,6 +4,7 @@ from typing import Any
 
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
+    DEFAULT_HTTP_PORT,
     DataSet,
     DataSetUse,
     FirstStartState,
@@ -14,8 +15,9 @@ from launchplane.instance import (
     RunningInstance,
     Unread,
     Verdict,
+    WrittenRoute,
 )
-from launchplane.judge import LOGIN_KINDS, Finding, Judgement, Kind, subjects_of
+from launchplane.judge import LOGIN_KINDS, Finding, Judgement, Kind, is_loaded_as_written, subjects_of
 from launchplane.odoo import Odoo
 from launchplane.product import Product
 from launchplane.steps import (
@@ -46,6 +48,7 @@ from launchplane.steps import (
     MoveResult,
     Outcome,
     PutBack,
+    ReadPageAgain,
     RemovalRefused,
     RemoveLogins,
     Result,
@@ -117,7 +120,12 @@ def loading_step(judged: Judgement) -> Action | None:
     if judged.of_kind(Kind.PROXY_STOPPED):
         return StartProxy()
     if judged.of_kind(Kind.ROUTE_NOT_LOADED):
-        return AwaitRoute(judged.lane.web_address, judged.lane.route.written)
+        route = judged.lane.route
+        return AwaitRoute(
+            judged.lane.web_address,
+            route.written,
+            port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT,
+        )
     return None
 
 
@@ -416,6 +424,20 @@ def background_service_step(move: Move, serving: RunningInstance, use: DataSetUs
 # would fail another move stops this one where it is, to be taken up again.
 def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPutBack:
     judged, done = move.judged, move.done
+    if failure := move.lane.web_address_failure:
+        if failure.unconfirmed:
+            return ReadPageAgain(failure.why)
+        if move.gate.verdict is Verdict.COMMITTED:
+            why = f"The route switched to {serving.container}, but the public page failed verification: {failure.why}"
+            receiving = move.instance(failure.responding_container)
+            return Done(
+                move.answer(
+                    outcome=Outcome.PUBLIC_CHECK_FAILED,
+                    container_receiving_visitors=receiving.container if receiving else None,
+                    data_set=receiving.data_set if receiving else None,
+                    error=why,
+                )
+            )
     if (step := old_part_step(move, serving.container, background_services_only=True)) is not None:
         return step
     use = prepared(judged, serving.data_set, None, move.product, done)
@@ -445,8 +467,13 @@ def finish_committed(move: Move) -> Step[MoveResult] | CannotPutBack:
         )
     if not lane.route.proxy_runs:
         return StartProxy()
-    if lane.route.sends_visitors_to != serving.container:
-        return AwaitRoute(lane.web_address, serving.container, enabled=True)
+    if lane.route.sends_visitors_to != serving.container or not is_loaded_as_written(lane.route):
+        return AwaitRoute(
+            lane.web_address,
+            serving.container,
+            enabled=True,
+            port=lane.route.file.port if isinstance(lane.route.file, WrittenRoute) else move.product.port,
+        )
     return finish(move, serving)
 
 
@@ -467,7 +494,13 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
     if candidate is not None:
         return switch_or_check(move, candidate)
     receiving = move.instance(lane.route.written)
-    if receiving is not None and is_fit(move.judged, receiving, move.target):
+    if (
+        receiving is not None
+        and is_fit(move.judged, receiving, move.target)
+        and isinstance(lane.route.file, WrittenRoute)
+        and lane.route.file.identified
+        and lane.route.file.port == move.product.port
+    ):
         return finish(move, receiving)
     if (step := old_part_step(move, lane.route.written)) is not None:
         return step
@@ -517,7 +550,7 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
             f"The instance {candidate.container} passed its check and the lane is not as it must be to switch to it, so the "
             f"web address was not switched: {'; '.join(problems)}. {changes_so_far(move.done)} Asking again replaces the instance."
         )
-    return Switch(move.lane.web_address, candidate.container, move.generation, move.attempt)
+    return Switch(move.lane.web_address, candidate.container, move.generation, move.attempt, move.product.port)
 
 
 def too_late_to_cancel(web_address: str) -> str:

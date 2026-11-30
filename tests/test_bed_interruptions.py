@@ -37,8 +37,9 @@ from tests.test_bed_data_set import DESCRIPTION, build_pretend_product, place_de
 from tests.test_bed_gate import ScratchHost
 from tests.test_bed_odoo_executor import route_monitor
 from tests.test_interruptions import CANCEL, CANCEL_THEN_KILL, CANCELS, INTERRUPTIONS, KILL, KILL_THEN_CANCEL, TOO_LATE
+from tests.website_builds import WEBSITE_A, WEBSITE_B
 
-pytestmark = needs_test_bed
+pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
 THE_RENAME = "proxy.switch"
 TURN, TAKE_UP, GATE_ANSWER = "before.record.turn", "before.record.take_up", "after.lanes.abandon"
@@ -70,7 +71,7 @@ class Lane:
 
 SITE = Lane(
     "test-bed-gate",
-    ("nginx:1.30.6-alpine", "nginx:1.31.8-alpine", "caddy:2.11.9-alpine"),
+    (WEBSITE_A, WEBSITE_B, "caddy:2.11.9-alpine"),
     ("nginx/1.30.6", "nginx/1.31.8", "Caddy"),
 )
 LEDGER = Lane(

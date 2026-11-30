@@ -12,6 +12,7 @@ from launchplane.record import Gate, PostgresRecord, Record
 from tests.bed_data import STORAGE_ROOT, storage_control
 from tests.given_secrets import GivenSecrets
 from tests.pretend_record import PretendRecord
+from tests.website_builds import prepare_websites
 
 TEST_DATABASE = os.environ.get("LAUNCHPLANE_TEST_DATABASE", "")
 ALEMBIC = Path(__file__).parent.parent / "alembic.ini"
@@ -70,3 +71,8 @@ def storage_worker(installed_storage_control: None) -> Iterator[None]:
             patch.setenv("LAUNCHPLANE_ODOO_DEPLOY", str(STORAGE_ROOT / "deploy/odoo"))
         with storage_control():
             yield
+
+
+@pytest.fixture(scope="session")
+def website_builds() -> None:
+    prepare_websites()

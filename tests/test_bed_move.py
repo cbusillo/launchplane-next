@@ -22,14 +22,15 @@ from tests.bed import (
     server_answering,
     wait_for,
 )
+from tests.website_builds import WEBSITE_A, WEBSITE_B
 
-pytestmark = needs_test_bed
+pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
 PRODUCT = "odoo-bed-site" if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER") else "test-bed-site"
 LANE = "testing"
 NAME = f"{LANE}.{PRODUCT}.test"
-BUILD_A = "nginx:1.30.6-alpine"
-BUILD_B = "nginx:1.31.8-alpine"
+BUILD_A = WEBSITE_A
+BUILD_B = WEBSITE_B
 BUILD_C = "hashicorp/http-echo:1.0"
 ANSWER_A = "nginx/1.30.6"
 ANSWER_B = "nginx/1.31.8"

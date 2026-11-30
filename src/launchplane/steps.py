@@ -5,11 +5,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from launchplane.instance import DataSet, DataSetUse, LaneBuild
+from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBuild
 
 
 class Outcome(StrEnum):
     SWITCHED = "switched"
+    PUBLIC_CHECK_FAILED = "public check failed"
     UNCHANGED = "unchanged"
     REPAIRED = "repaired"
     SERVING = "serving"
@@ -115,6 +116,7 @@ class AwaitRoute:
     container: str | None
     # Whether the proxy must also have the route enabled, so that visitors are sent there.
     enabled: bool = False
+    port: int = DEFAULT_HTTP_PORT
 
 
 @dataclass(frozen=True)
@@ -196,6 +198,7 @@ class Check:
     command: tuple[str, ...] = ()
     # Asked of the candidate of a release that updates alone: it also fails if Docker has started it again since.
     first_process: bool = field(default=False, compare=False)
+    port: int = DEFAULT_HTTP_PORT
 
 
 # The update of the product's kind, run once to its end by the build in `container`, on a copy of the lane's data and
@@ -225,6 +228,7 @@ class EditRoute:
     was: str | None = None
     # Once taken: the gate found the routes file already as asked, so this sending changed nothing.
     already: bool = field(default=False, compare=False)
+    port: int = DEFAULT_HTTP_PORT
 
 
 # The rename of a release, asked of the gate for the candidate of one attempt. `Switched` is what it is once taken:
@@ -235,6 +239,7 @@ class Switch:
     container: str
     generation: str
     attempt: int
+    port: int = DEFAULT_HTTP_PORT
 
 
 @dataclass(frozen=True)
@@ -400,6 +405,10 @@ class Stop:
 # Neither a failure nor an answer: what was read contradicts the gate, or cannot say what must be known before a part is
 # touched. Nothing is done, and the move is planned again from a later reading.
 class Wait(Stop):
+    pass
+
+
+class ReadPageAgain(Wait):
     pass
 
 

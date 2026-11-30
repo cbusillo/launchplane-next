@@ -7,6 +7,7 @@ Nothing here is Launchplane: the seed is a person's work on a new lane, done onc
 import base64
 import hashlib
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -98,6 +99,15 @@ def stop_recorded_git_host() -> None:
 
 
 def describe(product: str, description: Product = TK) -> None:
+    if container := os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        values = {"name": product, "description": description.model_dump(mode="json", exclude_defaults=True)}
+        shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --no-http --log-level=error"
+        on_control(
+            shlex.join(["docker", "exec", "-i", container, "sh", "-ec", shell]),
+            given=f"products = env['launchplane.product']\nrow = products.search([('name', '=', {product!r})])\n"
+            f"if row:\n    row.write({values!r})\nelse:\n    products.create({values!r})\nenv.cr.commit()\n",
+        )
+        return
     file = f"/var/lib/launchplane/products/{product}.json"
     on_control(
         f"install -d -o launchplane /var/lib/launchplane/products && cat > {file} && chmod 644 {file}",

@@ -33,6 +33,8 @@ from launchplane.instance import (
     LoadedRoute,
     Mount,
     OnHost,
+    PageFailure,
+    PageState,
     PartOfLane,
     ProxySeen,
     Reading,
@@ -531,6 +533,7 @@ class PretendProxy:
         self.loaded: dict[str, LoadedRoute | Conflicting[LoadedRoute]] = {}
         self.written: dict[str, str] = {}
         self.edited: dict[str, tuple[str, str]] = {}
+        self.ports: dict[str, int] = {}
         self.gate = PretendGate(self)
         self.unread: dict[str, Unread] = {}
         # While held, a written route stays unloaded and the proxy goes on sending visitors where it did.
@@ -554,7 +557,9 @@ class PretendProxy:
             runs=self.running,
             back_soon_runs=self.back_soon_runs,
             written={
-                web_address: WrittenRoute(to, SINCE, text := self.installed(web_address), text.removeprefix(to).strip())
+                web_address: WrittenRoute(
+                    to, SINCE, text := self.installed(web_address), text.removeprefix(to).strip(), self.ports.get(to, 80)
+                )
                 for web_address, to in self.written.items()
             }
             | self.unread,
@@ -575,14 +580,17 @@ class PretendProxy:
         self.written[web_address] = container
         self.loaded[web_address] = LoadedRoute(container, RouteStatus.ENABLED)
 
-    def await_route(self, web_address: str, container: str | None, *, enabled: bool = False) -> None:
+    def await_route(self, web_address: str, container: str | None, *, enabled: bool = False, port: int = 80) -> None:
         assert enabled in (True, False)
         written = self.written.get(web_address)
+        assert container is None or self.ports.get(container, 80) == port
         assert written == container, f"awaited {web_address} at {container}, written to {written}"
         if self.holds_delivery:
             raise ProxyError(f"The proxy did not load the routes file of {web_address} within 10 s.")
         twice = {each: route for each, route in self.loaded.items() if isinstance(route, Conflicting)}
-        self.loaded = {each: LoadedRoute(to, RouteStatus.ENABLED) for each, to in self.written.items()} | twice
+        self.loaded = {
+            each: LoadedRoute(to, RouteStatus.ENABLED, port=self.ports.get(to, 80)) for each, to in self.written.items()
+        } | twice
         self.while_awaiting()
 
     # What stands for the routes file: the container it sends visitors to and, once an edit put it in place, which edit.
@@ -592,9 +600,11 @@ class PretendProxy:
         return text if to and to == container else to
 
     # As the gate does it.
-    def edit(self, web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str:
+    def edit(self, web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = 80) -> str:
         if container == BACK_SOON and self.host.refuses_helpers:
             raise ContainerHostRefused(f"Starting Launchplane's own container {BACK_SOON} was refused: pull access denied")
+        if container is not None:
+            self.ports[container] = port
         text = "" if container is None else f"{container} {generation} {attempt}"
         installed = self.installed(web_address)
         if installed == text:
@@ -609,13 +619,17 @@ class PretendProxy:
         return DONE
 
     # As on the host, the two that pass the gate exclude each other: one finds what the other did.
-    def switch(self, web_address: str, generation: str, attempt: int, candidate: str) -> GateAnswer:
+    def switch(self, web_address: str, generation: str, attempt: int, candidate: str, port: int = 80) -> GateAnswer:
+        self.ports[candidate] = port
         return self.gate.switch(web_address, generation, attempt, candidate)
 
-    def check_instance(self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False) -> None:
+    def check_instance(
+        self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
+    ) -> None:
         if updated_copy:
             pair = self.host.instances[container].data_set
             assert pair is not None and self.host.data_sets[pair].copy_of is not None
+        self.ports[container] = port
         self.host.record(f"check {container}{health_path}")
         self.while_checking(container)
         if container in self.failing:
@@ -623,13 +637,15 @@ class PretendProxy:
         if command and container in self.failing_its_kind:
             raise CheckFailed("The check of its kind failed")
 
-    def why_web_address_fails(self, web_address: str) -> str | None:
+    def why_web_address_fails(self, web_address: str, container: str, port: int = 80) -> PageFailure | None:
         self.asked.append(web_address)
-        return self.not_answering.get(web_address)
+        if self.loaded.get(web_address) != LoadedRoute(container, RouteStatus.ENABLED, port=port):
+            return PageFailure(PageState.WRONG, "The visitor reached a different instance or port.")
+        return PageFailure(PageState.DOWN, why) if (why := self.not_answering.get(web_address)) else None
 
     # noinspection PyUnusedParameter
-    def check_web_addresses(self, addresses: Sequence[str], deadline: float) -> dict[str, str | None]:
-        return {address: self.why_web_address_fails(address) for address in addresses}
+    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, PageFailure | None]:
+        return {address: self.why_web_address_fails(address, *target) for address, target in routes.items()}
 
 
 def numbered_names() -> Callable[[LaneBuild], FreshNames]:
@@ -747,7 +763,8 @@ class Given:
     def reading(self) -> LaneReading:
         proxy = self.proxy()
         seen = proxy.read()
-        asked = {each: self.web_address_fails for each, to in seen.sends_visitors_to().items() if to != BACK_SOON}
+        failure = PageFailure(PageState.DOWN, self.web_address_fails) if self.web_address_fails else None
+        asked = {each: failure for each, to in seen.sends_visitors_to().items() if to != BACK_SOON}
         return Reading(SINCE, seen, proxy.host.read(), asked).lane("site", "testing")
 
     def judged(self, work: Work | None, product: Product | ProductError = WITH_DATA) -> Judgement:

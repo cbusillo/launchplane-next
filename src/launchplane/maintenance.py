@@ -201,7 +201,7 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
             "Beginning maintenance again stops what was started."
         )
     step = background_service_step(judged, done) or rest_step(judged, instance, done)
-    return step or EditRoute(answer.web_address, instance.container, lane.route.installed)
+    return step or EditRoute(answer.web_address, instance.container, lane.route.installed, port=product.port)
 
 
 def decide_end(

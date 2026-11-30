@@ -735,8 +735,8 @@ def test_a_switch_whose_reply_is_lost_is_asked_of_the_gate_and_the_release_is_fi
     request = record.write(MOVE_B, CALLER, None)
     switch, lost = proxy.switch, list[bool]()
 
-    def switch_and_lose_the_reply(web_address: str, generation: str, attempt: int, candidate: str) -> GateAnswer:
-        answer = switch(web_address, generation, attempt, candidate)
+    def switch_and_lose_the_reply(web_address: str, generation: str, attempt: int, candidate: str, port: int = 80) -> GateAnswer:
+        answer = switch(web_address, generation, attempt, candidate, port)
         if not lost:
             lost.append(True)
             raise ContainerHostError("Running flock in launchplane-proxy on test failed: the connection was lost")
@@ -840,10 +840,12 @@ def test_a_call_to_the_host_that_got_no_answer_before_the_switch_leaves_the_move
     worker, _, proxy = serving_a(record)
     switch, lost = proxy.switch, [True]
 
-    def switch_whose_reply_is_lost_once(web_address: str, generation: str, attempt: int, candidate: str) -> GateAnswer:
+    def switch_whose_reply_is_lost_once(
+        web_address: str, generation: str, attempt: int, candidate: str, port: int = 80
+    ) -> GateAnswer:
         if lost.pop() if lost else False:
             raise ContainerHostError("Running flock in the proxy on test failed: timed out")
-        return switch(web_address, generation, attempt, candidate)
+        return switch(web_address, generation, attempt, candidate, port)
 
     proxy.switch = switch_whose_reply_is_lost_once
     request = record.write(MOVE_B, CALLER, None)

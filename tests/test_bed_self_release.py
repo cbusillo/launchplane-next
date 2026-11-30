@@ -21,10 +21,12 @@ import pytest
 import requests
 
 from launchplane.control_release import backup_name, web_name
+from tests.website_builds import WEBSITE_B
 
-pytestmark = pytest.mark.skipif(
-    not os.getenv("LAUNCHPLANE_SELF_PROOF"), reason="requires the isolated bed 3 self-release deployment"
-)
+pytestmark = [
+    pytest.mark.skipif(not os.getenv("LAUNCHPLANE_SELF_PROOF"), reason="requires the isolated bed 3 self-release deployment"),
+    pytest.mark.usefixtures("website_builds"),
+]
 DEPLOY = Path("/opt/launchplane-odoo/deploy/odoo")
 STATE = DEPLOY / "self-state"
 HOLDS = DEPLOY / "holds"
@@ -456,12 +458,12 @@ def independent_writes(point: str, ids: set[int]) -> Callable[[], None]:
         [number] = ids
         value = uuid4().hex
         attachment = late_attachment(current_web(), value)
-        other = call("/lanes/executor-proof/website/move", {"build": "nginx:1.31.8-alpine"}, key=value)
+        other = call("/lanes/executor-proof/website/move", {"build": WEBSITE_B}, key=value)
         assert other.status_code == 202
         return partial(check_late_writes, number, attachment, other.json()["id"], value)
     if point == "self-no-worker":
         assert not current_workers()
-        accepted = call("/lanes/executor-proof/website/move", {"build": "nginx:1.31.8-alpine"}, key=str(uuid4()))
+        accepted = call("/lanes/executor-proof/website/move", {"build": WEBSITE_B}, key=str(uuid4()))
         assert accepted.status_code == 202 and accepted.json()["stands"] == "waiting"
         number = accepted.json()["id"]
 
@@ -475,7 +477,7 @@ def independent_writes(point: str, ids: set[int]) -> Callable[[], None]:
 
         def unchanged() -> None:
             assert ended(number) == saved
-            next_move = call("/lanes/executor-proof/website/move", {"build": "nginx:1.31.8-alpine"}, key=str(uuid4()))
+            next_move = call("/lanes/executor-proof/website/move", {"build": WEBSITE_B}, key=str(uuid4()))
             assert next_move.status_code == 202 and ended(next_move.json()["id"])["stands"] == "done"
 
         return unchanged
@@ -713,7 +715,7 @@ def test_host_restart_after_rename_keeps_old_executor_until_the_proxy_loads_the_
             assert serving()["build"] == old and bound(current_web()) == candidate
             kill_host()
             until(lambda: run("systemctl", "show", "--value", "--property=ActiveState", "launchplane-control-host") == "active")
-            work = call("/lanes/executor-proof/website/move", {"build": "nginx:1.31.8-alpine"}, key=str(uuid4()))
+            work = call("/lanes/executor-proof/website/move", {"build": WEBSITE_B}, key=str(uuid4()))
             assert work.status_code == 202 and ended(work.json()["id"])["stands"] == "done"
             assert current_workers() == [original_worker] and serving()["build"] == old
             assert call(f"/requests/{number}").json()["stands"] == "working"

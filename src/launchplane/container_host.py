@@ -1,7 +1,7 @@
 import asyncio
 import os
 import time
-from collections.abc import Callable, Set
+from collections.abc import Awaitable, Callable, Collection, Set
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -221,6 +221,10 @@ async def run_check(container: DockerContainer, command: list[str]) -> CommandRe
     if inspected.get("Running") or not isinstance(code, int):
         raise ContainerHostError(f"Docker did not return an exit code for {command[0]}.")
     return CommandResult(code, output.decode(errors="replace").strip())
+
+
+type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
+type AddressCheck[T] = Callable[[str, RunCheck], Awaitable[T]]
 
 
 class ContainerHost:
@@ -771,23 +775,32 @@ class ContainerHost:
             found = self.find_container(container)
             return found is not None and found.status == "running"
 
-    async def check_addresses(self, container: str, commands: dict[str, list[str]], deadline: float) -> dict[str, str | None]:
-        pending = iter(commands.items())
-        answers: dict[str, str | None] = {}
+    async def check_addresses[T](
+        self, container: str, addresses: Collection[str], check: AddressCheck[T], deadline: float
+    ) -> dict[str, T]:
+        pending = iter(addresses)
+        answers: dict[str, T] = {}
 
-        async def check_next(proxy: DockerContainer) -> None:
-            for address, command in pending:
-                result = await run_check(proxy, command)
-                answers[address] = None if result.succeeded else result.output
+        async def check_next(execute: RunCheck) -> None:
+            for address in pending:
+                answers[address] = await check(address, execute)
 
+        remaining = deadline - time.monotonic()
         try:
-            async with asyncio.timeout(deadline - time.monotonic()), async_client(self.client) as client:
+            async with asyncio.timeout(remaining), async_client(self.client) as client:
                 target = DockerContainer(client, id=container)
+
+                async def run(command: list[str]) -> CommandResult:
+                    try:
+                        return await run_check(target, command)
+                    except (DockerError, ClientError, OSError) as cause:
+                        raise ContainerHostError(f"Reading a page in {container} failed: {cause}") from cause
+
                 try:
                     async with asyncio.TaskGroup() as group:
-                        for _ in range(min(ADDRESS_CHECKS_AT_ONCE, len(commands))):
+                        for _ in range(min(ADDRESS_CHECKS_AT_ONCE, len(addresses))):
                             # noinspection PyAsyncCall
-                            group.create_task(check_next(target))
+                            group.create_task(check_next(run))
                 except* (DockerError, ClientError, OSError, ContainerHostError) as errors:
                     raise ContainerHostError(f"Checking web addresses in {container} failed: {errors.exceptions[0]}") from errors
         except TimeoutError:

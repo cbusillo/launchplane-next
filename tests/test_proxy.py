@@ -7,28 +7,35 @@ import tarfile
 import tempfile
 import threading
 import time
+from collections.abc import Collection
 from contextlib import closing
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
+from unittest.mock import AsyncMock
 
 import pytest
 from aiodocker.containers import DockerContainer
 from docker import DockerClient
 
 from launchplane import container_host
-from launchplane.container_host import DOCKER_API_VERSION, ContainerHost, FileRead, HelperContainer
+from launchplane.container_host import DOCKER_API_VERSION, AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
 from launchplane.docker_answers import CommandResult, ContainerHostError
 from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateError
 from launchplane.instance import BACK_SOON, Conflicting, LaneRoute, LoadedRoute, RouteStatus, Unread, Verdict, WrittenRoute
+from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import (
+    INSTANCE_HEADER,
     LOADED_ROUTES_URL,
     PROXY_NAME,
     ROUTES_FOLDER,
     VOLUME_FOLDER,
     CheckFailed,
+    HelperHost,
     ProxyError,
     TraefikProxy,
     instance_url,
+    public_page_failure,
     route_file_of,
     route_text,
 )
@@ -58,12 +65,16 @@ def test_a_host_full_of_slow_web_addresses_stops_at_one_deadline_with_no_checks_
         return CommandResult(0, "")
 
     monkeypatch.setattr(container_host, "run_check", held)
-    commands = {str(number): [str(number)] for number in range(40)}
+
+    async def visit(address: str, run: RunCheck) -> CommandResult:
+        return await run([address])
+
+    addresses = [str(number) for number in range(40)]
     with closing(DockerClient(base_url="tcp://127.0.0.1:2376", version=DOCKER_API_VERSION)) as client:
         host = ContainerHost(client, "scratch")
         with pytest.raises(ContainerHostError, match="inventory deadline"):
-            asyncio.run(host.check_addresses(PROXY_NAME, commands, time.monotonic() + 0.2))
-    assert 0 < len(started) < len(commands)
+            asyncio.run(host.check_addresses(PROXY_NAME, addresses, visit, time.monotonic() + 0.2))
+    assert 0 < len(started) < len(addresses)
     assert stopped == started
 
 
@@ -79,7 +90,7 @@ def loaded_from(files: dict[PurePosixPath, str]) -> str:
     return json.dumps({"routers": routers, "services": services})
 
 
-class ProxyHost:
+class ProxyHost(HelperHost):
     def __init__(self, routes: dict[str, str], answers: list[bool] | None = None, running: bool = True) -> None:
         self.files = {route_file_of(web_address): route_text(web_address, container) for web_address, container in routes.items()}
         self.loaded = loaded_from(self.files)
@@ -103,6 +114,8 @@ class ProxyHost:
         assert container == PROXY_NAME
         if command[0] in self.refused_commands:
             return CommandResult(exit_code=1, output=f"{command[0]}: Read-only file system")
+        if "check-page" in command:
+            return CommandResult(0, "")
         if "sh" in command:
             result = self.run_in_a_folder(command[command.index("sh") :])
             if self.loads_on_write:
@@ -129,11 +142,13 @@ class ProxyHost:
         return CommandResult(exit_code=ran.returncode, output=(ran.stdout or ran.stderr).strip())
 
     # noinspection PyUnusedParameter
-    async def check_addresses(self, container: str, commands: dict[str, list[str]], deadline: float) -> dict[str, str | None]:
-        return {
-            address: None if (result := self.run_in(container, command)).succeeded else result.output
-            for address, command in commands.items()
-        }
+    async def check_addresses[T](
+        self, container: str, addresses: Collection[str], check: AddressCheck[T], deadline: float
+    ) -> dict[str, T]:
+        async def run(command: list[str]) -> CommandResult:
+            return self.run_in(container, command)
+
+        return {address: await check(address, run) for address in addresses}
 
     def read_folder(self, container: str, folder: PurePosixPath) -> dict[str, FileRead]:
         assert container == PROXY_NAME
@@ -304,7 +319,8 @@ FOREIGN_LANE_FILES = {
     "its own route plus another": route_text(WEB_ADDRESS, "site-t1").replace(
         f"`{WEB_ADDRESS}`", f"`{WEB_ADDRESS}`) || Host(`{OTHER}`"
     ),
-    "its own route to an instance on another port": route_text(WEB_ADDRESS, "site-t1").replace(":80", ":8080"),
+    "a legacy route on a port Launchplane never wrote": route_text(WEB_ADDRESS, "site-t1", port=3000, identified=False),
+    "its own route with an invalid port": route_text(WEB_ADDRESS, "site-t1").replace(":80", ":65536"),
 }
 
 
@@ -488,3 +504,64 @@ def test_a_back_soon_page_whose_container_is_not_running_is_read_as_not_running(
     host = ProxyHost({WEB_ADDRESS: BACK_SOON})
     host.running.discard(BACK_SOON)
     assert lane_route(host).back_soon_runs is False
+
+
+@pytest.mark.parametrize(
+    ("stamp", "body", "expected"),
+    [
+        ("candidate", b"<title>New release</title>", None),
+        ("previous", b"<title>New release</title>", "route to candidate"),
+        ("candidate", b"<title>New release</title><p>Old content</p>", "differs from the page served by candidate"),
+        ("candidate", b"<title>Previous release</title>", "differs from the page served by candidate"),
+        ("candidate", b"<title>Welcome to nginx!</title>", "stock nginx"),
+    ],
+)
+def test_public_page_must_come_from_the_candidate_and_match_its_content(
+    stamp: str, body: bytes, expected: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Page(BaseHTTPRequestHandler):
+        # noinspection PyPep8Naming
+        def do_GET(self) -> None:
+            assert self.headers["Host"] == WEB_ADDRESS
+            self.send_response(200)
+            self.send_header(INSTANCE_HEADER, stamp)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+        monkeypatch.setenv("LAUNCHPLANE_PUBLIC_ORIGIN", f"http://127.0.0.1:{server.server_port}")
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            failure = asyncio.run(
+                public_page_failure(WEB_ADDRESS, "candidate", AsyncMock(return_value="<title>New release</title>"))
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+    if expected is None:
+        assert failure is None
+    else:
+        assert failure and expected in failure.why
+
+
+def test_a_nonstandard_port_survives_writing_and_loading_the_route() -> None:
+    host = ProxyHost({})
+    filename = route_file_of(WEB_ADDRESS)
+    host.files[filename] = route_text(WEB_ADDRESS, "site-v2", port=3000)
+    host.load()
+    route = lane_route(host)
+    assert isinstance(route.file, WrittenRoute) and isinstance(route.loaded, LoadedRoute)
+    assert route.file.port == route.loaded.port == 3000
+    assert route.sends_visitors_to == "site-v2"
+    host.files[filename] = route_text(WEB_ADDRESS, "site-v2", port=8080)
+    assert not is_loaded_as_written(lane_route(host))
+
+
+def test_an_existing_route_without_an_instance_header_can_be_read_and_upgraded() -> None:
+    host = ProxyHost({})
+    host.files[route_file_of(WEB_ADDRESS)] = route_text(WEB_ADDRESS, "old", identified=False)
+    host.load()
+    route = lane_route(host)
+    assert route.sends_visitors_to == "old"
+    assert isinstance(route.file, WrittenRoute) and not route.file.identified

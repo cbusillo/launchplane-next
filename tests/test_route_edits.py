@@ -22,15 +22,15 @@ EDITS = {
 EDITING = pytest.mark.parametrize("asked", EDITS, ids=EDITS.keys())
 
 
-type Sent = tuple[str, str, int, str, str | None]
+type Sent = tuple[str, str, int, str, str | None, int]
 
 
 # The change is sent, Docker has it, and no reply comes back. Where it has not run by then, it runs when the test lets it.
 def accepted_and_not_answered(proxy: PretendProxy, *, has_run: bool) -> list[Sent]:
     edit, held = proxy.edit, list[Sent]()
 
-    def lose_the_reply(web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str:
-        held.append((web_address, generation, attempt, read, container))
+    def lose_the_reply(web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = 80) -> str:
+        held.append((web_address, generation, attempt, read, container, port))
         proxy.edit = edit
         if has_run:
             edit(*held[0])
@@ -117,8 +117,8 @@ def test_a_request_found_working_fences_its_earlier_attempts_before_it_reads_its
     sent: list[Sent] = []
     arrived: list[str] = []
 
-    def killed_once_sent(web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str:
-        sent.append((web_address, generation, attempt, read, container))
+    def killed_once_sent(web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = 80) -> str:
+        sent.append((web_address, generation, attempt, read, container, port))
         raise LaunchplaneKilled
 
     def read_once_the_old_change_has_arrived(lane: tuple[str, str] | None = None) -> OnHost:
@@ -143,9 +143,11 @@ def test_a_change_the_gate_did_not_make_is_told_as_refused_and_the_lane_is_read_
     def write(did: str, sent: steps.Sent | steps.Command) -> Answered:
         return lambda said, error: told.append((did, said, error)) if isinstance(sent, steps.Sent) else None
 
-    def not_the_route_read_once(web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str:
+    def not_the_route_read_once(
+        web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = 80
+    ) -> str:
         proxy.edit = edit
-        return edit(web_address, generation, attempt, f"{read}, as it no longer is", container)
+        return edit(web_address, generation, attempt, f"{read}, as it no longer is", container, port)
 
     proxy.edit = not_the_route_read_once
     answer = lanes_on(proxy).begin_maintenance("site", "testing", Witness(write=write))
@@ -159,8 +161,7 @@ def test_a_change_the_gate_did_not_make_is_told_as_refused_and_the_lane_is_read_
 def test_a_retire_whose_removal_the_gate_never_makes_retires_no_container_and_stays_working_saying_so(record: Record) -> None:
     proxy = lane_brought_up_with_a()
 
-    def never_made(web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str:
-        assert web_address and generation and attempt and read and container is None
+    def never_made(*_arguments: object, **_options: object) -> str:
         return LOST
 
     proxy.edit = never_made

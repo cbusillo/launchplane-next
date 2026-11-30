@@ -30,7 +30,27 @@ class Registry:
     failure: str = ""
     present: set[str] = field(default_factory=set[str])
     pulls: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    disconnected: threading.Event = field(default_factory=threading.Event)
     release: threading.Event = field(default_factory=threading.Event)
+
+
+def stream_progress(engine: BaseHTTPRequestHandler, registry: Registry) -> None:
+    engine.send_response(200)
+    engine.send_header("Transfer-Encoding", "chunked")
+    engine.end_headers()
+    payload = b'{"status":"downloading"}\n'
+    try:
+        while not registry.release.wait(0.05):
+            engine.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+    except ConnectionError:
+        registry.disconnected.set()
+
+
+def requested_image(path: str) -> str:
+    query = parse_qs(urlsplit(path).query)
+    tag = query["tag"][0]
+    separator = "@" if tag.startswith("sha256:") else ":"
+    return query["fromImage"][0] + separator + tag
 
 
 def handler(registry: Registry) -> type[BaseHTTPRequestHandler]:
@@ -43,9 +63,6 @@ def handler(registry: Registry) -> type[BaseHTTPRequestHandler]:
 
         # noinspection PyPep8Naming
         def do_GET(self) -> None:
-            if self.path == "/version":
-                self.reply(200, {"ApiVersion": DOCKER_API_VERSION})
-                return
             image = unquote(urlsplit(self.path).path).split("/images/")[1].removesuffix("/json")
             if image in registry.present:
                 self.reply(200, {"Id": image})
@@ -54,10 +71,13 @@ def handler(registry: Registry) -> type[BaseHTTPRequestHandler]:
 
         # noinspection PyPep8Naming
         def do_POST(self) -> None:
-            image = parse_qs(urlsplit(self.path).query)["fromImage"][0]
+            image = requested_image(self.path)
             auth = self.headers.get("X-Registry-Auth")
-            password = json.loads(base64.urlsafe_b64decode(auth))["password"] if isinstance(auth, str) else ""
+            password = json.loads(base64.urlsafe_b64decode(auth)).get("password", "") if isinstance(auth, str) else ""
             registry.pulls.append((image, password))
+            if registry.failure == "progress":
+                stream_progress(self, registry)
+                return
             if registry.failure == "stall":
                 self.send_response(200)
                 self.end_headers()
@@ -104,7 +124,7 @@ def private_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[ContainerHos
 
 @pytest.mark.parametrize(
     ("failure", "why"),
-    [("http", "denied"), ("stream", "denied"), ("broken stream", "payload"), ("stall", "deadline"), ("absent", "no such image")],
+    [("http", "denied"), ("stream", "denied"), ("broken stream", "incomplete"), ("stall", "deadline"), ("absent", "no such image")],
 )
 def test_a_failed_fetch_ends_the_updating_move_with_its_reason_while_the_original_keeps_serving(
     private_host: tuple[ContainerHost, Registry], record: Record, failure: str, why: str, monkeypatch: pytest.MonkeyPatch
@@ -113,7 +133,7 @@ def test_a_failed_fetch_ends_the_updating_move_with_its_reason_while_the_origina
     lanes, proxy, original = serving()
     registry.failure = failure
     proxy.host.prepare_build = host.prepare_build
-    monkeypatch.setattr(host_images, "PULL_SECONDS", 0.25 if failure == "stall" else 3.0)
+    monkeypatch.setattr(host_images, "PULL_SECONDS", 2.0 if failure == "stall" else 3.0)
     image = BUILD_B.build
     request = record.write(MOVE_B, CALLER, None)
     assert Worker(record, lanes, NO_SECRETS).work_next()
@@ -129,6 +149,19 @@ def test_a_verified_cold_image_is_pulled_once_and_checked_on_the_host(private_ho
     target = LaneBuild(product="site", lane="testing", build=build_of(RUN), published=True)
     host.prepare_build(target)
     host.prepare_build(target)
+    assert registry.pulls == [(target.build, registry.password)]
+
+
+def test_continuous_pull_progress_still_reaches_the_deadline_and_disconnects(
+    private_host: tuple[ContainerHost, Registry], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, registry = private_host
+    registry.failure = "progress"
+    monkeypatch.setattr(host_images, "PULL_SECONDS", 2.0)
+    target = LaneBuild(product="site", lane="testing", build=build_of(RUN), published=True)
+    with pytest.raises(ContainerHostRefused, match="deadline"):
+        host.prepare_build(target)
+    assert registry.disconnected.wait(2)
     assert registry.pulls == [(target.build, registry.password)]
 
 

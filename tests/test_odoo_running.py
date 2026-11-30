@@ -14,10 +14,10 @@ def odoo_url() -> str:
     return url
 
 
-def test_request_collection_requires_sign_in(odoo_url: str) -> None:
+def test_request_collection_tells_anonymous_visitors_to_sign_in(odoo_url: str) -> None:
     response = requests.get(f"{odoo_url}/requests", timeout=10)
     assert response.status_code == 401
-    assert "sign in to see requests" in response.json()["error"].lower()
+    assert response.json() == {"error": "Sign in to see requests."}
 
 
 def test_request_collection_answers_a_scoped_bearer(odoo_url: str) -> None:
