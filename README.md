@@ -53,6 +53,16 @@ systemctl enable --now launchplane-control-host
 
 On an enrolled host, `launchplane-control-host.service` supervises the selected deployment across restarts. `PYTHONPATH=/opt/launchplane-odoo/src python3 self/host.py --active` reads the selected container name from the gate. The independent Compose installation is the operator’s emergency recovery path. Emergency takeover requires stopping the gate supervisor and its application roles first. Restoring a backup over a live database requires the Director’s decision.
 
+## Client issue reports
+
+Open **Helpdesk → My tickets** (or `/my/tickets`) and click **New**. Choose your product in **Team**, enter a subject and description, attach any screenshots and submit. Retrying the same form opens the same ticket. Return to the Helpdesk ticket list to read replies or continue the conversation.
+
+From a lane request, **File an issue** opens the Helpdesk form for that registered product and links the ticket to the request. **Related issues** opens Helpdesk filtered to that request.
+
+Each product has one Helpdesk team. Its team leader owns new reports and receives a to-do. Staff open **Helpdesk → Tickets** to handle reports. Use **External** in chatter to reply to the Client, or add an internal note for staff. Staff can drop files into chatter. Clients can attach files in the ticket form or with the paperclip beside a reply. A ticket and its screenshots require a signed-in viewer with access to the product. A file on an internal note also requires access to that note.
+
+The Authentik groups `Launchplane Clients` and `Launchplane Staff` map to Odoo backend groups. Client model permissions must be explicitly assigned to `launchplane.group_client`. Clients see their own products and reports and the people on them. Staff and administrators who are also Clients keep their staff access. On first company sign-in as a Client, including when the company assigns the Client group after an earlier sign-in, Authentik must supply a verified email matching exactly one existing contact named on a product. The same account uses that contact. Later sign-ins keep the established link. A fallback contact created by Launchplane is removed after relinking only if it has no other references. If the match is missing or ambiguous, sign-in stops without creating a user or contact and staff resolve the link.
+
 ## Words
 
 - **Director:** Chris. Decides design, and holds admin.

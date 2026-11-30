@@ -1,3 +1,4 @@
+# License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
 from collections.abc import Iterable
 from typing import cast
 
@@ -15,65 +16,45 @@ def document_link(name: str, model_field: str, target: str) -> fields.Many2one:
     def compute_sql(_records: models.BaseModel, table: TableSQL) -> SQL:
         return SQL("CASE WHEN %s = %s THEN %s END", table[model_field], target, table["res_id"])
 
-    return fields.Many2one(target, compute=compute, compute_sql=compute_sql, compute_sudo=True)
+    return fields.Many2one(target, compute=compute, compute_sql=compute_sql, compute_sudo=True, bypass_search_access=True)
 
 
 class Message(models.Model):
     _inherit = "mail.message"
 
-    launchplane_task_id = document_link("launchplane_task_id", "model", "project.task")
+    helpdesk_scope_ticket_id = document_link("helpdesk_scope_ticket_id", "model", "helpdesk.ticket")
 
     def _get_with_access(self, mode: str = "read", **kwargs: object) -> models.BaseModel:
-        if self and self.sudo()["launchplane_task_id"]["launchplane_product_id"] and not self.sudo(False).has_access("read"):
+        if (
+            self
+            and self.sudo()["helpdesk_scope_ticket_id"]["team_id"]["portal_partner_id"]
+            and not self.sudo(False).has_access("read")
+        ):
             return self.browse()
         # noinspection PyProtectedMember,PyUnresolvedReferences
         return super()._get_with_access(mode, **kwargs)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
 
-class Activity(models.Model):
-    _inherit = "mail.activity"
-
-    launchplane_task_id = document_link("launchplane_task_id", "res_model", "project.task")
-
-
-class ActivityType(models.Model):
-    _inherit = "mail.activity.type"
-
-    launchplane_activity_ids = fields.One2many("mail.activity", "activity_type_id")
-
-
-class Follower(models.Model):
-    _inherit = "mail.followers"
-
-    launchplane_task_id = document_link("launchplane_task_id", "res_model", "project.task")
-
-
-class ScheduledMessage(models.Model):
-    _inherit = "mail.scheduled.message"
-
-    launchplane_task_id = document_link("launchplane_task_id", "model", "project.task")
-
-
 def is_report_file(file: models.BaseModel) -> bool:
     attachment = file.sudo()
-    if attachment["res_model"] == "launchplane.report.filing":
-        return True
-    task = attachment["launchplane_task_id"] or attachment["launchplane_message_id"]["launchplane_task_id"]
+    ticket = attachment["helpdesk_scope_ticket_id"] or attachment["helpdesk_scope_message_id"]["helpdesk_scope_ticket_id"]
     return bool(
-        task["launchplane_product_id"] or attachment["launchplane_message_ids"]["launchplane_task_id"]["launchplane_product_id"]
+        ticket["team_id"]["portal_partner_id"]
+        or attachment["helpdesk_scope_message_ids"]["helpdesk_scope_ticket_id"]["team_id"]["portal_partner_id"]
     )
 
 
 class Attachment(models.Model):
     _inherit = "ir.attachment"
 
-    launchplane_task_id = document_link("launchplane_task_id", "res_model", "project.task")
-    launchplane_message_id = document_link("launchplane_message_id", "res_model", "mail.message")
-    launchplane_message_ids = fields.Many2many(
+    helpdesk_scope_ticket_id = document_link("helpdesk_scope_ticket_id", "res_model", "helpdesk.ticket")
+    helpdesk_scope_message_id = document_link("helpdesk_scope_message_id", "res_model", "mail.message")
+    helpdesk_scope_message_ids = fields.Many2many(
         "mail.message",
         "message_attachment_rel",
         "attachment_id",
         "message_id",
+        string="Messages containing the file",
         readonly=True,
         bypass_search_access=True,
         groups=fields.NO_ACCESS,
@@ -85,13 +66,13 @@ class Attachment(models.Model):
             return allowed
         hidden = fields.Domain(
             [
-                ("model", "=", "project.task"),
-                ("launchplane_task_id.launchplane_product_id", "!=", False),
+                ("model", "=", "helpdesk.ticket"),
+                ("helpdesk_scope_ticket_id.team_id.portal_partner_id", "!=", False),
                 "!",
                 ("id", "access", "read"),
             ]
         )
-        files = self.sudo()._search(fields.Domain("launchplane_message_ids", "any", hidden), bypass_access=True)
+        files = self.sudo()._search(fields.Domain("helpdesk_scope_message_ids", "any", hidden), bypass_access=True)
         return allowed & ~fields.Domain("id", "in", files)
 
     def _has_attachments_ownership(self, attachment_tokens: Iterable[str]) -> bool:

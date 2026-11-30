@@ -1,0 +1,22 @@
+<odoo>
+    <template id="portal_filing" inherit_id="helpdesk_mgmt.portal_create_ticket">
+        <xpath expr="//input[@name='csrf_token']" position="after">
+            <input type="hidden" name="filing_key" t-att-value="filing_key"/>
+        </xpath>
+    </template>
+    <template id="ticket_files" inherit_id="helpdesk_mgmt.portal_helpdesk_ticket_page">
+        <xpath expr="//div[@t-if='ticket.description or ticket.attachment_ids']" position="before">
+            <t t-set="customer_ticket" t-value="ticket.team_id.portal_partner_id"/>
+            <t t-set="files" t-value="(ticket.with_user(request.env.user) if customer_ticket else ticket).attachment_ids"/>
+        </xpath>
+        <xpath expr="//div[@t-if='ticket.attachment_ids']" position="attributes">
+            <attribute name="t-if">files</attribute>
+        </xpath>
+        <xpath expr="//t[@t-foreach='ticket.attachment_ids']" position="attributes">
+            <attribute name="t-foreach">files</attribute>
+        </xpath>
+        <xpath expr="//a[contains(@t-attf-href, '/web/content/')]" position="attributes">
+            <attribute name="t-attf-href">/web/content/#{attachment.id}?download=true#{'' if customer_ticket else '&amp;access_token=' + (attachment.access_token or '')}</attribute>
+        </xpath>
+    </template>
+</odoo>

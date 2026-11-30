@@ -1,10 +1,8 @@
 # Requests
 
-On the Odoo addon, the request collection requires a scoped bearer. Without one, including in a signed-in browser session, `GET /requests` returns HTTP 401 with `{"error":"Sign in to see requests."}`.
-
 A call that changes a lane is written down as a request, answered at once, and carried through by a worker inside Launchplane. Each lane has its own turn, so different lanes are worked at the same time, and a request can be cancelled. The five calls are the [move](the-move.md), [retire](retiring-a-lane.md), beginning and ending [maintenance](maintenance.md), and [the copy of a lane's data](copying.md). What each does to a lane is in its own document and is unchanged.
 
-In the Odoo addon, `GET /requests` and `GET /requests/<id>` require a signed-in browser or an authorized Odoo bearer. The Odoo list at `/odoo/launchplane-requests` opens each request and its attempt history. From a request a Client can file an issue with its lane and release already filled in. **Related issues** opens its existing discussions. A Client’s records follow the named Client on the product. A request outside the caller's products receives the same 404 as an absent request. A machine uses its own Odoo user in **Launchplane Agent** and a bearer with the `launchplane` scope. It can submit a non-production move and poll the returned Location. Its account type excludes the human Client and administrator groups.
+In the Odoo addon, `GET /requests` and `GET /requests/<id>` require a signed-in browser or an authorized Odoo bearer. The Odoo list at `/odoo/launchplane-requests` opens each request and its attempt history. From a request, **File an issue** opens Helpdesk for its product and links the ticket to that request, including its lane and build. **Related issues** opens the matching Helpdesk tickets. A Client’s records follow the named Client on the product. A request outside the caller's products receives the same 404 as an absent request. A machine uses its own Odoo user in **Launchplane Agent** and a bearer with the `launchplane` scope. It can submit a non-production move and poll the returned Location. Its account type excludes the human Client and administrator groups.
 
 ```
 curl -i -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/move \

@@ -63,7 +63,7 @@ def remove(env: api.Environment, prefix: str) -> None:
     keys._remove()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
     env["launchplane.request"].search([("product", "in", names)]).unlink()
     products = env["launchplane.product"].search([("name", "in", names)])
-    env["project.task"].search([("launchplane_product_id", "in", products.ids)]).unlink()
+    env["helpdesk.ticket"].search([("launchplane_product_id", "in", products.ids)]).unlink()
     products.unlink()
     users = env["res.users"].search([("login", "in", names)])
     partners = users["partner_id"]

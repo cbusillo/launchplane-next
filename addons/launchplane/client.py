@@ -16,12 +16,15 @@ class Access(models.Model):
         rules = cast(dict[str, tuple[Any, ...]], super()._get_all_access())  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         if self.env.su or not self.env.uid or not is_client(self.env):
             return rules
-        return self._client_grants(self.env.ref("launchplane.group_client").ids[0], rules)
+        return self._client_grants(
+            (self.env.ref("launchplane.group_client") | self.env.ref("helpdesk_mgmt_team_portal_scope.group_team_customer")).ids,
+            rules,
+        )
 
-    @api.ormcache("client_group_id", cache="stable")
-    def _client_grants(self, client_group_id: int, rules: dict[str, tuple[Any, ...]]) -> dict[str, tuple[Any, ...]]:
+    @api.ormcache("tuple(client_group_ids)", cache="stable")
+    def _client_grants(self, client_group_ids: list[int], rules: dict[str, tuple[Any, ...]]) -> dict[str, tuple[Any, ...]]:
         return {
-            model: tuple(rule for rule in entries if not rule.group_id or rule.group_id == client_group_id)
+            model: tuple(rule for rule in entries if not rule.group_id or rule.group_id in client_group_ids)
             for model, entries in rules.items()
         }
 
@@ -30,5 +33,5 @@ class Users(models.Model):
     _inherit = "res.users"
 
     launchplane_product_ids = fields.One2many("launchplane.product", "responsible_id", readonly=True)
-    launchplane_assigned_ids = fields.Many2many("project.task", "project_task_user_rel", "user_id", "task_id", readonly=True)
+    launchplane_assigned_ids = fields.One2many("helpdesk.ticket", "user_id", readonly=True)
     launchplane_posted_ids = fields.One2many("mail.message", "create_uid", readonly=True)

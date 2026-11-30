@@ -9,7 +9,7 @@ if ! "$scratch" 'docker image inspect launchplane-storage:2 >/dev/null 2>&1'; th
 fi
 printf -v root %q "$1"
 "$control" "mkdir -p $root"
-COPYFILE_DISABLE=1 tar --exclude=__pycache__ -czf - src/launchplane addons/launchplane tests/odoo_probe pyproject.toml uv.lock \
+COPYFILE_DISABLE=1 tar --exclude=__pycache__ -czf - src/launchplane addons tests/odoo_probe pyproject.toml uv.lock \
   deploy/odoo/{Dockerfile,Dockerfile.dockerignore,compose.yaml,odoo.conf,database.sql} |
   "$control" "tar --no-same-owner -xzf - -C $root"
 "$control" "bash -se -- $root" <<'CONTROL'

@@ -3,7 +3,7 @@
         <field name="name">launchplane.product.form</field>
         <field name="model">launchplane.product</field>
         <field name="arch" type="xml">
-            <form><header><button groups="launchplane.group_client" name="action_start_report" string="File report" type="object" class="btn-primary"/></header><sheet><group><field name="name"/><field name="client_id"/><field name="responsible_id"/></group></sheet></form>
+            <form><sheet><group><field name="name"/><field name="client_id"/><field name="responsible_id"/></group></sheet></form>
         </field>
     </record>
     <record id="product_list" model="ir.ui.view">
@@ -13,73 +13,40 @@
             <list><field name="name"/><field name="client_id"/><field name="responsible_id"/></list>
         </field>
     </record>
-    <record id="report_form" model="ir.ui.view">
-        <field name="name">project.task.launchplane.form</field>
-        <field name="model">project.task</field>
-        <field name="inherit_id" ref="project.view_task_form2"/>
-        <field name="arch" type="xml">
-            <xpath expr="//field[@name='project_id'][1]" position="after">
-                <field name="launchplane_product_id" invisible="not launchplane_product_id" readonly="1"/>
-                <field name="report_lane" invisible="not report_lane" readonly="1"/>
-                <field name="report_release" invisible="not report_release" readonly="1"/>
-            </xpath>
-        </field>
-    </record>
     <record id="action_products" model="ir.actions.act_window">
         <field name="name">Products</field>
         <field name="res_model">launchplane.product</field>
         <field name="view_mode">list,form</field>
         <field name="path">launchplane-products</field>
     </record>
-    <record id="action_reports" model="ir.actions.act_window">
-        <field name="name">Issue reports</field>
-        <field name="res_model">project.task</field>
-        <field name="view_mode">list,form</field>
-        <field name="domain">[('launchplane_product_id', '!=', False)]</field>
-        <field name="context">{'create': False}</field>
-        <field name="path">launchplane-reports</field>
-    </record>
-    <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="group_client,group_staff,base.group_system" sequence="4"/>
-    <menuitem id="menu_reports" parent="menu_launchplane" action="action_reports" groups="group_staff,base.group_system" sequence="5"/>
-    <record id="filing_form" model="ir.ui.view">
-        <field name="name">launchplane.report.filing.form</field>
-        <field name="model">launchplane.report.filing</field>
+    <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="-group_client,group_staff,base.group_system" sequence="4"/>
+    <template id="ticket_request" inherit_id="helpdesk_mgmt.portal_create_ticket">
+        <xpath expr="//input[@name='csrf_token']" position="after">
+            <div t-if="move_request" class="mb-3">
+                <input type="hidden" name="move_request" t-att-value="move_request.id"/>
+                <span t-field="move_request.display_name"/> · <span t-field="move_request.lane"/>
+                <span t-if="move_request.build"> · <span t-field="move_request.build"/></span>
+            </div>
+        </xpath>
+    </template>
+    <record id="ticket_reported_request_form" model="ir.ui.view">
+        <field name="name">helpdesk.ticket.reported.request</field>
+        <field name="model">helpdesk.ticket</field>
+        <field name="inherit_id" ref="helpdesk_mgmt.ticket_view_form"/>
         <field name="arch" type="xml">
-            <form create="0" duplicate="0"><header><button type="object" name="action_file" string="File report" class="btn-primary"/></header>
-                <sheet><group><field name="product_id" readonly="1"/><field name="name" required="1"/><field name="details"/>
-                <field name="attachment_ids" widget="many2many_binary"/><field name="lane"/><field name="release"/></group></sheet>
-            </form>
+            <field name="team_id" position="after">
+                <field name="launchplane_request_id" invisible="not launchplane_request_id" readonly="1"
+                       groups="launchplane.group_staff,base.group_system"/>
+            </field>
         </field>
     </record>
-    <record id="client_report_form" model="ir.ui.view">
-        <field name="name">launchplane.client.report.form</field>
-        <field name="model">project.task</field>
-        <field name="priority">100</field>
-        <field name="arch" type="xml">
-            <form create="0" edit="0" duplicate="0" delete="0"><sheet><h1><field name="name"/></h1>
-                <group><field name="launchplane_product_id"/><field name="user_ids" widget="many2many_tags"/>
-                <field name="report_lane" invisible="not report_lane"/><field name="report_release" invisible="not report_release"/></group></sheet>
-                <chatter/>
-            </form>
-        </field>
-    </record>
-    <record id="client_report_list" model="ir.ui.view">
-        <field name="name">launchplane.client.report.list</field>
-        <field name="model">project.task</field>
-        <field name="priority">100</field>
-        <field name="arch" type="xml"><list create="0" delete="0"><field name="name"/><field name="launchplane_product_id"/></list></field>
-    </record>
-    <record id="action_client_reports" model="ir.actions.act_window">
-        <field name="name">Issue reports</field><field name="res_model">project.task</field>
-        <field name="path">launchplane-client-reports</field>
-    </record>
-    <record id="client_reports_list_binding" model="ir.actions.act_window.view">
-        <field name="act_window_id" ref="action_client_reports"/><field name="view_mode">list</field>
-        <field name="view_id" ref="client_report_list"/><field name="sequence">1</field>
-    </record>
-    <record id="client_reports_form_binding" model="ir.actions.act_window.view">
-        <field name="act_window_id" ref="action_client_reports"/><field name="view_mode">form</field>
-        <field name="view_id" ref="client_report_form"/><field name="sequence">2</field>
-    </record>
-    <menuitem id="menu_client_reports" parent="menu_launchplane" action="action_client_reports" groups="group_client" sequence="5"/>
+    <template id="ticket_request_link" inherit_id="helpdesk_mgmt.portal_helpdesk_ticket_page">
+        <xpath expr="//div[@t-if='ticket.description or ticket.attachment_ids']" position="before">
+            <t t-set="reported" t-value="ticket.launchplane_request_id.with_user(request.env.user)"/>
+            <p t-if="reported and reported.has_access('read')">
+                Reported request: <a t-attf-href="/odoo/launchplane-requests/#{reported.id}"><span t-field="reported.display_name"/></a>
+                · <span t-field="reported.lane"/><span t-if="reported.build"> · <span t-field="reported.build"/></span>
+            </p>
+        </xpath>
+    </template>
 </odoo>
