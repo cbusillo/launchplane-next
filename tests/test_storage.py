@@ -75,3 +75,19 @@ def test_a_snapshot_name_collision_cannot_supply_a_clone() -> None:
     with pytest.raises(ContainerHostRefused, match="another operation"):
         storage.clone(CloneDataSet("shop", "testing", "old", "new", GENERATION, ("db",)))
     assert guest.changed == ["create"]
+
+
+def test_a_promoted_clone_requires_its_birth_snapshot_to_belong_to_the_same_operation() -> None:
+    guest = Scratch()
+    storage = Storage("pool/guest", guest.run)
+    storage.volume_options("shop", "testing", "old", "database", fresh=True)
+    storage.clone(CloneDataSet("shop", "testing", "old", "new", GENERATION, ("db",)))
+    found = DataSet(
+        product="shop", lane="testing", data_set="new", copy_of="old", generation=GENERATION, volumes=(), databases=(), networks=()
+    )
+    snapshot = guest.rows.pop(f"pool/guest/old@{GENERATION}")
+    guest.rows[f"pool/guest/new@{GENERATION}"] = snapshot
+    guest.rows["pool/guest/new"][0] = "-"
+    assert storage.ready(storage.inventory(), found)
+    snapshot[-1] = "-"
+    assert not storage.ready(storage.inventory(), found)

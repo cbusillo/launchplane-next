@@ -344,6 +344,8 @@ class Lanes:
             return self.read_product(product)
         except ProductError as error:
             return error
+        except RecordError as error:
+            return ProductError(str(error))
 
     @staticmethod
     def kept_or_why_not[Read](read: Callable[[], list[Read]], unread: str | None = None) -> tuple[list[Read], str | None]:

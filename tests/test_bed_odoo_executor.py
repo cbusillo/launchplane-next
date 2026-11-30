@@ -7,7 +7,7 @@ import sys
 import time
 from collections.abc import Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import Any, Literal
 from uuid import uuid4
@@ -89,13 +89,17 @@ def request_ids(lane: str) -> set[int]:
 
 
 @contextmanager
-def armed(point: str, lane: str) -> Generator[None]:
+def armed_for_address(point: str, address: str) -> Generator[None]:
     path = shlex.quote(f"{HOLDS}/{point}")
-    on_control(f"printf %s {shlex.quote(web(lane))} > {path}")
+    on_control(f"printf %s {shlex.quote(address)} > {path}")
     try:
         yield
     finally:
         on_control(f"rm -f {path} {path}.reached")
+
+
+def armed(point: str, lane: str) -> AbstractContextManager[None]:
+    return armed_for_address(point, web(lane))
 
 
 def reached(point: str) -> None:

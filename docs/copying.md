@@ -1,11 +1,11 @@
 # A copy of a lane's data
 
-`POST /lanes/{product}/{lane}/copy` puts a serving lane behind the back soon page, copies its database volume and its files volume into a new data set while everything of the lane is stopped, and brings the same instance back on its own data. It takes no body. It is kept as a [request](requests.md), and answers as below when it ends.
+`POST /lanes/{product}/{lane}/copy` puts a serving lane behind the back soon page, copies its database volume and its files volume into a new data set while everything of the lane is stopped, and brings the same instance back on its own data. On the proof bed, send an empty JSON object for a registered product’s non-production lane with a scoped administrator bearer. The addon returns 202 and a Location. Poll that request to read the result.
 
 Nothing uses the copy this call makes. No module is updated on it, no instance is started on it, visitors are never sent to it, and no release is committed. [A release that updates](odoo.md#a-release-that-updates) makes a copy of its own the same way, inside its own freeze, and never uses one made here: the copy's request changes the route twice, to the back soon page and back, and both are edits at [the gate](the-move.md#the-gate).
 
 ```
-curl -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/copy
+curl -i -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_URL/lanes/$PRODUCT/$LANE/copy"
 ```
 
 ## What it does
@@ -14,7 +14,7 @@ The call checks the serving instance, its mounts and the source data set before 
 
 After the proxy loads the maintenance route, Launchplane stops the background service, the web part, then PostgreSQL. It reads PostgreSQL's exit code and checks for other containers holding either volume. One storage snapshot captures the stopped pair. A writable clone shares those blocks until either side writes. The pool checksums the data. Launchplane reads the clone's origin and mount before it uses the copy.
 
-A standalone copy starts nothing on the clone. It restarts and checks the original before routing visitors back. The answer is `200 copied` with `data_set` and `copied_to`, or `422 not copied` with the reason once the original is back. While recovery waits for the original's check, the request stays working and the back soon page stays up. The release path updates the clone before starting its web part; a failed candidate brings back the original.
+A standalone copy starts nothing on the clone. It restarts and checks the original before routing visitors back. The request ends with `copied`, `data_set` and `copied_to`, or `not copied` with the reason once the original is back. While recovery waits for the original's check, the request stays working and the back soon page stays up. The release path updates the clone before starting its web part; a failed candidate brings back the original.
 
 ## After a kill, a lost reply or a cancel
 
@@ -47,6 +47,8 @@ While no instance of the lane receives visitors, nothing is deleted. A release t
 A standalone or refused copy can stay until the lane next switches. A release leaves the original, non-copy data set in place. A refused deletion is reported on the request and retried on a later switch. PostgreSQL's clean stop is read from the server's exit code. An interruption after recovery from an unclean stop can still lose the reason for giving up. The lane waits in maintenance as long as the original cannot serve.
 
 ## Measured
+
+The following timings come from the prototype before the addon port.
 
 ### Snapshot release through the API
 
@@ -162,7 +164,7 @@ The control uses its existing Docker connection to start a network-isolated help
 
 ## On the test bed
 
-Run `uv run pytest -q -s tests/test_bed_copy.py tests/test_bed_storage.py` with the paired bed URL, control and scratch shells, scratch address and delegated dataset set. The storage test writes to a clone, reads the original and removes a clone whose descendants are still needed.
+Run `uv run pytest -q tests/test_bed_copy.py tests/test_bed_storage.py` with the Odoo URL, scoped bed bearer, control and scratch shells, and scratch visitor address. Enable the executor test probe for the lost-reply watch. Configure `LAUNCHPLANE_STORAGE_DATASET` on both Odoo roles. The copy watch changes a lead and an attachment on the clone and reads the original through its site. It also holds a writer on the filestore and checks that the request returns the original to service. The storage watch reads a row through the lane’s web address throughout a switch. The worker prunes an older ancestor, the child keeps its changed bytes, and the lane writes another row on that same child.
 
 For the size watch, prepare an empty `step29-watch` fixture on the assigned bed. The input is the two-column size/count table used in the OPW-sized measurement above. The generator writes independent invented bytes. Preparation installs Odoo on the fixture, fills its data and leaves the original serving.
 

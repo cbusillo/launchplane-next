@@ -322,3 +322,14 @@ def test_a_refusal_before_the_back_soon_page_shows_fails_the_request_with_the_la
     with pytest.raises(ContainerHostRefused, match="no space left"):
         lanes.copy("site", "testing", GENERATION, first())
     assert (proxy.host.actions, proxy.loaded_to(WEB_ADDRESS)) == ([], web_part)
+
+
+def test_retry_after_traffic_returns_keeps_serving_when_the_clones_files_volume_is_missing() -> None:
+    lanes, proxy, web = serving()
+    result = lanes.copy("site", "testing", GENERATION, first())
+    copy = copy_on(proxy)
+    proxy.host.change_data_set("site", "testing", copy.data_set, files=())
+    proxy.host.actions.clear()
+    retry = lanes.copy("site", "testing", GENERATION, first(2))
+    assert (retry.outcome, retry.copied_to, retry.container_receiving_visitors) == (CopyOutcome.NOT_COPIED, result.copied_to, web)
+    assert not proxy.host.actions

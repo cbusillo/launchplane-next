@@ -29,7 +29,11 @@ class Copying:
     @property
     def is_whole(self) -> bool:
         copy = self.copy
-        return copy is not None and self.inspect(copy).is_whole_copy
+        return copy is not None and self.has_expected_volumes(copy) and self.inspect(copy).is_whole_copy
+
+    def has_expected_volumes(self, data: DataSet) -> bool:
+        expected_files = 1 if self.product.run.files else 0
+        return len(data.volumes) == 1 and len(data.files) == expected_files
 
     @property
     def given_up(self) -> str | None:
@@ -40,12 +44,13 @@ class Copying:
         lane, copy, active = self.lane, self.copy, self.lane.active
         kept = "What was copied is kept, and no instance is started on it. Asking again makes a new copy."
         left = "The host could not confirm a mounted copy of the stopped data."
+        whole = self.is_whole
         result = CopyResult(
-            outcome=CopyOutcome.COPIED if self.is_whole else CopyOutcome.NOT_COPIED,
+            outcome=CopyOutcome.COPIED if whole else CopyOutcome.NOT_COPIED,
             container_receiving_visitors=lane.route.sends_visitors_to,
             data_set=None if active is None else active.data_set,
             copied_to=None if copy is None else copy.data_set,
-            error=None if self.is_whole else f"{self.given_up or left} {kept}",
+            error=None if whole else f"{self.given_up or left} {kept}",
         )
         return Done(result)
 
@@ -63,7 +68,7 @@ def begin_step(copying: Copying) -> steps.Action | Stop:
     source = copying.inspect(source)
     if source.storage_error:
         return Stop(f"Storage could not be read before copying {source.data_set}: {source.storage_error}")
-    if not source.storage_ready:
+    if not source.storage_ready or not copying.has_expected_volumes(source):
         return Stop(f"The data set {source.data_set} is not mounted on storage that can take a snapshot. The lane still serves.")
     name = copying.fresh if copy is None else copy.data_set
     for files in (False, True) if source.files else (False,):
@@ -91,7 +96,11 @@ def copy_step(copying: Copying) -> steps.Action:
     if any(isinstance(step, CloneDataSet) for step in copying.done):
         return GiveUp(f"The host could not verify the mounted copy {copy.data_set} after making it.")
     sources, destinations = (*source.volumes, *source.files), (*copy.volumes, *copy.files)
-    if not source.storage_ready or len(sources) != len(destinations) or set(sources) & set(destinations):
+    if (
+        not source.storage_ready
+        or not all(copying.has_expected_volumes(pair) for pair in (source, copy))
+        or set(sources) & set(destinations)
+    ):
         return GiveUp(f"The source and copy of {source.data_set} do not have distinct matching volumes on the host.")
     return CloneDataSet(lane.product, lane.lane, source.data_set, copy.data_set, copying.generation, sources)
 
@@ -115,7 +124,8 @@ def open_step(copying: Copying, cancel: steps.Cancel | None) -> plan.Step[CopyRe
         )
     if plan.is_turned_back(cancel):
         return plan.put_back_or_what_is_left(copying.judged, copying.generation)
-    return copying.answer() if copying.is_whole or copying.given_up else begin_step(copying)
+    returned = copying.lane.route.installed_by.split(" ")[0] == copying.generation
+    return copying.answer() if returned or copying.is_whole or copying.given_up else begin_step(copying)
 
 
 def decide(copying: Copying, cancel: steps.Cancel | None = None) -> plan.Step[CopyResult] | plan.StepBack:

@@ -13,6 +13,7 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 
 from launchplane.control_release import DIGEST, is_control
 from launchplane.instance import Verdict
+from launchplane.judge import Work
 from launchplane.product import Product, ProductError
 from launchplane.record import (
     ENDED,
@@ -79,20 +80,19 @@ class RequestStore:
             if not product:
                 raise ProductError("The product has no description in Launchplane.")
             description = Product.model_validate(product["description"] or {})
-            if is_control(asked.product, asked.lane):
-                if not os.getenv("LAUNCHPLANE_CONTROL_BUILD") or not DIGEST.fullmatch(asked.build or ""):
-                    raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
-            elif description.odoo or isinstance(description.named_build(asked.product, asked.build), Stop):
-                raise ProductError("This website move requires a website that takes a literal build.")
+            if asked.work is Work.MOVE:
+                if is_control(asked.product, asked.lane):
+                    if not os.getenv("LAUNCHPLANE_CONTROL_BUILD") or not DIGEST.fullmatch(asked.build or ""):
+                        raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
+                elif description.odoo or isinstance(description.named_build(asked.product, asked.build), Stop):
+                    raise ProductError("This website move requires a website that takes a literal build.")
             env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{asked.product}/{asked.lane}"])  # pyright: ignore[reportUnknownMemberType]
             model = records(env, MoveRequest)
             lane = [("product", "=", asked.product), ("lane", "=", asked.lane)]
             active = model.search([*lane, ("stands", "in", ["working", "waiting"])], order="id")
             lock_requests(active)
             matching = active.filtered(
-                lambda r: (
-                    r.stands in ("working", "waiting") and not r.cancel_asked_at and r.work == asked.work and r.build == asked.build
-                )
+                lambda r: r.stands in ("working", "waiting") and not r.cancel_asked_at and as_request(r).asked() == asked
             )[:1]
             if not matching:
                 waiting = active.filtered(lambda r: r.stands == "waiting")

@@ -91,7 +91,9 @@ class Storage:
             return False
         snapshot = f"@{found.generation}"
         # After promotion the clone owns its birth snapshot.
-        return item.origin == self.name(found.copy_of) + snapshot or item.name + snapshot in inventory
+        birth_name = item.origin if item.origin == self.name(found.copy_of) + snapshot else item.name + snapshot
+        birth = inventory.get(birth_name)
+        return birth is not None and birth.birth == found.generation and birth.owner == item.owner
 
     def volume_options(self, product: str, lane: str, data_set: str, part: str, *, fresh: bool) -> dict[str, str]:
         name = self.name(data_set)

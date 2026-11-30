@@ -624,8 +624,8 @@ def retire_step(judged: Judgement, delete_data_set: str | None, done: tuple[Even
     copies = sorted(found.data_set for found in lane.data_sets if named is not None and found.copy_of == named.data_set)
     if copies:
         return Stop(
-            f"The data set {delete_data_set} has the copy {', '.join(copies)}, whose copiers hold its volumes as what they "
-            f"read, so it was not deleted. Delete the copy first, by name. {changes_so_far(done)}"
+            f"The data set {delete_data_set} has the copy {', '.join(copies)}. "
+            f"Delete the copy first, by name. {changes_so_far(done)}"
         )
     if named is not None:
         return DeleteDataSet(named)

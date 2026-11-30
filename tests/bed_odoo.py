@@ -17,7 +17,7 @@ from typing import Any
 from launchplane.data_set import client_environment
 from launchplane.odoo import FILES_PATH, SERVER, USER
 from launchplane.product import Product
-from tests.bed import SCRATCH_ADDRESS, ask, launchplane_answers, on_control, on_scratch, retire, wait_for
+from tests.bed import SCRATCH_ADDRESS, SCRATCH_PORT, ask, launchplane_answers, on_control, on_scratch, retire, wait_for
 from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, MODULES, TK, TK_UPDATING
 from tests.recorded_git_host import LATER_RUN, PORT, RUN, build_of
 
@@ -138,7 +138,7 @@ class SignedIn:
     def ask(self, path: str, **given: object) -> Any:  # noqa: ANN401 whatever Odoo answers
         body = json.dumps({"jsonrpc": "2.0", "params": given}).encode()
         headers = {"Host": self.web_address, "Content-Type": "application/json"}
-        request = urllib.request.Request(f"http://{SCRATCH_ADDRESS}{path}", body, headers)
+        request = urllib.request.Request(f"http://{SCRATCH_ADDRESS}:{SCRATCH_PORT}{path}", body, headers)
         with self.opener.open(request, timeout=60) as response:
             answer = json.loads(response.read())
         if "error" in answer:

@@ -98,7 +98,7 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
         steps.CreateDatabase | steps.StartDatabase | steps.Update | steps.StartInstance | steps.Switch,
     ):
         verified = of.inspect(copy)
-        if not verified.is_whole_copy:
+        if not of.has_expected_volumes(verified) or not verified.is_whole_copy:
             return GiveUp(
                 verified.storage_error or f"The clone {copy.data_set} is not mounted with its expected origin and volumes."
             )

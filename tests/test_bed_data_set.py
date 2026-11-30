@@ -1,27 +1,28 @@
 import http.client
 import io
 import json
-import socket
+import os
 import tarfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from launchplane.secret_boundary import SECRET_REMOVED
 from tests.bed import (
-    CONTROL_ADDRESS,
-    CONTROL_PORT,
+    ODOO_COMPOSE,
     SCRATCH_ADDRESS,
+    SCRATCH_PORT,
     UnexpectedAnswer,
     ask,
     ask_and_wait,
-    kill_launchplane,
-    kill_launchplane_and_end_the_request_working_on,
+    crash_odoo_service,
     move_lane,
     needs_test_bed,
     on_control,
@@ -33,7 +34,11 @@ from tests.bed import (
     retire,
     wait_for,
 )
-from tests.bed import kill_once as kill_the_call_once
+from tests.bed import (
+    describe_bed_product as place_description,
+)
+from tests.bed_data import odoo_shell
+from tests.test_bed_odoo_executor import armed_for_address, reached
 
 pytestmark = needs_test_bed
 
@@ -55,7 +60,6 @@ LEAKY_DESCRIPTION = DESCRIPTION | {
 }
 LISTENER = "test-bed-call-listener"
 LISTENER_PORT = 8099
-OUTSIDE_ADDRESS = "1.1.1.1"
 
 
 def web_address_of(lane: str) -> str:
@@ -63,7 +67,7 @@ def web_address_of(lane: str) -> str:
 
 
 def scratch_ip() -> str:
-    return socket.gethostbyname(SCRATCH_ADDRESS)
+    return on_scratch("hostname -I").split()[0]
 
 
 def call_out_url() -> str:
@@ -91,14 +95,6 @@ def start_listener() -> None:
 
 def calls_heard() -> str:
     return on_scratch(f"docker logs {LISTENER} 2>&1")
-
-
-def place_description(product: str, description: dict[str, Any]) -> None:
-    file = f"/var/lib/launchplane/products/{product}.json"
-    on_control(
-        f"install -d -o launchplane /var/lib/launchplane/products && cat > {file} && chmod 644 {file}",
-        given=json.dumps(description),
-    )
 
 
 @dataclass(frozen=True)
@@ -135,10 +131,10 @@ def move(build: str, lane: str = LANE) -> dict[str, Any]:
     return body
 
 
-def request(lane: str, method: str, path: str, body: str | None = None) -> tuple[int, str]:
-    connection = http.client.HTTPConnection(SCRATCH_ADDRESS, 80, timeout=5)
+def request(lane: str, method: str, path: str, body: str | None = None, *, product: str = PRODUCT) -> tuple[int, str]:
+    connection = http.client.HTTPConnection(SCRATCH_ADDRESS, SCRATCH_PORT, timeout=5)
     try:
-        connection.request(method, path, body=body, headers={"Host": web_address_of(lane)})
+        connection.request(method, path, body=body, headers={"Host": f"{lane}.{product}.test"})
         response = connection.getresponse()
         return response.status, response.read().decode()
     finally:
@@ -203,7 +199,12 @@ def beats(database_container: str) -> list[str]:
 
 
 def shown_by_launchplane() -> str:
-    return json.dumps(read_running()) + on_control("journalctl --unit launchplane --no-pager --since '-1 hour'")
+    logs = (
+        f"{ODOO_COMPOSE} logs --since 1h --no-color worker odoo"
+        if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")
+        else "journalctl --unit launchplane --no-pager --since '-1 hour'"
+    )
+    return json.dumps(read_running()) + on_control(logs)
 
 
 def runs_in_order(runs: list[str]) -> list[str]:
@@ -282,18 +283,34 @@ def verdict_now() -> str:
 
 @pytest.mark.usefixtures("lane_on_a")
 def test_a_good_release_is_shown_as_a_release_under_way_and_never_as_something_wrong() -> None:
-    with request_loop(verdict_now) as loop:
-        move(BUILD_B)
-    verdicts = [json.loads(verdict) for verdict in loop.answers_in_order()]
-    assert loop.failures == []
     at_rest: dict[str, Any] = {"wrong": [], "release": [], "unfinished": [], "moving": False}
-    assert [verdict for verdict in verdicts if verdict["wrong"] or verdict["unfinished"]] == []
-    assert any("runs beside the active one" in state for verdict in verdicts for state in verdict["release"])
-    assert (verdicts[0], verdicts[-1]) == (at_rest, at_rest)
+    assert json.loads(verdict_now()) == at_rest
+    with request_loop(verdict_now) as loop:
+        with held_move(BUILD_B, "before-switch") as number:
+            during = json.loads(verdict_now())
+            assert during["moving"] and any("runs beside the active one" in state for state in during["release"]), during
+        assert request_ended(number)["stands"] == "done"
+    assert loop.failures == []
+    for sample in loop.answers_in_order():
+        verdict = json.loads(sample)
+        assert (verdict["wrong"], verdict["unfinished"]) == ([], []), verdict
+    assert json.loads(verdict_now()) == at_rest
 
 
 def test_a_release_that_failed_halfway_shows_at_once_as_left_unfinished_not_as_under_way(lane_on_a: LaneView) -> None:
-    kill_once(BUILD_B, RELEASE_POINTS["the new instance exists"], kill_and_end_the_move)
+    with held_move(BUILD_B, "before-switch") as number:
+        on_control(f"{ODOO_COMPOSE} stop -t 0 worker")
+        try:
+            odoo_shell(f"""from odoo import fields
+row = env["launchplane.request"].browse({number:d})
+assert row.stands == "working" and row.product == {PRODUCT!r}
+now = fields.Datetime.now()
+row.attempt_ids.filtered(lambda attempt: not attempt.ended).ensure_one().write({{"ended": "interrupted", "ended_at": now}})
+row.write({{"stands": "failed", "ended_at": now, "error": "The bed interrupted the move."}})
+env.cr.commit()
+""")
+        finally:
+            on_control(f"{ODOO_COMPOSE} start worker")
     left = json.loads(verdict_now())
     assert (left["moving"], left["release"], left["wrong"]) == (False, [], [])
     assert any("runs beside the active one" in state for state in left["unfinished"])
@@ -313,11 +330,17 @@ def test_a_quiet_instance_reaches_nothing_outside_until_given_a_way_out(lane_on_
     instance = lane_on_a.receiving()["container"]
     [background_service] = lane_on_a.background_services
     attempts = {
-        "the internet": (OUTSIDE_ADDRESS, 80),
-        "the local network": (socket.gethostbyname(CONTROL_ADDRESS), CONTROL_PORT),
+        "the control host": (on_control("hostname -I").split()[0], 22),
         "the Docker host": (scratch_ip(), 2376),
         "the listener on the Docker host": (scratch_ip(), LISTENER_PORT),
     }
+
+    def has_default_route(container: str) -> bool:
+        routes = on_scratch(f"docker exec {container} cat /proc/net/route").splitlines()[1:]
+        return any(row.split()[1] == "00000000" for row in routes)
+
+    assert has_default_route(LISTENER)
+    assert not has_default_route(instance)
     assert {what: reaches(instance, *where) for what, where in attempts.items()} == dict.fromkeys(attempts, False)
     assert {what: reaches(LISTENER, *where) for what, where in attempts.items()} == dict.fromkeys(attempts, True)
     time.sleep(3)
@@ -356,35 +379,48 @@ def test_retiring_a_lane_keeps_its_data_set_until_it_is_named() -> None:
     assert data_set["data_set"] not in on_scratch("docker network ls --format '{{.Name}}'; docker volume ls --format '{{.Name}}'")
 
 
-def kill_and_end_the_move() -> None:
-    kill_launchplane_and_end_the_request_working_on(PRODUCT, LANE)
+@contextmanager
+def held_move(build: str, point: str) -> Generator[int]:
+    with armed_for_address(point, web_address_of(LANE)):
+        status, row = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": build})
+        assert status == 202, row
+        reached(point)
+        yield row["id"]
 
 
-def kill_once(build: str, seen: Callable[[LaneView], bool], kill: Callable[[], None] = kill_launchplane) -> None:
-    kill_the_call_once(lambda: move_lane(PRODUCT, LANE, build), lambda: seen(lane_view()), kill)
+type Observation = tuple[str, Callable[[LaneView], bool]]
 
 
-def has_background_service_of(build: str) -> Callable[[LaneView], bool]:
-    return lambda view: any(each["build"] == build for each in view.background_services)
+def interrupt_move(build: str, observation: Observation) -> None:
+    point, visible = observation
+    with held_move(build, point) as number:
+        wait_for(lambda: visible(lane_view()), seconds=45)
+        crash_odoo_service("worker")
+    finished = request_ended(number)
+    assert finished["stands"] == "done", finished
 
 
-def receives_visitors(build: str) -> Callable[[LaneView], bool]:
-    return lambda view: any(instance["build"] == build and instance["receives_visitors_for"] for instance in view.instances)
+def receiving(build: str) -> Callable[[LaneView], bool]:
+    return lambda view: any(row["receives_visitors_for"] and row["build"] == build for row in view.instances)
 
 
-BRING_UP_POINTS: dict[str, Callable[[LaneView], bool]] = {
-    "the data set exists": lambda view: bool(view.data_sets),
-    "its database runs": lambda view: any(
-        database["state"] == "running" for data_set in view.data_sets for database in data_set["databases"]
+BRING_UP_POINTS: dict[str, Observation] = {
+    "the data set exists": ("after-CreateDataSetVolume", lambda view: any(pair["volumes"] for pair in view.data_sets)),
+    "its database runs": (
+        "after-CreateDatabase",
+        lambda view: any(db["state"] == "running" for pair in view.data_sets for db in pair["databases"]),
     ),
-    "the instance exists": lambda view: bool(view.instances),
-    "the instance receives visitors": receives_visitors(BUILD_A),
+    "the instance exists": ("after-StartInstance", lambda view: bool(view.instances)),
+    "the instance receives visitors": ("before-StartBackgroundService", receiving(BUILD_A)),
 }
-RELEASE_POINTS: dict[str, Callable[[LaneView], bool]] = {
-    "the new instance exists": lambda view: any(instance["build"] == BUILD_B for instance in view.instances),
-    "the new instance receives visitors": receives_visitors(BUILD_B),
-    "the old background service is gone": lambda view: not has_background_service_of(BUILD_A)(view),
-    "the new background service exists": has_background_service_of(BUILD_B),
+RELEASE_POINTS: dict[str, Observation] = {
+    "the new instance exists": ("after-StartInstance", lambda view: any(row["build"] == BUILD_B for row in view.instances)),
+    "the new instance receives visitors": ("after-Switch", receiving(BUILD_B)),
+    "the old background service is gone": ("before-StartBackgroundService", lambda view: not view.background_services),
+    "the new background service exists": (
+        "after-StartBackgroundService",
+        lambda view: any(row["build"] == BUILD_B for row in view.background_services),
+    ),
 }
 
 
@@ -398,8 +434,8 @@ def assert_lane_finished_on(build: str) -> LaneView:
 
 @pytest.mark.usefixtures("fresh_lane")
 @pytest.mark.parametrize("point", BRING_UP_POINTS.values(), ids=BRING_UP_POINTS.keys())
-def test_a_bring_up_killed_at_this_point_reaches_the_same_end_when_asked_again(point: Callable[[LaneView], bool]) -> None:
-    kill_once(BUILD_A, point)
+def test_a_bring_up_killed_at_this_point_reaches_the_same_end_when_asked_again(point: Observation) -> None:
+    interrupt_move(BUILD_A, point)
     move(BUILD_A)
     assert_lane_finished_on(BUILD_A)
     write_row("after the kill")
@@ -408,10 +444,10 @@ def test_a_bring_up_killed_at_this_point_reaches_the_same_end_when_asked_again(p
 
 @pytest.mark.parametrize("point", RELEASE_POINTS.values(), ids=RELEASE_POINTS.keys())
 def test_a_release_killed_at_this_point_reaches_the_same_end_on_the_same_data_when_asked_again(
-    lane_on_a: LaneView, point: Callable[[LaneView], bool]
+    lane_on_a: LaneView, point: Observation
 ) -> None:
     write_row("before the release")
-    kill_once(BUILD_B, point)
+    interrupt_move(BUILD_B, point)
     move(BUILD_B)
     view = assert_lane_finished_on(BUILD_B)
     assert view.data_sets == lane_on_a.data_sets
@@ -468,57 +504,44 @@ def test_after_a_release_the_retired_instances_login_is_gone_and_its_password_op
     assert new["PGPASSWORD"] != old["PGPASSWORD"]
 
 
-# The kill has about 3 s, the length of a check, to land between the new instance starting and the switch. One that
-# lands before the instance runs or after the switch leaves another lane than this, so the lane is looked at, and put
-# back on A to try again, until it is the one wanted.
-def lane_left_with_a_running_instance_of_each_build() -> LaneView:
-    for _ in range(3):
-        kill_once(BUILD_B, RELEASE_POINTS["the new instance exists"], kill_and_end_the_move)
-        view = lane_view()
-        running = sorted(instance["build"] for instance in view.instances if instance["state"] == "running")
-        if running == [BUILD_A, BUILD_B] and view.receiving()["build"] == BUILD_A:
-            return view
-        move(BUILD_A)
-    raise AssertionError("three kills in a row landed before the new instance ran or after the switch")
-
-
 def write_many(container: str) -> None:
     # noinspection SqlResolve
     run_sql(container, "INSERT INTO made_by_new (id) SELECT generate_series(1, 200)")
 
 
 def test_two_instances_write_at_once_each_changes_what_the_other_made_and_all_of_it_belongs_to_app(lane_on_a: LaneView) -> None:
-    view = lane_left_with_a_running_instance_of_each_build()
-    old = view.receiving()["container"]
-    [new] = [instance["container"] for instance in view.instances if instance["container"] != old]
-    database = database_of(view.data_sets[0])
-    assert sorted(logins_on(view.data_sets[0])) == sorted(environment_of(each)["PGUSER"] for each in (old, new))
-    run_sql(old, "CREATE TABLE made_by_old (id int)")
-    # noinspection SqlResolve
-    run_sql(new, "CREATE TABLE made_by_new (id int); ALTER TABLE made_by_old ADD COLUMN note text")
-    # noinspection SqlResolve
-    run_sql(old, "ALTER TABLE made_by_new ADD COLUMN note text")
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for written in [pool.submit(write_many, old), pool.submit(write_many, new)]:
-            written.result()
-    not_of_app = (
-        "SELECT relname FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace "
-        "WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' AND relowner <> 'app'::regrole "
-        "UNION ALL SELECT datname FROM pg_database WHERE datname = 'app' AND datdba <> 'app'::regrole"
-    )
-    # noinspection SqlResolve
-    assert asked_of_server(database, "SELECT count(*) FROM made_by_new") == ["400"]
-    assert asked_of_server(database, not_of_app) == []
-    # noinspection SqlResolve
-    run_sql(new, "DROP TABLE made_by_old; DROP TABLE made_by_new")
-    move(BUILD_B)
+    with held_move(BUILD_B, "before-switch") as number:
+        view = lane_view()
+        old = view.receiving()["container"]
+        [new] = [instance["container"] for instance in view.instances if instance["container"] != old]
+        database = database_of(view.data_sets[0])
+        assert sorted(logins_on(view.data_sets[0])) == sorted(environment_of(each)["PGUSER"] for each in (old, new))
+        run_sql(old, "CREATE TABLE made_by_old (id int)")
+        # noinspection SqlResolve
+        run_sql(new, "CREATE TABLE made_by_new (id int); ALTER TABLE made_by_old ADD COLUMN note text")
+        # noinspection SqlResolve
+        run_sql(old, "ALTER TABLE made_by_new ADD COLUMN note text")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for written in [pool.submit(write_many, old), pool.submit(write_many, new)]:
+                written.result()
+        not_of_app = (
+            "SELECT relname FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace "
+            "WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' AND relowner <> 'app'::regrole "
+            "UNION ALL SELECT datname FROM pg_database WHERE datname = 'app' AND datdba <> 'app'::regrole"
+        )
+        # noinspection SqlResolve
+        assert asked_of_server(database, "SELECT count(*) FROM made_by_new") == ["400"]
+        assert asked_of_server(database, not_of_app) == []
+        # noinspection SqlResolve
+        run_sql(new, "DROP TABLE made_by_old; DROP TABLE made_by_new")
+    assert request_ended(number)["stands"] == "done"
     finished = assert_lane_finished_on(BUILD_B)
     assert logins_on(finished.data_sets[0]) == [environment_of(finished.receiving()["container"])["PGUSER"]]
 
 
 def files_holding(volume: str, text: str) -> list[str]:
-    search = f"docker run --rm --user 0 --volume {volume}:/data:ro postgres:18-alpine grep -rlF -e {text} /data"
-    *files, ended = on_scratch(f"{search}; echo exit=$?").split()
+    search = f"docker run -i --rm --network none --user 0 --volume {volume}:/data:ro postgres:18-alpine grep -rlF -f - /data"
+    *files, ended = on_scratch(f"{search}; echo exit=$?", given=text + "\n").split()
     assert ended in ("exit=0", "exit=1"), f"the search could not read every file: {ended}"
     return files
 
@@ -542,8 +565,17 @@ def test_a_start_that_fails_after_its_login_was_made_leaves_no_login_behind_once
 ) -> None:
     [data_set] = lane_on_a.data_sets
     own = environment_of(lane_on_a.receiving()["container"])["PGUSER"]
-    refusals = [move_lane(PRODUCT, LANE, "launchplane-test-ledger:no-such-build")[0] for _ in range(3)]
-    assert (refusals, logins_on(data_set)) == ([503, 503, 503], [own])
+    build = f"launchplane-test-ledger:bad-start-{uuid4().hex[:10]}"
+    on_scratch(f"docker build -q --network none -t {build} -", given=f'FROM {BUILD_A}\nENTRYPOINT ["/missing-test-program"]\n')
+    try:
+        status, asked = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": build})
+        assert status == 202, asked
+        ended = request_ended(asked["id"])
+        assert ended["stands"] == "failed" and "missing-test-program" in ended["error"], ended
+        assert any(e["did"].startswith("make the login ") and e["outcome"] and e["outcome"]["made"] is True for e in ended["events"])
+        assert logins_on(data_set) == [own]
+    finally:
+        on_scratch(f"docker image rm {build}")
 
 
 SESSION_HOLDER = "test-bed-session-holder"
