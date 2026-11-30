@@ -1,5 +1,8 @@
+import json
 import os
 import shlex
+import socket
+import subprocess
 import sys
 import time
 from collections.abc import Generator, Iterator
@@ -13,9 +16,12 @@ import pytest
 import requests
 
 from tests.bed import (
+    CONTROL_SHELL,
     LAUNCHPLANE_URL,
     ODOO_COMPOSE,
+    SCRATCH_ADDRESS,
     crash_odoo_service,
+    odoo_pid,
     on_control,
     on_scratch,
     request_loop,
@@ -29,6 +35,7 @@ PRODUCT = "executor-proof"
 LEFT, RIGHT = "matrix-left", "matrix-right"
 A, B = "nginx:1.30.6-alpine", "nginx:1.31.8-alpine"
 SERVERS = {A: "nginx/1.30.6", B: "nginx/1.31.8"}
+DELAY, ARRIVED, RETURNED = (f"/tmp/launchplane-proof-{name}" for name in ("delay", "arrived", "returned"))  # noqa: S108
 
 
 def web(lane: str) -> str:
@@ -180,6 +187,83 @@ def test_killing_one_process_preserves_the_admission_and_the_single_host_switch(
     )
 
 
+@contextmanager
+def block_gate_replies(pid: int, address: str) -> Generator[str]:
+    table = f"reply_watch_{uuid4().hex[:12]}"
+    namespace = f"nsenter -t {pid} -n"
+    peer = f"ip saddr {address} tcp sport 2376"
+    # An owner table disappears even if the watch dies while Docker is replying.
+    command = [*CONTROL_SHELL, f"exec {namespace} timeout 45 stdbuf -oL nft -i -e"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:  # noqa: S603
+        assert owner.stdin is not None and owner.stdout is not None
+        owner.stdin.write(
+            f"create table ip {table} {{ flags owner; set ports {{ type inet_service; flags dynamic; size 128; }}; "
+            f"chain input {{ type filter hook input priority filter; {peer} tcp flags & psh == psh add @ports {{ tcp dport }}; "
+            f"{peer} drop; }}; }}\n"
+        )
+        owner.stdin.flush()
+        assert table in owner.stdout.readline()
+        yield table
+
+
+def blocked_ports(pid: int, table: str) -> list[int]:
+    rules = json.loads(on_control(f"nsenter -t {pid} -n nft -j list set ip {table} ports"))
+    ports = next(item["set"] for item in rules["nftables"] if "set" in item)
+    return [int(port) for port in ports.get("elem", [])]
+
+
+def drop_switch_reply(pid: int, path: str, monitor: str, build: str) -> None:
+    proxy = "docker exec launchplane-proxy"
+    address = socket.gethostbyname(SCRATCH_ADDRESS)
+    wait_for(lambda: on_scratch(f"{proxy} test -f {ARRIVED} && echo yes || true").strip() == "yes", seconds=45)
+    assert renames(monitor, LEFT) == 0
+    with block_gate_replies(pid, address) as table:
+        assert not blocked_ports(pid, table)
+        on_scratch(f"{proxy} rm {DELAY}")
+        wait_for(lambda: on_scratch(f"{proxy} test -f {RETURNED} && echo yes || true").strip() == "yes", seconds=15)
+        assert renames(monitor, LEFT) == 1 and call(path).json()["stands"] == "working"
+        wait_for(lambda: bool(blocked_ports(pid, table)), seconds=8)
+        wait_for(lambda: server_answering(web(LEFT)) == SERVERS[build], seconds=10)
+        assert server_answering(web(RIGHT)) == SERVERS[A]
+        [port] = blocked_ports(pid, table)
+        match = f"'( dst {address} and dport = :2376 and sport = :{port} )'"
+        reset = on_control(f"nsenter -t {pid} -n ss -HntK state established {match}")
+        assert f":{port} " in reset and f"{address}:2376" in reset, reset
+        sys.stdout.write(f"{path}: gate returned on scratch, one rename, worker {pid} reply blocked; reset {reset.strip()}\n")
+
+
+def test_a_switch_reply_lost_in_transit_is_reconciled_by_the_same_odoo_worker() -> None:
+    original = server_answering(web(LEFT))
+    build = B if original == SERVERS[A] else A
+    before, pid = request_ids(LEFT), odoo_pid("worker")
+    assert pid > 1
+    proxy = "docker exec launchplane-proxy"
+    with (
+        route_monitor() as monitor,
+        request_loop(partial(server_answering, web(LEFT))) as moving,
+        request_loop(partial(server_answering, web(RIGHT))) as peer,
+        armed("delay-switch", LEFT),
+    ):
+        on_scratch(f"{proxy} sh -ec 'set -C; : > {DELAY}; rm -f {ARRIVED} {RETURNED}'")
+        try:
+            path = location(move(LEFT, build, str(uuid4())))
+            drop_switch_reply(pid, path, monitor, build)
+            result = terminal(path)
+            assert (result["stands"], result["release_verdict"]) == ("done", "committed"), result
+            assert path == f"/requests/{result['id']}" and request_ids(LEFT) - before == {result["id"]}
+            [switch] = [event for event in result["events"] if event["did"].startswith(f"switch {web(LEFT)} to ")]
+            assert switch["outcome"]["made"] is None and switch["outcome"]["read_back_at"], switch
+            assert (odoo_pid("worker"), renames(monitor, LEFT), renames(monitor, RIGHT)) == (pid, 1, 0)
+        finally:
+            on_scratch(f"{proxy} rm -f {DELAY} {ARRIVED} {RETURNED}")
+    assert not moving.failures and not peer.failures
+    assert moving.answers_in_order() == [original, SERVERS[build]] and peer.answers_in_order() == [SERVERS[A]]
+    sys.stdout.write(
+        f"{path} finished committed, worker {pid}, no switch reply recorded, read back at {switch['outcome']['read_back_at']}. "
+        f"One rename, {len(moving.answers)} moving-lane and {len(peer.answers)} peer visits, zero failures.\n"
+    )
+
+
 @pytest.mark.parametrize("point", ["before-switch", "after-switch-reply"])
 def test_cancel_before_switch_or_after_its_reply_agrees_with_the_host_rename(point: str) -> None:
     original = server_answering(web(LEFT))
@@ -256,7 +340,7 @@ def test_a_switch_already_on_scratch_cannot_change_a_later_release_after_its_loc
     original, candidate = (A, B) if old == SERVERS[A] else (B, A)
     proxy = "docker exec launchplane-proxy"
     second = f"executor-recovery-{uuid4().hex[:10]}"
-    hold, arrived, returned = (f"/tmp/launchplane-proof-{suffix}" for suffix in ("delay", "arrived", "returned"))  # noqa: S108
+    hold, arrived, returned = DELAY, ARRIVED, RETURNED
     on_scratch(f"{proxy} rm -f {arrived} {returned}")
     on_scratch(f"{proxy} touch {hold}")
     with route_monitor() as monitor, request_loop(partial(server_answering, web(LEFT))) as visitors:
