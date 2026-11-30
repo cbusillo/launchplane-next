@@ -7,9 +7,12 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlunsplit
 
 import pytest
+import requests
 
+from launchplane.host_images import PULL_SECONDS
 from launchplane.odoo import FILES_PATH, SERVER, UPDATE_DEADLINE_SECONDS, USER
 from launchplane.product import Product
 from tests import bed
@@ -34,8 +37,9 @@ from tests.bed_odoo import (
 )
 from tests.odoo_product import ATTACHMENT_SHA256, first_start_product
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
+from tests.website_builds import WEBSITE_A, WEBSITE_PAGE
 
-pytestmark = needs_test_bed
+pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
 PRODUCT, LANE = "test-bed-tk", "testing"
 WEB_ADDRESS = f"{LANE}.{PRODUCT}.test"
@@ -269,15 +273,16 @@ def test_first_start_from_descriptions(odoo: str) -> None:
     describe(site, Product())
     describe(failing, watch_description())
     print(f"New watch: website at testing.{site}.test and Odoo at testing.{odoo}.test/web/login", flush=True)  # noqa: T201
-    assert ask_and_wait(f"/lanes/{site}/testing/move", {"build": "nginx:1.30.6-alpine"})[0] == 200
-    page = on_scratch(f"curl -fsS -H 'Host: testing.{site}.test' http://127.0.0.1/")
-    assert "Welcome to nginx!" in page
-    print("Website serves its welcome page.", flush=True)  # noqa: T201
+    assert ask_and_wait(f"/lanes/{site}/testing/move", {"build": WEBSITE_A})[0] == 200
+    page = requests.get(urlunsplit(("http", bed.SCRATCH_ADDRESS, "/", "", "")), headers={"Host": f"testing.{site}.test"}, timeout=10)
+    page.raise_for_status()
+    assert page.text.strip() == WEBSITE_PAGE
+    print("Website serves its build-specific page.", flush=True)  # noqa: T201
     move = f"/lanes/{odoo}/testing/move"
     headers = {"Idempotency-Key": str(uuid.uuid4())}
     status, admitted = ask(move, {"run": RUN}, headers=headers)
     assert status == 202, admitted
-    finished = request_ended(admitted["id"], seconds=240)
+    finished = request_ended(admitted["id"], seconds=int(PULL_SECONDS) + UPDATE_DEADLINE_SECONDS)
     assert finished["stands"] == "done", finished["error"]
     moved = finished["answer"]
     assert moved["outcome"] == "switched", moved
@@ -302,10 +307,13 @@ def test_first_start_from_descriptions(odoo: str) -> None:
         [],
     )
     print(f"Both repeat asks kept {container} on {moved['data_set']}.", flush=True)  # noqa: T201
-    hold("first-start-refuse")
-    status, refused = ask_and_wait(f"/lanes/{failing}/testing/move", {"run": RUN}, 240)
+    hold(f"first-start-refuse?only={failing}")
+    status, refused = ask_and_wait(f"/lanes/{failing}/testing/move", {"run": RUN}, UPDATE_DEADLINE_SECONDS)
     assert status == 503 and "The bed refused the final transaction." in refused["error"], refused
-    assert on_scratch(f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Host: testing.{failing}.test' http://127.0.0.1/") == "404"
+    refused_page = requests.get(
+        urlunsplit(("http", bed.SCRATCH_ADDRESS, "/", "", "")), headers={"Host": f"testing.{failing}.test"}, timeout=10
+    )
+    assert refused_page.status_code == 404
     assert all(part["product"] != failing for part in ask("/running")[1]["instances"])
     [preserved] = first_start_pairs(failing)
     assert preserved["set_aside"] and preserved["files"] and preserved["volumes"]

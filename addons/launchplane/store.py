@@ -11,8 +11,9 @@ from odoo.orm.utils import SUPERUSER_ID
 from odoo.sql_db import connection_info_for  # pyright: ignore[reportUnknownVariableType]
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
+import launchplane.git_host as git_host
 from launchplane.control_release import DIGEST, is_control
-from launchplane.git_host import GitHostError, NotABuild, published_build
+from launchplane.git_host import GitHostError, NotABuild
 from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
@@ -38,6 +39,7 @@ from launchplane.record import (
 from launchplane.steps import Command, PutBack, Sent, Stop
 from launchplane.workflow import Publisher
 
+from .description import product_description
 from .requests import (
     AttemptRecord,
     EventRecord,
@@ -45,7 +47,6 @@ from .requests import (
     ProductRecord,
     RequestKey,
     as_request,
-    product_description,
     records,
     with_history,
 )
@@ -120,9 +121,10 @@ class RequestStore:
                 named = requested_build(asked, self.description(env, asked.product))
             if not isinstance(named, tuple):
                 raise NotABuild(named.reason if isinstance(named, Stop) else "This product takes a literal build.")
-            source, number = named
+            publisher, number = named
+            source = publisher
             try:
-                build = published_build(source, number)
+                build = git_host.published_build(publisher, number)
             except GitHostError:
                 with self.transaction() as env:
                     if previous := self.replay(env, digest, asked):

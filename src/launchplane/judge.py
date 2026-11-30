@@ -24,6 +24,7 @@ from launchplane.instance import (
     RunningInstance,
     Stamp,
     Unread,
+    WrittenRoute,
     web_address_of,
 )
 from launchplane.product import Product, ProductError
@@ -484,6 +485,8 @@ def login_findings(lane: LaneReading) -> list[Found]:
 
 
 def is_loaded_as_written(route: LaneRoute) -> bool:
+    if isinstance(route.loaded, LoadedRoute) and isinstance(route.file, WrittenRoute):
+        return (route.loaded.container, route.loaded.port) == (route.file.container, route.file.port)
     return (route.loaded.container if isinstance(route.loaded, LoadedRoute) else route.loaded) == route.written
 
 

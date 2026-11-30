@@ -1,6 +1,6 @@
 import secrets
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 LANE_NETWORK = "launchplane-lanes"
 LANE_DOMAIN = "test"
 BACK_SOON = "launchplane-back-soon"
+DEFAULT_HTTP_PORT = 80
 
 
 class InstanceState(StrEnum):
@@ -197,6 +198,7 @@ class LoadedRoute:
     status: RouteStatus
     # Which of the proxy's routers it is: what tells two for one web address apart, and nothing else.
     router: str = field(default="", compare=False)
+    port: int = DEFAULT_HTTP_PORT
 
     def __str__(self) -> str:
         return f"the router {self.router} to {self.container}, {self.status}"
@@ -209,6 +211,8 @@ class WrittenRoute:
     text: str = field(default="", compare=False)
     # The generation and attempt of the edit or switch that installed it, as the file's first line says them.
     by: str = field(default="", compare=False)
+    port: int = DEFAULT_HTTP_PORT
+    identified: bool = True
 
 
 # What the proxy has loaded and what the routes file says are two observations. A file ahead of the proxy is a wait.
@@ -266,9 +270,13 @@ class ProxySeen:
     def route_of(self, web_address: str) -> LaneRoute:
         return LaneRoute(self.loaded.get(web_address), self.written.get(web_address), self.runs, self.back_soon_runs)
 
+    def enabled_routes(self) -> Iterator[tuple[str, LoadedRoute]]:
+        for name, route in self.loaded.items():
+            if isinstance(route, LoadedRoute) and route.status == RouteStatus.ENABLED:
+                yield name, route
+
     def sends_visitors_to(self) -> dict[str, str]:
-        one = {web_address: route for web_address, route in self.loaded.items() if isinstance(route, LoadedRoute)}
-        return {web_address: route.container for web_address, route in one.items() if route.status == RouteStatus.ENABLED}
+        return {name: route.container for name, route in self.enabled_routes()}
 
 
 def web_address_of(product: str, lane: str) -> str:

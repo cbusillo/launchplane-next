@@ -31,6 +31,7 @@ HOST_UNREAD = (ContainerHostError, ProxyError)
 STOPPED = (*HOST_UNREAD, ProductError, Stopped)
 NOT_A_SUCCESS = {
     Outcome.CHECK_FAILED,
+    Outcome.PUBLIC_CHECK_FAILED,
     Outcome.NOT_UPDATED,
     Outcome.BACKGROUND_SERVICE_FAILED,
     MaintenanceOutcome.DATABASE_KILLED,
@@ -382,6 +383,6 @@ class Worker:
             return retirement_ending(answer, request.delete_data_set, self.record.read(request.id))
         failed = answer.outcome in NOT_A_SUCCESS
         error = answer.error
-        switched = isinstance(answer, MoveResult) and answer.outcome is Outcome.SWITCHED
+        switched = isinstance(answer, MoveResult) and answer.outcome in (Outcome.SWITCHED, Outcome.PUBLIC_CHECK_FAILED)
         verdict = Verdict.COMMITTED if switched else Verdict.NONE
         return Ending(Stands.FAILED if failed else Stands.DONE, answer, error if failed else None, verdict)

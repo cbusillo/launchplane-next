@@ -30,11 +30,15 @@ from tests.bed import (
     server_answering,
     wait_for,
 )
+from tests.website_builds import WEBSITE_A, WEBSITE_B
 
-pytestmark = pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="needs the isolated Odoo executor probe")
+pytestmark = [
+    pytest.mark.usefixtures("website_builds"),
+    pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="needs the isolated Odoo executor probe"),
+]
 PRODUCT = "executor-proof"
 LEFT, RIGHT = "matrix-left", "matrix-right"
-A, B = "nginx:1.30.6-alpine", "nginx:1.31.8-alpine"
+A, B = WEBSITE_A, WEBSITE_B
 SERVERS = {A: "nginx/1.30.6", B: "nginx/1.31.8"}
 DELAY, ARRIVED, RETURNED = (f"/tmp/launchplane-proof-{name}" for name in ("delay", "arrived", "returned"))  # noqa: S108
 

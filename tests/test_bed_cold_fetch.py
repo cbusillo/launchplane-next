@@ -3,14 +3,12 @@ import json
 import os
 import re
 import shlex
-import subprocess
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from launchplane.product import Product
 from launchplane.workflow import Publisher
@@ -18,6 +16,7 @@ from tests import bed
 from tests.bed_odoo import SignedIn, describe
 from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, first_start_product
 from tests.test_bed_odoo import visit_attachment
+from tests.website_builds import WEBSITE_A, WEBSITE_PAGE, prepare_websites
 
 pytestmark = [
     bed.needs_test_bed,
@@ -25,12 +24,6 @@ pytestmark = [
 ]
 
 WORKFLOW = ".github/workflows/build.yml"
-DENY = """services:
-  worker:
-    environment:
-      LAUNCHPLANE_REGISTRY_USER: nonexistent-cold-watch-user
-      LAUNCHPLANE_REGISTRY_PASSWORD: invalid-cold-watch-login
-"""
 
 
 @dataclass(frozen=True)
@@ -68,6 +61,11 @@ class Publication:
     def move_by_run(self, image: str) -> dict[str, Any]:
         status, admitted = bed.ask(self.move, {"run": self.run})
         assert status == 202 and admitted["build"] == image
+        public = requests.get(f"{bed.LAUNCHPLANE_URL}/requests", timeout=10)
+        assert public.status_code == 401 and public.json() == {"error": "Sign in to see requests."}
+        status, queue = bed.ask("/requests")
+        assert status == 200
+        assert admitted["id"] in {row["id"] for row in queue["unfinished"] + queue["ended"]}
         return bed.request_ended(admitted["id"], seconds=600)
 
 
@@ -76,26 +74,12 @@ ODOO = Publication("cold-odoo", "cbusillo/odoo-tenant-tk", 46069914315, "785a68a
 
 
 @pytest.fixture(scope="module")
-def empty_cache() -> Generator[None]:
-    lock = "flock -n /run/lock/launchplane-cold-watch.lock sh -c 'echo locked; cat >/dev/null'"
-    with subprocess.Popen([*bed.CONTROL_SHELL, lock], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:  # noqa: S603
-        assert process.stdout and process.stdout.readline().strip() == "locked", "Another cold-fetch watch owns this bed."
-        assert not bed.on_scratch("docker image ls --all --quiet").strip(), "The cold-fetch watch needs an empty scratch engine."
-        yield
-
-
-@contextmanager
-def registry_denied() -> Generator[None]:
-    restart = "up -d --no-deps --no-build --force-recreate --wait worker"
-    try:
-        bed.on_control(f"{bed.ODOO_COMPOSE} -f compose.yaml -f compose.override.yaml -f - {restart}", given=DENY)
-        yield
-    finally:
-        bed.on_control(f"{bed.ODOO_COMPOSE} {restart}")
+def empty_cache() -> None:
+    assert not bed.on_scratch("docker image ls --all --quiet").strip(), "Start the isolated watch with python -m tests.cold_watch."
 
 
 def previous_site() -> str:
-    if b"Welcome to nginx!" not in SITE.visit("/"):
+    if SITE.visit("/").strip() != WEBSITE_PAGE.encode():
         raise bed.UnexpectedAnswer("The previous website stopped serving its page.")
     return "previous site"
 
@@ -104,12 +88,18 @@ def check_denial(image: str, previous: str) -> None:
     label = shlex.quote(f"label=launchplane.build={image}")
     clock = "docker info --format '{{.SystemTime}}'"
     since = bed.on_scratch(clock).strip()
-    with bed.request_loop(previous_site) as visits, registry_denied():
-        denied = SITE.move_by_run(image)
+    worker = shlex.quote(os.environ["LAUNCHPLANE_COLD_WORKER"])
+    identity = f"docker inspect --format '{{{{.Id}}}} {{{{.State.Pid}}}}' {worker}"
+    original_worker = bed.on_control(identity)
+    with bed.request_loop(previous_site) as visits:
+        status, admitted = bed.ask(SITE.move, {"build": image})
+        assert status == 202
+        denied = bed.request_ended(admitted["id"], seconds=180)
         reason = (denied["error"] or "").lower()
         assert denied["stands"] == "failed" and f"fetching image {image}" in reason
         assert any(word in reason for word in ("unauthorized", "denied", "forbidden", "authentication required"))
         assert previous_site()
+    assert bed.on_control(identity) == original_worker
     until = bed.on_scratch(clock).strip()
     events = f"docker events --since {shlex.quote(since)} --until {shlex.quote(until)} --filter type=container --filter event=create"
     assert not bed.on_scratch(f"{events} --filter {label}").strip()
@@ -117,7 +107,9 @@ def check_denial(image: str, previous: str) -> None:
     assert not bed.on_scratch(f"docker image ls -q --filter reference={shlex.quote(image)}").strip()
     assert bed.on_scratch(f"docker inspect --format '{{{{.State.Running}}}}' {shlex.quote(previous)}").strip() == "true"
     assert visits.answers and not visits.failures
-    print(f"Denied request {denied['id']}: no candidate created; {len(visits.answers)} outside nginx visits, zero failures.")  # noqa: T201
+    print(  # noqa: T201
+        f"Denied request {denied['id']}: no candidate; {len(visits.answers)} outside visits, zero failures."
+    )
 
 
 def check_delivery(publication: Publication, image: str) -> dict[str, Any]:
@@ -125,7 +117,8 @@ def check_delivery(publication: Publication, image: str) -> dict[str, Any]:
     ref = shlex.quote(image)
     received = json.loads(bed.on_scratch(f"docker image inspect --format '{{{{json .RepoDigests}}}}' {ref}"))
     assert image in received
-    entry = bed.on_control(f"{bed.ODOO_COMPOSE} logs --no-color worker | grep -F -- {shlex.quote(f'Fetched {image} in ')} | tail -1")
+    worker = shlex.quote(os.environ["LAUNCHPLANE_COLD_WORKER"])
+    entry = bed.on_control(f"docker logs {worker} 2>&1 | grep -F -- {shlex.quote(f'Fetched {image} in ')} | tail -1")
     timing = re.search(rf"Fetched {re.escape(image)} in ([\d.]+) s", entry)
     assert timing
     print(f"{publication.repository} run {publication.run} commit {publication.commit}:")  # noqa: T201
@@ -144,22 +137,23 @@ def serving_container(result: dict[str, Any], image: str) -> str:
 @pytest.fixture(scope="module")
 def website_delivery(empty_cache: None) -> tuple[str, dict[str, Any]]:
     image = SITE.published_image()
+    prepare_websites()
     describe(SITE.product, Product())
-    status, original = bed.ask_and_wait(SITE.move, {"build": "nginx:1.30.6-alpine"}, 240)
+    status, original = bed.ask_and_wait(SITE.move, {"build": WEBSITE_A}, 240)
     assert status == 200 and original["outcome"] == "switched"
-    describe(SITE.product, Product(health_path="/api/health", publisher=Publisher(SITE.repository, WORKFLOW, SITE.image)))
+    status, refused = bed.ask(SITE.move, {"build": "nginx:1.30.6-alpine"})
+    assert status == 202
+    stock = bed.request_ended(refused["id"])
+    assert stock["stands"] == "failed" and stock["answer"]["outcome"] == "check failed"
+    assert previous_site()
+    print(f"Stock nginx request {stock['id']} failed the page check; the original website still serves.")  # noqa: T201
     check_denial(image, original["container_receiving_visitors"])
+    describe(SITE.product, Product(health_path="/api/health", port=3000, publisher=Publisher(SITE.repository, WORKFLOW, SITE.image)))
     return image, check_delivery(SITE, image)
 
 
 def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]]) -> None:
-    _, website = website_delivery
-    if website["stands"] == "failed":
-        assert website["answer"]["outcome"] == "check failed"
-        assert previous_site()
-        print(f"Website request {website['id']} failed its candidate check; the previous site still answers outside.")  # noqa: T201
-    else:
-        assert website["stands"] == "done" and website["answer"]["outcome"] == "switched"
+    check_website(*website_delivery)
     odoo = ODOO.published_image()
     describe(ODOO.product, first_start_product())
     result = check_delivery(ODOO, odoo)
@@ -172,9 +166,10 @@ def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]]) -> N
     print(f"Outside Odoo login: HTTP 200. Odoo served {attachment!r}; factory login refused.")  # noqa: T201
 
 
-def test_published_website_answers_outside(website_delivery: tuple[str, dict[str, Any]]) -> None:
-    image, result = website_delivery
+def check_website(image: str, result: dict[str, Any]) -> None:
     serving_container(result, image)
     health = json.loads(SITE.visit("/api/health"))
     assert health["status"] == "ok" and health["revision"] == SITE.commit
-    assert b"Welcome to nginx!" not in SITE.visit("/")
+    page = SITE.visit("/").lower()
+    assert b"sellyouroutboard" in page and b"welcome to nginx!" not in page
+    print(f"Outside website: published revision {health['revision']} and product homepage.")  # noqa: T201

@@ -150,6 +150,8 @@ def old_copy_step(move: Move) -> steps.DeleteDataSet | None:
 # Old copies go last, once the release that switched has nothing else left to do, and never keep it from its answer.
 def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     step = plan.decide_move(move, cancel)
+    if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
+        return step
     return (old_copy_step(move) or step) if isinstance(step, Done) else step
 
 

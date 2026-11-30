@@ -72,9 +72,9 @@ def test_an_edit_of_the_route_reaches_the_gate_only_once_its_line_is_in_the_reco
     proxy = lane_brought_up_with_a()
     edit, at_the_gate = proxy.edit, list[list[Event]]()
 
-    def seen_at_the_gate(web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str:
+    def seen_at_the_gate(web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = 80) -> str:
         at_the_gate.append(route_lines(kept_of(record, request.id)))
-        return edit(web_address, generation, attempt, read, container)
+        return edit(web_address, generation, attempt, read, container, port)
 
     proxy.edit = seen_at_the_gate
     request = record.write(BEGIN, CALLER, None)
@@ -91,9 +91,9 @@ def test_a_switch_reaches_the_gate_only_once_its_line_is_in_the_record_and_the_g
     worker, _, proxy = serving_a(record)
     switch, at_the_gate = proxy.switch, list[list[Event]]()
 
-    def seen_at_the_gate(web_address: str, generation: str, attempt: int, candidate: str) -> GateAnswer:
+    def seen_at_the_gate(web_address: str, generation: str, attempt: int, candidate: str, port: int = 80) -> GateAnswer:
         at_the_gate.append(route_lines(kept_of(record, request.id)))
-        return switch(web_address, generation, attempt, candidate)
+        return switch(web_address, generation, attempt, candidate, port)
 
     proxy.switch = seen_at_the_gate
     request = record.write(MOVE_B, CALLER, None)
@@ -164,8 +164,10 @@ def test_a_retire_killed_with_its_removal_of_the_route_sent_and_then_cancelled_k
 ) -> None:
     proxy = lane_brought_up_with_a()
 
-    def killed_once_sent(web_address: str, generation: str, attempt: int, read: str, container: str | None) -> NoReturn:
-        raise LaunchplaneKilled(web_address, generation, attempt, read, container)
+    def killed_once_sent(
+        web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = 80
+    ) -> NoReturn:
+        raise LaunchplaneKilled(web_address, generation, attempt, read, container, port)
 
     edit, proxy.edit = proxy.edit, killed_once_sent
     request = record.write(RETIRE, CALLER, None)
@@ -206,10 +208,10 @@ def test_a_switch_that_lands_after_the_next_attempts_first_reading_is_put_down_t
 ) -> None:
     worker, _, proxy = serving_a(record)
     switch, read = proxy.switch, proxy.read
-    sent: list[tuple[str, str, int, str]] = []
+    sent: list[tuple[str, str, int, str, int]] = []
 
-    def killed_once_sent(web_address: str, generation: str, attempt: int, candidate: str) -> NoReturn:
-        sent.append((web_address, generation, attempt, candidate))
+    def killed_once_sent(web_address: str, generation: str, attempt: int, candidate: str, port: int = 80) -> NoReturn:
+        sent.append((web_address, generation, attempt, candidate, port))
         raise LaunchplaneKilled
 
     def read_and_then_it_lands() -> ProxySeen:
@@ -387,10 +389,12 @@ def test_a_route_another_hand_removed_while_a_retire_was_in_flight_is_recorded_a
     proxy = lane_brought_up_with_a()
     edit, was = proxy.edit, proxy.written[WEB_ADDRESS]
 
-    def removed_just_before(web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str:
+    def removed_just_before(
+        web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = 80
+    ) -> str:
         proxy.edit = edit
         del proxy.written[web_address]
-        return edit(web_address, generation, attempt, read, container)
+        return edit(web_address, generation, attempt, read, container, port)
 
     proxy.edit = removed_just_before
     request = record.write(RETIRE, CALLER, None)

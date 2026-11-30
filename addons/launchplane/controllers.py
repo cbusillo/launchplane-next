@@ -80,7 +80,7 @@ class Launchplane(http.Controller):
         authenticate_reader()
         model = records(current.env, MoveRequest)
         if not current.env.uid or not model.has_access("read"):
-            return json_response({"unfinished": [], "ended": []})
+            return json_response({"error": "You cannot read these requests."}, HTTPStatus.FORBIDDEN)
         unfinished = model.search([("stands", "in", ["waiting", "working"])])
         ended = model.search([("stands", "not in", ["waiting", "working"])], order="ended_at desc, id desc", limit=20)
         return json_response(

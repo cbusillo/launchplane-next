@@ -49,7 +49,7 @@ class HeldHost(Held, ContainerHost):
                 ("after", f"{commit}\n{pause_at_commit}"),
                 ("refuse", "raise SystemExit('The bed refused the final transaction.')"),
             ):
-                if calls.consume(f"first-start-{when}", options.container):
+                if calls.consume(f"first-start-{when}", f"{options.container} {options.labels.get('launchplane.product', '')}"):
                     assert commit in command[-1]
                     options = replace(options, command=[*command[:-1], command[-1].replace(commit, replacement)])
         made = super().create(options)

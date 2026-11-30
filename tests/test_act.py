@@ -10,7 +10,9 @@ from launchplane.instance import (
     BACK_SOON,
     InstanceState,
     LaneBuild,
+    LoadedRoute,
     OnHost,
+    RouteStatus,
     background_service_container_of,
 )
 from launchplane.judge import Condition, Kind, Shown, Work
@@ -537,3 +539,19 @@ def test_ending_maintenance_killed_after_any_action_is_finished_by_the_same_call
     brought_back = lane_in_maintenance()
     end(lanes_on(brought_back))
     assert killed_then_asked_again(lane_in_maintenance, end, after) == state_of(brought_back)
+
+
+def test_changing_a_port_on_the_same_build_rechecks_and_switches_the_backend() -> None:
+    product = Product(port=3000)
+    proxy = PretendProxy(PretendHost())
+    lanes = Lanes(proxy.host, proxy, lambda _: product, numbered_names())
+    first = lanes.move(BUILD_A, EARLIER, 1)
+    assert proxy.read().route_of(WEB_ADDRESS).loaded == LoadedRoute(
+        first.container_receiving_visitors or "", RouteStatus.ENABLED, port=3000
+    )
+    product = Product(port=8080)
+    second = lanes.move(BUILD_A, GENERATION, 2)
+    assert second.outcome == Outcome.SWITCHED and second.container_receiving_visitors != first.container_receiving_visitors
+    assert proxy.read().route_of(WEB_ADDRESS).loaded == LoadedRoute(
+        second.container_receiving_visitors or "", RouteStatus.ENABLED, port=8080
+    )

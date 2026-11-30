@@ -206,10 +206,10 @@ def cards_read_during_a_release(record: Record, monkeypatch: pytest.MonkeyPatch)
         read_the_card("after the update, before the start")
         start_instance(*given, **named)
 
-    def read_before_the_proxy_loads(web_address: str, container: str | None, *, enabled: bool = False) -> None:
+    def read_before_the_proxy_loads(web_address: str, container: str | None, *, enabled: bool = False, port: int = 80) -> None:
         if proxy.loaded_to(web_address) == BACK_SOON and container != BACK_SOON:
             read_the_card("route written, before the proxy loads it")
-        await_route(web_address, container, enabled=enabled)
+        await_route(web_address, container, enabled=enabled, port=port)
 
     lanes.move(BUILD_A, EARLIER, 1)
     request = record.write(MOVE_B, CALLER, None)
@@ -792,11 +792,13 @@ def test_while_a_release_is_copying_the_card_says_its_new_copy_is_being_made_and
     read: list[dict[str, str]] = []
     edit = PretendProxy.edit
 
-    def read_the_card_as_the_freeze_begins(freezing: PretendProxy, web_address: str, *sent: Any) -> str:  # noqa: ANN401 as edit takes them
-        if sent[-1] == BACK_SOON and not read:
+    def read_the_card_as_the_freeze_begins(
+        freezing: PretendProxy, web_address: str, generation: str, attempt: int, previous: str, container: str | None, port: int = 80
+    ) -> str:
+        if container == BACK_SOON and not read:
             status = Lanes(freezing.host, freezing, lambda _product: TK_UPDATING, read_unfinished=record.unfinished).read_status()
             read.append(data_set_rows(status))
-        return edit(freezing, web_address, *sent)
+        return edit(freezing, web_address, generation, attempt, previous, container, port)
 
     monkeypatch.setattr(PretendProxy, "edit", read_the_card_as_the_freeze_begins)
     kept, _, proxy = worked(record)

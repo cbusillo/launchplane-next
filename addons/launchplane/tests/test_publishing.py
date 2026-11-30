@@ -1,15 +1,17 @@
 from contextlib import nullcontext
 from typing import cast
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import create_autospec, patch
 
 from odoo.exceptions import ValidationError
 from odoo.tests import TransactionCase
 
+import launchplane.git_host as git_host
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Refused
+from launchplane.secret_boundary import Secrets
 from launchplane.workflow import Publisher
 
 from .. import store
@@ -19,7 +21,7 @@ from ..requests import ProductRecord, records
 class TestPublishing(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
-        secrets = Mock()
+        secrets = create_autospec(Secrets, instance=True)
         secrets.secrets_seen.return_value = frozenset()
         self.store = store.RequestStore(self.env.registry, Gate(secrets))
         checks = cast(TestCase, self)
@@ -32,7 +34,7 @@ class TestPublishing(TransactionCase):
         self.image = self.source["image"] + "@sha256:" + "a" * 64
 
     def test_request_keeps_the_verified_digest_and_replays_before_reading_the_publisher(self) -> None:
-        with patch.object(store, "published_build", return_value=self.image):
+        with patch.object(git_host, "published_build", return_value=self.image):
             first = self.store.admit(self.asked, "operator", "first")
             another = self.store.admit(self.asked, "operator", "another")
             self.assertEqual(first.id, another.id)
@@ -40,7 +42,7 @@ class TestPublishing(TransactionCase):
             second = self.store.admit(later_run, "operator", "second")
         self.assertNotEqual(second.id, first.id)
         self.site.write({"description": {}})
-        with patch.object(store, "published_build", side_effect=AssertionError("Replay contacted the publisher")):
+        with patch.object(git_host, "published_build", side_effect=AssertionError("Replay contacted the publisher")):
             self.assertEqual(self.store.admit(self.asked, "operator", "first").build, self.image)
             self.assertEqual(self.store.admit(self.asked, "operator", "another").run, self.asked.run)
             with self.raises(Refused):
@@ -56,14 +58,14 @@ class TestPublishing(TransactionCase):
     def test_verification_failure_or_changed_publisher_leaves_the_lane_queue_alone(self) -> None:
         with self.raises(NotABuild):
             self.store.admit(self.asked.model_copy(update={"build": self.image, "run": None}), "operator", "literal")
-        with patch.object(store, "published_build", side_effect=GitHostError("Publisher unavailable")), self.raises(GitHostError):
+        with patch.object(git_host, "published_build", side_effect=GitHostError("Publisher unavailable")), self.raises(GitHostError):
             self.store.admit(self.asked, "operator", "unread")
 
         def replace_publisher(*_args: object) -> str:
             self.site.write({"description": {"publisher": self.source | {"workflow": ".github/workflows/replacement.yml"}}})
             return self.image
 
-        with patch.object(store, "published_build", replace_publisher), self.raises(Refused):
+        with patch.object(git_host, "published_build", replace_publisher), self.raises(Refused):
             self.store.admit(self.asked, "operator", "changed")
         self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", self.asked.product)]), 0)
 

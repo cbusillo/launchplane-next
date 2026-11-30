@@ -1,5 +1,7 @@
 # Requests
 
+On the Odoo addon, the request collection requires a scoped bearer. Without one, including in a signed-in browser session, `GET /requests` returns HTTP 401 with `{"error":"Sign in to see requests."}`.
+
 A call that changes a lane is written down as a request, answered at once, and carried through by a worker inside Launchplane. Each lane has its own turn, so different lanes are worked at the same time, and a request can be cancelled. The five calls are the [move](the-move.md), [retire](retiring-a-lane.md), beginning and ending [maintenance](maintenance.md), and [the copy of a lane's data](copying.md). What each does to a lane is in its own document and is unchanged.
 
 ```

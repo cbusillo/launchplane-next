@@ -1,7 +1,7 @@
 import json
 from unittest.mock import patch
 
-from odoo.tests import TransactionCase
+from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 
 from .. import inventory
 
@@ -23,3 +23,15 @@ class TestRunning(TransactionCase):
                 self.assertEqual(model.search([])[field], "from-host")
                 for operation in ("create", "write", "unlink"):
                     self.assertFalse(model.has_access(operation), operation)
+
+
+@tagged("post_install", "-at_install")
+class TestRequestVisibility(HttpCase):
+    def test_a_signed_in_admin_without_a_bearer_gets_no_request_history(self) -> None:
+        self.env["launchplane.request"].create(
+            {"product": "example", "lane": "testing", "work": "moving", "build": "page", "stands": "working", "asked_by": "test"}
+        )
+        self.authenticate(self.env.ref("base.user_admin")["login"], "test")  # pyright: ignore[reportUnknownMemberType]
+        response = self.url_open("/requests")  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"error": "Sign in to see requests."})

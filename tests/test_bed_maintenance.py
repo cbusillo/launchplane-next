@@ -45,12 +45,13 @@ from tests.test_bed_data_set import (
     web_address_of,
     write_row,
 )
+from tests.website_builds import WEBSITE_A, WEBSITE_B
 
-pytestmark = needs_test_bed
+pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
 SITE = "test-bed-site"
 SITE_LANE = "maintenance"
-SITE_BUILD = "nginx:1.30.6-alpine"
+SITE_BUILD = WEBSITE_A
 BEAT_SECONDS = 0.2
 
 
@@ -210,7 +211,7 @@ def containers_of(product: str, lane: str) -> str:
 
 def test_a_move_is_refused_while_the_lane_is_in_maintenance_and_retiring_it_still_works(site: str) -> None:
     begin(SITE, SITE_LANE)
-    status, body = move_lane(SITE, SITE_LANE, "nginx:1.31.8-alpine")
+    status, body = move_lane(SITE, SITE_LANE, WEBSITE_B)
     assert status == 503, body
     assert "End maintenance first" in body["error"]
     assert running_containers_of(SITE, SITE_LANE) == ""

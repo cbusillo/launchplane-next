@@ -1,22 +1,36 @@
 import asyncio
 import json
+import os
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
+from html.parser import HTMLParser
 from importlib.resources import files
 from pathlib import PurePosixPath
 from typing import Protocol
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from launchplane.container_host import FileRead, HelperContainer
+from launchplane.container_host import AddressCheck, FileRead, HelperContainer, RunCheck
 from launchplane.docker_answers import CommandResult, observing
 from launchplane.gate import Answer, Gate
-from launchplane.instance import BACK_SOON, LANE_NETWORK, Conflicting, LoadedRoute, ProxySeen, RouteStatus, Unread, WrittenRoute
+from launchplane.instance import (
+    BACK_SOON,
+    DEFAULT_HTTP_PORT,
+    LANE_NETWORK,
+    Conflicting,
+    LoadedRoute,
+    ProxySeen,
+    RouteStatus,
+    Unread,
+    WrittenRoute,
+)
 
 PROXY_NAME = "launchplane-proxy"
 # The routes the proxy loads and the gate's folder lie beside each other in the one volume: the gate renames within one
@@ -24,7 +38,7 @@ PROXY_NAME = "launchplane-proxy"
 VOLUME_FOLDER = PurePosixPath("/etc/traefik/launchplane")
 ROUTES_FOLDER = VOLUME_FOLDER / "routes"
 ENTRY_POINT = "web"
-INSTANCE_PORT = 80
+PROXY_PORT = 80
 # Traefik watches no folder that is missing when it starts, and a new volume has none.
 ROUTES_FOLDER_THEN_TRAEFIK = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
 PROXY = HelperContainer(
@@ -32,7 +46,7 @@ PROXY = HelperContainer(
     image="traefik:v3.7.18",
     command=[
         *ROUTES_FOLDER_THEN_TRAEFIK,
-        f"--entrypoints.{ENTRY_POINT}.address=:{INSTANCE_PORT}",
+        f"--entrypoints.{ENTRY_POINT}.address=:{PROXY_PORT}",
         "--entrypoints.traefik.address=127.0.0.1:8080",
         "--api.insecure=true",
         f"--providers.file.directory={ROUTES_FOLDER}",
@@ -50,7 +64,7 @@ BACK_SOON_PAGE = HelperContainer(
     command=[
         "caddy",
         "respond",
-        f"--listen=:{INSTANCE_PORT}",
+        f"--listen=:{PROXY_PORT}",
         "--status=503",
         f"--header=Retry-After: {RETRY_AFTER_SECONDS}",
         "--header=Cache-Control: no-store",
@@ -62,9 +76,8 @@ BACK_SOON_PAGE = HelperContainer(
 LOADED_ROUTES_URL = "http://127.0.0.1:8080/api/rawdata"
 FROM_ROUTES_FILE = "@file"
 HOST_RULE = re.compile(r"Host\(`(?P<web_address>[^`]+)`\)")
-INSTANCE_URL = re.compile(rf"http://(?P<container>[^:/]+):{INSTANCE_PORT}")
-# noinspection HttpUrlsUsage
-WEB_ADDRESS_URL = f"http://127.0.0.1:{INSTANCE_PORT}/"
+INSTANCE_URL = re.compile(r"http://(?P<container>[\w.-]+):(?P<port>[1-9][0-9]{0,4})")
+INSTANCE_HEADER = "X-Launchplane-Instance"
 CHECK_REQUEST_SECONDS = 2
 POLL_SECONDS = 0.5
 
@@ -81,7 +94,9 @@ class HelperHost(Protocol):
     def ensure_helper(self, helper: HelperContainer) -> None: ...
     def is_running(self, container: str) -> bool: ...
     def run_in(self, container: str, command: list[str]) -> CommandResult: ...
-    async def check_addresses(self, container: str, commands: dict[str, list[str]], deadline: float) -> dict[str, str | None]: ...
+    async def check_addresses[T](
+        self, container: str, addresses: Collection[str], check: AddressCheck[T], deadline: float
+    ) -> dict[str, T]: ...
     def read_folder(self, container: str, folder: PurePosixPath) -> dict[str, FileRead]: ...
     def read_log_tail(self, container: str) -> str: ...
 
@@ -121,31 +136,43 @@ def route_file_of(web_address: str) -> PurePosixPath:
 
 
 # noinspection HttpUrlsUsage
-def instance_url(container: str) -> str:
-    return f"http://{container}:{INSTANCE_PORT}"
+def instance_url(container: str, port: int = DEFAULT_HTTP_PORT) -> str:
+    return f"http://{container}:{port}"
 
 
 # A first line, a comment to the proxy, says which installation a route is: one put back is not the file read before.
-def route_text(web_address: str, container: str, generation: str = "", attempt: int = 0) -> str:
-    route = route_body(web_address, container, generation or web_address)
+def route_text(
+    web_address: str,
+    container: str,
+    generation: str = "",
+    attempt: int = 0,
+    port: int = DEFAULT_HTTP_PORT,
+    *,
+    identified: bool = True,
+) -> str:
+    route = route_body(web_address, container, generation or web_address, port, identified)
     return f"# {generation} {attempt}\n{route}" if generation else route
 
 
-def route_body(web_address: str, container: str, service: str) -> str:
-    router = {"rule": f"Host(`{web_address}`)", "entryPoints": [ENTRY_POINT], "service": service}
-    target = {"loadBalancer": {"servers": [{"url": instance_url(container)}]}}
-    return json.dumps({"http": {"routers": {web_address: router}, "services": {service: target}}}, indent=2)
+def route_body(web_address: str, container: str, service: str, port: int, identified: bool) -> str:
+    router: dict[str, object] = {"rule": f"Host(`{web_address}`)", "entryPoints": [ENTRY_POINT], "service": service}
+    target = {"loadBalancer": {"servers": [{"url": instance_url(container, port)}]}}
+    http: dict[str, object] = {"routers": {web_address: router}, "services": {service: target}}
+    if identified and container != BACK_SOON:
+        router["middlewares"] = [web_address]
+        http["middlewares"] = {web_address: {"headers": {"customResponseHeaders": {INSTANCE_HEADER: container}}}}
+    return json.dumps({"http": http}, indent=2)
 
 
-def container_behind(router: LoadedRouter, services: Mapping[str, object]) -> str:
+def container_behind(router: LoadedRouter, services: Mapping[str, object]) -> tuple[str, int]:
     target = services.get(router.service + FROM_ROUTES_FILE)
     if not isinstance(target, TraefikService):
         raise ProxyError(f"The proxy sends {router.rule} to {router.service}, which is not a Traefik service Launchplane wrote.")
     url = target.load_balancer.servers[0].url
     match = INSTANCE_URL.fullmatch(url)
-    if match is None:
+    if match is None or int(match["port"]) > 65535:
         raise ProxyError(f"The proxy sends {router.rule} to {url}, which is not an instance Launchplane started.")
-    return match["container"]
+    return match["container"], int(match["port"])
 
 
 def web_address_in(router: LoadedRouter) -> str:
@@ -164,7 +191,8 @@ def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
     for key, router in sorted(routes.routers.items()):
         if key.endswith(FROM_ROUTES_FILE):
             found = seen.setdefault(web_address_in(router), [])
-            found.append(LoadedRoute(container_behind(router, routes.services), router.status, key))
+            container, port = container_behind(router, routes.services)
+            found.append(LoadedRoute(container, router.status, key, port))
     return {
         web_address: found[0] if len(found) == 1 else Conflicting(f"Where the proxy sends {web_address}", tuple(found))
         for web_address, found in seen.items()
@@ -179,17 +207,94 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
     found = INSTANCE_URL.search(body)
     stamp = first.removeprefix("# ") if first.startswith("# ") else ""
     generation = stamp.partition(" ")[0]
-    if found is None or not any(
-        body == route_body(web_address, found["container"], service) for service in (generation, web_address) if service
-    ):
-        return Unread(asked=f"The routes file {route_file_of(web_address)}", why="it is not the route Launchplane writes")
-    return WrittenRoute(found["container"], written_at, text, first.removeprefix("# ") if body is rest else "")
+    if found and (port := int(found["port"])) <= 65535 and (found["container"] != BACK_SOON or port == DEFAULT_HTTP_PORT):
+        for identified in (True, False) if port == DEFAULT_HTTP_PORT else (True,):
+            if any(
+                body == route_body(web_address, found["container"], service, port, identified)
+                for service in (generation or web_address, web_address)
+            ):
+                return WrittenRoute(found["container"], written_at, text, stamp, port, identified)
+    return Unread(asked=f"The routes file {route_file_of(web_address)}", why="it is not the route Launchplane writes")
 
 
-def is_loaded(route: Loaded | None, container: str | None, *, enabled: bool) -> bool:
+def is_loaded(route: Loaded | None, container: str | None, *, enabled: bool, port: int = DEFAULT_HTTP_PORT) -> bool:
     if not isinstance(route, LoadedRoute) or container is None:
         return route is None and container is None
-    return route.container == container and (route.status == RouteStatus.ENABLED or not enabled)
+    return route.container == container and route.port == port and (route.status == RouteStatus.ENABLED or not enabled)
+
+
+class PageContent(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden = False
+        self.text: list[str] = []
+        self.assets: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("script", "style"):
+            self.hidden = True
+        attributes = dict(attrs)
+        if tag == "script" and (script := attributes.get("src")):
+            self.assets.append(script)
+        if tag == "link" and attributes.get("rel") == "stylesheet" and (sheet := attributes.get("href")):
+            self.assets.append(sheet)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style"):
+            self.hidden = False
+
+    def handle_data(self, data: str) -> None:
+        if not self.hidden:
+            self.text.extend(data.split())
+
+
+def page_identity(body: str) -> tuple[str, tuple[str, ...]]:
+    page = PageContent()
+    page.feed(body)
+    return " ".join(page.text), tuple(page.assets)
+
+
+async def page_text(response: ClientResponse) -> str:
+    try:
+        body = await response.content.readexactly(65536)
+    except asyncio.IncompleteReadError as error:
+        body = error.partial
+    return body.decode(errors="replace").strip()
+
+
+async def public_page_failure(web_address: str, container: str, read_candidate: Callable[[str], Awaitable[str]]) -> str | None:
+    origin = os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
+    scratch = urlsplit(os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
+    public = urlunsplit(("http", web_address, "/", "", ""))
+    ingress = origin or (urlunsplit(("http", scratch, "", "", "")) if scratch and web_address.endswith(".test") else None)
+    headers = {"Host": web_address, "Cache-Control": "no-cache"}
+    timeout = ClientTimeout(total=None, connect=CHECK_REQUEST_SECONDS, sock_read=CHECK_REQUEST_SECONDS)
+    try:
+        async with ClientSession(timeout=timeout, cookie_jar=CookieJar(unsafe=True)) as visitor:
+            for _ in range(6):
+                target = urlsplit(public)
+                if target.netloc != web_address or target.scheme not in ("http", "https"):
+                    return "The public page redirected away from the lane."
+                url = urlsplit(ingress)._replace(path=target.path, query=target.query).geturl() if ingress else public
+                async with visitor.get(url, headers=headers, allow_redirects=False) as response:
+                    if response.headers.get(INSTANCE_HEADER) != container:
+                        return f"The public page did not come through the route to {container}."
+                    if "Location" in response.headers and response.status in (301, 302, 303, 307, 308):
+                        public = urljoin(public, response.headers["Location"])
+                        continue
+                    if response.status != 200:
+                        return f"The public page returned HTTP {response.status}."
+                    page = await page_text(response)
+                    signature = page_identity(page)
+                    if not any(signature) or "<title>welcome to nginx!</title>" in page.casefold():
+                        return "The public address returned an empty or stock nginx page."
+                    path = target._replace(scheme="", netloc="", fragment="").geturl()
+                    if signature != page_identity(await read_candidate(path)):
+                        return f"The public page differs from the page served by {container}."
+                    return None
+    except ClientError, OSError:
+        return "The public page could not be fetched."
+    return "The public page kept redirecting."
 
 
 @dataclass(frozen=True)
@@ -245,9 +350,9 @@ class TraefikProxy:
         }
         return ProxySeen(runs, self.host.is_running(BACK_SOON), written, self.read_routes() if runs else {})
 
-    def await_route(self, web_address: str, container: str | None, *, enabled: bool = False) -> None:
+    def await_route(self, web_address: str, container: str | None, *, enabled: bool = False, port: int = DEFAULT_HTTP_PORT) -> None:
         started = self.clock()
-        while not is_loaded(loaded := self.read_routes().get(web_address), container, enabled=enabled):
+        while not is_loaded(loaded := self.read_routes().get(web_address), container, enabled=enabled, port=port):
             if self.clock() - started >= self.load_deadline_seconds:
                 raise ProxyError(
                     f"The proxy did not load the routes file of {web_address} within {self.load_deadline_seconds:g} s: "
@@ -261,62 +366,112 @@ class TraefikProxy:
         return Gate(self.host, PROXY_NAME, VOLUME_FOLDER, self.routes_folder)
 
     # The one moment a release becomes real, asked of the gate for the exact candidate of one attempt.
-    def switch(self, web_address: str, generation: str, attempt: int, candidate: str) -> Answer:
-        text = route_text(web_address, candidate, generation, attempt)
+    def switch(self, web_address: str, generation: str, attempt: int, candidate: str, port: int = DEFAULT_HTTP_PORT) -> Answer:
+        text = route_text(web_address, candidate, generation, attempt, port)
         return self.gate.switch(web_address, generation, attempt, candidate, text, route_file_of(web_address))
 
-    def edit(self, web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str:
+    def edit(
+        self, web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = DEFAULT_HTTP_PORT
+    ) -> str:
         if container == BACK_SOON:
             self.host.ensure_helper(BACK_SOON_PAGE)
-        text = "" if container is None else route_text(web_address, container, generation, attempt)
+        text = "" if container is None else route_text(web_address, container, generation, attempt, port)
         return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address))
 
     @staticmethod
     def fetch_command(*request: str) -> list[str]:
         return ["wget", "-q", "-O", "/dev/null", "-T", str(CHECK_REQUEST_SECONDS), *request]
 
-    def request_instance(self, container: str, health_path: str) -> CommandResult:
-        return self.host.run_in(PROXY_NAME, self.fetch_command(instance_url(container) + health_path))
+    def request_instance(self, container: str, health_path: str, port: int = DEFAULT_HTTP_PORT) -> CommandResult:
+        return self.host.run_in(PROXY_NAME, self.fetch_command(instance_url(container, port) + health_path))
 
-    def web_address_command(self, address: str) -> list[str]:
-        return self.fetch_command("--header", f"Host: {address}", WEB_ADDRESS_URL)
+    def check_page(self, container: str, port: int) -> None:
+        result = self.host.run_in(
+            PROXY_NAME,
+            [
+                "sh",
+                "-ec",
+                """set -o pipefail
+wget -q -O - -T "$1" "$2" | awk '
+    /[^[:space:]]/ { content = 1 }
+    index(tolower($0), "<title>welcome to nginx!</title>") { stock = 1 }
+    END { if (!content || stock) exit 1 }
+'""",
+                "check-page",
+                str(CHECK_REQUEST_SECONDS),
+                instance_url(container, port) + "/",
+            ],
+        )
+        if not result.succeeded:
+            raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
 
-    def why_web_address_fails(self, web_address: str) -> str | None:
-        result = self.host.run_in(PROXY_NAME, self.web_address_command(web_address))
-        return None if result.succeeded else result.output
+    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT) -> str | None:
+        async def run(command: list[str]) -> CommandResult:
+            return self.host.run_in(PROXY_NAME, command)
 
-    def check_web_addresses(self, addresses: Sequence[str], deadline: float) -> dict[str, str | None]:
-        commands = {address: self.web_address_command(address) for address in addresses}
-        return asyncio.run(self.host.check_addresses(PROXY_NAME, commands, deadline))
+        return asyncio.run(public_page_failure(web_address, container, self.candidate_reader(web_address, container, port, run)))
 
-    def await_steady_http(self, container: str, health_path: str) -> None:
+    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, str | None]:
+        async def visit(address: str, run: RunCheck) -> str | None:
+            container, port = routes[address]
+            return await public_page_failure(address, container, self.candidate_reader(address, container, port, run))
+
+        return asyncio.run(self.host.check_addresses(PROXY_NAME, routes, visit, deadline))
+
+    @staticmethod
+    def candidate_reader(web_address: str, container: str, port: int, run: RunCheck) -> Callable[[str], Awaitable[str]]:
+        async def candidate_page(path: str) -> str:
+            command = [
+                "sh",
+                "-ec",
+                'set -o pipefail; wget -q -T "$1" -O - --header "$2" "$3" | { head -c 65536; cat >/dev/null; }',
+                "read-page",
+                str(CHECK_REQUEST_SECONDS),
+                f"Host: {web_address}",
+                instance_url(container, port) + path,
+            ]
+            response = await run(command)
+            return response.output if response.succeeded else ""
+
+        return candidate_page
+
+    def await_steady_http(self, container: str, health_path: str, port: int) -> None:
         started = self.clock()
         answering_since: float | None = None
         while True:
-            result = self.request_instance(container, health_path)
+            result = self.request_instance(container, health_path, port)
             now = self.clock()
             if not result.succeeded:
                 answering_since = None
                 if now - started >= self.check_deadline_seconds:
                     raise CheckFailed(
-                        f"{instance_url(container)}{health_path} did not answer the proxy with success "
+                        f"{instance_url(container, port)}{health_path} did not answer the proxy with success "
                         f"within {self.check_deadline_seconds:g} s: {result.output}"
                     )
             elif answering_since is None:
                 answering_since = now
             elif now - answering_since >= self.steady_seconds:
+                self.check_page(container, port)
                 return
             self.sleep(POLL_SECONDS)
 
-    def check_instance(self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False) -> None:
+    def check_instance(
+        self,
+        container: str,
+        health_path: str,
+        command: Sequence[str] = (),
+        port: int = DEFAULT_HTTP_PORT,
+        *,
+        updated_copy: bool = False,
+    ) -> None:
         if command and updated_copy:
             # The update committed before this process started. The registry check needs the copy, not a web response.
             with ThreadPoolExecutor(max_workers=1) as checks:
                 kind = checks.submit(self.host.run_in, container, list(command))
-                self.await_steady_http(container, health_path)
+                self.await_steady_http(container, health_path, port)
                 ran = kind.result()
         else:
-            self.await_steady_http(container, health_path)
+            self.await_steady_http(container, health_path, port)
             if not command:
                 return
             ran = self.host.run_in(container, list(command))

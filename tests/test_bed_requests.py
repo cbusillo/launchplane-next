@@ -17,13 +17,14 @@ from tests.bed import (
     retire,
     wait_for,
 )
+from tests.website_builds import WEBSITE_A, WEBSITE_B
 
-pytestmark = needs_test_bed
+pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
 ODOO_BED = bool(os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"))
 PRODUCT, LANE = ("executor-proof", "website") if ODOO_BED else ("test-bed-site", "requests")
-BUILD_A = "nginx:1.30.6-alpine"
-BUILD_B = "nginx:1.31.8-alpine"
+BUILD_A = WEBSITE_A
+BUILD_B = WEBSITE_B
 
 
 @pytest.fixture

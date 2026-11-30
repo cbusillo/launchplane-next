@@ -426,3 +426,21 @@ def test_two_workers_that_want_one_lane_work_it_one_at_a_time_and_take_each_of_i
         [["done"], ["done"]],
     )
     assert [action.split()[0] for action in proxy.host.actions] == ["start", "check", "route", "retire", "unroute", "retire"]
+
+
+def test_wrong_public_page_fails_the_committed_move_before_the_old_instance_is_retired(record: Record) -> None:
+    worker, _, proxy = serving_a(record)
+    visitor = proxy.why_web_address_fails
+
+    def wrong_page(web_address: str, container: str, port: int = 80) -> str | None:
+        return visitor(web_address, container, port) if container == "a" else "The public page is the previous build."
+
+    proxy.why_web_address_fails = wrong_page
+    request = record.write(MOVE_B, CALLER, None)
+    assert worker.work_next()
+    kept = kept_of(record, request.id)
+    assert kept.stands == Stands.FAILED and kept.release_verdict == "committed"
+    assert kept.answer and kept.answer["outcome"] == "public check failed"
+    assert kept.answer["container_receiving_visitors"] is None
+    assert kept.error and "previous build" in kept.error
+    assert "a" in proxy.host.instances

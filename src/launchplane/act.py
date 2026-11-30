@@ -12,6 +12,7 @@ from launchplane.gate import ALREADY, LOST
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
     BACK_SOON,
+    DEFAULT_HTTP_PORT,
     Conflicting,
     DataSet,
     DataSetUse,
@@ -22,6 +23,7 @@ from launchplane.instance import (
     Reading,
     Unread,
     Verdict,
+    WrittenRoute,
     new_container_name,
     new_data_set_name,
     web_address_of,
@@ -111,16 +113,28 @@ class Proxy(Protocol):
     def is_running(self) -> bool: ...
     def start(self) -> None: ...
     def read(self) -> ProxySeen: ...
-    def await_route(self, web_address: str, container: str | None, *, enabled: bool = False) -> None: ...
-    def edit(self, web_address: str, generation: str, attempt: int, read: str, container: str | None) -> str: ...
-    def switch(self, web_address: str, generation: str, attempt: int, candidate: str) -> GateAnswer: ...
+    def await_route(
+        self, web_address: str, container: str | None, *, enabled: bool = False, port: int = DEFAULT_HTTP_PORT
+    ) -> None: ...
+    def edit(
+        self, web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = DEFAULT_HTTP_PORT
+    ) -> str: ...
+    def switch(
+        self, web_address: str, generation: str, attempt: int, candidate: str, port: int = DEFAULT_HTTP_PORT
+    ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
     def check_instance(
-        self, container: str, health_path: str, command: Sequence[str] = (), *, updated_copy: bool = False
+        self,
+        container: str,
+        health_path: str,
+        command: Sequence[str] = (),
+        port: int = DEFAULT_HTTP_PORT,
+        *,
+        updated_copy: bool = False,
     ) -> None: ...
-    def why_web_address_fails(self, web_address: str) -> str | None: ...
-    def check_web_addresses(self, addresses: Sequence[str], deadline: float) -> dict[str, str | None]: ...
+    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT) -> str | None: ...
+    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, str | None]: ...
 
 
 type ProductReader = Callable[[str], Product]
@@ -196,7 +210,9 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
 
 TAKE: dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]] = {
     steps.StartProxy: lambda _host, proxy, _step, _by: proxy.start(),
-    steps.AwaitRoute: lambda _host, proxy, step, _by: proxy.await_route(step.web_address, step.container, enabled=step.enabled),
+    steps.AwaitRoute: lambda _host, proxy, step, _by: proxy.await_route(
+        step.web_address, step.container, enabled=step.enabled, port=step.port
+    ),
     steps.CreateDataSetNetwork: lambda host, _proxy, step, _by: host.create_data_set_network(*astuple(step)),
     steps.CreateDataSetVolume: lambda host, _proxy, step, _by: host.create_data_set_volume(*astuple(step)),
     steps.CreateDatabase: lambda host, _proxy, step, _by: host.create_database(*astuple(step)),
@@ -349,15 +365,15 @@ class Lanes:
 
     def web_address_failures(self, proxy: ProxySeen, scope: Scope, deadline: float) -> dict[str, str | None]:
         only = None if scope.lane is None else web_address_of(*scope.lane)
-        to_a_product = sorted(
-            web_address
-            for web_address, container in proxy.sends_visitors_to().items()
-            if container != BACK_SOON and only in (None, web_address)
-        )
+        to_a_product = {
+            web_address: (route.container, route.port)
+            for web_address, route in proxy.enabled_routes()
+            if route.container != BACK_SOON and only in (None, web_address)
+        }
         if not (proxy.runs and to_a_product):
             return {}
         if only is not None:
-            return {only: self.proxy.why_web_address_fails(only)}
+            return {only: self.proxy.why_web_address_fails(only, *to_a_product[only])}
         return self.proxy.check_web_addresses(to_a_product, deadline)
 
     def description_of(self, product: str) -> Product | ProductError:
@@ -506,7 +522,9 @@ class Lanes:
         witness.look(route, ())
         if not (route.in_maintenance or isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting)):
             if route.proxy_runs and not is_loaded_as_written(route):
-                self.proxy.await_route(web_address, route.written)
+                self.proxy.await_route(
+                    web_address, route.written, port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT
+                )
             return maintenance.answer_for(LaneReading(product, lane, route), MaintenanceOutcome.NOT_IN_MAINTENANCE)
         description = self.read_product(product)
         return settle(
@@ -578,7 +596,7 @@ class Lanes:
                 return steps.StartRefused(action.container, str(error))
             return action
         if isinstance(action, steps.Switch):
-            answer = self.proxy.switch(action.web_address, action.generation, action.attempt, action.container)
+            answer = self.proxy.switch(action.web_address, action.generation, action.attempt, action.container, action.port)
             return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
         if isinstance(action, steps.Discard):
             return self.discard(action, witness)
@@ -604,7 +622,7 @@ class Lanes:
             raise Waiting(f"{error} The lane is behind the back soon page, so this is tried again until it is back.") from error
 
     def edit_route(self, action: steps.EditRoute, witness: Witness) -> Event:
-        edit = self.proxy.edit(action.web_address, witness.generation, witness.attempt, action.read, action.to)
+        edit = self.proxy.edit(action.web_address, witness.generation, witness.attempt, action.read, action.to, action.port)
         if edit == LOST:
             return steps.Refused(action.web_address, "The gate left the route: it was not the one read.")
         return replace(action, already=edit == ALREADY)
@@ -637,7 +655,9 @@ class Lanes:
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
         try:
-            self.proxy.check_instance(check.container, check.health_path, check.command, updated_copy=check.first_process)
+            self.proxy.check_instance(
+                check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
+            )
             if check.first_process and (restarts := self.host.restarts(check.container)):
                 raise CheckFailed(NOT_THE_FIRST.format(container=check.container, restarts=restarts))
         except CheckFailed as error:
