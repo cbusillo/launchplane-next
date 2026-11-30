@@ -1,15 +1,19 @@
+import asyncio
 import os
-import threading
 import time
 from collections.abc import Callable, Set
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from uuid import NAMESPACE_OID, uuid5
 
 import docker
+from aiodocker import DockerError
+from aiodocker.containers import DockerContainer
+from aiohttp import ClientError
 from docker.errors import APIError, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
@@ -65,7 +69,7 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
-from launchplane.host_images import HostImages
+from launchplane.host_images import HostImages, async_client
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
 from launchplane.instance import (
@@ -87,6 +91,7 @@ from launchplane.storage import Storage
 from launchplane.telling import NOBODY, Said, Witness
 
 DOCKER_API_VERSION = "1.47"
+ADDRESS_CHECKS_AT_ONCE = 4
 ANSWER_TIMEOUT_SECONDS = 5
 RETIRE_GRACE_SECONDS = 30
 DATABASE_STOP_GRACE_SECONDS = 60
@@ -205,6 +210,19 @@ def helper_options(helper: HelperContainer) -> RunOptions:
     )
 
 
+async def run_check(container: DockerContainer, command: list[str]) -> CommandResult:
+    check = await container.exec(command)
+    output = bytearray()
+    async with check.start() as stream:
+        while message := await stream.read_out():
+            output.extend(message.data)
+    inspected = await check.inspect()
+    code = inspected.get("ExitCode")
+    if inspected.get("Running") or not isinstance(code, int):
+        raise ContainerHostError(f"Docker did not return an exit code for {command[0]}.")
+    return CommandResult(code, output.decode(errors="replace").strip())
+
+
 class ContainerHost:
     def __init__(
         self,
@@ -221,9 +239,6 @@ class ContainerHost:
         self.storage = Storage.configured(client, address)
         self.images = HostImages(client, address, self.secrets)
         self.logins = HostLogins(client, address, self.secrets)
-        # Every lane shares the proxy, the back soon page and their networks. Each is looked for and made while this is
-        # held and no longer, so two lanes that find one missing do not both make it.
-        self.making_what_lanes_share = threading.RLock()
 
     @classmethod
     def from_environment(cls) -> ContainerHost:
@@ -378,12 +393,19 @@ class ContainerHost:
             self.client.networks.create(name, driver="bridge", labels=labels)
 
     def ensure_network(self, name: str, *, quiet: bool) -> None:
-        with self.making_what_lanes_share:
+        try:
+            found = self.client.networks.get(name)
+        except NotFound:
             try:
-                found = self.client.networks.get(name)
-            except NotFound:
                 self.create_network(name, None, quiet=quiet)
                 return
+            except APIError as error:
+                if error.status_code != HTTPStatus.CONFLICT:
+                    raise
+            try:
+                found = self.client.networks.get(name)
+            except NotFound as error:
+                raise ContainerHostError(f"Docker reserved network {name} but cannot describe it yet.") from error
         if quiet and not is_quiet(checked(DOCKER_NETWORK, found.attrs, f"description of the network {name}")):
             raise ContainerHostRefused(
                 f"The network {name} exists and is not quiet: it lets what is attached to it reach out. "
@@ -724,7 +746,7 @@ class ContainerHost:
             return found.logs(tail=LOG_TAIL_LINES).decode(errors="replace")
 
     def ensure_helper(self, helper: HelperContainer) -> None:
-        with attempting(f"Starting Launchplane's own container {helper.container}", self.address), self.making_what_lanes_share:
+        with attempting(f"Starting Launchplane's own container {helper.container}", self.address):
             found = self.find_container(helper.container)
             if found is None:
                 if helper.outside_network is not None:
@@ -732,8 +754,15 @@ class ContainerHost:
                 for network in helper.quiet_networks:
                     self.ensure_network(network, quiet=True)
                 self.images.ensure(helper.image)
-                self.create(helper_options(helper)).start()
-            elif found.status != "running":
+                try:
+                    found = self.create(helper_options(helper))
+                except APIError as error:
+                    if error.status_code != HTTPStatus.CONFLICT:
+                        raise
+                    found = self.find_container(helper.container)
+                    if found is None:
+                        raise ContainerHostError(f"Docker reserved {helper.container} but cannot describe it yet.") from error
+            if found.status != "running":
                 found.start()
 
     @observing()
@@ -741,6 +770,31 @@ class ContainerHost:
         with attempting(f"Reading the state of {container}", self.address):
             found = self.find_container(container)
             return found is not None and found.status == "running"
+
+    async def check_addresses(self, container: str, commands: dict[str, list[str]], deadline: float) -> dict[str, str | None]:
+        pending = iter(commands.items())
+        answers: dict[str, str | None] = {}
+
+        async def check_next(proxy: DockerContainer) -> None:
+            for address, command in pending:
+                result = await run_check(proxy, command)
+                answers[address] = None if result.succeeded else result.output
+
+        try:
+            async with asyncio.timeout(deadline - time.monotonic()), async_client(self.client) as client:
+                target = DockerContainer(client, id=container)
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        for _ in range(min(ADDRESS_CHECKS_AT_ONCE, len(commands))):
+                            # noinspection PyAsyncCall
+                            group.create_task(check_next(target))
+                except* (DockerError, ClientError, OSError, ContainerHostError) as errors:
+                    raise ContainerHostError(f"Checking web addresses in {container} failed: {errors.exceptions[0]}") from errors
+        except TimeoutError:
+            raise ContainerHostError("The inventory deadline expired while checking web addresses. Read the host again.") from None
+        except (DockerError, ClientError, OSError) as error:
+            raise ContainerHostError(f"Connecting to {self.address} to check web addresses failed: {error}") from error
+        return answers
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
         with attempting(f"Running {command[0]} in {container}", self.address):

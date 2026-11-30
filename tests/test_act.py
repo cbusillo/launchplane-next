@@ -1,9 +1,8 @@
-import threading
 from collections.abc import Callable
 
 import pytest
 
-from launchplane.act import EVERY_LANE, MOST_STEPS, Lanes, Stopped, Waiting
+from launchplane.act import MOST_STEPS, Lanes, Stopped, Waiting
 from launchplane.container_host import Lane
 from launchplane.docker_answers import ContainerHostError
 from launchplane.gate import GateError
@@ -382,22 +381,6 @@ def test_only_a_web_address_the_running_proxy_sends_to_a_product_is_asked_and_wh
     proxy.running = False
     assert web_addresses_read(proxy)[WEB_ADDRESS] == (None, False, f"The proxy is not running, so {WEB_ADDRESS} answers nothing.")
     assert proxy.asked == [WEB_ADDRESS]
-
-
-def test_web_addresses_are_asked_at_once_so_ones_that_hang_do_not_add_up() -> None:
-    proxy = PretendProxy(PretendHost())
-    for number in range(3):
-        proxy.route(f"testing.site{number}.test", f"site{number}-testing")
-    all_waiting = threading.Barrier(3, timeout=5)
-
-    def hang_until_every_web_address_is_asked(web_address: str) -> str | None:
-        assert web_address
-        all_waiting.wait()
-        return "download timed out"
-
-    proxy.why_web_address_fails = hang_until_every_web_address_is_asked
-    reading = Lanes(proxy.host, proxy).read(EVERY_LANE)
-    assert set(reading.web_address_failures.values()) == {"download timed out"}
 
 
 def state_of(proxy: PretendProxy) -> dict[str, object]:

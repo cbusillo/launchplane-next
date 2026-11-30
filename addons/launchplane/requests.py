@@ -32,6 +32,7 @@ class MoveRequest(models.Model):
     product = fields.Char(required=True)
     lane = fields.Char(required=True)
     build = fields.Char()
+    delete_data_set = fields.Char()
     work = fields.Selection([(work.value, work.name) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
     asked_by = fields.Char(required=True)
@@ -106,6 +107,7 @@ def as_request(row: MoveRequest) -> Request:
             "lane",
             "work",
             "build",
+            "delete_data_set",
             "generation",
             "asked_by",
             "stands",

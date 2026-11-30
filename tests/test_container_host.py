@@ -1,6 +1,4 @@
 import json
-import threading
-import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,11 +6,13 @@ from typing import NoReturn, cast
 
 import pytest
 from docker.errors import APIError
+from requests import Response
 
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.data_set import RULES_AS_READ, RULES_FILE, login_of
 from launchplane.docker_answers import (
     ContainerHostError,
+    ContainerHostRefused,
     Listed,
     LoginRemovalRefused,
     container_summaries,
@@ -328,24 +328,41 @@ def test_a_generation_label_that_is_no_generation_is_read_as_unread_and_makes_on
     assert [(finding.subject, finding.shown) for finding in judged.of_kind(Kind.STAMP_UNREAD)] == [("web", "wrong")]
 
 
-def test_two_lanes_that_find_the_proxy_missing_at_the_same_moment_make_it_once() -> None:
+def test_two_executors_that_find_the_proxy_missing_both_finish_on_the_helpers_docker_created() -> None:
     docker = RecordingDocker()
     host = ContainerHost(docker.as_client(), "test")
-    create = docker.containers.create
-    made: list[str] = []
+    create_container = docker.containers.create
+    create_network = docker.networks.create
+    conflict = Response()
+    conflict.status_code = 409
 
-    def create_slowly(_image: str, _command: list[str] | None = None, **options: object) -> RecordingContainer:
-        made.append(cast("str", options["name"]))
-        time.sleep(0.1)
-        return create(_image, _command, **options)
+    def network_created_by_peer(name: str, **options: object) -> None:
+        create_network(name, **options)
+        raise APIError("Network already exists", response=conflict)
 
-    docker.containers.create = create_slowly
-    lanes = [threading.Thread(target=host.ensure_helper, args=(PROXY,)) for _ in range(2)]
-    for lane in lanes:
-        lane.start()
-    for lane in lanes:
-        lane.join(timeout=5)
-    assert (made, sorted(docker.networks.made)) == ([PROXY.container], sorted(PROXY.networks))
+    def proxy_created_by_peer(_image: str, _command: list[str] | None = None, **options: object) -> RecordingContainer:
+        create_container(_image, _command, **options)
+        raise APIError("Container name already in use", response=conflict)
+
+    docker.networks.create = network_created_by_peer
+    docker.containers.create = proxy_created_by_peer
+    host.ensure_helper(PROXY)
+    assert docker.containers.get(PROXY.container).status == "running"
+    assert sorted(docker.networks.made) == sorted(PROXY.networks)
+
+
+def test_a_helper_name_reserved_before_docker_can_describe_it_keeps_the_request_retryable() -> None:
+    docker = RecordingDocker()
+    conflict = Response()
+    conflict.status_code = 409
+
+    def reserve_name(_image: str, _command: list[str] | None = None, **_options: object) -> RecordingContainer:
+        raise APIError("Container name already in use", response=conflict)
+
+    docker.containers.create = reserve_name
+    with pytest.raises(ContainerHostError) as pending:
+        ContainerHost(docker.as_client(), "test").ensure_helper(PROXY)
+    assert not isinstance(pending.value, ContainerHostRefused)
 
 
 def test_a_new_database_gets_its_set_up_before_it_first_starts_and_refuses_every_address_until_it_has_run() -> None:

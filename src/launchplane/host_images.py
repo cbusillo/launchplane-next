@@ -19,6 +19,15 @@ from launchplane.secret_boundary import cleaned
 PULL_SECONDS = 180.0
 
 
+def async_client(client: DockerClient) -> Docker:
+    api = client.api
+    tls = None
+    if isinstance(api.cert, tuple):
+        tls = ssl.create_default_context(cafile=api.verify if isinstance(api.verify, str) else None)
+        tls.load_cert_chain(*api.cert)
+    return Docker(url=api.base_url, ssl_context=tls)
+
+
 class HostImages:
     def __init__(self, client: DockerClient, address: str, secrets: HostSecrets) -> None:
         self.client = client
@@ -49,13 +58,8 @@ class HostImages:
         logging.getLogger(__name__).info("Fetched %s in %.2f s", image, time.monotonic() - started)
 
     async def pull(self, image: str, *, published: bool) -> None:
-        api = self.client.api
-        tls = None
-        if isinstance(api.cert, tuple):
-            tls = ssl.create_default_context(cafile=api.verify if isinstance(api.verify, str) else None)
-            tls.load_cert_chain(*api.cert)
         registry, _ = resolve_repository_name(image)
         login = self.login if published and registry == self.registry else None
-        async with asyncio.timeout(PULL_SECONDS), Docker(url=api.base_url, ssl_context=tls) as docker:
+        async with asyncio.timeout(PULL_SECONDS), async_client(self.client) as docker:
             async for _ in docker.images.pull(image, auth=login, stream=True):
                 pass

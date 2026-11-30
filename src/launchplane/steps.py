@@ -12,6 +12,7 @@ class Outcome(StrEnum):
     SWITCHED = "switched"
     UNCHANGED = "unchanged"
     REPAIRED = "repaired"
+    SERVING = "serving"
     CHECK_FAILED = "check failed"
     NOT_UPDATED = "not updated"
     BACKGROUND_SERVICE_FAILED = "background service failed"
@@ -43,6 +44,7 @@ class RetireOutcome(StrEnum):
 
 
 class RetireResult(Result):
+    not_answered: list[str] = Field(default_factory=list, exclude_if=lambda lines: not lines)
     product: str
     lane: str
     web_address: str
@@ -87,6 +89,7 @@ class CopyResult(Result):
 
 # The answer of a request that a cancel ended: what was done to put its lane back as it was.
 class PutBack(Result):
+    not_answered: list[str] = Field(default_factory=list, exclude_if=lambda lines: not lines)
     put_back: list[str] = []
     # Data sets the request made. Putting a lane back never deletes data, so they stay.
     data_sets_kept: list[str] = []
@@ -325,6 +328,7 @@ type Verb = Literal["make", "start", "stop", "remove"]
 class Sent(BaseModel):
     web_address: str
     to: str | None
+    was: str | None = Field(default=None, exclude_if=lambda target: target is None)
 
 
 # One command sent to Docker for one named container, or one `login` made or removed on the database server that

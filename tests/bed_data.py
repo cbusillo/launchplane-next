@@ -69,7 +69,7 @@ def storage_control() -> Generator[None]:
                 if tunnel.poll() is not None:
                     raise RuntimeError("The control tunnel closed before the storage watch could start.")
                 try:
-                    with urllib.request.urlopen(f"{url}/requests", timeout=2) as response:  # noqa: S310
+                    with urllib.request.urlopen(f"{url}/web/health", timeout=2) as response:  # noqa: S310
                         return response.status == 200
                 except OSError:
                     return False

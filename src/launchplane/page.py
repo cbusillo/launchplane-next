@@ -18,7 +18,7 @@ from launchplane.instance import (
     Unread,
     Verdict,
 )
-from launchplane.judge import Condition, Finding, Judgement, Kind, Shown, Standing, WebAddressJudged, Work
+from launchplane.judge import Condition, Finding, Judgement, Kind, Shown, Standing, WebAddressJudged, Work, maintenance_phase
 from launchplane.record import ENDED, Event, Kept, Request, Stands, how_cancel_won, how_cancelled, how_replaced
 from launchplane.steps import Outcome
 from launchplane.updating import why_kept
@@ -26,6 +26,7 @@ from launchplane.updating import why_kept
 TONE = {
     Condition.GOOD: Standing.GOOD,
     Condition.IN_MAINTENANCE: Standing.ON_PURPOSE,
+    Condition.ENTERING_MAINTENANCE: Standing.ON_PURPOSE,
     Condition.UNDER_WAY: Standing.ON_PURPOSE,
     Shown.UNDER_WAY: Standing.ON_PURPOSE,
     Condition.UNFINISHED: Standing.WRONG,
@@ -114,10 +115,13 @@ def left_unfinished(judged: Judgement) -> list[Finding]:
 
 
 def lane_pills(judged: Judgement, failed: Kept | None) -> list[Pill]:
-    in_maintenance = judged.lane.route.in_maintenance and judged.condition != Condition.IN_MAINTENANCE
+    phase = maintenance_phase(judged.lane, judged.work)
     only_the_failed_move = judged.condition is Condition.UNFINISHED and left_unfinished(judged) == left_by(failed, judged)
     condition = MOVE_FAILED if only_the_failed_move else said(judged.condition)
-    return [*([said(Condition.IN_MAINTENANCE)] if in_maintenance else []), condition]
+    if phase is None or phase == judged.condition:
+        return [condition]
+    # noinspection PyTypeChecker
+    return [said(phase), condition]
 
 
 def finding_rows(judged: Judgement, failed: Kept | None) -> list[Row]:
@@ -367,7 +371,7 @@ def lane_card(entry: WebAddressJudged, status: Status) -> Card:
     return Card(
         title=f"{entry.product} · {entry.lane or 'no lane'}" if entry.product else "A web address with no instance on the host",
         pills=[] if judged is None else lane_pills(judged, failed),
-        in_maintenance_since=None if judged is None else judged.lane.route.back_soon_since,
+        in_maintenance_since=None if judged is None else judged.lane.maintenance_since,
         rows=[
             Row(
                 name="Web address",

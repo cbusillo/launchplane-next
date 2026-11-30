@@ -132,6 +132,10 @@ class DataSet(BaseModel, frozen=True):
 
     commit_seen: bool | Unread | None = None
 
+    @property
+    def writers_stopped(self) -> bool:
+        return not self.initializer and all(database.state == InstanceState.STOPPED for database in self.databases)
+
     def first_start_state(self, *, selected: bool = False) -> FirstStartState | Unread | None:
         if self.set_aside:
             return FirstStartState.SET_ASIDE
@@ -307,6 +311,44 @@ class LaneReading:
             if found.first_start_state() is not FirstStartState.SET_ASIDE
             for database in found.databases
         ]
+
+    @property
+    def in_maintenance(self) -> bool:
+        if not (self.route.in_maintenance and self.route.sends_visitors_to == BACK_SOON and self.route.back_soon_runs):
+            return False
+        if any(part.state != InstanceState.STOPPED for part in self.background_services):
+            return False
+        generation = self.route.installed_by.partition(" ")[0]
+        clones = {
+            pair.data_set
+            for pair in self.data_sets
+            if generation
+            and pair.generation == generation
+            and pair.is_whole_copy
+            and pair.copy_of != pair.data_set
+            and self.data_set(pair.copy_of)
+        }
+        original = [pair for pair in self.data_sets if pair.data_set not in clones]
+        if any(not pair.writers_stopped for pair in original):
+            return False
+        networks = {network.name for pair in original for network in pair.networks}
+        volumes = {volume for pair in original for volume in (*pair.volumes, *pair.files)}
+
+        def isolated(part: RunningInstance | DataSetDatabase) -> bool:
+            return networks.isdisjoint(part.networks) and volumes.isdisjoint(mount.source for mount in part.mounts)
+
+        return all(
+            part.state == InstanceState.STOPPED or (part.data_set in clones and part.generation == generation and isolated(part))
+            for part in self.instances
+        ) and all(
+            not pair.initializer and all(db.state == InstanceState.STOPPED or isolated(db) for db in pair.databases)
+            for pair in self.data_sets
+            if pair.data_set in clones
+        )
+
+    @property
+    def maintenance_since(self) -> datetime | None:
+        return self.route.back_soon_since if self.in_maintenance else None
 
     def data_set(self, name: str | None) -> DataSet | None:
         return next((found for found in self.data_sets if found.data_set == name), None)

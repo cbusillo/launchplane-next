@@ -32,6 +32,7 @@ jobs:
           docker compose run --rm -T odoo odoo -c /etc/odoo.conf -i launchplane --without-demo=True --test-tags=/launchplane,/authentik_sso:TestAuthentikSignin --stop-after-init
           docker compose up -d odoo
           curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
+          test "$(curl --retry 15 --retry-all-errors --retry-delay 1 -sS -o /dev/null -w '%{http_code}' http://localhost:8701/requests)" = 401
           mkdir -p ../../.venv/odoo-src
           docker compose exec -T odoo tar -C /odoo --exclude=odoo/addons -cf - odoo | tar -C ../../.venv/odoo-src -xf -
       - run: uv run pyright

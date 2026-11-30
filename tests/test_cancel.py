@@ -440,7 +440,8 @@ def test_a_retire_cancelled_before_it_deleted_the_named_data_set_keeps_it_and_fi
     assert Worker(record, lanes_on(proxy), NO_SECRETS).work_next() is True
     kept = kept_of(record, request.id)
     assert kept.answer is not None and kept.cancel_refused is not None
-    assert "The data set data-1, named for deleting, is kept" in kept.cancel_refused
+    assert "Remaining parts of the named data set data-1:" in kept.cancel_refused
+    assert "database-data-1" in kept.cancel_refused
     assert (kept.stands, kept.answer["outcome"], kept.answer["kept_data_sets"], kept.answer["deleted_data_set"]) == (
         Stands.DONE,
         "retired",

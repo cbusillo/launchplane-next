@@ -320,6 +320,18 @@ def how_cancel_won(request: Kept) -> str | None:
     return request.error if request.release_verdict is Verdict.ABANDONED else None
 
 
+# One sentence for a request no cancel will end, or None while one has ended it or still may.
+def why_not_cancelled(kept: Kept) -> str | None:
+    ended = f"Request {kept.id} ended as {kept.stands}"
+    if kept.cancel_refused is not None:
+        return f"{kept.cancel_refused} {ended}." if kept.stands in ENDED else kept.cancel_refused
+    if (won := how_cancel_won(kept)) is not None:
+        return f"{won} {ended}."
+    if kept.stands in (Stands.DONE, Stands.FAILED, Stands.REPLACED):
+        return f"{ended}, so it was not cancelled. Nothing was changed by this call."
+    return None
+
+
 GIVEN_UP = "A person gave it up, with its lane read as it was before the request or as the request would leave it."
 
 

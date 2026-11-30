@@ -65,5 +65,5 @@ if [[ "$installed" == f ]]; then
     docker compose run --rm -T --no-deps odoo odoo -c /etc/odoo.conf -d launchplane_odoo -i launchplane_probe --without-demo --no-http --stop-after-init </dev/null
 fi
 docker compose up -d --no-deps --no-build odoo worker </dev/null
-curl -fsS --retry 30 --retry-all-errors --retry-delay 1 --max-time 10 "http://$(docker compose port odoo 8069)/requests" >/dev/null
+curl -fsS --retry 30 --retry-all-errors --retry-delay 1 --max-time 10 "http://$(docker compose port odoo 8069)/web/health" >/dev/null
 CONTROL

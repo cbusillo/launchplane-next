@@ -387,7 +387,7 @@ def in_service(move: Move) -> Action | Stop | None:
     lane, target = move.lane, move.target
     if lane.route.in_maintenance:
         return Stop(
-            f"{target.lane} of {target.product} is in maintenance: the routes file of {lane.web_address} points at the back "
+            f"The routes file of {lane.web_address} points at the back "
             f"soon page. End maintenance first, with POST /lanes/{target.product}/{target.lane}/maintenance/end. Nothing was "
             "changed."
         )
@@ -594,9 +594,17 @@ def retire_step_back(judged: Judgement, delete_data_set: str | None) -> StepBack
     if lane.route.written is not None:
         return put_back_or_what_is_left(judged, None)
     kept = lane.data_set(delete_data_set)
-    saved = (
-        "" if kept is None else f" The data set {kept.data_set}, named for deleting, is kept: the cancel came before it was deleted."
-    )
+    saved = ""
+    if kept is not None:
+        parts = [
+            *kept.volumes,
+            *kept.files,
+            *(network.name for network in kept.networks),
+            *(db.container for db in kept.databases),
+        ]
+        if kept.initializer:
+            parts.append(kept.initializer)
+        saved = f" Remaining parts of the named data set {kept.data_set}: {', '.join(sorted(parts))}. Deletion stops here."
     return TooLate(
         f"{lane.web_address} has no route, so retiring {lane.lane} of {lane.product} could not be cancelled and is finished "
         "as asked: a retire removes the route first, and Launchplane does not make a removed instance again by itself. "

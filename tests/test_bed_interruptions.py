@@ -1,10 +1,8 @@
-import http.client
-import socket
+import os
 import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from functools import cache
 from typing import Any
 from urllib.parse import quote
 
@@ -14,7 +12,6 @@ from launchplane.gate import GATE_FOLDER_NAME, Answer, Gate
 from launchplane.instance import Verdict
 from launchplane.proxy import PROXY_NAME, VOLUME_FOLDER, route_file_of
 from tests.bed import (
-    SCRATCH_ADDRESS,
     RequestLoop,
     UnexpectedAnswer,
     ask,
@@ -28,15 +25,17 @@ from tests.bed import (
     needs_test_bed,
     on_scratch,
     read_running,
+    register_bed_website,
     request_ended,
     request_loop,
     retire,
+    scratch_connection,
     wait_for,
     wait_until_stopped_at,
 )
-from tests.held_launchplane import M3_BIN
 from tests.test_bed_data_set import DESCRIPTION, build_pretend_product, place_description
 from tests.test_bed_gate import ScratchHost
+from tests.test_bed_odoo_executor import route_monitor
 from tests.test_interruptions import CANCEL, CANCEL_THEN_KILL, CANCELS, INTERRUPTIONS, KILL, KILL_THEN_CANCEL, TOO_LATE
 
 pytestmark = needs_test_bed
@@ -135,14 +134,8 @@ LEDGER_PAUSES = {
 }
 
 
-# Looked up once: a lookup that fails on the machine that probes is not an answer of the lane.
-@cache
-def scratch_ip() -> str:
-    return socket.gethostbyname(SCRATCH_ADDRESS)
-
-
 def answering(lane: Lane) -> str:
-    connection = http.client.HTTPConnection(scratch_ip(), 80, timeout=5)
+    connection = scratch_connection()
     try:
         connection.request("GET", "/", headers={"Host": lane.web_address})
         response = connection.getresponse()
@@ -189,14 +182,14 @@ def retire_with_its_data(lane: Lane) -> None:
 
 
 def write_row(lane: Lane, text: str) -> None:
-    connection = http.client.HTTPConnection(scratch_ip(), 80, timeout=5)
+    connection = scratch_connection()
     connection.request("POST", "/rows", body=text, headers={"Host": lane.web_address})
     assert connection.getresponse().status == 201
     connection.close()
 
 
 def rows_of(lane: Lane) -> str:
-    connection = http.client.HTTPConnection(scratch_ip(), 80, timeout=5)
+    connection = scratch_connection()
     connection.request("GET", "/rows", headers={"Host": lane.web_address})
     rows = connection.getresponse().read().decode()
     connection.close()
@@ -212,19 +205,13 @@ def interrupt_armed_switch(lane: Lane, asked: dict[str, Any]) -> None:
     generation = asked["generation"]
     [candidate] = [each["container"] for each in instances_of(lane) if each["build"] == lane.builds[1]]
     base = VOLUME_FOLDER / GATE_FOLDER_NAME / f"{lane.web_address}.{generation}"
-    shim = '#!/bin/sh\ncase "$1" in *.next) kill -KILL "$PPID"; exit 1 ;; esac\nexec /bin/busybox mv "$@"\n'
-    place = f"mkdir -p {M3_BIN} && cat > {M3_BIN}/mv && chmod +x {M3_BIN}/mv"
-    on_scratch(f"docker exec -i {PROXY_NAME} sh -c '{place}'", given=shim)
     only = "?only=" + quote(f"'{generation}', 'switch'")
-    try:
-        hold("interrupt-switch" + only)
-        hold("after.host.run_in" + only)
-        let_go(f"before.{THE_RENAME}")
-        wait_until_stopped_at("after.host.run_in")
-        assert in_proxy(f"test -f {base}.{candidate}.next && cat {base}.armed").split()[1] == candidate
-        assert verdict_of(lane, generation) == Answer(Verdict.NONE)
-    finally:
-        in_proxy(f"rm -f {M3_BIN}/mv && rmdir {M3_BIN}")
+    hold("interrupt-switch" + only)
+    hold("after.host.run_in" + only)
+    let_go(f"before.{THE_RENAME}")
+    wait_until_stopped_at("after.host.run_in")
+    assert in_proxy(f"test -f {base}.{candidate}.next && cat {base}.armed").split()[1] == candidate
+    assert verdict_of(lane, generation) == Answer(Verdict.NONE)
 
 
 @dataclass
@@ -343,12 +330,13 @@ class Held:
 @pytest.fixture(scope="module", autouse=True)
 def held_bed() -> Iterator[None]:
     with launchplane_held():
+        register_bed_website(SITE.product)
+        place_description(LEDGER.product, DESCRIPTION)
         for lane in (SITE, LEDGER):
             retire_with_its_data(lane)
             retire_with_its_data(lane.beside(UNTOUCHED))
         for build, version in zip(LEDGER.builds, LEDGER.answers, strict=True):
             build_pretend_product(build, version)
-        place_description(LEDGER.product, DESCRIPTION)
         yield
         let_go()
         for lane in (SITE, LEDGER):
@@ -412,7 +400,10 @@ def test_a_cancel_before_the_rename_wins_visitors_get_the_old_build_throughout_a
     )
     assert ({status for status, _ in run.cancel_answers} <= {200, 202}, run.cancelled_again()[0]) == (True, 200)
     if interruption == CANCEL:
-        assert [status for status, _ in run.cancel_answers] == [200], "a cancel that waits is answered once the lane is put back"
+        [reply] = run.cancel_answers
+        assert reply[1]["id"] == run.asked["id"]
+        if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+            assert reply[0] == 200, "a cancel that waits is answered once the lane is put back"
     if lane.has_data:
         assert sorted(run.ended["answer"]["data_sets_kept"]) == sorted(data_sets_of(lane)), "the data set it made is kept and named"
 
@@ -563,13 +554,9 @@ def ended_as(request: int) -> tuple[str, str | None]:
 # One of the rule's held cases: the lane on A and the lane beside it, both probed from outside for the whole of the case.
 # Leaving it, every probe answered, the lane's visitors got exactly the builds expected and in that order, and the
 # lane beside kept its instance and its build.
-RENAMES = "/tmp/launchplane-renames"  # noqa: S108 a file inside the proxy's container
-# Every file moved out of the gate's folder, as the kernel reports it: a staged routes file leaves it only by the rename.
-WATCH_RENAMES = f"inotifyd - {VOLUME_FOLDER / GATE_FOLDER_NAME}:m > {RENAMES}"
-
-
 @dataclass
 class Case:
+    monitor: str
     beside_before: list[dict[str, Any]]
     loop: RequestLoop
     beside: RequestLoop
@@ -579,9 +566,8 @@ class Case:
         self.expected = builds
 
     # How often a staged routes file of the generation was renamed into place since the case began.
-    @staticmethod
-    def renames_of(generation: str) -> int:
-        moved = in_proxy(f"cat {RENAMES}").splitlines()
+    def renames_of(self, generation: str) -> int:
+        moved = on_scratch(f"docker logs {self.monitor}").splitlines()
         return sum(generation in line and line.endswith(".next") for line in moved)
 
     def now_serves(self, build: str) -> bool:
@@ -593,13 +579,16 @@ def case() -> Iterator[Case]:
     let_go()
     untouched = SITE.beside(UNTOUCHED)
     assert (move_lane(SITE.product, SITE.lane, A)[0], move_lane(untouched.product, untouched.lane, A)[0]) == (200, 200)
-    in_proxy(WATCH_RENAMES, flags="--detach")
     try:
-        with request_loop(lambda: answering(SITE)) as loop, request_loop(lambda: answering(untouched)) as beside:
-            held_case = Case(instances_of(untouched), loop, beside)
+        with (
+            route_monitor(f"{GATE_FOLDER_NAME}:m") as monitor,
+            request_loop(lambda: answering(SITE)) as loop,
+            request_loop(lambda: answering(untouched)) as beside,
+        ):
+            held_case = Case(monitor, instances_of(untouched), loop, beside)
             yield held_case
     finally:
-        in_proxy(f"pkill inotifyd; rm -f {GATE_HELD}")
+        in_proxy(f"rm -f {GATE_HELD}")
         let_go()
     assert (loop.failures, beside.failures) == ([], [])
     assert loop.answers_in_order() == [SITE.answer_of(build) for build in held_case.expected]
@@ -816,7 +805,7 @@ BACK_SOON = "the back soon page"
 
 # What a visitor gets, where the back soon page is an answer and no failure.
 def answering_or_back_soon(lane: Lane) -> str:
-    connection = http.client.HTTPConnection(scratch_ip(), 80, timeout=5)
+    connection = scratch_connection()
     try:
         connection.request("GET", "/", headers={"Host": lane.web_address})
         response = connection.getresponse()

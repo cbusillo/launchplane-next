@@ -20,7 +20,7 @@ from launchplane.proxy import ProxyError
 from launchplane.record import Event, Held, Interrupted, Kept, RecordError, Reply, Request, Stands, WorkerRecord, put_back_told
 from launchplane.secret_boundary import Secrets
 from launchplane.steps import Command, MaintenanceOutcome, MaintenanceResult, MoveResult, Outcome, RetireOutcome, RetireResult, Sent
-from launchplane.telling import LOOKS, NOBODY, Answered, Said, Witness
+from launchplane.telling import LOOKS, NOBODY, Answered, Said, Witness, observed_for_deletion
 
 SECONDS_BETWEEN_LOOKS = 0.5
 # Lanes worked at once. Each holds one connection for its turn, and all share the one container host.
@@ -96,8 +96,14 @@ def is_change(event: Event) -> bool:
 def of_every_attempt(answer: MoveResult, kept: Kept) -> MoveResult:
     told = iter(answer.did if len(kept.attempts) < 2 else ())
     did = [event.did if event.command is not None else next(told, event.did) for event in kept.events if is_change(event)]
-    repaired = Outcome.REPAIRED if did and answer.outcome is Outcome.UNCHANGED else answer.outcome
-    return answer.model_copy(update={"did": did, "outcome": repaired, "not_answered": kept.commands_not_answered()})
+    unanswered = kept.commands_not_answered()
+    outcome = answer.outcome
+    if outcome is Outcome.UNCHANGED:
+        if did:
+            outcome = Outcome.REPAIRED
+        elif unanswered:
+            outcome = Outcome.SERVING
+    return answer.model_copy(update={"did": did, "outcome": outcome, "not_answered": unanswered})
 
 
 # A lane found out of maintenance was brought out by this request where a route change it made sends visitors to an instance.
@@ -107,18 +113,50 @@ def ended_by(answer: MaintenanceResult, kept: Kept | None) -> MaintenanceResult:
     return answer.model_copy(update={"outcome": MaintenanceOutcome.ENDED}) if published else answer
 
 
-# What a retire removed is each removal among its saved lines that is its own, whatever the attempt.
-def accounted(answer: Answer, read: Callable[[], Kept | None]) -> Answer:
-    if isinstance(answer, MaintenanceResult):
-        return ended_by(answer, read()) if answer.outcome is MaintenanceOutcome.NOT_IN_MAINTENANCE else answer
-    if (kept := read()) is None:
-        return answer
-    if isinstance(answer, MoveResult):
-        return of_every_attempt(answer, kept)
-    own = kept.own_commands()
-    removed = [each.container for each in own if each.verb == "remove" and each.login is None]
-    retired = RetireOutcome.RETIRED if own and answer.outcome is RetireOutcome.UNCHANGED else answer.outcome
-    return answer.model_copy(update={"retired_containers": removed, "outcome": retired})
+def retirement_answer(answer: RetireResult, kept: Kept) -> RetireResult:
+    removed: dict[str, None] = {}
+    route_removed = False
+    target = None
+    for line in kept.events:
+        observed = line.is_own or line.has_no_answer
+        command = line.command
+        if observed and command is not None and command.verb == "remove" and command.login is None:
+            removed[command.container] = None
+        route = line.action
+        if route is not None and route.to is None and (observed or (line.outcome and line.outcome.already)):
+            route_removed = True
+            target = route.was or target
+    outcome = answer.outcome
+    if outcome == RetireOutcome.UNCHANGED and (route_removed or removed or kept.own_commands()):
+        outcome = RetireOutcome.RETIRED
+    return answer.model_copy(
+        update={
+            "retired_containers": list(removed),
+            "route_removed_to_container": answer.route_removed_to_container or target,
+            "outcome": outcome,
+            "not_answered": kept.commands_not_answered(),
+        }
+    )
+
+
+def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None) -> Ending:
+    if kept is not None:
+        answer = retirement_answer(answer, kept)
+    if named in (None, answer.deleted_data_set, *answer.kept_data_sets):
+        return Ending(Stands.DONE, answer)
+    # Older attempts recorded the deletion call itself. Both kinds of evidence establish that the target existed.
+    observed = (observed_for_deletion(named), f"delete the data set {named}")
+    if kept is not None and any(event.did in observed for event in kept.events):
+        return Ending(Stands.DONE, answer.model_copy(update={"outcome": RetireOutcome.DELETED, "deleted_data_set": named}))
+    route = f"{answer.web_address} has no route."
+    if answer.route_removed_to_container:
+        route = f"Its former route to {answer.route_removed_to_container} is gone."
+    remaining = ", ".join(answer.kept_data_sets) or "none"
+    why = (
+        f"The named data set {named} is absent. Its deletion could not be confirmed. "
+        f"{route} No lane instances or background services remain. Remaining data sets: {remaining}."
+    )
+    return Ending(Stands.FAILED, error=why)
 
 
 # Several threads each take the oldest request of a lane none of them is on, so a lane has one worker and its requests
@@ -276,8 +314,10 @@ class Worker:
         error = came_to.error if kept is None else f"{came_to.error}{kept.commands_said()}"
         # The account is built here and nowhere else, once cleaning up has written its lines.
         answer = came_to.answer
-        if isinstance(answer, MoveResult | RetireResult | MaintenanceResult):
-            answer = accounted(answer, partial(self.record.read, request.id))
+        if isinstance(answer, MoveResult) and (history := self.record.read(request.id)) is not None:
+            answer = of_every_attempt(answer, history)
+        elif isinstance(answer, MaintenanceResult) and answer.outcome is MaintenanceOutcome.NOT_IN_MAINTENANCE:
+            answer = ended_by(answer, self.record.read(request.id))
         saved = None if answer is None else answer.model_dump(mode="json")
         if self.record.end(attempt, came_to.stands, saved, error, decided=came_to.verdict):
             return True
@@ -320,7 +360,9 @@ class Worker:
         except Cancelled as cancelled:
             kept = self.record.read(request.id)
             told = [] if kept is None else put_back_told(kept)
-            return Ending(Stands.CANCELLED, cancelled.put_back.model_copy(update={"put_back": told}), verdict=Verdict.ABANDONED)
+            unanswered = [] if kept is None else kept.commands_not_answered()
+            answer = cancelled.put_back.model_copy(update={"put_back": told, "not_answered": unanswered})
+            return Ending(Stands.CANCELLED, answer, verdict=Verdict.ABANDONED)
         except CouldNotPutBack as error:
             return Ending(Stands.FAILED, error=str(error), verdict=Verdict.ABANDONED)
         except STOPPED as error:
@@ -336,16 +378,10 @@ class Worker:
             log.exception("%s failed in a way Launchplane does not know", request.attempted())
             why = f"{request.attempted()} failed in a way Launchplane does not know, and is safe to ask again: {error!r}"
             return Ending(Stands.FAILED, error=why)
-        named = request.delete_data_set
-        if isinstance(answer, RetireResult) and named not in (None, answer.deleted_data_set, *answer.kept_data_sets):
-            # The lane has no such data set. This request deleted it only if an attempt of it sent that: history, for the answer.
-            kept = self.record.read(request.id)
-            if not any(event.did == f"delete the data set {named}" for event in ([] if kept is None else kept.events)):
-                why = f"{request.attempted()} was done. It named the data set {named}, which the lane does not have, to delete."
-                return Ending(Stands.FAILED, error=f"{why} Nothing was deleted.")
-            answer = answer.model_copy(update={"outcome": RetireOutcome.DELETED, "deleted_data_set": named})
+        if isinstance(answer, RetireResult):
+            return retirement_ending(answer, request.delete_data_set, self.record.read(request.id))
         failed = answer.outcome in NOT_A_SUCCESS
-        error = None if isinstance(answer, RetireResult) else answer.error
+        error = answer.error
         switched = isinstance(answer, MoveResult) and answer.outcome is Outcome.SWITCHED
         verdict = Verdict.COMMITTED if switched else Verdict.NONE
         return Ending(Stands.FAILED if failed else Stands.DONE, answer, error if failed else None, verdict)

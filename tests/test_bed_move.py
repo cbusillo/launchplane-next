@@ -1,18 +1,21 @@
-from collections.abc import Callable, Iterator
+import os
+from collections.abc import Iterator
 from functools import partial
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from launchplane.proxy import PROXY_NAME, instance_url, route_file_of, route_text
 from tests.bed import (
     ask,
+    describe_bed_product,
     kill_launchplane,
-    kill_launchplane_and_end,
     move_lane,
     needs_test_bed,
     on_scratch,
     read_running,
+    register_bed_website,
     request_ended,
     request_loop,
     retire,
@@ -22,7 +25,7 @@ from tests.bed import (
 
 pytestmark = needs_test_bed
 
-PRODUCT = "test-bed-site"
+PRODUCT = "odoo-bed-site" if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER") else "test-bed-site"
 LANE = "testing"
 NAME = f"{LANE}.{PRODUCT}.test"
 BUILD_A = "nginx:1.30.6-alpine"
@@ -62,12 +65,12 @@ def copy_of_build_b_answers_the_proxy() -> bool:
     return on_scratch(f"docker exec {PROXY_NAME} wget -q -O /dev/null -T 2 {instance_url(container)}/ && echo yes || true") != ""
 
 
-def kill_launchplane_once_build_b_has_started(kill: Callable[[int], None] = kill_launchplane_and_end) -> int:
-    status, request = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_B})
-    assert status == 202, request
-    wait_for(copy_of_build_b_is_on_scratch, seconds=30)
-    kill(request["id"])
-    return request["id"]
+def leave_candidate_b_on_scratch() -> None:
+    name = f"{PRODUCT}-{LANE}-{uuid4().hex[:12]}"
+    on_scratch(
+        f"docker run -d --name {name} --network launchplane-lanes --restart unless-stopped "
+        f"--label launchplane.product={PRODUCT} --label launchplane.lane={LANE} --label launchplane.build={BUILD_B} {BUILD_B}"
+    )
 
 
 def move(build: str, product: str = PRODUCT, lane: str = LANE) -> tuple[int, dict[str, Any]]:
@@ -77,6 +80,12 @@ def move(build: str, product: str = PRODUCT, lane: str = LANE) -> tuple[int, dic
 def ensure_lane_serves_a() -> None:
     status, body = move(BUILD_A)
     assert status == 200, body
+
+
+@pytest.fixture(scope="module", autouse=True)
+def websites() -> None:
+    for product in (PRODUCT, "test-bed-x-y", "test-bed-x"):
+        register_bed_website(product)
 
 
 @pytest.fixture
@@ -131,7 +140,11 @@ def test_a_build_that_fails_its_check_switches_nothing_and_leaves_no_copy() -> N
 @pytest.mark.usefixtures("lane_serving_a")
 def test_a_move_killed_before_the_switch_is_taken_up_again_and_finished_with_nobody_asking() -> None:
     with request_loop(VISIT) as loop:
-        request = request_ended(kill_launchplane_once_build_b_has_started(lambda _request: kill_launchplane()))
+        status, asked = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_B})
+        assert status == 202, asked
+        wait_for(copy_of_build_b_is_on_scratch, seconds=30)
+        kill_launchplane()
+        request = request_ended(asked["id"])
     assert (request["stands"], request["answer"]["outcome"]) == ("done", "switched"), request
     assert [attempt["ended"] for attempt in request["attempts"]] == ["interrupted", "done"]
     assert loop.failures == []
@@ -140,9 +153,9 @@ def test_a_move_killed_before_the_switch_is_taken_up_again_and_finished_with_nob
 
 
 @pytest.mark.usefixtures("lane_serving_a")
-def test_a_move_that_failed_before_the_switch_is_finished_by_asking_again() -> None:
+def test_an_unrouted_candidate_left_on_the_host_can_be_finished_by_asking_for_its_build() -> None:
     with request_loop(VISIT) as loop:
-        kill_launchplane_once_build_b_has_started()
+        leave_candidate_b_on_scratch()
         assert sorted(lane_copies()) == [BUILD_A, BUILD_B]
         assert serving_builds() == [BUILD_A]
         status, body = move(BUILD_B)
@@ -153,9 +166,9 @@ def test_a_move_that_failed_before_the_switch_is_finished_by_asking_again() -> N
 
 
 @pytest.mark.usefixtures("lane_serving_a")
-def test_a_move_that_failed_before_the_switch_is_repaired_by_asking_for_the_serving_build() -> None:
+def test_asking_for_the_serving_build_removes_a_leftover_candidate_without_interrupting_visitors() -> None:
     with request_loop(VISIT) as loop:
-        kill_launchplane_once_build_b_has_started()
+        leave_candidate_b_on_scratch()
         status, body = move(BUILD_A)
     assert (status, body["outcome"], [each.split()[0] for each in body["did"]]) == (200, "repaired", ["stop", "remove"]), body
     assert loop.failures == []
@@ -166,7 +179,7 @@ def test_a_move_that_failed_before_the_switch_is_repaired_by_asking_for_the_serv
 @pytest.mark.usefixtures("lane_serving_a")
 def test_a_route_written_but_not_yet_loaded_when_launchplane_asks_is_waited_for_not_deleted() -> None:
     with request_loop(VISIT) as loop:
-        kill_launchplane_once_build_b_has_started()
+        leave_candidate_b_on_scratch()
         wait_for(copy_of_build_b_answers_the_proxy, seconds=30)
         write_route_without_launchplane_keeping_every_loaded_route(lane_copies()[BUILD_B]["container"])
         status, body = move(BUILD_A)
@@ -191,3 +204,21 @@ def test_two_lanes_whose_product_and_lane_join_to_the_same_text_each_keep_their_
         for product, lane in lanes:
             status, body = retire(product, lane)
             assert status == 200, body
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"), reason="needs product descriptions in Odoo")
+@pytest.mark.usefixtures("lane_serving_a")
+def test_a_malformed_product_description_keeps_the_other_lanes_host_status_visible() -> None:
+    peer = "odoo-bed-description"
+    register_bed_website(peer)
+    try:
+        assert move(BUILD_A, peer, LANE)[0] == 200
+        describe_bed_product(peer, {"health_path": "missing-slash"})
+        running = read_running()
+        lanes = {(row["product"], row["lane"]): row for row in running["lanes"]}
+        assert any("description" in problem for problem in lanes[peer, LANE]["problems"])
+        assert lanes[PRODUCT, LANE]["condition"] == "good"
+        assert VISIT() == ANSWER_A
+    finally:
+        describe_bed_product(peer, {})
+        assert retire(peer, LANE)[0] == 200

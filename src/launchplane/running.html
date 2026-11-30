@@ -112,7 +112,7 @@ function rowOf(row) {
 /** @param {Card} card */
 function cardOf(card) {
   const heading = [element("div", { "data-row": "" }, element("h2", { "data-value": "" }, card.title), pillsOf(card.pills))];
-  if (card.in_maintenance_since !== null) heading.push(element("small", {}, `In maintenance since ${new Date(card.in_maintenance_since).toLocaleString()}.`));
+  if (card.in_maintenance_since !== null) heading.push(element("small", {}, `Maintenance route written ${new Date(card.in_maintenance_since).toLocaleString()}.`));
   return element("section", {}, ...heading, ...card.rows.flatMap(rowOf));
 }
 

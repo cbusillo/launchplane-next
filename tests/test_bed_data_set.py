@@ -1,4 +1,3 @@
-import http.client
 import io
 import json
 import os
@@ -16,8 +15,6 @@ import pytest
 
 from launchplane.secret_boundary import SECRET_REMOVED
 from tests.bed import (
-    SCRATCH_ADDRESS,
-    SCRATCH_PORT,
     UnexpectedAnswer,
     ask,
     ask_and_wait,
@@ -32,6 +29,7 @@ from tests.bed import (
     request_ended,
     request_loop,
     retire,
+    scratch_connection,
     wait_for,
 )
 from tests.bed import (
@@ -132,7 +130,7 @@ def move(build: str, lane: str = LANE) -> dict[str, Any]:
 
 
 def request(lane: str, method: str, path: str, body: str | None = None, *, product: str = PRODUCT) -> tuple[int, str]:
-    connection = http.client.HTTPConnection(SCRATCH_ADDRESS, SCRATCH_PORT, timeout=5)
+    connection = scratch_connection()
     try:
         connection.request(method, path, body=body, headers={"Host": f"{lane}.{product}.test"})
         response = connection.getresponse()

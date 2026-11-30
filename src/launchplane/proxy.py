@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import threading
@@ -80,6 +81,7 @@ class HelperHost(Protocol):
     def ensure_helper(self, helper: HelperContainer) -> None: ...
     def is_running(self, container: str) -> bool: ...
     def run_in(self, container: str, command: list[str]) -> CommandResult: ...
+    async def check_addresses(self, container: str, commands: dict[str, list[str]], deadline: float) -> dict[str, str | None]: ...
     def read_folder(self, container: str, folder: PurePosixPath) -> dict[str, FileRead]: ...
     def read_log_tail(self, container: str) -> str: ...
 
@@ -269,15 +271,23 @@ class TraefikProxy:
         text = "" if container is None else route_text(web_address, container, generation, attempt)
         return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address))
 
-    def fetch(self, *request: str) -> CommandResult:
-        return self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "/dev/null", "-T", str(CHECK_REQUEST_SECONDS), *request])
+    @staticmethod
+    def fetch_command(*request: str) -> list[str]:
+        return ["wget", "-q", "-O", "/dev/null", "-T", str(CHECK_REQUEST_SECONDS), *request]
 
     def request_instance(self, container: str, health_path: str) -> CommandResult:
-        return self.fetch(instance_url(container) + health_path)
+        return self.host.run_in(PROXY_NAME, self.fetch_command(instance_url(container) + health_path))
+
+    def web_address_command(self, address: str) -> list[str]:
+        return self.fetch_command("--header", f"Host: {address}", WEB_ADDRESS_URL)
 
     def why_web_address_fails(self, web_address: str) -> str | None:
-        result = self.fetch("--header", f"Host: {web_address}", WEB_ADDRESS_URL)
+        result = self.host.run_in(PROXY_NAME, self.web_address_command(web_address))
         return None if result.succeeded else result.output
+
+    def check_web_addresses(self, addresses: Sequence[str], deadline: float) -> dict[str, str | None]:
+        commands = {address: self.web_address_command(address) for address in addresses}
+        return asyncio.run(self.host.check_addresses(PROXY_NAME, commands, deadline))
 
     def await_steady_http(self, container: str, health_path: str) -> None:
         started = self.clock()
