@@ -352,6 +352,9 @@ def data_sets_from(
     keyed = [(data_set_key(volume.labels, f"the volume {volume.name}"), volume) for volume in volumes]
     stamped = [(key, volume) for key, volume in keyed if GENERATION_LABEL in volume.labels]
     made_by = {key: generation_in(volume.labels, f"the volume {volume.name}") for key, volume in stamped} | made_by
+    generations: dict[DataSetKey, set[str | None]] = {}
+    for key, resource in (*marked, *keyed):
+        generations.setdefault(key, set()).add((resource.labels or {}).get(GENERATION_LABEL))
     copy_of = {key: volume.labels[COPY_OF_LABEL] for key, volume in keyed if COPY_OF_LABEL in volume.labels}
     unmarked = {
         key
@@ -379,6 +382,7 @@ def data_sets_from(
             volumes=tuple(sorted(by_volume.get(key, []))),
             databases=tuple(sorted(by_database.get(key, []), key=lambda database: database.container)),
             generation=made_by.get(key),
+            other_generations=tuple(sorted((stamp for stamp in generations.get(key, ()) if stamp != made_by.get(key)), key=str)),
             first_start_generation=first.get(key),
             initializer=initializers.get(key),
             set_aside=aside.get(key),

@@ -9,7 +9,9 @@ import requests
 from tests.bed import (
     FORGET_STARTS,
     LAUNCHPLANE_URL,
+    odoo_compose,
     START_AGAIN,
+    TEST_WEBSITE,
     ask,
     launchplane_answers,
     move_lane,
@@ -25,7 +27,7 @@ from tests.website_builds import WEBSITE_A, WEBSITE_B
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
 ODOO_BED = bool(os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"))
-PRODUCT, LANE = ("executor-proof", "website") if ODOO_BED else ("test-bed-site", "requests")
+PRODUCT, LANE = (TEST_WEBSITE, "website") if ODOO_BED else ("test-bed-site", "requests")
 BUILD_A = WEBSITE_A
 BUILD_B = WEBSITE_B
 
@@ -54,10 +56,9 @@ def the_record_answers() -> bool:
 @pytest.mark.usefixtures("lane_on_a")
 def test_database_outage_refuses_a_move_and_preserves_the_serving_build() -> None:
     # Debian's unit for PostgreSQL only groups the clusters, and stopping it returns before they have stopped.
-    compose = "cd /opt/launchplane-odoo/deploy/odoo && docker compose"
     address = f"{LANE}.{PRODUCT}.test"
     serving = server_answering(address) if ODOO_BED else None
-    on_control(f"{compose} stop db" if ODOO_BED else "systemctl stop 'postgresql@*.service'")
+    on_control(f"{odoo_compose()} stop db" if ODOO_BED else "systemctl stop 'postgresql@*.service'")
     try:
         refused: tuple[int, dict[str, Any]] = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_B})
         if ODOO_BED:
@@ -71,7 +72,7 @@ def test_database_outage_refuses_a_move_and_preserves_the_serving_build() -> Non
             status, running = ask("/running")
             assert status == 200 and "could not be reached" in running["record_error"]
     finally:
-        on_control(f"{compose} start --wait db" if ODOO_BED else "systemctl start postgresql")
+        on_control(f"{odoo_compose()} start --wait db" if ODOO_BED else "systemctl start postgresql")
     wait_for(the_record_answers, seconds=30)
     assert (refused[0], "could not be reached" in refused[1]["error"]) == (503, True), refused
 

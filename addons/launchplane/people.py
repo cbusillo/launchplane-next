@@ -2,7 +2,8 @@ from typing import cast
 
 from odoo import api, models
 
-from .requests import ProductRecord, records
+from .reports import Product as ProductRecord
+from .requests import records
 
 
 class Groups(models.Model):
@@ -29,10 +30,10 @@ def can_read_host(env: api.Environment) -> bool:
     return can_operate(env) or (not has_group(env, "launchplane.group_client") and has_group(env, "launchplane.group_staff"))
 
 
-def visible_products(env: api.Environment) -> set[str] | None:
+def visible_products(env: api.Environment) -> set[int] | None:
     products = records(env, ProductRecord)
     if not products.has_access("read"):
         return set()
     if can_read_host(env):
         return None
-    return {str(row.name) for row in products.search([])}
+    return set(products.search([]).ids)

@@ -15,7 +15,8 @@ from launchplane.secret_boundary import Secrets
 from launchplane.workflow import Publisher
 
 from .. import store
-from ..requests import ProductRecord, records
+from ..reports import Product as ProductRecord
+from ..requests import records
 
 
 class TestPublishing(TransactionCase):
@@ -29,7 +30,8 @@ class TestPublishing(TransactionCase):
         checks.enterContext(patch.object(self.store, "transaction", return_value=nullcontext(self.env)))
         self.products = records(self.env, ProductRecord)
         self.source = {"repository": "owner/site", "workflow": ".github/workflows/build.yml", "image": "ghcr.io/owner/site"}
-        self.site = self.products.create({"name": "site", "description": {"publisher": self.source}})
+        admin = self.env.ref("base.user_admin")
+        self.site = self.products.create({"name": "site", "description": {"publisher": self.source}, "client_id": admin["partner_id"].id, "responsible_id": admin.id})
         self.asked = Asked(product="site", lane="testing", work=Work.MOVE, run=45_278_647_986)
         self.image = self.source["image"] + "@sha256:" + "a" * 64
 

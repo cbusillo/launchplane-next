@@ -37,5 +37,4 @@ jobs:
           docker compose exec -T odoo tar -C /odoo --exclude=odoo/addons -cf - odoo | tar -C ../../.venv/odoo-src -xf -
       - run: uv run pyright
       - run: uv run pytest
-        env:
-          LAUNCHPLANE_ODOO_URL: http://localhost:8701
+      - run: uv run python -m tests.watch --local-http

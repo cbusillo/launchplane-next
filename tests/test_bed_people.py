@@ -1,19 +1,22 @@
 import json
 import os
 import shlex
-from collections.abc import Iterator
-from contextlib import ExitStack
+from collections.abc import Generator, Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Any
 from uuid import uuid4
 
 import pytest
 import requests
 
-from tests.bed import LAUNCHPLANE_URL, ODOO_COMPOSE, on_control, on_scratch, wait_for
+from tests.bed import LAUNCHPLANE_URL, odoo_compose, TEST_WEBSITE, move_lane, on_control, on_scratch, wait_for
 
-pytestmark = pytest.mark.skipif(
-    not os.getenv("LAUNCHPLANE_PEOPLE_PROOF"), reason="needs the worker and the Client backend group on a bed"
-)
+
+@pytest.fixture(scope="module", autouse=True)
+def require_people_watch() -> None:
+    if os.getenv("LAUNCHPLANE_PEOPLE_PROOF") != "1" or not LAUNCHPLANE_URL or not os.getenv("LAUNCHPLANE_TEST_BEARER"):
+        pytest.fail("The people watch requires its opt-in, bed URL and scoped bearer. Run the watch in the README.")
+
 
 BROWSER_NAVIGATION = {
     "Sec-Fetch-Dest": "document",
@@ -25,28 +28,42 @@ BROWSER_NAVIGATION = {
 
 def odoo_shell(code: str) -> str:
     cmd = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --log-level=error"
-    return on_control(f"{ODOO_COMPOSE} exec -T odoo sh -ec {shlex.quote(cmd)}", given=code)
+    return on_control(f"{odoo_compose()} exec -T odoo sh -ec {shlex.quote(cmd)}", given=code)
 
 
-@pytest.fixture(scope="module")
-def people() -> Iterator[dict[str, Any]]:
+@contextmanager
+def sample_people() -> Generator[dict[str, Any]]:
     prefix = f"people-{uuid4().hex[:8]}"
     setup = "from odoo.addons.launchplane.tests.people import prepare, remove"
     with ExitStack() as cleanup:
         cleanup.callback(odoo_shell, f"{setup}\nremove(env, {prefix!r})")
         accounts = json.loads(odoo_shell(f"{setup}\nimport json\nprint(json.dumps(prepare(env, {prefix!r})))"))
+        ids = [accounts[role]["request"] for role in ("first", "second")]
+        generations = json.loads(
+            odoo_shell(f'import json\nprint(json.dumps(env["launchplane.request"].browse({ids!r}).mapped("generation")))')
+        )
+        for role, generation in zip(("first", "second"), generations, strict=True):
+            accounts[role]["generation"] = generation
         accounts["unregistered"] = f"{prefix}-unregistered"
-        for name in (accounts["first"]["login"], accounts["second"]["login"], accounts["unregistered"]):
+        for role in ("first", "second", "unregistered"):
+            name = accounts[role] if role == "unregistered" else accounts[role]["login"]
+            stamp = "" if role == "unregistered" else f"--label launchplane.generation={accounts[role]['generation']}"
             network = on_scratch(
                 f"docker network create --internal --label launchplane.product={name} --label launchplane.lane=testing "
-                f"--label launchplane.data-set={name} {name}"
+                f"--label launchplane.data-set={name} {stamp} {name}"
             ).strip()
             cleanup.callback(on_scratch, f"docker network rm {shlex.quote(network)}")
             container = on_scratch(
                 f"docker run -d --name {name} --network {name} --label launchplane.product={name} --label launchplane.lane=testing "
-                f"--label launchplane.build={name} busybox:1.37 sleep infinity"
+                f"--label launchplane.build={name} {stamp} busybox:1.37 sleep infinity"
             ).strip()
             cleanup.callback(on_scratch, f"docker rm -f {shlex.quote(container)}")
+        yield accounts
+
+
+@pytest.fixture(scope="module")
+def people() -> Iterator[dict[str, Any]]:
+    with sample_people() as accounts:
         yield accounts
 
 
@@ -183,7 +200,7 @@ def test_anonymous_rpc_cannot_list_operational_records_or_directories(people: di
 
 def test_the_machine_moves_a_website_but_cannot_start_production(people: dict[str, Any]) -> None:
     agent = people["agent"]
-    product, lane = "executor-proof", "website"
+    product, lane = TEST_WEBSITE, "website"
     with requests.Session() as client:
         client.headers["Authorization"] = f"Bearer {agent['key']}"
         response = client.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
@@ -212,3 +229,63 @@ def test_the_machine_moves_a_website_but_cannot_start_production(people: dict[st
             assert denied.status_code == 403
         finally:
             move(original)
+
+
+def test_a_broken_routed_lane_remains_visible_without_a_serving_build(people: dict[str, Any]) -> None:
+    product, lane = TEST_WEBSITE, "website"
+    address = f"{lane}.{product}.test"
+    with signed_in(people["staff"]) as staff:
+
+        def lane_rows() -> list[dict[str, Any]]:
+            domain = [["product", "=", product], ["lane", "=", lane]]
+            return rpc(staff, "launchplane.lane", "search_read", [domain, ["serving_build", "condition"]])["result"]
+
+        [original] = lane_rows()
+        assert original["serving_build"]
+        snapshot = staff.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
+        snapshot.raise_for_status()
+        [instance] = [part for part in snapshot.json()["instances"] if part["receives_visitors_for"] == address]
+        container = shlex.quote(instance["container"])
+        try:
+            on_scratch(f"docker stop --time 1 {container}")
+            visit = f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Host: {address}' http://127.0.0.1/"
+            wait_for(lambda: on_scratch(visit) == "502", seconds=15)
+            stopped = lane_rows()
+            on_scratch(f"docker rm {container}")
+            removed = lane_rows()
+            assert on_scratch(visit) == "502"
+        finally:
+            assert move_lane(product, lane, original["serving_build"])[0] == 200
+        observed = [[row["serving_build"] for row in rows] for rows in (stopped, removed)]
+        assert observed == [[False], [False]], (stopped, removed)
+        assert all(row["condition"] != "good" for row in stopped + removed)
+        assert lane_rows()[0]["serving_build"] == original["serving_build"]
+
+
+def test_replacement_registration_cannot_read_the_old_host_resources() -> None:
+    with sample_people() as people, signed_in(people["first"]) as first, signed_in(people["second"]) as second:
+        old = people["first"]
+        name = old["login"]
+        domain = [["product", "=", name]]
+        models = ("launchplane.lane", "launchplane.instance", "launchplane.data.set")
+        original_ids = {model: rpc(first, model, "search", [domain])["result"] for model in models}
+        assert all(len(ids) == 1 for ids in original_ids.values())
+        odoo_shell(
+            f'products = env["launchplane.product"]\nproducts.browse({old["product"]:d}).unlink()\n'
+            f'products.create({{"name": {name!r}, "client_id": {people["second"]["partner"]:d}, '
+            f'"responsible_id": {people["staff"]["user"]:d}}})\nenv.cr.commit()'
+        )
+        assert rpc(second, "launchplane.product", "search_count", [[["name", "=", name]]])["result"] == 1
+        response = second.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
+        response.raise_for_status()
+        leaked = [
+            key
+            for key in ("lanes", "instances", "data_sets", "networks", "web_addresses", "cards")
+            if name in json.dumps(response.json()[key])
+        ]
+        counts = {model: rpc(second, model, "search_count", [domain])["result"] for model in models}
+        assert (leaked, list(counts.values())) == ([], [0, 0, 0]), (leaked, counts)
+        with signed_in(people["staff"]) as staff:
+            for model, ids in original_ids.items():
+                assert not rpc(second, model, "read", [ids, ["product"]]).get("result")
+                assert rpc(staff, model, "search_count", [domain])["result"] == 1

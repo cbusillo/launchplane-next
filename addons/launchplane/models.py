@@ -5,17 +5,27 @@ from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools import SQL
 
-from launchplane.instance import web_address_of
 from launchplane.judge import Work
 
 from . import inventory
 from .people import visible_products
 from .requests import MoveRequest, records
+from .status import owner
 
 
 def read_inventory(env: api.Environment) -> dict[str, Any]:
     try:
-        return json.loads(inventory.read_running(env))
+        snapshot = inventory.read_snapshot(env)
+        body = json.loads(snapshot.body)
+        for row in body["lanes"]:
+            lane = (row["product"], row["lane"])
+            row["product_id"] = snapshot.lanes.get(lane)
+            row["serving_build"] = snapshot.serving_builds.get(lane)
+        for row in body["data_sets"]:
+            row["product_id"] = snapshot.data_sets.get((row["product"], row["lane"], row["data_set"]))
+        for row in body["instances"]:
+            row["product_id"] = owner(snapshot.owners, row["product"], row["lane"], row.get("generation"))
+        return body
     except inventory.HostUnreadable as error:
         raise UserError(str(error)) from error
 
@@ -23,17 +33,11 @@ def read_inventory(env: api.Environment) -> dict[str, Any]:
 def inventory_rows(env: api.Environment, collection: str, columns: LiteralString, identity: LiteralString) -> SQL:
     snapshot = read_inventory(env)
     rows = snapshot[collection]
-    if collection == "lanes":
-        builds = {(row["product"], row["lane"], row["container"]): row["build"] for row in snapshot["instances"]}
-        routes = {row["web_address"]: row["sends_to_container"] for row in snapshot["web_addresses"]}
-        for row in rows:
-            address = web_address_of(row["product"], row["lane"])
-            row["serving_build"] = builds.get((row["product"], row["lane"], routes.get(address)))
     return SQL(
         "(SELECT 1 + (hashtextextended(%s, 0) & 4503599627370495) AS id, r.* FROM jsonb_to_recordset(%s::jsonb) AS r(%s))",
-        SQL(identity),
+        SQL("ROW(%s, r.product_id)::text", SQL(identity)),
         json.dumps(rows),
-        SQL(columns),
+        SQL("product_id integer, %s", SQL(columns)),
     )
 
 
@@ -41,6 +45,7 @@ class Observation(models.AbstractModel):
     _name = "launchplane.observation"
     _description = "Host observation"
 
+    product_id = fields.Many2one("launchplane.product", string="Registration", readonly=True)
     product = fields.Char(readonly=True)
     lane = fields.Char(readonly=True)
 
@@ -52,7 +57,7 @@ class Observation(models.AbstractModel):
         products = visible_products(self.env)
         if products is None:
             return domain
-        return domain & fields.Domain("product", "in", sorted(products)) if products else fields.Domain.FALSE
+        return domain & fields.Domain("product_id", "in", sorted(products)) if products else fields.Domain.FALSE
 
 
 class Lane(models.Model):
@@ -78,25 +83,25 @@ class Lane(models.Model):
     def _compute_last_move(self) -> None:
         model = records(self.env, MoveRequest)
         latest = cast(
-            list[tuple[str, str, int]],
+            list[tuple[models.BaseModel, str, int]],
             model._read_group(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
                 fields.Domain.AND(  # pyright: ignore[reportUnknownMemberType]
                     [
-                        fields.Domain("product", "in", self.mapped("product")),
+                        fields.Domain("product_id", "in", self["product_id"].ids),
                         fields.Domain("lane", "in", self.mapped("lane")),
                         fields.Domain("work", "=", Work.MOVE.value),
                         fields.Domain("stands", "not in", ["waiting", "working"]),
                         fields.Domain("attempt_ids", "!=", False),
                     ]
                 ),
-                groupby=["product", "lane"],
+                groupby=["product_id", "lane"],
                 aggregates=["id:max"],
             ),
         )
         moves = model.browse([number for _, _, number in latest])
-        move_by_lane = {(move.product, move.lane): move for move in moves}
+        move_by_lane = {(move["product_id"].id, move.lane): move for move in moves}
         for lane in self:
-            move = move_by_lane.get((lane["product"], lane["lane"]))
+            move = move_by_lane.get((lane["product_id"].id, lane["lane"]))
             lane["last_move_id"] = move.id if move else False
             lane["last_move_status"] = move.stands if move else False
 

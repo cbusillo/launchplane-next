@@ -10,6 +10,8 @@ COPY src/launchplane /opt/project/src/launchplane
 COPY addons /opt/project/addons
 COPY --from=shared /authentik_sso /opt/extra_addons/authentik_sso
 COPY --from=shared /authentik_sso_login /opt/extra_addons/authentik_sso_login
+COPY --from=shared /house_standard /opt/extra_addons/house_standard
+COPY --from=shared /environment_banner /opt/extra_addons/environment_banner
 COPY --from=shared /test_support /opt/extra_addons/test_support
 ENV PYTHONPATH=/opt/project/src:/opt/extra_addons
 ARG LAUNCHPLANE_REVISION=development

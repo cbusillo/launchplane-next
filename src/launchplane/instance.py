@@ -123,6 +123,7 @@ class DataSet(BaseModel, frozen=True):
     files: tuple[str, ...] = ()
     # Stamped on the first part of it that is made: its network, or the volumes of a copy.
     generation: Stamp = None
+    other_generations: tuple[str | None, ...] = Field(default=(), exclude=True)
     initializer: str | None = None
     first_start_generation: str | None = None
     set_aside: str | None = None
@@ -283,6 +284,13 @@ def web_address_of(product: str, lane: str) -> str:
     return f"{lane}.{product}.{LANE_DOMAIN}"
 
 
+def lane_at_address(address: str) -> tuple[str, str] | None:
+    labels = address.split(".")
+    if len(labels) == 3 and labels[2] == LANE_DOMAIN and labels[0] and labels[1]:
+        return labels[1], labels[0]
+    return None
+
+
 @dataclass(frozen=True)
 class OnHost:
     instances: list[RunningInstance]
@@ -416,6 +424,9 @@ class Reading:
             lane = part.lane
             if lane is not None:
                 found.add((part.product, lane))
+        for address in self.proxy.written.keys() | self.proxy.loaded.keys():
+            if route := lane_at_address(address):
+                found.add(route)
         return sorted(found)
 
     def lane(self, product: str, lane: str) -> LaneReading:

@@ -1,0 +1,297 @@
+from pathlib import Path
+from typing import Any
+
+from odoo import fields, models
+from odoo.tests import HttpCase
+from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
+from requests import Response
+
+
+class TestReports(HttpCase):
+    @classmethod
+    def _make_user(cls, login: str, group: str) -> models.BaseModel:
+        return new_test_user(cls.env, login=login, groups=group)  # pyright: ignore[reportUnknownVariableType]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        users: list[models.BaseModel] = [
+            cls._make_user(login, group)
+            for login, group in (
+                ("reports.staff", "launchplane.group_staff"),
+                ("reports.first", "launchplane.group_client"),
+                ("reports.second", "launchplane.group_client"),
+            )
+        ]
+        cls.staff, *clients = users
+        products = cls.env["launchplane.product"].create(
+            [
+                {"name": name, "client_id": user["partner_id"].id, "responsible_id": cls.staff.id}
+                for name, user in zip(("CM test product", "Second test product"), clients, strict=True)
+            ]
+        )
+        cls.accounts = list(zip(clients, products, strict=True))
+
+    def _open(self, path: str, *, data: object = None, files: object = None, json: object = None) -> Response:
+        return self.url_open(path, data=data, files=files, json=json)  # pyright: ignore[reportUnknownMemberType]
+
+    def _json(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+        return self._open(path, json={"jsonrpc": "2.0", "method": "call", "id": 1, "params": params}).json()
+
+    def _rpc(self, model: str, method: str, args: list[Any]) -> dict[str, Any]:
+        return self._json("/web/dataset/call_kw", {"model": model, "method": method, "args": args, "kwargs": {}})
+
+    def _sign_in(self, user: models.BaseModel) -> None:
+        self.authenticate(user["login"], user["login"])  # pyright: ignore[reportUnknownMemberType]
+
+    def _file_report(self, product: models.BaseModel) -> models.BaseModel:
+        draft_action = self._json(
+            "/web/dataset/call_kw",
+            {
+                "model": "launchplane.product",
+                "method": "action_start_report",
+                "args": [product.ids],
+                "kwargs": {"context": {"default_lane": "testing", "default_release": "test-build"}},
+            },
+        )
+        draft = draft_action["result"]["res_id"]
+        screenshot = (Path(__file__).parents[1] / "static/description/icon.png").read_bytes()
+        response = self._open(
+            "/web/binary/upload_attachment",
+            data={"csrf_token": self.csrf_token(), "model": "launchplane.report.filing", "id": draft},
+            files={"ufile": ("screenshot.png", screenshot, "image/png")},
+        )
+        response.raise_for_status()
+        file_id = response.json()[0]["id"]
+        values = {
+            "name": f"Report about {product['name']}",
+            "details": "See screenshot",
+            "attachment_ids": [[6, 0, [file_id]]],
+        }
+        self.assertTrue(self._rpc("launchplane.report.filing", "write", [[draft], values])["result"])
+        posted = self._rpc("launchplane.report.filing", "action_file", [[draft]])["result"]
+        retry = self._rpc("launchplane.report.filing", "action_file", [[draft]])["result"]
+        self.assertEqual(posted["res_id"], retry["res_id"])
+        self.env["launchplane.report.filing"].browse(draft).unlink()
+        replay = self._rpc("launchplane.report.filing", "action_file", [[draft]])["result"]
+        self.assertEqual(posted["res_id"], replay["res_id"])
+        report: Any = self.env["project.task"].search([("launchplane_product_id", "=", product.id)])
+        self.assertEqual(len(report), 1)
+        self.assertEqual(len(report.activity_ids), 1)
+        self.assertEqual(report.activity_ids.user_id, self.staff)
+        self.assertEqual((report.report_lane, report.report_release), ("testing", "test-build"))
+        message = report.message_ids.filtered_domain([("body", "ilike", "See screenshot")])
+        self.assertEqual(len(message.attachment_ids), 1)
+        self.assertEqual(message.author_id, product["client_id"])
+        self.assertEqual(bytes(message.attachment_ids.raw), screenshot)
+        return report
+
+    def test_authentik_client_claim_opens_the_restricted_backend(self) -> None:
+        caller = self._make_user("company.watch", "base.group_user")
+        provider = self.env["auth.oauth.provider"].create(
+            {
+                "name": "Authentik",
+                "auth_endpoint": "https://id.example.test/authorize",
+                "body": "Test sign-in",
+                "validation_endpoint": "https://id.example.test/userinfo",
+            }
+        )
+        caller.write({"oauth_provider_id": provider.id, "oauth_uid": caller["login"]})
+        users: Any = self.env["res.users"]
+        login = users._auth_oauth_signin(
+            provider.id, {"sub": caller["login"], "groups": ["Launchplane Clients"]}, {"access_token": "fixture-only", "state": "{}"}
+        )
+        self.assertEqual(login, caller["login"])
+        self.assertIn(self.env.ref("launchplane.group_client"), caller["all_group_ids"])
+        self.assertFalse(caller["share"])
+        self._sign_in(caller)
+        self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], [])
+        self.assertEqual(self._rpc("res.users", "search", [[]])["result"], caller.ids)
+
+    def test_clients_only_see_and_file_against_their_named_products(self) -> None:
+        for user, product in self.accounts:
+            self._sign_in(user)
+            other = next(record for _, record in self.accounts if record != product)
+            self.assertNotIn(self.env.ref("base.group_portal"), user["all_group_ids"])
+            self.assertIn(self.env.ref("base.group_user"), user["all_group_ids"])
+            self.assertEqual(self._rpc("launchplane.product", "search", [[]])["result"], product.ids)
+            for method, args in (("read", [other.ids, ["name"]]), ("action_start_report", [other.ids])):
+                self.assertEqual(
+                    self._rpc("launchplane.product", method, args)["error"]["data"]["name"], "odoo.exceptions.AccessError"
+                )
+            for model, allowed in (("res.partner", user["partner_id"] | self.staff["partner_id"]), ("res.users", user | self.staff)):
+                self.assertCountEqual(self._rpc(model, "search", [[]])["result"], allowed.ids)
+                other_user = next(account for account, record in self.accounts if record == other)
+                other_ids = other_user["partner_id"].ids if model == "res.partner" else other_user.ids
+                self.assertEqual(
+                    self._rpc(model, "read", [other_ids, ["name"]])["error"]["data"]["name"], "odoo.exceptions.AccessError"
+                )
+            for collection in ("discuss.channel", "discuss.channel.member"):
+                self.assertEqual(self._rpc(collection, "search", [[]])["result"], [])
+            for model in ("document.page", "project.project", "ir.module.module"):
+                self.assertEqual(self._rpc(model, "search", [[]])["error"]["data"]["name"], "odoo.exceptions.AccessError")
+            menus = self._rpc("ir.ui.menu", "load_menus", [False])["result"]
+            self.assertEqual(menus["root"]["children"], self.env.ref("launchplane.menu_launchplane").ids)
+        self.authenticate(None, None)  # pyright: ignore[reportUnknownMemberType]
+        for model in ("launchplane.product", "project.task", "launchplane.report.filing"):
+            result = self._rpc(model, "search", [[]])
+            self.assertIn("error", result)
+            self.assertNotIn("result", result)
+
+    def test_reports_screenshots_and_replies_stay_with_the_named_client_even_if_another_follows(self) -> None:
+        reports: list[Any] = []
+        for user, product in self.accounts:
+            self._sign_in(user)
+            reports.append(self._file_report(product))
+
+        self._sign_in(self.staff)
+        report_ids = [record.id for record in reports]
+        self.assertCountEqual(self._rpc("project.task", "search", [[["id", "in", report_ids]]])["result"], report_ids)
+        responder = self._make_user("reports.responder", "launchplane.group_staff")
+        reports[0].with_user(responder).message_post(body="Staff follow-up", message_type="comment", subtype_xmlid="mail.mt_comment")
+        for (user, _product), report in zip(self.accounts, reports, strict=True):
+            self._sign_in(user)
+            visible_users = self._rpc("res.users", "search", [[]])["result"]
+            self.assertEqual(responder.id in visible_users, report == reports[0])
+            other = next(item for item in reports if item != report)
+            other.message_subscribe(partner_ids=user["partner_id"].ids)
+            reply = other.with_user(self.staff).message_post(
+                body="Checking your screenshot",
+                partner_ids=user["partner_id"].ids,
+                message_type="comment",
+                subtype_xmlid="mail.mt_comment",
+            )
+            self.assertIn(user["partner_id"], reply.partner_ids)
+            note = report.with_user(self.staff).message_post(
+                body="Staff note", subtype_xmlid="mail.mt_note", message_type="comment", partner_ids=user["partner_id"].ids
+            )
+            self.assertNotIn(user["partner_id"], note.notified_partner_ids)
+            self.assertEqual(
+                self._rpc("mail.message", "read", [note.ids, ["body"]])["error"]["data"]["name"], "odoo.exceptions.AccessError"
+            )
+            denied_reply = self._rpc("mail.message", "read", [reply.ids, ["body"]])
+            self.assertEqual(denied_reply["error"]["data"]["name"], "odoo.exceptions.AccessError")
+            self.assertEqual(self._rpc("mail.message", "search", [[["id", "=", reply.id]]])["result"], [])
+            self.assertIn(other.partner_id, reply.notified_partner_ids)
+            self.assertNotIn(user["partner_id"], reply.notified_partner_ids)
+            self.assertEqual(
+                self._rpc("project.task", "search", [[["id", "in", [record.id for record in reports]]]])["result"], report.ids
+            )
+            denied = self._rpc("project.task", "read", [other.ids, ["name"]])
+            self.assertEqual(denied["error"]["data"]["name"], "odoo.exceptions.AccessError")
+            self.assertEqual(self._rpc("project.task", "search", [[]])["result"], report.ids)
+            posted = self._json(
+                "/mail/message/post",
+                {
+                    "thread_model": "project.task",
+                    "thread_id": report.id,
+                    "post_data": {"body": "Client follow-up", "message_type": "comment", "subtype_xmlid": "mail.mt_comment"},
+                },
+            )
+            self.assertNotIn("error", posted)
+            self.assertTrue(
+                report.message_ids.filtered_domain(
+                    [("author_id", "=", user["partner_id"].id), ("body", "ilike", "Client follow-up")]
+                )
+            )
+
+    def test_screenshot_link_and_rpc_follow_report_access_for_each_viewer(self) -> None:
+        (client, product), (other, _) = self.accounts
+        self._sign_in(client)
+        report = self._file_report(product)
+        file = report["message_ids"].attachment_ids
+        screenshot = bytes(file.raw)
+        # noinspection PyProtectedMember
+        token = file._get_raw_access_token()
+        links = [
+            f"/web/content/{file.id}?access_token={token}&download=true",
+            f"/web/content/{file.id}?access_token={file.generate_access_token()[0]}",
+        ]
+        for reader in (client, self.staff):
+            self._sign_in(reader)
+            self.assertEqual(self._rpc("ir.attachment", "read", [file.ids, ["name"]])["result"][0]["name"], file.name)
+            for link in links:
+                response = self._open(link)
+                self.assertEqual(response.content, screenshot)
+                self.assertIn("no-store", response.headers["Cache-Control"])
+        self._sign_in(other)
+        denied = self._rpc("ir.attachment", "read", [file.ids, ["raw"]])
+        self.assertEqual(denied["error"]["data"]["name"], "odoo.exceptions.AccessError")
+        for link in links:
+            self.assertEqual(self._open(link).status_code, 404)
+        message = report["message_ids"].filtered_domain([("attachment_ids", "in", file.ids)])
+        file.write({"res_model": "mail.message", "res_id": message.id})
+        self.assertEqual(self._open(links[0]).status_code, 404)
+        self._sign_in(client)
+        self.assertEqual(self._open(links[0]).content, screenshot)
+        self.authenticate(None, None)  # pyright: ignore[reportUnknownMemberType]
+        for link in links:
+            self.assertEqual(self._open(link).status_code, 404)
+
+    def test_internal_note_file_requires_staff_access_even_when_attached_to_the_task(self) -> None:
+        (client, product), _ = self.accounts
+        self._sign_in(client)
+        task: Any = self._file_report(product)
+        note = task.with_user(self.staff).message_post(
+            body="Staff fixture",
+            message_type="comment",
+            subtype_xmlid="mail.mt_note",
+            attachments=[("staff-fixture.txt", b"staff fixture")],
+        )
+        file = note.attachment_ids
+        self.assertEqual((file.res_model, file.res_id), ("project.task", task.id))
+        self.assertFalse(file.with_user(client).has_access("read"), "A note file must require the note's read permission")
+        self.assertTrue(file.with_user(self.staff).has_access("read"))
+        pane_args = {
+            "fetch_params": [
+                ["mail.thread", {"thread_model": "project.task", "thread_id": task.id, "request_list": ["attachments"]}]
+            ]
+        }
+
+        def pane_files() -> list[int]:
+            data = self._json("/mail/store", pane_args)["result"]
+            return [record["id"] for record in data.get("ir.attachment", [])]
+
+        visible = pane_files()
+        self.assertIn(task.message_ids.filtered_domain([("body", "ilike", "See screenshot")]).attachment_ids.id, visible)
+        self.assertNotIn(file.id, visible)
+        self.assertNotIn(file.id, self._rpc("ir.attachment", "search", [[["res_id", "=", task.id]]])["result"])
+        for model, ids, columns in (("mail.message", note.ids, ["body"]), ("ir.attachment", file.ids, ["raw"])):
+            self.assertEqual(self._rpc(model, "read", [ids, columns])["error"]["data"]["name"], "odoo.exceptions.AccessError")
+        # noinspection PyProtectedMember
+        tokens = (file.generate_access_token()[0], file._get_raw_access_token())
+        urls = [f"/web/content/{file.id}?access_token={token}" for token in tokens]
+        for url in urls:
+            self.assertEqual(self._open(url).status_code, 404)
+        self._sign_in(self.staff)
+        self.assertIn(file.id, pane_files())
+        for url in urls:
+            self.assertEqual(self._open(url).content, b"staff fixture")
+
+    def test_staff_and_admin_keep_their_grants_as_named_clients(self) -> None:
+        client_group = self.env.ref("launchplane.group_client")
+        other_client, other = self.accounts[1]
+        self._sign_in(other_client)
+        other_report = self._file_report(other)
+        project = self.env.ref("launchplane.report_project")
+        for actor, model, record in (
+            (self.staff, "project.project", project),
+            (
+                self._make_user("reports.director", "base.group_system"),
+                "ir.config_parameter",
+                self.env["ir.config_parameter"].search([], limit=1),
+            ),
+        ):
+            self._sign_in(actor)
+            self.assertEqual(self._rpc(model, "read", [record.ids, ["id"]])["result"], [{"id": record.id}])
+            actor.write({"group_ids": [fields.Command.link(client_group.ids[0])]})
+            self.env["launchplane.product"].create(
+                {"name": f"Product for {actor.id}", "client_id": actor["partner_id"].id, "responsible_id": actor.id}
+            )
+            self._sign_in(actor)
+            self.assertEqual(self._rpc(model, "read", [record.ids, ["id"]])["result"], [{"id": record.id}])
+            self.assertEqual(self._rpc("launchplane.product", "read", [other.ids, ["name"]])["result"][0]["name"], other["name"])
+            self.assertEqual(
+                self._rpc("project.task", "read", [other_report.ids, ["name"]])["result"][0]["name"], other_report["name"]
+            )
+            self.assertIn(self.accounts[0][0]["partner_id"].id, self._rpc("res.partner", "search", [[]])["result"])

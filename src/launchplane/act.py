@@ -425,10 +425,11 @@ class Lanes:
         at_work = {(each.product, each.lane): each.work for each in (*before, *requests) if each.stands is Stands.WORKING}
         # With either reading of the record missing, which lane a request is at work on is not known for any lane.
         unread = None if record_error is None else WorkUnread(record_error)
-        descriptions = {product: self.description_of(product) for product in sorted({product for product, _ in reading.lanes()})}
+        observed = [lane for lane in reading.lanes() if only is None or lane == only]
+        descriptions = {product: self.description_of(product) for product in sorted({product for product, _ in observed})}
         judgements = [
             judge(reading.lane(product, lane), descriptions[product], unread or at_work.get((product, lane)))
-            for product, lane in reading.lanes()
+            for product, lane in observed
         ]
         marked = [each for each in requests if (each.work, each.stands) == (Work.MOVE, Stands.WORKING) and each.cancel_asked_at]
         decided = {each.id: self.cancel_decided(each) for each in marked}

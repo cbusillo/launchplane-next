@@ -1,8 +1,10 @@
+from collections import defaultdict
 from dataclasses import replace
 
 from launchplane.instance import (
     BACK_SOON,
     Conflicting,
+    DataSet,
     DataSetDatabase,
     LoadedRoute,
     OnHost,
@@ -11,29 +13,92 @@ from launchplane.instance import (
     RunningBackgroundService,
     RunningInstance,
     WrittenRoute,
-    web_address_of,
+    lane_at_address,
 )
 
+type Owners = dict[tuple[str, str, str], int]
 
-def select_products(reading: Reading, products: set[str]) -> Reading:
-    parts = scoped_host(reading.parts, products)
-    addresses = {web_address_of(product, lane) for product, lane in reading.lanes() if product in products}
+
+def host_generations(reading: Reading) -> set[str]:
+    parts = reading.parts
+    generations = {
+        part.generation
+        for part in (*parts.instances, *parts.background_services, *parts.data_sets)
+        if isinstance(part.generation, str)
+    }
+    generations.update(stamp for data in parts.data_sets for stamp in data.other_generations if stamp is not None)
+    for route in reading.proxy.written.values():
+        if isinstance(route, WrittenRoute) and route.by:
+            generations.add(route.by.partition(" ")[0])
+    return generations
+
+
+def owner(owners: Owners, product: str, lane: str | None, generation: object) -> int | None:
+    return owners.get((product, lane, generation)) if lane is not None and isinstance(generation, str) else None
+
+
+def part_owner(owners: Owners, part: RunningInstance | RunningBackgroundService | DataSet) -> int | None:
+    product_id = owner(owners, part.product, part.lane, part.generation)
+    if isinstance(part, DataSet) and any(
+        owner(owners, part.product, part.lane, gen) != product_id for gen in part.other_generations
+    ):
+        return None
+    return product_id
+
+
+def route_owners(reading: Reading, owners: Owners) -> dict[str, int | None]:
+    instances = {part.container: part for part in reading.parts.instances}
+    found: dict[str, int | None] = {}
+    for address in reading.proxy.written.keys() | reading.proxy.loaded.keys():
+        if not (lane := lane_at_address(address)):
+            continue
+        route = reading.proxy.route_of(address)
+        if isinstance(route.file, WrittenRoute) and route.file.by:
+            found[address] = owner(owners, *lane, route.file.by.partition(" ")[0])
+            continue
+        targets: set[int | None] = set()
+        for name in route.names:
+            part = instances.get(name)
+            if part is not None and (part.product, part.lane) == lane:
+                targets.add(owner(owners, *lane, part.generation))
+        found[address] = targets.pop() if len(targets) == 1 else None
+    return found
+
+
+def lane_owners(reading: Reading, owners: Owners) -> dict[tuple[str, str], int | None]:
+    claimed: dict[tuple[str, str], set[int | None]] = defaultdict(set)
+    parts = reading.parts
+    for part in (*parts.instances, *parts.background_services, *parts.data_sets):
+        if part.lane is not None:
+            claimed[part.product, part.lane].add(part_owner(owners, part))
+    for address, product_id in route_owners(reading, owners).items():
+        if lane := lane_at_address(address):
+            claimed[lane].add(product_id)
+    return {lane: ids.pop() if len(ids) == 1 else None for lane, ids in claimed.items()}
+
+
+def select_products(reading: Reading, owners: Owners) -> Reading:
+    parts = scoped_host(reading.parts, owners)
+    addresses = {address for address, product_id in route_owners(reading, owners).items() if product_id is not None}
     containers = {BACK_SOON, *(part.container for part in parts.instances)}
     proxy = scoped_proxy(reading.proxy, addresses, containers)
     failures = {address: error for address, error in reading.web_address_failures.items() if address in addresses}
     return Reading(reading.read_at, proxy, parts, failures)
 
 
-def scoped_host(host: OnHost, products: set[str]) -> OnHost:
-    instances = [part for part in host.instances if part.product in products]
-    other_instances = {part.container for part in host.instances if part.product not in products}
+def scoped_host(host: OnHost, owners: Owners) -> OnHost:
+    def visible(part: RunningInstance | RunningBackgroundService | DataSet) -> bool:
+        return part_owner(owners, part) is not None
+
+    instances = [part for part in host.instances if visible(part)]
+    other_instances = {part.container for part in host.instances if not visible(part)}
     background = [
         part.model_copy(update={"instance": "another instance"}) if part.instance in other_instances else part
         for part in host.background_services
-        if part.product in products
+        if visible(part)
     ]
-    data_sets = [part for part in host.data_sets if part.product in products]
-    hidden = [data for data in host.data_sets if data.product not in products]
+    data_sets = [part for part in host.data_sets if visible(part)]
+    hidden = [data for data in host.data_sets if not visible(data)]
     other_sets = {data.data_set for data in hidden} - {data.data_set for data in data_sets}
     data_sets = [
         data.model_copy(update={"copy_of": "another product's data set"}) if data.copy_of in other_sets else data

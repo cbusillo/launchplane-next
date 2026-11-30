@@ -179,6 +179,13 @@ def test_a_data_set_is_read_from_its_network_volume_and_database_together() -> N
     ]
 
 
+def test_an_unstamped_volume_keeps_its_unknown_owner_alongside_a_stamped_network() -> None:
+    volume = {"Name": "retained", "Labels": DATA_SET_LABELS}
+    stamped = network(True, QUIET_OPTIONS, labels=DATA_SET_LABELS | {"launchplane.generation": GENERATION})
+    [observed] = data_sets_read([], [stamped], [volume])
+    assert (observed.generation, observed.other_generations) == (GENERATION, (None,))
+
+
 def test_a_container_is_read_with_what_it_really_has_mounted_whatever_its_labels_say() -> None:
     volume = {"Type": "volume", "Name": "another-volume", "Source": "/var/lib/docker/volumes/another-volume/_data"}
     bind = {"Type": "bind", "Source": "/etc", "Destination": "/host-etc"}

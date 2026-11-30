@@ -1,18 +1,22 @@
 # noinspection PyStatementEffect
 {  # pyright: ignore[reportUnusedExpression]
     "name": "Launchplane",
-    "summary": "See Launchplane lanes, instances and data sets",
-    "version": "20.0.1.3.0",
+    "summary": "Operate lanes and discuss product issues with Clients",
+    "version": "20.0.1.4.0",
     "author": "Shiny Computers",
     "license": "LGPL-3",
-    "depends": ["authentik_sso"],
+    "depends": ["authentik_sso", "house_standard", "project"],
     "application": True,
     "data": [
         "security/factory_login.xml",
+        "security/people.xml",
         "security/ir.access.csv",
+        "data/launchplane.xml",
+        "views/running.xml",
+        "views/reports.xml",
+        "security/backend.xml",
         "security/operations.xml",
         "security/operations/ir.access.csv",
-        "views/running.xml",
         "views/status.xml",
     ],
 }

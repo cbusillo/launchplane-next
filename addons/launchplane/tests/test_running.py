@@ -42,12 +42,12 @@ class TestRunning(TransactionCase):
         ):
             model_name = self.env.ref(f"launchplane.{action}")["res_model"]
             model = self.env[model_name].with_user(admin)
-            with self.subTest(action=action), patch.object(inventory, "read_running") as read:
+            with self.subTest(action=action), patch.object(inventory, "read_snapshot") as read:
                 snapshot: dict[str, list[dict[str, str]]] = {"lanes": [], "instances": [], "data_sets": [], "web_addresses": []}
-                read.return_value = json.dumps(snapshot).encode()
+                read.return_value = inventory.Snapshot(json.dumps(snapshot).encode(), {}, {}, {}, {})
                 self.assertEqual(model.search_count([]), 0)
                 snapshot[collection] = [{"product": "fixture", "lane": "testing", field: "from-host"}]
-                read.return_value = json.dumps(snapshot).encode()
+                read.return_value = inventory.Snapshot(json.dumps(snapshot).encode(), {}, {}, {}, {})
                 self.assertEqual(model.search([])[field], "from-host")
                 for operation in ("create", "write", "unlink"):
                     self.assertFalse(model.has_access(operation), operation)
@@ -58,24 +58,46 @@ class TestRunning(TransactionCase):
         client = self.env["res.users"].create(
             {"name": "Client", "login": "inventory-client", "group_ids": [fields.Command.set(group.ids)]}
         )
-        self.env["launchplane.product"].create(
+        products = self.env["launchplane.product"].create(
             [
                 {"name": "assigned", "client_id": client["partner_id"].id, "responsible_id": admin.id},
                 {"name": "private", "client_id": admin["partner_id"].id, "responsible_id": admin.id},
             ]
         )
 
-        def live_rows(env: api.Environment) -> bytes:
+        def live_rows(env: api.Environment) -> inventory.Snapshot:
             visible = visible_products(env)
-            marks = [{"product": name, "lane": "testing"} for name in ("assigned", "private") if visible is None or name in visible]
-            return json.dumps({"lanes": marks, "instances": [], "web_addresses": []}).encode()
+            owners: dict[tuple[str, str], int | None] = {}
+            for product in products:
+                if visible is None or product.id in visible:
+                    owners[product["name"], "testing"] = product.ids[0]
+            marks = [{"product": name, "lane": lane} for name, lane in owners]
+            body = json.dumps({"lanes": marks, "instances": [], "web_addresses": [], "data_sets": []}).encode()
+            return inventory.Snapshot(body, {}, owners, {}, {})
 
-        with patch.object(inventory, "read_running", side_effect=live_rows):
+        with patch.object(inventory, "read_snapshot", side_effect=live_rows):
             lanes = self.env["launchplane.lane"].search([])
             self.assertEqual(set(lanes.mapped("product")), {"assigned", "private"})
             self.assertEqual(lanes.filtered_domain([("product", "=", "assigned")]).with_user(client)["product"], "assigned")
             with cast(TestCase, self).assertRaises(AccessError):
                 lanes.filtered_domain([("product", "=", "private")]).with_user(client).read(["product"])
+
+    def test_data_set_parts_from_different_registrations_are_staff_only(self) -> None:
+        data = DataSet(
+            product="same",
+            lane="testing",
+            data_set="pair",
+            networks=(),
+            volumes=("retained",),
+            databases=(),
+            generation="current",
+            other_generations=("older",),
+        )
+        reading = Reading(datetime.now(UTC), ProxySeen(False, False), OnHost([], [], [data]))
+        current = {("same", "testing", "current"): 2}
+        self.assertFalse(select_products(reading, current).parts.data_sets)
+        current[("same", "testing", "older")] = 2
+        self.assertEqual(select_products(reading, current).parts.data_sets, [data])
 
     def test_a_crossed_route_or_mount_reports_the_conflict_without_identifying_the_other_product(self) -> None:
         owned = RunningInstance(
@@ -83,11 +105,14 @@ class TestRunning(TransactionCase):
             lane="testing",
             build="one",
             container="web",
+            generation="owned-move",
             state=InstanceState.RUNNING,
             networks=("foreign-network",),
             mounts=(Mount(source="foreign-volume", path="/files"),),
         )
-        peer = owned.model_copy(update={"product": "peer", "container": "foreign-web", "networks": (), "mounts": ()})
+        peer = owned.model_copy(
+            update={"product": "peer", "generation": "peer-move", "container": "foreign-web", "networks": (), "mounts": ()}
+        )
         network = HostNetwork(name="foreign-network", is_quiet=False)
         data = DataSet(
             product="peer", lane="testing", data_set="foreign-data", networks=(network,), volumes=("foreign-volume",), databases=()
@@ -103,7 +128,7 @@ class TestRunning(TransactionCase):
         source = Reading(
             datetime.now(UTC), ProxySeen(True, True, loaded={address: routes}), OnHost([owned, peer], [], [data], [network])
         )
-        shown = select_products(source, {"own"})
+        shown = select_products(source, {("own", "testing", "owned-move"): 1})
         lane = judge(shown.lane("own", "testing"), Product(), None)
         answer = running_answer(Status(shown, [lane], web_addresses_judged(shown)), product_scoped=True)
         self.assertEqual(answer.web_addresses[0].says, "conflicting")

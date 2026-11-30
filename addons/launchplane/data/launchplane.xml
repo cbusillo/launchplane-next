@@ -1,0 +1,6 @@
+<odoo>
+    <record id="report_project" model="project.project">
+        <field name="name">Launchplane reports</field>
+        <field name="privacy_visibility">employees</field>
+    </record>
+</odoo>

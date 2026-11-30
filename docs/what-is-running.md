@@ -6,9 +6,9 @@ Every call reads the host the same way and judges a lane the same way, so the st
 
 ## Status in Odoo
 
-Sign in to Odoo and open the Lanes list at `/odoo/launchplane-lanes`. Refresh to read the host again. Each Client sees the products that name them as Client. Staff see all lanes, including marks that have yet to be registered. The list shows the serving build, its condition, current work and the last move result. A good serving build can appear beside a failed move. Open a lane for its problems. Instances and Data Sets show the host resources of the visible products.
+Sign in to Odoo and open the Lanes list at `/odoo/launchplane-lanes`. Refresh to read the host again. A Client sees host resources whose generation belongs to a request for one of their product records. Reassigning that record transfers visibility. Registering its former name creates a separate identity. Staff see all lanes, including marks that have yet to be registered. A canonical address that is still routed keeps its lane visible even after the web container is gone. Serving build is filled only when that address answers and its target is the running web instance of the lane. The list also shows condition, current work and the last move result. A good serving build can appear beside a failed move. Open a lane for its problems. Instances and Data Sets show the host resources of the visible products.
 
-For the JSON inventory at `GET /running`, use a signed-in browser or an authorized Odoo bearer with the `launchplane` scope. The bed watch reads its bearer from `LAUNCHPLANE_TEST_BEARER`. An anonymous read returns 401. When the control database is stopped, Odoo returns 503 and an error. A scratch timeout also returns 503.
+For the JSON inventory at `GET /running`, use a signed-in browser or an authorized Odoo bearer with the `launchplane` scope. The README watch issues its own temporary scoped bearer. An anonymous read returns 401. When the control database is stopped, Odoo returns 503 and an error. A scratch timeout also returns 503.
 
 ## Labels
 

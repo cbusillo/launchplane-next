@@ -9,7 +9,6 @@ from launchplane.instance import new_generation
 from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
 
-from .description import Description
 
 
 def values(row: models.BaseModel, names: Sequence[str]) -> dict[str, Any]:
@@ -125,16 +124,6 @@ class EventRecord(models.Model):
     error = fields.Text()
     action = fields.Json()
     outcome = fields.Json()
-
-
-class ProductRecord(models.Model):
-    _name = "launchplane.product"
-    _description = "Product"
-
-    name = fields.Char(required=True)
-    description = Description()
-
-    _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
 
 
 def as_request(row: MoveRequest) -> Request:

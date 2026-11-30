@@ -42,16 +42,8 @@ from launchplane.steps import Command, PutBack, Sent, Stop
 from launchplane.workflow import Publisher
 
 from .description import product_description
-from .requests import (
-    AttemptRecord,
-    EventRecord,
-    MoveRequest,
-    ProductRecord,
-    RequestKey,
-    as_request,
-    records,
-    with_history,
-)
+from .reports import Product as ProductRecord
+from .requests import AttemptRecord, EventRecord, MoveRequest, RequestKey, as_request, records, with_history
 
 
 def lock_requests(rows: models.BaseModel) -> None:
