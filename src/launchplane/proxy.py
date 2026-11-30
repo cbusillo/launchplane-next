@@ -282,7 +282,7 @@ async def compare_page(
 
 
 async def public_page_failure(
-    web_address: str, container: str, read_candidate: Callable[[str], Awaitable[str | None]]
+    web_address: str, container: str, read_candidate: Callable[[str], Awaitable[str | None]], health_path: str = "/"
 ) -> PageFailure | None:
     origin = os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
     scratch = urlsplit(os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
@@ -293,6 +293,15 @@ async def public_page_failure(
     timeout = ClientTimeout(total=None, connect=CHECK_REQUEST_SECONDS, sock_read=CHECK_REQUEST_SECONDS)
     try:
         async with ClientSession(timeout=timeout, cookie_jar=CookieJar(unsafe=True)) as visitor:
+            if health_path != "/":
+                health_url = urlsplit(ingress or public)._replace(path=health_path.partition("?")[0], query=health_path.partition("?")[2]).geturl()
+                async with visitor.get(health_url, headers=headers, allow_redirects=False) as health:
+                    if not 200 <= health.status < 300:
+                        return PageFailure(PageState.DOWN, f"The configured health check returned HTTP {health.status}.")
+                    stamp = health.headers.get(INSTANCE_HEADER)
+                    if stamp is not None and stamp != container:
+                        return PageFailure(PageState.WRONG, f"The health check did not come through the route to {container}.", stamp)
+                    identified = stamp is not None
             for _ in range(6):
                 target = urlsplit(public)
                 if target.netloc != web_address or target.scheme not in ("http", "https"):
@@ -300,12 +309,20 @@ async def public_page_failure(
                 url = urlsplit(ingress)._replace(path=target.path, query=target.query).geturl() if ingress else public
                 async with visitor.get(url, headers=headers, allow_redirects=False) as response:
                     redirect = "Location" in response.headers and response.status in (301, 302, 303, 307, 308)
-                    if not redirect and response.status != 200:
+                    private_root = health_path != "/" and target.path == "/" and response.status in (401, 403)
+                    if not redirect and response.status != 200 and not private_root:
                         return PageFailure(PageState.DOWN, f"The public page returned HTTP {response.status}.")
                     stamp = response.headers.get(INSTANCE_HEADER)
                     identified = identified and stamp is not None
                     if stamp is not None and stamp != container:
                         return PageFailure(PageState.WRONG, f"The public page did not come through the route to {container}.", stamp)
+                    if private_root:
+                        if not identified:
+                            return PageFailure(PageState.NO_HEADER, "The protected page answered without a confirmed instance header.")
+                        candidate_health = await read_candidate(health_path)
+                        if candidate_health is None:
+                            return PageFailure(PageState.UNCOMPARED, f"The health check from {container} could not be read.")
+                        return None
                     if redirect:
                         public = urljoin(public, response.headers["Location"])
                         continue
@@ -405,7 +422,7 @@ class TraefikProxy:
     def request_instance(self, container: str, health_path: str, port: int = DEFAULT_HTTP_PORT) -> CommandResult:
         return self.host.run_in(PROXY_NAME, self.fetch_command(instance_url(container, port) + health_path))
 
-    def check_page(self, container: str, port: int) -> None:
+    def check_page(self, container: str, port: int, health_path: str = "/") -> None:
         result = self.host.run_in(
             PROXY_NAME,
             [
@@ -422,19 +439,25 @@ wget -q -O - -T "$1" "$2" | awk '
                 instance_url(container, port) + "/",
             ],
         )
+        if not result.succeeded and health_path != "/":
+            result = self.host.run_in(PROXY_NAME, [
+                "sh", "-c",
+                """wget -S -O /dev/null -T "$1" "$2" 2>&1 | awk '/^[[:space:]]*HTTP\// { code=$2 } END { exit !(code==401 || code==403) }'""",
+                "check-private-root", str(CHECK_REQUEST_SECONDS), instance_url(container, port) + "/",
+            ])
         if not result.succeeded:
             raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
 
-    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT) -> PageFailure | None:
+    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/") -> PageFailure | None:
         async def run(command: list[str]) -> CommandResult:
             return self.host.run_in(PROXY_NAME, command)
 
-        return asyncio.run(public_page_failure(web_address, container, self.candidate_reader(web_address, container, port, run)))
+        return asyncio.run(public_page_failure(web_address, container, self.candidate_reader(web_address, container, port, run), health_path))
 
-    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, PageFailure | None]:
+    def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]:
         async def visit(address: str, run: RunCheck) -> PageFailure | None:
-            container, port = routes[address]
-            return await public_page_failure(address, container, self.candidate_reader(address, container, port, run))
+            container, port, health_path = routes[address]
+            return await public_page_failure(address, container, self.candidate_reader(address, container, port, run), health_path)
 
         return asyncio.run(self.host.check_addresses(PROXY_NAME, routes, visit, deadline))
 
@@ -474,7 +497,7 @@ wget -q -O - -T "$1" "$2" | awk '
             elif answering_since is None:
                 answering_since = now
             elif now - answering_since >= self.steady_seconds:
-                self.check_page(container, port)
+                self.check_page(container, port, health_path)
                 return
             self.sleep(POLL_SECONDS)
 

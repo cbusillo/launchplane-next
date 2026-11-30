@@ -2,7 +2,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
-from functools import partial
+from functools import cache, partial
 from time import monotonic
 from typing import Any, Protocol
 
@@ -26,6 +26,7 @@ from launchplane.instance import (
     Unread,
     Verdict,
     WrittenRoute,
+    lane_at_address,
     new_container_name,
     new_data_set_name,
     web_address_of,
@@ -135,11 +136,12 @@ class Proxy(Protocol):
         *,
         updated_copy: bool = False,
     ) -> None: ...
-    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT) -> PageFailure | None: ...
-    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, PageFailure | None]: ...
+    def why_web_address_fails(self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/") -> PageFailure | None: ...
+    def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]: ...
 
 
 type ProductReader = Callable[[str], Product]
+type DescriptionReader = Callable[[str], Product | ProductError]
 type KeptReader = Callable[[], list[Kept]]
 
 
@@ -368,7 +370,7 @@ class Lanes:
 
     # The containers are read before the proxy, so what is secret on the host is known before anything can be said of it.
     @observing()
-    def read(self, scope: Scope, deadline: float | None = None) -> Reading:
+    def read(self, scope: Scope, deadline: float | None = None, *, select: Callable[[Reading], Reading] | None = None, describe: DescriptionReader | None = None) -> Reading:
         if deadline is None:
             deadline = monotonic() + INVENTORY_SECONDS
         read_at = datetime.now(UTC)
@@ -376,21 +378,30 @@ class Lanes:
             on_host = self.host.read_for_move(scope.lane)
         else:
             on_host = self.host.read(scope.lane) if scope.parts else None
-        proxy = self.proxy.read()
-        return Reading(read_at, proxy, on_host, self.web_address_failures(proxy, scope, deadline) if scope.web_addresses else {})
+        reading = Reading(read_at, self.proxy.read(), on_host)
+        if select is not None:
+            reading = select(reading)
+        if not scope.web_addresses:
+            return reading
+        failures = self.web_address_failures(reading.proxy, scope, deadline, describe)
+        return replace(reading, web_address_failures=failures)
 
-    def web_address_failures(self, proxy: ProxySeen, scope: Scope, deadline: float) -> dict[str, PageFailure | None]:
+    def web_address_failures(self, proxy: ProxySeen, scope: Scope, deadline: float, describe: DescriptionReader | None = None) -> dict[str, PageFailure | None]:
         only = None if scope.lane is None else web_address_of(*scope.lane)
-        to_a_product = {
-            web_address: (route.container, route.port)
-            for web_address, route in proxy.enabled_routes()
-            if route.container != BACK_SOON and only in (None, web_address)
-        }
-        if not (proxy.runs and to_a_product):
+        by_name = describe or cache(self.description_of)
+        probes: dict[str, tuple[str,int,str]] = {}
+        for address, route in proxy.enabled_routes():
+            if route.container == BACK_SOON or only not in (None, address):
+                continue
+            lane = lane_at_address(address)
+            description = by_name(lane[0]) if lane else None
+            path = description.health_path if isinstance(description, Product) else "/"
+            probes[address] = (route.container, route.port, path)
+        if not (proxy.runs and probes):
             return {}
         if only is not None:
-            return {only: self.proxy.why_web_address_fails(only, *to_a_product[only])}
-        return self.proxy.check_web_addresses(to_a_product, deadline)
+            return {only: self.proxy.why_web_address_fails(only, *probes[only])}
+        return self.proxy.check_web_addresses(probes, deadline)
 
     def description_of(self, product: str) -> Product | ProductError:
         try:
@@ -409,14 +420,13 @@ class Lanes:
         except RecordError as error:
             return [], str(error)
 
-    def read_status(self, only: Lane | None = None, *, select: Callable[[Reading], Reading] | None = None, deadline: float | None = None) -> Status:
+    def read_status(self, only: Lane | None = None, *, deadline: float | None = None, select: Callable[[Reading], Reading] | None = None) -> Status:
         # A request taken up or ended while the host is read is at work on what was read.
         if deadline is None:
             deadline = monotonic() + INVENTORY_SECONDS
         before, unread_before = self.kept_or_why_not(self.read_unfinished)
-        reading = self.read(EVERY_LANE if only is None else Scope(lane=only, web_addresses=True), deadline)
-        if select is not None:
-            reading = select(reading)
+        by_name = cache(self.description_of)
+        reading = self.read(EVERY_LANE if only is None else Scope(lane=only, web_addresses=True), deadline, select=select, describe=by_name)
         requests, unread_after = self.kept_or_why_not(self.read_unfinished, unread_before)
         cancels, record_error = self.kept_or_why_not(self.read_ended, unread_after)
         # A request that ended between the two readings is shown once, as ended.
@@ -426,9 +436,8 @@ class Lanes:
         # With either reading of the record missing, which lane a request is at work on is not known for any lane.
         unread = None if record_error is None else WorkUnread(record_error)
         observed = [lane for lane in reading.lanes() if only is None or lane == only]
-        descriptions = {product: self.description_of(product) for product in sorted({product for product, _ in observed})}
         judgements = [
-            judge(reading.lane(product, lane), descriptions[product], unread or at_work.get((product, lane)))
+            judge(reading.lane(product, lane), by_name(product), unread or at_work.get((product, lane)))
             for product, lane in observed
         ]
         marked = [each for each in requests if (each.work, each.stands) == (Work.MOVE, Stands.WORKING) and each.cancel_asked_at]
@@ -571,7 +580,7 @@ class Lanes:
     ) -> tuple[Callable[[], LaneReading], Callable[[LaneReading, bool], Judgement]]:
         scope = Scope(lane=(product, lane), web_addresses=work is Work.MOVE, storage=work is not Work.MOVE)
         return (
-            lambda: self.read(scope).lane(product, lane),
+            lambda: self.read(scope, describe=lambda _: description).lane(product, lane),
             lambda read, back: judge(read, description, (turned_back or work) if back else work),
         )
 

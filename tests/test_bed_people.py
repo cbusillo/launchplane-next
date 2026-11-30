@@ -289,3 +289,76 @@ def test_replacement_registration_cannot_read_the_old_host_resources() -> None:
             for model, ids in original_ids.items():
                 assert not rpc(second, model, "read", [ids, ["product"]]).get("result")
                 assert rpc(staff, model, "search_count", [domain])["result"] == 1
+
+
+@pytest.fixture(scope="module")
+def postgres_website(people: dict[str, Any]) -> Iterator[str]:
+    person = people["first"]
+    name = person["login"]
+    image = f"{name}:health"
+    lane = "database-watch"
+    description = {"database": {"image": "postgres:18-alpine"}, "health_path": "/health"}
+    product = f'env["launchplane.product"].browse({person["product"]:d})'
+    original = json.loads(odoo_shell(f'import json\nprint(json.dumps({product}["description"]))'))
+    with ExitStack() as cleanup:
+        on_scratch(
+            f"docker build -q -t {image} -",
+            given="FROM nginx:1.30.6-alpine\n"
+            "RUN echo 'server { listen 80; location = /health { return 200; } "
+            "location / { if (-f /tmp/private-root) { return 401; } return 200; } }'"
+            " > /etc/nginx/conf.d/default.conf\n",
+        )
+        cleanup.callback(on_scratch, f"docker image rm {image}")
+        cleanup.callback(odoo_shell, f'{product}["description"] = {original!r}\nenv.cr.commit()')
+        odoo_shell(f'{product}["description"] = {description!r}\nenv.cr.commit()')
+        cleanup.callback(
+            odoo_shell,
+            f"""from launchplane.act import Lanes
+from launchplane.container_host import ContainerHost
+from launchplane.proxy import TraefikProxy
+from launchplane.product import Product
+host = ContainerHost.from_environment()
+lanes = Lanes(host, TraefikProxy(host), lambda _: Product.model_validate({description!r}))
+target = ({name!r}, {lane!r})
+for pair in host.read(target).data_sets:
+    if (pair.product, pair.lane) == target:
+        lanes.retire(*target, pair.data_set)
+lanes.retire(*target)
+""",
+        )
+        status, answer = move_lane(name, lane, image)
+        assert status == 200, answer
+        yield image
+
+
+def test_client_sees_the_data_set_of_a_normal_move_and_staff_see_its_result(people: dict[str, Any], postgres_website: str) -> None:
+    product, lane = people["first"]["login"], "database-watch"
+    domain = [["product", "=", product], ["lane", "=", lane]]
+    with signed_in(people["first"]) as client, signed_in(people["staff"]) as staff:
+        body = client.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
+        body.raise_for_status()
+        sets = [row["data_set"] for row in body.json()["data_sets"] if (row["product"], row["lane"]) == (product, lane)]
+        rows = rpc(client, "launchplane.data.set", "search_read", [domain, ["data_set"]])["result"]
+        [moved] = rpc(staff, "launchplane.lane", "search_read", [domain, ["last_move_id", "last_move_status"]])["result"]
+        assert (len(sets), [row["data_set"] for row in rows], moved["last_move_status"]) == (1, sets, "done")
+        [request] = rpc(staff, "launchplane.request", "read", [[moved["last_move_id"][0]], ["build"]])["result"]
+        assert request["build"] == postgres_website
+
+
+def test_a_site_with_a_private_root_serves_the_build_that_passes_its_health_path(
+    people: dict[str, Any], postgres_website: str
+) -> None:
+    product, lane = people["first"]["login"], "database-watch"
+    visit = f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Host: {lane}.{product}.test'"
+    container = on_scratch(
+        f"docker ps -q --filter label=launchplane.product={product} --filter label=launchplane.build={postgres_website}"
+    ).strip()
+    with signed_in(people["staff"]) as staff, ExitStack() as cleanup:
+        cleanup.callback(on_scratch, f"docker exec {container} rm -f /tmp/private-root")
+        on_scratch(f"docker exec {container} touch /tmp/private-root")
+        assert [on_scratch(f"{visit} http://127.0.0.1{path}") for path in ("/", "/health")] == ["401", "200"]
+        domain = [["product", "=", product], ["lane", "=", lane]]
+        [row] = rpc(staff, "launchplane.lane", "search_read", [domain, ["serving_build"]])["result"]
+        assert row["serving_build"] == postgres_website
+        status, answer = move_lane(product, lane, postgres_website)
+        assert status == 200, answer

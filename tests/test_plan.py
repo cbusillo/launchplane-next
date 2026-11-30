@@ -435,8 +435,12 @@ DATA_MOVES = {
     "a lane with no data set gets a fresh network before anything else": DataCase(
         (), None, (), (), CreateDataSetNetwork("site", "testing", "fresh-data", GENERATION)
     ),
-    "a data set with a network and no volume gets its volume": DataCase(
-        (), None, (data_set_named("d1", None, volume=False),), (), CreateDataSetVolume("site", "testing", "d1")
+    "a data set with a network and no volume gets a volume marked by the move": DataCase(
+        (),
+        None,
+        (data_set_named("d1", None, volume=False),),
+        (),
+        CreateDataSetVolume("site", "testing", "d1", generation=GENERATION),
     ),
     "a data set with no database gets one on the network and volume as read": DataCase(
         (), None, (data_set_named("d1", None),), (), CreateDatabase("site", "testing", "d1", "network-d1", "volume-d1", IMAGE)
