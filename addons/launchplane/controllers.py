@@ -12,7 +12,13 @@ from .inventory import HostUnreadable, read_running
 from .requests import MoveRequest, as_request, records, with_history
 
 
+class Credential(Protocol):
+    type: str
+    token: str | None
+
+
 class IncomingHTTP(Protocol):
+    authorization: Credential | None
     headers: Mapping[str, str]
     args: Mapping[str, str]
     environ: MutableMapping[str, Any]
@@ -66,6 +72,9 @@ class Launchplane(http.Controller):
 
     @http.route("/requests", type="http", auth="none", methods=["GET"], readonly=True, save_session=False)
     def requests(self) -> http.Response:
+        credential = current.httprequest.authorization
+        if credential is None or credential.type != "bearer" or not credential.token:
+            return json_response({"error": "Sign in to see requests."}, HTTPStatus.UNAUTHORIZED)
         if not current.db:
             return json_response({"error": "Launchplane's record could not be reached."}, HTTPStatus.SERVICE_UNAVAILABLE)
         authenticate_reader()

@@ -108,7 +108,7 @@ def copy_step(copying: Copying) -> steps.Action | Wait:
 def bring_back(copying: Copying) -> steps.Action | Wait:
     lane = copying.lane
     judged = judge(lane, copying.product, Work.END_MAINTENANCE)
-    answer = maintenance.answer_for(lane.product, lane.lane, lane.route, steps.MaintenanceOutcome.ENDED)
+    answer = maintenance.answer_for(lane, steps.MaintenanceOutcome.ENDED)
     step = maintenance.bring_back(judged, copying.product, answer, copying.done)
     if isinstance(step, Done):
         return Wait(f"The lane could not be brought back yet, and it is tried again: {step.answer.error}")
@@ -139,7 +139,7 @@ def decide(copying: Copying, cancel: steps.Cancel | None = None) -> plan.Step[Co
         return open_step(copying, cancel)
     if route.installed_by.split(" ")[0] != copying.generation:
         return Stop(
-            f"{lane.lane} of {lane.product} is in maintenance, and this request did not put it there, so it is left as "
+            f"{lane.lane} of {lane.product} has a maintenance route, and this request did not put it there, so it is left as "
             f"it is and its data was not copied. {plan.changes_so_far(copying.done)}"
         )
     if plan.is_turned_back(cancel) and copying.is_whole and not copying.given_up:

@@ -59,7 +59,7 @@ class Kind(StrEnum):
     NO_BUILD = "no build label"
     STOPPED = "stopped"
     NOT_RUNNING = "neither running nor stopped"
-    STILL_UP = "not stopped in maintenance"
+    STILL_UP = "not stopped for maintenance"
     KILLED = "did not stop cleanly"
     WRONG_DATA_SET = "labelled for a data set it cannot have"
     MISPLACED = "attached or mounted where it must not be"
@@ -117,6 +117,7 @@ class Standing(StrEnum):
 class Condition(StrEnum):
     GOOD = "good"
     IN_MAINTENANCE = "in maintenance"
+    ENTERING_MAINTENANCE = "entering maintenance"
     UNDER_WAY = "work under way"
     UNFINISHED = "unfinished"
     WRONG = "wrong"
@@ -244,7 +245,7 @@ def state_findings(part: str, each: Part, of: Judged, when_stopped: Weight) -> l
     if of.stopped_is_meant:
         if each.state == InstanceState.STOPPED:
             return []
-        return [Found(Weight.WRONG, each.container, Kind.STILL_UP, f"{part} is {each.state}, in a lane in maintenance")]
+        return [Found(Weight.WRONG, each.container, Kind.STILL_UP, f"{part} is {each.state} and must stop for maintenance")]
     if each.state == InstanceState.RUNNING:
         return []
     kind, weight = (Kind.STOPPED, when_stopped) if each.state == InstanceState.STOPPED else (Kind.NOT_RUNNING, Weight.WRONG)
@@ -599,6 +600,14 @@ def standing_of(shown_about: set[Shown], unremarked: Standing) -> Standing:
     return Standing.ON_PURPOSE if Shown.UNDER_WAY in shown_about else unremarked
 
 
+def maintenance_phase(lane: LaneReading, work: Work | WorkUnread | None) -> Condition | None:
+    if lane.in_maintenance:
+        return Condition.IN_MAINTENANCE
+    if work is Work.BEGIN_MAINTENANCE or (lane.route.in_maintenance and work is None):
+        return Condition.ENTERING_MAINTENANCE
+    return None
+
+
 def condition_of(lane: LaneReading, work: Work | WorkUnread | None, shown_in_lane: set[Shown]) -> Condition:
     if Shown.CONFLICTING in shown_in_lane:
         return Condition.CONFLICTING
@@ -606,11 +615,14 @@ def condition_of(lane: LaneReading, work: Work | WorkUnread | None, shown_in_lan
         return Condition.WRONG
     if Shown.UNREAD in shown_in_lane:
         return Condition.UNREAD
+    phase = maintenance_phase(lane, work)
+    if phase is Condition.ENTERING_MAINTENANCE and work is Work.BEGIN_MAINTENANCE:
+        return phase
     if work is not None:
         return Condition.UNDER_WAY
     if Shown.LEFT_UNFINISHED in shown_in_lane:
         return Condition.UNFINISHED
-    return Condition.IN_MAINTENANCE if lane.route.in_maintenance else Condition.GOOD
+    return phase or Condition.GOOD
 
 
 def judge(lane: LaneReading, product: Product | ProductError, work: Work | WorkUnread | None) -> Judgement:

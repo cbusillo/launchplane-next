@@ -1,3 +1,4 @@
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
@@ -8,14 +9,20 @@ import pytest
 from tests.bed import (
     ask,
     ask_and_wait,
+    hold,
+    kill_held_launchplane,
     kill_once,
+    launchplane_held,
+    let_go,
     move_lane,
     needs_test_bed,
     on_scratch,
     register_bed_website,
+    request_ended,
     retire,
     scratch_connection,
     wait_for,
+    wait_until_stopped_at,
 )
 from tests.test_bed_data_set import (
     BUILD_A,
@@ -262,7 +269,7 @@ def test_ending_maintenance_killed_at_this_point_is_finished_by_asking_again(poi
     assert rows_read() == ["before the kill"]
 
 
-def test_with_the_proxy_stopped_a_lane_in_maintenance_says_so_itself_as_its_web_address_does_and_beginning_again_starts_it(
+def test_a_stopped_proxy_makes_maintenance_unconfirmed_until_begin_restarts_it(
     site: str,
 ) -> None:
     begin(SITE, SITE_LANE)
@@ -272,7 +279,7 @@ def test_with_the_proxy_stopped_a_lane_in_maintenance_says_so_itself_as_its_web_
         [entry] = [each for each in read_running()["web_addresses"] if each["web_address"] == site]
     finally:
         status, body = begin(SITE, SITE_LANE)
-    assert (verdict["condition"], verdict["in_maintenance"]) == ("unfinished", True)
+    assert (verdict["condition"], verdict["in_maintenance"]) == ("unfinished", False)
     assert ["The proxy is not running" in said for said in (*verdict["left_unfinished"], entry["error"])] == [True, True]
     assert (status, body["outcome"], verdict_of(SITE, SITE_LANE)["condition"]) == (200, "in maintenance", "in maintenance")
 
@@ -285,3 +292,67 @@ def test_ending_maintenance_removes_a_login_no_container_holds_so_asking_again_a
     first, again = end(), end()
     assert [(status, body["outcome"]) for status, body in (first, again)] == [(200, "ended"), (200, "not in maintenance")]
     assert (logins_on(data_set), verdict_of(PRODUCT, LANE)["condition"]) == ([own], "good")
+
+
+@pytest.mark.parametrize("point", ["after.proxy.edit", "after.container.remove", "after.host.delete_data_set"])
+def test_retirement_recovers_the_gone_route_parts_and_pair_after_a_lost_reply(ledger: LaneView, point: str) -> None:
+    [pair] = ledger.data_sets
+    target = ledger.receiving()["container"]
+    retired = {target, *(part["container"] for part in ledger.background_services)}
+    with launchplane_held():
+        if point == "after.container.remove":
+            [web_id] = on_scratch(f"docker ps -q --filter 'name=^/{target}$'").split()
+            hold(f"{point}?only={web_id}")
+        else:
+            hold(point)
+        status, job = ask(f"/lanes/{PRODUCT}/{LANE}/retire", {"delete_data_set": pair["data_set"]})
+        assert status == 202, job
+        wait_until_stopped_at(point)
+        if point == "after.host.delete_data_set":
+            assert not lane_view().data_sets
+        else:
+            wait_for(lambda: visit(web_address_of(LANE), "GET", "/")[0] == 404, seconds=30)
+        kill_held_launchplane()
+        let_go()
+        ended = request_ended(job["id"])
+    assert ended["stands"] == "done", ended["error"]
+    assert set(ended["answer"]["retired_containers"]) == retired
+    if point == "after.container.remove":
+        assert any("remove " in line for line in ended["answer"]["not_answered"])
+    assert ended["answer"]["route_removed_to_container"] == target
+    assert (ended["answer"]["deleted_data_set"], ended["answer"]["kept_data_sets"]) == (pair["data_set"], [])
+    assert not lane_view().data_sets
+    sys.stdout.write(
+        f"{point}: route to {target} gone, {len(retired)} lane parts gone, {pair['data_set']} deleted, no sets remain.\n"
+    )
+
+
+def test_inventory_waits_for_route_delivery_and_stopped_writers_before_reporting_maintenance(ledger: LaneView) -> None:
+    address = web_address_of(LANE)
+    with launchplane_held():
+        hold("proxy-delivery")
+        hold("after.proxy.edit")
+        status, job = ask(f"/lanes/{PRODUCT}/{LANE}/maintenance/begin", {})
+        assert status == 202, job
+        wait_until_stopped_at("after.proxy.edit")
+        assert visit(address, "GET", "/")[0] == 200
+        write_row("while entry was pending")
+        before_load = verdict_of(PRODUCT, LANE)
+        let_go("proxy-delivery")
+        wait_for(lambda: shows_back_soon(address), seconds=30)
+        database = database_of(ledger.data_sets[0])
+        before = ids(database, "beats")
+        wait_for(lambda: len(ids(database, "beats")) > len(before), seconds=10)
+        before_stop = verdict_of(PRODUCT, LANE)
+        let_go()
+        assert request_ended(job["id"])["stands"] == "done"
+    for observation in (before_load, before_stop):
+        assert (observation["in_maintenance"], observation["in_maintenance_since"], observation["condition"]) == (
+            False,
+            None,
+            "entering maintenance",
+        )
+    assert verdict_of(PRODUCT, LANE)["in_maintenance"] is True
+    assert end()[0] == 200
+    assert rows_read() == ["while entry was pending"]
+    sys.stdout.write("Old route serving, then back soon with a live writer: both entering. All writers stopped: in maintenance.\n")

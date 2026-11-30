@@ -14,8 +14,16 @@ def odoo_url() -> str:
     return url
 
 
-def test_request_collection_answers_anonymous_http_clients(odoo_url: str) -> None:
+def test_request_collection_requires_sign_in(odoo_url: str) -> None:
     response = requests.get(f"{odoo_url}/requests", timeout=10)
+    assert response.status_code == 401
+    assert "sign in to see requests" in response.json()["error"].lower()
+
+
+def test_request_collection_answers_a_scoped_bearer(odoo_url: str) -> None:
+    if not (token := os.getenv("LAUNCHPLANE_TEST_BEARER")):
+        pytest.skip("needs a scoped bed administrator bearer")
+    response = requests.get(f"{odoo_url}/requests", headers={"Authorization": f"Bearer {token}"}, timeout=10)
     response.raise_for_status()
     body = response.json()
     RequestsAnswer.model_validate(body)

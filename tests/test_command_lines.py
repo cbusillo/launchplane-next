@@ -365,7 +365,7 @@ def test_a_removal_whose_reply_was_lost_is_not_credited_and_the_answer_and_the_c
     assert kept.answer is not None and sorted(proxy.host.instances) == ["a"]
     assert (kept.stands, [each.ended for each in kept.attempts]) == (Stands.DONE, ["unfinished", "done"])
     assert (kept.answer["outcome"], kept.answer["did"], kept.answer["not_answered"]) == (
-        "unchanged",
+        "serving",
         [],
         ["remove stray may have been sent, and Docker did not answer"],
     )
@@ -414,6 +414,20 @@ def test_a_background_service_made_with_no_answer_and_made_again_by_the_next_att
         True,
         2,
     )
+
+
+def test_cancel_reports_an_unanswered_removal_even_after_the_candidate_is_gone(record: Record) -> None:
+    worker, _, proxy = serving_a(record)
+    proxy.host.replies_lost = {"remove site-testing-0"}
+    request = record.write(MOVE_B, CALLER, None)
+    proxy.while_checking = cancelling(record, request.id)
+    assert worker.work_next() and worker.work_next()
+    kept = kept_of(record, request.id)
+    assert kept.stands is Stands.CANCELLED and kept.answer is not None
+    assert sorted(proxy.host.instances) == ["a"]
+    assert "remove site-testing-0" not in kept.answer["put_back"]
+    [unanswered] = kept.answer["not_answered"]
+    assert "remove site-testing-0" in unanswered and "Docker did not answer" in unanswered
 
 
 def test_a_cancel_that_won_and_could_not_remove_what_it_stopped_keeps_both_commands_on_its_card(record: Record) -> None:

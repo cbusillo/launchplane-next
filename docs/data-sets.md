@@ -139,12 +139,12 @@ One judgement is made of a lane from one reading of it, what the product's descr
 
 | Field | Meaning |
 | --- | --- |
-| `condition` | `good`, `in maintenance`, `work under way`, `unfinished`, `wrong`, `could not be read` or `conflicting`. The worst that applies: conflicting, then wrong, then could not be read, then work under way, then unfinished. |
+| `condition` | `good`, `entering maintenance`, `in maintenance`, `work under way`, `unfinished`, `wrong`, `could not be read` or `conflicting`. The worst that applies: conflicting, then wrong, then could not be read, then work under way, then unfinished. |
 | `work` | What the [request](requests.md) being worked on the lane is doing: `moving`, `retiring`, `beginning maintenance`, `ending maintenance`, or `null`. It is read from the record with the host. When the record cannot be read it is `null`, `a_move_is_at_work` is `null` too, the lane has a finding saying so, and what would be under way or left unfinished is shown as `could not be read`. `a_move_is_at_work` is whether it is not `null`. |
 | `findings` | Everything found, each with `subject` (a container, a data set or the web address), `kind`, `sentence` and `shown`. |
 | `parts` | For each container of the lane, its standing: `good`, `wrong`, `on purpose` or `could not be read`. It is the worst of what was found about that container. With nothing found it is good, or on purpose when it is stopped in a lane in maintenance. |
-| `in_maintenance` | The lane's route points at the back soon page: see [a lane in maintenance](maintenance.md). |
-| `in_maintenance_since` | When that route was written, or `null`. |
+| `in_maintenance` | The web address serves the back-soon page and the old site's writers have stopped. See [maintenance](maintenance.md). |
+| `in_maintenance_since` | When the route was written. This is `null` until maintenance is confirmed. |
 | `problems`, `release_under_way`, `left_unfinished` | The sentences of the findings shown as `conflicting`, `wrong` or `could not be read`, as `under way`, and as `left unfinished`. |
 
 A finding is `shown` one of five ways:

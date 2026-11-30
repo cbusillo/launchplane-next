@@ -119,6 +119,10 @@ OF_A_PART = (
 LOOKS = ("wait for ", "check ", "watch ", "read the log ", "mark the release ")
 
 
+def observed_for_deletion(data_set: str) -> str:
+    return f"found the data set {data_set} for retirement"
+
+
 def named(action: Action) -> str:
     return NAMED[type(action)](action)
 

@@ -586,14 +586,14 @@
  "in maintenance with the web part and the database still running": {
   "at rest": [
    "wrong",
-   "wrong | not stopped in maintenance | The instance web is running, in a lane in maintenance",
-   "wrong | not stopped in maintenance | The database database-d1 is running, in a lane in maintenance",
+   "wrong | not stopped for maintenance | The instance web is running and must stop for maintenance",
+   "wrong | not stopped for maintenance | The database database-d1 is running and must stop for maintenance",
    "parts: web wrong, web-background-service on purpose, database-d1 wrong"
   ],
   "at work": [
-   "work under way",
-   "under way | not stopped in maintenance | The instance web is running, in a lane in maintenance",
-   "under way | not stopped in maintenance | The database database-d1 is running, in a lane in maintenance",
+   "entering maintenance",
+   "under way | not stopped for maintenance | The instance web is running and must stop for maintenance",
+   "under way | not stopped for maintenance | The database database-d1 is running and must stop for maintenance",
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],
   "ending maintenance": [
@@ -648,7 +648,7 @@
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],
   "at work": [
-   "work under way",
+   "entering maintenance",
    "under way | the proxy has not loaded the routes file | The proxy has not loaded the routes file of testing.site.test: the file sends it to launchplane-back-soon and the proxy to web",
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],
@@ -668,7 +668,7 @@
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],
   "at work": [
-   "work under way",
+   "entering maintenance",
    "under way | the proxy is not running | The proxy is not running, so testing.site.test answers nothing, not the back soon page",
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],
@@ -707,13 +707,13 @@
  "in maintenance with a login no container holds on a server still running": {
   "at rest": [
    "wrong",
-   "wrong | not stopped in maintenance | The database database-d1 is running, in a lane in maintenance",
+   "wrong | not stopped for maintenance | The database database-d1 is running and must stop for maintenance",
    "left unfinished | a login no container holds | The database database-d1 has the login i_left, which no container holds",
    "parts: web on purpose, web-background-service on purpose, database-d1 wrong"
   ],
   "at work": [
-   "work under way",
-   "under way | not stopped in maintenance | The database database-d1 is running, in a lane in maintenance",
+   "entering maintenance",
+   "under way | not stopped for maintenance | The database database-d1 is running and must stop for maintenance",
    "under way | a login no container holds | The database database-d1 has the login i_left, which no container holds",
    "parts: web on purpose, web-background-service on purpose, database-d1 on purpose"
   ],

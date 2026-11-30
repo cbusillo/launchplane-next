@@ -509,7 +509,7 @@ def test_a_retire_that_names_a_data_set_the_lane_does_not_have_and_no_attempt_de
     assert worker_on(proxy, record).work_next() is True
     ended = kept_of(record, request.id)
     assert (ended.stands, ended.answer, list(proxy.host.data_sets), is_retired(proxy)) == (Stands.FAILED, None, ["data-1"], True)
-    assert "named the data set data-l, which the lane does not have, to delete. Nothing was deleted." in (ended.error or "")
+    assert "The named data set data-l is absent." in (ended.error or "")
 
 
 def test_a_readiness_check_docker_would_not_run_while_maintenance_ends_leaves_the_request_working_and_it_ends_once_it_runs(

@@ -151,6 +151,8 @@ def install() -> None:
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")
     if "lane_worker" in sys.argv:
+        container = import_module("docker.models.containers").Container
+        container.remove = lifecycle.around("container.remove", container.remove)
         logins = import_module("launchplane.host_logins").HostLogins
         for owner, prefix, methods in (
             (store, "record", "turn take_up end about_to"),
@@ -160,7 +162,8 @@ def install() -> None:
                 host,
                 "host",
                 "create start_instance start_background_service await_background_service retire_instance "
-                "create_data_set_network create_data_set_volume create_database remove_unheld_logins run_in read",
+                "create_data_set_network create_data_set_volume create_database delete_data_set "
+                "remove_unheld_logins run_in read read_once",
             ),
         ):
             for name in methods.split():

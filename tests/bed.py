@@ -131,9 +131,14 @@ def register_bed_website(product: str) -> None:
 
 
 def launchplane_answers() -> bool:
-    path = "/requests" if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER") else "/"
+    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        try:
+            expected = 200 if os.getenv("LAUNCHPLANE_TEST_BEARER") else 401
+            return ask("/requests", timeout=2)[0] == expected
+        except OSError:
+            return False
     try:
-        with urllib.request.urlopen(f"{LAUNCHPLANE_URL}{path}", timeout=2) as page:  # noqa: S310 the configured test bed
+        with urllib.request.urlopen(f"{LAUNCHPLANE_URL}/", timeout=2) as page:  # noqa: S310 the configured test bed
             return page.status == 200
     except OSError:
         return False
@@ -143,15 +148,15 @@ def odoo_pid(service: Literal["odoo", "worker"]) -> int:
     name = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER" if service == "odoo" else "LAUNCHPLANE_WORKER_CONTAINER")
     if name:
         return int(on_control(f'docker inspect --format "{{{{.State.Pid}}}}" {shlex.quote(name)}').strip())
-    if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        return int(on_control(f'{odoo_compose()} ps -aq {service} | xargs docker inspect --format "{{{{.State.Pid}}}}"').strip())
-    web = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
-    project = shlex.quote('{{index .Config.Labels "com.docker.compose.project"}}')
-    [pid] = on_control(
-        f"project=$(docker inspect --format {project} {web}) && "
-        f'docker ps -aq --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service={service} '
-        "--filter label=com.docker.compose.oneoff=False | xargs -r docker inspect --format '{{.State.Pid}}'"
-    ).split()
+    candidates = f"{odoo_compose()} ps -aq {service}"
+    if web := os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        project = shlex.quote('{{index .Config.Labels "com.docker.compose.project"}}')
+        candidates = (
+            f"project=$(docker inspect --format {project} {shlex.quote(web)}) && "
+            f'docker ps -aq --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service={service}'
+        )
+    service_pid = '{{if eq (index .Config.Labels "com.docker.compose.oneoff") "False"}}{{.State.Pid}}{{end}}'
+    [pid] = on_control(f"{candidates} | xargs -r docker inspect --format {shlex.quote(service_pid)}").split()
     return int(pid)
 
 

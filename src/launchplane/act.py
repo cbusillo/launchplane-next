@@ -54,7 +54,7 @@ from launchplane.steps import (
     Stop,
     TooLate,
 )
-from launchplane.telling import NOBODY, OF_A_PART, TO_PUT_BACK, Said, Witness, named, told
+from launchplane.telling import NOBODY, OF_A_PART, TO_PUT_BACK, Said, Witness, named, observed_for_deletion, told
 
 MOST_STEPS = 50
 LOG_TAIL_LINES = 20
@@ -242,7 +242,8 @@ def taken_and_told(action: Action, take: Take, witness: Witness, *, back: bool) 
 # error is no answer: only a later reading of the routes file says whether the change was made.
 def route_changed(action: steps.EditRoute | steps.Switch, take: Take, witness: Witness) -> Event:
     to = action.to if isinstance(action, steps.EditRoute) else action.container
-    answered = witness.write(named(action), steps.Sent(web_address=action.web_address, to=to))
+    was = action.was if isinstance(action, steps.EditRoute) and to is None else None
+    answered = witness.write(named(action), steps.Sent(web_address=action.web_address, to=to, was=was))
     try:
         event = take(action, witness)
     except (ContainerHostError, ProxyError) as error:
@@ -474,10 +475,16 @@ class Lanes:
         return plan.too_late_to_cancel(web_address) if answer.verdict is Verdict.COMMITTED else None
 
     def retire(self, product: str, lane: str, delete_data_set: str | None = None, witness: Witness = NOBODY) -> RetireResult:
+        def take(action: Action, by: Witness) -> Event:
+            if isinstance(action, steps.DeleteDataSet):
+                by.tell(observed_for_deletion(action.found.data_set), None)
+                by.hold()
+            return self.take(action, by)
+
         return settle(
             *self.judging(product, lane, self.description_of(product), Work.RETIRE),
             lambda judged, done, cancel: plan.decide_retire(judged, delete_data_set, done, cancel),
-            self.take,
+            take,
             witness,
         )
 
@@ -494,7 +501,7 @@ class Lanes:
         if not (route.in_maintenance or isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting)):
             if route.proxy_runs and not is_loaded_as_written(route):
                 self.proxy.await_route(web_address, route.written)
-            return maintenance.answer_for(product, lane, route, MaintenanceOutcome.NOT_IN_MAINTENANCE)
+            return maintenance.answer_for(LaneReading(product, lane, route), MaintenanceOutcome.NOT_IN_MAINTENANCE)
         description = self.read_product(product)
         return settle(
             # Turned back, it is stopping the lane again, and the lane is judged as one going into maintenance.

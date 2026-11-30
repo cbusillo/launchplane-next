@@ -35,13 +35,14 @@ Whether a release is real is answered in one place, [the gate](#the-gate) on the
 | --- | --- |
 | `committed` | `done` and `switched` only, once the instance serves and the rest is finished. Until then it stays `working`, with why in `error`, and is taken up again by itself, ahead of newer work on its lane, however often. A [give-up](requests.md#giving-up) does not end it. One thing ends it otherwise: a database server that refuses to remove a login no container holds. The request then ends `failed` with the server's error, and the release stays switched. |
 | `abandoned` | `cancelled`, once the lane is put back. It stays `working` while the host cannot be read. It ends as `failed` only when Docker refused to remove a part of the release, its instance or its background service, and the part is still there, and `error` then says that the cancel won and what could not be removed. |
-| `none` | `failed`, `unchanged` or `repaired`, and only after the gate has confirmed `none` and refused every switch of this attempt and earlier ones, also one still on its way. Before `failed` is written, the instance the release started is removed, through the gate and the guard, and a fresh reading shows it gone. A background service the move started for the instance that already serves is left: it is live work, and only a cancel takes it back. Where a server's logins could not be read then, `error` says that whether a login was left is not known. A call the host did not answer, a wait, a login list a finished move still needs, two routers for the web address, a guard that refused, or 50 steps is no failure: nothing is ended, and the request is taken up again after 5 s. |
+| `none` | `failed`, `unchanged`, `serving` or `repaired`, and only after the gate has confirmed `none` and refused every switch of this attempt and earlier ones, also one still on its way. Before `failed` is written, the instance the release started is removed, through the gate and the guard, and a fresh reading shows it gone. A background service the move started for the instance that already serves is left: it is live work, and only a cancel takes it back. Where a server's logins could not be read then, `error` says that whether a login was left is not known. A call the host did not answer, a wait, a login list a finished move still needs, two routers for the web address, a guard that refused, or 50 steps is no failure: nothing is ended, and the request is taken up again after 5 s. |
 | no answer | nothing. No ending is written. The request is taken up again after 5 s. |
 
 | `outcome` | Status | Meaning |
 | --- | --- | --- |
 | `switched` | 200 | The gate says the routes file was renamed for this request's generation, and the web address points at a running instance of this build. A request taken up again after a kill answers this too, though another attempt did the rename. |
 | `unchanged` | 200 | It already did, and nothing was done. |
+| `serving` | 200 | The requested build serves. A prior command has no confirmed reply and is listed in `not_answered`. |
 | `repaired` | 200 | It already did, and the move put something right on the lane. `did` lists what, such as an instance left by a move that failed, stopped and removed. A request that renamed the routes file never answers this. A request taken up more than once answers for all its attempts: `did` then lists what each changed, in the words of the request's events, and a request whose last attempt changed nothing still answers `repaired`. |
 | `check failed` | 422 | Nothing switched. `error` has the check's error and the instance's last log lines. The instance is gone. |
 | `not updated` | 422 | Only for [a release that updates](odoo.md#a-release-that-updates): nothing switched, and the lane serves from its own data again. |
@@ -51,7 +52,7 @@ A move does not answer success while the lane's web address does not answer a re
 
 `did` lists every change the move made, whatever the outcome. What it did to an instance or a background service is listed command by command, each one Docker answered as done, in the words of its line: `make`, `start`, `stop` or `remove` and the container. They come from the request's saved lines, however many attempts it took. [A command found already as asked, refused or not answered is left out](requests.md#a-command-for-a-part). A switch an earlier attempt sent with no reply, and that the routes file then showed to be that attempt's, [is listed too](requests.md#a-change-of-the-route).
 
-`not_answered` lists each command for an instance or a background service that may have been sent and that Docker did not answer, as a sentence: `remove site-testing-4f2a may have been sent, and Docker did not answer`. A login whose making or removing got no answer is listed the same way, ending `and the database server did not answer`. Neither is in `did`. So a move that answers `unchanged` with an empty `did` and an entry here did not find that nothing changed: a removal whose reply was lost may be what put the lane right. The card shows the same line as `may have been sent, no answer`.
+`not_answered` lists each command for an instance or a background service that may have been sent and that Docker did not answer, as a sentence: `remove site-testing-4f2a may have been sent, and Docker did not answer`. A login whose making or removing got no answer is listed the same way, ending `and the database server did not answer`. Neither is in `did`. If the requested build serves and the only possible changes have unanswered commands, the outcome is `serving`. A removal whose reply was lost may have put the lane right. The card shows the same line as `may have been sent, no answer`.
 
 A `503` means the move stopped where it was with nothing switched, the gate has confirmed that, and what the move made is gone. Its request has failed, and it is safe to ask again. A build Docker answers it does not have ends this way; a host that does not answer leaves the request working. A lane's requests are worked one at a time, and a newer one that asks for something else [cancels](requests.md#cancelling) a move whose routes file is not renamed yet: the instance it started is removed and the web address never moves.
 
@@ -410,7 +411,7 @@ uv run python -m tests.bed_odoo tear-down watch-tk
 
 ### The copy watch
 
-Run the [paired copy and recovery watch](copying.md#on-the-test-bed) against the Odoo worker on a bed with delegated storage.
+Run the [paired copy and recovery watch](copying.md#on-the-test-bed) against the Odoo worker on a bed with delegated storage. The inventory shows entering maintenance until the old writers stop.
 
 ### The update watch
 

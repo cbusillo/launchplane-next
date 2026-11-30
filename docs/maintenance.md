@@ -13,7 +13,7 @@ Neither call ends over a host it could not read. When a read fails, or a change 
 
 ## The mark
 
-A lane is in maintenance when its own routes file sends its web address to the back soon page. Nothing else is stored. The file is read from the proxy's container whether or not the proxy runs, so a lane in maintenance reads as in maintenance while the proxy is down. `since` in an answer and on the page is the time that file was written, by the control container's clock.
+The route file marks intent. During entry, `/running` says `entering maintenance` until the running proxy has loaded the back-soon route, the page is available, and the old site and its data writers have stopped. A running update on a separate release clone can coexist with a stopped original. The maintenance flag is false while the proxy is down. Once maintenance is confirmed, `since` is the time the route file was written.
 
 While the routes file points at the back soon page:
 
@@ -58,12 +58,12 @@ Docker sends each container its image's stop signal and kills it after 30 s, or 
 7. Ask the gate to put the route to the web part in place of the route to the back soon page exactly as it was just read, and wait until the proxy has loaded it.
 8. Answer.
 
-The web address changes first going in and last coming out, so a call killed anywhere before step 7 leaves the lane in maintenance. Whatever the judgement still finds before step 7 stops the call there, with the back soon page still showing, so a lane never comes back with something left unsaid, and asking again says the same.
+The web address changes first going in and last coming out, so a call killed before step 7 leaves the back-soon route in place. Whatever the judgement still finds before step 7 stops the call there, with the back soon page still showing, so a lane never comes back with something left unsaid, and asking again says the same.
 
 | `outcome` | Status | Meaning |
 | --- | --- | --- |
 | `ended` | 200 | This request switched the web address back to the web part, and the judgement the status page draws then found nothing in the lane. A request killed after its change of the route took effect, and before it had the reply, answers this when it is taken up again: the routes file names the request and the attempt that installed it, and the change is [put down to the request](requests.md#a-change-of-the-route). |
-| `not in maintenance` | 200 | The lane's routes file did not point at the back soon page, and no change of the route is put down to this request. The call changed nothing, started nothing and read no part of the lane, whatever state the lane is in. If the proxy runs and has not yet loaded that file, the call waits until it has, as a move does, and its request stays working if it does not within 10 s. With the proxy down it answers at once. |
+| `not in maintenance` | 200 | The lane's routes file did not point at the back soon page, and no change of the route is put down to this request. The current attempt started nothing and read no part of the lane. If the proxy runs and has not yet loaded that file, the call waits until it has, as a move does, and its request stays working if it does not within 10 s. With the proxy down it answers at once. |
 | `web part failed` | 422 | Docker refused to start the web part, or it failed its check. |
 | `background service failed` | 422 | Docker refused to start the background service, or it did not stay up 3 s. |
 
@@ -95,7 +95,7 @@ Every web part, background service and database server is made with Docker's res
 
 ## On the page
 
-- The lane carries the pill `in maintenance`, and the time since when.
+- The lane shows `entering maintenance` during entry. Confirmed maintenance shows `in maintenance` and the route write time.
 - Its web address row says `shows the back soon page`.
 - A stopped part is as intended. A part that is not stopped is wrong, unless a call is at work on the lane just then.
 - A database server that did not stop cleanly is wrong.

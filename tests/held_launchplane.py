@@ -36,7 +36,8 @@ from tests.odoo_probe.holds import Holds as CallHolds
 HOLDS = Path(os.environ.get("LAUNCHPLANE_HOLDS", "/var/lib/launchplane/holds"))
 PORT = int(os.environ.get("LAUNCHPLANE_HOLDS_PORT", "8701"))
 POINT = re.compile(
-    r"(before|after|lose|fail|refuse)\.(host|logins|proxy|record|lanes)\.[a-z_]+|proxy-delivery|interrupt-switch|first-start-(?:before|after|refuse|postgres|rules)"
+    r"(before|after|lose|fail|refuse)\.(host|logins|proxy|record|lanes|container)\.[a-z_]+|proxy-delivery|interrupt-switch|"
+    r"first-start-(?:before|after|refuse|postgres|rules)"
 )
 PROXY_DELIVERY = "proxy-delivery"
 # Traefik reads every file of its routes folder or none: one it cannot read keeps it on the routes it has loaded.
@@ -195,6 +196,7 @@ def main() -> None:
     HOLDS.mkdir(parents=True, exist_ok=True)
     holds = ThreadingHTTPServer(("", PORT), holds_handler(ContainerHost.from_environment()))
     threading.Thread(target=holds.serve_forever, daemon=True).start()
+    Container.remove = calls.around("container.remove", Container.remove)
     api.ContainerHost, api.TraefikProxy, api.PostgresRecord, api.Lanes = HeldHost, HeldProxy, HeldRecord, HeldLanes
     api.serve()
 

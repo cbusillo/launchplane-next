@@ -44,13 +44,15 @@ def test_a_retire_that_names_a_data_set_the_lane_never_had_is_refused_naming_it_
     record: Record, interrupted: bool
 ) -> None:
     proxy = lane_brought_up_with_a()
+    former = next(iter(proxy.written.values()))
     request = record.write(RETIRE.model_copy(update={"delete_data_set": "no-such-set"}), CALLER, None)
     if interrupted:
         assert begun(record, request.id) > 0
     assert worker_on(proxy, record).work_next() is True
     kept = kept_of(record, request.id)
     assert (kept.stands, kept.answer, list(proxy.host.data_sets)) == (Stands.FAILED, None, ["data-1"])
-    assert "named the data set no-such-set, which the lane does not have, to delete. Nothing was deleted." in (kept.error or "")
+    assert kept.error and "The named data set no-such-set is absent." in kept.error
+    assert f"former route to {former} is gone" in kept.error and "Remaining data sets: data-1" in kept.error
 
 
 def test_a_cancel_that_comes_once_a_retire_has_deleted_its_named_data_set_does_not_say_that_data_set_is_kept(
@@ -83,3 +85,17 @@ def test_a_move_taken_up_again_that_only_waited_and_checked_answers_unchanged(re
         "unchanged",
         [],
     )
+
+
+def test_a_retire_losing_the_only_route_removal_reports_the_former_target(record: Record) -> None:
+    proxy = lane_brought_up_with_a()
+    proxy.host.instances.clear()
+    proxy.host.background_services.clear()
+    worker = worker_on(proxy, record)
+    previous = proxy.written[next(iter(proxy.written))]
+    lose_the_first_reply_to(proxy, "edit")
+    request = record.write(RETIRE, CALLER, None)
+    assert worker.work_next() and worker.work_next()
+    ended = kept_of(record, request.id)
+    assert ended.stands == Stands.DONE and ended.answer is not None
+    assert (ended.answer["outcome"], ended.answer["route_removed_to_container"]) == ("retired", previous)

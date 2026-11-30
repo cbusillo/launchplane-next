@@ -1,4 +1,4 @@
-from launchplane.instance import BACK_SOON, DataSetUse, InstanceState, LaneReading, LaneRoute, RunningInstance, web_address_of
+from launchplane.instance import BACK_SOON, DataSetUse, InstanceState, LaneReading, RunningInstance
 from launchplane.judge import Judgement, Kind
 from launchplane.plan import (
     Step,
@@ -61,14 +61,14 @@ def has_nothing(lane: LaneReading) -> bool:
     return not (lane.instances or lane.background_services or lane.data_sets)
 
 
-def answer_for(product: str, lane: str, route: LaneRoute, outcome: MaintenanceOutcome) -> MaintenanceResult:
+def answer_for(lane: LaneReading, outcome: MaintenanceOutcome) -> MaintenanceResult:
     return MaintenanceResult(
-        product=product,
-        lane=lane,
-        web_address=web_address_of(product, lane),
+        product=lane.product,
+        lane=lane.lane,
+        web_address=lane.web_address,
         outcome=outcome,
-        in_maintenance=route.in_maintenance,
-        since=route.back_soon_since,
+        in_maintenance=lane.in_maintenance,
+        since=lane.maintenance_since,
     )
 
 
@@ -78,10 +78,7 @@ def not_as_it_must_be(judged: Judgement, done: tuple[Event, ...]) -> Stop | None
     found = [finding for finding in left if not (finding.kind == Kind.LOGIN_UNHELD and finding.subject in holders_unread)]
     if not found:
         return None
-    state = "is in maintenance" if judged.lane.route.in_maintenance else "is out of maintenance"
-    return Stop(
-        f"The lane {state} and is not as it must be, so the call does not answer success: {sentences(found)}. {changes_so_far(done)}"
-    )
+    return Stop(f"The lane cannot finish maintenance: {sentences(found)}. {changes_so_far(done)}")
 
 
 def decide_begin(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None = None) -> Step[MaintenanceResult] | StepBack:
@@ -103,9 +100,13 @@ def decide_begin(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | No
         return stop
     killed = judged.of_kind(Kind.KILLED)
     if killed:
-        answer = answer_for(lane.product, lane.lane, route, MaintenanceOutcome.DATABASE_KILLED)
+        answer = answer_for(lane, MaintenanceOutcome.DATABASE_KILLED)
         return Done(answer.model_copy(update={"error": sentences(killed)}))
-    return not_as_it_must_be(judged, done) or Done(answer_for(lane.product, lane.lane, route, MaintenanceOutcome.IN_MAINTENANCE))
+    if refused := not_as_it_must_be(judged, done):
+        return refused
+    if not lane.in_maintenance:
+        return Stop("Maintenance is unconfirmed. Check the back soon page and the remaining data-set writers.")
+    return Done(answer_for(lane, MaintenanceOutcome.IN_MAINTENANCE))
 
 
 def the_instance(lane: LaneReading, done: tuple[Event, ...]) -> RunningInstance | Stop:
@@ -212,7 +213,7 @@ def decide_end(
         return step
     if is_turned_back(cancel):
         return end_step_back(judged)
-    answer = answer_for(lane.product, lane.lane, lane.route, MaintenanceOutcome.ENDED)
+    answer = answer_for(lane, MaintenanceOutcome.ENDED)
     if lane.route.in_maintenance:
         return bring_back(judged, product, answer, done)
     return not_as_it_must_be(judged, done) or Done(answer)

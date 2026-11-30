@@ -14,12 +14,14 @@ from launchplane.instance import (
     RouteStatus,
     RunningBackgroundService,
     RunningInstance,
+    WrittenRoute,
 )
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
 from launchplane.running import lane_answer
 from tests.pretend_host import (
     D1,
+    GENERATION,
     LOGINS_NOT_TOLD,
     NEW,
     NEW_BACKGROUND_SERVICE,
@@ -243,3 +245,18 @@ def test_the_three_lists_of_sentences_are_the_findings_by_how_each_is_shown() ->
     beside, unread = (finding.sentence for finding in at_rest.findings)
     assert (at_rest.problems, at_rest.left_unfinished, at_rest.release_under_way) == ([unread], [beside], [])
     assert (moving.problems, moving.left_unfinished, moving.release_under_way) == ([unread], [], [beside])
+
+
+def test_a_release_clone_cannot_confirm_maintenance_if_it_can_write_the_original() -> None:
+    lane = IN_MAINTENANCE.judged(None, WITH_DATA).lane
+    assert isinstance(lane.route.file, WrittenRoute)
+    route = replace(lane.route, file=replace(lane.route.file, by=f"{GENERATION} 1"))
+    [original] = lane.data_sets
+    clone = data_set_named("clone").model_copy(update={"copy_of": original.data_set, "generation": GENERATION})
+    candidate = on_data(NEW, clone.data_set).model_copy(update={"generation": GENERATION})
+    reading = replace(lane, route=route, data_sets=(original, clone), instances=(*lane.instances, candidate))
+    assert reading.in_maintenance
+    unverified = clone.model_copy(update={"storage_ready": False})
+    assert not replace(reading, data_sets=(original, unverified)).in_maintenance
+    attached = candidate.model_copy(update={"mounts": mounted(*original.volumes)})
+    assert not replace(reading, instances=(*lane.instances, attached)).in_maintenance
