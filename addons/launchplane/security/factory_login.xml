@@ -1,0 +1,6 @@
+<odoo>
+    <function model="res.users" name="write">
+        <value eval="[ref('base.user_admin')]"/>
+        <value eval="{'password': ''}"/>
+    </function>
+</odoo>

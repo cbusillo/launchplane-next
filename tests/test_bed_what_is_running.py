@@ -1,12 +1,24 @@
+import os
 import shlex
 import socket
+import subprocess
 import time
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 
 import pytest
 
-from tests.bed import CONTROL_ADDRESS, ask, needs_test_bed, on_scratch, read_running, remove_product_copies
+from launchplane.running import HostInventory, RunningAnswer
+from tests.bed import (
+    CONTROL_SHELL,
+    SCRATCH_ADDRESS,
+    ask,
+    needs_test_bed,
+    on_control,
+    on_scratch,
+    read_running,
+    remove_product_copies,
+)
 
 PRODUCT = "test-bed-placed"
 AWKWARD_BUILD = 'build "1", with a comma'
@@ -15,7 +27,16 @@ pytestmark = needs_test_bed
 
 
 def copies_by_lane() -> dict[str, dict[str, str]]:
-    return {copy["lane"]: copy for copy in read_running()["instances"] if copy["product"] == PRODUCT}
+    body = read_running()
+    if os.environ.get("LAUNCHPLANE_CONTROL_CONTAINER"):
+        HostInventory.model_validate(body)
+        assert {"requests", "cancels", "cards"}.isdisjoint(body)
+        for lane in body["lanes"]:
+            assert {"work", "a_move_is_at_work", "left_unfinished", "release_under_way"}.isdisjoint(lane)
+        assert any(lane["product"] == PRODUCT and lane["lane"] == "testing" for lane in body["lanes"])
+    else:
+        RunningAnswer.model_validate(body)
+    return {copy["lane"]: copy for copy in body["instances"] if copy["product"] == PRODUCT}
 
 
 def place_copy(lane: str, build: str) -> None:
@@ -32,13 +53,23 @@ def clean_scratch() -> Iterator[None]:
 
 @contextmanager
 def control_cut_off_from_scratch() -> Generator[None]:
-    control_address = socket.gethostbyname(CONTROL_ADDRESS)
-    rule = f"INPUT --source {control_address} --protocol tcp --dport 2376 --jump DROP"
-    on_scratch(f"iptables --insert {rule}")
-    try:
+    namespace = ""
+    if container := os.environ.get("LAUNCHPLANE_CONTROL_CONTAINER"):
+        pid = int(on_control(f"docker inspect --format '{{{{.State.Pid}}}}' {shlex.quote(container)}"))
+        namespace = f"nsenter -t {pid} -n "
+    address = socket.gethostbyname(SCRATCH_ADDRESS)
+    table = "launchplane_outage_watch"
+    # The kernel removes an owner table when nft closes its socket, including on EOF from a killed watch.
+    command = [*CONTROL_SHELL, f"exec {namespace}timeout 30 stdbuf -oL nft -i -e"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:  # noqa: S603
+        assert owner.stdin is not None and owner.stdout is not None
+        owner.stdin.write(
+            f"create table ip {table} {{ flags owner; chain output {{ type filter hook output priority filter; "
+            f"ip daddr {address} tcp dport 2376 drop; }}; }}\n"
+        )
+        owner.stdin.flush()
+        assert table in owner.stdout.readline(), "Could not start the watch's connection cut"
         yield
-    finally:
-        on_scratch(f"iptables --delete {rule}")
 
 
 @pytest.mark.usefixtures("clean_scratch")

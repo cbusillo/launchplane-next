@@ -1,0 +1,4 @@
+id,name,model_id,group_id/id,operation
+access_lane_admin,Lane reader,launchplane.lane,base.group_system,r
+access_instance_admin,Instance reader,launchplane.instance,base.group_system,r
+access_data_set_admin,Data set reader,launchplane.data.set,base.group_system,r

@@ -4,3 +4,7 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 .inspection-canary/
+deploy/odoo/.env
+deploy/odoo/tls/
+deploy/odoo/private/
+deploy/odoo/sign-in.json

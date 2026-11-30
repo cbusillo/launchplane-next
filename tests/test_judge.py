@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 
-from launchplane.api import lane_answer
 from launchplane.instance import (
     BACK_SOON,
     LANE_NETWORK,
@@ -18,6 +17,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
+from launchplane.running import lane_answer
 from tests.pretend_host import (
     D1,
     LOGINS_NOT_TOLD,

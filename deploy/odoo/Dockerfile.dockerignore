@@ -1,0 +1,10 @@
+**
+!pyproject.toml
+!uv.lock
+!src/
+!src/launchplane/
+!src/launchplane/*.py
+!src/launchplane/*.html
+!addons/
+!addons/**
+**/__pycache__

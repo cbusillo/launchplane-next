@@ -6,6 +6,21 @@ A product can be maintained without anyone touching Launchplane. That is the tes
 
 To start, people see two pages: the Client's accept page and one status page. The full interface comes after the product works.
 
+## Watch Launchplane in Odoo on bed 1
+
+Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). The installed Community 20 addon reports containers, data sets, routes and the lanes seen on scratch. Request history and release judgments become available when the addon can read the request record. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
+
+From this checkout, run the watch below. It starts a marked container, stops and restarts it, adds a second lane and removes the fixtures. Its outage test interrupts only the Odoo container’s connection to scratch. The interruption ends when the watch exits, including if it is killed. The second module checks that listing requests and posting a raw JSON cancellation both return HTTP 501 with an explanation.
+
+```sh
+bed=/Volumes/Developer-Artifacts/task-evidence/direction/builder-watch/sbin
+LAUNCHPLANE_CONTROL_SHELL="$bed/lp-control-1" LAUNCHPLANE_SCRATCH_SHELL="$bed/lp-scratch-1" \
+  LAUNCHPLANE_CONTROL_CONTAINER=launchplane-odoo-odoo-1 LAUNCHPLANE_URL=http://launchplane.shiny:8701 \
+  LAUNCHPLANE_ODOO_URL=http://launchplane.shiny:8701 uv run pytest -v --durations=2 tests/test_bed_what_is_running.py tests/test_odoo_running.py
+```
+
+The addon lives in `addons/launchplane`, the project addons path in the house image. Bed 1 starts it independently with `launchplane-odoo.service`. On control, `systemctl restart launchplane-odoo` restarts Odoo and its dedicated PostgreSQL. The serving configuration is in `/opt/launchplane-odoo/deploy/odoo`. The Compose project keeps database `launchplane_odoo` and the Odoo filestore in separate named volumes. Its `private/` files supply the database passwords and its `tls/` directory supplies the scratch client certificate and key. The factory administrator’s password login is disabled. To apply the bed’s sign-in settings, run `./configure-sign-in` there. It reads `sign-in.json` with `web_base_url` and an `authentik` object containing `base_url`, `client_id`, `admin_group`, and `group_claim`. Chris signs in at [Launchplane on bed 1](http://launchplane.shiny:8701/odoo/launchplane-instances).
+
 ## Words
 
 - **Director:** Chris. Decides design, and holds admin.
@@ -98,7 +113,7 @@ These are requirements even though the finish-line test does not show them.
 - Image scanning belongs to the product's own build. Launchplane does not scan.
 - The container host and the git host each sit behind one small piece, so either can be replaced. Nothing outside that piece names Docker, a file system or a particular host.
 - A backup can be restored on a different host than the one that made it.
-- The stack is Python 3.15, FastAPI and Postgres.
+- Launchplane runs as an Odoo 20 Community addon on the house Python 3.14 image, with PostgreSQL.
 
 ## Finish line
 
@@ -152,7 +167,7 @@ Nothing below is decided. Do not build past one of Chris's questions. Each names
 
 ## What exists today
 
-- The test bed is two containers. The control container runs Launchplane as the systemd service `launchplane`. The scratch container is a plain Docker host for the pretend products. A fresh Dokploy is installed on the control container and is not used. Neither container is connected to anything real.
+- The test bed is two containers. The control container runs the prototype as the systemd service `launchplane` on port 8700 and the addon on 8701. The scratch container is a plain Docker host for the pretend products. A fresh Dokploy is installed on the control container and is not used. Neither container is connected to anything real.
 - Launchplane keeps a PostgreSQL database on the control machine. It holds what was asked, each attempt, and what was done. It is not yet backed up.
 - The pretend website and pretend Odoo product do not exist yet. Creating their repositories needs Chris.
 - An earlier build of an Odoo system usually cannot run on a database a later build has updated. Going back after a switch will often find it cannot, and then the choice is Chris's.

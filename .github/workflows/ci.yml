@@ -20,8 +20,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.0
-      - run: uv sync --locked --python 3.15
+      - run: uv sync --locked --python 3.14
       - run: uv run ruff check
       - run: uv run ruff format --check
+      - name: Install and test the addon on the house Odoo
+        working-directory: deploy/odoo
+        run: |
+          install -d -m 0700 private
+          openssl rand -hex 32 > private/postgres-password
+          openssl rand -hex 32 > private/odoo-password
+          docker compose run --rm -T odoo odoo -c /etc/odoo.conf -i launchplane --without-demo=True --test-tags=/launchplane,/authentik_sso:TestAuthentikSignin --stop-after-init
+          docker compose up -d odoo
+          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://localhost:8701/web/health >/dev/null
+          mkdir -p ../../.venv/odoo-src
+          docker compose exec -T odoo tar -C /odoo --exclude=odoo/addons -cf - odoo | tar -C ../../.venv/odoo-src -xf -
       - run: uv run pyright
       - run: uv run pytest
+        env:
+          LAUNCHPLANE_ODOO_URL: http://localhost:8701
