@@ -1,21 +1,26 @@
-import http.client
 import json
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
+from launchplane.proxy import LOADED_ROUTES_URL, PROXY_NAME, LoadedRoutes, lane_routes_by_web_address
 from tests.bed import (
-    SCRATCH_ADDRESS,
-    kill_launchplane_and_end_the_request_working_on,
+    ask,
+    kill_launchplane,
     move_lane,
     needs_test_bed,
+    on_scratch,
     read_running,
+    register_bed_website,
+    request_ended,
     retire,
+    scratch_connection,
     wait_for,
 )
 
@@ -25,7 +30,6 @@ PRODUCT = "test-bed-site"
 LANE = "retiring"
 NAME = f"{LANE}.{PRODUCT}.test"
 SLOW_BUILD = "kennethreitz/httpbin@sha256:599fe5e5073102dbb0ee3dbb65f049dab44fa9fc251f6835c9990f8fb196a72b"
-READ_PAUSE_SECONDS = 0.1
 
 
 @dataclass(frozen=True)
@@ -42,7 +46,7 @@ class SlowRequest:
     failure: str | None = None
 
     def send(self) -> None:
-        connection = http.client.HTTPConnection(SCRATCH_ADDRESS, 80, timeout=self.seconds + 30)
+        connection = scratch_connection(timeout=self.seconds + 30)
         try:
             connection.request("GET", f"/delay/{self.seconds}", headers={"Host": NAME})
             response = connection.getresponse()
@@ -77,32 +81,23 @@ def other_lanes(running: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dic
     return names, copies
 
 
-def in_background(action: Callable[[], object]) -> threading.Thread:
-    thread = threading.Thread(target=action)
-    thread.start()
-    return thread
-
-
-# The lane is read once before the action is begun, so how it stood then is seen however fast the action's first change is.
-def watch_lane_during(action: Callable[[], object]) -> list[LaneSeen]:
-    seen = [lane_seen(read_running())]
-    thread = in_background(action)
-    while thread.is_alive():
-        now = lane_seen(read_running())
-        if not seen or seen[-1] != now:
-            seen.append(now)
-        time.sleep(READ_PAUSE_SECONDS)
-    final = lane_seen(read_running())
-    return seen if seen and seen[-1] == final else [*seen, final]
-
-
 def name_is_gone_and_copy_remains() -> bool:
-    return lane_seen(read_running()) == LaneSeen(routed=False, copies=1)
+    routes = on_scratch(f"docker exec {PROXY_NAME} wget -qO- {LOADED_ROUTES_URL}")
+    if NAME in lane_routes_by_web_address(LoadedRoutes.model_validate_json(routes)):
+        return False
+    copies = on_scratch(f"docker ps -aq --filter label=launchplane.product={PRODUCT} --filter label=launchplane.lane={LANE}")
+    return len(copies.splitlines()) == 1
 
 
-def retire_cut_short_by_the_kill() -> None:
-    with suppress(OSError):
-        retire(PRODUCT, LANE)
+def ask_to_retire() -> int:
+    status, asked = ask(f"/lanes/{PRODUCT}/{LANE}/retire", {})
+    assert status == 202, asked
+    return asked["id"]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def website() -> None:
+    register_bed_website(PRODUCT)
 
 
 @pytest.fixture
@@ -117,9 +112,13 @@ def lane_serving_slow_build() -> Iterator[None]:
 @pytest.mark.usefixtures("lane_serving_slow_build")
 def test_retiring_takes_the_name_away_first_then_the_copies_and_no_other_lane_changes() -> None:
     before = other_lanes(read_running())
-    with request_in_flight(seconds=5):
-        seen = watch_lane_during(lambda: retire(PRODUCT, LANE))
-    assert seen == [LaneSeen(routed=True, copies=1), LaneSeen(routed=False, copies=1), LaneSeen(routed=False, copies=0)]
+    with request_in_flight(seconds=10) as held:
+        request = ask_to_retire()
+        wait_for(name_is_gone_and_copy_remains, seconds=30)
+        assert held.status is None and held.failure is None
+        assert request_ended(request)["stands"] == "done"
+    assert (held.status, held.failure) == (200, None)
+    assert lane_seen(read_running()) == LaneSeen(routed=False, copies=0)
     assert other_lanes(read_running()) == before
 
 
@@ -140,19 +139,32 @@ def test_retiring_a_retired_lane_changes_nothing_and_says_so() -> None:
 
 
 @pytest.mark.usefixtures("lane_serving_slow_build")
-def test_a_retire_that_failed_after_the_name_is_gone_is_finished_by_asking_again() -> None:
-    copy_name = next(copy["container"] for copy in read_running()["instances"] if copy["lane"] == LANE)
-    with request_in_flight(seconds=10):
-        retirer = in_background(retire_cut_short_by_the_kill)
+def test_a_retire_interrupted_after_removing_the_route_finishes_and_preserves_the_held_response() -> None:
+    with request_in_flight(seconds=10) as held:
+        request = ask_to_retire()
         wait_for(name_is_gone_and_copy_remains, seconds=30)
-        kill_launchplane_and_end_the_request_working_on(PRODUCT, LANE)
-        retirer.join()
-    assert name_is_gone_and_copy_remains()
-    status, body = retire(PRODUCT, LANE)
-    assert (status, body["outcome"], body["route_removed_to_container"], body["retired_containers"]) == (
-        200,
-        "retired",
-        None,
-        [copy_name],
-    )
+        kill_launchplane()
+        ended = request_ended(request)
+    assert (ended["stands"], ended["answer"]["outcome"]) == ("done", "retired"), ended
+    assert [attempt["ended"] for attempt in ended["attempts"]] == ["interrupted", "done"]
+    assert (held.failure, held.status, held.body["headers"]["Host"]) == (None, 200, NAME)
     assert lane_seen(read_running()) == LaneSeen(routed=False, copies=0)
+    assert retire(PRODUCT, LANE)[1]["outcome"] == "unchanged"
+
+
+@pytest.mark.usefixtures("lane_serving_slow_build")
+def test_retire_requests_for_different_data_sets_keep_their_own_inputs_and_replay_keys() -> None:
+    path = f"/lanes/{PRODUCT}/{LANE}/retire"
+    key = {"Idempotency-Key": uuid4().hex}
+    first, second = {"delete_data_set": "absent-pair"}, {"delete_data_set": "different-pair"}
+    with request_in_flight(seconds=10):
+        status, draining = ask(path, first, headers=key)
+        assert status == 202, draining
+        wait_for(name_is_gone_and_copy_remains, seconds=30)
+        assert ask(path, second, headers=key)[0] == 409
+        status, waiting = ask(path, second)
+        assert status == 202 and waiting["id"] != draining["id"], waiting
+    for request, named in ((draining, first), (waiting, second)):
+        ended = request_ended(request["id"])
+        assert (ended["delete_data_set"], ended["stands"], ended["release_verdict"]) == (named["delete_data_set"], "failed", None)
+    assert ask(path, first, headers=key)[1]["id"] == draining["id"]

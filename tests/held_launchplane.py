@@ -6,14 +6,13 @@ it has taken effect and before its caller has the reply. Holds are files, so the
 The calls that set a hold and let go of it are in docs/the-move.md.
 """
 
+import fcntl
 import inspect
 import json
 import os
 import re
 import signal
 import threading
-import time
-from collections.abc import Callable
 from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,69 +27,24 @@ from launchplane import api
 from launchplane.act import Lanes
 from launchplane.container_host import ContainerHost, RunOptions
 from launchplane.data_set import SET_UP_PATH, SET_UP_SCRIPT
-from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, tar_of
+from launchplane.docker_answers import CommandResult, tar_of
 from launchplane.host_logins import HostLogins
 from launchplane.proxy import PROXY_NAME, ROUTES_FOLDER, TraefikProxy
 from launchplane.record import PostgresRecord
+from tests.odoo_probe.holds import Holds as CallHolds
 
 HOLDS = Path(os.environ.get("LAUNCHPLANE_HOLDS", "/var/lib/launchplane/holds"))
 PORT = int(os.environ.get("LAUNCHPLANE_HOLDS_PORT", "8701"))
 POINT = re.compile(
     r"(before|after|lose|fail|refuse)\.(host|logins|proxy|record|lanes)\.[a-z_]+|proxy-delivery|interrupt-switch|first-start-(?:before|after|refuse|postgres|rules)"
 )
-M3_BIN = "/tmp/launchplane-m3-bin"  # noqa: S108 inside the test proxy
 PROXY_DELIVERY = "proxy-delivery"
 # Traefik reads every file of its routes folder or none: one it cannot read keeps it on the routes it has loaded.
 UNREADABLE_ROUTES_FILE = ROUTES_FOLDER / "held.toml"
-SECONDS_BETWEEN_LOOKS = 0.02
-stopped_at: set[str] = set()
+calls = CallHolds(HOLDS)
+held_once = calls.consume
 
 
-def is_held(point: str, arguments: str) -> bool:
-    try:
-        only = (HOLDS / point).read_text()
-    except OSError:
-        return False
-    return only in arguments
-
-
-def pause(point: str, arguments: str) -> None:
-    if not is_held(point, arguments):
-        return
-    stopped_at.add(point)
-    while is_held(point, arguments):
-        time.sleep(SECONDS_BETWEEN_LOOKS)
-    stopped_at.discard(point)
-
-
-def held_once(point: str, arguments: str) -> bool:
-    held = is_held(point, arguments)
-    if held:
-        (HOLDS / point).unlink(missing_ok=True)
-    return held
-
-
-# `before.` and `after.` stop a call for as long as they stand. `fail.` makes it the host that cannot be reached, and
-# `refuse.` the host that answers no, for as long as they stand and before anything is forwarded. `lose.` lets the call
-# take effect once and, where it succeeded, gives its caller the error of a lost reply in place of the reply.
-def held_around(point: str, call: Callable[..., Any]) -> Callable[..., Any]:
-    def held(*arguments: object, **named: object) -> object:
-        given = repr((arguments, named))
-        pause(f"before.{point}", given)
-        if is_held(f"fail.{point}", given):
-            raise ContainerHostError(f"{point} failed: the test harness holds the host as one that cannot be reached")
-        if is_held(f"refuse.{point}", given):
-            raise ContainerHostRefused(f"{point} was refused: the test harness holds the host as one that answers no")
-        reply = call(*arguments, **named)
-        if getattr(reply, "succeeded", True) and held_once(f"lose.{point}", given):
-            raise ContainerHostError(f"{point} failed: the test harness lost the reply after the call took effect")
-        pause(f"after.{point}", given)
-        return reply
-
-    return held
-
-
-# Every method of the part, also one it calls on itself, passes its two holds.
 class Held:
     held_as: ClassVar[str]
 
@@ -98,7 +52,7 @@ class Held:
         value = object.__getattribute__(self, name)
         if name.startswith("_") or not inspect.ismethod(value):
             return value
-        return held_around(f"{type(self).held_as}.{name}", value)
+        return calls.around(f"{type(self).held_as}.{name}", value)
 
 
 class HeldLogins(Held, HostLogins):
@@ -141,9 +95,7 @@ class HeldHost(Held, ContainerHost):
         database.put_archive(str(SET_UP_PATH.parent), archive)  # pyright: ignore[reportUnknownMemberType]
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
-        if held_once("interrupt-switch", repr(command)):
-            command = ["env", f"PATH={M3_BIN}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", *command]
-        return super().run_in(container, command)
+        return super().run_in(container, calls.stop_before_rename(command))
 
 
 class HeldProxy(Held, TraefikProxy):
@@ -175,7 +127,18 @@ def answer(to: BaseHTTPRequestHandler, status: HTTPStatus, body: object) -> None
 
 
 def what_is_held() -> dict[str, object]:
-    return {"held": sorted(each.name for each in HOLDS.iterdir()), "stopped_at": sorted(stopped_at)}
+    held: list[str] = []
+    stopped: list[str] = []
+    for path in sorted(HOLDS.iterdir()):
+        try:
+            with path.open() as handle:
+                held.append(path.name)
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            stopped.append(path.name)
+        except FileNotFoundError:
+            continue
+    return {"held": held, "stopped_at": stopped}
 
 
 def point_named(to: BaseHTTPRequestHandler) -> str | None:

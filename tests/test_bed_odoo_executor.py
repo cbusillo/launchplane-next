@@ -25,6 +25,7 @@ from tests.bed import (
     odoo_pid,
     on_control,
     on_scratch,
+    register_bed_website,
     request_loop,
     server_answering,
     wait_for,
@@ -112,11 +113,11 @@ def reached(point: str) -> None:
 
 
 @contextmanager
-def route_monitor() -> Generator[str]:
+def route_monitor(watch: str = "routes:y") -> Generator[str]:
     monitor = f"executor-renames-{uuid4().hex[:12]}"
     on_scratch(
         f"docker run -d --name {monitor} --network none -v launchplane-proxy-routes:/watch:ro busybox:1.37 "
-        "inotifyd - /watch/routes:y"
+        f"inotifyd - {shlex.quote(f'/watch/{watch}')}"
     )
     try:
         wait_for(
@@ -134,6 +135,7 @@ def renames(monitor: str, lane: str) -> int:
 
 @pytest.fixture(scope="module", autouse=True)
 def serving_lanes() -> Iterator[None]:
+    register_bed_website(PRODUCT)
     for lane in (LEFT, RIGHT):
         assert terminal(location(move(lane, A)))["stands"] == "done"
         assert server_answering(web(lane)) == SERVERS[A]

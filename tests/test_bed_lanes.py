@@ -17,6 +17,7 @@ from tests.bed import (
     move_lane,
     needs_test_bed,
     read_running,
+    register_bed_website,
     request_ended,
     request_loop,
     retire,
@@ -35,6 +36,11 @@ LANE = LANES[0]
 BUILD_A = "nginx:1.30.6-alpine"
 BUILD_B = "nginx:1.31.8-alpine"
 ANSWER_A = "nginx/1.30.6"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def website() -> None:
+    register_bed_website(PRODUCT)
 
 
 @pytest.fixture

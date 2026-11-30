@@ -12,11 +12,10 @@ from pydantic import BaseModel
 from launchplane.act import Lanes
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
+from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands, why_not_cancelled
 
 from .controllers import current, json_response
 from .requests import MoveRequest, records, with_history
@@ -69,6 +68,21 @@ class Moves(http.Controller):
         if body:
             return error_response("A copy takes no build or other input.", HTTPStatus.UNPROCESSABLE_CONTENT)
         return self._admit(Asked(product=product, lane=lane, work=Work.COPY))
+
+    @http.route("/lanes/<product>/<lane>/retire", **BEARER_POST)
+    def retire(self, product: str, lane: str, delete_data_set: object = None, **other: object) -> http.Response:
+        if other or (delete_data_set is not None and (not isinstance(delete_data_set, str) or not delete_data_set)):
+            return error_response("Retire takes an optional data set name.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        return self._admit(Asked(product=product, lane=lane, work=Work.RETIRE, delete_data_set=delete_data_set))
+
+    @http.route("/lanes/<product>/<lane>/maintenance/<action>", **BEARER_POST)
+    def maintenance(self, product: str, lane: str, action: str, **other: object) -> http.Response:
+        work = {"begin": Work.BEGIN_MAINTENANCE, "end": Work.END_MAINTENANCE}.get(action)
+        if work is None:
+            return error_response("The maintenance operation is unknown.", HTTPStatus.NOT_FOUND)
+        if other:
+            return error_response("Maintenance takes no arguments.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        return self._admit(Asked(product=product, lane=lane, work=work))
 
     @staticmethod
     def _admit(asked: Asked) -> http.Response:
@@ -140,10 +154,6 @@ class Moves(http.Controller):
                     raise RecordError(f"Could not confirm the status of request {number}.")
         except ContainerHostError, DockerException, ProxyError, RecordError, OSError:
             return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
-        if (
-            kept.cancel_refused
-            or kept.release_verdict == Verdict.COMMITTED
-            or kept.stands in (Stands.DONE, Stands.REPLACED, Stands.FAILED)
-        ):
-            return error_response(kept.cancel_refused or f"Request {number} ended as {kept.stands}.", HTTPStatus.CONFLICT)
+        if reason := why_not_cancelled(kept):
+            return error_response(reason, HTTPStatus.CONFLICT)
         return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)

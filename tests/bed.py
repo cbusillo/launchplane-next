@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import shlex
+import socket
 import subprocess
 import threading
 import time
@@ -11,8 +12,9 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cache
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -123,6 +125,11 @@ env.cr.commit()
     on_control(f"{odoo_compose()} exec -T odoo sh -ec {shlex.quote(shell)}", given=code)
 
 
+def register_bed_website(product: str) -> None:
+    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        describe_bed_product(product, {})
+
+
 def launchplane_answers() -> bool:
     path = "/requests" if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER") else "/"
     try:
@@ -132,11 +139,20 @@ def launchplane_answers() -> bool:
         return False
 
 
-def odoo_pid(service: str) -> int:
+def odoo_pid(service: Literal["odoo", "worker"]) -> int:
     name = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER" if service == "odoo" else "LAUNCHPLANE_WORKER_CONTAINER")
     if name:
         return int(on_control(f'docker inspect --format "{{{{.State.Pid}}}}" {shlex.quote(name)}').strip())
-    return int(on_control(f'{odoo_compose()} ps -aq {service} | xargs docker inspect --format "{{{{.State.Pid}}}}"').strip())
+    if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        return int(on_control(f'{odoo_compose()} ps -aq {service} | xargs docker inspect --format "{{{{.State.Pid}}}}"').strip())
+    web = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
+    project = shlex.quote('{{index .Config.Labels "com.docker.compose.project"}}')
+    [pid] = on_control(
+        f"project=$(docker inspect --format {project} {web}) && "
+        f'docker ps -aq --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service={service} '
+        "--filter label=com.docker.compose.oneoff=False | xargs -r docker inspect --format '{{.State.Pid}}'"
+    ).split()
+    return int(pid)
 
 
 def crash_odoo_service(service: Literal["odoo", "worker"]) -> None:
@@ -242,9 +258,22 @@ def read_running() -> dict[str, Any]:
     return body
 
 
+@cache
+def visitor_address() -> tuple[str, int]:
+    visitor = os.getenv("LAUNCHPLANE_VISITOR_URL")
+    if visitor:
+        url = urlsplit(visitor)
+        return socket.gethostbyname(url.hostname or SCRATCH_ADDRESS), url.port or 80
+    return socket.gethostbyname(SCRATCH_ADDRESS), SCRATCH_PORT
+
+
+def scratch_connection(timeout: float = 5) -> http.client.HTTPConnection:
+    return http.client.HTTPConnection(*visitor_address(), timeout=timeout)
+
+
 # The Server header of a whole answer of success to one visit of the web address.
 def server_answering(web_address: str) -> str:
-    connection = http.client.HTTPConnection(SCRATCH_ADDRESS, SCRATCH_PORT, timeout=5)
+    connection = scratch_connection()
     try:
         connection.request("GET", "/", headers={"Host": web_address})
         response = connection.getresponse()
@@ -302,8 +331,36 @@ HOLDS_URL = os.environ.get("LAUNCHPLANE_HOLDS_URL", holds_url_beside(LAUNCHPLANE
 HELD_UNIT = "/opt/launchplane/tests/launchplane-held.service"
 
 
+def odoo_holds(method: str, requested: str) -> dict[str, list[str]]:
+    from launchplane.proxy import PROXY_NAME, ROUTES_FOLDER
+
+    folder = shlex.quote(f"{odoo_directory()}/holds/lifecycle")
+    point = urlsplit(requested)
+    name = point.path
+    assert not name or all(part.isidentifier() for part in name.replace("-", ".").split("."))
+    marker = f"{folder}/{shlex.quote(name)}"
+    delivery = ROUTES_FOLDER / "lifecycle-held.toml"
+    if method == "PUT":
+        match = parse_qs(point.query).get("only", [""])[0]
+        on_control(f"cat > {marker}", given=match)
+        if name == "proxy-delivery":
+            on_scratch(f"""docker exec {PROXY_NAME} sh -c "printf '[' > {delivery}" """)
+    if method == "DELETE":
+        if name in ("", "proxy-delivery") and on_control(f"test ! -f {folder}/proxy-delivery || echo held"):
+            on_scratch(f"docker exec {PROXY_NAME} rm -f {delivery}")
+        on_control(f"rm -f {marker}" if name else f"rm -f {folder}/*")
+    state = on_control(
+        f'for path in {folder}/*; do test -f "$path" || continue; '
+        'if flock -n -x "$path" true; then echo held; else echo stopped; fi; basename "$path"; done'
+    ).splitlines()
+    pairs = list(zip(state[::2], state[1::2], strict=True))
+    return {"held": [name for _, name in pairs], "stopped_at": [name for status, name in pairs if status == "stopped"]}
+
+
 # The holds of tests/held_launchplane.py, which runs Launchplane on the control container with its calls able to be held.
 def holds(method: str = "GET", point: str = "") -> dict[str, list[str]]:
+    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        return odoo_holds(method, point)
     request = urllib.request.Request(f"{HOLDS_URL}/holds{'/' if point else ''}{point}", method=method)  # noqa: S310
     with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
         return json.loads(response.read())
@@ -333,6 +390,9 @@ def holds_answer() -> bool:
 
 # As `kill -9`: no handler runs, and systemd starts Launchplane again.
 def kill_held_launchplane() -> None:
+    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        crash_odoo_service("worker")
+        return
     with suppress(OSError):
         urllib.request.urlopen(urllib.request.Request(f"{HOLDS_URL}/kill", method="POST"), timeout=10)  # noqa: S310
     wait_for(holds_answer, seconds=30)
@@ -350,6 +410,16 @@ def plain_launchplane_answers() -> bool:
 # plain service answers and the held one is gone.
 @contextmanager
 def launchplane_held() -> Generator[None]:
+    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+        if not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"):
+            pytest.skip("needs the Odoo executor interruption probe")
+        on_control(f"{odoo_compose()} exec -T worker mkdir -p /run/launchplane-proof/lifecycle")
+        try:
+            let_go()
+            yield
+        finally:
+            let_go()
+        return
     on_control(
         f"install -m 644 {HELD_UNIT} /etc/systemd/system/ && systemctl daemon-reload && "
         "systemctl stop launchplane && systemctl start launchplane-held"

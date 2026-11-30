@@ -1,4 +1,3 @@
-import http.client
 import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
@@ -6,7 +5,18 @@ from typing import Any
 
 import pytest
 
-from tests.bed import SCRATCH_ADDRESS, ask, ask_and_wait, kill_once, move_lane, needs_test_bed, on_scratch, retire, wait_for
+from tests.bed import (
+    ask,
+    ask_and_wait,
+    kill_once,
+    move_lane,
+    needs_test_bed,
+    on_scratch,
+    register_bed_website,
+    retire,
+    scratch_connection,
+    wait_for,
+)
 from tests.test_bed_data_set import (
     BUILD_A,
     BUILD_B,
@@ -46,7 +56,7 @@ def end(product: str = PRODUCT, lane: str = LANE) -> tuple[int, dict[str, Any]]:
 
 
 def visit(web_address: str, method: str, path: str, body: str | None = None) -> tuple[int, str | None, str | None]:
-    connection = http.client.HTTPConnection(SCRATCH_ADDRESS, 80, timeout=5)
+    connection = scratch_connection()
     try:
         connection.request(method, path, body=body, headers={"Host": web_address})
         response = connection.getresponse()
@@ -95,7 +105,13 @@ def verdict_of(product: str, lane: str) -> dict[str, Any]:
 
 def restart_docker_on_scratch() -> None:
     on_scratch("systemctl restart docker")
-    wait_for(lambda: ask("/running", timeout=10)[0] == 200, seconds=60)
+
+    def inventory_available() -> bool:
+        with suppress(OSError):
+            return ask("/running", timeout=10)[0] == 200
+        return False
+
+    wait_for(inventory_available, seconds=60)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -103,6 +119,7 @@ def pretend_product() -> Iterator[None]:
     build_pretend_product(BUILD_A, "a")
     build_pretend_product(BUILD_B, "b")
     place_description(PRODUCT, DESCRIPTION)
+    register_bed_website(SITE)
     yield
     retire_lane_and_its_data(LANE)
 

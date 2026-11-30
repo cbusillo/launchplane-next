@@ -1,8 +1,9 @@
 import os
+import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
+from functools import partial, wraps
 from importlib import import_module
 from typing import Any
 
@@ -12,8 +13,9 @@ from launchplane.instance import BACK_SOON
 from launchplane.record import Asked
 from launchplane.steps import Action, EditRoute
 
-from .holds import consume, pause
+from .holds import HOLDS, Holds, consume, pause
 
+lifecycle = Holds(HOLDS / "lifecycle")
 admitting = ContextVar("admitting", default="")
 working = ContextVar("working", default="")
 delayed = ContextVar("delayed", default=False)
@@ -67,7 +69,7 @@ def delay_delivery(run: Callable[..., Any]) -> Callable[..., Any]:
                 '"$@"; status=$?; touch /tmp/launchplane-proof-returned; exit "$status"'
             )
             command = ["sh", "-c", hold, "proof", *command]
-        return run(host, container, command)
+        return run(host, container, lifecycle.stop_before_rename(command))
 
     return deliver
 
@@ -146,3 +148,30 @@ def install() -> None:
         from . import self_release
 
         self_release.install()
+    watch_method(lanes, "abandon", "lanes.abandon")
+    watch_method(store, "cancel", "record.cancel")
+    if "lane_worker" in sys.argv:
+        logins = import_module("launchplane.host_logins").HostLogins
+        for owner, prefix, methods in (
+            (store, "record", "turn take_up end about_to"),
+            (proxy, "proxy", "switch read_folder check_instance edit request_instance await_route"),
+            (logins, "logins", "make"),
+            (
+                host,
+                "host",
+                "create start_instance start_background_service await_background_service retire_instance "
+                "create_data_set_network create_data_set_volume create_database remove_unheld_logins run_in read",
+            ),
+        ):
+            for name in methods.split():
+                watch_method(owner, name, f"{prefix}.{name}")
+
+
+def watch_method(owner: type, name: str, point: str) -> None:
+    method = getattr(owner, name)
+
+    @wraps(method)
+    def held(instance: object, *args: object, **kwargs: object) -> object:
+        return lifecycle.around(point, partial(method, instance))(*args, **kwargs)
+
+    setattr(owner, name, held)

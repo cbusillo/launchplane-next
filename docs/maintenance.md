@@ -7,9 +7,9 @@ curl -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/maintenance/be
 curl -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/maintenance/end
 ```
 
-Neither takes a body. Each is kept as a [request](requests.md) and answered `202` at once; with `?wait=<seconds>` it answers as below when it ends. Each reads the host and the proxy again before every step, so one interrupted at any point is finished when its request is taken up again, or by making the same call again.
+Neither takes a body. Each is kept as a [request](requests.md) and answered `202` at once. On the Odoo API, poll its Location for the result below. The status codes below describe the prototype’s synchronous `?wait=<seconds>` response. An Odoo poll returns the request with its `stands`, `answer` and `error` fields. Each reads the host and the proxy again before every step, so one interrupted at any point is finished when its request is taken up again, or by making the same call again.
 
-Neither call ends over a host it could not read. When a read fails, or a change is sent and its reply is lost, the request stays `working`, keeps its lane, says why in `error`, and is [taken up again](requests.md#the-workers) from what the host shows. So a lane is not left showing the back soon page with a part still running by a host that stopped answering. A call with `?wait=` answers `202` with the request when that time runs out.
+Neither call ends over a host it could not read. When a read fails, or a change is sent and its reply is lost, the request stays `working`, keeps its lane, says why in `error`, and is [taken up again](requests.md#the-workers) from what the host shows. So a lane is not left showing the back soon page with a part still running by a host that stopped answering. The Odoo API keeps the Location available across an executor restart.
 
 ## The mark
 

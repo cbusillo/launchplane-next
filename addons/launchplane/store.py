@@ -10,6 +10,7 @@ from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.sql_db import connection_info_for  # pyright: ignore[reportUnknownVariableType]
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
+from pydantic import ValidationError
 
 from launchplane.control_release import DIGEST, is_control
 from launchplane.instance import Verdict
@@ -43,6 +44,13 @@ def lock_requests(rows: models.BaseModel) -> None:
     rows.invalidate_recordset()
 
 
+def product_description(row: ProductRecord) -> Product:
+    try:
+        return Product.model_validate(row["description"] or {})
+    except ValidationError as error:
+        raise ProductError(f"Correct the invalid description of {row.name} in its Launchplane product record.") from error
+
+
 class RequestStore:
     def __init__(self, registry: Registry, gate: Gate) -> None:
         self.registry = registry
@@ -62,7 +70,7 @@ class RequestStore:
             row = records(env, ProductRecord).search([("name", "=", name)], limit=1)
             if not row:
                 raise ProductError("The product has no description in Launchplane.")
-            return Product.model_validate(row["description"] or {})
+            return product_description(row)
 
     def admit(self, asked: Asked, by: str, key: str) -> Request:
         self.gate.refuse(*said(asked), by)
@@ -79,13 +87,14 @@ class RequestStore:
             product = records(env, ProductRecord).search([("name", "=", asked.product)], limit=1)
             if not product:
                 raise ProductError("The product has no description in Launchplane.")
-            description = Product.model_validate(product["description"] or {})
-            if asked.work is Work.MOVE:
-                if is_control(asked.product, asked.lane):
-                    if not os.getenv("LAUNCHPLANE_CONTROL_BUILD") or not DIGEST.fullmatch(asked.build or ""):
-                        raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
-                elif description.odoo or isinstance(description.named_build(asked.product, asked.build), Stop):
-                    raise ProductError("This website move requires a website that takes a literal build.")
+            description = product_description(product)
+            if is_control(asked.product, asked.lane) and asked.work is not Work.COPY:
+                if not os.getenv("LAUNCHPLANE_CONTROL_BUILD") or not DIGEST.fullmatch(asked.build or ""):
+                    raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
+            elif asked.work == Work.MOVE and (
+                description.odoo or isinstance(description.named_build(asked.product, asked.build), Stop)
+            ):
+                raise ProductError("This website move requires a website that takes a literal build.")
             env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{asked.product}/{asked.lane}"])  # pyright: ignore[reportUnknownMemberType]
             model = records(env, MoveRequest)
             lane = [("product", "=", asked.product), ("lane", "=", asked.lane)]
@@ -97,9 +106,8 @@ class RequestStore:
             if not matching:
                 waiting = active.filtered(lambda r: r.stands == "waiting")
                 waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
-                matching = model.create(
-                    {"product": asked.product, "lane": asked.lane, "work": asked.work.value, "build": asked.build, "asked_by": by}
-                )
+                waiting.flush_recordset(["stands"])
+                matching = model.create(asked.model_dump(mode="json", exclude={"run"}) | {"asked_by": by})
                 waiting.replaced_by_id = matching
             keys.create({"digest": digest, "request_id": matching.id})
             return as_request(matching)
@@ -209,7 +217,7 @@ class RequestStore:
     ) -> bool:
         with self.open_attempt(attempt) as row:
             request: MoveRequest = row["request_id"]
-            if request.work == "moving" and request.cancel_asked_at and decided not in (Verdict.COMMITTED, Verdict.ABANDONED):
+            if request.work == Work.MOVE and request.cancel_asked_at and decided not in (Verdict.COMMITTED, Verdict.ABANDONED):
                 return False
             now = datetime.now(UTC).replace(tzinfo=None)
             row.write({"ended": stands.value, "ended_at": now})
@@ -219,7 +227,7 @@ class RequestStore:
                     "answer": self.gate.clean(answer),
                     "error": self.gate.clean(error),
                     "ended_at": now,
-                    "release_verdict": decided.value if decided else None,
+                    "release_verdict": decided.value if request.work == Work.MOVE and decided else None,
                 }
             )
             return True

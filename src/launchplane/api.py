@@ -37,9 +37,9 @@ from launchplane.record import (
     Stands,
     Unconfirmed,
     database,
-    how_cancel_won,
     how_cancelled,
     how_replaced,
+    why_not_cancelled,
 )
 from launchplane.record import Request as KeptRequest
 from launchplane.running import HostUnreadable, RunningAnswer, running_answer
@@ -348,18 +348,6 @@ class Calls:
 # The answer to a cancel is known once it has ended the request, or once it is known that it will not.
 def is_cancel_settled(kept: Kept) -> bool:
     return kept.stands is Stands.CANCELLED or why_not_cancelled(kept) is not None
-
-
-# One sentence for a request no cancel will end, or None while one has ended it or still may.
-def why_not_cancelled(kept: Kept) -> str | None:
-    ended = f"Request {kept.id} ended as {kept.stands}"
-    if kept.cancel_refused is not None:
-        return f"{kept.cancel_refused} {ended}." if kept.stands in ENDED else kept.cancel_refused
-    if (won := how_cancel_won(kept)) is not None:
-        return f"{won} {ended}."
-    if kept.stands in (Stands.DONE, Stands.FAILED, Stands.REPLACED):
-        return f"{ended}, so it was not cancelled. Nothing was changed by this call."
-    return None
 
 
 WAIT = Query(ge=0, le=MOST_SECONDS_WAITED, description="Seconds to wait for the request to end before answering 202.")
