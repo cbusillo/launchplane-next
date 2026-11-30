@@ -4,22 +4,25 @@ Launchplane is the control layer that puts a product's builds onto its sites, ke
 
 A product can be maintained without anyone touching Launchplane. That is the test of every change here.
 
-To start, people see two pages: the Client's accept page and one status page. The full interface comes after the product works.
+Clients file and discuss issues, see their products, and accept their releases. The full interface comes after the product works.
 
-## Watch Launchplane in Odoo on bed 1
+## Watch Launchplane in Odoo
 
 The isolated lane-lifecycle watch on bed 1 uses control loopback port 8733. From the Studio, run `bash /Volumes/Developer-Artifacts/task-evidence/direction/builder-watch/step-33-correction-proof/watch.sh`. The skeleton deployment uses port 8701 below.
 
-Open [the host inventory](http://launchplane.shiny:8701/running). Read [the request collection](http://launchplane.shiny:8701/requests) with a scoped administrator bearer. A browser session without a bearer receives HTTP 401 and a sign-in message. Both calls answer from the installed Community 20 addon. Request history and release judgments require a readable request record. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
-
-From this checkout, run the watch below. It starts a marked container, stops and restarts it, adds a second lane and removes the fixtures. Its outage test interrupts only the Odoo container’s connection to scratch. The interruption ends when the watch exits, including if it is killed. The second module checks the request collection and the authorization and error responses for raw JSON cancellation.
+From a fresh shell in this checkout, run the watch on bed 2. It uses the bed helpers, obtains a short-lived Odoo bearer with the `launchplane` scope, and revokes it on exit. The `launchplane-people` Compose project runs on control 2 against scratch 2.
 
 ```sh
-bed=/Volumes/Developer-Artifacts/task-evidence/direction/builder-watch/sbin
-LAUNCHPLANE_CONTROL_SHELL="$bed/lp-control-1" LAUNCHPLANE_SCRATCH_SHELL="$bed/lp-scratch-1" \
-  LAUNCHPLANE_CONTROL_CONTAINER=launchplane-odoo-odoo-1 LAUNCHPLANE_URL=http://launchplane.shiny:8701 \
-  LAUNCHPLANE_ODOO_URL=http://launchplane.shiny:8701 uv run pytest -v --durations=2 tests/test_bed_what_is_running.py tests/test_odoo_running.py
+PATH="/Volumes/Developer-Artifacts/task-evidence/direction/builder-watch/sbin:$PATH" uv run python -m tests.watch --bed 2 --project launchplane-people
 ```
+
+The watch checks signed-in and anonymous reads, raw JSON cancellation, database and scratch outages, Client isolation through status and direct RPC, and a machine’s testing move and production refusal. It stops and removes the web part of its routed website, checks the broken route in Lanes, and restores the website. It also replaces a synthetic registration while its original resources remain on scratch. The watch removes the temporary people and marked fixtures. Its registered `people-watch-site` website remains available for a repeat.
+
+For a bed using the default `launchplane-odoo` Compose project, omit `--project`.
+
+## Odoo on bed 1
+
+Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
 
 The addon lives in `addons/launchplane`, the project addons path in the house image. Bed 1 starts it independently with `launchplane-odoo.service`. On control, `systemctl restart launchplane-odoo` restarts Odoo and its dedicated PostgreSQL. The serving configuration is in `/opt/launchplane-odoo/deploy/odoo`. The Compose project keeps database `launchplane_odoo` and the Odoo filestore in separate named volumes. Its `private/` files supply the database passwords and its `tls/` directory supplies the scratch client certificate and key. The factory administrator’s password login is disabled. To apply the bed’s sign-in settings, run `./configure-sign-in` there. It reads `sign-in.json` with `web_base_url` and an `authentik` object containing `base_url`, `client_id`, `admin_group`, and `group_claim`. Chris signs in at [Launchplane on bed 1](http://launchplane.shiny:8701/odoo/launchplane-instances).
 
@@ -27,7 +30,7 @@ The addon lives in `addons/launchplane`, the project addons path in the house im
 
 The Odoo web process admits a move for a registered product. A separate worker from the same image reads the committed request and switches the lane through the host gate. Use a bed administrator’s Odoo bearer with the `launchplane` scope for `GET /requests`, `POST /lanes/<product>/<lane>/move`, `GET /requests/<id>` and `POST /requests/<id>/cancel`. Send `{"build":"<image>"}` for a website without a publisher, or `{"run":<number>}` for a published website or Odoo product. The run must verify against the publisher in the product’s Odoo record. Under the same lane URL, POST an empty object to `copy`, `maintenance/begin`, `maintenance/end`, or `retire`. Retirement keeps the data unless the body names one `delete_data_set`. Admission returns 202. Poll its Location for the result. The Odoo deployment starts two HTTP workers per available core plus one, separately from the move worker. Replay an `Idempotency-Key` to read the same request. Production release requires its gated path. [Publisher setup and first start](docs/odoo.md#publisher-credentials-for-the-addon)
 
-If control PostgreSQL stops, `/running` can still read the bed’s scratch host. It shows the record warning and leaves the lane’s work unknown. If PostgreSQL hangs during Odoo dispatch, Launchplane is down. The service has no outside inventory reader.
+Launchplane requires a signed-in, authorized caller to read its data. When control PostgreSQL is stopped, `/running` and `/requests` return 503. If PostgreSQL hangs during Odoo dispatch, Launchplane is down.
 
 ## Release the control site on bed 3
 

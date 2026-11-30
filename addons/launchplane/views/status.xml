@@ -1,0 +1,87 @@
+<odoo>
+    <record id="lane_status_list" model="ir.ui.view">
+        <field name="name">launchplane.lane.status.list</field>
+        <field name="model">launchplane.lane</field>
+        <field name="inherit_id" ref="view_lane"/>
+        <field name="arch" type="xml">
+            <field name="lane" position="after">
+                <field name="serving_build" string="Serving build"/>
+                <field name="condition"/>
+                <field name="work"/>
+                <field name="last_move_status" string="Last move result"/>
+            </field>
+        </field>
+    </record>
+    <record id="lane_status_form" model="ir.ui.view">
+        <field name="name">launchplane.lane.status.form</field>
+        <field name="model">launchplane.lane</field>
+        <field name="arch" type="xml">
+            <form create="0" edit="0" delete="0"><sheet>
+                <group>
+                    <field name="product"/><field name="lane"/><field name="serving_build"/>
+                    <field name="condition"/><field name="work"/><field name="last_move_id" string="Last move result" invisible="not last_move_id"/>
+                </group>
+                <group invisible="not problems"><field name="problems"/></group>
+            </sheet></form>
+        </field>
+    </record>
+    <record id="action_lanes" model="ir.actions.act_window">
+        <field name="view_mode">list,form</field>
+    </record>
+    <record id="instance_status_list" model="ir.ui.view">
+        <field name="name">launchplane.instance.status.list</field>
+        <field name="model">launchplane.instance</field>
+        <field name="inherit_id" ref="view_instance"/>
+        <field name="arch" type="xml">
+            <field name="container" position="before">
+                <field name="product"/><field name="lane"/>
+            </field>
+        </field>
+    </record>
+    <record id="data_set_status_list" model="ir.ui.view">
+        <field name="name">launchplane.data.set.status.list</field>
+        <field name="model">launchplane.data.set</field>
+        <field name="arch" type="xml">
+            <list create="0" edit="0" delete="0">
+                <field name="product"/><field name="lane"/><field name="data_set"/>
+            </list>
+        </field>
+    </record>
+    <record id="request_list" model="ir.ui.view">
+        <field name="name">launchplane.request.list</field>
+        <field name="model">launchplane.request</field>
+        <field name="arch" type="xml">
+            <list create="0" edit="0" delete="0" default_order="id desc">
+                <field name="product"/><field name="lane"/><field name="work"/><field name="build"/>
+                <field name="stands" string="Status"/>
+                <field name="asked_by" string="Requested by"/><field name="create_date" string="Requested at"/>
+            </list>
+        </field>
+    </record>
+    <record id="request_form" model="ir.ui.view">
+        <field name="name">launchplane.request.form</field>
+        <field name="model">launchplane.request</field>
+        <field name="arch" type="xml">
+            <form create="0" edit="0" delete="0">
+                <header>
+                    <button name="action_file_issue" string="File an issue" type="object" invisible="not product_id"
+                            groups="launchplane.group_client"/>
+                    <button name="action_issues" string="Related issues" type="object" invisible="not product_id"/>
+                </header>
+                <sheet><field name="product_id" invisible="1"/>
+                <group><field name="product"/><field name="lane"/><field name="work"/><field name="build"/>
+                    <field name="stands" string="Status"/><field name="asked_by" string="Requested by"/>
+                    <field name="create_date" string="Requested at"/><field name="ended_at" string="Ended at"/>
+                </group>
+                <group invisible="not error"><field name="error"/></group>
+                <field name="attempt_ids" readonly="1"><list create="0" edit="0" delete="0">
+                    <field name="create_date" string="Started"/><field name="ended_at" string="Ended at"/><field name="ended" string="Result"/>
+                </list></field>
+            </sheet></form>
+        </field>
+    </record>
+    <record id="action_requests" model="ir.actions.act_window">
+        <field name="name">Requests</field><field name="res_model">launchplane.request</field>
+        <field name="view_mode">list,form</field><field name="path">launchplane-requests</field>
+    </record>
+</odoo>

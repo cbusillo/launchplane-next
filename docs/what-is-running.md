@@ -1,8 +1,14 @@
 # What is running
 
-`GET /running` answers what is on the container host, where the proxy sends each web address, and what Launchplane makes of each lane, read at the moment of asking. Nothing is stored between calls. `GET /` is the same answer drawn for a person.
+`GET /running` answers what is on the container host, where the proxy sends each web address, and what Launchplane makes of each lane, read at the moment of asking. Nothing is stored between calls. The prototype draws the same answer at `GET /`.
 
 Every call reads the host the same way and judges a lane the same way, so the status call, the page and a call that would act on a lane say the same of it: see [one reading](#one-reading) and [the judgement on a lane](data-sets.md#the-judgement-on-a-lane).
+
+## Status in Odoo
+
+Sign in to Odoo and open the Lanes list at `/odoo/launchplane-lanes`. Refresh to read the host again. A Client sees host resources whose generation belongs to a request for one of their product records. For an older unmarked volume, the stamped network and successful creation records must identify the same registration, data set and volume, and Docker’s creation time must agree. Reassigning that record transfers visibility. Registering its former name creates a separate identity. Staff see all lanes, including marks that have yet to be registered. A canonical address that is still routed keeps its lane visible even after the web container is gone. Serving build is filled only when the product’s configured health path answers successfully through that address and its target is the confirmed running web instance of the lane. For a protected root, the route must identify the instance, its 401 or 403 must agree with the candidate, and the routed health response must match the candidate’s. A responding route with an unconfirmed build leaves Serving build empty. If the registration has been deleted, staff can still see a serving build when its original request identifies the successful check for that exact container and the route still passes it. The list also shows condition, current work and the last move result. A good serving build can appear beside a failed move. Open a lane for its problems. Instances and Data Sets show the host resources of the visible products.
+
+For the JSON inventory at `GET /running`, use a signed-in browser or an authorized Odoo bearer with the `launchplane` scope. The README watch issues its own temporary scoped bearer. An anonymous read returns 401. When the control database is stopped, Odoo returns 503 and an error. A scratch timeout also returns 503.
 
 ## Labels
 

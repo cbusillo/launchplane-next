@@ -6,3 +6,4 @@ access_request_admin,Request reader,launchplane.request,base.group_system,r
 access_attempt_admin,Attempt reader,launchplane.attempt,base.group_system,r
 access_event_admin,Event reader,launchplane.event,base.group_system,r
 access_product_admin,Product administrator,launchplane.product,base.group_system,crud
+access_product_staff,Read products,launchplane.product,launchplane.group_staff,r

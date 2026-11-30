@@ -38,9 +38,13 @@
         <field name="view_mode">list</field>
         <field name="path">launchplane-data-sets</field>
     </record>
-    <menuitem id="menu_launchplane" name="Launchplane" groups="base.group_system">
-        <menuitem id="menu_lanes" action="action_lanes" sequence="10"/>
-        <menuitem id="menu_instances" action="action_instances" sequence="20"/>
-        <menuitem id="menu_data_sets" action="action_data_sets" sequence="30"/>
+    <menuitem id="menu_launchplane" name="Launchplane" groups="-base.group_system" web_icon="launchplane,static/description/icon.png">
+        <menuitem id="menu_lanes" groups="base.group_system" action="action_lanes" sequence="10"/>
+        <menuitem id="menu_instances" groups="base.group_system" action="action_instances" sequence="20"/>
+        <menuitem id="menu_data_sets" groups="base.group_system" action="action_data_sets" sequence="30"/>
     </menuitem>
+    <function model="res.company" name="write">
+        <value model="res.company" eval="obj(ref('base.main_company')).filtered_domain([('uses_default_logo', '=', True), ('name', '=', 'My Company')]).ids"/>
+        <value model="ir.ui.menu" eval="{'name': 'Shiny Computers', 'logo': obj(ref('menu_launchplane')).web_icon_data}"/>
+    </function>
 </odoo>

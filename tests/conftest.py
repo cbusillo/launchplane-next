@@ -14,6 +14,13 @@ from tests.given_secrets import GivenSecrets
 from tests.pretend_record import PretendRecord
 from tests.website_builds import prepare_websites
 
+collect_ignore: list[str] = []
+if not os.getenv("LAUNCHPLANE_PEOPLE_PROOF"):
+    collect_ignore.append("test_bed_people.py")
+if not os.getenv("LAUNCHPLANE_ODOO_URL"):
+    collect_ignore.append("test_odoo_running.py")
+
+
 TEST_DATABASE = os.environ.get("LAUNCHPLANE_TEST_DATABASE", "")
 ALEMBIC = Path(__file__).parent.parent / "alembic.ini"
 

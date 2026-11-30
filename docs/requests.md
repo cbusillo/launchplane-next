@@ -4,6 +4,8 @@ On the Odoo addon, the request collection requires a scoped bearer. Without one,
 
 A call that changes a lane is written down as a request, answered at once, and carried through by a worker inside Launchplane. Each lane has its own turn, so different lanes are worked at the same time, and a request can be cancelled. The five calls are the [move](the-move.md), [retire](retiring-a-lane.md), beginning and ending [maintenance](maintenance.md), and [the copy of a lane's data](copying.md). What each does to a lane is in its own document and is unchanged.
 
+In the Odoo addon, `GET /requests` and `GET /requests/<id>` require a signed-in browser or an authorized Odoo bearer. The Odoo list at `/odoo/launchplane-requests` opens each request and its attempt history. From a request a Client can file an issue with its lane and release already filled in. **Related issues** opens its existing discussions. A Client’s records follow the named Client on the product. A request outside the caller's products receives the same 404 as an absent request. A machine uses its own Odoo user in **Launchplane Agent** and a bearer with the `launchplane` scope. It can submit a non-production move and poll the returned Location. Its account type excludes the human Client and administrator groups.
+
 ```
 curl -i -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/move \
   -H 'Content-Type: application/json' -d '{"build": "<image>"}'
@@ -207,7 +209,7 @@ A value is judged as an answer is: on the value itself, whatever characters the 
 - While the last request taken up for a lane is a move that answered `check failed`, the card reads `move failed` where it would read `unfinished` or `left unfinished` for a lane no instance serves, and says that asking for that build again fails the same way until what the check found is put right. Nothing of that move was left part way: its instance is gone and nothing was switched. A request that waits for the lane does not change this until it is taken up. Anything else found on the lane, a stopped proxy among them, reads as `left unfinished` as it would without that move. Once the request has left the page, 10 minutes after it ended, the same lane reads as `left unfinished` again.
 - A request for a lane with nothing on the host yet has a card of its own.
 - A lane is `work under way` while a request for it stands as working in the record. `work` and `a_move_is_at_work` in `/running` come from there too.
-- With Odoo’s PostgreSQL stopped, the inventory route reads the bed host and shows the record warning. Its `record_error` explains the outage, and each lane’s `a_move_is_at_work` is unknown. If PostgreSQL hangs during Odoo dispatch, Launchplane is down. An unanswered request supplies no current status.
+- With Odoo’s PostgreSQL stopped, status and request reads return 503 because Launchplane cannot verify access. If PostgreSQL hangs during Odoo dispatch, Launchplane is down. An unanswered request supplies no current status.
 
 ## The database
 

@@ -2,7 +2,6 @@ import re
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from http import HTTPStatus
-from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -11,6 +10,7 @@ from pydantic import BaseModel
 
 from launchplane.act import Lanes
 from launchplane.container_host import ContainerHost
+from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.judge import Work
@@ -18,18 +18,12 @@ from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands, why_not_cancelled
 
-from .controllers import current, json_response
+from .controllers import bearer_get, bearer_post, current, json_response
+from .people import can_operate
 from .requests import MoveRequest, records, with_history
 from .self_move import BedLanes
 from .store import RequestStore
 
-if TYPE_CHECKING:
-    from odoo.http.routing_map import RoutingOpts
-
-BEARER_POST = cast("RoutingOpts", {"type": "json2", "auth": "bearer", "methods": ["POST"], "bearer_scope": "launchplane"})
-BEARER_GET = cast(
-    "RoutingOpts", {"type": "http", "auth": "bearer", "methods": ["GET"], "bearer_scope": "launchplane", "readonly": True}
-)
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 
 
@@ -44,7 +38,7 @@ def execution() -> Generator[tuple[RequestStore, Lanes]]:
     host = ContainerHost.from_environment()
     with closing(host.client):
         store = RequestStore(registry, Gate(host))
-        yield store, BedLanes(host, TraefikProxy(host), store.product)
+        yield store, BedLanes(host, TraefikProxy(host), read_move_product=store.product_for_move)
 
 
 def answer(body: BaseModel, status: HTTPStatus) -> http.Response:
@@ -58,7 +52,7 @@ def located(body: BaseModel, number: int, status: HTTPStatus = HTTPStatus.ACCEPT
 
 
 class Moves(http.Controller):
-    @http.route("/lanes/<product>/<lane>/move", **BEARER_POST)
+    @bearer_post("/lanes/<product>/<lane>/move")
     def move(self, product: str, lane: str, build: str | None = None, run: int | None = None, **other: object) -> http.Response:
         literal = isinstance(build, str) and bool(build) and run is None
         published = type(run) is int and run > 0 and build is None
@@ -66,19 +60,19 @@ class Moves(http.Controller):
             return error_response("Supply one build or one positive publishing run number.", HTTPStatus.UNPROCESSABLE_CONTENT)
         return self._admit(Asked(product=product, lane=lane, work=Work.MOVE, build=build, run=run))
 
-    @http.route("/lanes/<product>/<lane>/copy", **BEARER_POST)
+    @bearer_post("/lanes/<product>/<lane>/copy")
     def copy(self, product: str, lane: str, **body: object) -> http.Response:
         if body:
             return error_response("A copy takes no build or other input.", HTTPStatus.UNPROCESSABLE_CONTENT)
         return self._admit(Asked(product=product, lane=lane, work=Work.COPY))
 
-    @http.route("/lanes/<product>/<lane>/retire", **BEARER_POST)
+    @bearer_post("/lanes/<product>/<lane>/retire")
     def retire(self, product: str, lane: str, delete_data_set: object = None, **other: object) -> http.Response:
         if other or (delete_data_set is not None and (not isinstance(delete_data_set, str) or not delete_data_set)):
             return error_response("Retire takes an optional data set name.", HTTPStatus.UNPROCESSABLE_CONTENT)
         return self._admit(Asked(product=product, lane=lane, work=Work.RETIRE, delete_data_set=delete_data_set))
 
-    @http.route("/lanes/<product>/<lane>/maintenance/<action>", **BEARER_POST)
+    @bearer_post("/lanes/<product>/<lane>/maintenance/<action>")
     def maintenance(self, product: str, lane: str, action: str, **other: object) -> http.Response:
         work = {"begin": Work.BEGIN_MAINTENANCE, "end": Work.END_MAINTENANCE}.get(action)
         if work is None:
@@ -89,8 +83,12 @@ class Moves(http.Controller):
 
     @staticmethod
     def _admit(asked: Asked) -> http.Response:
-        if not current.env.is_admin():
-            return error_response("Only the administrator can operate a bed lane.", HTTPStatus.FORBIDDEN)
+        if not can_operate(current.env):
+            return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
+        if not current.env.is_admin() and (
+            asked.work is not Work.MOVE or is_control(asked.product, asked.lane) or asked.run is not None
+        ):
+            return error_response("Only the administrator can operate this lane or admit a publishing run.", HTTPStatus.FORBIDDEN)
         if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
             return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
         if asked.lane == "production":
@@ -114,36 +112,42 @@ class Moves(http.Controller):
             return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
 
     @http.route(
-        ["/lanes/<path:operation>", "/requests/<path:operation>"], type="json2", auth="none", methods=["POST"], save_session=False
+        ["/lanes/<path:_operation>", "/requests/<path:_operation>"], type="json2", auth="none", methods=["POST"], save_session=False
     )
-    def unavailable(self, **_body: object) -> http.Response:
+    def unavailable(self, _operation: str, **_body: object) -> http.Response:
         if current.db:
             return error_response("The lane operation is unknown.", HTTPStatus.NOT_FOUND)
         return error_response(
             "Launchplane's record could not be reached while admitting the request.", HTTPStatus.SERVICE_UNAVAILABLE
         )
 
-    @http.route("/requests/<path:resource>", type="http", auth="none", methods=["GET"], save_session=False)
-    def record_unavailable(self, **_params: object) -> http.Response:
+    @http.route("/requests/<path:_resource>", type="http", auth="none", methods=["GET"], save_session=False)
+    def record_unavailable(self, _resource: str) -> http.Response:
         if current.db:
             return error_response("The request URL is unknown.", HTTPStatus.NOT_FOUND)
         return error_response("Launchplane's record could not be reached while reading the request.", HTTPStatus.SERVICE_UNAVAILABLE)
 
-    @http.route("/requests/<int:number>", **BEARER_GET)
+    @bearer_get("/requests/<int:number>")
     def detail(self, number: int) -> http.Response:
-        if not current.env.is_admin():
-            return error_response("Only the administrator can read bed requests.", HTTPStatus.FORBIDDEN)
-        row = records(current.env, MoveRequest).browse(number).exists()
+        model = records(current.env, MoveRequest)
+        if not model.has_access("read"):
+            return error_response("You cannot read Launchplane requests.", HTTPStatus.FORBIDDEN)
+        row = model.search([("id", "=", number)], limit=1)
         if not row:
             return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
         return answer(with_history(row), HTTPStatus.OK)
 
-    @http.route("/requests/<int:number>/cancel", **BEARER_POST)
+    @bearer_post("/requests/<int:number>/cancel")
     def cancel(self, number: int) -> http.Response:
-        if not current.env.is_admin():
-            return error_response("Only the administrator can cancel a bed request.", HTTPStatus.FORBIDDEN)
-        if not records(current.env, MoveRequest).browse(number).exists():
+        if not can_operate(current.env):
+            return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
+        visible = records(current.env, MoveRequest).search([("id", "=", number)], limit=1)
+        if not visible:
             return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
+        if not current.env.is_admin() and (
+            visible.work != Work.MOVE.value or visible.run or is_control(str(visible.product), str(visible.lane))
+        ):
+            return error_response("Only the administrator can cancel this operation.", HTTPStatus.FORBIDDEN)
         actor = current.env.user["login"]
         try:
             with execution() as (store, lanes):

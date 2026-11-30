@@ -196,7 +196,7 @@ def step_toward_ready(found: DataSet, kinds: set[Kind], lane: LaneReading, image
             lane.lane,
             found.data_set,
             files=Kind.NO_VOLUME not in kinds,
-            generation=found.first_start_generation,
+            generation=found.first_start_generation or generation,
         )
     if Kind.NO_DATABASE in kinds:
         return CreateDatabase(lane.product, lane.lane, found.data_set, found.networks[0].name, found.volumes[0], image)

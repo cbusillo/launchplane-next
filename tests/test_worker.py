@@ -431,7 +431,8 @@ def test_two_workers_that_want_one_lane_work_it_one_at_a_time_and_take_each_of_i
 def test_wrong_public_page_fails_the_committed_move_before_the_old_instance_is_retired(record: Record) -> None:
     worker, _, proxy = serving_a(record)
 
-    def wrong_page(web_address: str, container: str, port: int = 80) -> PageFailure | None:
+    def wrong_page(web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        assert health_path == "/"
         assert web_address == WEB_ADDRESS and port == 80
         if container != "a":
             return PageFailure(PageState.WRONG, "The public page is the previous build.", "a")

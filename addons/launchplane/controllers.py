@@ -1,30 +1,33 @@
 import os
 from collections.abc import Mapping, MutableMapping
 from datetime import UTC, datetime
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 from odoo import api, http
 from odoo.http import request
+from werkzeug.exceptions import Unauthorized
 
 from .inventory import HostUnreadable, read_running
 from .requests import MoveRequest, as_request, records, with_history
 
 
-class Credential(Protocol):
-    type: str
-    token: str | None
-
-
 class IncomingHTTP(Protocol):
-    authorization: Credential | None
     headers: Mapping[str, str]
-    args: Mapping[str, str]
     environ: MutableMapping[str, Any]
 
 
+class ReaderSession(Protocol):
+    uid: int | None
+
+
 class RoutedRequest(Protocol):
+    session: ReaderSession
+
+    def update_env(self, *, user: int) -> None: ...
+
     db: str | None
     env: api.Environment
     httprequest: IncomingHTTP
@@ -37,10 +40,9 @@ def json_response(body: object, status: HTTPStatus = HTTPStatus.OK) -> http.Resp
     return request.make_json_response(body, status=status, headers=[("Cache-Control", "no-store")])  # pyright: ignore[reportUnknownMemberType]
 
 
-def authenticate_reader() -> None:
-    if current.httprequest.headers.get("Authorization"):
-        # noinspection PyProtectedMember,PyUnresolvedReferences
-        current.env["ir.http"]._auth_method_bearer({"bearer_scope": "launchplane"})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+_bearer_route = partial(http.route, auth="bearer", bearer_scope="launchplane")  # pyright: ignore[reportArgumentType]
+bearer_get = partial(_bearer_route, type="http", methods=["GET"], readonly=True)
+bearer_post = partial(_bearer_route, type="json2", methods=["POST"])
 
 
 class Launchplane(http.Controller):
@@ -60,27 +62,34 @@ class Launchplane(http.Controller):
             }
         )
 
-    @http.route("/running", type="http", auth="none", methods=["GET"], readonly=True, save_session=False)
+    @http.route("/<any(running,requests):_collection>", type="http", auth="none", methods=["GET"], save_session=False)
+    def unavailable(self, _collection: str) -> http.Response:
+        return json_response({"error": "Launchplane cannot check which products you can see."}, HTTPStatus.SERVICE_UNAVAILABLE)
+
+    @bearer_get("/running")
     def running(self) -> http.Response:
+        if not current.env["launchplane.product"].has_access("read"):
+            return json_response({"error": "You cannot read Launchplane status."}, HTTPStatus.FORBIDDEN)
         try:
-            if current.db:
-                authenticate_reader()
-            body = read_running(current.env if current.db else None)
+            body = read_running(current.env)
         except HostUnreadable as error:
             return json_response({"read_at": datetime.now(UTC).isoformat(), "error": str(error)}, HTTPStatus.SERVICE_UNAVAILABLE)
         return http.Response(body, content_type="application/json", headers=[("Cache-Control", "no-store")])
 
     @http.route("/requests", type="http", auth="none", methods=["GET"], readonly=True, save_session=False)
     def requests(self) -> http.Response:
-        credential = current.httprequest.authorization
-        if credential is None or credential.type != "bearer" or not credential.token:
-            return json_response({"error": "Sign in to see requests."}, HTTPStatus.UNAUTHORIZED)
         if not current.db:
-            return json_response({"error": "Launchplane's record could not be reached."}, HTTPStatus.SERVICE_UNAVAILABLE)
-        authenticate_reader()
+            return self.unavailable("requests")
+        try:
+            if current.session.uid:
+                current.update_env(user=current.session.uid)
+            # noinspection PyProtectedMember,PyUnresolvedReferences
+            current.env["ir.http"]._authenticate_explicit({"auth": "bearer", "bearer_scope": "launchplane"})  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        except Unauthorized:
+            return json_response({"error": "Sign in to see requests."}, HTTPStatus.UNAUTHORIZED)
         model = records(current.env, MoveRequest)
-        if not current.env.uid or not model.has_access("read"):
-            return json_response({"error": "You cannot read these requests."}, HTTPStatus.FORBIDDEN)
+        if not model.has_access("read"):
+            return json_response({"error": "You cannot read Launchplane requests."}, HTTPStatus.FORBIDDEN)
         unfinished = model.search([("stands", "in", ["waiting", "working"])])
         ended = model.search([("stands", "not in", ["waiting", "working"])], order="ended_at desc, id desc", limit=20)
         return json_response(

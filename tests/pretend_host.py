@@ -541,7 +541,7 @@ class PretendProxy:
         self.failing: set[str] = set()
         self.failing_its_kind: set[str] = set()
         self.not_answering: dict[str, str] = {}
-        self.asked: list[str] = []
+        self.asked: list[tuple[str, str]] = []
         self.while_awaiting: Callable[[], None] = lambda: None
         self.while_checking: Callable[[str], None] = lambda _container: None
 
@@ -637,14 +637,14 @@ class PretendProxy:
         if command and container in self.failing_its_kind:
             raise CheckFailed("The check of its kind failed")
 
-    def why_web_address_fails(self, web_address: str, container: str, port: int = 80) -> PageFailure | None:
-        self.asked.append(web_address)
+    def why_web_address_fails(self, web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
+        self.asked.append((web_address, health_path))
         if self.loaded.get(web_address) != LoadedRoute(container, RouteStatus.ENABLED, port=port):
             return PageFailure(PageState.WRONG, "The visitor reached a different instance or port.")
         return PageFailure(PageState.DOWN, why) if (why := self.not_answering.get(web_address)) else None
 
     # noinspection PyUnusedParameter
-    def check_web_addresses(self, routes: dict[str, tuple[str, int]], deadline: float) -> dict[str, PageFailure | None]:
+    def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]:
         return {address: self.why_web_address_fails(address, *target) for address, target in routes.items()}
 
 

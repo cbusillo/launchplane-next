@@ -4,17 +4,22 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+import requests
 
 from tests.bed import (
     FORGET_STARTS,
+    LAUNCHPLANE_URL,
     START_AGAIN,
+    TEST_WEBSITE,
     ask,
     launchplane_answers,
     move_lane,
     needs_test_bed,
+    odoo_compose,
     on_control,
     request_ended,
     retire,
+    server_answering,
     wait_for,
 )
 from tests.website_builds import WEBSITE_A, WEBSITE_B
@@ -22,7 +27,7 @@ from tests.website_builds import WEBSITE_A, WEBSITE_B
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
 ODOO_BED = bool(os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"))
-PRODUCT, LANE = ("executor-proof", "website") if ODOO_BED else ("test-bed-site", "requests")
+PRODUCT, LANE = (TEST_WEBSITE, "website") if ODOO_BED else ("test-bed-site", "requests")
 BUILD_A = WEBSITE_A
 BUILD_B = WEBSITE_B
 
@@ -49,23 +54,37 @@ def the_record_answers() -> bool:
 
 
 @pytest.mark.usefixtures("lane_on_a")
-def test_with_its_database_stopped_launchplane_refuses_a_change_changes_nothing_and_still_shows_the_host() -> None:
+def test_database_outage_refuses_a_move_and_preserves_the_serving_build() -> None:
     # Debian's unit for PostgreSQL only groups the clusters, and stopping it returns before they have stopped.
-    compose = "cd /opt/launchplane-odoo/deploy/odoo && docker compose"
-    on_control(f"{compose} stop db" if ODOO_BED else "systemctl stop 'postgresql@*.service'")
+    address = f"{LANE}.{PRODUCT}.test"
+    serving = server_answering(address) if ODOO_BED else None
+    on_control(f"{odoo_compose()} stop db" if ODOO_BED else "systemctl stop 'postgresql@*.service'")
     try:
         refused: tuple[int, dict[str, Any]] = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_B})
-        status, running = ask("/running")
+        if ODOO_BED:
+            for path in ("/running", "/requests"):
+                anonymous = requests.get(f"{LAUNCHPLANE_URL}{path}", timeout=15, allow_redirects=False)
+                assert anonymous.status_code == 503 and set(anonymous.json()) == {"error"}
+                status, answer = ask(path)
+                assert status == 503 and set(answer) == {"error"}
+            assert server_answering(address) == serving
+        else:
+            status, running = ask("/running")
+            assert status == 200 and "could not be reached" in running["record_error"]
     finally:
-        on_control(f"{compose} start --wait db" if ODOO_BED else "systemctl start postgresql")
+        on_control(f"{odoo_compose()} start --wait db" if ODOO_BED else "systemctl start postgresql")
     wait_for(the_record_answers, seconds=30)
     assert (refused[0], "could not be reached" in refused[1]["error"]) == (503, True), refused
-    assert (status, "could not be reached" in running["record_error"], running["cards"][0]["title"]) == (
-        200,
-        True,
-        "Launchplane's record cannot be read",
-    )
-    assert builds_of_the_lane() == [BUILD_A]
+
+    def restored_inventory() -> bool:
+        result, body = ask("/running")
+        if result == 503:
+            return False
+        assert result == 200, body
+        assert [each["build"] for each in body["instances"] if (each["product"], each["lane"]) == (PRODUCT, LANE)] == [BUILD_A]
+        return True
+
+    wait_for(restored_inventory, seconds=30)
     moved = move_lane(PRODUCT, LANE, BUILD_B)
     assert (moved[0], moved[1]["outcome"]) == (200, "switched"), moved
 

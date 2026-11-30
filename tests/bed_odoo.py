@@ -105,7 +105,8 @@ def describe(product: str, description: Product = TK) -> None:
         on_control(
             shlex.join(["docker", "exec", "-i", container, "sh", "-ec", shell]),
             given=f"products = env['launchplane.product']\nrow = products.search([('name', '=', {product!r})])\n"
-            f"if row:\n    row.write({values!r})\nelse:\n    products.create({values!r})\nenv.cr.commit()\n",
+            f"if row:\n    row.write({values!r})\nelse:\n    admin = env.ref('base.user_admin')\n"
+            f"    products.create({values!r} | {{'client_id': admin.partner_id.id, 'responsible_id': admin.id}})\nenv.cr.commit()\n",
         )
         return
     file = f"/var/lib/launchplane/products/{product}.json"

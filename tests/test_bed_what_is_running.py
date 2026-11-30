@@ -8,7 +8,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from launchplane.running import HostInventory, RunningAnswer
+from launchplane.running import RunningAnswer
 from tests.bed import (
     CONTROL_SHELL,
     SCRATCH_ADDRESS,
@@ -28,14 +28,7 @@ pytestmark = needs_test_bed
 
 def copies_by_lane() -> dict[str, dict[str, str]]:
     body = read_running()
-    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER") and not os.getenv("LAUNCHPLANE_TEST_BEARER"):
-        HostInventory.model_validate(body)
-        assert {"requests", "cancels", "cards"}.isdisjoint(body)
-        for lane in body["lanes"]:
-            assert {"work", "a_move_is_at_work", "left_unfinished", "release_under_way"}.isdisjoint(lane)
-        assert any(lane["product"] == PRODUCT and lane["lane"] == "testing" for lane in body["lanes"])
-    else:
-        RunningAnswer.model_validate(body)
+    RunningAnswer.model_validate(body)
     return {copy["lane"]: copy for copy in body["instances"] if copy["product"] == PRODUCT}
 
 

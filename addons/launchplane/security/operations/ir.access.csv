@@ -1,0 +1,20 @@
+id,name,model_id,group_id/id,operation,domain
+access_agent_products,Agent reads products,launchplane.product,launchplane.group_agent,r,
+access_client_lane,Read visible lane records,launchplane.lane,launchplane.group_client,r,
+access_staff_lane,Read visible lane records,launchplane.lane,launchplane.group_staff,r,
+access_agent_lane,Read visible lane records,launchplane.lane,launchplane.group_agent,r,
+access_client_instance,Read visible instance records,launchplane.instance,launchplane.group_client,r,
+access_staff_instance,Read visible instance records,launchplane.instance,launchplane.group_staff,r,
+access_agent_instance,Read visible instance records,launchplane.instance,launchplane.group_agent,r,
+access_client_data_set,Read visible data.set records,launchplane.data.set,launchplane.group_client,r,
+access_staff_data_set,Read visible data.set records,launchplane.data.set,launchplane.group_staff,r,
+access_agent_data_set,Read visible data.set records,launchplane.data.set,launchplane.group_agent,r,
+access_client_request,Read request through product_id,launchplane.request,launchplane.group_client,r,"[('product_id', 'access', 'read')]"
+access_staff_request,Read request through product_id,launchplane.request,launchplane.group_staff,r,
+access_agent_request,Agent reads request,launchplane.request,launchplane.group_agent,r,
+access_client_attempt,Read attempt through request_id,launchplane.attempt,launchplane.group_client,r,"[('request_id', 'access', 'read')]"
+access_staff_attempt,Read attempt through request_id,launchplane.attempt,launchplane.group_staff,r,
+access_agent_attempt,Agent reads attempt,launchplane.attempt,launchplane.group_agent,r,
+access_client_event,Read event through attempt_id,launchplane.event,launchplane.group_client,r,"[('attempt_id', 'access', 'read')]"
+access_staff_event,Read event through attempt_id,launchplane.event,launchplane.group_staff,r,
+access_agent_event,Agent reads event,launchplane.event,launchplane.group_agent,r,

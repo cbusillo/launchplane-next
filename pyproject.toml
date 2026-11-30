@@ -31,6 +31,8 @@ dev = [
     "types-docker>=7.2.0.20261102",
     "httpx2>=2.16.0",
     "types-psycopg2>=2.9.21.20261122",
+    "werkzeug>=3.1.9",
+    "psycopg2-binary>=2.9.10,<3",
 ]
 
 [tool.ruff]

@@ -376,13 +376,13 @@ def test_only_a_web_address_the_running_proxy_sends_to_a_product_is_asked_and_wh
     proxy.route("maintenance.site.test", BACK_SOON)
     proxy.not_answering[WEB_ADDRESS] = "502 Bad Gateway"
     answers = web_addresses_read(proxy)
-    assert proxy.asked == [WEB_ADDRESS]
+    assert proxy.asked == [(WEB_ADDRESS, "/")]
     assert answers[WEB_ADDRESS] == ("a", False, f"{WEB_ADDRESS} does not answer with success: 502 Bad Gateway")
     assert answers["maintenance.site.test"] == (BACK_SOON, False, None)
     assert answers["routed-nowhere.site.test"] == (None, False, "The proxy sends routed-nowhere.site.test to no instance.")
     proxy.running = False
     assert web_addresses_read(proxy)[WEB_ADDRESS] == (None, False, f"The proxy is not running, so {WEB_ADDRESS} answers nothing.")
-    assert proxy.asked == [WEB_ADDRESS]
+    assert proxy.asked == [(WEB_ADDRESS, "/")]
 
 
 def state_of(proxy: PretendProxy) -> dict[str, object]:

@@ -1,0 +1,5 @@
+<odoo>
+    <record id="group_agent" model="res.groups">
+        <field name="name">Launchplane Agent</field>
+    </record>
+</odoo>

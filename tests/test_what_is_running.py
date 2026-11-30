@@ -190,7 +190,12 @@ def test_a_route_to_an_instance_that_is_gone_is_shown_not_dropped() -> None:
     entry = web_addresses_answer([], {"testing.gone.test": "gone-testing-1"}, {"testing.gone.test": "502 Bad Gateway"})[
         "testing.gone.test"
     ]
-    assert (entry["product"], entry["sends_to_container"], entry["answers"]) == (None, "gone-testing-1", False)
+    assert (entry["product"], entry["lane"], entry["sends_to_container"], entry["answers"]) == (
+        "gone",
+        "testing",
+        "gone-testing-1",
+        False,
+    )
 
 
 def test_the_page_loads_without_reading_the_host_so_it_can_say_the_host_is_unreadable() -> None:

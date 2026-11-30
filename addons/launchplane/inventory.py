@@ -1,20 +1,26 @@
-import json
 import os
 from contextlib import closing
+from dataclasses import dataclass
 from time import monotonic
+from typing import cast
 
 from docker.errors import DockerException
 from odoo import api
+from odoo.http import request
 
-from launchplane.act import EVERY_LANE, INVENTORY_SECONDS, Lanes, Stopped
+from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
-from launchplane.judge import web_addresses_judged
+from launchplane.instance import InstanceState, Reading
+from launchplane.judge import Standing
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Gate, Kept, RecordError
-from launchplane.running import host_inventory, running_answer
+from launchplane.record import Gate, RecordError
+from launchplane.running import running_answer
 from launchplane.secret_boundary import cleaned, cleaned_body
 
+from .people import visible_products
+from .provenance import resolve
+from .status import Owners, lane_owners, part_owner
 from .store import RequestStore
 
 
@@ -22,20 +28,57 @@ class HostUnreadable(Exception):
     pass
 
 
-def record_unavailable() -> list[Kept]:
-    raise RecordError("Launchplane's record could not be reached while reading requests.")
+@dataclass(frozen=True)
+class Snapshot:
+    body: bytes
+    owners: Owners
+    lanes: dict[tuple[str, str], int | None]
+    serving_builds: dict[tuple[str, str], str]
+    data_sets: dict[tuple[str, str | None, str], int | None]
 
 
-def inventory_without_history(lanes: Lanes, deadline: float) -> bytes:
-    reading = lanes.read(EVERY_LANE, deadline)
-    facts = host_inventory(reading, web_addresses_judged(reading)).model_dump(mode="json")
-    facts["lanes"] = [{"product": product, "lane": lane} for product, lane in reading.lanes()]
-    facts["record_error"] = "Sign in as the administrator to read this bed's request history."
-    return json.dumps(facts).encode()
+def serving_builds(status: Status, secrets: frozenset[str]) -> dict[tuple[str, str], str]:
+    answering = {address.web_address for address in status.web_addresses if address.standing is Standing.GOOD}
+    builds: dict[tuple[str, str], str] = {}
+    for judged in status.lanes:
+        lane = judged.lane
+        active = lane.active
+        if (
+            active
+            and active.state == InstanceState.RUNNING
+            and not active.is_update
+            and active.build
+            and lane.web_address in answering
+        ):
+            builds[lane.product, lane.lane] = cleaned(active.build, secrets)
+    return builds
 
 
-def read_running(env: api.Environment | None) -> bytes:
+def read_running(env: api.Environment) -> bytes:
+    return read_snapshot(env).body
+
+
+def read_snapshot(env: api.Environment) -> Snapshot:
+    env["launchplane.product"].check_access("read")
+    products = visible_products(env)
+    if not request:
+        return read_from_host(env, products)
+    # noinspection PyUnnecessaryCast
+    readings = cast(
+        dict[tuple[api.Environment, frozenset[int] | None], Snapshot],
+        request.httprequest.environ.setdefault("launchplane.readings", {}),  # pyright: ignore[reportUnknownMemberType]
+    )
+    key = (env, frozenset(products) if products is not None else None)
+    if key not in readings:
+        readings[key] = read_from_host(env, products)
+    return readings[key]
+
+
+def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
     deadline = monotonic() + INVENTORY_SECONDS
+    owners: Owners = {}
+    settings: dict[tuple[str, str], LaneDescription] = {}
+
     if not os.environ.get("LAUNCHPLANE_CONTAINER_HOST"):
         raise HostUnreadable("Reading the scratch host failed because no host is configured.")
     try:
@@ -45,18 +88,29 @@ def read_running(env: api.Environment | None) -> bytes:
     with closing(host.client):
         try:
             host.read_secrets()
-            lanes = Lanes(host, TraefikProxy(host))
-            if env is None:
-                lanes.read_unfinished = record_unavailable
-            elif not env.uid or not env.is_admin():
-                return cleaned_body(inventory_without_history(lanes, deadline), "application/json", host.secrets_seen())
-            else:
-                store = RequestStore(env.registry, Gate(host))
-                lanes.read_product = store.product
-                lanes.read_unfinished = store.unfinished
-                lanes.read_ended = store.ended_lately
-            status = lanes.read_status(deadline=deadline)
-            body = running_answer(status).model_dump_json().encode()
+            store = RequestStore(env.registry, Gate(host), env)
+
+            def select(reading: Reading) -> Reading:
+                with store.transaction() as reader:
+                    resolved = resolve(reader, reading, products)
+                owners.update(resolved.owners)
+                settings.update(resolved.settings)
+                return resolved.reading
+
+            lanes = Lanes(host, TraefikProxy(host), read_unfinished=store.unfinished, read_ended=store.ended_lately)
+            status = lanes.read_status(select=select, deadline=deadline, describe_lane=lambda product, lane: settings[product, lane])
+            if status.record_error:
+                raise HostUnreadable("Launchplane cannot read the request record. Try again when its database is available.")
+            body = running_answer(status, product_scoped=products is not None).model_dump_json().encode()
+        except RecordError as error:
+            raise HostUnreadable("Launchplane cannot check which products you can see.") from error
         except (ContainerHostError, ProxyError, Stopped) as error:
-            raise HostUnreadable(cleaned(str(error), host.secrets_seen())) from error
-        return cleaned_body(body, "application/json", host.secrets_seen())
+            message = cleaned(str(error), host.secrets_seen()) if products is None else "Could not read your products from the host."
+            raise HostUnreadable(message) from error
+        return Snapshot(
+            cleaned_body(body, "application/json", host.secrets_seen()),
+            owners,
+            lane_owners(status.reading, owners),
+            serving_builds(status, host.secrets_seen()),
+            {(d.product, d.lane, d.data_set): part_owner(owners, d) for d in status.reading.parts.data_sets},
+        )

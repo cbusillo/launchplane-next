@@ -118,7 +118,9 @@ def describe_bed_product(product: str, description: dict[str, Any]) -> None:
         return
     code = f"""product = env["launchplane.product"].search([("name", "=", {product!r})], limit=1)
 if not product:
-    env["launchplane.product"].create({{"name": {product!r}, "description": {description!r}}})
+    admin = env.ref("base.user_admin")
+    env["launchplane.product"].create({{"name": {product!r}, "description": {description!r},
+                                     "client_id": admin.partner_id.id, "responsible_id": admin.id}})
 elif (product.description or {{}}) != {description!r}:
     product.description = {description!r}
 env.cr.commit()
@@ -132,6 +134,9 @@ def register_bed_website(product: str) -> None:
         describe_bed_product(product, {})
 
 
+TEST_WEBSITE = os.getenv("LAUNCHPLANE_TEST_WEBSITE", "executor-proof")
+
+
 def launchplane_answers() -> bool:
     if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
         try:
@@ -142,7 +147,7 @@ def launchplane_answers() -> bool:
     try:
         with urllib.request.urlopen(f"{LAUNCHPLANE_URL}/", timeout=2) as page:  # noqa: S310 the configured test bed
             return page.status == 200
-    except OSError:
+    except OSError, ValueError:
         return False
 
 

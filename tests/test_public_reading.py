@@ -42,10 +42,10 @@ def serve_without_header(proxy: PretendProxy, old: str) -> None:
 
     proxy.read = read_route
 
-    def visit(web_address: str, container: str, port: int = 80) -> PageFailure | None:
+    def visit(web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
         assert port == 80
         with patch.object(ClientSession, "get", return_value=response(None if container == old else container)):
-            return asyncio.run(public_page_failure(web_address, container, AsyncMock(return_value="Product homepage")))
+            return asyncio.run(public_page_failure(web_address, container, AsyncMock(return_value="Product homepage"), health_path))
 
     proxy.why_web_address_fails = visit
 
@@ -79,14 +79,14 @@ def test_a_timeout_after_the_switch_reads_the_loaded_route_again_before_finishin
 
     proxy.read = count_read
 
-    def visit(web_address: str, container: str, port: int = 80) -> PageFailure | None:
+    def visit(web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
         if container == "a":
             return None
         assert port == 80
         observations.append(reads)
         outcome = TimeoutError() if len(observations) == 1 else response(container)
         with patch.object(ClientSession, "get", side_effect=[outcome]):
-            return asyncio.run(public_page_failure(web_address, container, AsyncMock(return_value="Product homepage")))
+            return asyncio.run(public_page_failure(web_address, container, AsyncMock(return_value="Product homepage"), health_path))
 
     proxy.why_web_address_fails = visit
     request = record.write(MOVE_B, CALLER, None)
@@ -115,11 +115,11 @@ def test_an_unreadable_comparison_keeps_the_request_working_until_the_page_can_b
     worker, lanes, proxy = serving_a(record)
     original = proxy.why_web_address_fails
 
-    def visit(web_address: str, container: str, port: int = 80) -> PageFailure | None:
+    def visit(web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
         if switched and container == "a":
-            return original(web_address, container, port)
+            return original(web_address, container, port, health_path)
         with patch.object(ClientSession, "get", return_value=response(container)):
-            return asyncio.run(public_page_failure(web_address, container, AsyncMock(return_value=None)))
+            return asyncio.run(public_page_failure(web_address, container, AsyncMock(return_value=None), health_path))
 
     proxy.why_web_address_fails = visit
     request = record.write(MOVE_B if switched else MOVE_B.model_copy(update={"build": "site:a"}), CALLER, None)
