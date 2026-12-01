@@ -10,10 +10,11 @@ held only to be looked at where a point must be read between two of its steps. W
 """
 
 import subprocess
-import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -79,18 +80,20 @@ def sample(path: str) -> str:
         f"code=$(curl --silent --output /dev/null --write-out '%{{http_code}}' --max-time 20 --header 'Host: {WEB_ADDRESS}' "
         f"http://127.0.0.1{path}); now=$(date +%s.%N); "
         'if [ -z "$first" ]; then [ "$code" != 503 ] || first=$now; elif [ "$code" = 200 ]; then echo "$first $now"; exit; fi; '
-        f"sleep {SAMPLED_EVERY}; done; exit 1"
+        f"sleep {SAMPLED_EVERY}; done; "
+        'echo "No complete 503-to-200 transition at the visitor proxy (first 503: ${first:-none}, last HTTP: $code)." >&2; exit 1'
     )
 
 
 # How long visitors got the back soon page at `path` while `release` ran: from its first answer to the first success after.
 def back_soon_seconds[Answer](path: str, release: Callable[[], Answer]) -> tuple[float, Answer]:
-    sampled: list[str] = []
-    sampling = threading.Thread(target=lambda: sampled.append(on_scratch(sample(path))))
-    sampling.start()
-    answer = release()
-    sampling.join()
-    first_back_soon, first_served = (float(each) for each in sampled[0].split())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sampling = pool.submit(on_scratch, sample(path))
+        answer = release()
+        try:
+            first_back_soon, first_served = map(float, sampling.result().split())
+        except subprocess.CalledProcessError as error:
+            pytest.fail(f"The visitor sampler failed: {error.stderr.strip()}\nThe release answered: {answer!r}")
     return first_served - first_back_soon, answer
 
 
@@ -340,7 +343,7 @@ def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everyth
     ).strip()
     files = size_of(old_files)
     old_copies = sorted(each["data_set"] for each in copies_of(PRODUCT, LANE))
-    key = {"Idempotency-Key": f"watch-update-after-{ask('/requests')[1]['ended'][0]['id']}"}
+    key = {"Idempotency-Key": str(uuid4())}
     behind_back_soon, (status, moved) = back_soon_seconds("/web/login", lambda: ask_and_wait(MOVE, NEXT, timeout=300, headers=key))
     assert (status, moved["outcome"]) == (200, "switched"), moved
     [ended] = [each for each in ask("/requests")[1]["ended"] if each["product"] == PRODUCT][:1]

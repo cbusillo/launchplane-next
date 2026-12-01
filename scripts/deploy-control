@@ -141,9 +141,24 @@ cd /opt/launchplane-odoo/deploy/odoo
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 candidate=$(docker image inspect --format '{{.Id}}' "$1")
+if [[ -f offline-backups/activating ]]; then
+    name=$(cat offline-backups/activating)
+    [[ $name =~ ^upgrade-[[:alnum:]]{8}$ ]]
+    ./upgrade-offline "$(cat "offline-backups/$name/serving-image")"
+fi
 runs_candidate() {
     [[ -n $1 && $(docker inspect --format '{{.Image}} {{.State.Status}}' "$1") == "$candidate running" ]]
 }
+reapply_compose() (
+    umask 077
+    mkdir -p offline-backups
+    exec 9>offline-backups/upgrade.lock
+    if ! flock -n 9 || [[ -e offline-backups/pending || -e offline-backups/activating ]]; then
+        echo "Finish the offline upgrade before reapplying the Compose settings." >&2
+        exit 1
+    fi
+    LAUNCHPLANE_ODOO_IMAGE="$candidate" docker compose up -d --no-build --pull never --wait odoo worker </dev/null
+)
 if [[ -d self-state/gate/routes ]]; then
     web=$(PYTHONPATH=../../src python3 self/host.py --active)
     worker=${web/lp-web-/lp-worker-}
@@ -163,7 +178,7 @@ else
     web=$(docker compose ps -aq odoo)
     worker=$(docker compose ps -aq worker)
     if [[ ! -e offline-backups/pending ]] && runs_candidate "$web" && runs_candidate "$worker"; then
-        LAUNCHPLANE_ODOO_IMAGE="$candidate" docker compose up -d --no-build --pull never --wait odoo worker </dev/null
+        reapply_compose
     elif [[ -n $web || -n $worker || -e offline-backups/pending ]]; then
         ./upgrade-offline "$candidate"
     else

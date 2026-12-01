@@ -107,7 +107,7 @@ With the assigned control URL and shell settings exported, run the checker's ass
 ./scripts/setup-bed-tests -- uv run pytest @bed-1.args -v --durations=0 --tb=short
 ```
 
-The command deploys with the executor and first-start probes, prepares the people test site, and obtains a temporary bearer. It checks the pinned TK fixture images on scratch and fetches any missing images using the existing read-only `deploy/odoo/private/registry.env` on the checkout or control. The temporary Docker auth file stays on control and is removed after the pull. The test process gets the same environment on an enrolled or plain Compose bed. For a runner that needs shell exports, capture the setup's stdout without logging it because it contains the bearer:
+The command deploys with the executor and first-start probes, prepares the people test site, and obtains a temporary bearer. It checks the pinned TK fixture images on scratch and fetches any missing images using the existing read-only `deploy/odoo/private/registry.env` on the checkout or control. The temporary Docker auth file stays on control and is removed after the pull. The test process gets the same environment on an enrolled or plain Compose bed. Export mode keeps the bearer in an operator-only file. The generated exports read that file, and `--revoke` removes the key and file. Apply the exports with shell tracing off.
 
 ```sh
 bed_settings=$(./scripts/setup-bed-tests) || exit

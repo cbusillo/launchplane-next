@@ -2,6 +2,8 @@
 Description=Launchplane Odoo
 Requires=docker.service
 After=docker.service network-online.target
+ConditionPathExists=!/opt/launchplane-odoo/deploy/odoo/offline-backups/pending
+ConditionPathExists=!/opt/launchplane-odoo/deploy/odoo/offline-backups/activating
 
 [Service]
 Type=oneshot

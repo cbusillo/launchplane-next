@@ -10,6 +10,8 @@ mkdir -p offline-backups
 exec 9>offline-backups/upgrade.lock
 flock -n 9 || { echo "Another control upgrade is running." >&2; exit 1; }
 pending=$PWD/offline-backups/pending
+activating=$PWD/offline-backups/activating
+one_off=launchplane-offline-upgrade
 new_upgrade=false
 
 enrolled=false
@@ -20,15 +22,25 @@ else
     web=$(docker compose ps -aq odoo)
 fi
 
-if [[ -f $pending ]]; then
-    name=$(cat "$pending")
+marker=$pending
+if [[ -f $activating ]]; then marker=$activating; fi
+if [[ -f $marker ]]; then
+    name=$(cat "$marker")
     [[ $name =~ ^upgrade-[[:alnum:]]{8}$ ]]
     work=$PWD/offline-backups/$name
-    source_image=$(cat "$work/source-image")
-    candidate=$(cat "$work/candidate-image")
-    if [[ $requested != --restore && $requested != "$candidate" ]]; then
-        echo "Retry the pending candidate $candidate or run ./upgrade-offline --restore." >&2
-        exit 1
+    if [[ $marker == "$activating" ]]; then
+        image=$(cat "$work/serving-image")
+        if [[ $requested != "$image" ]]; then
+            echo "The database is ready. Finish activation with ./upgrade-offline $image." >&2
+            exit 1
+        fi
+    else
+        source_image=$(cat "$work/source-image")
+        candidate=$(cat "$work/candidate-image")
+        if [[ $requested != --restore && $requested != "$candidate" ]]; then
+            echo "Retry the pending candidate $candidate or run ./upgrade-offline --restore." >&2
+            exit 1
+        fi
     fi
 elif [[ $requested == --restore ]]; then
     echo "There is no interrupted control upgrade to restore." >&2
@@ -45,8 +57,10 @@ else
     new_upgrade=true
 fi
 
-image=$candidate
-if [[ $requested == --restore ]]; then image=$source_image; fi
+if [[ ! -f $activating ]]; then
+    image=$candidate
+    if [[ $requested == --restore ]]; then image=$source_image; fi
+fi
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
 test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image"
 for role in odoo worker; do
@@ -58,45 +72,34 @@ done
 if "$enrolled"; then
     test "$(docker image inspect --format '{{.Id}}' "launchplane-approved:${image#sha256:}")" = "$image"
 fi
-if "$new_upgrade"; then
-    printf '%s\n' "${work##*/}" > "$pending.new"
-    mv "$pending.new" "$pending"
-fi
-if "$enrolled"; then
-    systemctl stop launchplane-control-host
-    mapfile -t slots < <(docker ps -aq --filter label=launchplane.control.role)
-    if (( ${#slots[@]} )); then
-        docker update --restart no "${slots[@]}"
-        docker stop "${slots[@]}"
-    fi
-fi
-docker compose stop odoo worker
-docker compose up -d --wait db
-./retire-prototype
 
 run_image() {
     local build=$1
     shift
-    LAUNCHPLANE_ODOO_IMAGE="$build" docker compose run --rm --pull never --no-deps -T odoo "$@" </dev/null
+    LAUNCHPLANE_ODOO_IMAGE="$build" docker compose run --name "$one_off" --rm --pull never --no-deps -T odoo "$@" </dev/null
 }
 db_admin() {
     docker compose exec -T db sh -ec 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec psql -XqAt -v ON_ERROR_STOP=1 -U postgres "$@"' psql "$@"
 }
 
-archive=$work/control.zip
-expected=$work/attachments.json
-if [[ $requested == --restore && -f $archive ]]; then
+restore_data() {
+    if [[ ! -f $archive ]]; then
+        test ! -e "$work/migration-started" || { echo "The verified archive for this migration is missing." >&2; exit 1; }
+        return
+    fi
     python3 control_archive.py check "$archive" "$expected"
     server_version=$(db_admin -d postgres -c 'SHOW server_version_num' </dev/null)
+    touch "$work/restore-started"
+    sync -f "$work"
     db_admin -d postgres -c 'DROP DATABASE IF EXISTS launchplane_odoo WITH (FORCE)' </dev/null
     db_admin -d postgres -c 'CREATE DATABASE launchplane_odoo OWNER odoo' </dev/null
     { printf 'SET ROLE odoo;\n'; python3 control_archive.py dump "$archive" "$server_version"; } | db_admin -d launchplane_odoo
-    LAUNCHPLANE_ODOO_IMAGE="$source_image" docker compose run --rm --pull never --no-deps -T \
+    LAUNCHPLANE_ODOO_IMAGE="$source_image" docker compose run --name "$one_off" --rm --pull never --no-deps -T \
         --volume "$PWD/control_archive.py:/tmp/control_archive.py:ro" --entrypoint /venv/bin/python odoo \
         /tmp/control_archive.py restore-files /volumes/data/filestore/launchplane_odoo < "$archive"
-elif [[ $requested == --restore ]]; then
-    test ! -e "$work/migration-started" || { echo "The verified archive for this migration is missing." >&2; exit 1; }
-else
+}
+
+upgrade_data() {
     if [[ ! -f $archive ]]; then
         db_admin -d launchplane_odoo -c "SELECT coalesce(json_agg(DISTINCT jsonb_build_array(store_fname, checksum)), '[]') FROM ir_attachment WHERE store_fname IS NOT NULL AND store_fname <> ''" </dev/null > "$expected"
         run_image "$source_image" odoo db -c /etc/odoo.conf dump launchplane_odoo - > "$archive.partial"
@@ -107,20 +110,12 @@ else
     fi
     echo "Paired database and filestore backup: $archive"
     touch "$work/migration-started"
+    sync -f "$work"
     run_image "$candidate" odoo -c /etc/odoo.conf -d launchplane_odoo \
         -u launchplane,helpdesk_mgmt_team_portal_scope --no-http --max-cron-threads=0 --stop-after-init
-fi
+}
 
-if "$enrolled"; then
-    worker=${web/lp-web-/lp-worker-}
-    for container in "$worker" "$web"; do
-        if docker container inspect "$container" >/dev/null 2>&1; then
-            docker rm "$container"
-        fi
-    done
-    PYTHONPATH=../../src python3 self/host.py --resume-upgrade "$image"
-    systemctl start launchplane-control-host
-else
+select_compose_image() {
     settings=$(mktemp .env.upgrade-XXXXXXXX)
     if [[ -f .env ]]; then sed '/^LAUNCHPLANE_ODOO_IMAGE=/d; /^LAUNCHPLANE_WORKER_RESTART=/d' .env > "$settings"; fi
     worker_restart=on-failure:10
@@ -129,6 +124,81 @@ else
     fi
     printf '\nLAUNCHPLANE_ODOO_IMAGE=%s\nLAUNCHPLANE_WORKER_RESTART=%s\n' "$image" "$worker_restart" >> "$settings"
     mv "$settings" .env
+}
+
+remove_one_off() {
+    local container error
+    container=$(docker ps -aq --filter "name=^/$one_off$")
+    if [[ -z $container ]]; then return; fi
+    if error=$(docker rm -f "$container" 2>&1); then return; fi
+    for _ in {1..20}; do
+        container=$(docker ps -aq --filter "name=^/$one_off$")
+        if [[ -z $container ]]; then return; fi
+        sleep 0.25
+    done
+    printf '%s\n' "$error" >&2
+    return 1
+}
+
+quiesce() {
+    if "$enrolled"; then systemctl stop launchplane-control-host; fi
+    if systemctl cat launchplane-odoo >/dev/null 2>&1; then
+        install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
+        systemctl daemon-reload
+        systemctl stop launchplane-odoo
+    fi
+    local roles slots containers
+    roles=$(docker compose ps -aq odoo worker)
+    slots=$(docker ps -aq --filter label=launchplane.control.role)
+    if [[ -n $roles || -n $slots ]]; then
+        mapfile -t containers < <(printf '%s\n' "$roles" "$slots" | sed '/^$/d')
+        docker update --restart no "${containers[@]}" >/dev/null
+        docker stop "${containers[@]}" >/dev/null
+    fi
+    remove_one_off
+}
+
+check_private_web() {
+    LAUNCHPLANE_ODOO_IMAGE="$image" docker compose run --name "$one_off" --rm --pull never --no-deps -d odoo \
+        odoo -c /etc/odoo.conf --http-interface=127.0.0.1 --max-cron-threads=0
+    docker exec "$one_off" curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 \
+        -fsS http://127.0.0.1:8069/web/health >/dev/null
+    docker stop "$one_off" >/dev/null
+}
+
+if [[ ! -f $activating ]]; then
+    quiesce
+    if "$new_upgrade"; then
+        printf '%s\n' "${work##*/}" > "$pending.new"
+        mv "$pending.new" "$pending"
+        sync -f "$work"
+    fi
+    docker compose up -d --wait db
+    ./retire-prototype
+    archive=$work/control.zip
+    expected=$work/attachments.json
+    if [[ $requested == --restore || -f $work/restore-started ]]; then restore_data; fi
+    if [[ $requested != --restore ]]; then upgrade_data; fi
+    check_private_web
+    if "$enrolled"; then
+        for container in "${web/lp-web-/lp-worker-}" "$web"; do
+            if docker container inspect "$container" >/dev/null 2>&1; then docker rm "$container"; fi
+        done
+    else
+        select_compose_image
+        docker compose rm -f odoo worker
+    fi
+    printf '%s\n' "$image" > "$work/serving-image"
+    sync -f "$work"
+    mv "$pending" "$activating"
+fi
+sync -f "$work"
+
+if "$enrolled"; then
+    PYTHONPATH=../../src python3 self/host.py --resume-upgrade "$image"
+    systemctl start launchplane-control-host
+else
+    docker compose up -d --wait db
     LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait odoo
     port=$(docker compose port odoo 8069)
     curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
@@ -138,4 +208,7 @@ else
         test "$actual" = "$image running"
     done
 fi
-rm -f "$pending"
+rm "$activating"
+if ! "$enrolled" && systemctl -q is-enabled launchplane-odoo; then
+    systemctl start launchplane-odoo
+fi

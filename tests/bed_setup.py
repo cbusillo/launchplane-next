@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -153,6 +154,8 @@ def main() -> int:
     scratch = shlex.split(env.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
     if args.revoke:
         revoke_bearer(control, env["LAUNCHPLANE_CONTROL_CONTAINER"], env["LAUNCHPLANE_TEST_KEY_NAME"])
+        if path := env.get("LAUNCHPLANE_TEST_BEARER_FILE"):
+            Path(path).unlink(missing_ok=True)
         return 0
 
     settings = deployed_settings(control, scratch, env)
@@ -161,6 +164,7 @@ def main() -> int:
     settings["LAUNCHPLANE_TEST_KEY_NAME"] = name
     settings["LAUNCHPLANE_TEST_BEARER"] = issue_bearer(control, web, name, hours=4)
     keep_bearer = False
+    bearer_file: Path | None = None
     try:
         prepare_people_site(settings)
         command: list[str] = args.command
@@ -168,12 +172,20 @@ def main() -> int:
             command.pop(0)
         if command:
             return subprocess.run(command, env=env | settings, check=False).returncode  # noqa: S603
+        token = settings.pop("LAUNCHPLANE_TEST_BEARER")
+        with NamedTemporaryFile(mode="w", prefix="launchplane-bed-", delete=False) as stream:
+            bearer_file = Path(stream.name)
+            stream.write(token + "\n")
+        settings["LAUNCHPLANE_TEST_BEARER_FILE"] = str(bearer_file)
         for key, value in settings.items():
             print(f"export {key}={shlex.quote(value)}")  # noqa: T201
+        print('export LAUNCHPLANE_TEST_BEARER="$(cat -- "$LAUNCHPLANE_TEST_BEARER_FILE")"')  # noqa: T201
         keep_bearer = True
         return 0
     finally:
         if not keep_bearer:
+            if bearer_file is not None:
+                bearer_file.unlink(missing_ok=True)
             revoke_bearer(control, web, name)
 
 

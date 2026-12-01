@@ -18,6 +18,7 @@ from launchplane.control_release import HEALTH_PATH, ROUTE_FILE, backup_name, bu
 
 HERE = Path(__file__).resolve().parent.parent
 STATE = HERE / "self-state"
+OFFLINE_BACKUPS = HERE / "offline-backups"
 BACKUPS = STATE / "backups"
 RESULTS = STATE / "results"
 ROUTES = STATE / "gate" / "routes"
@@ -338,6 +339,8 @@ print(json.dumps([row.generation, row.build] if row else None))
 
 
 def reconcile() -> None:
+    if any((OFFLINE_BACKUPS / name).exists() for name in ("pending", "activating")):
+        return
     ensure_proxy()
     align_worker()
     pending = {
@@ -446,6 +449,8 @@ def main() -> None:
         sys.stdout.write(active_web() + "\n")
         return
     if args.resume_upgrade:
+        if (OFFLINE_BACKUPS / "pending").exists():
+            raise HostError("The offline upgrade can still restore its backup. Finish it before starting Odoo.")
         build = args.resume_upgrade
         approved(build)
         slot = str(UUID(active_web().removeprefix("lp-web-")))
