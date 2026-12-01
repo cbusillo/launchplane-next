@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import requests
 from odoo.modules import db
+from odoo.orm.utils import SUPERUSER_ID
 from odoo.tools import config
 
 from launchplane.act import ROUTES_ONLY, Cancelled, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped, Waiting, settle
@@ -39,7 +40,7 @@ from launchplane.judge import Judgement, Work
 from launchplane.plan import Step, own_part_step, too_late_to_cancel
 from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Interrupted, Request
+from launchplane.record import Asked, Interrupted, Request
 from launchplane.refreshing import Decision, for_preview
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.steps import (
@@ -62,7 +63,7 @@ from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Said, Witness
 
 from .backup_work import BackupTransfers, ProductionStorage
-from .backups import AcceptedRelease, InvitationBackup
+from .backups import AcceptedRelease, InvitationBackup, tested_backup
 from .requests import PREVIEW
 from .store import RequestStore
 
@@ -224,12 +225,19 @@ class BedLanes(Lanes):
         if active is None or active.build != build or active.other_image or not active.data_set or testing.web_address_failure:
             raise Stopped("The requested build must pass testing before its invitation.")
         replicas = self.scratch.lane_storage().replicas(product, registration)
-        for replica in replicas:
-            if not replica.needs_refresh_at(at) and self.store.can_use_replica(
-                registration, replica, restored_as=(build, active.data_set)
-            ):
-                return InvitationBackup(registration, product, build, active.data_set, replica, at)
-        raise RefreshWaiting("Testing needs a fresh, verified backup restore before its invitation.", "Lane worker")
+        verified = self.store.verified_replicas(registration, replicas)
+        if replica := tested_backup(verified, build, active.data_set, at):
+            return InvitationBackup(registration, product, build, active.data_set, replica, at)
+        newest = self.store.eligible_replica(registration, replicas)
+        needs_backup = newest is None or newest.needs_refresh_at(at)
+        request = self.store.admit(
+            Asked(product=product, lane="testing", work=Work.REFRESH, build=build if needs_backup else None),
+            SUPERUSER_ID,
+            uuid4().hex,
+        )
+        raise RefreshWaiting(
+            f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.", "Lane worker"
+        )
 
     def accepted_move(
         self,
@@ -253,6 +261,15 @@ class BedLanes(Lanes):
             address = web_address_of(target.product, target.lane)
             route = production.read(ROUTES_ONLY).proxy.route_of(address)
             verdict = production.gate(witness).verdict(address, witness.generation).verdict
+            original = None
+            if verdict is not Verdict.COMMITTED:
+                lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
+                candidates = [part for part in lane.instances if part.generation != witness.generation and not part.is_update]
+                serving = lane.active if not route.in_maintenance else next(iter(candidates), None) if len(candidates) == 1 else None
+                if serving is not None:
+                    original = self.store.released_product(serving)
+                elif route.in_maintenance or not witness.cancel_asked():
+                    raise NeedsOperator("The original instance could not be identified for recovery.")
             if (
                 verdict is Verdict.NONE
                 and not (route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation)
@@ -271,6 +288,7 @@ class BedLanes(Lanes):
                 witness.attempt,
                 witness,
                 backup=(proof.registration, verify),
+                original=original,
             )
 
     def require_invitation_backup(self, proof: InvitationBackup) -> None:
@@ -379,8 +397,10 @@ class BedLanes(Lanes):
                 raise Stopped("This product does not declare how to scrub a restored data set.")
             if reading.route.in_maintenance:
                 raise RefreshWaiting("Testing is in maintenance. End maintenance to refresh it.", "Testing operator")
-            if active is None or not active.build:
-                raise RefreshWaiting("Testing needs a verified build before its data can be refreshed.", "Testing operator")
+            if active is None or not active.build or request.build not in (None, active.build):
+                raise RefreshWaiting(
+                    "Testing needs the requested verified build before its data can be refreshed.", "Testing operator"
+                )
             replica = self.backup_for_refresh(request, witness)
         target = LaneBuild(
             product=product,
@@ -402,9 +422,22 @@ class BedLanes(Lanes):
             partial(self.take_refresh, request, replica, description.testing_settings),
             witness,
         )
-        if result.outcome == Outcome.SWITCHED and replica is not None and request.product_id is not None:
-            self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
+        if result.outcome in (Outcome.SWITCHED, Outcome.PUBLIC_CHECK_FAILED):
+            self.confirm_refresh(request, result)
         return result
+
+    def confirm_refresh(self, request: Request, result: MoveResult) -> None:
+        lane = self.scratch.read_for_move((request.product, request.lane))
+        pair = next((each for each in lane.data_sets if each.data_set == result.data_set), None)
+        if pair is None or pair.generation != request.generation or request.product_id is None:
+            raise NeedsOperator("Could not identify the testing copy that received visitors.")
+        storage = self.scratch.lane_storage()
+        replica = storage.restored_snapshot(storage.inventory(), pair)
+        if replica is None or not replica.received or replica.facts.registration != request.product_id:
+            raise NeedsOperator("Could not verify which replica supplied the testing copy that received visitors.")
+        if not self.store.can_use_replica(request.product_id, replica):
+            raise NeedsOperator("The replica that supplied the testing copy no longer has a verified receipt.")
+        self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
         if request.product_id is None:
@@ -412,7 +445,10 @@ class BedLanes(Lanes):
         storage = self.scratch.lane_storage()
         copies = storage.replicas(request.product, request.product_id)
         replica = self.store.eligible_replica(request.product_id, copies)
-        if replica is not None and not replica.needs_refresh_at(datetime.now(UTC)):
+        if replica is not None and (
+            replica.facts.generation == request.generation
+            or (request.build is None and not replica.needs_refresh_at(datetime.now(UTC)))
+        ):
             return replica
         replica = self.backups.refresh_backup(self.scratch, self.store, request, witness, replica)
         witness.hold()

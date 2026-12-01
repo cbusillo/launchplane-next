@@ -7,13 +7,11 @@ from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools import SQL
 
-from launchplane.backup import BackupFacts
-from launchplane.backup import Snapshot as BackupSnapshot
 from launchplane.docker_answers import ContainerHostError
 from launchplane.judge import Work
 
 from . import inventory
-from .backups import Backup
+from .backups import Backup, VerifiedBackup, tested_backup, verified_backups
 from .boundary import container_host
 from .people import visible_products
 from .requests import LaneRegistration, MoveRequest, records
@@ -59,19 +57,19 @@ def human_age(value: datetime) -> str:
     return f"{days} {'day' if days == 1 else 'days'} ago"
 
 
-def live_backup_keys(backups: dict[int, Backup]) -> set[tuple[str, str, BackupFacts]]:
+def live_backups(backups: Backup) -> dict[int, list[VerifiedBackup]]:
     if not backups:
-        return set()
+        return {}
     try:
         host = container_host()
         with closing(host.client):
             storage = host.lane_storage()
-            stored = storage.inventory()
-            names = [str(row.snapshot) for row in backups.values() if row.snapshot in stored]
-            found: list[BackupSnapshot] = storage.read_backups(*names) if names else []
-            return {(each.name, each.guid, each.facts) for each in found if each.received}
+            return {
+                product.id: verified_backups(rows, storage.replicas(product.name, product.id))
+                for product, rows in backups.grouped("product_id").items()
+            }
     except ContainerHostError, KeyError, OSError:
-        return set()
+        return {}
 
 
 class Observation(models.AbstractModel):
@@ -113,10 +111,21 @@ class Lane(models.Model):
     def _compute_data_health(self) -> None:
         product_ids = self["product_id"].ids
         receipts = records(self.env, Backup).search([("product_id", "in", product_ids)])
-        backups: dict[int, Backup] = {}
-        for receipt in receipts:
-            backups.setdefault(receipt["product_id"].id, receipt)
-        live = live_backup_keys(backups)
+        live = live_backups(receipts)
+        testing = inventory.read_snapshot(self.env).testing
+        pending = records(self.env, MoveRequest).search(
+            [("product_id", "in", product_ids), ("stands", "in", ["working", "waiting"]), ("accepted_backup_id", "!=", False)]
+        )
+        overdue: set[int] = set()
+        for request in pending:
+            product = request["product_id"].id
+            invited = request.invited_at
+            if not isinstance(invited, datetime) or not any(
+                request["accepted_backup_id"].id == backup.receipt_id
+                and not backup.snapshot.needs_refresh_at(invited.replace(tzinfo=UTC))
+                for backup in live.get(product, [])
+            ):
+                overdue.add(product)
         held = records(self.env, LaneRegistration).search(
             [("product_id", "in", product_ids), ("name", "=", "testing"), ("hold_since", "!=", False)]
         )
@@ -129,14 +138,11 @@ class Lane(models.Model):
         for lane in self:
             key = lane["product_id"].id
             lane.staff_testing = "Staff testing" if key in holds and lane["lane"] == "testing" else False
-            receipt = backups.get(key)
-            verified = (
-                receipt
-                and not receipt.replica_problem
-                and (receipt.snapshot, receipt.guid, BackupFacts.model_validate(receipt["facts"])) in live
-            )
-            age = receipt.received_at if receipt else None
-            lane.backup_status = "Backup overdue" if key in data and not verified else False
+            verified = live.get(key, [])
+            active = testing.get(key)
+            ready = active is not None and tested_backup(verified, *active, datetime.now(UTC)) is not None
+            age = verified[0].received_at if verified else None
+            lane.backup_status = "Backup overdue" if key in data and (not ready or key in overdue) else False
             lane.last_backup = human_age(age) if isinstance(age, datetime) else False
 
     def _compute_problems(self) -> None:

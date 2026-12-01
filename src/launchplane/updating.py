@@ -72,7 +72,7 @@ def back_step(move: Move, of: Copying) -> steps.Action | Wait:
         return steps.StopDatabase(running)
     started = {each.container for each in move.done if isinstance(each, steps.StartInstance)}
     seen = tuple(each for each in move.done if not (isinstance(each, steps.Refused) and each.container in started))
-    return copying.bring_back(replace(of, done=seen))
+    return copying.bring_back(replace(of, product=move.original or of.product, done=seen))
 
 
 def update_outcome_is_unknown(move: Move, copy: DataSet) -> bool:
@@ -89,16 +89,22 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
         return back_step(move, of)
     copy = of.copy
     if copy is None:
-        return clone_step(move, of)
+        return clone_step(move, on_original(of, move))
     if update_outcome_is_unknown(move, copy):
         return GiveUp(NOT_FINISHED)
     cloned = any(isinstance(step, steps.CloneDataSet) and step.destination == copy.data_set for step in move.done)
     if not cloned and not copy.databases:
         if not copy.networks:
-            return clone_step(move, of)
+            return clone_step(move, on_original(of, move))
         if maintenance.next_to_stop(move.lane) is not None:
             return GiveUp("The original is restarting, so its earlier copy is left offline.")
     return checked_candidate_step(move, of, copy)
+
+
+def on_original(of: Copying, move: Move) -> Copying:
+    if move.original is None:
+        return of
+    return replace(of, product=move.original, judged=judge(move.lane, move.original, Work.MOVE))
 
 
 def backup_facts(move: Move, data_set: str | None) -> BackupFacts | None:
@@ -256,4 +262,4 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
         return plan.decide_move(move, cancel)
     if protected and backup_facts(move, receiving.data_set) is None:
         return Stop("Production does not report the build, data and settings needed for the release backup.")
-    return plan.in_service(move) or copying.begin_step(of, release_copy=True)
+    return plan.in_service(move) or copying.begin_step(on_original(of, move), release_copy=True)

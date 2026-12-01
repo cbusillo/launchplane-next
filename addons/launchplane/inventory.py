@@ -1,6 +1,6 @@
 import os
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from time import monotonic
 from typing import cast
@@ -37,6 +37,7 @@ class Snapshot:
     lanes: dict[tuple[str, str], int | None]
     serving_builds: dict[tuple[str, str], str]
     data_sets: dict[tuple[str, str | None, str], int | None]
+    testing: dict[int, tuple[str, str]] = field(default_factory=dict[int, tuple[str, str]])
 
 
 def serving_builds(status: Status, secrets: frozenset[str]) -> dict[tuple[str, str], str]:
@@ -54,6 +55,19 @@ def serving_builds(status: Status, secrets: frozenset[str]) -> dict[tuple[str, s
         ):
             builds[lane.product, lane.lane] = cleaned(active.build, secrets)
     return builds
+
+
+def serving_testing(
+    status: Status, owners: dict[tuple[str, str], int | None], builds: dict[tuple[str, str], str]
+) -> dict[int, tuple[str, str]]:
+    testing: dict[int, tuple[str, str]] = {}
+    for judged in status.lanes:
+        lane = judged.lane
+        key = lane.product, lane.lane
+        active = lane.active
+        if lane.lane == "testing" and active and active.build and active.data_set and key in builds and (product := owners.get(key)):
+            testing[product] = active.build, active.data_set
+    return testing
 
 
 def read_running(env: api.Environment) -> bytes:
@@ -126,10 +140,13 @@ def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
         except (ContainerHostError, ProxyError, Stopped) as error:
             message = cleaned(str(error), host.secrets_seen()) if products is None else "Could not read your products from the host."
             raise InventoryUnavailable(message) from error
+        builds = serving_builds(status, host.secrets_seen())
+        registrations = lane_owners(status.reading, owners)
         return Snapshot(
             cleaned_body(body, "application/json", host.secrets_seen()),
             owners,
-            lane_owners(status.reading, owners),
-            serving_builds(status, host.secrets_seen()),
+            registrations,
+            builds,
             {(d.product, d.lane, d.data_set): part_owner(owners, d) for d in status.reading.parts.data_sets},
+            serving_testing(status, registrations, builds),
         )

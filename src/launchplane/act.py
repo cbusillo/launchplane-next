@@ -517,6 +517,7 @@ class Lanes:
         *,
         recover_first: bool = False,
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
+        original: Product | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         if backup is not None and target.settings_revision != product.settings_revision:
@@ -534,7 +535,9 @@ class Lanes:
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
             nonlocal reserved
             move = self.release(judged, done, *of, fresh=reserved)
-            protected = replace(move, recover_first=recover_first, backup_registration=backup[0] if backup else None)
+            protected = replace(
+                move, recover_first=recover_first, backup_registration=backup[0] if backup else None, original=original
+            )
             step = updating.decide(protected, cancel, self.host.inspect_data)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):

@@ -1,9 +1,11 @@
+import logging
 import os
 from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit, urlunsplit
@@ -17,11 +19,13 @@ from launchplane.proxy import TraefikProxy
 from launchplane.record import Held, Interrupted, Request
 from launchplane.replication import BackupHost, ReplicaBase, replicate
 from launchplane.steps import MaintenanceOutcome, VerifyReleaseBackup
+from launchplane.storage import Storage
 from launchplane.telling import Witness
 
 from .store import RequestStore
 
 RELEASE_SEND_SECONDS = 5.0
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -107,11 +111,26 @@ def reopen(lanes: Lanes, product: str, generation: str, witness: Witness) -> Non
         raise NeedsOperator(opened.error or "Production could not be reopened after taking its backup.")
 
 
+def production_lanes(source: ProductionStorage, host: ContainerHost, store: RequestStore, product: str) -> Lanes:
+    proxy = source.proxy(host)
+    lane = (product, "production")
+    observed = Lanes(host, proxy).read(Scope(lane=lane, storage=False)).lane(*lane)
+    serving = observed.active
+    if serving is None and observed.route.in_maintenance and len(observed.instances) == 1:
+        [serving] = observed.instances
+    if serving is None:
+        raise NeedsOperator("The original instance could not be identified for its backup.")
+    description = store.released_product(serving)
+    return Lanes(host, proxy, lambda _name: description)
+
+
 def send_backup(
     source: ProductionStorage,
     target: ContainerHost,
     captured: Snapshot,
     possible_base: Snapshot | None,
+    *,
+    prune: bool = True,
 ) -> Snapshot:
     with source.open(target) as host:
         from_storage, to_storage = host.lane_storage(), target.lane_storage()
@@ -129,10 +148,26 @@ def send_backup(
             base = None
             name = f"replica-{captured.facts.registration}-{captured.facts.generation}"
         replicate(sender, receiver, actual, name, base=base)
-        now = datetime.now(UTC)
-        for storage in (from_storage, to_storage):
-            storage.prune_backups(captured.facts.product, captured.facts.registration, now)
-        return to_storage.read_backup(f"{to_storage.name(name)}@{actual.facts.generation}")
+        if prune:
+            prune_backups(from_storage, to_storage, captured.facts)
+        received = to_storage.read_backup(f"{to_storage.name(name)}@{captured.facts.generation}")
+        if not received.received or not captured.matches(received):
+            raise ContainerHostRefused("The backup host could not confirm the received snapshot.")
+        return received
+
+
+def prune_backups(source: Storage, target: Storage, facts: BackupFacts) -> None:
+    now = datetime.now(UTC)
+    for storage in (source, target):
+        storage.prune_backups(facts.product, facts.registration, now)
+
+
+def prune_release(source: ProductionStorage, target: ContainerHost, facts: BackupFacts) -> None:
+    try:
+        with source.open(target) as host:
+            prune_backups(host.lane_storage(), target.lane_storage(), facts)
+    except ContainerHostError:
+        _logger.warning("Could not prune expired backups for %s. Check the backup hosts' storage.", facts.product)
 
 
 class BackupTransfers:
@@ -169,11 +204,16 @@ class BackupTransfers:
             if job is None or job.done():
                 self._release_jobs = {guid: active for guid, active in self._release_jobs.items() if not active.done()}
                 job = self._sending.submit(self.publish_release, connection, target, store, captured, base, registration)
+                job.add_done_callback(partial(self.schedule_release_pruning, connection, target))
                 self._release_jobs[captured.guid] = job
         try:
             job.result(timeout=RELEASE_SEND_SECONDS)
         except TimeoutError as error:
             raise Stopped("The release backup is still being sent. The original will reopen while the send completes.") from error
+
+    def schedule_release_pruning(self, connection: ProductionStorage, target: ContainerHost, job: Future[Snapshot]) -> None:
+        if not job.cancelled() and job.exception() is None:
+            self._sending.submit(prune_release, connection, target, job.result().facts)
 
     @staticmethod
     def publish_release(
@@ -184,7 +224,7 @@ class BackupTransfers:
         base: Snapshot | None,
         registration: int,
     ) -> Snapshot:
-        result = send_backup(connection, target, captured, base)
+        result = send_backup(connection, target, captured, base, prune=False)
         store.record_replica(registration, result)
         return result
 
@@ -198,7 +238,7 @@ class BackupTransfers:
         with store.turn(request.product, "production") as held, source.open(target) as host:
             if held is None:
                 raise NeedsOperator("Another operation is using production. Reopening it is next.")
-            lanes = Lanes(host, source.proxy(host), store.product)
+            lanes = production_lanes(source, host, store, request.product)
             maintain = replace(witness, hold=lambda: require_turn(witness, held), cancel_asked=lambda: False)
             maintain.hold()
             lanes.fence(request.product, "production", request.generation, witness.attempt - 1, maintain)
@@ -232,7 +272,7 @@ class BackupTransfers:
         with store.turn(request.product, "production") as held, source.open(target) as host:
             if held is None:
                 raise RefreshWaiting("Another operation is using production. A backup is next.", "Lane worker")
-            lanes = Lanes(host, source.proxy(host), store.product)
+            lanes = production_lanes(source, host, store, request.product)
             maintain = replace(witness, hold=lambda: require_turn(witness, held))
             captured = release_snapshot(lanes, host, request, maintain)
         witness.hold()

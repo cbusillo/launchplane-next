@@ -117,13 +117,10 @@ class Storage:
             return False
         item = inventory[self.name(found.data_set)]
         if item.restored != "-":
-            if item.birth != found.generation or item.origin not in inventory:
-                return False
             try:
-                source = self.read_backup(item.origin)
+                return self.restored_snapshot(inventory, found) is not None
             except ContainerHostRefused:
                 return False
-            return source.guid == item.restored and source.facts.product == found.product
         if found.copy_of is None:
             return item.birth == "-"
         if not isinstance(found.generation, str) or item.birth != found.generation:
@@ -133,6 +130,16 @@ class Storage:
         birth_name = item.origin if item.origin == self.name(found.copy_of) + snapshot else item.name + snapshot
         birth = inventory.get(birth_name)
         return birth is not None and birth.birth == found.generation and birth.owner == item.owner
+
+    def restored_snapshot(self, inventory: Inventory, found: DataSet) -> Snapshot | None:
+        owner = f"{found.product}/{found.lane}"
+        if not self.mounted(inventory, owner, found.data_set):
+            return None
+        item = inventory[self.name(found.data_set)]
+        if item.birth != found.generation or item.origin not in inventory or item.restored == "-":
+            return None
+        source = self.read_backup(item.origin)
+        return source if source.guid == item.restored and source.facts.product == found.product else None
 
     def volume_options(self, product: str, lane: str, data_set: str, part: str, *, fresh: bool) -> dict[str, str]:
         name = self.name(data_set)

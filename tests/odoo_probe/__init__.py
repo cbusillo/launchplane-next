@@ -193,7 +193,7 @@ def install() -> None:
         container.remove = lifecycle.around("container.remove", container.remove)
         logins = import_module("launchplane.host_logins").HostLogins
         for owner, prefix, methods in (
-            (store, "record", "turn take_up end about_to"),
+            (store, "record", "turn take_up end about_to checked_replica"),
             (proxy, "proxy", "switch read_folder check_instance edit request_instance await_route"),
             (logins, "logins", "make"),
             (

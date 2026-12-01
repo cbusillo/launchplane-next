@@ -21,6 +21,7 @@ from docker.tls import TLSConfig
 from launchplane.backup import BackupFacts
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import new_generation
+from launchplane.judge import Kind
 from launchplane.replication import BackupHost, ReplicaBase, replicate
 from launchplane.storage import Storage
 from launchplane.zfs_clone import BACKUP
@@ -31,6 +32,10 @@ from tests.bed import (
     UnexpectedAnswer,
     ask,
     ask_and_wait,
+    hold,
+    kill_launchplane,
+    launchplane_held,
+    let_go,
     odoo_directory,
     odoo_shell,
     on_control,
@@ -40,6 +45,7 @@ from tests.bed import (
     unfinished_requests,
     visitor_address,
     wait_for,
+    wait_until_stopped_at,
 )
 
 REPLICA_ADDRESS = os.getenv("LAUNCHPLANE_REPLICA_ADDRESS")
@@ -105,6 +111,7 @@ with closing(target.client), source.open(target) as sender:
             env["launchplane.request"].create({{
                 "product_id": product.id, "product": name, "lane": lane, "work": "moving",
                 "generation": generation, "stands": "done",
+                "accepted_description": description if lane == "production" else False,
             }})
             env.cr.commit()
             print(lane, result.data_set)
@@ -113,6 +120,11 @@ with closing(target.client), source.open(target) as sender:
 record = env["res.partner"].create({{"name": "Step 38 invented customer", "email": "copied@example.invalid"}})
 attachment = env["ir.attachment"].search([("name", "=", "backup-attachment")])
 attachment.write({{"res_model": record._name, "res_id": record.id, "public": True}})
+integration = env["ir.model"].create({{"name": "Invented integration", "model": "x_fixture.integration"}})
+env["ir.model.fields"].create({{
+    "model_id": integration.id, "name": "x_api_token", "field_description": "API token", "ttype": "char",
+}})
+env[integration.model].create({{"x_api_token": "invented copied token"}})
 env.ref("base.autovacuum_job").nextcall = "2001-01-01 00:00:00"
 env.cr.commit()
 print(f"attachment {{attachment.id}}")
@@ -146,7 +158,7 @@ if product and not {start!r}:
 env.cr.commit()
 """
 
-QUEUE_RELEASE_AND_PREVIEW = """
+INVITATION_REFRESH = """
 import json
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -166,24 +178,59 @@ with closing(host.client):
     store = RequestStore(env.registry, Gate(host))
     lanes = BedLanes(host, TraefikProxy(host), store)
     now = datetime.now(UTC)
+    before = lanes.invitation_backup(product.name, build, now)
     try:
         lanes.invitation_backup(product.name, build, now + timedelta(hours=25))
     except RefreshWaiting:
-        pass
+        env.cr.rollback()
+        refresh = env["launchplane.request"].search(
+            [("product_id", "=", product.id), ("lane", "=", "testing"), ("work", "=", "refreshing")],
+            order="id desc", limit=1,
+        )
+        assert refresh.build == build
+        print(json.dumps([refresh.id, before.snapshot.guid]))
     else:
         raise AssertionError("An old snapshot allowed an invitation.")
-    proof = lanes.invitation_backup(product.name, build, now)
+"""
+
+QUEUE_RELEASE = """
+import json
+from contextlib import closing
+from datetime import UTC, datetime
+
+from odoo.addons.launchplane.boundary import container_host
+from odoo.addons.launchplane.self_move import BedLanes
+from odoo.addons.launchplane.store import RequestStore
+from launchplane.proxy import TraefikProxy
+from launchplane.record import Gate
+
+product = env["launchplane.product"].search([("name", "=", {product!r})])
+build = {image!r}
+host = container_host()
+with closing(host.client):
+    store = RequestStore(env.registry, Gate(host))
+    lanes = BedLanes(host, TraefikProxy(host), store)
+    proof = lanes.invitation_backup(product.name, build, datetime.now(UTC))
+    assert proof.snapshot.guid != {old_guid!r}
     description = store.product(product.name)
     moved_database = description.database.model_copy(update={{"address": "replacement-database"}})
     description = description.model_copy(update={{"database": moved_database}})
+    if {fail!r}:
+        odoo = description.odoo.model_copy(update={{"first_start": None, "sha256": "0" * 64}})
+        description = description.model_copy(update={{"odoo": odoo}})
     values = {{"product": product.name, "product_id": product.id, "build": build, "work": "moving"}}
-    lane = env["launchplane.lane.registration"].create({{"product_id": product.id, "name": "preview-38"}})
-    preview = env["launchplane.request"].create(values | {{"lane": lane.name, "lane_id": lane.id, "run": "1"}})
     release = env["launchplane.request"].create(
         values | {{"lane": "production"}} | store.accepted_values(env, proof, description)
     )
+    preview = None
+    if not {fail!r}:
+        previous = env["launchplane.request"].search([("product_id", "=", product.id), ("lane", "=", "preview-38")], limit=1)
+        if not previous:
+            lane = env["launchplane.lane.registration"].create({{"product_id": product.id, "name": "preview-38"}})
+            previous = env["launchplane.request"].create(values | {{"lane": lane.name, "lane_id": lane.id, "run": "1"}})
+        preview = previous.id
     env.cr.commit()
-    print(json.dumps([preview.id, release.id]))
+    print(json.dumps([preview, release.id, proof.snapshot.facts.generation]))
 """
 
 CHECK_DESTINATION = """
@@ -202,8 +249,9 @@ with closing(root.client), source.open(root) as host:
     )
     assert snapshot.facts.data_set == {original!r} and snapshot.facts.release_build == {image!r}
     assert any(snapshot.matches(replica) for replica in root.lane_storage().backups({product!r}))
-    answer = host.run_in({container!r}, ["printenv", "PGHOST"])
-    assert answer.succeeded and answer.output.strip() == "replacement-database"
+    if {switched!r}:
+        answer = host.run_in({container!r}, ["printenv", "PGHOST"])
+        assert answer.succeeded and answer.output.strip() == "replacement-database"
 """
 
 DAMAGE_REPLICAS = """
@@ -226,10 +274,10 @@ with closing(host.client):
     storage = host.lane_storage()
     renamed = []
     try:
-        for replica in storage.replicas(row.name, row.id):
-            damaged = replica.name + '-watch-damaged'
-            storage.run('zfs', 'rename', replica.name, damaged)
-            renamed.append((damaged, replica.name))
+        assert any(replica.name != proof.snapshot.name for replica in storage.replicas(row.name, row.id))
+        damaged = proof.snapshot.name + '-watch-damaged'
+        storage.run('zfs', 'rename', proof.snapshot.name, damaged)
+        renamed.append((damaged, proof.snapshot.name))
         request = env['launchplane.request'].create({{
             'product': row.name, 'product_id': row.id, 'build': {image!r}, 'work': 'moving', 'lane': 'production',
         }} | accepted)
@@ -405,6 +453,21 @@ def test_held_refresh_leaves_maintenance_runnable_and_uses_a_verified_replica_on
         assert ask_and_wait(f"{base}/maintenance/end", {})[0] == 200
         assert waiting_for_tester()
         watch_phase(product, f"Staff testing and waiting request {held['id']}")
+        status, unsafe = ask(f"{base}/refresh", {"override_reason": "The tester finished checking the invented data."})
+        assert status == 202, unsafe
+        refused = request_ended(unsafe["id"], seconds=180)
+        assert refused["stands"] == "failed" and "x_fixture.integration" in refused["error"], refused
+        _, before = ask("/running")
+        [unchanged] = [part for part in before["instances"] if part["receives_visitors_for"] == f"testing.{product}.test"]
+        assert unchanged["data_set"] == old
+        print("The copied integration token kept the candidate closed.")  # noqa: T201
+        odoo_shell(f"""
+row = env["launchplane.product"].search([("name", "=", {product!r})])
+description = row.description
+description["odoo"]["testing"]["anonymize"]["x_fixture.integration"] = {{"x_api_token": ""}}
+row.description = description
+env.cr.commit()
+""")
         refreshed = refresh_under_visits(product, base)
         assert refreshed["stands"] == "done", refreshed.get("error")
         assert refreshed["answer"]["data_set"] != old
@@ -419,34 +482,27 @@ def test_held_refresh_leaves_maintenance_runnable_and_uses_a_verified_replica_on
             service["product"] == product and service["lane"] == "testing" and service["state"] == "running"
             for service in inventory["background_services"]
         )
+        [testing] = [each for each in inventory["lanes"] if each["product"] == product and each["lane"] == "testing"]
+        assert all(finding["kind"] != Kind.UNWANTED for finding in testing["findings"]), testing
         [database] = [
             db["container"]
             for pair in inventory["data_sets"]
             if pair["data_set"] == refreshed["answer"]["data_set"]
             for db in pair["databases"]
         ]
-        wait_for(lambda: testing_job_ran(database), 75)
+        wait_for(lambda: job_has_run(database), 75)
         assert ask_and_wait(f"{base}/maintenance/begin", {})[0] == 200
         assert ask_and_wait(f"{base}/maintenance/end", {})[0] == 200
-        preview_id, release_id = json.loads(odoo_shell(QUEUE_RELEASE_AND_PREVIEW.format(product=product, image=image)).strip())
-        preview = request_ended(preview_id, seconds=120)
-        assert preview["stands"] == "done", preview.get("error")
-        _, inventory = ask("/running")
-        [inherited] = [pair for pair in inventory["data_sets"] if pair["data_set"] == preview["answer"]["data_set"]]
-        assert inherited["copy_of"] == refreshed["answer"]["data_set"]
-        released = request_ended(release_id, seconds=120)
-        assert released["stands"] == "done", released.get("error")
-        assert released["answer"]["outcome"] == "switched" and released["answer"]["data_set"] != original
-        odoo_shell(
-            CHECK_DESTINATION.format(
-                product=product,
-                original=original,
-                generation=released["generation"],
-                image=image,
-                container=released["answer"]["container_receiving_visitors"],
-            )
-        )
-        print_backup_intervals(released["events"])
+        assert ask(f"{base}/hold", {"keep": False})[0] == 200
+        fresh_id, old_guid = json.loads(fixture_shell(INVITATION_REFRESH.format(product=product, image=image)))
+        fresh = request_ended(fresh_id, seconds=180)
+        assert fresh["stands"] == "done" and fresh["answer"]["data_set"] != refreshed["answer"]["data_set"], fresh
+        _, failed, captured = release_after_send(product, image, old_guid, original, fail=True)
+        assert captured == fresh["generation"]
+        print(f"The stale invitation queued request {fresh_id}, which sent the new snapshot used for acceptance.")  # noqa: T201
+        assert failed["answer"]["outcome"] == "check failed" and "backup-attachment" in failed["error"], failed
+        assert failed["answer"]["data_set"] == original
+        print(f"Release {failed['id']} changed the attachment check and brought the original back.")  # noqa: T201
         # noinspection HttpUrlsUsage
         watch_phase(
             product,
@@ -454,6 +510,31 @@ def test_held_refresh_leaves_maintenance_runnable_and_uses_a_verified_replica_on
             f"The invented attachment is at http://testing.{product}.test/web/content/{attachment}",
         )
         check_damaged_replica(product, image)
+        print("The unavailable testing replica held the release while health still showed the newer verified backup.")  # noqa: T201
+        preview_id, released, _ = release_after_send(product, image, old_guid, original)
+        assert preview_id is not None
+        preview = request_ended(preview_id, seconds=120)
+        assert preview["stands"] == "done", preview.get("error")
+        _, inventory = ask("/running")
+        [inherited] = [pair for pair in inventory["data_sets"] if pair["data_set"] == preview["answer"]["data_set"]]
+        assert inherited["copy_of"] == fresh["answer"]["data_set"]
+        switched = released["stands"] == "done"
+        fixture_shell(
+            CHECK_DESTINATION.format(
+                product=product,
+                original=original,
+                generation=released["generation"],
+                image=image,
+                container=released["answer"]["container_receiving_visitors"],
+                switched=switched,
+            )
+        )
+        if switched:
+            assert released["answer"]["outcome"] == "switched" and released["answer"]["data_set"] != original
+            print_backup_intervals(released["events"])
+        else:
+            assert "backup is still being sent" in released["error"], released
+            print("The send passed its deadline. The original reopened and the same snapshot verified off-host.")  # noqa: T201
     finally:
         try:
             for pending in unfinished_requests():
@@ -471,7 +552,7 @@ def watch_phase(product: str, what: str) -> None:
         input(f"Open {os.environ['LAUNCHPLANE_URL']}/odoo/launchplane-lanes and find {product}. {what}. Press Enter to continue. ")
 
 
-def testing_job_ran(database: str) -> bool:
+def job_has_run(database: str) -> bool:
     sql = """
 SELECT count(*)
 FROM ir_cron job JOIN ir_model_data xml ON xml.res_id = job.id
@@ -497,13 +578,50 @@ def refresh_under_visits(product: str, base: str) -> dict[str, Any]:
                 raise UnexpectedAnswer(f"Testing answered {response.status_code} during the refresh.")
             return response.headers.get("Server", "")
 
-        with request_loop(visit) as visits:
+        with launchplane_held(), request_loop(visit) as visits:
+            point = "before.record.checked_replica"
+            hold(point)
             status, override = ask(f"{base}/refresh", {"override_reason": "The tester finished checking the invented data."})
             assert status == 202, override
+            wait_until_stopped_at(point, seconds=180)
+            kill_launchplane()
+            let_go(point)
             result = request_ended(override["id"], seconds=180)
     assert not visits.failures and len(visits.answers) > 1, visits.failures
     print(f"Testing served {len(visits.answers)} HTTP requests during refresh without a failed visit.")  # noqa: T201
     return result
+
+
+def queue_release(product: str, image: str, old_guid: str, *, fail: bool = False) -> tuple[int | None, int, str]:
+    preview, release, captured = json.loads(
+        fixture_shell(QUEUE_RELEASE.format(product=product, image=image, old_guid=old_guid, fail=fail))
+    )
+    return preview, release, captured
+
+
+def release_after_send(
+    product: str, image: str, old_guid: str, original: str, *, fail: bool = False
+) -> tuple[int | None, dict[str, Any], str]:
+    preview, release, captured = queue_release(product, image, old_guid, fail=fail)
+    result = request_ended(release, seconds=120)
+    if "backup is still being sent" not in (result["error"] or ""):
+        return preview, result, captured
+    assert result["answer"]["data_set"] == original and result["answer"]["outcome"] == "not updated", result
+
+    def send_finished() -> bool:
+        return (
+            fixture_shell(f"""
+rows = env["launchplane.backup"].search([("product_id.name", "=", {product!r}), ("replica_problem", "=", False)])
+print(any(row["facts"]["generation"] == {result["generation"]!r} for row in rows))
+""").strip()
+            == "True"
+        )
+
+    wait_for(send_finished, 45)
+    if not fail:
+        return preview, result, captured
+    preview, release, captured = queue_release(product, image, old_guid, fail=fail)
+    return preview, request_ended(release, seconds=120), captured
 
 
 def cancel_fixture_request(request: int) -> None:
@@ -516,18 +634,23 @@ def cancel_fixture_request(request: int) -> None:
 
 
 def check_damaged_replica(product: str, image: str) -> None:
-    request, renamed = json.loads(odoo_shell(DAMAGE_REPLICAS.format(product=product, image=image)).strip())
+    request, renamed = json.loads(fixture_shell(DAMAGE_REPLICAS.format(product=product, image=image)))
     try:
 
         def waiting_for_replica() -> bool:
             return ask(f"/requests/{request}")[1].get("wait_reason") == "The invitation's tested backup is no longer verified."
 
         wait_for(waiting_for_replica, 25)
-        health = odoo_shell(f"""
-rows = env["launchplane.lane"].search_read([("product", "=", {product!r}), ("lane", "=", "testing")], ["backup_status"])
-print(rows[0]["backup_status"])
+        odoo_shell(f"""
+product = env["launchplane.product"].search([("name", "=", {product!r})])
+lane = env["launchplane.lane"].search([("product", "=", product.name), ("lane", "=", "testing")])
+assert lane.backup_status == "Backup overdue" and lane.last_backup
+backups = env["launchplane.backup"].search([("product_id", "=", product.id)])
+backups.write({{"replica_problem": "Invented failed check"}})
+lane.invalidate_recordset(["last_backup", "backup_status"])
+assert lane.backup_status == "Backup overdue" and not lane.last_backup
+env.cr.rollback()
 """)
-        assert health.strip() == "Backup overdue", health
         watch_phase(product, f"Backup overdue and the release waiting in request {request}")
     finally:
         try:
@@ -550,10 +673,14 @@ def print_backup_intervals(events: list[dict[str, str]]) -> None:
 
 
 def refresh_fixture(product: str, image: str, *, start: bool) -> str:
+    return fixture_shell(REFRESH_FIXTURE.format(name=product, image=image, start=start))
+
+
+def fixture_shell(code: str) -> str:
     try:
-        return odoo_shell(REFRESH_FIXTURE.format(name=product, image=image, start=start))
+        return odoo_shell(code)
     except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"The invented refresh site could not be prepared or removed. {error.stderr}") from error
+        raise RuntimeError(f"The invented backup fixture could not finish its operation. {error.stderr}") from error
 
 
 EGRESS_PROOF = """

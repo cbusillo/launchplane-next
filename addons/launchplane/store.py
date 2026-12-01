@@ -19,7 +19,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import DIGEST, is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import BACK_SOON, LaneBuild, Reading, Verdict, web_address_of
+from launchplane.instance import BACK_SOON, LaneBuild, Reading, RunningInstance, Verdict, web_address_of
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
 from launchplane.record import (
@@ -47,7 +47,7 @@ from launchplane.steps import Command, PutBack, Sent, Stop
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
-from .backups import AcceptedRelease, Backup, InvitationBackup, receipt
+from .backups import AcceptedRelease, Backup, InvitationBackup, VerifiedBackup, receipt, verified_backups
 from .description import product_description
 from .provenance import resolve
 from .reports import Product as ProductRecord
@@ -134,6 +134,19 @@ class RequestStore:
     def product_registration(self, name: str) -> int:
         with self.transaction() as env:
             return self.registration(env, name)["id"]
+
+    def released_product(self, instance: RunningInstance) -> Product:
+        with self.transaction() as env:
+            product = self.registration(env, instance.product)
+            row = records(env, MoveRequest).search(
+                [("product_id", "=", product.id), ("lane", "=", instance.lane), ("generation", "=", instance.generation)],
+                limit=1,
+            )
+            saved = row["accepted_description"]
+            description = product_description(saved) if saved else self.description(product)
+            if instance.settings_revision != description.settings_revision:
+                raise NeedsOperator("The original instance's released description could not be verified.")
+            return description
 
     def accepted_values(
         self,
@@ -545,10 +558,12 @@ class RequestStore:
     def eligible_replica(self, product: int, found: list[Snapshot]) -> Snapshot | None:
         with self.transaction() as env:
             last = records(env, Backup).search([("product_id", "=", product)], limit=1)
-            if not last or last.replica_problem:
-                return None
-            facts = BackupFacts.model_validate(last["facts"])
-            return next((each for each in found if (each.name, each.guid, each.facts) == (last.snapshot, last.guid, facts)), None)
+            verified = verified_backups(last, found)
+            return verified[0].snapshot if verified else None
+
+    def verified_replicas(self, product: int, found: list[Snapshot]) -> list[VerifiedBackup]:
+        with self.transaction() as env:
+            return verified_backups(records(env, Backup).search([("product_id", "=", product)]), found)
 
     def checked_replica(
         self,
@@ -571,21 +586,10 @@ class RequestStore:
                     }
                 )
 
-    def can_use_replica(
-        self,
-        product: int,
-        snapshot: Snapshot,
-        *,
-        restored_as: tuple[str, str] | None = None,
-    ) -> bool:
+    def can_use_replica(self, product: int, snapshot: Snapshot) -> bool:
         with self.transaction() as env:
             row = self.backup_record(records(env, Backup), product, snapshot)
-            return bool(
-                row
-                and not row.replica_problem
-                and BackupFacts.model_validate(row["facts"]) == snapshot.facts
-                and (restored_as is None or (row.testing_build, row.testing_data_set) == restored_as)
-            )
+            return bool(verified_backups(row, [snapshot]))
 
     def note(self, attempt: int, did: str, error: str | None) -> None:
         with self.open_attempt(attempt) as row:

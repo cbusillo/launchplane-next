@@ -49,8 +49,13 @@ if parameters.get_str("database.is_neutralized") != "True":
 credential = re.compile(settings["credential_pattern"], re.I)
 local_keys = {"database.secret"}
 for row in parameters.search([]):
-    if row.key not in local_keys and row.value and credential.search(row.key) and values.get(row.key) != row.value:
+    if (
+        row.key not in local_keys and row.value and values.get(row.key) != row.value
+        and (credential.search(row.key) or re.search(credential_shape, row.value))
+    ):
         raise SystemExit("A credential is still configured on the testing copy.")
+
+check_model_credentials(credential)
 
 if any(server.smtp_host != "invalid" or server.smtp_user or server.smtp_pass for server in env["ir.mail_server"].search([])):
     raise SystemExit("An outgoing mail server is still enabled on the testing copy.")
@@ -79,6 +84,46 @@ for key in settings["remove"]:
 for records, name, pattern in anonymization(settings["anonymize"]):
     if any((row[name] or "") != pattern.replace("{id}", str(row.id)) for row in records):
         raise SystemExit("The testing copy still contains data covered by its anonymization rules.")
+"""
+
+MODEL_CREDENTIALS = """\
+from odoo.tools import SQL
+
+credential_shape = (
+    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_live_[A-Za-z0-9]{12,}|"
+    r"[Bb]earer [A-Za-z0-9_.~+/=-]{20,})"
+)
+
+def check_model_credentials(credential):
+    env.cr.execute("SELECT 1 FROM res_users WHERE password IS NOT NULL AND password <> '' LIMIT 1")
+    if env.cr.fetchone() or env["res.users.apikeys"].sudo().search_count([], limit=1):
+        raise SystemExit("A copied Odoo login credential is still present on the testing copy.")
+    env.cr.execute("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema()")
+    columns = set(env.cr.fetchall())
+    for model_name in sorted(env):
+        model = env[model_name]
+        if model._abstract or model_name == "ir.config_parameter":
+            continue
+        tests = []
+        for name, field in model._fields.items():
+            if not field.store or field.inherited:
+                continue
+            if field.type == "binary" and field.attachment and credential.search(name):
+                if env["ir.attachment"].sudo().search_count([("res_model", "=", model_name), ("res_field", "=", name)], limit=1):
+                    raise SystemExit(f"A credential is still stored in {model_name} on the testing copy.")
+            if (model._table, name) not in columns or field.type not in ("char", "text", "html", "json", "binary"):
+                continue
+            column = SQL.identifier(name)
+            if credential.search(name):
+                nonempty = "octet_length(%s) > 0" if field.type == "binary" else "%s::text NOT IN ('', 'null', '{}')"
+                tests.append(SQL(nonempty, column))
+            if field.type != "binary":
+                tests.append(SQL("%s::text ~ %s", column, credential_shape))
+        if tests:
+            env.cr.execute(SQL("SELECT 1 FROM %s WHERE %s LIMIT 1", SQL.identifier(model._table), SQL(" OR ").join(tests)))
+            if env.cr.fetchone():
+                raise SystemExit(f"A credential-shaped value is still stored in {model_name} on the testing copy.")
 """
 
 ANONYMIZATION = """\
@@ -114,6 +159,8 @@ parameters.set_str("database.secret", secrets.token_urlsafe(48))
 parameters.set_str("database.uuid", str(uuid4()))
 credential = re.compile(pattern, re.I)
 parameters.search([]).filtered(lambda row: row.key != "database.secret" and credential.search(row.key)).unlink()
+env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
+env["res.users.apikeys"].sudo().search([])._remove()
 env.cr.commit()
 """
 
@@ -203,7 +250,7 @@ ODOO
         return self.testing_shell(decisions, APPLY_TEST_SETTINGS)
 
     def testing_check(self, decisions: dict[str, object]) -> tuple[str, ...]:
-        return self.testing_shell(decisions, TESTING_CHECK)
+        return self.testing_shell(decisions, MODEL_CREDENTIALS + TESTING_CHECK)
 
     def testing_shell(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
         rules = setting_rules(self.testing, decisions)
