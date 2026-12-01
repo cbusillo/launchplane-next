@@ -337,9 +337,11 @@ async def public_page_failure(
     read_candidate: Callable[[str], Awaitable[str | None]],
     health_path: str = "/",
     root_status: Callable[[], Awaitable[str]] | None = None,
+    *,
+    attached_address: str | None = None,
 ) -> PageFailure | None:
-    origin = os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
-    scratch = urlsplit(os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
+    origin = None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
+    scratch = urlsplit(attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     public = urlunsplit(("http", web_address, "/", "", ""))
     ingress = origin or (urlunsplit(("http", scratch, "", "", "")) if scratch and web_address.endswith(".test") else None)
     headers = {"Host": web_address, "Cache-Control": "no-cache"}
@@ -390,6 +392,7 @@ class TraefikProxy:
     load_deadline_seconds: float = 10
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
+    attached_address: str | None = None
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
     # changed, and no longer, so no reading finds a file half put in place by another lane's worker.
     routes_folder: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
@@ -508,7 +511,14 @@ wget -q -O - -T "$1" "$2" | awk '
             result = await run(command)
             return result.output.strip() if result.succeeded else ""
 
-        return await public_page_failure(address, container, self.candidate_reader(address, container, port, run), path, root_status)
+        return await public_page_failure(
+            address,
+            container,
+            self.candidate_reader(address, container, port, run),
+            path,
+            root_status,
+            attached_address=self.attached_address,
+        )
 
     def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]:
         async def visit(address: str, run: RunCheck) -> PageFailure | None:

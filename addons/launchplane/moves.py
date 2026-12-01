@@ -21,9 +21,10 @@ from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, R
 from launchplane.telling import Witness
 from launchplane.worker import carried_out
 
-from .boundary import container_host
-from .controllers import bearer_get, bearer_post, current, json_response, records_unavailable
+from .boundary import process_secrets
+from .controllers import bearer_get, bearer_post, current, json_response
 from .executor import executor_running, executor_stop
+from .hosts import Host, host_connection, lane_host
 from .people import can_operate
 from .requests import MoveRequest, records, with_history
 from .self_move import BedLanes
@@ -37,13 +38,15 @@ def error_response(message: str, status: HTTPStatus) -> http.Response:
 
 
 @contextmanager
-def execution() -> Generator[tuple[ContainerHost, RequestStore, Lanes]]:
+def execution(target: Host | None) -> Generator[tuple[ContainerHost, RequestStore, Lanes]]:
     registry = current.env.registry
+    if target is None:
+        raise ProductError("This lane has no attached host.")
     current.env.cr.rollback()
-    host = container_host()
+    host = target.connect(process_secrets)
     with closing(host.client):
-        store = RequestStore(registry, Gate(host))
-        yield host, store, BedLanes(host, TraefikProxy(host), store)
+        store = RequestStore(registry, Gate(host), host_id=target.id)
+        yield host, store, BedLanes(host, TraefikProxy(host, attached_address=target.address if target.id else None), store)
 
 
 def answer(body: BaseModel, status: HTTPStatus) -> http.Response:
@@ -161,7 +164,7 @@ class Moves(http.Controller):
             key = current.httprequest.environ.setdefault("launchplane.admission", str(uuid4()))
         actor = current.env.user["id"]
         try:
-            with execution() as (host, store, _lanes):
+            with execution(lane_host(current.env, asked.product, asked.lane)) as (host, store, _lanes):
                 host.read_secrets()
                 admitted = store.admit(asked, actor, key)
                 return located(admitted, admitted.id)
@@ -198,8 +201,6 @@ class Moves(http.Controller):
         row = model.search([("id", "=", number)], limit=1)
         if not row:
             return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-        if unavailable := records_unavailable():
-            return unavailable
         return answer(with_history(row), HTTPStatus.OK)
 
     @bearer_post("/requests/<int:number>/cancel")
@@ -215,7 +216,8 @@ class Moves(http.Controller):
             return error_response("Only the administrator can cancel this operation.", HTTPStatus.FORBIDDEN)
         actor = current.env.user["id"]
         try:
-            with execution() as (host, store, lanes):
+            assigned = visible.sudo()["lane_id"]["host_id"]
+            with execution(host_connection(assigned) if assigned else Host.legacy()) as (host, store, lanes):
                 row = store.cancel(number, actor)
                 if row is None:
                     return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
@@ -227,7 +229,7 @@ class Moves(http.Controller):
                 kept = store.read(number)
                 if kept is None:
                     raise RecordError(f"Could not confirm the status of request {number}.")
-        except ContainerHostError, DockerException, ProxyError, RecordError, OSError:
+        except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
             return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
         if reason := why_not_cancelled(kept):
             return error_response(reason, HTTPStatus.CONFLICT)
@@ -239,8 +241,12 @@ class Moves(http.Controller):
             return error_response("An administrator is required to give up a request.", HTTPStatus.FORBIDDEN)
         if body:
             return error_response("Giving up a request takes no arguments.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        row = records(current.env, MoveRequest).search([("id", "=", number)], limit=1)
+        if not row:
+            return error_response(f"No request {number} exists.", HTTPStatus.NOT_FOUND)
         try:
-            with execution() as (host, store, lanes):
+            assigned = row.sudo()["lane_id"]["host_id"]
+            with execution(host_connection(assigned) if assigned else Host.legacy()) as (host, store, lanes):
                 host.read_secrets()
                 kept = store.read(number)
                 return give_up_request(store, lanes, number, kept)

@@ -1,19 +1,19 @@
 import asyncio
+import json
 import os
+import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Set
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from uuid import NAMESPACE_OID, uuid5
 
 import docker
-from aiodocker import DockerError
-from aiodocker.containers import DockerContainer
-from aiohttp import ClientError
 from docker.errors import APIError, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
@@ -70,7 +70,7 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
-from launchplane.host_images import HostImages, async_client
+from launchplane.host_images import HostImages
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
 from launchplane.instance import (
@@ -90,7 +90,7 @@ from launchplane.instance import (
     new_password,
 )
 from launchplane.steps import CloneDataSet, Initialize, Update
-from launchplane.storage import Storage
+from launchplane.storage import Storage, run_on
 from launchplane.telling import NOBODY, Said, Witness
 
 DOCKER_API_VERSION = "1.47"
@@ -213,17 +213,40 @@ def helper_options(helper: HelperContainer) -> RunOptions:
     )
 
 
-async def run_check(container: DockerContainer, command: list[str]) -> CommandResult:
-    check = await container.exec(command)
-    output = bytearray()
-    async with check.start() as stream:
-        while message := await stream.read_out():
-            output.extend(message.data)
-    inspected = await check.inspect()
-    code = inspected.get("ExitCode")
-    if inspected.get("Running") or not isinstance(code, int):
-        raise ContainerHostError(f"Docker did not return an exit code for {command[0]}.")
-    return CommandResult(code, output.decode(errors="replace").strip())
+async def run_check(host: ContainerHost, container: str, command: list[str], deadline: float) -> CommandResult:
+    api = host.client.api
+    options = {
+        "address": host.address,
+        "version": api.api_version,
+        "cert": api.cert,
+        "verify": api.verify,
+        "container": container,
+        "command": command,
+    }
+    starting = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "launchplane.address_check",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    )
+    try:
+        child = await asyncio.shield(starting)
+        output, error = await child.communicate(json.dumps(options).encode())
+    except asyncio.CancelledError:
+        child = await starting
+        with suppress(ProcessLookupError):
+            child.kill()
+        await child.wait()
+        raise
+    inventory_time_left(deadline, "checking web addresses")
+    if child.returncode:
+        raise ContainerHostError(error.decode(errors="replace").strip() or "Docker did not finish checking the web address.")
+    code, page = json.loads(output)
+    return CommandResult(code, page)
 
 
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
@@ -239,6 +262,7 @@ class ContainerHost:
         clock: Callable[[], float] = time.monotonic,
         *,
         secrets: HostSecrets | None = None,
+        storage_root: str | None = None,
     ) -> None:
         self.client = client
         self.address = address
@@ -248,6 +272,8 @@ class ContainerHost:
         self.inventory_deadline: float | None = None
         self.inventory_generations: Callable[[OnHost], set[str]] | None = None
         self.storage = Storage.configured(client, address)
+        if storage_root is not None:
+            self.storage = Storage(storage_root, partial(run_on, client, address)) if storage_root else None
         self.images = HostImages(client, address, self.secrets)
         self.logins = HostLogins(client, address, self.secrets)
 
@@ -255,13 +281,19 @@ class ContainerHost:
     def from_environment(cls, *, secrets: HostSecrets | None = None) -> ContainerHost:
         address = os.environ["LAUNCHPLANE_CONTAINER_HOST"]
         credentials = Path(os.environ["LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS"])
+        return cls.connect(address, credentials, secrets=secrets)
+
+    @classmethod
+    def connect(
+        cls, address: str, credentials: Path, *, secrets: HostSecrets | None = None, storage_root: str | None = None
+    ) -> ContainerHost:
         tls = TLSConfig(
             client_cert=(str(credentials / "cert.pem"), str(credentials / "key.pem")),
             ca_cert=str(credentials / "ca.pem"),
             verify=True,
         )
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
-        return cls(client, address, secrets=secrets)
+        return cls(client, address, secrets=secrets, storage_root=storage_root)
 
     def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | None) -> object:
         marks = PRODUCT_LABEL if lane is None else [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]
@@ -818,27 +850,21 @@ class ContainerHost:
                 answers[address] = await check(address, execute)
 
         remaining = inventory_time_left(deadline, "checking web addresses")
+
+        async def run(command: list[str]) -> CommandResult:
+            return await run_check(self, container, command, deadline)
+
         try:
-            async with asyncio.timeout(remaining), async_client(self.client) as client:
-                target = DockerContainer(client, id=container)
-
-                async def run(command: list[str]) -> CommandResult:
-                    try:
-                        return await run_check(target, command)
-                    except (DockerError, ClientError, OSError) as cause:
-                        raise ContainerHostError(f"Reading a page in {container} failed: {cause}") from cause
-
+            async with asyncio.timeout(remaining):
                 try:
                     async with asyncio.TaskGroup() as group:
                         for _ in range(min(ADDRESS_CHECKS_AT_ONCE, len(addresses))):
                             # noinspection PyAsyncCall
                             group.create_task(check_next(run))
-                except* (DockerError, ClientError, OSError, ContainerHostError) as errors:
+                except* (OSError, ContainerHostError) as errors:
                     raise ContainerHostError(f"Checking web addresses in {container} failed: {errors.exceptions[0]}") from errors
         except TimeoutError:
             raise ContainerHostError("The inventory deadline expired while checking web addresses. Read the host again.") from None
-        except (DockerError, ClientError, OSError) as error:
-            raise ContainerHostError(f"Connecting to {self.address} to check web addresses failed: {error}") from error
         return answers
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:

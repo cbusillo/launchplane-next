@@ -1,0 +1,8 @@
+[Unit]
+Description=Apply prepared Docker client trust
+After=docker.service
+ConditionPathExists=/var/lib/launchplane-host-trust/managed.pem
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/launchplane-host-access.py apply

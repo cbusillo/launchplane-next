@@ -84,6 +84,12 @@ for password in odoo-password postgres-password; do
     fi
 done
 
+uid_gid=$(docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec 'printf "%s:%s" "$(id -u)" "$(id -g)"')
+database_image=$(docker compose config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["db"]["image"])')
+database_group=$(docker run --rm --network none --entrypoint id "$database_image" -g postgres)
+chown "${uid_gid%:*}:$database_group" private/odoo-password
+chmod 0640 private/odoo-password
+
 touch .env
 set_default() {
     if ! grep -q "^$1=" .env; then printf '\n%s=%s\n' "$1" "$2" >> .env; fi
@@ -98,7 +104,6 @@ if [[ -n $storage ]] && ! grep -q '^LAUNCHPLANE_STORAGE_DATASET=.' .env; then
 fi
 
 if [[ $probe == 1 ]]; then
-    uid_gid=$(docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec 'printf "%s:%s" "$(id -u)" "$(id -g)"')
     install -d -m 755 -o "${uid_gid%:*}" -g "${uid_gid#*:}" holds holds/lifecycle
     cat > compose.bed-tests.yaml <<'YAML'
 x-probe: &probe
@@ -180,6 +185,9 @@ INITIALIZE
     web=$(docker compose ps -q odoo)
     worker=$(docker compose ps -q worker)
     port=$(docker compose port odoo 8069)
+    install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
+    systemctl daemon-reload
+    systemctl enable launchplane-odoo.service
 fi
 port=${port/#0.0.0.0:/127.0.0.1:}
 curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null

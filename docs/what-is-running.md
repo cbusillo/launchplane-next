@@ -95,6 +95,14 @@ The application uses the Docker SDK over mutual TLS. The Compose environment nam
 
 `./scripts/deploy-control` provisions passwords for a fresh test bed and calls `./scripts/issue-certificates` when the client TLS files are missing. The certificate helper configures the scratch Docker listener and restarts Docker if that listener changes. The deploy command keeps the installed `.env` settings, private credentials and control data. Existing installs use the [offline upgrade](../README.md#upgrade-the-installed-control-site).
 
+### Attached hosts on throwaway beds
+
+Use `./scripts/prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS DAYS` to prepare an assigned scratch host. Docker must already report live restore on. Enter the prepared name in **Launchplane → Hosts → New** and save as an administrator. The control timer verifies the attachment and makes the credential available to the web and executor. Assign the host on the product before its first lane request. Existing lanes keep their recorded host.
+
+The Hosts card reads Docker and the active certificate. It reports the expiry, check time, visible products and any part that could not be read. An administrator also sees renewal failures and when to act. Request history remains available if a product host is unreachable. When some hosts answer, `/running` includes their inventory and reports the other failures in `host_errors`.
+
+The control timer renews the client credential before expiry. It checks the replacement inside both Odoo roles before asking the scratch timer to retire the previous issuer. Scratch refuses to change trust if live restore is off. Keep the server's CA and private key under the host's certificate management. To check the Launchplane site from outside control, use `/web/health?db_server_status=1` with a request timeout.
+
 ## Choosing the test bed
 
 Use the shell helpers, URLs and credentials supplied by the person who assigned the throwaway bed. Use the same control and scratch pair throughout the watch.

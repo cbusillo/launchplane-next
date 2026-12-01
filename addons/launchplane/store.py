@@ -73,12 +73,22 @@ def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher
 
 class RequestStore:
     def __init__(
-        self, registry: Registry, gate: Gate, reader: api.Environment | None = None, *, inventory_deadline: float | None = None
+        self,
+        registry: Registry,
+        gate: Gate,
+        reader: api.Environment | None = None,
+        *,
+        inventory_deadline: float | None = None,
+        host_id: int | None = None,
     ) -> None:
         self.registry = registry
         self.gate = gate
         self.reader = reader
         self.inventory_deadline = inventory_deadline
+        self.host_id = host_id
+
+    def on_host(self) -> list[tuple[str, str, int | bool]]:
+        return [("lane_id.host_id", "=", self.host_id or False)]
 
     @contextmanager
     def transaction(self) -> Generator[api.Environment]:
@@ -225,7 +235,11 @@ class RequestStore:
                 lanes = env["launchplane.lane.registration"]
                 registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
                 if not registration:
-                    registration = lanes.create({"product_id": product.id, "name": asked.lane})
+                    if product["host_id"].id != (self.host_id or False):
+                        raise Refused("The product's host changed during admission. Retry the request.")
+                    registration = lanes.create({"product_id": product.id, "name": asked.lane, "host_id": self.host_id or False})
+                elif registration["host_id"].id != (self.host_id or False):
+                    raise Refused("The lane's host changed during admission. Retry the request.")
                 matching = model.create(
                     asked.model_dump(mode="json")
                     | {
@@ -248,27 +262,28 @@ class RequestStore:
 
     def unfinished(self) -> list[Kept]:
         with self.transaction() as env:
-            rows = records(env, MoveRequest).search([("stands", "in", ["waiting", "working"])])
+            rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["waiting", "working"])])
             links = readable_links(rows)
             return [with_history(row, links=links) for row in rows]
 
     def working(self) -> dict[tuple[str, str], Work]:
         with self.transaction() as env:
-            rows = records(env, MoveRequest).search([("stands", "=", "working")])
+            rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "=", "working")])
             return {(str(row.product), str(row.lane)): Work(row.work) for row in rows}
 
     def recent_cancels(self) -> list[Request]:
         since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=MINUTES_AN_ENDED_REQUEST_IS_SHOWN)
         with self.transaction() as env:
             rows = records(env, MoveRequest).search(
-                [("ended_at", ">", since), "|", ("cancel_asked_at", "!=", False), ("stands", "=", "replaced")], order="id"
+                [*self.on_host(), ("ended_at", ">", since), "|", ("cancel_asked_at", "!=", False), ("stands", "=", "replaced")],
+                order="id",
             )
             links = readable_links(rows)
             return [as_request(row, links=links) for row in rows]
 
     def next_up(self) -> list[Request]:
         with self.transaction() as env:
-            rows = records(env, MoveRequest).search([("stands", "in", ["working", "waiting"])], order="id")
+            rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["working", "waiting"])], order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
             heads = [lane[0] for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
             ready = [row for row in heads if not row.retry_at or row.retry_at <= now]

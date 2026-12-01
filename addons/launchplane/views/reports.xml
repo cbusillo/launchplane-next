@@ -3,7 +3,9 @@
         <field name="name">launchplane.product.form</field>
         <field name="model">launchplane.product</field>
         <field name="arch" type="xml">
-            <form><sheet><group><field name="name"/><field name="client_id"/><field name="responsible_id"/></group></sheet></form>
+            <form><sheet><group><field name="name"/><field name="client_id"/><field name="responsible_id"/>
+                <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
+            </group></sheet></form>
         </field>
     </record>
     <record id="product_list" model="ir.ui.view">

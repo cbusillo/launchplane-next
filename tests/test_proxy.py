@@ -12,10 +12,10 @@ from contextlib import closing
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
+from typing import TypedDict, Unpack
 from unittest.mock import AsyncMock
 
 import pytest
-from aiodocker.containers import DockerContainer
 from docker import DockerClient
 
 from launchplane import container_host
@@ -55,7 +55,7 @@ def test_a_host_full_of_slow_web_addresses_stops_at_one_deadline_with_no_checks_
     started: set[str] = set()
     stopped: set[str] = set()
 
-    async def held(_proxy: DockerContainer, command: list[str]) -> CommandResult:
+    async def held(_host: ContainerHost, _proxy: str, command: list[str], _deadline: float) -> CommandResult:
         [address] = command
         started.add(address)
         try:
@@ -76,6 +76,37 @@ def test_a_host_full_of_slow_web_addresses_stops_at_one_deadline_with_no_checks_
             asyncio.run(host.check_addresses(PROXY_NAME, addresses, visit, time.monotonic() + 0.2))
     assert 0 < len(started) < len(addresses)
     assert stopped == started
+
+
+def test_the_docker_sdk_check_disconnects_at_the_inventory_deadline() -> None:
+    async def check() -> None:
+        received = asyncio.Event()
+        disconnected = asyncio.Event()
+
+        async def silent_docker(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                received.set()
+                if not await reader.read():
+                    disconnected.set()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async def visit(address: str, run: RunCheck) -> CommandResult:
+            return await run([address])
+
+        async with await asyncio.start_server(silent_docker, "127.0.0.1", 0) as daemon:
+            _, port = daemon.sockets[0].getsockname()
+            endpoint = f"tcp://127.0.0.1:{port}"
+            with closing(DockerClient(base_url=endpoint, version=DOCKER_API_VERSION)) as client:
+                host = ContainerHost(client, endpoint)
+                with pytest.raises(ContainerHostError, match="inventory deadline"):
+                    await host.check_addresses(PROXY_NAME, ["one"], visit, time.monotonic() + 2)
+            assert received.is_set()
+            await asyncio.wait_for(disconnected.wait(), timeout=1)
+
+    asyncio.run(check())
 
 
 def loaded_from(files: dict[PurePosixPath, str]) -> str:
@@ -175,7 +206,13 @@ def edit(proxy: TraefikProxy, web_address: str, container: str | None) -> str:
     return proxy.edit(web_address, GENERATION, 1, proxy.read().route_of(web_address).installed, container)
 
 
-def ticking(host: ProxyHost, **seconds: float) -> TraefikProxy:
+class ProxyTiming(TypedDict, total=False):
+    steady_seconds: float
+    check_deadline_seconds: float
+    load_deadline_seconds: float
+
+
+def ticking(host: ProxyHost, **seconds: Unpack[ProxyTiming]) -> TraefikProxy:
     clock = iter(range(1000))
     return TraefikProxy(host, sleep=lambda _: host.load(), clock=lambda: next(clock), **seconds)
 

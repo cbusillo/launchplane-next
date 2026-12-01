@@ -22,3 +22,7 @@ access_admin_registered_lanes,Administrator reads registered lanes,launchplane.l
 access_staff_registered_lanes,Staff reads registered lanes,launchplane.lane.registration,launchplane.group_staff,r,
 access_client_registered_lanes,Client reads product lanes,launchplane.lane.registration,launchplane.group_client,r,"[('product_id', 'access', 'read')]"
 access_agent_registered_lanes,Agent reads registered lanes,launchplane.lane.registration,launchplane.group_agent,r,
+access_admin_attach_host,Administrator attaches prepared hosts,launchplane.host,base.group_system,cr,
+access_staff_hosts,Staff reads hosts,launchplane.host,launchplane.group_staff,r,
+access_agent_hosts,Agent reads hosts,launchplane.host,launchplane.group_agent,r,
+access_client_hosts,Client reads hosts with visible products,launchplane.host,launchplane.group_client,r,

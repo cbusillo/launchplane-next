@@ -13,7 +13,7 @@ NEW_KEY = "openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256"
 ENSURE_AUTHORITY = f"""
 set -eu; umask 077; mkdir -p /root/launchplane-ca; cd /root/launchplane-ca
 [ -f ca-key.pem ] || {NEW_KEY} -out ca-key.pem
-[ -f ca.pem ] || openssl req -x509 -new -key ca-key.pem -days 3650 -subj "/CN=Launchplane test bed CA" \\
+[ -f ca.pem ] || openssl req -x509 -new -key ca-key.pem -days 365 -subj "/CN=Launchplane test bed CA" \\
   -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.pem
 cat ca.pem
 """
@@ -28,7 +28,7 @@ chown "$OWNER:$GROUP" ca.pem key.pem
 
 SIGN = """
 set -eu; cd /root/launchplane-ca; printf '%b' "$EXTENSIONS" > request.ext
-openssl x509 -req -in /dev/stdin -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 3650 -extfile request.ext 2>/dev/null
+openssl x509 -req -in /dev/stdin -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 30 -extfile request.ext 2>/dev/null
 """
 
 INSTALL = 'set -eu; cd "$DIRECTORY"; cat > cert.pem; chown "$OWNER:$GROUP" cert.pem; chmod 644 cert.pem'
@@ -37,6 +37,11 @@ LISTEN_ON_PRIVATE_ADDRESS = """
 set -eu; override=/etc/systemd/system/docker.service.d/launchplane-tls.conf; mkdir -p "$(dirname "$override")"
 printf '[Service]\\nExecStart=\\nExecStart=%s\\n' "$DOCKERD" > "$override.new"
 if cmp -s "$override.new" "$override"; then rm "$override.new"; exit; fi
+if [ -n "$(docker ps -q)" ] && [ "$(docker info --format '{{.LiveRestoreEnabled}}')" != true ]; then
+    rm "$override.new"
+    echo 'Docker live restore is off. The test-bed listener was not changed.' >&2
+    exit 1
+fi
 mv "$override.new" "$override"; systemctl daemon-reload; systemctl restart docker; echo restarted
 """
 

@@ -14,6 +14,7 @@ class Product(models.Model):
     team_id = fields.Many2one("helpdesk.ticket.team", required=True, ondelete="restrict", copy=False)
     name = fields.Char(compute="_compute_name", inverse="_inverse_name", store=True, required=True, copy=True)
     description = Description()
+    host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
     client_id = fields.Many2one(
         related="team_id.portal_partner_id", string="Client", readonly=False, store=True, required=True, copy=True

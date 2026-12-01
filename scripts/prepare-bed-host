@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# != 5 || ! $3 =~ ^[a-z0-9][a-z0-9-]{0,62}$ || ! $4 =~ ^[a-z0-9][a-z0-9.-]*\.shiny$ || ! $5 =~ ^[0-9]+$ ]]; then
+    echo 'Usage: prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS DAYS' >&2
+    exit 2
+fi
+control=$1 scratch=$2 name=$3 address=$4 days=$5
+if [[ ${control##*/} != lp-control-tb* || ${scratch##*/} != lp-scratch-tb* || $address != lp-tb*-host.shiny ]]; then
+    echo 'Use the assigned throwaway bed helpers and scratch address.' >&2
+    exit 2
+fi
+
+install_file() {
+    local helper=$1 target=$2 source=$3 remote
+    printf -v remote 'umask 077; cat > %q; chmod 0644 %q' "$target" "$target"
+    "$helper" "$remote" < "$source"
+}
+
+install_file "$scratch" /opt/launchplane-host-access.py deploy/odoo/host_access.py
+for unit in launchplane-host-trust.service launchplane-host-trust.timer; do
+    install_file "$scratch" "/etc/systemd/system/$unit" "deploy/odoo/$unit"
+done
+for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
+    install_file "$control" "/etc/systemd/system/$unit" "deploy/odoo/$unit"
+done
+
+if ! "$scratch" 'docker info --format "{{.LiveRestoreEnabled}}"' | grep -qx true; then
+    echo 'Docker live restore is off. Enable it on this bed before changing trust.' >&2
+    exit 1
+fi
+storage=$("$scratch" 'zfs list -H -t filesystem -o name | awk "/\/lp-beds\/[^\/]+$/ { print }"')
+printf -v prepare 'cd /opt/launchplane-odoo/deploy/odoo && umask 077 && python3 host_access.py prepare %q %q %q %q' \
+    "$name" "tcp://$address:2376" "$storage" "$days"
+server_ca=$("$scratch" 'test -f /var/lib/launchplane-host-trust/base.pem && cat /var/lib/launchplane-host-trust/base.pem || cat /etc/docker/tls/ca.pem')
+issuer=$(printf '%s\n' "$server_ca" | "$control" "$prepare")
+printf '%s\n' "$issuer" | "$scratch" '
+set -eu
+install -d -m 0700 /var/lib/launchplane-host-trust
+cd /var/lib/launchplane-host-trust
+umask 077
+if [ ! -e base.pem ]; then cp /etc/docker/tls/ca.pem base.pem; cp base.pem applied.pem; fi
+cat > managed.new
+test -s managed.new
+mv managed.new managed.pem
+if ! docker container inspect launchplane-host-trust >/dev/null 2>&1; then
+    docker run --pull never --detach --name launchplane-host-trust --network none --read-only --restart always \
+        --cap-drop ALL --mount type=bind,src=/var/lib/launchplane-host-trust,dst=/inbox busybox:1.37 tail -f /dev/null >/dev/null
+fi
+systemctl daemon-reload
+systemctl start launchplane-host-trust.service
+systemctl enable --now launchplane-host-trust.timer
+'
+"$control" 'systemctl daemon-reload; systemctl enable --now launchplane-host-renewal.timer'

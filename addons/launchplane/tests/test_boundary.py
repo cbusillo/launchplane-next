@@ -5,11 +5,9 @@ from unittest.mock import patch
 from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
-from launchplane.docker_answers import ContainerHostError
 from launchplane.record import Gate, Reply
 from launchplane.secret_boundary import SECRET_REMOVED
 
-from .. import boundary, controllers
 from .. import requests as request_model
 from ..boundary import process_secrets
 from ..executor import CRASH_LIMIT, CRASH_WINDOW_SECONDS, Crash, CrashWindow
@@ -75,31 +73,37 @@ class TestAnswerBoundary(HttpCase):
         keys = self.env["res.users.apikeys"].with_user(self.env.ref("base.user_admin"))
         # noinspection PyProtectedMember,PyUnresolvedReferences
         key = keys._generate("launchplane", "answer fixture", datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
-        # noinspection PyUnresolvedReferences
-        with patch.object(controllers, "read_secrets"):
-            reply = self.url_open(f"/requests/{request.id}", headers={"Authorization": f"Bearer {key}"})  # pyright: ignore[reportUnknownMemberType]
+        reply = self.url_open(f"/requests/{request.id}", headers={"Authorization": f"Bearer {key}"})  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(reply.status_code, 200)
         self.assertNotIn(WITNESS, reply.text)
         self.assertEqual(reply.json()["error"], SECRET_REMOVED)
 
-    def test_the_native_request_form_cleans_an_old_diagnostic_on_read(self) -> None:
+    def test_the_native_request_form_shows_a_saved_wait_while_scratch_is_unreachable(self) -> None:
         witness = WITNESS + "-form"
+        process_secrets.note([witness])
+        reason = f"Docker did not answer. {witness}"
         row = self.env["launchplane.request"].create(
-            {"product": "secret-form", "lane": "testing", "work": "moving", "stands": "failed", "error": witness}
+            {"product": "secret-form", "lane": "testing", "work": "moving", "stands": "working"}
         )
+        attempt = self.env["launchplane.attempt"].create({"request_id": row.id})
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+        with patch.object(store, "open_attempt", return_value=nullcontext(attempt)):
+            store.leave_open(attempt.ids[0], reason)
         new_test_user(self.env, login="boundary-staff", groups="launchplane.group_staff")  # pyright: ignore[reportUnknownVariableType]
         self.authenticate("boundary-staff", "boundary-staff")  # pyright: ignore[reportUnknownMemberType]
         payload: dict[str, object] = {
             "jsonrpc": "2.0",
-            "params": {"model": "launchplane.request", "method": "web_read", "args": [row.ids, {"error": {}}], "kwargs": {}},
+            "params": {
+                "model": "launchplane.request",
+                "method": "web_read",
+                "args": [row.ids, {"error": {}, "wait_reason": {}, "next_actor": {}}],
+                "kwargs": {},
+            },
         }
         # noinspection PyUnresolvedReferences
-        with patch.object(boundary, "read_secrets", side_effect=ContainerHostError("scratch not ready")):
-            unavailable = self.url_open("/web/dataset/call_kw", json=payload)  # pyright: ignore[reportUnknownMemberType]
-        self.assertNotIn(witness, unavailable.text)
-        self.assertIn("Launchplane cannot safely read request history", unavailable.text)
-        # noinspection PyUnresolvedReferences
-        with patch.object(boundary, "read_secrets", side_effect=lambda: process_secrets.note([witness])):
+        with patch.object(request_model, "executor_running", return_value=True):
             response = self.url_open("/web/dataset/call_kw", json=payload)  # pyright: ignore[reportUnknownMemberType]
         self.assertNotIn(witness, response.text)
-        self.assertEqual(response.json()["result"][0]["error"], SECRET_REMOVED)
+        self.assertEqual(response.json()["result"][0]["error"], f"Docker did not answer. {SECRET_REMOVED}")
+        self.assertEqual(response.json()["result"][0]["wait_reason"], response.json()["result"][0]["error"])
+        self.assertEqual(response.json()["result"][0]["next_actor"], "Lane worker")

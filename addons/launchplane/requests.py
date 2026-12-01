@@ -41,6 +41,7 @@ class LaneRegistration(models.Model):
     _description = "Registered lane"
 
     product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    host_id = fields.Many2one("launchplane.host", readonly=True, ondelete="restrict", index=True)
     name = fields.Char(required=True)
     purpose = fields.Char(compute="_compute_purpose")
     change_number = fields.Char(compute="_compute_purpose")

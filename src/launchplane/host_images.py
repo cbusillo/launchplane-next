@@ -2,13 +2,11 @@ import json
 import logging
 import os
 import signal
-import ssl
 import subprocess
 import sys
 import time
 from contextlib import suppress
 
-from aiodocker import Docker
 from docker import DockerClient
 from docker.auth import resolve_repository_name
 from docker.errors import ImageNotFound
@@ -18,15 +16,6 @@ from launchplane.host_secrets import HostSecrets
 from launchplane.secret_boundary import cleaned
 
 PULL_SECONDS = 180.0
-
-
-def async_client(client: DockerClient) -> Docker:
-    api = client.api
-    tls = None
-    if isinstance(api.cert, tuple):
-        tls = ssl.create_default_context(cafile=api.verify if isinstance(api.verify, str) else None)
-        tls.load_cert_chain(*api.cert)
-    return Docker(url=api.base_url, ssl_context=tls)
 
 
 class HostImages:

@@ -7,7 +7,7 @@ from typing import cast
 from docker.errors import DockerException
 from odoo import http, models
 from odoo.http import request
-from werkzeug.exceptions import HTTPException, ServiceUnavailable
+from werkzeug.exceptions import HTTPException
 from werkzeug.wrappers import Request
 
 from launchplane.container_host import ContainerHost
@@ -60,11 +60,6 @@ class IrHttp(models.AbstractModel):
         # noinspection PyProtectedMember,PyUnresolvedReferences
         super()._post_dispatch(response)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         model = launchplane_model()
-        if model in {"launchplane.request", "launchplane.attempt", "launchplane.event"}:
-            try:
-                read_secrets()
-            except ContainerHostError, DockerException, OSError:
-                raise ServiceUnavailable("Launchplane cannot safely read request history. Try again when scratch answers.") from None
         if model:
             clean_rpc_response(response)
 

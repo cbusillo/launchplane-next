@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for staged Docker client trust
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=2s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

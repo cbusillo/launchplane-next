@@ -36,8 +36,10 @@ class HeldLogins(Held, HostLogins):
 class HeldHost(Held, ContainerHost):
     held_as = "host"
 
-    def __init__(self, client: docker.DockerClient, address: str, *, secrets: HostSecrets | None = None) -> None:
-        super().__init__(client, address, secrets=secrets)
+    def __init__(
+        self, client: docker.DockerClient, address: str, *, secrets: HostSecrets | None = None, storage_root: str | None = None
+    ) -> None:
+        super().__init__(client, address, secrets=secrets, storage_root=storage_root)
         self.logins = HeldLogins(client, address, self.secrets)
 
     def create(self, options: RunOptions) -> Container:

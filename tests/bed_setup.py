@@ -86,7 +86,9 @@ done
     on_bed(control, command, given=registry_auth(control, registry))
 
 
-def deployed_settings(control: list[str], scratch: list[str], env: dict[str, str]) -> dict[str, str]:
+def deployed_settings(
+    control: list[str], scratch: list[str], env: dict[str, str], *, public_fixtures: bool = False
+) -> dict[str, str]:
     if not env.get("LAUNCHPLANE_URL") or not env.get("LAUNCHPLANE_SCRATCH_ADDRESS"):
         raise ValueError("Set the assigned control URL and scratch address before setting up the bed tests.")
     deployed = subprocess.check_output([ROOT / "scripts/deploy-control"], env=env | PROBES, stderr=sys.stderr, text=True)  # noqa: S603
@@ -108,7 +110,8 @@ def deployed_settings(control: list[str], scratch: list[str], env: dict[str, str
     on_bed(
         scratch, f"docker image inspect {image} >/dev/null 2>&1 || sh -s", given=(ROOT / "deploy/build-storage-helper").read_text()
     )
-    prepare_odoo_images(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"])
+    if not public_fixtures:
+        prepare_odoo_images(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"])
     url = test_url(env["LAUNCHPLANE_URL"])
     visitor = env.get("LAUNCHPLANE_VISITOR_URL") or urlunsplit(("http", f"{env['LAUNCHPLANE_SCRATCH_ADDRESS']}:80", "", "", ""))
     return (
@@ -145,6 +148,7 @@ def prepare_people_site(environment: dict[str, str]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Deploy and prepare an assigned bed for Launchplane tests.")
     parser.add_argument("--revoke", action="store_true", help="Revoke the bearer named in the exported test settings.")
+    parser.add_argument("--public-fixtures", action="store_true", help="Skip prewarming the private TK test images.")
     parser.add_argument(
         "command", nargs=argparse.REMAINDER, help="Run this command with the test settings and revoke its bearer on exit."
     )
@@ -163,7 +167,7 @@ def main() -> int:
             Path(path).unlink(missing_ok=True)
         return 0
 
-    settings = deployed_settings(control, scratch, env)
+    settings = deployed_settings(control, scratch, env, public_fixtures=args.public_fixtures)
     web = settings["LAUNCHPLANE_CONTROL_CONTAINER"]
     name = f"launchplane-watch-bed-{uuid4()}"
     settings["LAUNCHPLANE_TEST_KEY_NAME"] = name
