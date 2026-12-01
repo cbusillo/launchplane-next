@@ -1,0 +1,141 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+read -r -a control <<< "${LAUNCHPLANE_CONTROL_SHELL:-lp-control}"
+scratch=${LAUNCHPLANE_SCRATCH_ADDRESS:-docker-lp-scratch.shiny}
+if [[ ! $scratch =~ ^[a-zA-Z0-9.-]+$ ]]; then
+    echo 'Supply the assigned scratch hostname in LAUNCHPLANE_SCRATCH_ADDRESS.' >&2
+    exit 2
+fi
+revision=$(git rev-parse HEAD)
+tag=launchplane-bed:$revision
+storage=${LAUNCHPLANE_STORAGE_DATASET:-}
+probe=0
+if [[ ${LAUNCHPLANE_EXECUTOR_PROOF:-0} == 1 || ${LAUNCHPLANE_FIRST_START_PROBE:-0} == 1 ]]; then probe=1; fi
+
+on_control() {
+    local command
+    printf -v command 'bash -c %q bash' "$1"
+    shift
+    local argument
+    for argument in "$@"; do printf -v command '%s %q' "$command" "$argument"; done
+    "${control[@]}" "$command"
+}
+
+git archive HEAD deploy/odoo addons src pyproject.toml uv.lock tests/odoo_probe |
+    on_control "$(cat <<'BASH'
+set -euo pipefail
+revision=$1 tag=$2 scratch=$3 storage=$4 probe=$5
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT
+umask 077
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+tar -xf - -C "$stage"
+# Keep the source image available for offline backup on redeploy.
+if ! docker image inspect "$tag" >/dev/null 2>&1; then
+    LAUNCHPLANE_ODOO_IMAGE="$tag" docker compose -f "$stage/deploy/odoo/compose.yaml" build --build-arg "LAUNCHPLANE_REVISION=$revision" odoo
+fi
+if [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag") != "$revision" ]]; then
+    echo "The staged image $tag does not identify checkout $revision." >&2
+    exit 1
+fi
+candidate=$(docker image inspect --format '{{.Id}}' "$tag")
+
+mkdir -p /opt/launchplane-odoo
+cp -a "$stage"/{deploy,addons,src,tests,pyproject.toml,uv.lock} /opt/launchplane-odoo/
+cd /opt/launchplane-odoo/deploy/odoo
+install -d -m 700 private
+if ! docker volume inspect launchplane-odoo_database >/dev/null 2>&1; then
+    for password in odoo-password postgres-password; do
+        if [[ ! -s private/$password ]]; then openssl rand -hex 32 > "private/$password"; fi
+    done
+fi
+for password in odoo-password postgres-password; do
+    if [[ ! -s private/$password ]]; then
+        echo "The existing control database needs private/$password." >&2
+        exit 1
+    fi
+done
+
+touch .env
+set_default() {
+    if ! grep -q "^$1=" .env; then printf '\n%s=%s\n' "$1" "$2" >> .env; fi
+}
+set_default LAUNCHPLANE_CONTAINER_HOST "tcp://$scratch:2376"
+set_default LAUNCHPLANE_PUBLIC_ORIGIN "http://$scratch"
+set_default ODOO_LISTEN_ADDRESS 0.0.0.0
+set_default LAUNCHPLANE_ODOO_IMAGE "$candidate"
+if [[ -n $storage ]]; then set_default LAUNCHPLANE_STORAGE_DATASET "$storage"; fi
+
+if [[ $probe == 1 && ! -e compose.override.yaml ]]; then
+    cat > compose.override.yaml <<'YAML'
+x-probe: &probe
+  environment:
+    ODOO_SERVER_WIDE_MODULES: base,web,launchplane,launchplane_probe
+    LAUNCHPLANE_HOLDS: /run/launchplane-proof
+    LAUNCHPLANE_FIRST_START_PROBE: "1"
+  volumes:
+    - ./holds:/run/launchplane-proof
+    - ../../tests/odoo_probe:/opt/project/addons/launchplane_probe:ro
+services:
+  odoo: *probe
+  worker: *probe
+YAML
+fi
+BASH
+)" "$revision" "$tag" "$scratch" "$storage" "$probe"
+
+if ! on_control 'cd /opt/launchplane-odoo/deploy/odoo && test -s tls/cert.pem && test -s tls/key.pem && test -s tls/ca.pem'; then
+    LAUNCHPLANE_ODOO_DEPLOY=/opt/launchplane-odoo/deploy/odoo ./scripts/issue-certificates
+fi
+
+on_control "$(cat <<'BASH'
+set -euo pipefail
+cd /opt/launchplane-odoo/deploy/odoo
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT
+candidate=$(docker image inspect --format '{{.Id}}' "$1")
+runs_candidate() {
+    [[ -n $1 && $(docker inspect --format '{{.Image}} {{.State.Status}}' "$1") == "$candidate running" ]]
+}
+if [[ -d self-state/gate/routes ]]; then
+    web=$(PYTHONPATH=../../src python3 self/host.py --active)
+    worker=${web/lp-web-/lp-worker-}
+    if [[ -e offline-backups/pending ]] || ! runs_candidate "$web" || ! runs_candidate "$worker"; then
+        docker tag "$candidate" "launchplane-approved:${candidate#sha256:}"
+        ./upgrade-offline "$candidate"
+    fi
+    port=$(docker port lp-control-proxy 8069/tcp)
+else
+    web=$(docker compose ps -aq odoo)
+    worker=$(docker compose ps -aq worker)
+    if [[ ! -e offline-backups/pending ]] && runs_candidate "$web" && runs_candidate "$worker"; then
+        LAUNCHPLANE_ODOO_IMAGE="$candidate" docker compose up -d --no-build --pull never --wait odoo worker </dev/null
+    elif [[ -n $web || -n $worker || -e offline-backups/pending ]]; then
+        ./upgrade-offline "$candidate"
+    else
+        export LAUNCHPLANE_ODOO_IMAGE=$candidate
+        docker compose up -d --wait db </dev/null
+        docker compose run --rm --pull never --no-deps -T odoo odoo -c /etc/odoo.conf \
+            -d launchplane_odoo -i launchplane --without-demo --no-http --max-cron-threads=0 --stop-after-init </dev/null
+        ./retire-prototype
+        docker compose up -d --no-build --pull never --wait odoo worker </dev/null
+    fi
+    web=$(docker compose ps -q odoo)
+    worker=$(docker compose ps -q worker)
+    port=$(docker compose port odoo 8069)
+fi
+port=${port/#0.0.0.0:/127.0.0.1:}
+curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
+for container in "$web" "$worker"; do
+    test "$(docker inspect --format '{{.Image}} {{.State.Status}}' "$container")" = "$candidate running"
+done
+printf 'Odoo is serving on port 8701 from %s.\n' "$candidate"
+web_name=$(docker inspect --format '{{.Name}}' "$web")
+worker_name=$(docker inspect --format '{{.Name}}' "$worker")
+printf 'LAUNCHPLANE_CONTROL_CONTAINER=%s\n' "${web_name#/}"
+printf 'LAUNCHPLANE_WORKER_CONTAINER=%s\n' "${worker_name#/}"
+BASH
+)" "$tag"

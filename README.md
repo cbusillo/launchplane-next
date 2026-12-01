@@ -20,6 +20,10 @@ The watch checks signed-in and anonymous reads, raw JSON cancellation, database 
 
 For a bed using the default `launchplane-odoo` Compose project, omit `--project`.
 
+## Deploy a checkout to a test bed
+
+From the checkout, run `./scripts/deploy-control` with the assigned `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_SCRATCH_ADDRESS`. It builds the checkout's `HEAD` on control, initializes a fresh Odoo database or runs the existing offline upgrade, and verifies the web and executor image. It prints both container names. The bed tests use the Odoo address on port 8701 and a disposable bearer with the `launchplane` scope. [Bed settings and test options](docs/what-is-running.md#choosing-the-test-bed)
+
 ## Odoo on bed 1
 
 Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
@@ -61,7 +65,7 @@ If the upgrade fails, retry with the same image ID or run `./upgrade-offline --r
 
 On a bed that ran the prototype, the upgrade also stops, disables and removes that service and its installed command. Replace bookmarks and API URLs on port 8700 with the Odoo URL on 8701. The browser opens **Launchplane → Lanes** at `/odoo/launchplane-lanes`. API callers use the same request and inventory paths with a scoped Odoo bearer.
 
-A fresh bed uses `./scripts/issue-certificates` with its assigned shell helpers and built Odoo image. The client material goes into the installation’s `tls/` directory. See [the bed settings](docs/what-is-running.md#choosing-the-test-bed).
+A fresh bed gets its scratch certificates through `./scripts/deploy-control`. The client material goes into the installation’s `tls/` directory. See [the bed settings](docs/what-is-running.md#choosing-the-test-bed).
 
 ## Client issue reports
 

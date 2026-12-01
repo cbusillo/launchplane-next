@@ -93,20 +93,13 @@ Refresh the Odoo list to read the host again. The Lanes view shows the latest mo
 
 The application uses the Docker SDK over mutual TLS. The Compose environment names the scratch API in `LAUNCHPLANE_CONTAINER_HOST`, for example `tcp://docker-lp-scratch.shiny:2376`. Compose mounts the installation’s `tls/` directory at `/run/launchplane/tls` in both roles.
 
-On a fresh test bed, install the Compose files and provision its two PostgreSQL password files under `private/`. Set the paired scratch address in the deployment’s `.env`. Build the Odoo image with `docker compose build odoo` on control, then run `./scripts/issue-certificates` from the checkout with the assigned helper settings. It provisions the Odoo image user’s TLS files and configures the scratch Docker listener. A new listener configuration restarts scratch Docker.
-
-Initialize the control database from the deployment directory before starting the application roles:
-
-```sh
-docker compose run --rm -T odoo odoo -c /etc/odoo.conf -i launchplane --without-demo --no-http --stop-after-init
-docker compose up -d --no-build odoo worker
-```
-
-Apply the bed’s sign-in setup, then confirm a signed-in `GET /running` returns scratch inventory.
+`./scripts/deploy-control` provisions passwords for a fresh test bed and calls `./scripts/issue-certificates` when the client TLS files are missing. The certificate helper configures the scratch Docker listener and restarts Docker if that listener changes. The deploy command keeps the installed `.env` settings, private credentials and control data. Existing installs use the [offline upgrade](../README.md#upgrade-the-installed-control-site).
 
 ## Choosing the test bed
 
 Use the shell helpers, URLs and credentials supplied by the person who assigned the throwaway bed. Use the same control and scratch pair throughout the watch.
+
+Run `./scripts/deploy-control` from the checkout to deploy its committed `HEAD` to that control. The command prints the serving container names. The standard port is 8701. The control hostnames are `launchplane.shiny` for bed 1, `launchplane-2.shiny` for bed 2, `lp-tb300.shiny` for bed 300 and `lp-tb302.shiny` for bed 302. If the port is bound to loopback, use the Odoo watch or forward it through the assigned helper. For example, run `lp-control-2 -N -L 127.0.0.1:18701:127.0.0.1:8701` in a separate shell and give the tests `http://127.0.0.1:18701`.
 
 | Setting | Used for |
 | --- | --- |
@@ -114,9 +107,13 @@ Use the shell helpers, URLs and credentials supplied by the person who assigned 
 | `LAUNCHPLANE_SCRATCH_ADDRESS`, `LAUNCHPLANE_VISITOR_URL` | Scratch hostname and optional separate visitor URL |
 | `LAUNCHPLANE_ODOO_DEPLOY` | Control Compose directory, normally `/opt/launchplane-odoo/deploy/odoo` |
 | `LAUNCHPLANE_URL` | The Odoo HTTP listener, normally port 8701 |
+| `LAUNCHPLANE_ODOO_URL` | The same URL, for `tests/test_odoo_running.py` |
 | `LAUNCHPLANE_TEST_BEARER` | A disposable administrator key with the `launchplane` scope |
-| `LAUNCHPLANE_CONTROL_CONTAINER`, `LAUNCHPLANE_WORKER_CONTAINER` | Explicit containers for a named deployment when Compose discovery is unsuitable |
-| `LAUNCHPLANE_EXECUTOR_PROOF` | Set to 1 with the test-only addon probe loaded in both roles |
+| `LAUNCHPLANE_CONTROL_CONTAINER`, `LAUNCHPLANE_WORKER_CONTAINER` | The web and executor names printed by deployment. The default Compose names are `launchplane-odoo-odoo-1` and `launchplane-odoo-worker-1`. Use the printed slot names on an enrolled bed. |
+| `LAUNCHPLANE_EXECUTOR_PROOF`, `LAUNCHPLANE_FIRST_START_PROBE` | Set to `1` for the corresponding interruption and first-start tests. On a fresh bed either enables the test addon in both roles at deploy time. Existing beds keep their configured Compose override. |
+| `LAUNCHPLANE_STORAGE_DATASET` | The assigned parent ZFS dataset, set before deploying a fresh bed for storage tests. An existing bed uses its configured dataset. |
+
+The [Odoo watch](../README.md#watch-launchplane-in-odoo) issues and revokes its own bearer. For direct `pytest` runs, supply `LAUNCHPLANE_TEST_BEARER`. People, self-release, cold fetch and OPW-sized rehearsals use their own opt-in settings and fixtures.
 
 ```sh
 uv run pytest -v tests/test_bed_what_is_running.py
