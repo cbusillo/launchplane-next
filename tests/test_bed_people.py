@@ -3,14 +3,17 @@ import os
 import shlex
 from collections.abc import Generator, Iterator
 from contextlib import ExitStack, contextmanager
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
 import pytest
 import requests
 
-from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, move_lane, odoo_compose, on_control, on_scratch, wait_for
+from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, move_lane, odoo_shell, on_scratch, wait_for
 from tests.website_builds import WEBSITE_A, WEBSITE_B
+
+CLIENT_INVENTORY_LIMIT_SECONDS = 20
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -25,11 +28,6 @@ BROWSER_NAVIGATION = {
     "Sec-Fetch-Site": "same-origin",
     "Sec-Fetch-User": "?1",
 }
-
-
-def odoo_shell(code: str) -> str:
-    cmd = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --log-level=error"
-    return on_control(f"{odoo_compose()} exec -T odoo sh -ec {shlex.quote(cmd)}", given=code)
 
 
 @contextmanager
@@ -77,8 +75,8 @@ def signed_in(account: dict[str, Any]) -> requests.Session:
     return client
 
 
-def rpc(client: requests.Session, model: str, method: str, args: list[Any]) -> dict[str, Any]:
-    params: dict[str, Any] = {"model": model, "method": method, "args": args, "kwargs": {}}
+def rpc(client: requests.Session, model: str, method: str, args: list[Any], **kwargs: object) -> dict[str, Any]:
+    params: dict[str, Any] = {"model": model, "method": method, "args": args, "kwargs": kwargs}
     result = client.post(f"{LAUNCHPLANE_URL}/web/dataset/call_kw", json={"jsonrpc": "2.0", "params": params}, timeout=60)
     result.raise_for_status()
     return result.json()
@@ -300,7 +298,7 @@ def test_replacement_registration_cannot_read_the_old_host_resources() -> None:
         response.raise_for_status()
         leaked = [
             key
-            for key in ("lanes", "instances", "data_sets", "networks", "web_addresses", "cards")
+            for key in ("lanes", "instances", "data_sets", "networks", "web_addresses")
             if name in json.dumps(response.json()[key])
         ]
         counts = {model: rpc(second, model, "search_count", [domain])["result"] for model in models}
@@ -367,12 +365,53 @@ def test_client_sees_the_data_set_of_a_normal_move_and_staff_see_its_result(peop
     check_client_data_set_and_last_move(people, postgres_website)
 
 
+def timed_client_inventory(client: requests.Session) -> requests.Response:
+    started = monotonic()
+    response = client.get(f"{LAUNCHPLANE_URL}/running", timeout=CLIENT_INVENTORY_LIMIT_SECONDS)
+    elapsed = monotonic() - started
+    response.raise_for_status()
+    assert elapsed < CLIENT_INVENTORY_LIMIT_SECONDS, f"Client inventory took {elapsed:.2f} seconds."
+    return response
+
+
+def test_recent_completed_requests_do_not_delay_or_expand_client_inventory() -> None:
+    with sample_people() as people:
+        own, other = people["first"], people["second"]
+        expected = int(
+            odoo_shell(f"""from odoo import fields
+requests = env["launchplane.request"].with_context(tracking_disable=True)
+actor = env.ref("base.user_admin")
+now = fields.Datetime.now()
+base = {{"work": "moving", "asked_by": actor.login, "asked_by_id": actor.id, "ended_at": now}}
+requests.create([
+    base | {{"product_id": {own["product"]:d}, "product": {own["login"]!r}, "lane": f"completed-{{i}}", "stands": "done"}}
+    for i in range(32)
+])
+own, other = requests.create([
+    base | {{"product_id": product, "product": name, "lane": "testing", "stands": "cancelled",
+            "cancel_asked_at": now, "cancel_asked_by_id": user}}
+    for product, name, user in (
+        ({own["product"]:d}, {own["login"]!r}, {own["user"]:d}), ({other["product"]:d}, {other["login"]!r}, {other["user"]:d})
+    )
+])
+env.cr.commit()
+print(own.id)
+""")
+        )
+        with signed_in(own) as client:
+            response = timed_client_inventory(client)
+        body = response.json()
+        assert [row["id"] for row in body["cancels"]] == [expected]
+        assert body["cancels"][0]["asked_by_id"] is None
+        assert body["cancels"][0]["cancel_asked_by_id"] == own["user"]
+        assert not body["requests"] and other["login"] not in response.text
+
+
 def check_client_data_set_and_last_move(people: dict[str, Any], image: str) -> None:
     product, lane = people["first"]["login"], "database-watch"
     domain = [["product", "=", product], ["lane", "=", lane]]
     with signed_in(people["first"]) as client, signed_in(people["staff"]) as staff:
-        body = client.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
-        body.raise_for_status()
+        body = timed_client_inventory(client)
         sets = [row["data_set"] for row in body.json()["data_sets"] if (row["product"], row["lane"]) == (product, lane)]
         rows = rpc(client, "launchplane.data.set", "search_read", [domain, ["data_set"]])["result"]
         [moved] = rpc(staff, "launchplane.lane", "search_read", [domain, ["last_move_id", "last_move_status"]])["result"]
@@ -419,8 +458,7 @@ def test_the_creating_request_keeps_an_unstamped_volume_visible_after_a_later_mo
         with signed_in(people["first"]) as client:
             domain = [["product", "=", product], ["lane", "=", "database-watch"]]
             assert rpc(client, "launchplane.data.set", "search_count", [domain])["result"] == 0
-            body = client.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
-            body.raise_for_status()
+            body = timed_client_inventory(client)
             assert not any(d["product"] == product and d["lane"] == "database-watch" for d in body.json()["data_sets"])
 
 
@@ -442,3 +480,42 @@ def test_a_replacement_description_cannot_change_which_build_staff_see_serving()
         assert row["serving_build"] == image
         with signed_in(people["second"]) as replacement:
             assert rpc(replacement, "launchplane.instance", "search_count", [domain])["result"] == 0
+
+
+def test_request_chatter_and_files_follow_the_registered_product(people: dict[str, Any]) -> None:
+    own, other = people["first"], people["second"]
+    request = own["request"]
+    records = json.loads(
+        odoo_shell(f"""import json
+r = env["launchplane.request"].browse({request})
+note = r.message_post(body="Private note", subtype_xmlid="mail.mt_note",
+                      attachments=[("private.txt", b"private request attachment")])
+print(json.dumps([note.id, note.attachment_ids.id]))
+env.cr.commit()
+""")
+    )
+    note, attachment = records
+    with signed_in(own) as viewer, signed_in(other) as peer, signed_in(people["staff"]) as staff:
+        body = {
+            "thread_model": "launchplane.request",
+            "thread_id": request,
+            "post_data": {"body": "Customer request update", "message_type": "comment", "subtype_xmlid": "mail.mt_comment"},
+        }
+        message = {"jsonrpc": "2.0", "params": body}
+        url = f"{LAUNCHPLANE_URL}/mail/message/post"
+        posted = viewer.post(url, json=message, timeout=15).json()
+        assert posted.get("result"), posted["error"]["data"]["message"]
+        number = posted["result"]["message_id"]
+        visible = rpc(viewer, "mail.message", "search", [[["id", "in", [number, note]]]])
+        assert visible["result"] == [number]
+        assert rpc(peer, "mail.message", "search", [[["id", "=", number]]])["result"] == []
+        assert not peer.post(url, json=message, timeout=15).json().get("result")
+        assert rpc(peer, "launchplane.request", "message_post", [[request]], body="External")["error"]
+        path = f"{LAUNCHPLANE_URL}/web/content/{attachment}"
+        assert staff.get(path, timeout=15).status_code == 200
+        for client in (viewer, peer):
+            assert client.get(path, timeout=15).status_code in (403, 404)
+            assert not rpc(client, "ir.attachment", "search", [[["id", "=", attachment]]])["result"]
+        response = viewer.get(f"{LAUNCHPLANE_URL}/requests/{request}", timeout=15)
+        assert response.status_code == 200
+        assert response.json()["product_id"] == own["product"]

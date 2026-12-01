@@ -8,17 +8,22 @@ from docker.errors import DockerException
 from odoo import http
 from pydantic import BaseModel
 
-from launchplane.act import Lanes
+from launchplane.act import Cancelled, Lanes, Scope, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.judge import Work
-from launchplane.product import ProductError
+from launchplane.instance import BACK_SOON, Verdict
+from launchplane.judge import Shown, Work, judge
+from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands, why_not_cancelled
+from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, why_not_cancelled
+from launchplane.telling import Witness
+from launchplane.worker import carried_out
 
-from .controllers import bearer_get, bearer_post, current, json_response
+from .boundary import container_host
+from .controllers import bearer_get, bearer_post, current, json_response, records_unavailable
+from .executor import executor_running, executor_stop
 from .people import can_operate
 from .requests import MoveRequest, records, with_history
 from .self_move import BedLanes
@@ -32,13 +37,13 @@ def error_response(message: str, status: HTTPStatus) -> http.Response:
 
 
 @contextmanager
-def execution() -> Generator[tuple[RequestStore, Lanes]]:
+def execution() -> Generator[tuple[ContainerHost, RequestStore, Lanes]]:
     registry = current.env.registry
     current.env.cr.rollback()
-    host = ContainerHost.from_environment()
+    host = container_host()
     with closing(host.client):
         store = RequestStore(registry, Gate(host))
-        yield store, BedLanes(host, TraefikProxy(host), read_move_product=store.product_for_move)
+        yield host, store, BedLanes(host, TraefikProxy(host), store)
 
 
 def answer(body: BaseModel, status: HTTPStatus) -> http.Response:
@@ -49,6 +54,64 @@ def located(body: BaseModel, number: int, status: HTTPStatus = HTTPStatus.ACCEPT
     response = answer(body, status)
     response.headers["Location"] = f"/requests/{number}"  # pyright: ignore[reportUnknownMemberType]
     return response
+
+
+def observing_only(why: str, kept: Kept, *, cancelled: bool = False) -> Witness:
+    def stop(*_args: str) -> None:
+        raise Stopped(why)
+
+    return Witness(
+        generation=kept.generation, attempt=kept.attempts[-1].id, hold=stop, cancel_asked=lambda: cancelled, refuse_cancel=stop
+    )
+
+
+def unchanged(lanes: Lanes, kept: Kept, *, cancelled: bool = False) -> bool:
+    try:
+        result = carried_out(
+            lanes, kept, kept.attempts[-1].id, observing_only("The lane is part way through the request.", kept, cancelled=cancelled)
+        )
+        return not result.logins_not_read
+    except Cancelled as error:
+        return not error.put_back.logins_not_read
+    except ProductError, Stopped:
+        return False
+
+
+def give_up_request(store: RequestStore, lanes: Lanes, number: int, kept: Kept | None) -> http.Response:
+    if kept is None:
+        return error_response(f"No request {number} exists.", HTTPStatus.NOT_FOUND)
+    if kept.stands != Stands.WORKING or kept.cancel_asked_at or is_control(kept.product, kept.lane):
+        return error_response("Only an unfinished lane operation without a cancel can be given up.", HTTPStatus.CONFLICT)
+    lane = (kept.product, kept.lane)
+    with store.turn(*lane) as held:
+        if not held or not kept.attempts:
+            return error_response("The executor is still working on this request.", HTTPStatus.SERVICE_UNAVAILABLE)
+        last = kept.attempts[-1]
+        stopped = None if last.ended or executor_running() else executor_stop()
+        crashed = stopped is not None and stopped.request() == number
+        if not last.ended and not crashed:
+            return error_response("The executor is still working on this request.", HTTPStatus.SERVICE_UNAVAILABLE)
+        reason = "The proxy is stopped. Giving up cannot start it."
+        verdict = lanes.fence(*lane, kept.generation, last.id, observing_only(reason, kept)).verdict
+        if verdict != Verdict.NONE:
+            return error_response(f"The gate already decided {verdict}.", HTTPStatus.CONFLICT)
+        if not can_leave_lane(lanes, kept):
+            return error_response(
+                "The lane is part way through the request or its state could not be confirmed.", HTTPStatus.SERVICE_UNAVAILABLE
+            )
+        if held() and (result := store.give_up(number, last.id, interrupted=crashed)):
+            return answer(result, HTTPStatus.OK)
+    return error_response("The request changed while its lane was being read.", HTTPStatus.SERVICE_UNAVAILABLE)
+
+
+def can_leave_lane(lanes: Lanes, kept: Kept) -> bool:
+    if unchanged(lanes, kept):
+        return True
+    if kept.work != Work.MOVE:
+        return unchanged(lanes, kept, cancelled=True)
+    lane = lanes.read(Scope(lane=(kept.product, kept.lane), storage=False)).lane(kept.product, kept.lane)
+    judged = judge(lane, Product(), None)
+    return not (BACK_SOON in lane.route.names or judged.left_by(kept.generation) or judged.shown_as(Shown.CONFLICTING, Shown.UNREAD))
 
 
 class Moves(http.Controller):
@@ -96,10 +159,10 @@ class Moves(http.Controller):
         key = current.httprequest.headers.get("Idempotency-Key")
         if key is None:
             key = current.httprequest.environ.setdefault("launchplane.admission", str(uuid4()))
-        actor = current.env.user["login"]
+        actor = current.env.user["id"]
         try:
-            with execution() as (store, _lanes):
-                store.gate.secrets.read_secrets()
+            with execution() as (host, store, _lanes):
+                host.read_secrets()
                 admitted = store.admit(asked, actor, key)
                 return located(admitted, admitted.id)
         except Refused as error:
@@ -135,6 +198,8 @@ class Moves(http.Controller):
         row = model.search([("id", "=", number)], limit=1)
         if not row:
             return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
+        if unavailable := records_unavailable():
+            return unavailable
         return answer(with_history(row), HTTPStatus.OK)
 
     @bearer_post("/requests/<int:number>/cancel")
@@ -148,12 +213,13 @@ class Moves(http.Controller):
             visible.work != Work.MOVE.value or visible.run or is_control(str(visible.product), str(visible.lane))
         ):
             return error_response("Only the administrator can cancel this operation.", HTTPStatus.FORBIDDEN)
-        actor = current.env.user["login"]
+        actor = current.env.user["id"]
         try:
-            with execution() as (store, lanes):
+            with execution() as (host, store, lanes):
                 row = store.cancel(number, actor)
                 if row is None:
                     return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
+                host.read_secrets()
                 if row.work == Work.MOVE and row.stands == Stands.WORKING and not row.cancel_refused:
                     reason = lanes.abandon(row.product, row.lane, row.generation)
                     if reason:
@@ -166,3 +232,17 @@ class Moves(http.Controller):
         if reason := why_not_cancelled(kept):
             return error_response(reason, HTTPStatus.CONFLICT)
         return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
+
+    @bearer_post("/requests/<int:number>/give-up")
+    def give_up(self, number: int, **body: object) -> http.Response:
+        if not current.env.is_admin() or not can_operate(current.env):
+            return error_response("An administrator is required to give up a request.", HTTPStatus.FORBIDDEN)
+        if body:
+            return error_response("Giving up a request takes no arguments.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        try:
+            with execution() as (host, store, lanes):
+                host.read_secrets()
+                kept = store.read(number)
+                return give_up_request(store, lanes, number, kept)
+        except ContainerHostError, DockerException, RecordError, ProxyError, ProductError, Stopped, OSError:
+            return error_response("Could not prove the request is safe to give up.", HTTPStatus.SERVICE_UNAVAILABLE)

@@ -44,19 +44,21 @@ class TestPublishing(TransactionCase):
 
     def test_request_keeps_the_verified_digest_and_replays_before_reading_the_publisher(self) -> None:
         with patch.object(git_host, "published_build", return_value=self.image):
-            first = self.store.admit(self.asked, "operator", "first")
-            another = self.store.admit(self.asked, "operator", "another")
+            first = self.store.admit(self.asked, self.env.user["id"], "first")
+            another = self.store.admit(self.asked, self.env.user["id"], "another")
             self.assertEqual(first.id, another.id)
             later_run = self.asked.model_copy(update={"run": 45_291_692_474})
-            second = self.store.admit(later_run, "operator", "second")
+            second = self.store.admit(later_run, self.env.user["id"], "second")
         self.assertNotEqual(second.id, first.id)
         self.site.write({"description": {}})
         with patch.object(git_host, "published_build", side_effect=AssertionError("Replay contacted the publisher")):
-            self.assertEqual(self.store.admit(self.asked, "operator", "first").build, self.image)
-            self.assertEqual(self.store.admit(self.asked, "operator", "another").run, self.asked.run)
+            self.assertEqual(self.store.admit(self.asked, self.env.user["id"], "first").build, self.image)
+            self.assertEqual(self.store.admit(self.asked, self.env.user["id"], "another").run, self.asked.run)
             with self.raises(Refused):
-                self.store.admit(later_run, "operator", "first")
-            literal = self.store.admit(self.asked.model_copy(update={"run": None, "build": self.image}), "operator", "literal")
+                self.store.admit(later_run, self.env.user["id"], "first")
+            literal = self.store.admit(
+                self.asked.model_copy(update={"run": None, "build": self.image}), self.env.user["id"], "literal"
+            )
         self.assertNotEqual(literal.id, second.id)
         self.assertIsNone(literal.run)
         kept = self.store.read(first.id)
@@ -66,16 +68,16 @@ class TestPublishing(TransactionCase):
 
     def test_verification_failure_or_changed_publisher_leaves_the_lane_queue_alone(self) -> None:
         with self.raises(NotABuild):
-            self.store.admit(self.asked.model_copy(update={"build": self.image, "run": None}), "operator", "literal")
+            self.store.admit(self.asked.model_copy(update={"build": self.image, "run": None}), self.env.user["id"], "literal")
         with patch.object(git_host, "published_build", side_effect=GitHostError("Publisher unavailable")), self.raises(GitHostError):
-            self.store.admit(self.asked, "operator", "unread")
+            self.store.admit(self.asked, self.env.user["id"], "unread")
 
         def replace_publisher(*_args: object) -> str:
             self.site.write({"description": {"publisher": self.source | {"workflow": ".github/workflows/replacement.yml"}}})
             return self.image
 
         with patch.object(git_host, "published_build", replace_publisher), self.raises(Refused):
-            self.store.admit(self.asked, "operator", "changed")
+            self.store.admit(self.asked, self.env.user["id"], "changed")
         self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", self.asked.product)]), 0)
 
     def test_a_verified_run_cannot_enqueue_against_a_replacement_registration(self) -> None:
@@ -93,7 +95,7 @@ class TestPublishing(TransactionCase):
             return self.image
 
         with patch.object(git_host, "published_build", replace_registration), self.raises(Refused):
-            self.store.admit(self.asked, "operator", "replaced-during-verification")
+            self.store.admit(self.asked, self.env.user["id"], "replaced-during-verification")
         self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", "site")]), 0)
 
     def test_the_registered_product_owns_its_kind_and_rejects_invalid_descriptions(self) -> None:

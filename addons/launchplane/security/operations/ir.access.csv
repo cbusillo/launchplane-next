@@ -18,3 +18,7 @@ access_agent_attempt,Agent reads attempt,launchplane.attempt,launchplane.group_a
 access_client_event,Read event through attempt_id,launchplane.event,launchplane.group_client,r,"[('attempt_id', 'access', 'read')]"
 access_staff_event,Read event through attempt_id,launchplane.event,launchplane.group_staff,r,
 access_agent_event,Agent reads event,launchplane.event,launchplane.group_agent,r,
+access_admin_registered_lanes,Administrator reads registered lanes,launchplane.lane.registration,base.group_system,r,
+access_staff_registered_lanes,Staff reads registered lanes,launchplane.lane.registration,launchplane.group_staff,r,
+access_client_registered_lanes,Client reads product lanes,launchplane.lane.registration,launchplane.group_client,r,"[('product_id', 'access', 'read')]"
+access_agent_registered_lanes,Agent reads registered lanes,launchplane.lane.registration,launchplane.group_agent,r,

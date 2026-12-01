@@ -46,3 +46,6 @@ class HostSecrets:
     def note(self, secrets: Iterable[str]) -> None:
         with self.noting:
             self.seen = self.seen.union(secrets)
+
+    def secrets_seen(self) -> frozenset[str]:
+        return self.seen

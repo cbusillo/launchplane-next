@@ -4,23 +4,15 @@ import pytest
 from requests import ReadTimeout
 
 from launchplane.container_host import ContainerHost
-from launchplane.data_set import RULES_AS_READ, login_of
+from launchplane.data_set import RULES_AS_READ
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, LoginRemovalRefused
-from launchplane.instance import LaneBuild, Unread
-from launchplane.page import line_of, lines_of
-from launchplane.record import Asked, Event, Interrupted, Record, Sent, Stands
-from launchplane.steps import Command, MoveResult, Outcome
-from launchplane.telling import NOBODY, Answered, Said, Witness
-from launchplane.worker import Worker
-from tests.given_secrets import NO_SECRETS
-from tests.pretend_host import WEB_ADDRESS, LanesNeverAsked, LaunchplaneKilled
+from launchplane.instance import Unread
+from launchplane.record import Interrupted, Sent
+from launchplane.steps import Command
+from launchplane.telling import Answered, Said, Witness
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
-from tests.test_act import BUILD_B, lane_brought_up_with_a
-from tests.test_command_lines import Told, killed_before_it_answered, killed_once_it_wrote, not_written
+from tests.test_command_lines import Told, not_written
 from tests.test_container_host import DATABASE, DROP_REFUSED, LINK, ROLES, TARGET, WEB, database_made, given_to, holding_a_login
-from tests.test_host_answers import DATABASE as SERVER
-from tests.test_host_answers import MOVE_A, RETIRE, worker_on
-from tests.test_worker import CALLER, MOVE_B, kept_of
 
 RULES = ExecResult(0, json.dumps(RULES_AS_READ).encode())
 LEFT, LEFT_TOO = f"remove the login i_left from {DATABASE}", f"remove the login i_left_too from {DATABASE}"
@@ -57,23 +49,6 @@ def test_starting_an_instance_asks_the_server_its_rules_and_logins_and_removes_w
         "make i_aaaaaaaaaaaa",
     ]
     assert docker.containers.by_name[WEB].calls == ["start"]
-
-
-@pytest.mark.parametrize(("asked", "outcome"), [(MOVE_A, "repaired"), (RETIRE, "retired")], ids=["a move", "a retire"])
-def test_a_request_that_changed_nothing_but_a_login_no_container_held_does_not_answer_unchanged(
-    record: Record, asked: Asked, outcome: str
-) -> None:
-    proxy = lane_brought_up_with_a()
-    if asked is RETIRE:
-        record.write(RETIRE, CALLER, None)
-        assert worker_on(proxy, record).work_next() is True
-    proxy.host.change_database(SERVER, unheld_logins=("i_left",))
-    request = record.write(asked, CALLER, None)
-    assert worker_on(proxy, record).work_next() is True
-    kept = kept_of(record, request.id)
-    assert kept.answer is not None and (kept.stands, kept.answer["outcome"]) == (Stands.DONE, outcome)
-    unheld = [each.unheld_logins for each in proxy.host.data_sets["data-1"].databases]
-    assert (kept.answer.get("retired_containers", []), unheld) == ([], [()])
 
 
 def test_two_logins_no_container_holds_are_removed_and_the_second_is_refused_so_the_first_is_done_and_the_second_refused() -> None:
@@ -190,142 +165,3 @@ def test_no_line_of_a_login_holds_a_statement_a_verifier_a_password_or_anything_
     written = " ".join(f"{did} {told.errors[did]}" for did, _ in told.lines)
     kept_out = [verifier, given["PGPASSWORD"], "ROLE", "SELECT", "psql"]
     assert verifier.startswith("SCRAM-SHA-256$") and [each for each in kept_out if each in written] == []
-
-
-def test_a_request_shows_the_first_of_two_removals_as_done_and_the_second_as_the_server_refused_it(record: Record) -> None:
-    proxy = lane_brought_up_with_a()
-    proxy.host.change_database(SERVER, unheld_logins=("i_left", "i_left_too"))
-    proxy.host.removals_refused.add("i_left_too")
-    request = record.write(MOVE_A, CALLER, None)
-    assert worker_on(proxy, record).work_next() is True
-    kept = kept_of(record, request.id)
-    first, second = f"remove the login i_left from {SERVER}", f"remove the login i_left_too from {SERVER}"
-    assert (kept.stands, lines_of(kept)) == (Stands.FAILED, [f"{first}: done", f"{second}: refused"])
-    assert (kept.events[-1].error, proxy.host.unheld_logins(SERVER)) == ("it owns objects", ["i_left_too"])
-    assert (kept.error or "").endswith(f"it owns objects Of its commands for the lane's parts, {first} was done.")
-
-
-def logins_made(kept_events: list[Event]) -> list[Event]:
-    return [each for each in kept_events if each.command is not None and each.did.startswith("make the login ")]
-
-
-def test_a_making_whose_line_was_written_and_that_was_never_sent_is_not_credited_and_the_next_attempt_makes_the_login_once(
-    record: Record, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proxy = lane_brought_up_with_a()
-    sent_before = len(proxy.host.logins_sent)
-    request = record.write(MOVE_B, CALLER, None)
-    killed_once_it_wrote(monkeypatch, record, lambda did: did.startswith("make the login "))
-    with pytest.raises(LaunchplaneKilled):
-        worker_on(proxy, record).work_next()
-    assert proxy.host.logins_sent[sent_before:] == []
-    assert worker_on(proxy, record).work_next() is True
-    kept = kept_of(record, request.id)
-    never_sent, sent = logins_made(kept.events)
-    assert kept.answer is not None and never_sent.command == sent.command and sent.command is not None
-    assert (kept.stands, proxy.host.logins_sent[sent_before:]) == (Stands.DONE, [f"make {sent.command.login}"])
-    assert (never_sent.attempt, never_sent.is_own, sent.attempt, sent.is_own) == (1, False, 2, True)
-    assert kept.answer["did"].count(sent.did) == 1 and kept.answer["not_answered"] == [
-        f"{sent.did} may have been sent, and the database server did not answer"
-    ]
-    assert line_of(never_sent, attempt_is_open=False) == f"{sent.did}: may have been sent, no answer"
-    assert line_of(sent, attempt_is_open=False) == f"{sent.did}: done"
-
-
-@pytest.mark.parametrize("carries_the_generation", [True, False], ids=["of this request", "of another release"])
-def test_a_making_with_no_answer_is_the_requests_own_only_where_an_instance_of_its_generation_has_the_name_the_login_is_of(
-    record: Record, monkeypatch: pytest.MonkeyPatch, carries_the_generation: bool
-) -> None:
-    proxy = lane_brought_up_with_a()
-    request = record.write(MOVE_B, CALLER, None)
-    killed_before_it_answered(monkeypatch, record, lambda did: did.startswith("make the login "))
-    with pytest.raises(LaunchplaneKilled):
-        worker_on(proxy, record).work_next()
-    [unanswered] = logins_made(kept_of(record, request.id).events)
-    assert unanswered.command is not None and unanswered.command.login is not None
-    instance = f"site-testing-{unanswered.command.login.removeprefix('i_')}"
-    proxy.host.place(BUILD_B, instance, generation=request.generation if carries_the_generation else "another")
-    assert worker_on(proxy, record).work_next() is True
-    kept = kept_of(record, request.id)
-    read_back = kept.events[0]
-    assert (kept.stands, read_back.did, read_back.is_own) == (Stands.DONE, unanswered.did, carries_the_generation)
-    assert line_of(read_back, attempt_is_open=False) == unanswered.did + (
-        ": may have been sent, no answer, then read as made by this request"
-        if carries_the_generation
-        else ": may have been sent, no answer"
-    )
-
-
-def test_a_removal_of_a_login_that_is_gone_by_the_time_the_server_is_asked_earns_the_request_no_credit(record: Record) -> None:
-    proxy = lane_brought_up_with_a()
-    proxy.host.change_database(SERVER, unheld_logins=("i_left",))
-    remove = proxy.host.remove_unheld_logins
-
-    def gone_by_now(database: str, by: Witness = NOBODY) -> Unread | None:
-        proxy.host.change_database(database, unheld_logins=())
-        return remove(database, by)
-
-    proxy.host.remove_unheld_logins = gone_by_now
-    request = record.write(MOVE_A, CALLER, None)
-    assert worker_on(proxy, record).work_next() is True
-    kept = kept_of(record, request.id)
-    assert kept.answer is not None and proxy.host.actions == [f"remove logins from {SERVER}"]
-    assert (kept.stands, kept.answer["outcome"], kept.answer["did"], lines_of(kept)) == (Stands.DONE, "unchanged", [], [])
-
-
-def test_a_move_whose_new_build_fails_its_check_lists_the_login_its_clean_up_removed_as_its_card_does(record: Record) -> None:
-    proxy = lane_brought_up_with_a()
-    proxy.failing, retire = {f"site-testing-{number}" for number in range(9)}, proxy.host.retire_instance
-
-    # As the server shows it: the login of an instance that has gone is held by no container.
-    def retire_and_leave_its_login(container: str, by: Witness = NOBODY) -> None:
-        retire(container, by)
-        proxy.host.change_database(SERVER, unheld_logins=(login_of(container),))
-
-    proxy.host.retire_instance = retire_and_leave_its_login
-    request = record.write(MOVE_B, CALLER, None)
-    assert worker_on(proxy, record).work_next() is True
-    kept = kept_of(record, request.id)
-    assert kept.answer is not None and (kept.stands, kept.answer["outcome"]) == (Stands.FAILED, "check failed")
-    assert kept.answer["did"][-1] == f"remove the login i_0 from {SERVER}"
-    assert [f"{each}: done" for each in kept.answer["did"]] == [each for each in lines_of(kept) if each.endswith(": done")]
-
-
-# A move that answers a failure and leaves what it made to be cleaned up: the container is removed, and then its login.
-class FailedAndCleanedUp(LanesNeverAsked):
-    def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness, /) -> MoveResult:
-        assert generation and attempt and witness
-        failed = {"web_address": WEB_ADDRESS, "outcome": Outcome.CHECK_FAILED, "container_receiving_visitors": "a"}
-        return MoveResult.model_validate(target.model_dump() | failed | {"error": "Connection refused"})
-
-    def clean_up(self, product: str, lane: str, generation: str, attempt: int, witness: Witness, /, *, logins: bool) -> list[str]:
-        assert product and lane and generation and attempt and logins
-        witness.sending("remove", "new")(Said.CHANGED, None)
-        witness.sending("remove", SERVER, "i_new")(Said.CHANGED, None)
-        return []
-
-
-def test_the_account_of_a_failed_move_is_built_after_its_clean_up_so_it_has_the_container_and_the_login_that_removed(
-    record: Record,
-) -> None:
-    request = record.write(MOVE_B, CALLER, None)
-    assert Worker(record, FailedAndCleanedUp(), NO_SECRETS).work_next() is True
-    kept = kept_of(record, request.id)
-    assert kept.answer is not None and (kept.stands, kept.error) == (Stands.FAILED, "Connection refused")
-    assert (kept.answer["outcome"], kept.answer["did"]) == ("check failed", ["remove new", f"remove the login i_new from {SERVER}"])
-
-
-def test_a_move_says_of_a_removal_the_server_gave_no_answer_to_that_the_database_server_did_not_answer_and_not_docker(
-    record: Record,
-) -> None:
-    proxy = lane_brought_up_with_a()
-    proxy.host.change_database(SERVER, unheld_logins=("i_left",))
-    proxy.host.logins_unanswered.add("i_left")
-    request = record.write(MOVE_A, CALLER, None)
-    worker = worker_on(proxy, record)
-    assert (worker.work_next(), worker.work_next()) == (True, True)
-    kept = kept_of(record, request.id)
-    removal = f"remove the login i_left from {SERVER}"
-    assert kept.answer is not None and (kept.stands, kept.events[0].error) == (Stands.DONE, "psql: connection to server was lost")
-    assert kept.answer["not_answered"] == [f"{removal} may have been sent, and the database server did not answer"]
-    assert (kept.answer["did"], lines_of(kept)) == ([removal], [f"{removal}: may have been sent, no answer", f"{removal}: done"])

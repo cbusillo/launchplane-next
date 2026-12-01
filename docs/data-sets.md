@@ -4,7 +4,7 @@ A product that says it has a database runs each lane against a data set: a Postg
 
 ## The product description
 
-One JSON file per product, `/var/lib/launchplane/products/<product>.json` on the control container (`LAUNCHPLANE_PRODUCTS` names another folder), read at the start of each move. A product with no file is a web product with no data that answers its check at `/`. A file Launchplane cannot read stops the move with `503`, naming the file and what is wrong.
+The registered Odoo product holds its description. Launchplane reads it when executing a request bound to that exact registration. A missing or invalid description stops the operation.
 
 ```json
 {
@@ -123,8 +123,8 @@ The other outcomes are those of [the move](the-move.md). `data_set` in the answe
 Retiring removes the route, then the background services, then the instances, then the logins no container holds. It keeps the lane's data sets and lists them in `kept_data_sets`. To delete one, name it:
 
 ```
-curl -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/retire \
-  -H 'Content-Type: application/json' -d '{"delete_data_set": "<data set>"}'
+curl -X POST "$LAUNCHPLANE_URL"/lanes/<product>/<lane>/retire \
+  -H "Authorization: Bearer $LAUNCHPLANE_TEST_BEARER" -H 'Content-Type: application/json' -d '{"delete_data_set": "<data set>"}'
 ```
 
 The data set is deleted once the lane has no background service and no instance left: its database servers, then its volumes, then its networks. The answer's `outcome` is `deleted` and its `deleted_data_set` names it. A name that is not one of this lane's data sets deletes nothing, and the request ends `failed` naming it once the rest of the retire is done. The one exception is a name an earlier attempt of the same request sent the deletion for: that answers `deleted`. This is read from the request's own events, for the answer only.
@@ -167,7 +167,7 @@ After Launchplane is killed mid-release and starts again, its [request](requests
 
 A move and the end of maintenance answer for the instance they serve from and that instance's data set. A fault in another data set of the lane is in the judgement and on the page, and does not stop them.
 
-How the page lays a lane out is in [the page](what-is-running.md#the-page).
+See [the inventory response](what-is-running.md#the-answer) for how the API presents a lane.
 
 A web part, a background service and a database server are each made with the restart policy `unless-stopped`: see [what stays stopped](maintenance.md#what-stays-stopped).
 
@@ -196,7 +196,7 @@ A web part, a background service and a database server are each made with the re
 `tests/test_bed_data_set.py` builds the pretend product in `tests/pretend_product` on the scratch container as `launchplane-test-ledger:a` and `:b`: a small Python web app with PostgreSQL whose background service writes a beat to the database every 0.2 s and calls a listener every second.
 
 ```
-LAUNCHPLANE_URL=http://launchplane.shiny:8700 uv run pytest tests/test_bed_data_set.py -v
+uv run pytest tests/test_bed_data_set.py -v
 ```
 
 The tests use the product `test-bed-ledger`, lanes `testing` and `other`, and remove what they made, data sets included. The pretend product is built on `python:3.15-slim` with Debian's `libpq5`; on `python:3.15-alpine` psycopg could not find libpq.

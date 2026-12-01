@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import time
+from functools import cache
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -17,6 +18,7 @@ from launchplane.control_release import HEALTH_PATH, ROUTE_FILE, backup_name, bu
 
 HERE = Path(__file__).resolve().parent.parent
 STATE = HERE / "self-state"
+OFFLINE_BACKUPS = HERE / "offline-backups"
 BACKUPS = STATE / "backups"
 RESULTS = STATE / "results"
 ROUTES = STATE / "gate" / "routes"
@@ -56,7 +58,7 @@ def run(*args: str, image: str = "", timeout: int = 120, given: str | None = Non
 
 def docker(*args: str, image: str = "") -> str:
     if args[:1] == ("compose",):
-        files = [HERE / "compose.yaml", HERE / "compose.override.yaml", HERE / "self" / "compose.yaml"]
+        files = [HERE / name for name in ("compose.yaml", "compose.override.yaml", "compose.bed-tests.yaml", "self/compose.yaml")]
         config = [value for path in files if path.is_file() for value in ("-f", str(path))]
         args = ("compose", *config, *args[1:])
     return run("docker", "--host", "unix:///var/run/docker.sock", *args, image=image)
@@ -76,16 +78,33 @@ def approved(build: str) -> None:
         raise Refused("The published Launchplane image does not match the exact requested build.")
 
 
+@cache
+def worker_restart_policy(build: str) -> str:
+    window = docker("image", "inspect", "-f", '{{index .Config.Labels "launchplane.executor.crash-window"}}', build)
+    return "on-failure" if window == "enabled" else "on-failure:10"
+
+
 def ensure_slot(role: str, slot: str, build: str) -> str:
     name = web_name(slot) if role == "web" else f"lp-worker-{UUID(slot).hex}"
+    policy = worker_restart_policy(build) if role == "worker" else "unless-stopped"
     if name in containers(role):
-        details = docker("inspect", "-f", "{{.Image}}|{{.State.Running}}|{{.HostConfig.RestartPolicy.Name}}", name)
-        actual, running, policy = details.split("|")
+        details = docker(
+            "inspect",
+            "-f",
+            "{{.Image}}|{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|"
+            "{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}",
+            name,
+        )
+        actual, state, exit_code, retries, restart, limit = details.split("|")
+        old_limit = 0 < int(limit) <= int(retries)
+        if role == "worker" and state == "exited" and restart == "on-failure" and (exit_code == "0" or old_limit):
+            raise HostError(f"{name} stopped. Read the request queue and its worker log before starting it.")
         if actual != build:
             raise HostError(f"The {name} container does not match the checked image.")
-        if policy != "unless-stopped":
-            docker("update", "--restart", "unless-stopped", name)
-        if running != "true":
+        configured = f"{restart}:{limit}" if restart == "on-failure" and int(limit) else restart
+        if configured != policy:
+            docker("update", "--restart", policy, name)
+        if state not in ("running", "restarting"):
             docker("start", name)
         return name
     service = "odoo" if role == "web" else "worker"
@@ -107,7 +126,7 @@ def ensure_slot(role: str, slot: str, build: str) -> str:
         service,
         image=build,
     )
-    docker("update", "--restart", "unless-stopped", name)
+    docker("update", "--restart", policy, name)
     return name
 
 
@@ -320,6 +339,8 @@ print(json.dumps([row.generation, row.build] if row else None))
 
 
 def reconcile() -> None:
+    if any((OFFLINE_BACKUPS / name).exists() for name in ("pending", "activating")):
+        return
     ensure_proxy()
     align_worker()
     pending = {
@@ -420,11 +441,31 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--active", action="store_true")
     parser.add_argument("--bootstrap")
+    parser.add_argument("--resume-upgrade")
     parser.add_argument("--uid", type=int, default=1000)
     parser.add_argument("--gid", type=int, default=1000)
     args = parser.parse_args()
     if args.active:
         sys.stdout.write(active_web() + "\n")
+        return
+    if args.resume_upgrade:
+        if (OFFLINE_BACKUPS / "pending").exists():
+            raise HostError("The offline upgrade can still restore its backup. Finish it before starting Odoo.")
+        build = args.resume_upgrade
+        approved(build)
+        slot = str(UUID(active_web().removeprefix("lp-web-")))
+        web = ensure_slot("web", slot, build)
+        private_health(web, build)
+        ensure_proxy()
+        until = time.monotonic() + 45
+        while loaded_build(web) != build:
+            if time.monotonic() >= until:
+                raise HostError("The control proxy did not serve the upgraded web.")
+            time.sleep(1)
+        align_worker()
+        worker = web.replace("lp-web-", "lp-worker-", 1)
+        if docker("inspect", "-f", "{{.Image}} {{.State.Status}}", worker) != f"{build} running":
+            raise HostError("The worker for the upgraded control site did not start.")
         return
     if args.bootstrap:
         bootstrap(args.bootstrap, args.uid, args.gid)

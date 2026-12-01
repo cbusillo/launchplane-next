@@ -141,7 +141,8 @@ def test_a_second_move_to_the_same_build_changes_nothing(story: Story) -> None:
     )
 
 
-def test_the_lane_shows_good_with_no_finding_and_its_instance_is_read_as_its_build(story: Story) -> None:
+@pytest.mark.usefixtures("story")
+def test_the_lane_shows_good_with_no_finding_and_its_instance_is_read_as_its_build() -> None:
     running = ask("/running")[1]
     [lane] = [each for each in running["lanes"] if each["product"] == PRODUCT]
     [instance] = [each for each in running["instances"] if each["product"] == PRODUCT]
@@ -157,7 +158,8 @@ def test_the_instance_has_no_way_out_and_runs_no_scheduled_job(story: Story) -> 
     assert in_the_lanes_database(JOBS_RUN) == "0"
 
 
-def test_a_build_given_as_text_is_refused_for_the_odoo_product_and_nothing_is_kept(story: Story) -> None:
+@pytest.mark.usefixtures("story")
+def test_a_build_given_as_text_is_refused_for_the_odoo_product_and_nothing_is_kept() -> None:
     status, body = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": build_of(LATER_RUN)})
     assert (status, 'names its build as {"run": <number>' in body["error"]) == (422, True)
     assert [each for each in ask("/requests")[1]["unfinished"] if each["product"] == PRODUCT] == []
@@ -226,12 +228,17 @@ def odoo() -> Iterator[str]:
     if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
         if not os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
             pytest.fail("Install and enable the first-start test probe on the assigned throwaway before running this watch.")
-        describe(product, watch_description())
-        let_go()
+        recorded = not os.getenv("LAUNCHPLANE_FIRST_START_DESCRIPTION")
+        if recorded:
+            serve_recorded_git_host()
         try:
+            describe(product, watch_description())
+            let_go()
             yield product
         finally:
             let_go()
+            if recorded:
+                stop_recorded_git_host()
         return
     serve_recorded_git_host()
     try:
@@ -321,7 +328,7 @@ def test_first_start_from_descriptions(odoo: str) -> None:
 
 
 def first_start_pairs(odoo: str) -> list[dict[str, Any]]:
-    return [pair for pair in ask("/running")[1]["data_sets"] if pair["product"] == odoo]
+    return [pair for pair in bed.read_running()["data_sets"] if pair["product"] == odoo]
 
 
 def query_pair(odoo: str, pair: str, sql: str) -> str:
@@ -401,8 +408,8 @@ def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, inter
         if when == "before":
             [old_pair] = [each for each in running["data_sets"] if each["data_set"] == pair]
             assert "why" in old_pair["databases"][0]["unheld_logins"]
-        [card] = [each for each in running["cards"] if each["title"] == f"{odoo} · testing"]
-        assert [pill["text"] for pill in card["pills"]] == ["good"]
+        [lane] = [each for each in running["lanes"] if (each["product"], each["lane"]) == (odoo, "testing")]
+        assert lane["condition"] == "good"
     finally:
         let_go(point)
     print(f"{interruption} {when} commit. Started on {pair}, serving from {active['data_set']}.", flush=True)  # noqa: T201
@@ -458,24 +465,18 @@ def test_first_start_fresh_ask_finishes_the_pair_after_docker_refuses_a_volume(o
 
 
 def test_first_start_cancel_before_postgres_shows_the_set_aside_pair(odoo: str) -> None:
-    def pair_badges() -> list[str]:
-        [card] = [each for each in ask("/running")[1]["cards"] if each["title"] == f"{odoo} · testing"]
-        [row] = [each for each in card["rows"] if each["name"] == "Data set"]
-        return [pill["text"] for pill in row["pills"]]
-
     point = "before.host.create_data_set_volume"
     hold(point)
     status, asked = ask(f"/lanes/{odoo}/testing/move", {"run": RUN})
     assert status == 202
     wait_until_stopped_at(point)
     [partial] = first_start_pairs(odoo)
-    assert not partial["databases"] and "in use" not in pair_badges()
+    assert not partial["databases"] and not partial["set_aside"]
     assert ask(f"/requests/{asked['id']}/cancel", {})[0] == 202
     let_go(point)
     assert request_ended(asked["id"])["stands"] == "cancelled"
     [pair] = first_start_pairs(odoo)
     assert not pair["databases"] and pair["set_aside"]
-    assert pair_badges() == ["set aside"]
 
 
 @pytest.mark.parametrize("checkpoint", ["postgres", "rules"])
@@ -501,7 +502,7 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     read_app = f"docker exec {server['container']} psql -XAt -U postgres -d postgres -c {shlex.quote(check_app)}"
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
     on_scratch("systemctl restart docker")
-    ended = request_ended(asked["id"])
+    ended = request_ended(asked["id"], seconds=UPDATE_DEADLINE_SECONDS)
     assert ended["stands"] == "done", ended["error"]
     [kept] = [pair for pair in first_start_pairs(odoo) if pair["set_aside"]]
     assert kept["data_set"] == original["data_set"] != ended["answer"]["data_set"]

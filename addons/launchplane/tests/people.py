@@ -61,7 +61,8 @@ def remove(env: api.Environment, prefix: str) -> None:
     keys = env["res.users.apikeys"].search(fields.Domain("name", "=", prefix))
     # noinspection PyProtectedMember,PyUnresolvedReferences
     keys._remove()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    env["launchplane.request"].search([("product", "in", names)]).unlink()
+    requests = env["launchplane.request"]
+    requests.search([("product", "in", names)]).unlink()
     products = env["launchplane.product"].search([("name", "in", names)])
     env["helpdesk.ticket"].search([("launchplane_product_id", "in", products.ids)]).unlink()
     products.unlink()
@@ -99,7 +100,7 @@ def move_with_unstamped_volume(env: api.Environment, name: str, lane: str, build
     with closing(host.client), store.turn(name, lane) as held:
         if held is None:
             raise RuntimeError("The legacy fixture lane is already in use.")
-        row = store.admit(Asked(product=name, lane=lane, build=build, work=Work.MOVE), "legacy fixture", secrets.token_hex(16))
+        row = store.admit(Asked(product=name, lane=lane, build=build, work=Work.MOVE), env.user["id"], secrets.token_hex(16))
         with (
             patch.object(host, "create_data_set_volume", legacy_volume),
             patch.object(store, "turn", return_value=nullcontext(held)),

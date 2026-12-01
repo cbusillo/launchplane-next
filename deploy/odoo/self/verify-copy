@@ -46,6 +46,7 @@ candidate() {
     docker run --pull never --label "$owner=$generation" --name "$check" --rm -i --network none \
         --mount "type=volume,source=$socket,target=/var/run/postgresql" --mount "type=volume,source=$files,target=/volumes/data" \
         --mount "type=bind,source=$backups/$archive,target=/tmp/control-backup.zip,readonly" --mount "type=bind,source=$PWD/odoo.conf,target=/etc/odoo.conf,readonly" \
+        --mount "type=bind,source=$PWD/control_archive.py,target=/tmp/control_archive.py,readonly" \
         --user "$actor" -e HOME=/volumes/data \
         -e "LP_CHECK_GENERATION=$generation" -e "LP_CHECK_BUILD=$build" \
         --entrypoint odoo "$image" "$@"
@@ -66,31 +67,32 @@ schema() {
 }
 before=$(schema)
 report=$(candidate "$build" shell -c /etc/odoo.conf --no-http --log-level=error <<'PY'
-import hashlib
 import json
 import os
+import sys
 from pathlib import Path
+sys.path.insert(0, "/tmp")
+from control_archive import attachment_error
 def verify():
-    row = env["launchplane.request"].search([("generation", "=", os.environ["LP_CHECK_GENERATION"])])
+    restored = env(context=dict(env.context, prefetch_fields=False))
+    row = restored["launchplane.request"].search([("generation", "=", os.environ["LP_CHECK_GENERATION"])])
     if len(row) != 1 or (row.product, row.lane, row.build, row.stands) != ("launchplane", "testing", os.environ["LP_CHECK_BUILD"], "working"):
         return {"refused": "The restored database does not contain this working control release."}
-    modules = env["ir.module.module"].search([("state", "=", "installed")])
+    modules = restored["ir.module.module"].search([("state", "=", "installed")])
     for module in modules:
         if not module.get_module_info(module.name) or module.latest_version != module.installed_version:
             return {"refused": f"The candidate needs a module upgrade for {module.name} on the restored control database."}
-    stored = env["ir.attachment"].search([("store_fname", "!=", False)])
-    for attachment in stored:
-        try:
-            with Path(attachment._full_path(attachment.store_fname)).open("rb") as stream:
-                actual = hashlib.file_digest(stream, "sha1").hexdigest()
-        except OSError:
-            return {"refused": "An attachment in the restored control database has no readable file."}
-        if actual != attachment.checksum:
-            return {"refused": "A restored control attachment failed its checksum."}
-    requests = env["launchplane.request"]
+    stored = restored["ir.attachment"].search([("store_fname", "!=", False)])
+    reason = attachment_error(
+        ((file.store_fname, file.checksum) for file in stored),
+        lambda path: Path(stored._full_path(path)).open("rb"),
+    )
+    if reason:
+        return {"refused": reason}
+    requests = restored["launchplane.request"]
     return {"request": row.id, "requests": requests.search_count([]), "attachments": len(stored),
             "last_request_id": requests.search([], order="id desc", limit=1).id,
-            "last_attachment_id": env["ir.attachment"].search([], order="id desc", limit=1).id}
+            "last_attachment_id": restored["ir.attachment"].search([], order="id desc", limit=1).id}
 print(json.dumps(verify()))
 PY
 )

@@ -11,6 +11,7 @@ from launchplane.container_host import ContainerHost, RunOptions
 from launchplane.data_set import SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.docker_answers import CommandResult, tar_of
 from launchplane.host_logins import HostLogins
+from launchplane.host_secrets import HostSecrets
 
 from .holds import Holds
 
@@ -35,8 +36,8 @@ class HeldLogins(Held, HostLogins):
 class HeldHost(Held, ContainerHost):
     held_as = "host"
 
-    def __init__(self, client: docker.DockerClient, address: str) -> None:
-        super().__init__(client, address)
+    def __init__(self, client: docker.DockerClient, address: str, *, secrets: HostSecrets | None = None) -> None:
+        super().__init__(client, address, secrets=secrets)
         self.logins = HeldLogins(client, address, self.secrets)
 
     def create(self, options: RunOptions) -> Container:

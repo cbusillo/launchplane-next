@@ -26,7 +26,6 @@ ASKED = re.compile(rf"/repos/{REPOSITORY}/actions/(?:runs/(?P<run>\d+)(?P<artifa
 SIGNED = re.compile(r"/signed/(?P<artifact>\d+)")
 SIGNATURE = "sig=a-signature-anyone-may-download-with"
 # Builds made on the bed itself, by a run number GitHub never gave: `{"<run>": "<image>@<digest>"}`, read once at the start.
-BED_BUILDS = Path("/var/lib/launchplane/bed-builds.json")
 
 
 def recorded(run: int, name: str) -> Any:  # noqa: ANN401 whatever GitHub answered
@@ -71,8 +70,8 @@ def made_on_the_bed(run: int, build: str) -> dict[str, Any]:
     }
 
 
-def bed_builds() -> dict[int, dict[str, Any]]:
-    builds: dict[str, str] = json.loads(BED_BUILDS.read_text()) if BED_BUILDS.exists() else {}
+def bed_builds(path: Path) -> dict[int, dict[str, Any]]:
+    builds: dict[str, str] = json.loads(path.read_text()) if path.exists() else {}
     return {int(run): made_on_the_bed(int(run), build) for run, build in builds.items()}
 
 
@@ -109,4 +108,4 @@ def serve(runs: dict[int, dict[str, Any]], port: int) -> ThreadingHTTPServer:
 
 
 if __name__ == "__main__":
-    serve(answers() | bed_builds(), PORT).serve_forever()
+    serve(answers(), PORT).serve_forever()

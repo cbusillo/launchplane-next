@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
@@ -18,6 +18,8 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
+
+from tests.watch import control_data_command
 
 LAUNCHPLANE_URL = os.environ.get("LAUNCHPLANE_URL", "")
 SCRATCH_SHELL = shlex.split(os.environ.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
@@ -30,7 +32,7 @@ CONTROL_ADDRESS, CONTROL_PORT = CONTROL.hostname or "", CONTROL.port or 80
 PAUSE_THAT_KEEPS_CLIENT_PORTS_FREE = 0.02
 
 needs_test_bed = pytest.mark.skipif(
-    not LAUNCHPLANE_URL, reason="needs the test bed: set LAUNCHPLANE_URL, e.g. http://launchplane.shiny:8700"
+    not LAUNCHPLANE_URL, reason="needs the test bed: set LAUNCHPLANE_URL, e.g. http://launchplane.shiny:8701"
 )
 
 
@@ -58,16 +60,19 @@ def ask(
     request = urllib.request.Request(f"{LAUNCHPLANE_URL}{path}", data=data, headers=headers)  # noqa: S310
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-            return response.status, json.loads(response.read())
+            answer = json.loads(response.read())
+            if response.status == 202:
+                assert response.headers.get("Location") == f"/requests/{answer['id']}"
+            return response.status, answer
     except urllib.error.HTTPError as error:
         return error.code, json.loads(error.read())
 
 
 # A call that changes a lane is kept as a request. The tests wait for it to end, and so read the answer it ended with.
-def ask_and_wait(path: str, body: dict[str, Any], timeout: float = 120) -> tuple[int, dict[str, Any]]:
-    if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        return ask(f"{path}?wait={timeout - 10:g}", body, timeout)
-    key = {"Idempotency-Key": str(uuid4())}
+def ask_and_wait(
+    path: str, body: dict[str, Any], timeout: float = 120, headers: dict[str, str] | None = None
+) -> tuple[int, dict[str, Any]]:
+    key = {"Idempotency-Key": str(uuid4())} | (headers or {})
     deadline = time.monotonic() + timeout
     status, admitted = ask(path, body, headers=key)
     while status == 503 and time.monotonic() < deadline:
@@ -104,18 +109,26 @@ def odoo_directory() -> str:
     return os.environ.get("LAUNCHPLANE_ODOO_DEPLOY", "/opt/launchplane-odoo/deploy/odoo")
 
 
-def odoo_compose() -> str:
-    return f"cd {shlex.quote(odoo_directory())} && docker compose"
+def odoo_compose(*, image: str = "") -> str:
+    selected = f"LAUNCHPLANE_ODOO_IMAGE={shlex.quote(image)} " if image else ""
+    return f"cd {shlex.quote(odoo_directory())} && {selected}docker compose"
+
+
+def odoo_exec(service: Literal["odoo", "worker"], *args: str, given: str | None = None) -> str:
+    variable = "LAUNCHPLANE_CONTROL_CONTAINER" if service == "odoo" else "LAUNCHPLANE_WORKER_CONTAINER"
+    if name := os.getenv(variable):
+        return on_control(shlex.join(["docker", "exec", "-i", name, *args]), given=given)
+    return on_control(f"{odoo_compose()} exec -T {service} {shlex.join(args)}", given=given)
+
+
+def odoo_shell(source: str) -> str:
+    shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --no-http --log-level=error"
+    web = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")
+    command = ("docker", "exec", "-i", web) if web else ("docker", "compose", "exec", "-T", "odoo")
+    return on_control(control_data_command(odoo_directory(), *command, "sh", "-ec", shell), given=source)
 
 
 def describe_bed_product(product: str, description: dict[str, Any]) -> None:
-    if not os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        file = shlex.quote(f"/var/lib/launchplane/products/{product}.json")
-        on_control(
-            f"install -d -o launchplane /var/lib/launchplane/products && cat > {file} && chmod 644 {file}",
-            given=json.dumps(description),
-        )
-        return
     code = f"""product = env["launchplane.product"].search([("name", "=", {product!r})], limit=1)
 if not product:
     admin = env.ref("base.user_admin")
@@ -125,29 +138,21 @@ elif (product.description or {{}}) != {description!r}:
     product.description = {description!r}
 env.cr.commit()
 """
-    shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --log-level=error"
-    on_control(f"{odoo_compose()} exec -T odoo sh -ec {shlex.quote(shell)}", given=code)
+    odoo_shell(code)
 
 
 def register_bed_website(product: str) -> None:
-    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        describe_bed_product(product, {})
+    describe_bed_product(product, {})
 
 
 TEST_WEBSITE = os.getenv("LAUNCHPLANE_TEST_WEBSITE", "executor-proof")
 
 
 def launchplane_answers() -> bool:
-    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        try:
-            expected = 200 if os.getenv("LAUNCHPLANE_TEST_BEARER") else 401
-            return ask("/requests", timeout=2)[0] == expected
-        except OSError:
-            return False
     try:
-        with urllib.request.urlopen(f"{LAUNCHPLANE_URL}/", timeout=2) as page:  # noqa: S310 the configured test bed
-            return page.status == 200
-    except OSError, ValueError:
+        expected = 200 if os.getenv("LAUNCHPLANE_TEST_BEARER") else 401
+        return ask("/requests", timeout=2)[0] == expected
+    except OSError, json.JSONDecodeError:
         return False
 
 
@@ -156,7 +161,7 @@ def odoo_pid(service: Literal["odoo", "worker"]) -> int:
     if name:
         return int(on_control(f'docker inspect --format "{{{{.State.Pid}}}}" {shlex.quote(name)}').strip())
     candidates = f"{odoo_compose()} ps -aq {service}"
-    if web := os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
+    if service == "worker" and (web := os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")):
         project = shlex.quote('{{index .Config.Labels "com.docker.compose.project"}}')
         candidates = (
             f"project=$(docker inspect --format {project} {shlex.quote(web)}) && "
@@ -167,60 +172,72 @@ def odoo_pid(service: Literal["odoo", "worker"]) -> int:
     return int(pid)
 
 
+worker_was_crashed: bool = False
+
+
+def executor_container() -> str:
+    return os.getenv("LAUNCHPLANE_WORKER_CONTAINER") or on_control(f"{odoo_compose()} ps -aq worker").strip()
+
+
+@contextmanager
+def stopped_executor(*, grace: int = 10) -> Generator[str]:
+    name = shlex.quote(executor_container())
+    enrolled = on_control("systemctl is-active launchplane-control-host || true").strip() == "active"
+    if enrolled:
+        on_control("systemctl stop launchplane-control-host")
+    try:
+        on_control(f"docker stop -t {grace:d} {name}")
+        try:
+            yield name
+        finally:
+            on_control(f"docker start {name}")
+    finally:
+        if enrolled:
+            on_control("systemctl start launchplane-control-host")
+
+
+def clear_executor_restarts() -> None:
+    with stopped_executor() as worker:
+        template = '{{range .Mounts}}{{if eq .Destination "/volumes/data"}}{{.Source}}{{end}}{{end}}'
+        directory = on_control(f"docker inspect -f {shlex.quote(template)} {worker}").strip()
+        assert directory.startswith("/")
+        slot = worker.removeprefix("lp-worker-") if worker.startswith("lp-worker-") else "compose"
+        witness = shlex.quote(f"{directory}/launchplane-executor-{slot}.json")
+        on_control(f"unlink {witness} 2>/dev/null || test ! -e {witness}")
+    wait_for(lambda: odoo_pid("worker") > 1, seconds=30)
+
+
+# noinspection PyUnreachableCode
+def reset_worker_restart_budget() -> None:
+    global worker_was_crashed
+    if not worker_was_crashed:
+        return
+    worker_was_crashed = False
+    clear_executor_restarts()
+
+
 def crash_odoo_service(service: Literal["odoo", "worker"]) -> None:
+    global worker_was_crashed
     peer = "worker" if service == "odoo" else "odoo"
     before, survivor = odoo_pid(service), odoo_pid(peer)
     assert min(before, survivor) > 1
     on_control(f"kill -KILL {before:d}")
     wait_for(lambda: odoo_pid(service) not in (0, before), seconds=30)
     assert odoo_pid(peer) == survivor
-    if service == "odoo":
+    if service == "worker":
+        worker_was_crashed = True
+    else:
         wait_for(launchplane_answers, seconds=60)
 
 
-# What docs/requests.md gives to put back a Launchplane systemd has stopped restarting. It forgets the starts counted so far.
-START_AGAIN = "systemctl reset-failed launchplane && systemctl start launchplane"
-FORGET_STARTS = "systemctl reset-failed launchplane"
-
-
-# The starts before it are forgotten first, so no test is refused a restart for the kills of the tests before it.
 def kill_launchplane() -> None:
-    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        crash_odoo_service("worker")
-        return
-    on_control(f"{FORGET_STARTS}; systemctl kill --signal=KILL launchplane")
-    wait_for(launchplane_answers, seconds=30)
-
-
-# noinspection SqlResolve
-END_THE_REQUEST = """
-update attempt set ended_at = now(), ended = 'interrupted' where ended is null and request = :request;
-update request set stands = 'failed', ended_at = now(), error = 'Ended by a test, as a request that failed halfway.'
-where stands in ('waiting', 'working') and id = :request;
-"""
-
-
-# After a kill Launchplane takes its request up again by itself. A test of what a request that failed halfway leaves behind
-# ends that one request in the record while Launchplane is down, so the lane stays as the kill left it.
-def kill_launchplane_and_end(request: int) -> None:
-    on_control(
-        "systemctl kill --signal=KILL launchplane; systemctl stop launchplane; "
-        f"runuser -u postgres -- psql --quiet --set ON_ERROR_STOP=1 --set request={request:d} --dbname launchplane; ended=$?; "
-        f"{START_AGAIN}; exit $ended",
-        given=END_THE_REQUEST,
-    )
-    wait_for(launchplane_answers, seconds=30)
+    crash_odoo_service("worker")
 
 
 def unfinished_requests() -> list[dict[str, Any]]:
     status, body = ask("/requests")
     assert status == 200, body
     return body["unfinished"]
-
-
-def kill_launchplane_and_end_the_request_working_on(product: str, lane: str) -> None:
-    [working] = [each["id"] for each in unfinished_requests() if (each["product"], each["lane"]) == (product, lane)]
-    kill_launchplane_and_end(working)
 
 
 def request_ended(request: int, *, seconds: float = 120) -> dict[str, Any]:
@@ -266,6 +283,8 @@ class UnexpectedAnswer(Exception):
 
 def read_running() -> dict[str, Any]:
     status, body = ask("/running")
+    if status == 503 and "The inventory deadline expired" in body.get("error", ""):
+        status, body = ask("/running")
     assert status == 200, body
     return body
 
@@ -331,18 +350,6 @@ def request_loop(request_once: Callable[[], str]) -> Generator[RequestLoop]:
         thread.join()
 
 
-HOLDS_PORT = 8701
-
-
-def holds_url_beside(launchplane_url: str) -> str:
-    control = urlsplit(launchplane_url)
-    return f"{control.scheme}://{control.hostname}:{HOLDS_PORT}"
-
-
-HOLDS_URL = os.environ.get("LAUNCHPLANE_HOLDS_URL", holds_url_beside(LAUNCHPLANE_URL))
-HELD_UNIT = "/opt/launchplane/tests/launchplane-held.service"
-
-
 def odoo_holds(method: str, requested: str) -> dict[str, list[str]]:
     from launchplane.proxy import PROXY_NAME, ROUTES_FOLDER
 
@@ -369,13 +376,8 @@ def odoo_holds(method: str, requested: str) -> dict[str, list[str]]:
     return {"held": [name for _, name in pairs], "stopped_at": [name for status, name in pairs if status == "stopped"]}
 
 
-# The holds of tests/held_launchplane.py, which runs Launchplane on the control container with its calls able to be held.
 def holds(method: str = "GET", point: str = "") -> dict[str, list[str]]:
-    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        return odoo_holds(method, point)
-    request = urllib.request.Request(f"{HOLDS_URL}/holds{'/' if point else ''}{point}", method=method)  # noqa: S310
-    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
-        return json.loads(response.read())
+    return odoo_holds(method, point)
 
 
 def hold(point: str) -> None:
@@ -393,54 +395,17 @@ def wait_until_stopped_at(point: str, seconds: float = 60) -> None:
     wait_for(launchplane_is_stopped_at_the_hold, seconds)
 
 
-def holds_answer() -> bool:
-    try:
-        return bool(holds()) and launchplane_answers()
-    except OSError:
-        return False
-
-
-# As `kill -9`: no handler runs, and systemd starts Launchplane again.
 def kill_held_launchplane() -> None:
-    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        crash_odoo_service("worker")
-        return
-    with suppress(OSError):
-        urllib.request.urlopen(urllib.request.Request(f"{HOLDS_URL}/kill", method="POST"), timeout=10)  # noqa: S310
-    wait_for(holds_answer, seconds=30)
+    crash_odoo_service("worker")
 
 
-def plain_launchplane_answers() -> bool:
-    try:
-        holds()
-    except OSError:
-        return launchplane_answers()
-    return False
-
-
-# The one port serves either, so each is stopped before the other is started, and the bed is handed back only once the
-# plain service answers and the held one is gone.
 @contextmanager
 def launchplane_held() -> Generator[None]:
-    if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        if not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"):
-            pytest.skip("needs the Odoo executor interruption probe")
-        on_control(f"{odoo_compose()} exec -T worker mkdir -p /run/launchplane-proof/lifecycle")
-        try:
-            let_go()
-            yield
-        finally:
-            let_go()
-        return
-    on_control(
-        f"install -m 644 {HELD_UNIT} /etc/systemd/system/ && systemctl daemon-reload && "
-        "systemctl stop launchplane && systemctl start launchplane-held"
-    )
-    wait_for(holds_answer, seconds=30)
-    let_go()
+    if not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"):
+        pytest.fail("Install the Odoo executor interruption probe on the assigned bed.")
+    on_control(f"{odoo_compose()} exec -T worker mkdir -p /run/launchplane-proof/lifecycle")
     try:
+        let_go()
         yield
     finally:
         let_go()
-        on_control(f"systemctl stop launchplane-held && {START_AGAIN}")
-        wait_for(plain_launchplane_answers, seconds=30)

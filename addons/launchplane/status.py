@@ -19,14 +19,18 @@ from launchplane.instance import (
 type Owners = dict[tuple[str, str, str], int]
 
 
-def host_generations(reading: Reading) -> set[str]:
-    parts = reading.parts
+def part_generations(parts: OnHost) -> set[str]:
     generations = {
         part.generation
         for part in (*parts.instances, *parts.background_services, *parts.data_sets)
         if isinstance(part.generation, str)
     }
     generations.update(stamp for data in parts.data_sets for stamp in data.other_generations if stamp is not None)
+    return generations
+
+
+def host_generations(reading: Reading) -> set[str]:
+    generations = part_generations(reading.parts)
     for route in reading.proxy.written.values():
         if isinstance(route, WrittenRoute) and route.by:
             generations.add(route.by.partition(" ")[0])

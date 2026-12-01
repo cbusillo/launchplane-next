@@ -13,6 +13,7 @@ from tests.bed import (
     kill_launchplane,
     move_lane,
     needs_test_bed,
+    odoo_shell,
     on_scratch,
     read_running,
     register_bed_website,
@@ -214,7 +215,13 @@ def test_a_malformed_product_description_keeps_the_other_lanes_host_status_visib
     register_bed_website(peer)
     try:
         assert move(BUILD_A, peer, LANE)[0] == 200
-        describe_bed_product(peer, {"health_path": "missing-slash"})
+        lookup = f'product = env["launchplane.product"].search([("name", "=", {peer!r})])'
+        corrupt = """from json import dumps
+env.cr.execute("UPDATE launchplane_product SET description = %s::jsonb WHERE id = %s",
+               (dumps({"health_path": "missing-slash"}), product.id))
+env.cr.commit()
+"""
+        odoo_shell("\n".join((lookup, corrupt)))
         running = read_running()
         lanes = {(row["product"], row["lane"]): row for row in running["lanes"]}
         assert any("description" in problem for problem in lanes[peer, LANE]["problems"])

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+for unit in launchplane-held.service launchplane.service; do
+    if [ "$(systemctl show -p LoadState --value "$unit")" != not-found ]; then
+        systemctl stop "$unit"
+        systemctl disable "$unit"
+    fi
+    rm -f "/etc/systemd/system/$unit"
+done
+systemctl daemon-reload
+rm -f /opt/launchplane/.venv/bin/launchplane
+if ss -H -lnt 'sport = :8700' | grep -q .; then
+    echo "Port 8700 still has a listener. Identify it before starting the Odoo executor." >&2
+    exit 1
+fi

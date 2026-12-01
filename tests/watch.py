@@ -22,41 +22,55 @@ PEOPLE_TESTS = [
 ]
 
 
-def odoo_shell(control: list[str], container: str, code: str) -> str:
+def control_data_command(directory: str, *args: str) -> str:
+    return f"cd {shlex.quote(directory)} && {shlex.join(['./upgrade-offline', '--guard', *args])}"
+
+
+def odoo_shell(control: list[str], directory: str, container: str, code: str) -> str:
     shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --log-level=error"
-    command = shlex.join(["docker", "exec", "-i", container, "sh", "-ec", shell])
+    command = control_data_command(directory, "docker", "exec", "-i", container, "sh", "-ec", shell)
     return subprocess.run([*control, command], input=code, text=True, stdout=subprocess.PIPE, check=True).stdout.strip()  # noqa: S603
 
 
-@contextmanager
-def bearer(control: list[str], container: str) -> Generator[str]:
-    name = f"launchplane-watch-{uuid4()}"
-    try:
-        token = odoo_shell(
-            control,
-            container,
-            f"""
+def issue_bearer(control: list[str], directory: str, container: str, name: str, *, hours: int = 1) -> str:
+    token = odoo_shell(
+        control,
+        directory,
+        container,
+        f"""
 from datetime import timedelta
 from odoo.fields import Datetime
 keys = env["res.users.apikeys"].with_user(env.ref("base.user_admin"))
-token = keys._generate("launchplane", {name!r}, Datetime.now() + timedelta(hours=1))
+token = keys._generate("launchplane", {name!r}, Datetime.now() + timedelta(hours={hours:d}))
 env.cr.commit()
 print(token)
 """,
-        )
-        if len(token.split()) != 1:
-            raise RuntimeError("Odoo did not issue the scoped watch bearer.")
-        yield token
-    finally:
-        odoo_shell(
-            control,
-            container,
-            f"""
+    )
+    if len(token.split()) != 1:
+        raise RuntimeError("Odoo did not issue the scoped watch bearer.")
+    return token
+
+
+def revoke_bearer(control: list[str], directory: str, container: str, name: str) -> None:
+    odoo_shell(
+        control,
+        directory,
+        container,
+        f"""
 keys = env["res.users.apikeys"]
 keys.search([("name", "=", {name!r}), ("user_id", "=", env.ref("base.user_admin").id)])._remove()
 env.cr.commit()
 """,
-        )
+    )
+
+
+@contextmanager
+def bearer(control: list[str], directory: str, container: str) -> Generator[str]:
+    name = f"launchplane-watch-{uuid4()}"
+    try:
+        yield issue_bearer(control, directory, container, name)
+    finally:
+        revoke_bearer(control, directory, container, name)
 
 
 @contextmanager
@@ -95,15 +109,17 @@ def watch() -> int:
     control = ["bash", "-c"] if args.local_http else [f"lp-control-{args.bed}"]
     with ExitStack() as stack:
         if args.local_http:
+            directory = str(Path(__file__).resolve().parents[1] / "deploy/odoo")
             env["LAUNCHPLANE_ODOO_URL"] = "http://127.0.0.1:8701"
             targets = ["tests/test_odoo_running.py"]
         else:
-            template = (
-                '{{index .Config.Labels "com.docker.compose.project.working_dir"}}\n'
-                '{{json (index .NetworkSettings.Ports "8069/tcp")}}'
-            )
+            label = '{{index .Config.Labels "com.docker.compose.project.working_dir"}}'
+            project = shlex.join(["docker", "inspect", "--format", label, f"{args.project}-db-1"])
+            directory = subprocess.check_output([*control, project], text=True).strip()  # noqa: S603
+            subprocess.run([*control, control_data_command(directory, "true")], check=True)  # noqa: S603
+            template = '{{json (index .NetworkSettings.Ports "8069/tcp")}}'
             command = shlex.join(["docker", "inspect", "--format", template, container])
-            directory, published = subprocess.check_output([*control, command], text=True).strip().splitlines()  # noqa: S603
+            published = subprocess.check_output([*control, command], text=True).strip()  # noqa: S603
             binding = json.loads(published)[0]
             host = binding["HostIp"]
             url = stack.enter_context(forward(control[0], "127.0.0.1" if host == "0.0.0.0" else host, int(binding["HostPort"])))  # noqa: S104
@@ -126,6 +142,7 @@ def watch() -> int:
             product = env["LAUNCHPLANE_TEST_WEBSITE"]
             odoo_shell(
                 control,
+                directory,
                 container,
                 f"""
 model = env["launchplane.product"]
@@ -137,7 +154,7 @@ env.cr.commit()
             )
             targets = PEOPLE_TESTS
         requests.get(env["LAUNCHPLANE_ODOO_URL"] + "/web/health", timeout=15).raise_for_status()
-        env["LAUNCHPLANE_TEST_BEARER"] = stack.enter_context(bearer(control, container))
+        env["LAUNCHPLANE_TEST_BEARER"] = stack.enter_context(bearer(control, directory, container))
         return subprocess.run(  # noqa: S603
             [sys.executable, "-m", "pytest", "-v", "--tb=short", *targets],
             cwd=Path(__file__).resolve().parents[1],

@@ -1,13 +1,18 @@
-from collections.abc import Sequence
-from datetime import UTC, datetime
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from odoo import api, fields, models
-from odoo.exceptions import UserError
+from odoo import api, fields, http, models
+from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link
+from odoo.exceptions import AccessError, UserError
 
 from launchplane.instance import new_generation
 from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
+
+from .client import is_client
+from .executor import executor_running, executor_stop
 
 
 def values(row: models.BaseModel, names: Sequence[str]) -> dict[str, Any]:
@@ -25,30 +30,69 @@ def generate_release(_records: models.BaseModel) -> str:
     return new_generation()
 
 
+PREVIEW = re.compile(r"preview-([1-9][0-9]*)")
+EXPECTED_WORK_SECONDS = 60
+EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
+REQUEST_LINKS = ("product_id", "lane_id", "blocked_by_id", "asked_by_id", "cancel_asked_by_id")
+
+
+class LaneRegistration(models.Model):
+    _name = "launchplane.lane.registration"
+    _description = "Registered lane"
+
+    product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    name = fields.Char(required=True)
+    purpose = fields.Char(compute="_compute_purpose")
+    change_number = fields.Char(compute="_compute_purpose")
+    _unique_lane = models.Constraint("unique(product_id, name)", "This lane already belongs to the product.")
+
+    @api.depends("name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_purpose(self) -> None:
+        for lane in self:
+            lane.purpose = lane.name if lane.name in ("testing", "production") else "preview"
+            change = PREVIEW.fullmatch(lane.name or "")
+            lane.change_number = change[1] if change else False
+
+
 class MoveRequest(models.Model):
     _name = "launchplane.request"
     _description = "Lane request"
+    _inherit = ("mail.thread", "mail.activity.mixin")
+    _mail_post_access = "read"
     _rec_name = "generation"
 
-    product = fields.Char(required=True)
+    product = fields.Char(string="Product name", required=True)
     product_id = fields.Many2one("launchplane.product", readonly=True, index=True)
-    lane = fields.Char(required=True)
+    lane = fields.Char(string="Lane name", required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
     run = fields.Char(string="Publishing run")
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
-    asked_by = fields.Char(required=True)
+    lane_id = fields.Many2one("launchplane.lane.registration", readonly=True, index=True)
+    asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null")
+    cancel_asked_by_id = fields.Many2one("res.users", string="Cancelling user", readonly=True, ondelete="set null")
+    asked_by = fields.Char(string="Requested by", readonly=True)
+    retry_at = fields.Datetime(readonly=True, index=True)
+    needs_operator = fields.Boolean(readonly=True)
+    waiting_since = fields.Datetime(readonly=True)
+    wait_reason = fields.Text(compute="_compute_wait")
+    wait_since = fields.Datetime(compute="_compute_wait")
+    blocked_by_id = fields.Many2one("launchplane.request", compute="_compute_wait")
+    next_actor = fields.Char(compute="_compute_wait")
+    expected_by = fields.Datetime(compute="_compute_wait")
+    overdue = fields.Boolean(compute="_compute_wait")
     stands = fields.Selection(
         [(state.value, state.name.capitalize()) for state in Stands],  # pyright: ignore[reportArgumentType]
         required=True,
         default=Stands.WAITING.value,
+        tracking=True,
     )
     ended_at = fields.Datetime()
     answer = fields.Json()
     error = fields.Text()
     cancel_asked_at = fields.Datetime()
-    cancel_asked_by = fields.Char()
+    cancel_asked_by = fields.Char(string="Cancellation requested by", readonly=True)
     cancel_refused = fields.Text()
     replaced_by_id = fields.Many2one("launchplane.request")
     release_verdict = fields.Char()
@@ -56,6 +100,88 @@ class MoveRequest(models.Model):
 
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
     _place = models.UniqueIndex("(product, lane, stands) WHERE stands IN ('waiting', 'working')")
+
+    @api.depends("stands", "create_date", "waiting_since", "retry_at", "needs_operator", "error", "product", "lane")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_wait(self) -> None:
+        waiting = self.filtered(lambda row: row.stands == "waiting")
+        active = (
+            self.search(
+                fields.Domain(
+                    [
+                        ("stands", "=", "working"),
+                        ("product", "in", waiting.mapped("product")),
+                        ("lane", "in", waiting.mapped("lane")),
+                    ]
+                )
+            )
+            if waiting
+            else self.browse()
+        )
+        blocking = {(row.product, row.lane): row for row in active}
+        running = executor_running() if any(row.stands in ("working", "waiting") for row in self) else False
+        stopped = None if running else executor_stop()
+        responsible = stopped.request() if stopped else None
+        crashed = self.search([("id", "=", responsible)], limit=1) if responsible else self.browse()
+        now = datetime.now(UTC).replace(tzinfo=None)
+        # noinspection PyUnnecessaryCast,PyUnresolvedReferences
+        seconds = cast(str, self.env["ir.config_parameter"].sudo().get_str(EXPECTED_WORK_SETTING, str(EXPECTED_WORK_SECONDS)))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        window = timedelta(seconds=int(seconds) if seconds.isdecimal() and 0 < int(seconds) <= 86_400 else EXPECTED_WORK_SECONDS)
+        for row in self:
+            reason = actor = ""
+            deadline = since = None
+            previous = None
+            if row.stands in ("working", "waiting"):
+                actor = "Lane worker"
+                if not running:
+                    if crashed:
+                        reason = (
+                            f"The lane worker reached its crash limit while handling request {crashed.id}. "
+                            "Give up that request before restarting."
+                        )
+                    elif stopped:
+                        reason = "The lane worker reached its crash limit. Check its log before restarting."
+                    else:
+                        reason = "The lane worker is stopped. Check its log and restart the worker."
+                    actor = "Control administrator"
+                elif row.stands == "waiting":
+                    previous = blocking.get((row.product, row.lane))
+                    reason = (
+                        f"Waiting for request {previous.id} to finish on this lane."
+                        if previous
+                        else "Waiting for the lane worker to pick up this request. An earlier move may still hold this address."
+                    )
+                elif row.retry_at:
+                    reason = row.error
+                    if row.needs_operator:
+                        actor = "Control administrator"
+                if reason:
+                    since = row.waiting_since or row["create_date"] or now
+                    ahead = previous["attempt_ids"][-1:]["create_date"] if previous and previous["attempt_ids"] else None
+                    deadline = max(since, ahead) + window if ahead else since + window
+            row.wait_reason = reason or False
+            row.wait_since = since or False
+            row.blocked_by_id = previous or False
+            row.next_actor = actor if reason else False
+            row.expected_by = deadline or False
+            row.overdue = deadline is not None and now > deadline
+
+    def _notify_get_recipients(self, message: models.Model, **kwargs: object) -> list[dict[str, Any]]:
+        # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
+        recipients = cast(list[dict[str, Any]], super()._notify_get_recipients(message, **kwargs))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        return [
+            recipient
+            for recipient in recipients
+            if recipient.get("uid")
+            and self.with_user(recipient["uid"]).has_access("read")
+            and message.with_user(recipient["uid"]).has_access("read")
+        ]
+
+    def _message_get_suggested_recipients_batch(self, *args: object, **kwargs: object) -> dict[int, list[dict[str, Any]]]:
+        if is_client(self.env):
+            # noinspection PyUnnecessaryCast
+            return {cast(int, record.id): [] for record in self}
+        # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
+        return cast(dict[int, list[dict[str, Any]]], super()._message_get_suggested_recipients_batch(*args, **kwargs))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
     def _compute_display_name(self) -> None:
         for row in self:
@@ -114,7 +240,27 @@ class EventRecord(models.Model):
     outcome = fields.Json()
 
 
-def as_request(row: MoveRequest) -> Request:
+def readable_ids(targets: models.BaseModel) -> set[int]:
+    if not targets or targets.env.su:
+        return set(targets.ids)
+    try:
+        return set(targets.with_context(active_test=False).search([("id", "in", targets.ids)]).ids)  # pyright: ignore[reportUnknownMemberType]
+    except AccessError:
+        return set()
+
+
+def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
+    actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"])
+    return {
+        "product_id": readable_ids(rows["product_id"]),
+        "lane_id": readable_ids(rows["lane_id"]),
+        "blocked_by_id": readable_ids(rows["blocked_by_id"]),
+        "asked_by_id": actors,
+        "cancel_asked_by_id": actors,
+    }
+
+
+def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None) -> Request:
     data = values(
         row,
         (
@@ -126,21 +272,33 @@ def as_request(row: MoveRequest) -> Request:
             "delete_data_set",
             "run",
             "generation",
-            "asked_by",
             "stands",
             "ended_at",
             "answer",
             "error",
             "cancel_asked_at",
+            "asked_by",
             "cancel_asked_by",
             "cancel_refused",
+            "wait_reason",
+            "next_actor",
+            "expected_by",
+            "wait_since",
+            "retry_at",
             "create_date",
         ),
     )
+    if not data["asked_by"]:
+        data["asked_by"] = "Historical operator"
+    data["overdue"] = bool(row.overdue)
+    allowed = readable_links(row) if links is None else links
+    for link in REQUEST_LINKS:
+        target = row[link].id
+        data[link] = target if target in allowed[link] else None
     return Request.model_validate(data | {"asked_at": data["create_date"], "replaced_by": row["replaced_by_id"].id or None})
 
 
-def with_history(row: MoveRequest) -> Kept:
+def with_history(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None) -> Kept:
     attempts: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     history: AttemptRecord = row["attempt_ids"]
@@ -152,5 +310,74 @@ def with_history(row: MoveRequest) -> Kept:
             data = values(event, ("id", "create_date", "did", "error", "action", "outcome"))
             events.append(data | {"at": data["create_date"], "attempt": number})
     return Kept.model_validate(
-        as_request(row).model_dump() | {"attempts": attempts, "events": events, "release_verdict": row.release_verdict or None}
+        as_request(row, links=links).model_dump()
+        | {"attempts": attempts, "events": events, "release_verdict": row.release_verdict or None}
     )
+
+
+class Message(models.Model):
+    _inherit = "mail.message"
+
+    launchplane_request_id = document_link("launchplane_request_id", "model", "launchplane.request")
+
+    def _get_with_access(self, mode: str = "read", **kwargs: object) -> models.BaseModel:
+        if self and self.sudo()["launchplane_request_id"] and not self.sudo(False).has_access("read"):
+            return self.browse()
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        return super()._get_with_access(mode, **kwargs)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+
+
+class RequestFollower(models.Model):
+    _inherit = "mail.followers"
+
+    launchplane_request_id = document_link("launchplane_request_id", "res_model", "launchplane.request")
+
+
+def is_request_file(attachment: models.BaseModel) -> bool:
+    file = attachment.sudo()
+    return bool(
+        file["launchplane_request_id"]
+        or file["helpdesk_scope_message_id"]["launchplane_request_id"]
+        or file["helpdesk_scope_message_ids"]["launchplane_request_id"]
+    )
+
+
+class RequestAttachment(models.Model):
+    _inherit = "ir.attachment"
+
+    launchplane_request_id = document_link("launchplane_request_id", "res_model", "launchplane.request")
+
+    def _access_domain(self, operation: str) -> fields.Domain:
+        allowed = super()._access_domain(operation)
+        if self.env.su or allowed.is_false():
+            return allowed
+        hidden = fields.Domain("model", "=", "launchplane.request") & ~fields.Domain("id", "access", "read")
+        files = self.sudo()._search(fields.Domain("helpdesk_scope_message_ids", "any", hidden), bypass_access=True)
+        return allowed & ~fields.Domain("id", "in", files)
+
+    def _has_attachments_ownership(self, attachment_tokens: Iterable[str]) -> bool:
+        if any(is_request_file(file) and not file.sudo(False).has_access("write") for file in self):
+            return False
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        return super()._has_attachments_ownership(attachment_tokens)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+
+
+class RequestBinary(models.AbstractModel):
+    _inherit = "ir.binary"
+
+    def _find_record(
+        self,
+        xmlid: str | None = None,
+        res_model: str = "ir.attachment",
+        res_id: int | None = None,
+        access_token: str | None = None,
+        field: str | None = None,
+    ) -> models.BaseModel:
+        # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
+        record = cast(models.BaseModel, super()._find_record(xmlid, res_model, res_id, access_token, field))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        if isinstance(record, RequestAttachment) and is_request_file(record):
+            record = record.sudo(False)
+            record.check_access("read")
+            if http.request:
+                http.request.future_response.headers["Cache-Control"] = "private, no-store"
+        return record

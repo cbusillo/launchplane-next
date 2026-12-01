@@ -9,6 +9,7 @@ import pytest
 from tests.bed import (
     ask,
     ask_and_wait,
+    describe_bed_product,
     hold,
     kill_held_launchplane,
     kill_once,
@@ -38,7 +39,6 @@ from tests.test_bed_data_set import (
     lane_view,
     logins_on,
     move,
-    place_description,
     read_running,
     retire_lane_and_its_data,
     rows_read,
@@ -126,7 +126,7 @@ def restart_docker_on_scratch() -> None:
 def pretend_product() -> Iterator[None]:
     build_pretend_product(BUILD_A, "a")
     build_pretend_product(BUILD_B, "b")
-    place_description(PRODUCT, DESCRIPTION)
+    describe_bed_product(PRODUCT, DESCRIPTION)
     register_bed_website(SITE)
     yield
     retire_lane_and_its_data(LANE)

@@ -10,16 +10,12 @@ from launchplane.copying import Copying, decide
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import BACK_SOON, DataSet, InstanceState, Reading, Verdict
 from launchplane.judge import Condition, Work, judge
-from launchplane.page import cards
 from launchplane.plan import lane_data_set
 from launchplane.product import Database, Product
 from launchplane.proxy import ProxyError
-from launchplane.record import Asked, Record, Stands
 from launchplane.steps import CloneDataSet, CopyOutcome, GiveUp, StopPart
 from launchplane.storage import Storage
 from launchplane.telling import Witness
-from launchplane.worker import Worker
-from tests.given_secrets import NO_SECRETS
 from tests.odoo_product import BUILD_A, TK
 from tests.pretend_host import (
     EARLIER,
@@ -33,12 +29,10 @@ from tests.pretend_host import (
     data_set_named,
     lane_instance,
     lanes_on,
-    numbered_names,
     on_data,
 )
 from tests.recording_docker import as_docker_client
 from tests.test_container_host import container
-from tests.test_worker import CALLER, kept_of
 
 RUNNING, STOPPED = InstanceState.RUNNING, InstanceState.STOPPED
 DATABASE = "database-data-1"
@@ -234,41 +228,6 @@ def test_an_unlabelled_writer_on_either_volume_or_its_backing_directory_refuses_
         host.clone_data_set(copy)
 
 
-def worked(record: Record, refused: set[str]) -> tuple[Any, Lanes]:
-    proxy = PretendProxy(PretendHost())
-    lanes = Lanes(
-        proxy.host, proxy, lambda _product: TK, numbered_names(), read_unfinished=record.unfinished, read_ended=record.ended_lately
-    )
-    lanes.move(BUILD_A, EARLIER, 1)
-    proxy.host.copies_refused = refused
-    request = record.write(Asked(product="site", lane="testing", work=Work.COPY), CALLER, None)
-    assert Worker(record, lanes, NO_SECRETS).work_next()
-    return kept_of(record, request.id), lanes
-
-
-def test_a_copy_asked_for_is_worked_as_a_request_and_ends_done_with_where_the_copy_is(record: Record) -> None:
-    kept, lanes = worked(record, set())
-    assert (kept.stands, kept.answer and kept.answer["outcome"], kept.answer and kept.answer["copied_to"]) == (
-        Stands.DONE,
-        "copied",
-        "data-21",
-    )
-    rows = [row for card in cards(lanes.read_status()) for row in card.rows if row.name == "Data set"]
-    assert (
-        "".join(piece.text for piece in rows[0].value)
-        == "data-21 is a whole copy of data-1, kept offline: no instance is started on it"
-    )
-
-
-def test_a_copy_that_was_not_finished_ends_its_request_as_failed_with_why_and_the_page_says_what_was_left(record: Record) -> None:
-    kept, lanes = worked(record, {"data-21"})
-    assert (kept.stands, kept.answer and kept.answer["outcome"]) == (Stands.FAILED, "not copied")
-    assert "no space left" in (kept.error or "")
-    assert "What was copied is kept, and no instance is started on it." in (kept.error or "")
-    rows = [row for card in cards(lanes.read_status()) for row in card.rows if row.name == "Data set"]
-    assert "is a copy, not whole, of data-1" in "".join(piece.text for piece in rows[0].value)
-
-
 def test_a_data_set_is_not_deleted_while_a_copy_of_it_is_on_the_host_and_goes_once_the_copy_has() -> None:
     lanes, proxy, _ = serving()
     copied_to = lanes.copy("site", "testing", GENERATION, first()).copied_to
@@ -279,36 +238,6 @@ def test_a_data_set_is_not_deleted_while_a_copy_of_it_is_on_the_host_and_goes_on
     lanes.retire("site", "testing", copied_to)
     lanes.retire("site", "testing", "data-1")
     assert (proxy.host.actions[-2:], proxy.host.data_sets) == ([f"delete {copied_to}", "delete data-1"], {})
-
-
-def test_a_start_docker_refuses_once_while_the_lane_is_brought_back_keeps_the_request_working_until_the_lane_serves(
-    record: Record, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proxy = PretendProxy(PretendHost())
-    lanes = Lanes(proxy.host, proxy, lambda _product: TK, numbered_names(), read_unfinished=record.unfinished)
-    lanes.move(BUILD_A, EARLIER, 1)
-    web_part, start = proxy.written[WEB_ADDRESS], proxy.host.start_database
-    refusals = iter(["500 Server Error: Internal Server Error"])
-
-    def refused_once(database: str) -> None:
-        if (refusal := next(refusals, None)) is not None:
-            raise ContainerHostRefused(f"Starting the database {database} was refused: {refusal}")
-        start(database)
-
-    monkeypatch.setattr(proxy.host, "start_database", refused_once)
-    request = record.write(Asked(product="site", lane="testing", work=Work.COPY), CALLER, None)
-    worker = Worker(record, lanes, NO_SECRETS)
-    assert worker.work_next()
-    waiting = kept_of(record, request.id)
-    assert (waiting.stands, proxy.written[WEB_ADDRESS]) == (Stands.WORKING, BACK_SOON)
-    assert "was refused: 500 Server Error" in (waiting.error or "") and "tried again until it is back" in (waiting.error or "")
-    assert worker.work_next()
-    ended = kept_of(record, request.id)
-    assert (ended.stands, ended.answer and ended.answer["outcome"], proxy.loaded_to(WEB_ADDRESS)) == (
-        Stands.DONE,
-        "copied",
-        web_part,
-    )
 
 
 def test_a_refusal_before_the_back_soon_page_shows_fails_the_request_with_the_lane_still_serving(

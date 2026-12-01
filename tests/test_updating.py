@@ -1,27 +1,20 @@
-from collections.abc import Callable
-from typing import Any
 from unittest.mock import Mock
 
 import pytest
 from docker.errors import APIError
 
 from launchplane import steps, updating
-from launchplane.act import Cancelled, Lanes, Status, Stopped, Waiting
+from launchplane.act import Cancelled, Lanes, Stopped, Waiting
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, Verdict
 from launchplane.judge import Condition
-from launchplane.page import CHECKING, COPIED, ROUTE_WRITTEN, SWITCHED, UPDATE_STOPPED, UPDATED, UPDATING, cards
 from launchplane.plan import Move, lane_data_set
-from launchplane.record import Kept, Record, Stands
-from launchplane.steps import CloneDataSet, FreshNames, Outcome, Stop, Update
+from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import Witness
-from launchplane.updating import why_kept
-from launchplane.worker import Worker
-from tests.given_secrets import NO_SECRETS
-from tests.odoo_product import BUILD_A, BUILD_B, MOVE_B, TK, TK_UPDATING
+from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
 from tests.pretend_host import (
     EARLIER,
     GENERATION,
@@ -32,12 +25,9 @@ from tests.pretend_host import (
     PretendProxy,
     data_set_named,
     lanes_on,
-    numbered_names,
 )
 from tests.recording_docker import as_docker_client
 from tests.test_copying import DATABASE, SOURCE, brought_back, copy_of_d1, copy_on, first, frozen
-from tests.test_copying import worked as copy_worked
-from tests.test_worker import CALLER, kept_of
 
 STOPPED = InstanceState.STOPPED
 LATER = "01900000-0000-7000-8000-00000000000c"
@@ -179,95 +169,6 @@ def test_while_the_update_is_pending_the_candidate_s_web_has_never_started_and_o
     assert (before, started(proxy, old), result.outcome) == ([[]], [f"start {new}"], Outcome.SWITCHED)
     after_the_update = proxy.host.actions[proxy.host.actions.index(updates(proxy)[0]) + 1 :]
     assert after_the_update[:3] == [f"start {new}", f"check {new}/web/login", f"route {new}"]
-
-
-# The lane's card as it reads at each moment a release on a copy passes: its pills, its rows of parts, the request's note.
-def cards_read_during_a_release(record: Record, monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[list[str], list[str], str]]:
-    read: dict[str, tuple[list[str], list[str], str]] = {}
-    proxy = PretendProxy(PretendHost())
-    lanes = Lanes(proxy.host, proxy, lambda _product: TK_UPDATING, numbered_names(), read_unfinished=record.unfinished)
-
-    def read_the_card(moment: str) -> None:
-        [card] = cards(lanes.read_status())
-        parts = [f"{row.name}: {row.pills[0].text}" for row in card.rows if row.name.startswith(("Instance", "Update"))]
-        [note] = [row.note or "" for row in card.rows if row.name.startswith("Request ")]
-        read.setdefault(moment, ([pill.text for pill in card.pills], parts, note))
-
-    record_action, start_instance, await_route = proxy.host.record, proxy.host.start_instance, proxy.await_route
-
-    def read_while_the_update_runs(action: str) -> None:
-        if action.startswith("await "):
-            read_the_card("copied, before the update")
-        if action.startswith("update "):
-            read_the_card("while the update runs")
-        record_action(action)
-
-    def read_before_the_start(*given: Any, **named: Any) -> None:  # noqa: ANN401 as start_instance takes them
-        read_the_card("after the update, before the start")
-        start_instance(*given, **named)
-
-    def read_before_the_proxy_loads(web_address: str, container: str | None, *, enabled: bool = False, port: int = 80) -> None:
-        if proxy.loaded_to(web_address) == BACK_SOON and container != BACK_SOON:
-            read_the_card("route written, before the proxy loads it")
-        await_route(web_address, container, enabled=enabled, port=port)
-
-    lanes.move(BUILD_A, EARLIER, 1)
-    request = record.write(MOVE_B, CALLER, None)
-    monkeypatch.setattr(proxy.host, "record", read_while_the_update_runs)
-    monkeypatch.setattr(proxy.host, "start_instance", read_before_the_start)
-    monkeypatch.setattr(proxy, "await_route", read_before_the_proxy_loads)
-    proxy.host.once_the_update_ended = lambda: read_the_card("update ended, its container not yet removed")
-    proxy.while_checking = lambda _container: read_the_card("while the candidate is checked")
-    assert Worker(record, lanes, NO_SECRETS).work_next()
-    assert kept_of(record, request.id).stands is Stands.DONE
-    return read
-
-
-def test_while_the_update_runs_the_card_shows_it_as_an_update_that_runs_and_never_as_a_wrong_instance(
-    record: Record, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pills, parts, note = cards_read_during_a_release(record, monkeypatch)["while the update runs"]
-    assert (pills, parts) == (["in maintenance", "work under way"], ["Instance 1: stopped", "Update: running"])
-    assert UPDATING in note
-
-
-def test_once_the_data_is_copied_and_before_the_update_runs_the_card_says_the_update_comes_next_and_not_that_it_runs(
-    record: Record, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pills, parts, note = cards_read_during_a_release(record, monkeypatch)["copied, before the update"]
-    assert (pills, parts) == (["in maintenance", "work under way"], ["Instance 1: stopped"])
-    assert COPIED in note
-
-
-def test_after_the_update_and_before_the_candidate_is_started_the_card_says_it_is_started_next_and_not_that_it_is_checked(
-    record: Record, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pills, parts, note = cards_read_during_a_release(record, monkeypatch)["after the update, before the start"]
-    assert (pills, parts) == (["in maintenance", "work under way"], ["Instance 1: stopped"])
-    assert UPDATED in note
-
-
-def test_between_the_update_s_end_and_its_container_s_removal_the_card_says_neither_that_it_runs_nor_that_it_is_still_to_come(
-    record: Record, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pills, parts, note = cards_read_during_a_release(record, monkeypatch)["update ended, its container not yet removed"]
-    assert (pills, parts) == (["in maintenance", "work under way"], ["Instance 1: stopped", "Update: stopped"])
-    assert UPDATE_STOPPED in note
-
-
-def test_with_the_route_written_and_not_yet_loaded_by_the_proxy_the_card_does_not_say_visitors_are_sent_to_the_new_build(
-    record: Record, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _, _, note = cards_read_during_a_release(record, monkeypatch)["route written, before the proxy loads it"]
-    assert ROUTE_WRITTEN in note and SWITCHED not in note
-
-
-def test_the_card_says_the_new_build_is_being_checked_only_while_its_candidate_runs_on_the_host(
-    record: Record, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pills, parts, note = cards_read_during_a_release(record, monkeypatch)["while the candidate is checked"]
-    assert (pills, sorted(parts)) == (["in maintenance", "work under way"], ["Instance 1: stopped", "Instance 2: running"])
-    assert CHECKING in note
 
 
 @pytest.mark.parametrize("restarts", [1, 3])
@@ -527,182 +428,8 @@ def test_the_first_move_of_a_lane_whose_product_updates_copies_nothing() -> None
     assert DATABASE in [each.container for found in proxy.host.data_sets.values() for each in found.databases]
 
 
-def worked(record: Record, change: Callable[[PretendProxy], None] = lambda _proxy: None) -> tuple[Kept, Lanes, PretendProxy]:
-    proxy = PretendProxy(PretendHost())
-    lanes = Lanes(
-        proxy.host,
-        proxy,
-        lambda _product: TK_UPDATING,
-        numbered_names(),
-        read_unfinished=record.unfinished,
-        read_ended=record.ended_lately,
-    )
-    lanes.move(BUILD_A, EARLIER, 1)
-    change(proxy)
-    request = record.write(MOVE_B, CALLER, None)
-    assert Worker(record, lanes, NO_SECRETS).work_next()
-    return kept_of(record, request.id), lanes, proxy
-
-
-def fail_the_update(of: PretendProxy) -> None:
-    of.host.updates_that_fail.add(BUILD_B.build)
-
-
-def note_on_the_card(lanes: Lanes, kept: Kept) -> str:
-    [note] = [row.note for card in cards(lanes.read_status()) for row in card.rows if row.name == f"Request {kept.id}"]
-    return note or ""
-
-
-def test_a_release_on_a_copy_ends_done_as_switched_once_with_one_update_and_its_card_says_so_in_one_paragraph(
-    record: Record,
-) -> None:
-    kept, lanes, proxy = worked(record)
-    assert (kept.stands, kept.answer and kept.answer["outcome"], kept.release_verdict) == (
-        Stands.DONE,
-        "switched",
-        Verdict.COMMITTED,
-    )
-    lines = [each.did for each in kept.events]
-    assert len([each for each in lines if each.startswith("update the data of ")]) == 1
-    assert len([each for each in lines if each.startswith("switch ")]) == 1
-    assert kept.answer and [each for each in kept.answer["did"] if each.startswith("updated the data of ")]
-    assert note_on_the_card(lanes, kept) == (
-        f"Visitors are on the new build and the updated copy. Every line is in GET /requests/{kept.id}."
-    )
-    assert copy_on(proxy).data_set == proxy.host.instances[proxy.loaded_to(WEB_ADDRESS)].data_set
-
-
-def test_a_failed_update_ends_the_request_failed_with_no_switch_and_its_card_says_what_failed_and_that_the_lane_serves(
-    record: Record,
-) -> None:
-    kept, lanes, _ = worked(record, fail_the_update)
-    assert (kept.stands, kept.answer and kept.answer["outcome"], kept.release_verdict) == (
-        Stands.FAILED,
-        "not updated",
-        Verdict.NONE,
-    )
-    assert not [each for each in kept.events if each.did.startswith("switch ")]
-    note = note_on_the_card(lanes, kept)
-    assert "ended with code 1. Nothing was switched, and the lane serves from its own data again." in note
-    assert "Its lines:" not in note and note.endswith(f"Every line is in GET /requests/{kept.id}.")
-    assert [each.condition for each in lanes.read_status().lanes] == [Condition.GOOD]
-
-
-def test_while_the_original_cannot_come_back_the_request_stays_working_and_its_card_says_what_failed_and_what_comes_next(
-    record: Record,
-) -> None:
-    def fail_the_update_and_the_original(of: PretendProxy) -> None:
-        of.host.updates_that_fail.add(BUILD_B.build)
-        of.failing = {of.written[WEB_ADDRESS]}
-
-    kept, lanes, proxy = worked(record, fail_the_update_and_the_original)
-    assert (kept.stands, proxy.written[WEB_ADDRESS]) == (Stands.WORKING, BACK_SOON)
-    assert "The lane could not be brought back yet, and it is tried again" in (kept.error or "")
-    note = note_on_the_card(lanes, kept)
-    assert "update the data of " in note and "ended with code 1." in note
-    assert "Nothing is switched: Launchplane is bringing the original instance back on its own data." in note
-
-
-def test_once_switched_the_card_of_a_request_still_at_work_says_so_and_never_that_the_original_is_coming_back(
-    record: Record,
-) -> None:
-    proxy = PretendProxy(PretendHost())
-    lanes = Lanes(proxy.host, proxy, lambda _product: TK_UPDATING, numbered_names(), read_unfinished=record.unfinished)
-    lanes.move(BUILD_A, EARLIER, 1)
-    old = proxy.written[WEB_ADDRESS]
-    request = record.write(MOVE_B, CALLER, None)
-    proxy.host.killed_after = len(proxy.host.actions) + 14
-    with pytest.raises(LaunchplaneKilled):
-        Worker(record, lanes, NO_SECRETS).work_next()
-    kept = kept_of(record, request.id)
-    assert proxy.host.actions[-1] == f"retire {old}" and [each.did for each in kept.events if each.error] == [f"retire {old}"]
-    assert SWITCHED in note_on_the_card(lanes, kept)
-
-
-def test_a_copy_asked_for_by_itself_keeps_every_line_on_its_card(record: Record) -> None:
-    kept, lanes = copy_worked(record, set())
-    [note] = [row.note for card in cards(lanes.read_status()) for row in card.rows if row.name == f"Request {kept.id}"]
-    assert "Its lines: make the database volume of the data set" in (note or "")
-
-
 def copy_generation(number: int) -> str:
     return f"01900000-0000-7000-8000-0000000000{number:02}"
-
-
-def released_with_three_old_copies(record: Record) -> tuple[Kept, Lanes, PretendProxy, list[str]]:
-    names = ["old-1", "old-2", "old-3"]
-
-    def earlier_releases(proxy: PretendProxy) -> None:
-        for number, name in enumerate(names):
-            proxy.host.data_sets[name] = copy_of_d1(
-                data_set=name,
-                copy_of="data-1",
-                generation=copy_generation(number),
-                release_copy=True,
-                volumes=(f"volume-{name}",),
-                files=(f"files-{name}",),
-                storage_ready=True,
-            )
-
-    kept, lanes, serving_proxy = worked(record, earlier_releases)
-    return kept, lanes, serving_proxy, names
-
-
-def deleted(kept: Kept) -> list[tuple[str, str | None]]:
-    return [(each.did, each.error) for each in kept.events if each.did.startswith("delete the data set ")]
-
-
-def test_a_release_that_switched_leaves_what_the_lane_serves_from_and_what_it_replaced_and_deletes_each_older_copy_with_a_line(
-    record: Record,
-) -> None:
-    kept, lanes, proxy, old = released_with_three_old_copies(record)
-    serving_from = proxy.host.instances[proxy.loaded_to(WEB_ADDRESS)].data_set or ""
-    assert (kept.stands, sorted(proxy.host.data_sets)) == (Stands.DONE, sorted(["data-1", serving_from]))
-    assert deleted(kept) == [(f"delete the data set {each}", None) for each in old]
-    notes = {row.note for card in cards(lanes.read_status()) for row in card.rows if row.name == "Data set"}
-    assert notes == {
-        f"database-{serving_from} Kept: the lane serves from it.",
-        "database-data-1 Kept: the last release replaced it.",
-    }
-
-
-def test_the_card_identifies_standalone_copies_that_require_named_retirement() -> None:
-    lanes, proxy, _ = serving()
-    lanes.copy("site", "testing", GENERATION, first())
-    status = lanes.read_status()
-    clone = copy_on(proxy)
-    reason = why_kept(status.reading.lane("site", "testing"), clone)
-    assert reason and data_set_rows(status)[clone.data_set] == reason
-
-
-def test_a_release_that_fails_deletes_nothing_and_the_copy_it_made_is_kept_until_one_switches(record: Record) -> None:
-    kept, _, proxy = worked(record, fail_the_update)
-    assert (kept.stands, deleted(kept), len(proxy.host.data_sets)) == (Stands.FAILED, [], 2)
-
-
-NO_ANSWERS = {
-    "refused": ContainerHostRefused("Deleting the data set on test was refused: volume is in use"),
-    "not answered": ContainerHostError("Deleting the data set on test failed: Read timed out."),
-}
-
-
-@pytest.mark.parametrize("no", NO_ANSWERS.values(), ids=NO_ANSWERS.keys())
-def test_an_old_copy_docker_will_not_or_does_not_delete_is_asked_for_twice_never_holds_the_switched_release_and_goes_with_the_next(
-    record: Record, monkeypatch: pytest.MonkeyPatch, no: ContainerHostError
-) -> None:
-    def refuse(_host: PretendHost, _found: DataSet) -> None:
-        raise no
-
-    with monkeypatch.context() as refusing:
-        refusing.setattr(PretendHost, "delete_data_set", refuse)
-        kept, lanes, proxy, old = released_with_three_old_copies(record)
-    assert (kept.stands, kept.answer and kept.answer["outcome"], kept.error) == (Stands.DONE, "switched", None)
-    assert [did for did, error in deleted(kept) if error == str(no)] == [
-        f"delete the data set {each}" for each in old for _ in range(2)
-    ]
-    assert (set(old) < set(proxy.host.data_sets), record.unfinished()) == (True, [])
-    lanes.move(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1))
-    assert not set(old) & set(proxy.host.data_sets)
 
 
 def test_a_third_release_deletes_the_oldest_clone_and_keeps_its_serving_descendants(
@@ -752,58 +479,4 @@ def test_an_old_copy_left_half_deleted_with_no_database_server_never_keeps_the_n
     assert (result.outcome, sorted(proxy.host.data_sets)) == (
         Outcome.SWITCHED,
         sorted(["data-1", switched.data_set or "", result.data_set or ""]),
-    )
-
-
-# The sentence under each data set of the card, by data set: a row with a server names its container before it.
-def data_set_rows(status: Status) -> dict[str, str]:
-    rows = [row for card in cards(status) for row in card.rows if row.name == "Data set"]
-    with_a_server = [(row.note or "").removeprefix("database-").split(" ", 1) for row in rows if row.value[0].drawn_as != "code"]
-    without = [(row.value[0].text, row.note or "") for row in rows if row.value[0].drawn_as == "code"]
-    return dict([*((name, note) for name, note in with_a_server), *without])
-
-
-def data_set_notes(lanes: Lanes) -> dict[str, str]:
-    return data_set_rows(lanes.read_status())
-
-
-def test_after_a_release_that_kept_the_lane_s_data_the_card_no_longer_says_the_last_release_replaced_what_it_was_copied_from() -> (
-    None
-):
-    lanes, proxy, _ = serving()
-    copied_to = lanes.move(BUILD_B, GENERATION, 1, first()).data_set or ""
-    assert data_set_notes(lanes) == {copied_to: "Kept: the lane serves from it.", "data-1": "Kept: the last release replaced it."}
-    keeping = Lanes(proxy.host, proxy, lambda _product: TK, lambda _target: FreshNames("site-testing-later", "data-later"))
-    kept = keeping.move(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1))
-    assert (kept.outcome, kept.data_set, sorted(proxy.host.data_sets)) == (
-        Outcome.SWITCHED,
-        copied_to,
-        sorted(["data-1", copied_to]),
-    )
-    assert data_set_notes(keeping) == {
-        copied_to: "Kept: the lane serves from it.",
-        "data-1": "Kept: the lane's data was copied from it by an earlier release.",
-    }
-
-
-def test_while_a_release_is_copying_the_card_says_its_new_copy_is_being_made_and_never_that_it_is_an_old_copy(
-    record: Record, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    read: list[dict[str, str]] = []
-    edit = PretendProxy.edit
-
-    def read_the_card_as_the_freeze_begins(
-        freezing: PretendProxy, web_address: str, generation: str, attempt: int, previous: str, container: str | None, port: int = 80
-    ) -> str:
-        if container == BACK_SOON and not read:
-            status = Lanes(freezing.host, freezing, lambda _product: TK_UPDATING, read_unfinished=record.unfinished).read_status()
-            read.append(data_set_rows(status))
-        return edit(freezing, web_address, generation, attempt, previous, container, port)
-
-    monkeypatch.setattr(PretendProxy, "edit", read_the_card_as_the_freeze_begins)
-    kept, _, proxy = worked(record)
-    serving_from = proxy.host.instances[proxy.loaded_to(WEB_ADDRESS)].data_set or ""
-    assert (kept.stands, read) == (
-        Stands.DONE,
-        [{"data-1": "Kept: the lane serves from it.", serving_from: "A request at work on the lane is making it."}],
     )

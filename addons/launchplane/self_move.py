@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import time
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import cast, override
@@ -12,7 +13,8 @@ import requests
 from odoo.modules import db
 from odoo.tools import config
 
-from launchplane.act import Cancelled, Lanes, Stopped, Waiting
+from launchplane.act import Cancelled, Lanes, NeedsOperator, Scope, Stopped, Waiting, settle
+from launchplane.container_host import ContainerHost
 from launchplane.control_gate import gate
 from launchplane.control_release import (
     ADDRESS,
@@ -27,16 +29,23 @@ from launchplane.control_release import (
     web_name,
 )
 from launchplane.gate import Answer
-from launchplane.instance import LaneBuild, LaneRoute, Verdict, WrittenRoute
-from launchplane.plan import too_late_to_cancel
+from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict, WrittenRoute, web_address_of
+from launchplane.judge import Judgement, Work
+from launchplane.plan import Step, own_part_step, too_late_to_cancel
+from launchplane.product import Product, ProductError
+from launchplane.proxy import TraefikProxy
 from launchplane.record import Interrupted
-from launchplane.steps import MoveResult, Outcome, PutBack, Sent
+from launchplane.steps import Cancel, CannotPutBack, Done, MoveResult, Outcome, PutBack, Sent
+from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Said, Witness
 
+from .requests import PREVIEW
+from .store import RequestStore
 
-def publish_backup(partial: Path, archive: Path) -> None:
+
+def publish_backup(unsealed: Path, archive: Path) -> None:
     try:
-        os.link(partial, archive)
+        os.link(unsealed, archive)
     except FileExistsError:
         return
     descriptor = os.open(archive.parent, os.O_RDONLY)
@@ -49,20 +58,20 @@ def publish_backup(partial: Path, archive: Path) -> None:
 def snapshot(archive: Path, witness: Witness) -> None:
     if archive.is_file():
         return
-    partial = archive.parent / f".{archive.stem}.{uuid4()}.partial"
+    unsealed = archive.parent / f".{archive.stem}.{uuid4()}.partial"
     try:
-        with partial.open("xb") as stream:
+        with unsealed.open("xb") as stream:
             # noinspection PyUnnecessaryCast
             [database] = cast(list[str], config["db_name"])
             db.dump(database, stream)  # pyright: ignore[reportUnknownMemberType]
             stream.flush()
             os.fsync(stream.fileno())
         witness.hold()
-        publish_backup(partial, archive)
+        publish_backup(unsealed, archive)
     except (OSError, subprocess.SubprocessError) as error:
         raise Stopped("Could not finish the Odoo control database and filestore backup.") from error
     finally:
-        partial.unlink(missing_ok=True)
+        unsealed.unlink(missing_ok=True)
 
 
 def identity(host: str) -> str | None:
@@ -178,11 +187,42 @@ def move_control(target: LaneBuild, generation: str, attempt: int, witness: Witn
 class BedLanes(Lanes):
     stopping: Event | None = None
 
+    def __init__(self, host: ContainerHost, proxy: TraefikProxy, store: RequestStore) -> None:
+        super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
+        self.store = store
+
     @override
-    def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY) -> MoveResult:
+    def move(
+        self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY, *, recover_first: bool = False
+    ) -> MoveResult:
         if is_control(target.product, target.lane):
             return move_control(target, generation, attempt, witness, self.stopping)
-        return super().move(target, generation, attempt, witness)
+        preview = bool(PREVIEW.fullmatch(target.lane))
+        if preview and witness.cancel_asked():
+            address = web_address_of(target.product, target.lane)
+            if self.gate(witness).abandon(address, generation).verdict is Verdict.ABANDONED:
+                try:
+                    self.operation_product(target.product, generation)
+                except ProductError:
+                    return self.put_back_preview(target, generation, attempt, witness)
+        elif preview:
+            self.read(
+                Scope(lane=(target.product, target.lane)),
+                select=partial(self.store.prove_preview, generation, target=target),
+            )
+        return super().move(target, generation, attempt, witness, recover_first=preview and target.published)
+
+    def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
+        product = Product()
+
+        def next_step(judged: Judgement, done: tuple[HostEvent, ...], _cancel: Cancel | None) -> Step[PutBack] | CannotPutBack:
+            lane = judged.lane
+            if BACK_SOON in lane.route.names and lane.route.installed_by.partition(" ")[0] == generation:
+                raise NeedsOperator("Restore the preview registration before bringing its original data back from maintenance.")
+            move = self.release(judged, done, target, product, generation, attempt, witness)
+            return own_part_step(move, repairs=True) or Done(PutBack())
+
+        return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
 
     @override
     def abandon(self, product: str, lane: str, generation: str) -> str | None:
