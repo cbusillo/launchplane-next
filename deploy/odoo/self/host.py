@@ -57,7 +57,7 @@ def run(*args: str, image: str = "", timeout: int = 120, given: str | None = Non
 
 def docker(*args: str, image: str = "") -> str:
     if args[:1] == ("compose",):
-        files = [HERE / "compose.yaml", HERE / "compose.override.yaml", HERE / "self" / "compose.yaml"]
+        files = [HERE / name for name in ("compose.yaml", "compose.override.yaml", "compose.bed-tests.yaml", "self/compose.yaml")]
         config = [value for path in files if path.is_file() for value in ("-f", str(path))]
         args = ("compose", *config, *args[1:])
     return run("docker", "--host", "unix:///var/run/docker.sock", *args, image=image)

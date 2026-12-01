@@ -99,7 +99,21 @@ The application uses the Docker SDK over mutual TLS. The Compose environment nam
 
 Use the shell helpers, URLs and credentials supplied by the person who assigned the throwaway bed. Use the same control and scratch pair throughout the watch.
 
-Run `./scripts/deploy-control` from the checkout to deploy its committed `HEAD` to that control. The command prints the serving container names. The standard port is 8701. The control hostnames are `launchplane.shiny` for bed 1, `launchplane-2.shiny` for bed 2, `lp-tb300.shiny` for bed 300 and `lp-tb302.shiny` for bed 302. If the port is bound to loopback, use the Odoo watch or forward it through the assigned helper. For example, run `lp-control-2 -N -L 127.0.0.1:18701:127.0.0.1:8701` in a separate shell and give the tests `http://127.0.0.1:18701`.
+Run `./scripts/deploy-control` from the checkout to deploy its tracked source to that control. The command prints the serving container names. The standard port is 8701. The control hostnames are `launchplane.shiny` for bed 1, `launchplane-2.shiny` for bed 2, `lp-tb300.shiny` for bed 300 and `lp-tb302.shiny` for bed 302. If the port is bound to loopback, use the Odoo watch or forward it through the assigned helper. For example, run `lp-control-2 -N -L 127.0.0.1:18701:127.0.0.1:8701` in a separate shell and give the tests `http://127.0.0.1:18701`.
+
+With the assigned control URL and shell settings exported, run the checker's assigned split from the checkout:
+
+```sh
+./scripts/setup-bed-tests -- uv run pytest @bed-1.args -v --durations=0 --tb=short
+```
+
+The command deploys with the executor and first-start probes, prepares the people test site, and obtains a temporary bearer. It checks the pinned TK fixture images on scratch and fetches any missing images using the existing read-only `deploy/odoo/private/registry.env` on the checkout or control. The temporary Docker auth file stays on control and is removed after the pull. The test process gets the same environment on an enrolled or plain Compose bed. For a runner that needs shell exports, capture the setup's stdout without logging it because it contains the bearer:
+
+```sh
+bed_settings=$(./scripts/setup-bed-tests) || exit
+eval "$bed_settings"
+trap './scripts/setup-bed-tests --revoke' EXIT
+```
 
 | Setting | Used for |
 | --- | --- |
@@ -110,10 +124,10 @@ Run `./scripts/deploy-control` from the checkout to deploy its committed `HEAD` 
 | `LAUNCHPLANE_ODOO_URL` | The same URL, for `tests/test_odoo_running.py` |
 | `LAUNCHPLANE_TEST_BEARER` | A disposable administrator key with the `launchplane` scope |
 | `LAUNCHPLANE_CONTROL_CONTAINER`, `LAUNCHPLANE_WORKER_CONTAINER` | The web and executor names printed by deployment. The default Compose names are `launchplane-odoo-odoo-1` and `launchplane-odoo-worker-1`. Use the printed slot names on an enrolled bed. |
-| `LAUNCHPLANE_EXECUTOR_PROOF`, `LAUNCHPLANE_FIRST_START_PROBE` | Set to `1` for the corresponding interruption and first-start tests. On a fresh bed either enables the test addon in both roles at deploy time. Existing beds keep their configured Compose override. |
-| `LAUNCHPLANE_STORAGE_DATASET` | The assigned parent ZFS dataset, set before deploying a fresh bed for storage tests. An existing bed uses its configured dataset. |
+| `LAUNCHPLANE_EXECUTOR_PROOF`, `LAUNCHPLANE_FIRST_START_PROBE`, `LAUNCHPLANE_PEOPLE_PROOF` | Set by the test setup for interruption, first-start and people cases. Test setup adds a Compose overlay to the existing files. |
+| `LAUNCHPLANE_STORAGE_DATASET` | The assigned parent ZFS dataset. Deploy keeps the configured value and can fill a missing value from a single delegated `lp-beds` filesystem. Supply it explicitly if the scratch helper exposes multiple candidates. |
 
-The [Odoo watch](../README.md#watch-launchplane-in-odoo) issues and revokes its own bearer. For direct `pytest` runs, supply `LAUNCHPLANE_TEST_BEARER`. People, self-release, cold fetch and OPW-sized rehearsals use their own opt-in settings and fixtures.
+The self-release, pre-upgrade, cold-fetch and OPW-sized watches have dedicated fixtures and entry points. The ordinary split leaves those cases under their existing skip conditions. Export mode preserves supplied fixture settings such as `LAUNCHPLANE_SELF_PROOF`, `LAUNCHPLANE_UPGRADE_IMAGE`, `LAUNCHPLANE_COLD_FETCH_PROOF` and `LAUNCHPLANE_SIZE_WATCH`.
 
 ```sh
 uv run pytest -v tests/test_bed_what_is_running.py

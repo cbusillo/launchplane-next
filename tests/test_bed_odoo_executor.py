@@ -22,6 +22,7 @@ from tests.bed import (
     SCRATCH_ADDRESS,
     crash_odoo_service,
     describe_bed_product,
+    executor_container,
     hold,
     launchplane_held,
     let_go,
@@ -382,7 +383,8 @@ def test_a_switch_already_on_scratch_cannot_change_a_later_release_after_its_loc
                     lane=f"{PRODUCT}/{LEFT}",
                 )
                 assert killed == "t", killed
-                on_control(f"{odoo_compose()} run --no-deps -d --name {second} worker")
+                image = on_control(f"docker inspect -f '{{{{.Image}}}}' {shlex.quote(executor_container())}").strip()
+                on_control(f"{odoo_compose(image=image)} run --no-deps --pull never -d --name {second} worker")
                 recovered = terminal(path)
                 assert recovered["release_verdict"] == "committed" and len(recovered["attempts"]) > 1, recovered
                 assert terminal(location(move(LEFT, original)))["release_verdict"] == "committed"

@@ -12,6 +12,8 @@ from tests.bed import (
     LAUNCHPLANE_URL,
     TEST_WEBSITE,
     ask,
+    clear_executor_restarts,
+    executor_container,
     hold,
     launchplane_held,
     let_go,
@@ -124,7 +126,7 @@ def test_a_frozen_control_database_never_returns_a_successful_inventory_or_queue
 
 @pytest.mark.usefixtures("lane_on_a")
 def test_the_same_key_asked_twice_moves_the_lane_once_and_answers_with_the_one_request() -> None:
-    key = {"Idempotency-Key": f"test-bed-{ask('/requests')[1]['ended'][0]['id']}"}
+    key = {"Idempotency-Key": str(uuid4())}
     path = f"/lanes/{PRODUCT}/{LANE}/move"
     first_status, admitted = ask(path, {"build": BUILD_B}, headers=key)
     assert first_status == 202, admitted
@@ -139,11 +141,9 @@ def test_the_same_key_asked_twice_moves_the_lane_once_and_answers_with_the_one_r
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
 @pytest.mark.usefixtures("lane_on_a")
 def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_can_restart_it() -> None:
-    compose = odoo_compose()
     register_bed_website(PRODUCT)
-    on_control(f"{compose} stop worker && docker compose start worker")
-    worker = on_control(f"{compose} ps -q worker").strip()
-    assert worker
+    clear_executor_restarts()
+    worker = shlex.quote(executor_container())
     marker = f"{odoo_directory()}/holds/crash-worker"
     web = odoo_pid("odoo")
     try:
@@ -173,7 +173,7 @@ def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_c
         assert ask(f"/requests/{crashing['id']}")[1]["attempts"][-1]["ended"] == "interrupted"
         assert odoo_pid("odoo") == web
     finally:
-        on_control(f"rm -f {marker} && {compose} start worker")
+        on_control(f"rm -f {marker} && docker start {worker}")
     assert request_ended(admitted["id"])["stands"] == "done"
 
 

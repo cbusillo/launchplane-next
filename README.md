@@ -22,7 +22,7 @@ For a bed using the default `launchplane-odoo` Compose project, omit `--project`
 
 ## Deploy a checkout to a test bed
 
-From the checkout, run `./scripts/deploy-control` with the assigned `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_SCRATCH_ADDRESS`. It builds the checkout's `HEAD` on control, initializes a fresh Odoo database or runs the existing offline upgrade, and verifies the web and executor image. It prints both container names. The bed tests use the Odoo address on port 8701 and a disposable bearer with the `launchplane` scope. [Bed settings and test options](docs/what-is-running.md#choosing-the-test-bed)
+From the checkout, run `./scripts/deploy-control` with the assigned `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_SCRATCH_ADDRESS`. It builds the checked-out source on control, initializes a fresh Odoo database or runs the existing offline upgrade, and prints the verified web and executor names. For the checker, `./scripts/setup-bed-tests -- uv run pytest @bed.args` deploys the checkout, sets up the bed tests and revokes their bearer on exit. [Bed settings and test options](docs/what-is-running.md#choosing-the-test-bed)
 
 ## Odoo on bed 1
 

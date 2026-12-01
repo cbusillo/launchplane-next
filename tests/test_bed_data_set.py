@@ -32,6 +32,7 @@ from tests.bed import (
     request_loop,
     retire,
     scratch_connection,
+    stopped_executor,
     wait_for,
 )
 from tests.test_bed_odoo_executor import armed_for_address, reached
@@ -294,10 +295,8 @@ def test_a_good_release_is_shown_as_a_release_under_way_and_never_as_something_w
 
 
 def test_a_release_that_failed_halfway_shows_at_once_as_left_unfinished_not_as_under_way(lane_on_a: LaneView) -> None:
-    with held_move(BUILD_B, "before-switch") as number:
-        on_control(f"{odoo_compose()} stop -t 0 worker")
-        try:
-            odoo_shell(f"""from odoo import fields
+    with held_move(BUILD_B, "before-switch") as number, stopped_executor(grace=0):
+        odoo_shell(f"""from odoo import fields
 row = env["launchplane.request"].browse({number:d})
 assert row.stands == "working" and row.product == {PRODUCT!r}
 now = fields.Datetime.now()
@@ -305,8 +304,6 @@ row.attempt_ids.filtered(lambda attempt: not attempt.ended).ensure_one().write({
 row.write({{"stands": "failed", "ended_at": now, "error": "The bed interrupted the move."}})
 env.cr.commit()
 """)
-        finally:
-            on_control(f"{odoo_compose()} start worker")
     left = json.loads(verdict_now())
     assert (left["moving"], left["release"], left["wrong"]) == (False, [], [])
     assert any("runs beside the active one" in state for state in left["unfinished"])

@@ -28,35 +28,43 @@ def odoo_shell(control: list[str], container: str, code: str) -> str:
     return subprocess.run([*control, command], input=code, text=True, stdout=subprocess.PIPE, check=True).stdout.strip()  # noqa: S603
 
 
-@contextmanager
-def bearer(control: list[str], container: str) -> Generator[str]:
-    name = f"launchplane-watch-{uuid4()}"
-    try:
-        token = odoo_shell(
-            control,
-            container,
-            f"""
+def issue_bearer(control: list[str], container: str, name: str, *, hours: int = 1) -> str:
+    token = odoo_shell(
+        control,
+        container,
+        f"""
 from datetime import timedelta
 from odoo.fields import Datetime
 keys = env["res.users.apikeys"].with_user(env.ref("base.user_admin"))
-token = keys._generate("launchplane", {name!r}, Datetime.now() + timedelta(hours=1))
+token = keys._generate("launchplane", {name!r}, Datetime.now() + timedelta(hours={hours:d}))
 env.cr.commit()
 print(token)
 """,
-        )
-        if len(token.split()) != 1:
-            raise RuntimeError("Odoo did not issue the scoped watch bearer.")
-        yield token
-    finally:
-        odoo_shell(
-            control,
-            container,
-            f"""
+    )
+    if len(token.split()) != 1:
+        raise RuntimeError("Odoo did not issue the scoped watch bearer.")
+    return token
+
+
+def revoke_bearer(control: list[str], container: str, name: str) -> None:
+    odoo_shell(
+        control,
+        container,
+        f"""
 keys = env["res.users.apikeys"]
 keys.search([("name", "=", {name!r}), ("user_id", "=", env.ref("base.user_admin").id)])._remove()
 env.cr.commit()
 """,
-        )
+    )
+
+
+@contextmanager
+def bearer(control: list[str], container: str) -> Generator[str]:
+    name = f"launchplane-watch-{uuid4()}"
+    try:
+        yield issue_bearer(control, container, name)
+    finally:
+        revoke_bearer(control, container, name)
 
 
 @contextmanager

@@ -107,8 +107,9 @@ def odoo_directory() -> str:
     return os.environ.get("LAUNCHPLANE_ODOO_DEPLOY", "/opt/launchplane-odoo/deploy/odoo")
 
 
-def odoo_compose() -> str:
-    return f"cd {shlex.quote(odoo_directory())} && docker compose"
+def odoo_compose(*, image: str = "") -> str:
+    selected = f"LAUNCHPLANE_ODOO_IMAGE={shlex.quote(image)} " if image else ""
+    return f"cd {shlex.quote(odoo_directory())} && {selected}docker compose"
 
 
 def odoo_exec(service: Literal["odoo", "worker"], *args: str, given: str | None = None) -> str:
@@ -147,7 +148,7 @@ def launchplane_answers() -> bool:
     try:
         expected = 200 if os.getenv("LAUNCHPLANE_TEST_BEARER") else 401
         return ask("/requests", timeout=2)[0] == expected
-    except OSError:
+    except OSError, json.JSONDecodeError:
         return False
 
 
@@ -170,17 +171,45 @@ def odoo_pid(service: Literal["odoo", "worker"]) -> int:
 worker_was_crashed: bool = False
 
 
+def executor_container() -> str:
+    return os.getenv("LAUNCHPLANE_WORKER_CONTAINER") or on_control(f"{odoo_compose()} ps -aq worker").strip()
+
+
+@contextmanager
+def stopped_executor(*, grace: int = 10) -> Generator[str]:
+    name = shlex.quote(executor_container())
+    enrolled = on_control("systemctl is-active launchplane-control-host || true").strip() == "active"
+    if enrolled:
+        on_control("systemctl stop launchplane-control-host")
+    try:
+        on_control(f"docker stop -t {grace:d} {name}")
+        try:
+            yield name
+        finally:
+            on_control(f"docker start {name}")
+    finally:
+        if enrolled:
+            on_control("systemctl start launchplane-control-host")
+
+
+def clear_executor_restarts() -> None:
+    with stopped_executor() as worker:
+        template = '{{range .Mounts}}{{if eq .Destination "/volumes/data"}}{{.Source}}{{end}}{{end}}'
+        directory = on_control(f"docker inspect -f {shlex.quote(template)} {worker}").strip()
+        assert directory.startswith("/")
+        slot = worker.removeprefix("lp-worker-") if worker.startswith("lp-worker-") else "compose"
+        witness = shlex.quote(f"{directory}/launchplane-executor-{slot}.json")
+        on_control(f"unlink {witness} 2>/dev/null || test ! -e {witness}")
+    wait_for(lambda: odoo_pid("worker") > 1, seconds=30)
+
+
 # noinspection PyUnreachableCode
 def reset_worker_restart_budget() -> None:
     global worker_was_crashed
     if not worker_was_crashed:
         return
     worker_was_crashed = False
-    if name := os.getenv("LAUNCHPLANE_WORKER_CONTAINER"):
-        on_control(f"docker stop {shlex.quote(name)} && docker start {shlex.quote(name)}")
-    else:
-        on_control(f"{odoo_compose()} stop worker && docker compose start worker")
-    wait_for(lambda: odoo_pid("worker") > 1, seconds=30)
+    clear_executor_restarts()
 
 
 def crash_odoo_service(service: Literal["odoo", "worker"]) -> None:
@@ -250,6 +279,8 @@ class UnexpectedAnswer(Exception):
 
 def read_running() -> dict[str, Any]:
     status, body = ask("/running")
+    if status == 503 and "The inventory deadline expired" in body.get("error", ""):
+        status, body = ask("/running")
     assert status == 200, body
     return body
 

@@ -328,7 +328,7 @@ def test_first_start_from_descriptions(odoo: str) -> None:
 
 
 def first_start_pairs(odoo: str) -> list[dict[str, Any]]:
-    return [pair for pair in ask("/running")[1]["data_sets"] if pair["product"] == odoo]
+    return [pair for pair in bed.read_running()["data_sets"] if pair["product"] == odoo]
 
 
 def query_pair(odoo: str, pair: str, sql: str) -> str:
@@ -502,7 +502,7 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     read_app = f"docker exec {server['container']} psql -XAt -U postgres -d postgres -c {shlex.quote(check_app)}"
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
     on_scratch("systemctl restart docker")
-    ended = request_ended(asked["id"])
+    ended = request_ended(asked["id"], seconds=UPDATE_DEADLINE_SECONDS)
     assert ended["stands"] == "done", ended["error"]
     [kept] = [pair for pair in first_start_pairs(odoo) if pair["set_aside"]]
     assert kept["data_set"] == original["data_set"] != ended["answer"]["data_set"]
