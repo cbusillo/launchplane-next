@@ -5,8 +5,10 @@
         <field name="inherit_id" ref="view_lane"/>
         <field name="arch" type="xml">
             <field name="lane" position="after">
-                <field name="serving_build" string="Serving build"/>
                 <field name="condition"/>
+                <field name="staff_testing" widget="badge" invisible="not staff_testing"/>
+                <field name="backup_status" widget="badge" decoration-warning="backup_status" invisible="not backup_status"/>
+                <field name="last_backup" string="Last verified backup"/>
                 <field name="work"/>
                 <field name="last_move_status" string="Last move result"/>
             </field>
@@ -20,6 +22,9 @@
                 <group>
                     <field name="product"/><field name="lane"/><field name="serving_build"/>
                     <field name="condition"/><field name="work"/><field name="last_move_id" string="Last move result" invisible="not last_move_id"/>
+                    <field name="staff_testing" widget="badge" invisible="not staff_testing"/>
+                    <field name="backup_status" widget="badge" decoration-warning="backup_status" invisible="not backup_status"/>
+                    <field name="last_backup" string="Last verified backup"/>
                 </group>
                 <group invisible="not problems"><field name="problems"/></group>
             </sheet></form>
@@ -52,8 +57,8 @@
         <field name="model">launchplane.request</field>
         <field name="arch" type="xml">
             <list create="0" edit="0" delete="0" default_order="id desc">
-                <field name="product_id"/><field name="lane_id"/><field name="work"/><field name="build"/>
-                <field name="stands" string="Status"/><field name="wait_reason"/><field name="next_actor"/><field name="expected_by"/><field name="overdue"/>
+                <field name="product_id"/><field name="lane_id"/><field name="work"/>
+                <field name="stands" string="Status"/><field name="overdue"/>
                 <field name="asked_by"/><field name="create_date" string="Requested at"/>
             </list>
         </field>
@@ -73,6 +78,7 @@
                     <field name="lane_id" invisible="not lane_id"/><field name="lane" invisible="lane_id"/>
                     <field name="work"/><field name="build"/>
                     <field name="stands" string="Status"/><field name="asked_by"/>
+                    <field name="override_reason" invisible="not override_reason"/>
                     <field name="create_date" string="Requested at"/><field name="ended_at" string="Ended at"/>
                 </group>
                 <group invisible="not wait_reason">

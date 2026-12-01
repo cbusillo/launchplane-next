@@ -29,6 +29,7 @@ from launchplane.instance import (
     WrittenRoute,
     web_address_of,
 )
+from launchplane.job_egress import egress_name
 from launchplane.product import Product, ProductError
 
 BACKGROUND_SERVICE_STEADY_SECONDS = 3.0
@@ -36,10 +37,15 @@ BACKGROUND_SERVICE_STEADY_SECONDS = 3.0
 
 class Work(StrEnum):
     MOVE = "moving"
+    REFRESH = "refreshing"
     RETIRE = "retiring"
     BEGIN_MAINTENANCE = "beginning maintenance"
     END_MAINTENANCE = "ending maintenance"
     COPY = "copying"
+
+    @property
+    def switches_route(self) -> bool:
+        return self in (Work.MOVE, Work.REFRESH)
 
 
 class Kind(StrEnum):
@@ -365,12 +371,20 @@ def data_set_findings(found: DataSet, of: Judged) -> list[Found]:
 
 def connection_findings(running: RunningBackgroundService, beside: RunningInstance, of: Judged) -> list[Found]:
     part, subject = f"The background service {running.container}", running.container
-    expected = of.network_names(beside.data_set) if of.lane.data_set(beside.data_set) is not None else {LANE_NETWORK}
+    data = of.lane.data_set(beside.data_set)
+    expected = of.network_names(beside.data_set) if data is not None else {LANE_NETWORK}
+    mounts: tuple[Mount, ...] = ()
+    run = of.product.run if of.product else None
+    if run is not None and run.testing_jobs and data is not None:
+        if run.testing_endpoints:
+            expected.add(egress_name(running.container))
+        if run.files is not None and len(data.files) == 1:
+            mounts = (Mount(source=data.files[0], path=run.files),)
     labelled = f"{part} says it runs against the data set {running.data_set}, not {beside.data_set}"
     return [
         *([] if running.data_set == beside.data_set else [Found(Weight.FAULT, subject, Kind.MISPLACED, labelled)]),
         *attachment_findings(part, subject, running.networks, expected, of.lane),
-        *mount_findings(part, subject, running.mounts, ()),
+        *mount_findings(part, subject, running.mounts, mounts),
     ]
 
 

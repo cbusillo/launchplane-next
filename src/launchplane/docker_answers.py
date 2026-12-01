@@ -31,6 +31,7 @@ from launchplane.telling import Said, Witness
 PRODUCT_LABEL = "launchplane.product"
 LANE_LABEL = "launchplane.lane"
 BUILD_LABEL = "launchplane.build"
+SETTINGS_LABEL = "launchplane.settings-revision"
 PART_LABEL = "launchplane.part"
 DATA_SET_LABEL = "launchplane.data-set"
 INSTANCE_LABEL = "launchplane.instance"
@@ -264,6 +265,7 @@ def instance_from(summary: DockerContainerSummary) -> RunningInstance:
         product=required_label(summary.labels, PRODUCT_LABEL, summary.name),
         lane=summary.labels.get(LANE_LABEL),
         build=summary.labels.get(BUILD_LABEL),
+        settings_revision=summary.labels.get(SETTINGS_LABEL),
         container=summary.name,
         state=state_of(summary),
         networks=attached_networks(summary),

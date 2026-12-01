@@ -33,6 +33,7 @@ from launchplane.instance import (
     Unread,
     WrittenRoute,
 )
+from launchplane.job_egress import TRAEFIK_IMAGE
 
 PROXY_NAME = "launchplane-proxy"
 # The routes the proxy loads and the gate's folder lie beside each other in the one volume: the gate renames within one
@@ -45,7 +46,7 @@ PROXY_PORT = 80
 ROUTES_FOLDER_THEN_TRAEFIK = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
 PROXY = HelperContainer(
     container=PROXY_NAME,
-    image="traefik:v3.7.18",
+    image=TRAEFIK_IMAGE,
     command=[
         *ROUTES_FOLDER_THEN_TRAEFIK,
         f"--entrypoints.{ENTRY_POINT}.address=:{PROXY_PORT}",
@@ -337,8 +338,10 @@ async def public_page_failure(
     read_candidate: Callable[[str], Awaitable[str | None]],
     health_path: str = "/",
     root_status: Callable[[], Awaitable[str]] | None = None,
+    *,
+    public_origin: str | None = None,
 ) -> PageFailure | None:
-    origin = os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
+    origin = public_origin or os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
     scratch = urlsplit(os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     public = urlunsplit(("http", web_address, "/", "", ""))
     ingress = origin or (urlunsplit(("http", scratch, "", "", "")) if scratch and web_address.endswith(".test") else None)
@@ -390,6 +393,7 @@ class TraefikProxy:
     load_deadline_seconds: float = 10
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
+    public_origin: str | None = field(default=None, kw_only=True)
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
     # changed, and no longer, so no reading finds a file half put in place by another lane's worker.
     routes_folder: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
@@ -508,7 +512,14 @@ wget -q -O - -T "$1" "$2" | awk '
             result = await run(command)
             return result.output.strip() if result.succeeded else ""
 
-        return await public_page_failure(address, container, self.candidate_reader(address, container, port, run), path, root_status)
+        return await public_page_failure(
+            address,
+            container,
+            self.candidate_reader(address, container, port, run),
+            path,
+            root_status,
+            public_origin=self.public_origin,
+        )
 
     def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]:
         async def visit(address: str, run: RunCheck) -> PageFailure | None:

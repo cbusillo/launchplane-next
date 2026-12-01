@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBuild
 
 
@@ -150,6 +151,28 @@ class CloneDataSet:
     destination: str
     generation: str
     volumes: tuple[str, ...]
+    backup: BackupFacts | None = None
+
+
+@dataclass(frozen=True)
+class VerifyReleaseBackup:
+    facts: BackupFacts
+    switching: bool = False
+
+
+@dataclass(frozen=True)
+class SavePreviewSource:
+    facts: BackupFacts
+    volumes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RestoreDataSet:
+    snapshot: Snapshot
+    product: str
+    lane: str
+    data_set: str
+    generation: str
 
 
 @dataclass(frozen=True)
@@ -165,6 +188,7 @@ class CreateDatabase:
     network: str
     volume: str
     image: str
+    address: str | None = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +234,7 @@ class Update:
     use: DataSetUse
     command: tuple[str, ...]
     generation: str | None = None
+    setting_secrets: dict[str, str] = field(default_factory=dict[str, str])
 
 
 @dataclass(frozen=True)
@@ -445,6 +470,9 @@ type Action = (
     | CreateDataSetNetwork
     | CreateDataSetVolume
     | CloneDataSet
+    | VerifyReleaseBackup
+    | SavePreviewSource
+    | RestoreDataSet
     | GiveUp
     | CreateDatabase
     | StartDatabase

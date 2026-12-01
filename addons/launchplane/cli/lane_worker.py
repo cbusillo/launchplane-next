@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 from odoo.cli import Command
 from odoo.orm.registry import Registry
+from odoo.service.server import load_server_wide_modules
 from odoo.sql_db import db_connect
 from odoo.tools import config
 from psycopg2 import OperationalError
@@ -33,6 +34,7 @@ class LaneWorker(Command):
     @staticmethod
     def run(args: list[str]) -> None:
         config.parse_config(args, setup_logging=True)
+        load_server_wide_modules()
         if TYPE_CHECKING:
             from ..boundary import install
             from ..executor import restart_window

@@ -1,12 +1,15 @@
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
 from docker.errors import APIError
 
 from launchplane import zfs_clone
+from launchplane.backup import BackupFacts, Snapshot, expired
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused
-from launchplane.instance import DataSet
+from launchplane.instance import DataSet, InstanceState, RunningInstance
+from launchplane.refreshing import for_preview
 from launchplane.steps import CloneDataSet
 from launchplane.storage import DATA, HELPER_IMAGE, Storage
 from launchplane.zfs_clone import BIRTH, OWNER
@@ -81,6 +84,25 @@ def test_a_snapshot_name_collision_cannot_supply_a_clone() -> None:
     assert guest.changed == ["create"]
 
 
+def test_a_damaged_restore_origin_marks_the_pair_unverified_without_breaking_inventory() -> None:
+    guest = Scratch()
+    storage = Storage("pool/guest", guest.run)
+    origin = f"pool/guest/replica@{GENERATION}-damaged"
+    guest.rows[origin] = ["-", "-", "-", "shop/production", GENERATION]
+    guest.rows["pool/guest/restored"] = [origin, "yes", str(DATA / "restored"), "shop/testing", GENERATION, "42", "yes"]
+    restored = DataSet(
+        product="shop",
+        lane="testing",
+        data_set="restored",
+        copy_of="replica",
+        generation=GENERATION,
+        volumes=(),
+        databases=(),
+        networks=(),
+    )
+    assert not storage.ready(storage.inventory(), restored)
+
+
 def test_a_promoted_clone_requires_its_birth_snapshot_to_belong_to_the_same_operation() -> None:
     guest = Scratch()
     storage = Storage("pool/guest", guest.run)
@@ -115,3 +137,68 @@ def test_a_source_database_waits_if_its_old_snapshot_cannot_be_stopped_and_leave
         host.start_set_up(database)
     other.remove.assert_not_called()
     database.start.assert_not_called()
+
+
+def test_a_full_repair_does_not_count_twice_toward_the_last_two_retained_releases() -> None:
+    now = datetime.now(UTC)
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="data",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="one",
+        files=True,
+    )
+    oldest = Snapshot("oldest", "1", now - timedelta(days=60), facts)
+    older = Snapshot("older", "2", now - timedelta(days=50), facts)
+    latest = Snapshot("latest", "3", now - timedelta(days=40), facts)
+    repair = Snapshot("repair", latest.guid, latest.created, facts, received=True)
+    assert expired([oldest, older, latest, repair], now) == [oldest]
+    assert expired([oldest, older, latest, repair], now - timedelta(days=40)) == []
+
+
+def test_snapshot_age_uses_the_capture_time_at_invitation() -> None:
+    now = datetime.now(UTC)
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="data",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="one",
+        files=True,
+    )
+    replica = Snapshot("replica", "42", now, facts, received=True)
+    assert not replica.needs_refresh_at(now + timedelta(hours=24))
+    assert replica.needs_refresh_at(now + timedelta(hours=25))
+
+
+def test_preview_inheritance_uses_the_serving_testing_copy_of_its_registration() -> None:
+    active = RunningInstance(
+        product="shop",
+        lane="testing",
+        container="shop-testing",
+        build="shop:one",
+        data_set="fresh",
+        settings_revision="current",
+        state=InstanceState.RUNNING,
+        networks=(),
+    )
+    facts = BackupFacts(
+        product="shop",
+        lane="testing",
+        data_set="fresh",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="current",
+        files=True,
+        registration=12,
+    )
+    now = datetime.now(UTC)
+    checked = Snapshot("fresh", "1", now, facts)
+    displaced = Snapshot("displaced", "2", now, facts.model_copy(update={"data_set": "old"}))
+    earlier_registration = Snapshot("earlier", "3", now, facts.model_copy(update={"registration": 11}))
+    production = Snapshot("production", "4", now, facts.model_copy(update={"lane": "production"}))
+    assert for_preview(active, [displaced, earlier_registration, production, checked], 12) == checked
+    assert for_preview(active.model_copy(update={"other_image": "wrong"}), [checked], 12) is None

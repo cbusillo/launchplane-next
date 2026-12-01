@@ -20,7 +20,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import LOGIN_KINDS, Finding, Judgement, Kind, is_loaded_as_written, subjects_of
 from launchplane.odoo import Odoo
-from launchplane.product import Product
+from launchplane.product import Database, Product
 from launchplane.steps import (
     Abandon,
     Action,
@@ -167,9 +167,10 @@ def is_checked(instance: RunningInstance, product: Product, done: tuple[Event, .
     return product.check(instance.container) in done and instance.state == InstanceState.RUNNING
 
 
-def problems_switching_to(judged: Judgement, instance: RunningInstance) -> list[str]:
+def problems_switching_to(judged: Judgement, instance: RunningInstance, replacement: str | None = None) -> list[str]:
     in_the_way = [*judged.about_instance(instance), *judged.about_data_set(judged.lane.data_set(instance.data_set))]
-    return [*[finding.sentence for finding in in_the_way], *data_set_change(judged.lane, instance)]
+    changes = [] if replacement is not None and instance.data_set == replacement else data_set_change(judged.lane, instance)
+    return [*[finding.sentence for finding in in_the_way], *changes]
 
 
 def lane_data_set(lane: LaneReading, fresh: str) -> str | Stop:
@@ -190,7 +191,7 @@ def lane_data_set(lane: LaneReading, fresh: str) -> str | Stop:
     return names[0] if names else fresh
 
 
-def step_toward_ready(found: DataSet, kinds: set[Kind], lane: LaneReading, image: str, generation: str | None) -> Action:
+def step_toward_ready(found: DataSet, kinds: set[Kind], lane: LaneReading, database: Database, generation: str | None) -> Action:
     if Kind.NO_NETWORK in kinds:
         return CreateDataSetNetwork(lane.product, lane.lane, found.data_set, found.first_start_generation or generation)
     if kinds & {Kind.NO_VOLUME, Kind.NO_FILES}:
@@ -202,7 +203,15 @@ def step_toward_ready(found: DataSet, kinds: set[Kind], lane: LaneReading, image
             generation=found.first_start_generation or generation,
         )
     if Kind.NO_DATABASE in kinds:
-        return CreateDatabase(lane.product, lane.lane, found.data_set, found.networks[0].name, found.volumes[0], image)
+        return CreateDatabase(
+            lane.product,
+            lane.lane,
+            found.data_set,
+            found.networks[0].name,
+            found.volumes[0],
+            database.image,
+            database.address,
+        )
     server = found.databases[0]
     return StartDatabase(server.container) if Kind.STOPPED in kinds else AwaitDatabase(server.container)
 
@@ -234,8 +243,14 @@ def prepared(
             f"{sentences(beyond)}. {changes_so_far(done)}"
         )
     if findings:
-        return step_toward_ready(found, {finding.kind for finding in findings}, lane, product.database.image, generation)
-    return DataSetUse(found.data_set, found.networks[0].name, found.databases[0].container, *found.files[:1])
+        return step_toward_ready(found, {finding.kind for finding in findings}, lane, product.database, generation)
+    return DataSetUse(
+        found.data_set,
+        found.networks[0].name,
+        found.databases[0].container,
+        *found.files[:1],
+        database_address=product.database.address,
+    )
 
 
 # A move answers for the instance it serves from and that instance's data set, not for another data set of the lane.
@@ -292,6 +307,8 @@ class Move:
     attempt: int
     gate: GateAnswer
     recover_first: bool = False
+    replacement_data_set: str | None = None
+    backup_registration: int | None = None
 
     @property
     def lane(self) -> LaneReading:
@@ -581,7 +598,7 @@ def resolve_first_start(
 def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
     if not is_checked(candidate, move.product, move.done):
         return move.product.check(candidate.container)
-    problems = problems_switching_to(move.judged, candidate)
+    problems = problems_switching_to(move.judged, candidate, move.replacement_data_set)
     if problems:
         return Stop(
             f"The instance {candidate.container} passed its check and the lane is not as it must be to switch to it, so the "

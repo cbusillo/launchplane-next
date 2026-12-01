@@ -11,6 +11,8 @@ _lt = LazyTranslate(__name__)
 
 
 def product_description(value: object) -> Product:
+    if isinstance(value, dict) and "testing_settings" in value:
+        raise ProductError("Set testing settings on the lane.")
     try:
         return Product.model_validate({} if value is False or value is None else value)
     except InvalidDescription as error:

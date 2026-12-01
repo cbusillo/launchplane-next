@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable, Collection, Set
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -49,6 +50,7 @@ from launchplane.docker_answers import (
     PRODUCT_LABEL,
     QUIET_GATEWAY_MODE,
     RELEASE_COPY_LABEL,
+    SETTINGS_LABEL,
     CommandResult,
     ContainerHostError,
     ContainerHostRefused,
@@ -89,9 +91,11 @@ from launchplane.instance import (
     data_volume_name,
     new_password,
 )
-from launchplane.steps import CloneDataSet, Initialize, Update
+from launchplane.job_egress import EGRESS_OUTSIDE, EGRESS_RULES, EGRESS_STAMP, TRAEFIK_IMAGE, command_for, egress_name, routes_for
+from launchplane.steps import CloneDataSet, Initialize, RestoreDataSet, Update
 from launchplane.storage import Storage
 from launchplane.telling import NOBODY, Said, Witness
+from launchplane.test_settings import TestEndpoint
 
 DOCKER_API_VERSION = "1.47"
 ADDRESS_CHECKS_AT_ONCE = 4
@@ -174,25 +178,37 @@ def data_set_labels(product: str, lane: str, data_set: str) -> dict[str, str]:
     return {PRODUCT_LABEL: product, LANE_LABEL: lane, DATA_SET_LABEL: data_set}
 
 
-def database_options(product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> RunOptions:
+def database_options(
+    product: str,
+    lane: str,
+    data_set: str,
+    network: str,
+    volume: str,
+    image: str,
+    address: str | None = None,
+) -> RunOptions:
     marks = {PART_LABEL: "database", SECRET_VARIABLES_LABEL: THROWAWAY_PASSWORD_VARIABLE}
     return RunOptions(
         image=image,
         container=f"{product}-{lane}-database-{data_set}",
         labels=data_set_labels(product, lane, data_set) | marks,
-        networks={network: [DATABASE_ADDRESS]},
+        networks={network: list(dict.fromkeys([DATABASE_ADDRESS, address or DATABASE_ADDRESS]))},
         volumes={volume: DATA_PATH},
     )
 
 
 def part_options(target: LaneBuild, container: str, part: Part, networks: list[str], command: list[str] | None) -> RunOptions:
     labels = {PRODUCT_LABEL: target.product, LANE_LABEL: target.lane, BUILD_LABEL: target.build, PART_LABEL: part}
+    if target.settings_revision is not None:
+        labels[SETTINGS_LABEL] = target.settings_revision
     return RunOptions(target.build, container, labels, {network: [] for network in networks}, command)
 
 
 def on_data_set(options: RunOptions, use: DataSetUse, login: dict[str, str]) -> RunOptions:
-    labels = options.labels | {DATA_SET_LABEL: use.data_set, SECRET_VARIABLES_LABEL: CLIENT_PASSWORD_VARIABLE}
-    return replace(options, labels=labels, environment=options.environment | login)
+    variables = {CLIENT_PASSWORD_VARIABLE, *options.labels.get(SECRET_VARIABLES_LABEL, "").split(",")} - {""}
+    labels = options.labels | {DATA_SET_LABEL: use.data_set, SECRET_VARIABLES_LABEL: ",".join(sorted(variables))}
+    connection = login | ({"PGHOST": use.database_address} if use.database_address else {})
+    return replace(options, labels=labels, environment=options.environment | connection)
 
 
 # What a generation makes is stamped with it as it is made, so the host shows what each release started.
@@ -253,15 +269,26 @@ class ContainerHost:
 
     @classmethod
     def from_environment(cls, *, secrets: HostSecrets | None = None) -> ContainerHost:
-        address = os.environ["LAUNCHPLANE_CONTAINER_HOST"]
-        credentials = Path(os.environ["LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS"])
+        return cls.connect(
+            os.environ["LAUNCHPLANE_CONTAINER_HOST"],
+            Path(os.environ["LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS"]),
+            secrets=secrets,
+        )
+
+    @classmethod
+    def connect(
+        cls, address: str, credentials: Path, *, secrets: HostSecrets | None = None, storage_root: str | None = None
+    ) -> ContainerHost:
         tls = TLSConfig(
             client_cert=(str(credentials / "cert.pem"), str(credentials / "key.pem")),
             ca_cert=str(credentials / "ca.pem"),
             verify=True,
         )
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
-        return cls(client, address, secrets=secrets)
+        host = cls(client, address, secrets=secrets)
+        if storage_root is not None:
+            host.storage = Storage.on(client, address, storage_root)
+        return host
 
     def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | None) -> object:
         marks = PRODUCT_LABEL if lane is None else [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]
@@ -334,7 +361,12 @@ class ContainerHost:
         listed = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
         options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
         return [
-            item.model_copy(update={"storage_ready": storage.ready(inventory, item) and self.volumes_match(item, options)})
+            item.model_copy(
+                update={
+                    "storage_ready": storage.ready(inventory, item) and self.volumes_match(item, options),
+                    "testing_copy": storage.is_testing_copy(inventory, item.data_set),
+                }
+            )
             for item in found
         ]
 
@@ -503,12 +535,39 @@ class ContainerHost:
         target, container, use = update.target, update.container, update.use
         with attempting(f"Running {update.command[0]} of build {target.build} once in {container}", self.address):
             as_instance = self.instance_options(target, container, use, update.generation, "update")
+            if update.setting_secrets:
+                private = self.testing_secrets(target, update.setting_secrets)
+                as_instance = replace(
+                    as_instance,
+                    environment=as_instance.environment | private,
+                    labels=as_instance.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))},
+                )
             once = replace(as_instance, networks={use.network: []}, command=[*update.command], restart=RUNS_ONCE)
             ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by)
             exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
             output = ran.logs(tail=LOG_TAIL_LINES).decode(errors="replace").strip()
             self.retire_container(container, by)
         return CommandResult(exit_code=exit_code, output=output)
+
+    def testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
+        if target.lane != "testing":
+            raise ContainerHostRefused("Testing credentials belong to the testing lane.")
+        base = Path(os.getenv("LAUNCHPLANE_TEST_SETTINGS_DIR", "/run/launchplane/tls/testing-settings")).resolve()
+        folder = base / target.product / target.lane
+        values: dict[str, str] = {}
+        for variable, reference in references.items():
+            path = folder / reference
+            if path.parent != folder or not path.is_relative_to(base) or path.resolve() != path:
+                raise ContainerHostRefused("A testing credential points outside this lane's private files.")
+            try:
+                value = path.read_text().rstrip("\r\n")
+            except OSError:
+                raise ContainerHostRefused("An approved testing credential is missing from this lane's private files.") from None
+            if not value:
+                raise ContainerHostRefused("An approved testing credential is empty.")
+            values[variable] = value
+            self.secrets.note([value])
+        return values
 
     def initialize(self, step: Initialize, by: Witness) -> None:
         found, pair = step.found, step.found.data_set
@@ -597,10 +656,45 @@ class ContainerHost:
         by: Witness = NOBODY,
     ) -> None:
         networks = [LANE_NETWORK] if use is None else [use.network]
-        options = part_options(target, background_service_container_of(instance), "background-service", networks, command)
+        name = background_service_container_of(instance)
+        options = part_options(target, name, "background-service", networks, command)
         with attempting(f"Starting the background service of the instance {instance}", self.address):
+            if target.run.testing_jobs:
+                if target.lane != "testing" or use is None:
+                    raise ContainerHostRefused("Odoo scheduled jobs need testing's paired data.")
+                options = self.testing_background_service(target, name, use, generation, command)
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
             self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by)
+
+    def testing_background_service(
+        self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str]
+    ) -> RunOptions:
+        options = self.instance_options(target, name, use, generation, "background-service")
+        networks: dict[str, list[str]] = {use.network: []}
+        if approved := target.run.testing_endpoints:
+            networks[self.ensure_testing_egress(name, approved)] = []
+        return replace(options, networks=networks, command=command, environment=options.environment | {"ODOO_MAX_CRON_THREADS": "1"})
+
+    def ensure_testing_egress(self, service: str, approved: tuple[TestEndpoint, ...]) -> str:
+        name = egress_name(service)
+        self.ensure_network(name, quiet=True)
+        self.ensure_network(EGRESS_OUTSIDE, quiet=False)
+        config = routes_for(approved)
+        revision = sha256(config).hexdigest()
+        command = command_for(approved)
+        found = self.find_container(name)
+        if found is None:
+            self.images.ensure(TRAEFIK_IMAGE)
+            networks = {EGRESS_OUTSIDE: [], name: [each.hostname for each in approved]}
+            options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command)
+            found = self.create(options)
+        if found.labels.get(EGRESS_STAMP) != revision:
+            raise ContainerHostRefused("The scheduled jobs network has different approved destinations.")
+        if found.status != "running":
+            path = PurePosixPath(EGRESS_RULES)
+            found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
+            found.start()
+        return name
 
     def await_background_service(self, container: str, steady_seconds: float) -> None:
         started = self.clock()
@@ -677,11 +771,41 @@ class ContainerHost:
             self.require_idle_storage(copy.source, copy.volumes)
             self.lane_storage().clone(copy)
 
-    def create_database(self, product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> None:
+    def restore_data_set(self, restore: RestoreDataSet) -> None:
+        if restore.snapshot.facts.product != restore.product:
+            raise ContainerHostRefused("The backup belongs to a different product.")
+        storage = self.lane_storage()
+        storage.restore(restore.snapshot, restore.lane, restore.data_set, restore.generation)
+        network = data_network_name(restore.data_set)
+        with attempting(f"Opening the restored data set {restore.data_set}", self.address):
+            try:
+                found = self.client.networks.get(network)
+            except NotFound:
+                self.create_data_set_network(restore.product, restore.lane, restore.data_set, restore.generation)
+            else:
+                labels = data_set_labels(restore.product, restore.lane, restore.data_set) | stamp_of(restore.generation)
+                known = checked(DOCKER_NETWORK, found.attrs, "restored data set network")
+                if found.attrs.get("Labels") != labels or not is_quiet(known):
+                    raise ContainerHostRefused("The restored data set network belongs to a different operation.")
+        source = restore.snapshot.name.partition("@")[0].rsplit("/", 1)[-1]
+        for files in (False, True) if restore.snapshot.facts.files else (False,):
+            self.create_data_set_volume(restore.product, restore.lane, restore.data_set, files, source, restore.generation)
+
+    def create_database(
+        self,
+        product: str,
+        lane: str,
+        data_set: str,
+        network: str,
+        volume: str,
+        image: str,
+        *,
+        address: str | None = None,
+    ) -> None:
         with attempting(f"Making the database of the data set {data_set}", self.address):
             throwaway_password = new_password()
             self.secrets.note([throwaway_password])
-            options = database_options(product, lane, data_set, network, volume, image)
+            options = database_options(product, lane, data_set, network, volume, image, address)
             self.images.ensure(image)
             self.start_set_up(self.create(replace(options, environment=server_environment(throwaway_password))))
 
@@ -755,7 +879,13 @@ class ContainerHost:
 
     def retire_instance(self, container: str, by: Witness = NOBODY) -> None:
         with attempting(f"Stopping and removing {container}", self.address):
+            helper = self.find_container(egress_name(container)) if container.endswith("-background-service") else None
             self.retire_container(container, by)
+            if helper is not None and helper.labels.get(EGRESS_STAMP):
+                with suppress(NotFound):
+                    helper.remove(force=True)
+                with suppress(NotFound):
+                    self.client.networks.get(egress_name(container)).remove()
 
     # A read that fails is answered as unread and nothing is removed. A removal that fails is raised.
     def remove_unheld_logins(self, database: str, by: Witness = NOBODY) -> Unread | None:

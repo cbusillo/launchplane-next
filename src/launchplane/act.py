@@ -88,7 +88,17 @@ class InstanceHost(Protocol):
         release_copy: bool = False,
     ) -> None: ...
     def clone_data_set(self, copy: steps.CloneDataSet) -> None: ...
-    def create_database(self, product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> None: ...
+    def create_database(
+        self,
+        product: str,
+        lane: str,
+        data_set: str,
+        network: str,
+        volume: str,
+        image: str,
+        *,
+        address: str | None = None,
+    ) -> None: ...
     def start_database(self, container: str) -> None: ...
     def await_database(self, container: str) -> None: ...
     def start_part(self, container: str, by: Witness) -> None: ...
@@ -168,6 +178,12 @@ class NeedsOperator(Waiting):
     pass
 
 
+class RefreshWaiting(Waiting):
+    def __init__(self, why: str, actor: str) -> None:
+        super().__init__(why)
+        self.actor = actor
+
+
 # A cancel won at the gate, and Docker refused to remove a part of its release, which is still there.
 class CouldNotPutBack(Exception):
     pass
@@ -230,7 +246,9 @@ TAKE: dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]] = {
     ),
     steps.CreateDataSetNetwork: lambda host, _proxy, step, _by: host.create_data_set_network(*astuple(step)),
     steps.CreateDataSetVolume: lambda host, _proxy, step, _by: host.create_data_set_volume(*astuple(step)),
-    steps.CreateDatabase: lambda host, _proxy, step, _by: host.create_database(*astuple(step)),
+    steps.CreateDatabase: lambda host, _proxy, step, _by: host.create_database(
+        *astuple(step)[:-1], **({"address": step.address} if step.address else {})
+    ),
     steps.StartDatabase: lambda host, _proxy, step, _by: host.start_database(step.container),
     steps.AwaitDatabase: observing()(lambda host, _proxy, step, _by: host.await_database(step.container)),
     steps.DeleteDataSet: lambda host, _proxy, step, _by: host.delete_data_set(step.found),
@@ -488,15 +506,36 @@ class Lanes:
     def move(
         self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY, *, recover_first: bool = False
     ) -> MoveResult:
+        return self.move_with_backup(target, generation, attempt, witness, recover_first=recover_first)
+
+    def move_with_backup(
+        self,
+        target: LaneBuild,
+        generation: str,
+        attempt: int,
+        witness: Witness,
+        *,
+        recover_first: bool = False,
+        backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
+    ) -> MoveResult:
         product = self.operation_product(target.product, generation)
-        of = (target.model_copy(update={"run": product.run}), product, generation, attempt, witness)
+        if backup is not None and target.settings_revision != product.settings_revision:
+            raise Stopped("The accepted release settings no longer match the requested settings.")
+        of = (
+            target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),
+            product,
+            generation,
+            attempt,
+            witness,
+        )
 
         reserved: FreshNames | None = None
 
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
             nonlocal reserved
             move = self.release(judged, done, *of, fresh=reserved)
-            step = updating.decide(replace(move, recover_first=recover_first), cancel, self.host.inspect_data)
+            protected = replace(move, recover_first=recover_first, backup_registration=backup[0] if backup else None)
+            step = updating.decide(protected, cancel, self.host.inspect_data)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
                     return literal
@@ -507,10 +546,21 @@ class Lanes:
             reserved = None
             return step
 
+        def take(action: Action, by: Witness) -> Event:
+            if isinstance(action, steps.VerifyReleaseBackup):
+                if backup is None:
+                    raise Stopped("No off-host backup verifier was supplied for the accepted release.")
+                try:
+                    backup[1](action)
+                except (ContainerHostError, Stopped) as error:
+                    return steps.GiveUp(str(error))
+                return action
+            return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, by, with_logs=True)
+
         return settle(
             *self.judging(target.product, target.lane, product, Work.MOVE),
             next_step,
-            partial(self.take_behind_back_soon, web_address_of(target.product, target.lane), with_logs=True),
+            take,
             witness,
         )
 
@@ -528,6 +578,9 @@ class Lanes:
     ) -> plan.Move:
         verdict = self.gate(by).verdict(web_address_of(to.product, to.lane), generation)
         return plan.Move(judged, to, product, fresh or self.name_fresh(to), done, generation, attempt, verdict)
+
+    def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
+        raise Stopped("No backup storage is configured for testing refresh.")
 
     # The gate is a command in the proxy's container, so a proxy that is absent or stopped is started before a move asks.
     def gate(self, by: Witness = NOBODY) -> AskedGate:
@@ -613,7 +666,7 @@ class Lanes:
     def judging(
         self, product: str, lane: str, description: Product | ProductError, work: Work, turned_back: Work | None = None
     ) -> tuple[Callable[[], LaneReading], Callable[[LaneReading, bool], Judgement]]:
-        scope = Scope(lane=(product, lane), web_addresses=work is Work.MOVE, storage=work is not Work.MOVE)
+        scope = Scope(lane=(product, lane), web_addresses=work.switches_route, storage=work is not Work.MOVE)
         return (
             lambda: self.read(scope, describe=lambda _: description).lane(product, lane),
             lambda read, back: judge(read, description, (turned_back or work) if back else work),

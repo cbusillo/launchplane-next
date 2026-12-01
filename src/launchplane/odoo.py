@@ -7,6 +7,7 @@ from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import Run
+from launchplane.test_settings import CREDENTIAL, TestingPolicy, setting_rules
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
@@ -38,6 +39,96 @@ if read != [want["sha256"]]:
                      f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
 """
 
+TESTING_CHECK = """\
+import re
+
+parameters = env["ir.config_parameter"].sudo()
+if parameters.get_str("database.is_neutralized") != "True":
+    raise SystemExit("The restored database has not been neutralized.")
+
+credential = re.compile(settings["credential_pattern"], re.I)
+local_keys = {"database.secret"}
+for row in parameters.search([]):
+    if row.key not in local_keys and row.value and credential.search(row.key) and values.get(row.key) != row.value:
+        raise SystemExit("A credential is still configured on the testing copy.")
+
+if any(server.smtp_host != "invalid" or server.smtp_user or server.smtp_pass for server in env["ir.mail_server"].search([])):
+    raise SystemExit("An outgoing mail server is still enabled on the testing copy.")
+if "payment.provider" in env and env["payment.provider"].search_count(
+    ["|", ("is_published", "=", True), ("is_live", "=", True)], limit=1
+):
+    raise SystemExit("A payment provider is still enabled on the testing copy.")
+if "fetchmail.server" in env and env["fetchmail.server"].search_count([], limit=1):
+    raise SystemExit("An incoming mail server is still enabled on the testing copy.")
+if env["ir.actions.server"].search_count(
+    [("state", "=", "webhook"), ("webhook_url", "!=", "neutralization - disable webhook")], limit=1
+):
+    raise SystemExit("An outgoing webhook is still configured on the testing copy.")
+autovacuum = env.ref("base.autovacuum_job")
+approved = {autovacuum.id}
+for xml_id in settings["jobs"]:
+    job = env.ref(xml_id)
+    if job._name != "ir.cron":
+        raise SystemExit("An approved scheduled job does not identify an Odoo scheduled action.")
+    approved.add(job.id)
+if set(env["ir.cron"].search([]).ids) - {autovacuum.id} != approved - {autovacuum.id}:
+    raise SystemExit("The enabled scheduled jobs differ from the testing lane's decision.")
+for key in settings["remove"]:
+    if parameters.get_str(key, "") != values.get(key, ""):
+        raise SystemExit("A test connection differs from the testing lane's decision.")
+for records, name, pattern in anonymization(settings["anonymize"]):
+    if any((row[name] or "") != pattern.replace("{id}", str(row.id)) for row in records):
+        raise SystemExit("The testing copy still contains data covered by its anonymization rules.")
+"""
+
+ANONYMIZATION = """\
+def anonymization(rules):
+    for model, fields in rules.items():
+        if model not in env:
+            raise SystemExit("An anonymization rule names a model that is not installed.")
+        records = env[model].sudo().with_context(active_test=False)
+        for name, replacement in fields.items():
+            field = records._fields.get(name)
+            if field is None or not field.store or field.compute or field.type not in ("char", "text", "html"):
+                raise SystemExit("An anonymization rule needs a stored text field.")
+            yield records.search([]), name, replacement
+"""
+
+ANONYMIZE = """\
+for records, name, pattern in anonymization(rules):
+    if "{id}" not in pattern:
+        records.write({name: pattern or False})
+    else:
+        for row in records:
+            row.write({name: pattern.replace("{id}", str(row.id))})
+env.cr.commit()
+"""
+
+SCRUB_CREDENTIALS = """\
+import re
+import secrets
+from uuid import uuid4
+
+parameters = env["ir.config_parameter"].sudo()
+parameters.set_str("database.secret", secrets.token_urlsafe(48))
+parameters.set_str("database.uuid", str(uuid4()))
+credential = re.compile(pattern, re.I)
+parameters.search([]).filtered(lambda row: row.key != "database.secret" and credential.search(row.key)).unlink()
+env.cr.commit()
+"""
+
+APPLY_TEST_SETTINGS = """\
+parameters = env["ir.config_parameter"].sudo()
+for key in settings["remove"]:
+    parameters.set_str(key, values.get(key) or False)
+for xml_id in settings["jobs"]:
+    job = env.ref(xml_id)
+    if job._name != "ir.cron":
+        raise SystemExit("An approved scheduled job does not identify an Odoo scheduled action.")
+    job.active = True
+env.cr.commit()
+"""
+
 
 class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
@@ -52,6 +143,7 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     # The modules a release to another build updates, on a copy of the lane's data. With none, a release copies nothing.
     update: list[str] = []
     first_start: FirstStart | None = None
+    testing: TestingPolicy = TestingPolicy()
 
     @model_validator(mode="after")
     def check_attachment_digest(self) -> Self:
@@ -90,5 +182,35 @@ ODOO
 
     @property
     def check(self) -> tuple[str, ...]:
-        script = CHECK.format(want=json.dumps(self.model_dump(include={"modules", "attachment", "sha256"})))
+        return self.check_data(self.modules)
+
+    def check_data(self, modules: list[str]) -> tuple[str, ...]:
+        expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
+        script = CHECK.format(want=json.dumps(expected))
         return "sh", "-c", f"exec {SERVER} shell --no-http --log-level=error <<'CHECK'\n{script}CHECK\n"
+
+    @property
+    def scrub(self) -> tuple[str, ...]:
+        return (
+            "sh",
+            "-ec",
+            f"{SERVER} neutralize -d {DATABASE_NAME}\n"
+            f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\npattern = {CREDENTIAL!r}\n"
+            f"rules = {self.testing.anonymize!r}\n{ANONYMIZATION}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
+        )
+
+    def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
+        return self.testing_shell(decisions, APPLY_TEST_SETTINGS)
+
+    def testing_check(self, decisions: dict[str, object]) -> tuple[str, ...]:
+        return self.testing_shell(decisions, TESTING_CHECK)
+
+    def testing_shell(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
+        rules = setting_rules(self.testing, decisions)
+        return (
+            "sh",
+            "-c",
+            f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\nimport json, os\n{rules}\n"
+            'values = settings["parameters"] | {key: os.environ[var] for key, var in settings["credentials"].items()}\n'
+            f"{ANONYMIZATION}{script}ODOO\n",
+        )

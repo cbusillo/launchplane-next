@@ -70,6 +70,7 @@ ENDED = (Stands.DONE, Stands.FAILED, Stands.CANCELLED, Stands.REPLACED)
 
 ATTEMPTED = {
     Work.MOVE: "The move of {lane} of {product} to {build}",
+    Work.REFRESH: "Refreshing testing data for {product}",
     Work.RETIRE: "Retiring {lane} of {product}",
     Work.BEGIN_MAINTENANCE: "Putting into maintenance {lane} of {product}",
     Work.END_MAINTENANCE: "Taking out of maintenance {lane} of {product}",
@@ -83,6 +84,7 @@ class Asked(BaseModel, frozen=True):
     work: Work
     build: str | None = None
     delete_data_set: str | None = None
+    override_reason: str | None = Field(default=None, exclude_if=lambda reason: reason is None)
     # The publishing run a move named. Its `build` is then what that run was verified to have published.
     run: int | None = None
 
@@ -232,7 +234,7 @@ class WorkerRecord(Protocol):
     def next_up(self) -> list[Request]: ...
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]: ...
     def take_up(self, request: int) -> Taken | None: ...
-    def leave_open(self, attempt: int, why: str, *, needs_operator: bool = False) -> None: ...
+    def leave_open(self, attempt: int, why: str, *, needs_operator: bool = False, waiting_for: str | None = None) -> None: ...
     def note(self, attempt: int, did: str, error: str | None) -> None: ...
     def about_to(self, attempt: int, did: str, action: Sent | Command) -> int: ...
     def complete(self, attempt: int, line: int, outcome: Reply, error: str | None = None) -> None: ...
@@ -274,7 +276,7 @@ def put_back_told(kept: Kept) -> list[str]:
 # What is said of a move that failed with a cancel asked of it, from the gate's verdict kept when it ended.
 def how_cancel_won(request: Kept) -> str | None:
     asked = request.cancel_asked_at is not None and request.cancel_refused is None
-    if not asked or (request.stands, request.work) != (Stands.FAILED, Work.MOVE):
+    if not asked or request.stands != Stands.FAILED or not request.work.switches_route:
         return None
     if request.release_verdict is None:
         return f"{request.error} What the gate answered for its cancel was not kept."
@@ -304,7 +306,8 @@ def key_reused(written: Request) -> Refused:
 
 
 def said(asked: Asked) -> list[JsonValue]:
-    return [asked.product, asked.lane, asked.work.value, asked.build, asked.delete_data_set, asked.run]
+    values: list[JsonValue] = [asked.product, asked.lane, asked.work.value, asked.build, asked.delete_data_set, asked.run]
+    return values if asked.override_reason is None else [*values, asked.override_reason]
 
 
 @contextmanager

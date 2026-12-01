@@ -12,6 +12,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
+from typing import TypedDict, Unpack
 from unittest.mock import AsyncMock
 
 import pytest
@@ -175,7 +176,12 @@ def edit(proxy: TraefikProxy, web_address: str, container: str | None) -> str:
     return proxy.edit(web_address, GENERATION, 1, proxy.read().route_of(web_address).installed, container)
 
 
-def ticking(host: ProxyHost, **seconds: float) -> TraefikProxy:
+class CheckTimes(TypedDict, total=False):
+    steady_seconds: float
+    check_deadline_seconds: float
+
+
+def ticking(host: ProxyHost, **seconds: Unpack[CheckTimes]) -> TraefikProxy:
     clock = iter(range(1000))
     return TraefikProxy(host, sleep=lambda _: host.load(), clock=lambda: next(clock), **seconds)
 

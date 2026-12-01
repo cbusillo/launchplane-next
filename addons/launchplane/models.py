@@ -1,15 +1,22 @@
 import json
+from contextlib import closing
+from datetime import UTC, datetime
 from typing import Any, LiteralString, cast
 
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools import SQL
 
+from launchplane.backup import BackupFacts
+from launchplane.backup import Snapshot as BackupSnapshot
+from launchplane.docker_answers import ContainerHostError
 from launchplane.judge import Work
 
 from . import inventory
+from .backups import Backup
+from .boundary import container_host
 from .people import visible_products
-from .requests import MoveRequest, records
+from .requests import LaneRegistration, MoveRequest, records
 from .status import owner
 
 
@@ -39,6 +46,32 @@ def inventory_rows(env: api.Environment, collection: str, columns: LiteralString
         json.dumps(rows),
         SQL("product_id integer, %s", SQL(columns)),
     )
+
+
+def human_age(value: datetime) -> str:
+    minutes = max(0, int((datetime.now(UTC) - value.replace(tzinfo=UTC)).total_seconds() // 60))
+    if minutes < 60:
+        return f"{minutes} min ago"
+    if minutes < 1440:
+        hours = minutes // 60
+        return f"{hours} {'hour' if hours == 1 else 'hours'} ago"
+    days = minutes // 1440
+    return f"{days} {'day' if days == 1 else 'days'} ago"
+
+
+def live_backup_keys(backups: dict[int, Backup]) -> set[tuple[str, str, BackupFacts]]:
+    if not backups:
+        return set()
+    try:
+        host = container_host()
+        with closing(host.client):
+            storage = host.lane_storage()
+            stored = storage.inventory()
+            names = [str(row.snapshot) for row in backups.values() if row.snapshot in stored]
+            found: list[BackupSnapshot] = storage.read_backups(*names) if names else []
+            return {(each.name, each.guid, each.facts) for each in found if each.received}
+    except ContainerHostError, KeyError, OSError:
+        return set()
 
 
 class Observation(models.AbstractModel):
@@ -73,6 +106,38 @@ class Lane(models.Model):
     problems = fields.Text(compute="_compute_problems", depends_context=("uid",))
     last_move_id = fields.Many2one("launchplane.request", compute="_compute_last_move", depends_context=("uid",))
     last_move_status = fields.Char(compute="_compute_last_move", depends_context=("uid",))
+    staff_testing = fields.Char(compute="_compute_data_health", depends_context=("uid",))
+    backup_status = fields.Char(compute="_compute_data_health", depends_context=("uid",))
+    last_backup = fields.Char(compute="_compute_data_health", depends_context=("uid",))
+
+    def _compute_data_health(self) -> None:
+        product_ids = self["product_id"].ids
+        receipts = records(self.env, Backup).search([("product_id", "in", product_ids)])
+        backups: dict[int, Backup] = {}
+        for receipt in receipts:
+            backups.setdefault(receipt["product_id"].id, receipt)
+        live = live_backup_keys(backups)
+        held = records(self.env, LaneRegistration).search(
+            [("product_id", "in", product_ids), ("name", "=", "testing"), ("hold_since", "!=", False)]
+        )
+        holds: set[int] = set(held["product_id"].ids)
+        data: set[int] = set()
+        for row in self:
+            description: dict[str, Any] = row["product_id"]["description"] or {}
+            if description.get("database"):
+                data.add(row["product_id"].id)
+        for lane in self:
+            key = lane["product_id"].id
+            lane.staff_testing = "Staff testing" if key in holds and lane["lane"] == "testing" else False
+            receipt = backups.get(key)
+            verified = (
+                receipt
+                and not receipt.replica_problem
+                and (receipt.snapshot, receipt.guid, BackupFacts.model_validate(receipt["facts"])) in live
+            )
+            age = receipt.received_at if receipt else None
+            lane.backup_status = "Backup overdue" if key in data and not verified else False
+            lane.last_backup = human_age(age) if isinstance(age, datetime) else False
 
     def _compute_problems(self) -> None:
         snapshot = read_inventory(self.env)
