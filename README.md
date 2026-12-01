@@ -28,7 +28,7 @@ From the checkout, run `./scripts/deploy-control` with the assigned `LAUNCHPLANE
 
 Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
 
-The addon lives in `addons/launchplane`, the project addons path in the house image. Bed 1 starts it independently with `launchplane-odoo.service`. On control, `systemctl restart launchplane-odoo` restarts Odoo and its dedicated PostgreSQL. The serving configuration is in `/opt/launchplane-odoo/deploy/odoo`. The Compose project keeps database `launchplane_odoo` and the Odoo filestore in separate named volumes. Its `private/` files supply the database passwords and its `tls/` directory supplies the scratch client certificate and key. The factory administrator’s password login is disabled. To apply the bed’s sign-in settings, run `./configure-sign-in` there. It reads `sign-in.json` with `web_base_url` and an `authentik` object containing `base_url`, `client_id`, `admin_group`, and `group_claim`. Chris signs in at [Launchplane on bed 1](http://launchplane.shiny:8701/odoo/launchplane-instances).
+The addon lives in `addons/launchplane`, the project addons path in the house image. Bed 1 starts it independently with `launchplane-odoo.service`. On control, run `./upgrade-offline --guard systemctl restart launchplane-odoo` from `/opt/launchplane-odoo/deploy/odoo` to restart Odoo and its dedicated PostgreSQL. The Compose project keeps database `launchplane_odoo` and the Odoo filestore in separate named volumes. Its `private/` files supply the database passwords and its `tls/` directory supplies the scratch client certificate and key. The factory administrator’s password login is disabled. To apply the bed’s sign-in settings, run `./configure-sign-in` there. It reads `sign-in.json` with `web_base_url` and an `authentik` object containing `base_url`, `client_id`, `admin_group`, and `group_claim`. Chris signs in at [Launchplane on bed 1](http://launchplane.shiny:8701/odoo/launchplane-instances).
 
 ## Moves on the Odoo worker
 
@@ -48,11 +48,11 @@ For initial enrollment, use a release-capable web and executor image, register t
 
 ```sh
 export PYTHONPATH=/opt/launchplane-odoo/src
-python3 self/host.py --bootstrap "$INITIAL_IMAGE_ID" \
+./upgrade-offline --guard python3 self/host.py --bootstrap "$INITIAL_IMAGE_ID" \
   --uid "$(docker compose exec -T odoo id -u)" --gid "$(docker compose exec -T odoo id -g)"
 install -m 0644 self/launchplane-control-host.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now launchplane-control-host
+./upgrade-offline --guard systemctl enable --now launchplane-control-host
 ```
 
 On an enrolled host, `launchplane-control-host.service` supervises the selected deployment across restarts. `PYTHONPATH=/opt/launchplane-odoo/src python3 self/host.py --active` reads the selected container name from the gate. The independent Compose installation is the operator’s emergency recovery path. Emergency takeover requires stopping the gate supervisor and its application roles first. Restoring a backup over a live database requires the Director’s decision.
@@ -62,6 +62,8 @@ On an enrolled host, `launchplane-control-host.service` supervises the selected 
 Use `deploy/odoo/upgrade-offline sha256:<image ID>` on the assigned control host for a change that needs an addon migration. It stops admission and the executor, writes a paired PostgreSQL and filestore archive in `offline-backups/`, and verifies the files referenced by Odoo before starting the migration. All Launchplane addons are updated with HTTP and scheduled jobs off. The web first answers a health check inside a private container. The public web opens once the backup can no longer be restored by the upgrade command, followed by the matching executor. An enrolled site keeps its address and gate.
 
 If the upgrade fails while its backup is pending, retry with the same image ID or run `./upgrade-offline --restore` from the installed `deploy/odoo` directory. Restore uses the pending upgrade's verified archive and previous image. Both public roles stay stopped across a reboot while the backup is pending. If starting the public roles fails, run the command again with the image it reports to finish opening the site. This command applies to the assigned test bed. Restoring a Live control database requires the Director’s decision.
+
+While an offline upgrade is pending or activating, operator commands that write to the control database or filestore report the upgrade and how to finish or restore it. Run manual control-data commands from the installed directory with `./upgrade-offline --guard` before the command.
 
 On a bed that ran the prototype, the upgrade also stops, disables and removes that service and its installed command. Replace bookmarks and API URLs on port 8700 with the Odoo URL on 8701. The browser opens **Launchplane → Lanes** at `/odoo/launchplane-lanes`. API callers use the same request and inventory paths with a scoped Odoo bearer.
 

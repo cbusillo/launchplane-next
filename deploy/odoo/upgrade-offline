@@ -1,16 +1,67 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-export DOCKER_HOST=unix:///var/run/docker.sock
-unset DOCKER_CONTEXT
-
-requested=${1:?Supply the candidate image ID or --restore}
+original_umask=$(umask)
 umask 077
 mkdir -p offline-backups
-exec 9>offline-backups/upgrade.lock
-flock -n 9 || { echo "Another control upgrade is running." >&2; exit 1; }
 pending=$PWD/offline-backups/pending
 activating=$PWD/offline-backups/activating
+
+read_upgrade() {
+    marker=$activating
+    image_file="serving-image"
+    if [[ ! -e $marker ]]; then
+        marker=$pending
+        image_file="candidate-image"
+    fi
+    [[ -e $marker ]] || return 1
+    if ! name=$(cat "$marker") || [[ ! $name =~ ^upgrade-[[:alnum:]]{8}$ ]]; then
+        echo "Could not read the control upgrade record at $marker." >&2
+        exit 1
+    fi
+    work=$PWD/offline-backups/$name
+    if ! recorded_image=$(cat "$work/$image_file") || [[ ! $recorded_image =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        echo "Could not read the image for control upgrade $name." >&2
+        exit 1
+    fi
+}
+
+refuse_upgrade() {
+    if [[ $marker == "$pending" ]]; then
+        printf 'Control upgrade %s is pending. Run %q %s to finish it or %q --restore.\n' \
+            "$name" "$PWD/upgrade-offline" "$recorded_image" "$PWD/upgrade-offline" >&2
+    else
+        printf 'Control upgrade %s is activating. The database is ready. Run %q %s to finish it.\n' \
+            "$name" "$PWD/upgrade-offline" "$recorded_image" >&2
+    fi
+    exit 1
+}
+
+mode=${1:?Supply the candidate image ID or --restore}
+lock=-xn
+if [[ $mode == --guard ]]; then lock=-sn; fi
+exec 9>offline-backups/upgrade.lock
+if ! flock "$lock" 9; then
+    if read_upgrade; then refuse_upgrade; fi
+    echo "Another control data operation is running. Retry after it finishes." >&2
+    exit 1
+fi
+
+recorded=false
+if read_upgrade; then recorded=true; fi
+if [[ $mode == --guard || $mode == --new ]]; then
+    if "$recorded"; then refuse_upgrade; fi
+    shift
+fi
+if [[ $mode == --guard ]]; then
+    : "${1:?Supply the command that uses the control data}"
+    umask "$original_umask"
+    exec "$@"
+fi
+
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT
+requested=${1:?Supply the candidate image ID or --restore}
 one_off=launchplane-offline-upgrade
 new_upgrade=false
 
@@ -22,25 +73,14 @@ else
     web=$(docker compose ps -aq odoo)
 fi
 
-marker=$pending
-if [[ -f $activating ]]; then marker=$activating; fi
-if [[ -f $marker ]]; then
-    name=$(cat "$marker")
-    [[ $name =~ ^upgrade-[[:alnum:]]{8}$ ]]
-    work=$PWD/offline-backups/$name
+if "$recorded"; then
     if [[ $marker == "$activating" ]]; then
-        image=$(cat "$work/serving-image")
-        if [[ $requested != "$image" ]]; then
-            echo "The database is ready. Finish activation with ./upgrade-offline $image." >&2
-            exit 1
-        fi
+        image=$recorded_image
+        if [[ $requested != "$image" ]]; then refuse_upgrade; fi
     else
         source_image=$(cat "$work/source-image")
-        candidate=$(cat "$work/candidate-image")
-        if [[ $requested != --restore && $requested != "$candidate" ]]; then
-            echo "Retry the pending candidate $candidate or run ./upgrade-offline --restore." >&2
-            exit 1
-        fi
+        candidate=$recorded_image
+        if [[ $requested != --restore && $requested != "$candidate" ]]; then refuse_upgrade; fi
     fi
 elif [[ $requested == --restore ]]; then
     echo "There is no interrupted control upgrade to restore." >&2
@@ -210,5 +250,6 @@ else
 fi
 rm "$activating"
 if ! "$enrolled" && systemctl -q is-enabled launchplane-odoo; then
+    flock -u 9
     systemctl start launchplane-odoo
 fi

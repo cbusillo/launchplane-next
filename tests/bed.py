@@ -19,6 +19,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.watch import control_data_command
+
 LAUNCHPLANE_URL = os.environ.get("LAUNCHPLANE_URL", "")
 SCRATCH_SHELL = shlex.split(os.environ.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
 SCRATCH_ADDRESS = os.environ.get("LAUNCHPLANE_SCRATCH_ADDRESS", "docker-lp-scratch.shiny")
@@ -120,8 +122,10 @@ def odoo_exec(service: Literal["odoo", "worker"], *args: str, given: str | None 
 
 
 def odoo_shell(source: str) -> str:
-    command = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --no-http --log-level=error"
-    return odoo_exec("odoo", "sh", "-ec", command, given=source)
+    shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --no-http --log-level=error"
+    web = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")
+    command = ("docker", "exec", "-i", web) if web else ("docker", "compose", "exec", "-T", "odoo")
+    return on_control(control_data_command(odoo_directory(), *command, "sh", "-ec", shell), given=source)
 
 
 def describe_bed_product(product: str, description: dict[str, Any]) -> None:

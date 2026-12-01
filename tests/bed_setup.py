@@ -153,7 +153,12 @@ def main() -> int:
     control = shlex.split(env.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
     scratch = shlex.split(env.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
     if args.revoke:
-        revoke_bearer(control, env["LAUNCHPLANE_CONTROL_CONTAINER"], env["LAUNCHPLANE_TEST_KEY_NAME"])
+        revoke_bearer(
+            control,
+            env.get("LAUNCHPLANE_ODOO_DEPLOY", DEPLOY),
+            env["LAUNCHPLANE_CONTROL_CONTAINER"],
+            env["LAUNCHPLANE_TEST_KEY_NAME"],
+        )
         if path := env.get("LAUNCHPLANE_TEST_BEARER_FILE"):
             Path(path).unlink(missing_ok=True)
         return 0
@@ -162,7 +167,7 @@ def main() -> int:
     web = settings["LAUNCHPLANE_CONTROL_CONTAINER"]
     name = f"launchplane-watch-bed-{uuid4()}"
     settings["LAUNCHPLANE_TEST_KEY_NAME"] = name
-    settings["LAUNCHPLANE_TEST_BEARER"] = issue_bearer(control, web, name, hours=4)
+    settings["LAUNCHPLANE_TEST_BEARER"] = issue_bearer(control, DEPLOY, web, name, hours=4)
     keep_bearer = False
     bearer_file: Path | None = None
     try:
@@ -186,7 +191,7 @@ def main() -> int:
         if not keep_bearer:
             if bearer_file is not None:
                 bearer_file.unlink(missing_ok=True)
-            revoke_bearer(control, web, name)
+            revoke_bearer(control, DEPLOY, web, name)
 
 
 if __name__ == "__main__":

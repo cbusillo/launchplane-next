@@ -141,24 +141,10 @@ cd /opt/launchplane-odoo/deploy/odoo
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 candidate=$(docker image inspect --format '{{.Id}}' "$1")
-if [[ -f offline-backups/activating ]]; then
-    name=$(cat offline-backups/activating)
-    [[ $name =~ ^upgrade-[[:alnum:]]{8}$ ]]
-    ./upgrade-offline "$(cat "offline-backups/$name/serving-image")"
-fi
+./upgrade-offline --guard true
 runs_candidate() {
     [[ -n $1 && $(docker inspect --format '{{.Image}} {{.State.Status}}' "$1") == "$candidate running" ]]
 }
-reapply_compose() (
-    umask 077
-    mkdir -p offline-backups
-    exec 9>offline-backups/upgrade.lock
-    if ! flock -n 9 || [[ -e offline-backups/pending || -e offline-backups/activating ]]; then
-        echo "Finish the offline upgrade before reapplying the Compose settings." >&2
-        exit 1
-    fi
-    LAUNCHPLANE_ODOO_IMAGE="$candidate" docker compose up -d --no-build --pull never --wait odoo worker </dev/null
-)
 if [[ -d self-state/gate/routes ]]; then
     web=$(PYTHONPATH=../../src python3 self/host.py --active)
     worker=${web/lp-web-/lp-worker-}
@@ -168,26 +154,28 @@ if [[ -d self-state/gate/routes ]]; then
         actual=$(docker inspect --format '{{json .Config.Env}}' "$container" | python3 -c 'import json, sys; env = dict(v.split("=", 1) for v in json.load(sys.stdin)); print(*(env.get(k, "") for k in ("LAUNCHPLANE_STORAGE_DATASET", "ODOO_SERVER_WIDE_MODULES", "LAUNCHPLANE_FIRST_START_PROBE")), sep="\n")')
         [[ $wanted == "$actual" ]]
     }
-    if [[ -e offline-backups/pending ]] || ! runs_candidate "$web" || ! runs_candidate "$worker" ||
+    if ! runs_candidate "$web" || ! runs_candidate "$worker" ||
         ! matches_settings odoo "$web" || ! matches_settings worker "$worker"; then
         docker tag "$candidate" "launchplane-approved:${candidate#sha256:}"
-        ./upgrade-offline "$candidate"
+        ./upgrade-offline --new "$candidate"
     fi
     port=$(docker port lp-control-proxy 8069/tcp)
 else
     web=$(docker compose ps -aq odoo)
     worker=$(docker compose ps -aq worker)
-    if [[ ! -e offline-backups/pending ]] && runs_candidate "$web" && runs_candidate "$worker"; then
-        reapply_compose
-    elif [[ -n $web || -n $worker || -e offline-backups/pending ]]; then
-        ./upgrade-offline "$candidate"
+    if runs_candidate "$web" && runs_candidate "$worker"; then
+        LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard docker compose up -d --no-build --pull never --wait odoo worker </dev/null
+    elif [[ -n $web || -n $worker ]]; then
+        ./upgrade-offline --new "$candidate"
     else
-        export LAUNCHPLANE_ODOO_IMAGE=$candidate
-        docker compose up -d --wait db </dev/null
-        docker compose run --rm --pull never --no-deps -T odoo odoo -c /etc/odoo.conf \
-            -d launchplane_odoo -i launchplane --without-demo --no-http --max-cron-threads=0 --stop-after-init </dev/null
-        ./retire-prototype
-        docker compose up -d --no-build --pull never --wait odoo worker </dev/null
+        LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard bash -se <<'INITIALIZE'
+test -z "$(docker compose ps -aq odoo worker)"
+docker compose up -d --wait db </dev/null
+docker compose run --rm --pull never --no-deps -T odoo odoo -c /etc/odoo.conf \
+    -d launchplane_odoo -i launchplane --without-demo --no-http --max-cron-threads=0 --stop-after-init </dev/null
+./retire-prototype
+docker compose up -d --no-build --pull never --wait odoo worker </dev/null
+INITIALIZE
     fi
     web=$(docker compose ps -q odoo)
     worker=$(docker compose ps -q worker)

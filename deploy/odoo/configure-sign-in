@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-docker compose run --rm -T -v "$PWD/sign-in.json:/run/sign-in.json:ro" odoo \
-    sh -ec 'exec odoo shell -c /etc/odoo.conf --addons-path="$ODOO_ADDONS_PATH" --data-dir=/volumes/data' <<'PY'
+exec ./upgrade-offline --guard docker compose run --rm -T -v "$PWD/sign-in.json:/run/sign-in.json:ro" odoo \
+    odoo shell -c /etc/odoo.conf --no-http <<'PY'
 import json
 from pathlib import Path
 
