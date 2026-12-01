@@ -14,17 +14,16 @@ from launchplane.proxy import PROXY_NAME, VOLUME_FOLDER
 from tests.bed import (
     ask,
     hold,
-    kill_held_launchplane,
     kill_launchplane,
     launchplane_held,
     let_go,
     move_lane,
     needs_test_bed,
+    odoo_pid,
     read_running,
     register_bed_website,
     request_ended,
     request_loop,
-    retire,
     server_answering,
     wait_for,
     wait_until_stopped_at,
@@ -35,10 +34,9 @@ from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
-ODOO_BED = bool(os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"))
-PROBED = ODOO_BED and bool(os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"))
-PRODUCT = "executor-proof" if ODOO_BED else "test-bed-site"
-LANES = ("matrix-left", "matrix-right") if ODOO_BED else ("side-one", "side-two")
+PROBED = bool(os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"))
+PRODUCT = "executor-proof"
+LANES = ("matrix-left", "matrix-right")
 LANE = LANES[0]
 BUILD_A = WEBSITE_A
 BUILD_B = WEBSITE_B
@@ -56,10 +54,7 @@ def lanes_on_a() -> Iterator[None]:
         assert move_lane(PRODUCT, lane, BUILD_A)[0] == 200
     yield
     for lane in LANES:
-        if ODOO_BED:
-            assert move_lane(PRODUCT, lane, BUILD_A)[0] == 200
-        else:
-            assert retire(PRODUCT, lane)[0] == 200
+        assert move_lane(PRODUCT, lane, BUILD_A)[0] == 200
 
 
 def builds_of(lane: str) -> list[str]:
@@ -154,18 +149,18 @@ def test_a_worker_kill_preserves_the_gate_decision_during_cancellation(point: st
     assert (ended["stands"], ended["release_verdict"], builds_of(LANE)) == (stands, winner, [build])
 
 
-@pytest.mark.skipif(ODOO_BED, reason="the Odoo restart uses its before-switch hold")
 @pytest.mark.usefixtures("lanes_on_a")
-def test_a_prototype_killed_during_cancellation_puts_the_lane_back_after_restart() -> None:
+@pytest.mark.skipif(not PROBED, reason="requires the Odoo worker probe")
+def test_killing_the_worker_during_cancel_cleanup_preserves_the_serving_web_role() -> None:
+    web = odoo_pid("odoo")
     with launchplane_held():
-        point = "after.proxy.request_instance"
-        hold(f"{point}?only={PRODUCT}-{LANE}-")
-        request = asked_to_move(LANE, BUILD_B)
-        wait_until_stopped_at(point)
-        status, marked = ask(f"/requests/{request['id']}/cancel", {})
-        assert (status, marked["id"], marked["stands"]) == (202, request["id"], "working"), marked
-        kill_held_launchplane()
-        let_go(point)
-        ended = request_ended(request["id"])
-    assert (ended["stands"], ended["release_verdict"], builds_of(LANE)) == ("cancelled", Verdict.ABANDONED, [BUILD_A])
+        with at_switch("before-switch") as request:
+            hold("before.host.retire_instance")
+            assert cancel_at_gate(request) == Verdict.ABANDONED
+        wait_until_stopped_at("before.host.retire_instance")
+        kill_launchplane()
+        let_go()
+    ended = request_ended(request["id"])
+    assert ended["stands"] == "cancelled" and ended["release_verdict"] == "abandoned"
     assert [attempt["ended"] for attempt in ended["attempts"]] == ["interrupted", "cancelled"]
+    assert builds_of(LANE) == [BUILD_A] and odoo_pid("odoo") == web

@@ -18,7 +18,6 @@ from launchplane.record import (
     Held,
     Interrupted,
     Kept,
-    PostgresRecord,
     Record,
     RecordError,
     Reply,
@@ -191,7 +190,7 @@ class PretendRecord(Record):
             self.open_attempts[self.attempts_begun] = request
             return Taken(self.attempts_begun, again=found.stands is Stands.WORKING)
 
-    def leave_open(self, attempt: int, why: str) -> None:
+    def leave_open(self, attempt: int, why: str, *, needs_operator: bool = False) -> None:
         self.reach("writing why a request is not finished")
         with self.writing:
             request = self.open_attempts.pop(attempt, None)
@@ -304,6 +303,3 @@ def begun(record: Record, request: int) -> int:
 def lose_every_turn(record: Record) -> None:
     if isinstance(record, PretendRecord):
         record.turns.clear()
-    if isinstance(record, PostgresRecord):
-        with record.session("ending every connection that holds a turn") as session:
-            session.execute("select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory'")

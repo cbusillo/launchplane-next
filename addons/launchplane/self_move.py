@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import time
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import cast, override
@@ -12,7 +13,8 @@ import requests
 from odoo.modules import db
 from odoo.tools import config
 
-from launchplane.act import Cancelled, Lanes, Stopped, Waiting
+from launchplane.act import Cancelled, Lanes, Scope, Stopped, Waiting
+from launchplane.container_host import ContainerHost
 from launchplane.control_gate import gate
 from launchplane.control_release import (
     ADDRESS,
@@ -29,14 +31,18 @@ from launchplane.control_release import (
 from launchplane.gate import Answer
 from launchplane.instance import LaneBuild, LaneRoute, Verdict, WrittenRoute
 from launchplane.plan import too_late_to_cancel
+from launchplane.proxy import TraefikProxy
 from launchplane.record import Interrupted
 from launchplane.steps import MoveResult, Outcome, PutBack, Sent
 from launchplane.telling import NOBODY, Said, Witness
 
+from .requests import PREVIEW
+from .store import RequestStore
 
-def publish_backup(partial: Path, archive: Path) -> None:
+
+def publish_backup(unsealed: Path, archive: Path) -> None:
     try:
-        os.link(partial, archive)
+        os.link(unsealed, archive)
     except FileExistsError:
         return
     descriptor = os.open(archive.parent, os.O_RDONLY)
@@ -49,20 +55,20 @@ def publish_backup(partial: Path, archive: Path) -> None:
 def snapshot(archive: Path, witness: Witness) -> None:
     if archive.is_file():
         return
-    partial = archive.parent / f".{archive.stem}.{uuid4()}.partial"
+    unsealed = archive.parent / f".{archive.stem}.{uuid4()}.partial"
     try:
-        with partial.open("xb") as stream:
+        with unsealed.open("xb") as stream:
             # noinspection PyUnnecessaryCast
             [database] = cast(list[str], config["db_name"])
             db.dump(database, stream)  # pyright: ignore[reportUnknownMemberType]
             stream.flush()
             os.fsync(stream.fileno())
         witness.hold()
-        publish_backup(partial, archive)
+        publish_backup(unsealed, archive)
     except (OSError, subprocess.SubprocessError) as error:
         raise Stopped("Could not finish the Odoo control database and filestore backup.") from error
     finally:
-        partial.unlink(missing_ok=True)
+        unsealed.unlink(missing_ok=True)
 
 
 def identity(host: str) -> str | None:
@@ -178,11 +184,23 @@ def move_control(target: LaneBuild, generation: str, attempt: int, witness: Witn
 class BedLanes(Lanes):
     stopping: Event | None = None
 
+    def __init__(self, host: ContainerHost, proxy: TraefikProxy, store: RequestStore) -> None:
+        super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
+        self.store = store
+
     @override
-    def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY) -> MoveResult:
+    def move(
+        self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY, *, recover_first: bool = False
+    ) -> MoveResult:
         if is_control(target.product, target.lane):
             return move_control(target, generation, attempt, witness, self.stopping)
-        return super().move(target, generation, attempt, witness)
+        preview = bool(PREVIEW.fullmatch(target.lane))
+        if preview:
+            self.read(
+                Scope(lane=(target.product, target.lane)),
+                select=partial(self.store.prove_preview, generation, target=target),
+            )
+        return super().move(target, generation, attempt, witness, recover_first=preview and target.published)
 
     @override
     def abandon(self, product: str, lane: str, generation: str) -> str | None:

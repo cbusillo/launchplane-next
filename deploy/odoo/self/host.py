@@ -78,14 +78,24 @@ def approved(build: str) -> None:
 
 def ensure_slot(role: str, slot: str, build: str) -> str:
     name = web_name(slot) if role == "web" else f"lp-worker-{UUID(slot).hex}"
+    policy = "on-failure:10" if role == "worker" else "unless-stopped"
     if name in containers(role):
-        details = docker("inspect", "-f", "{{.Image}}|{{.State.Running}}|{{.HostConfig.RestartPolicy.Name}}", name)
-        actual, running, policy = details.split("|")
+        details = docker(
+            "inspect",
+            "-f",
+            "{{.Image}}|{{.State.Status}}|{{.RestartCount}}|"
+            "{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}",
+            name,
+        )
+        actual, state, retries, restart, limit = details.split("|")
+        if role == "worker" and state == "exited" and restart == "on-failure" and int(retries) >= int(limit) > 0:
+            raise HostError(f"{name} stopped at its restart limit. Inspect its logs, then run docker start {name}.")
         if actual != build:
             raise HostError(f"The {name} container does not match the checked image.")
-        if policy != "unless-stopped":
-            docker("update", "--restart", "unless-stopped", name)
-        if running != "true":
+        configured = f"{restart}:{limit}" if restart == "on-failure" else restart
+        if configured != policy:
+            docker("update", "--restart", policy, name)
+        if state not in ("running", "restarting"):
             docker("start", name)
         return name
     service = "odoo" if role == "web" else "worker"
@@ -107,7 +117,7 @@ def ensure_slot(role: str, slot: str, build: str) -> str:
         service,
         image=build,
     )
-    docker("update", "--restart", "unless-stopped", name)
+    docker("update", "--restart", policy, name)
     return name
 
 
@@ -420,11 +430,20 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--active", action="store_true")
     parser.add_argument("--bootstrap")
+    parser.add_argument("--resume-upgrade")
     parser.add_argument("--uid", type=int, default=1000)
     parser.add_argument("--gid", type=int, default=1000)
     args = parser.parse_args()
     if args.active:
         sys.stdout.write(active_web() + "\n")
+        return
+    if args.resume_upgrade:
+        build = args.resume_upgrade
+        approved(build)
+        slot = str(UUID(active_web().removeprefix("lp-web-")))
+        web = ensure_slot("web", slot, build)
+        private_health(web, build)
+        align_worker()
         return
     if args.bootstrap:
         bootstrap(args.bootstrap, args.uid, args.gid)

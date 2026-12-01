@@ -54,6 +54,8 @@ services:
       - "${ODOO_LISTEN_ADDRESS:-127.0.0.1}:8701:8069"
   worker:
     <<: *odoo
+    # noinspection ComposeUnknownValues
+    restart: "on-failure:10"
     env_file:
       - path: ./private/registry.env
         required: false

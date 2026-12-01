@@ -71,14 +71,15 @@ import json
 import os
 from pathlib import Path
 def verify():
-    row = env["launchplane.request"].search([("generation", "=", os.environ["LP_CHECK_GENERATION"])])
+    restored = env(context=dict(env.context, prefetch_fields=False))
+    row = restored["launchplane.request"].search([("generation", "=", os.environ["LP_CHECK_GENERATION"])])
     if len(row) != 1 or (row.product, row.lane, row.build, row.stands) != ("launchplane", "testing", os.environ["LP_CHECK_BUILD"], "working"):
         return {"refused": "The restored database does not contain this working control release."}
-    modules = env["ir.module.module"].search([("state", "=", "installed")])
+    modules = restored["ir.module.module"].search([("state", "=", "installed")])
     for module in modules:
         if not module.get_module_info(module.name) or module.latest_version != module.installed_version:
             return {"refused": f"The candidate needs a module upgrade for {module.name} on the restored control database."}
-    stored = env["ir.attachment"].search([("store_fname", "!=", False)])
+    stored = restored["ir.attachment"].search([("store_fname", "!=", False)])
     for attachment in stored:
         try:
             with Path(attachment._full_path(attachment.store_fname)).open("rb") as stream:
@@ -87,10 +88,10 @@ def verify():
             return {"refused": "An attachment in the restored control database has no readable file."}
         if actual != attachment.checksum:
             return {"refused": "A restored control attachment failed its checksum."}
-    requests = env["launchplane.request"]
+    requests = restored["launchplane.request"]
     return {"request": row.id, "requests": requests.search_count([]), "attachments": len(stored),
             "last_request_id": requests.search([], order="id desc", limit=1).id,
-            "last_attachment_id": env["ir.attachment"].search([], order="id desc", limit=1).id}
+            "last_attachment_id": restored["ir.attachment"].search([], order="id desc", limit=1).id}
 print(json.dumps(verify()))
 PY
 )

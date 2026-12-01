@@ -4,14 +4,13 @@ from itertools import count
 from typing import Any, NoReturn
 
 import pytest
-from fastapi.testclient import TestClient
 
 from launchplane.act import Lanes
-from launchplane.api import create_app, why_not_cancelled
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, ProxySeen, Verdict
 from launchplane.page import cards, line_of, request_note
-from launchplane.record import Event, Interrupted, Kept, Record, Reply, Sent, Stands
+from launchplane.record import Event, Interrupted, Kept, Record, Reply, Sent, Stands, why_not_cancelled
+from launchplane.running import running_answer
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
 from tests.pretend_host import WEB_ADDRESS, WITH_DATA, LaunchplaneKilled, PretendProxy, numbered_names
@@ -367,20 +366,18 @@ def test_a_cancel_that_won_and_could_not_be_put_back_is_said_so_from_the_verdict
 
 
 def test_a_move_ends_with_the_gates_verdict_kept_and_a_request_that_is_no_move_keeps_none(record: Record) -> None:
-    worker, lanes, _ = serving_a(record)
+    worker, _, _ = serving_a(record)
     move = record.write(MOVE_B, CALLER, None)
     assert worker.work_next() is True
     same_again = record.write(MOVE_B, CALLER, None)
     begin = record.write(BEGIN.model_copy(update={"lane": "other"}), CALLER, None)
     while worker.work_next():
         pass
-    answered = TestClient(create_app(lanes.read_status, record, worker.wake, NO_SECRETS, lanes)).get(f"/requests/{move.id}")
     assert [kept_of(record, each.id).release_verdict for each in (move, same_again, begin)] == [
         Verdict.COMMITTED,
         Verdict.NONE,
         None,
     ]
-    assert answered.json()["release_verdict"] == "committed"
 
 
 def test_a_route_another_hand_removed_while_a_retire_was_in_flight_is_recorded_as_already_and_not_put_down_to_the_retire(
@@ -440,10 +437,10 @@ def test_a_request_that_has_just_ended_stays_on_its_lanes_card_with_its_last_lin
     assert (first.id < second.id, row.name, [pill.text for pill in row.pills]) == (True, f"Request {second.id}", ["done"])
     assert row.note is not None and row.note.startswith("It ended as done. Its lines: ")
     assert f"switch {WEB_ADDRESS} to {proxy.written[WEB_ADDRESS]}: done" in row.note
-    client = TestClient(create_app(lanes.read_status, record, worker.wake, NO_SECRETS, lanes))
-    assert (client.get("/running").json()["cancels"], client.get("/running").json()["requests"]) == ([], [])
+    status = running_answer(lanes.read_status())
+    assert (status.cancels, status.requests) == ([], [])
     waiting = record.write(MOVE_B, CALLER, None)
     record.cancel(waiting.id, CALLER)
-    [cancelled] = client.get("/running").json()["cancels"]
+    [cancelled] = running_answer(lanes.read_status()).model_dump(mode="json")["cancels"]
     assert (cancelled["id"], cancelled["stands"]) == (waiting.id, "cancelled")
     assert not {"events", "attempts", "release_verdict"} & set(cancelled)

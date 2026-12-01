@@ -8,13 +8,15 @@ server is started there. Nothing here is Launchplane, and the data is invented.
 
 import io
 import json
+import shlex
 import tarfile
 
 from launchplane.odoo import SERVER
 from launchplane.product import Product
 from tests.bed import on_control, on_scratch, on_scratch_with_bytes
+from tests.bed_odoo import publisher_directory
 from tests.odoo_product import TK
-from tests.recorded_git_host import BED_BUILDS, LATER_RUN, build_of
+from tests.recorded_git_host import LATER_RUN, build_of
 
 IMAGE = "launchplane-test-fixture/website-field"
 MODULE, FIELD = "lp_fixture", "lp_greeting"
@@ -78,12 +80,13 @@ def build(run: int) -> str:
 # Both builds, by run, told to the recorded git host before it is started.
 def publish_builds() -> dict[int, str]:
     builds = {run: build(run) for run in (OLD_RUN, NEW_RUN)}
-    on_control(f"cat > {BED_BUILDS} && chmod 644 {BED_BUILDS}", given=json.dumps(builds))
+    folder = shlex.quote(publisher_directory())
+    on_control(f"mkdir -p {folder} && cat > {folder}/builds.json", given=json.dumps(builds))
     return builds
 
 
 def remove_builds() -> None:
-    on_control(f"rm -f {BED_BUILDS}")
+    on_control(f"rm -f {shlex.quote(publisher_directory())}/builds.json")
     on_scratch(f"docker image rm --force {IMAGE}:{OLD_RUN} {IMAGE}:{NEW_RUN} >/dev/null 2>&1 || true")
 
 

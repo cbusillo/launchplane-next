@@ -165,7 +165,7 @@ The control uses its existing Docker connection to start a network-isolated help
 
 ## On the test bed
 
-Run `uv run pytest -v tests/test_bed_copy.py tests/test_bed_storage.py` with the assigned bed’s `LAUNCHPLANE_URL`, `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_SCRATCH_ADDRESS`. On a fresh throwaway bed the watches use its existing TLS attachment and delegated dataset to install the addon beside the prototype. They open a loopback connection to the addon, create a short-lived scoped test key and remove it when finished. For an already configured addon proof, the existing Odoo URL, control container and bearer can be supplied instead.
+On the assigned Odoo bed, provision the delegated scratch dataset and storage helper above. Load the test-only executor probe and set the [bed settings](what-is-running.md#choosing-the-test-bed). Run `uv run pytest -v tests/test_bed_copy.py tests/test_bed_storage.py` from the checkout.
 
 The Odoo fixture runs CRM on the same pinned house runtime as the addon and creates an invented lead and attachment. The watches interrupt a real scratch helper immediately before its snapshot, interrupt the executor, lose a final inventory reply, and write to a standalone clone before switching the source lane. The release-pruning watch reads a row through the lane’s web address throughout the removal of a release ancestor and writes again afterward.
 
@@ -176,6 +176,8 @@ uv run python -m tests.test_bed_snapshot_release "$SIZE_COUNT_TABLE"
 LAUNCHPLANE_SIZE_WATCH=1 uv run pytest -q -s tests/test_bed_snapshot_release.py
 ```
 
-On a dedicated watch bed, the size test enables Traefik's JSON access log before queuing either release. First-time setup briefly replaces the test proxy, preserving the routes volume. It keeps the narrow log enabled for repeat runs. The access records keep timing, status, router, selected service, backend and request count.
+On a dedicated watch bed, the size test enables Traefik's JSON access log before queuing either release. First-time setup briefly replaces the test proxy, preserving the routes volume. It keeps the narrow log enabled for repeat runs. The access records keep timing, status, router, selected service, backend and request count. The operator runs the watch once the prepared lane answers through the assigned visitor URL.
 
 The watch verifies the original through its site. It removes the test attachment from the request’s verified, mounted clone, checks recovery through the site, then measures a successful release. A pre-release access record must still be present when the timing is read back. The watch selects all records for this lane and generation, then compares the earliest response completions. Response completion is the proxy's UTC start time plus its duration in nanoseconds. Other visitors contribute even if the watch's own request is still in flight. [Traefik access-log fields](https://doc.traefik.io/traefik/v3.7/reference/install-configuration/observability/logs-and-accesslogs/#available-fields)
+
+The size watch also times a second caller at the visitor address. It reports both durations and their difference separately for the failed candidate and successful release.

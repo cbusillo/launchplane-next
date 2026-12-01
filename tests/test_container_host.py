@@ -1,7 +1,6 @@
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import NoReturn, cast
 
 import pytest
@@ -35,7 +34,7 @@ from launchplane.instance import (
     Unread,
 )
 from launchplane.judge import Kind, judge
-from launchplane.product import Product, ProductError, ProductFolder
+from launchplane.product import Product
 from launchplane.proxy import PROXY
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
@@ -587,13 +586,3 @@ def test_a_description_of_unexpected_shape_is_an_error_that_repeats_nothing_dock
 def test_a_container_listed_and_not_described_is_an_error_not_one_that_holds_no_login() -> None:
     with pytest.raises(ContainerHostError, match="did not describe it"):
         logins_held(Listed(container_summaries([container("shop-testing-1", "web", [])]), {}))
-
-
-def test_a_product_with_no_description_is_a_web_product_with_no_data(tmp_path: Path) -> None:
-    assert ProductFolder(tmp_path).read("site") == Product()
-
-
-def test_a_description_launchplane_cannot_read_is_an_error_naming_the_file(tmp_path: Path) -> None:
-    (tmp_path / "shop.json").write_text('{"database": {"image": "postgres:18"}, "datbase": {}}')
-    with pytest.raises(ProductError, match=r"shop\.json"):
-        ProductFolder(tmp_path).read("shop")

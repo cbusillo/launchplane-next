@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 import requests
 
-from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, move_lane, odoo_compose, on_control, on_scratch, wait_for
+from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, move_lane, odoo_shell, on_scratch, wait_for
 from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 
@@ -25,11 +25,6 @@ BROWSER_NAVIGATION = {
     "Sec-Fetch-Site": "same-origin",
     "Sec-Fetch-User": "?1",
 }
-
-
-def odoo_shell(code: str) -> str:
-    cmd = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --log-level=error"
-    return on_control(f"{odoo_compose()} exec -T odoo sh -ec {shlex.quote(cmd)}", given=code)
 
 
 @contextmanager
@@ -77,8 +72,8 @@ def signed_in(account: dict[str, Any]) -> requests.Session:
     return client
 
 
-def rpc(client: requests.Session, model: str, method: str, args: list[Any]) -> dict[str, Any]:
-    params: dict[str, Any] = {"model": model, "method": method, "args": args, "kwargs": {}}
+def rpc(client: requests.Session, model: str, method: str, args: list[Any], **kwargs: object) -> dict[str, Any]:
+    params: dict[str, Any] = {"model": model, "method": method, "args": args, "kwargs": kwargs}
     result = client.post(f"{LAUNCHPLANE_URL}/web/dataset/call_kw", json={"jsonrpc": "2.0", "params": params}, timeout=60)
     result.raise_for_status()
     return result.json()
@@ -442,3 +437,42 @@ def test_a_replacement_description_cannot_change_which_build_staff_see_serving()
         assert row["serving_build"] == image
         with signed_in(people["second"]) as replacement:
             assert rpc(replacement, "launchplane.instance", "search_count", [domain])["result"] == 0
+
+
+def test_request_chatter_and_files_follow_the_registered_product(people: dict[str, Any]) -> None:
+    own, other = people["first"], people["second"]
+    request = own["request"]
+    records = json.loads(
+        odoo_shell(f"""import json
+r = env["launchplane.request"].browse({request})
+note = r.message_post(body="Private note", subtype_xmlid="mail.mt_note",
+                      attachments=[("private.txt", b"private request attachment")])
+print(json.dumps([note.id, note.attachment_ids.id]))
+env.cr.commit()
+""")
+    )
+    note, attachment = records
+    with signed_in(own) as viewer, signed_in(other) as peer, signed_in(people["staff"]) as staff:
+        body = {
+            "thread_model": "launchplane.request",
+            "thread_id": request,
+            "post_data": {"body": "Customer request update", "message_type": "comment", "subtype_xmlid": "mail.mt_comment"},
+        }
+        message = {"jsonrpc": "2.0", "params": body}
+        url = f"{LAUNCHPLANE_URL}/mail/message/post"
+        posted = viewer.post(url, json=message, timeout=15).json()
+        assert posted.get("result"), posted["error"]["data"]["message"]
+        number = posted["result"]["message_id"]
+        visible = rpc(viewer, "mail.message", "search", [[["id", "in", [number, note]]]])
+        assert visible["result"] == [number]
+        assert rpc(peer, "mail.message", "search", [[["id", "=", number]]])["result"] == []
+        assert not peer.post(url, json=message, timeout=15).json().get("result")
+        assert rpc(peer, "launchplane.request", "message_post", [[request]], body="External")["error"]
+        path = f"{LAUNCHPLANE_URL}/web/content/{attachment}"
+        assert staff.get(path, timeout=15).status_code == 200
+        for client in (viewer, peer):
+            assert client.get(path, timeout=15).status_code in (403, 404)
+            assert not rpc(client, "ir.attachment", "search", [[["id", "=", attachment]]])["result"]
+        response = viewer.get(f"{LAUNCHPLANE_URL}/requests/{request}", timeout=15)
+        assert response.status_code == 200
+        assert response.json()["product_id"] == own["product"]

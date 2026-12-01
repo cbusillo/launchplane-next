@@ -16,6 +16,7 @@ from tests.bed import (
     UnexpectedAnswer,
     ask,
     ask_and_wait,
+    describe_bed_product,
     hold,
     holds,
     kill_held_launchplane,
@@ -33,11 +34,16 @@ from tests.bed import (
     wait_for,
     wait_until_stopped_at,
 )
-from tests.test_bed_data_set import DESCRIPTION, build_pretend_product, place_description
+from tests.test_bed_data_set import DESCRIPTION, build_pretend_product
 from tests.test_bed_gate import ScratchHost
 from tests.test_bed_odoo_executor import route_monitor
-from tests.test_interruptions import CANCEL, CANCEL_THEN_KILL, CANCELS, INTERRUPTIONS, KILL, KILL_THEN_CANCEL, TOO_LATE
 from tests.website_builds import WEBSITE_A, WEBSITE_B
+
+CANCEL, KILL = "a cancel", "a kill"
+KILL_THEN_CANCEL, CANCEL_THEN_KILL = "a kill, then a cancel", "a cancel, then a kill"
+INTERRUPTIONS = (CANCEL, KILL, KILL_THEN_CANCEL, CANCEL_THEN_KILL)
+CANCELS = (CANCEL, KILL_THEN_CANCEL, CANCEL_THEN_KILL)
+TOO_LATE = "already renamed for this release"
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
@@ -231,7 +237,7 @@ class Held:
 
     def cancel(self, wait: int = 0) -> None:
         try:
-            self.cancel_answers.append(ask(f"/requests/{self.asked['id']}/cancel?wait={wait}", {}, timeout=wait + 30))
+            self.cancel_answers.append(ask(f"/requests/{self.asked['id']}/cancel", {}, timeout=wait + 30))
         except OSError as error:
             self.cancel_cut_short.append(error)
 
@@ -332,7 +338,7 @@ class Held:
 def held_bed() -> Iterator[None]:
     with launchplane_held():
         register_bed_website(SITE.product)
-        place_description(LEDGER.product, DESCRIPTION)
+        describe_bed_product(LEDGER.product, DESCRIPTION)
         for lane in (SITE, LEDGER):
             retire_with_its_data(lane)
             retire_with_its_data(lane.beside(UNTOUCHED))
@@ -535,7 +541,7 @@ def asked_to_move(build: str) -> dict[str, Any]:
 
 
 def cancel(request: int, wait: int = 0) -> tuple[int, dict[str, Any]]:
-    return ask(f"/requests/{request}/cancel?wait={wait}", {}, timeout=wait + 30)
+    return ask(f"/requests/{request}/cancel", {}, timeout=wait + 30)
 
 
 def how_it_stands(request: int) -> str:

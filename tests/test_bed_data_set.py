@@ -19,9 +19,11 @@ from tests.bed import (
     ask,
     ask_and_wait,
     crash_odoo_service,
+    describe_bed_product,
     move_lane,
     needs_test_bed,
     odoo_compose,
+    odoo_shell,
     on_control,
     on_scratch,
     on_scratch_with_bytes,
@@ -32,10 +34,6 @@ from tests.bed import (
     scratch_connection,
     wait_for,
 )
-from tests.bed import (
-    describe_bed_product as place_description,
-)
-from tests.bed_data import odoo_shell
 from tests.test_bed_odoo_executor import armed_for_address, reached
 
 pytestmark = needs_test_bed
@@ -222,8 +220,8 @@ def pretend_product() -> Iterator[None]:
     build_pretend_product(BUILD_B, "b")
     build_pretend_product(BUILD_TELLTALE, "telltale")
     start_listener()
-    place_description(PRODUCT, DESCRIPTION)
-    place_description(LEAKY_PRODUCT, LEAKY_DESCRIPTION)
+    describe_bed_product(PRODUCT, DESCRIPTION)
+    describe_bed_product(LEAKY_PRODUCT, LEAKY_DESCRIPTION)
     yield
     for lane in (LANE, OTHER_LANE):
         retire_lane_and_its_data(lane)
@@ -507,7 +505,8 @@ def write_many(container: str) -> None:
     run_sql(container, "INSERT INTO made_by_new (id) SELECT generate_series(1, 200)")
 
 
-def test_two_instances_write_at_once_each_changes_what_the_other_made_and_all_of_it_belongs_to_app(lane_on_a: LaneView) -> None:
+@pytest.mark.usefixtures("lane_on_a")
+def test_two_instances_write_at_once_each_changes_what_the_other_made_and_all_of_it_belongs_to_app() -> None:
     with held_move(BUILD_B, "before-switch") as number:
         view = lane_view()
         old = view.receiving()["container"]
@@ -736,8 +735,8 @@ def test_a_background_service_that_prints_its_password_and_fails_under_a_switche
         assert password not in json.dumps(kept) + shown_by_launchplane()
     finally:
         # With a background service that stays up, the release finishes by itself, and its lane can then be retired.
-        place_description(LEAKY_PRODUCT, DESCRIPTION)
+        describe_bed_product(LEAKY_PRODUCT, DESCRIPTION)
         finished = request_ended(asked["id"])
         retire_leaky_lane_with_its_data()
-        place_description(LEAKY_PRODUCT, LEAKY_DESCRIPTION)
+        describe_bed_product(LEAKY_PRODUCT, LEAKY_DESCRIPTION)
     assert finished["stands"] == "done", finished

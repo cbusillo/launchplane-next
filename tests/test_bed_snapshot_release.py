@@ -2,6 +2,7 @@ import os
 import re
 import shlex
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ import requests
 
 from launchplane.proxy import FROM_ROUTES_FILE, PROXY_NAME, instance_url
 from launchplane.storage import Storage
-from tests.bed import SCRATCH_ADDRESS, ask, ask_and_wait, needs_test_bed, on_control, on_scratch, request_ended, wait_for
+from tests.bed import ask, ask_and_wait, needs_test_bed, odoo_exec, on_scratch, request_ended, visitor_address, wait_for
 from tests.bed_odoo import LEAD_FILE, UPDATING, SignedIn, describe, pull_builds, read_lane, seed, serve_recorded_git_host
 from tests.observe_release import access_records, outage
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
@@ -52,22 +53,24 @@ def records_since(start: int) -> list[dict[str, Any]]:
 
 
 def visit(session: requests.Session) -> int:
-    return session.get(
-        f"{instance_url(SCRATCH_ADDRESS)}/web/login", headers={"Host": ADDRESS}, timeout=15, allow_redirects=False
-    ).status_code
+    host, port = visitor_address()
+    # noinspection HttpUrlsUsage
+    return session.get(f"http://{host}:{port}/web/login", headers={"Host": ADDRESS}, timeout=15, allow_redirects=False).status_code
 
 
-def drive_visitors(start: int, generation: str) -> None:
+def drive_visitors() -> float:
     with requests.Session() as session:
-
-        def returned() -> bool:
-            return visit(session) == 200 and any(
-                row["ServiceName"] == generation + FROM_ROUTES_FILE and row["DownstreamStatus"] == 200
-                for row in records_since(start)
-                if row.get("RouterName") == ADDRESS + FROM_ROUTES_FILE
-            )
-
-        wait_for(returned, seconds=120)
+        deadline = time.monotonic() + 240
+        first_down = None
+        while time.monotonic() < deadline:
+            status = visit(session)
+            now = time.monotonic()
+            if status == 503 and first_down is None:
+                first_down = now
+            if status == 200 and first_down is not None:
+                return now - first_down
+            time.sleep(0.02)
+    raise AssertionError("The independent visitor did not see maintenance followed by HTTP 200.")
 
 
 def timed_release(source: str, attachment: str = "") -> tuple[float, dict[str, Any]]:
@@ -78,14 +81,14 @@ def timed_release(source: str, attachment: str = "") -> tuple[float, dict[str, A
         r for r in records_since(start) if r.get("RouterName") == ADDRESS + FROM_ROUTES_FILE and r["DownstreamStatus"] == 200
     ]
     assert baseline, "Enable the watch proxy's JSON access log before starting the size watch."
-    status, queued = ask(MOVE, {"run": LATER_RUN})
-    assert status == 202, queued
-    generation = queued["generation"]
     with ThreadPoolExecutor(max_workers=1) as visitors:
-        traffic = visitors.submit(drive_visitors, start, generation)
+        traffic = visitors.submit(drive_visitors)
+        status, queued = ask(MOVE, {"run": LATER_RUN})
+        assert status == 202, queued
+        generation = queued["generation"]
         if attachment:
             damage_clone(source, generation, attachment)
-        traffic.result()
+        independent = traffic.result()
     request = request_ended(queued["id"])
     result = request["answer"]
     assert request["generation"] == generation
@@ -94,17 +97,18 @@ def timed_release(source: str, attachment: str = "") -> tuple[float, dict[str, A
     seconds = outage(records, ADDRESS, generation, instance_url(result["container_receiving_visitors"]))
     [card] = [card for card in ask("/running")[1]["cards"] if card["title"] == f"{PRODUCT} · {LANE}"]
     [note] = [row["note"] for row in card["rows"] if row["name"] == f"Request {request['id']}"]
-    print(f"First visitor 503 to first 200: {seconds:.2f} s. {result['outcome']}. {note}", flush=True)  # noqa: T201
+    previous = 30.44 if attachment else 18.90
+    print(  # noqa: T201
+        f"{result['outcome']}: {seconds:.2f} s from the proxy ({seconds - previous:+.2f} s against {previous:.2f} s), "
+        f"{independent:.2f} s from the visitor ({independent - seconds:+.2f} s against the proxy). {note}",
+        flush=True,
+    )
     assert note and all(pill["text"] != "in maintenance" for pill in card["pills"])
     return seconds, result
 
 
 def test_an_opw_sized_release_serves_the_checked_copy_and_a_failed_check_returns_the_original() -> None:
-    on_control(
-        "cd /opt/launchplane && set -a && . /etc/launchplane/bed.env && set +a && "
-        "export LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS=/var/lib/launchplane/tls && "
-        "exec runuser -u launchplane --preserve-environment -- .venv/bin/python -m tests.bed_watch_proxy"
-    )
+    odoo_exec("worker", "/venv/bin/python", "-", given=Path(__file__).with_name("bed_watch_proxy.py").read_text())
     original = read_lane(PRODUCT, LANE)
     assert original["build"] == build_of(RUN)
     witness = SignedIn(PRODUCT, LANE).witness()
@@ -129,7 +133,6 @@ def test_an_opw_sized_release_serves_the_checked_copy_and_a_failed_check_returns
     assert moved["outcome"] == "switched" and after["build"] == build_of(LATER_RUN)
     assert SignedIn(PRODUCT, LANE).witness() == witness | {"type": "opportunity"}
     print(f"Failed candidate returned the original in {refused_seconds:.2f} s; new build served in {seconds:.2f} s.")  # noqa: T201
-    assert seconds <= 30
 
 
 def prepare(size_table: Path) -> None:

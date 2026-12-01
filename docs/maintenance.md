@@ -2,12 +2,7 @@
 
 A lane is in maintenance when its web address shows the back soon page and nothing can write to its data set. Two calls put a lane in and take it out. [Copying a lane's data](copying.md) takes the same steps in and out within one request, and no release does yet.
 
-```
-curl -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/maintenance/begin
-curl -X POST http://launchplane.shiny:8700/lanes/<product>/<lane>/maintenance/end
-```
-
-Neither takes a body. Each is kept as a [request](requests.md) and answered `202` at once. On the Odoo API, poll its Location for the result below. The status codes below describe the prototype’s synchronous `?wait=<seconds>` response. An Odoo poll returns the request with its `stands`, `answer` and `error` fields. Each reads the host and the proxy again before every step, so one interrupted at any point is finished when its request is taken up again, or by making the same call again.
+Send an empty JSON object to `POST /lanes/<product>/<lane>/maintenance/begin` or its `/end` counterpart, with a scoped Odoo bearer. Admission returns 202. Poll its Location for `stands`, `answer` and `error`. The outcome tables give each result after processing.
 
 Neither call ends over a host it could not read. When a read fails, or a change is sent and its reply is lost, the request stays `working`, keeps its lane, says why in `error`, and is [taken up again](requests.md#the-workers) from what the host shows. So a lane is not left showing the back soon page with a part still running by a host that stopped answering. The Odoo API keeps the Location available across an executor restart.
 
@@ -40,10 +35,10 @@ It stops with `503` when everything is stopped and [the judgement on the lane](d
 
 Docker sends each container its image's stop signal and kills it after 30 s, or after 60 s for a database server. For PostgreSQL the signal is a fast shutdown, which ends with a checkpoint.
 
-| `outcome` | Status | Meaning |
+| `outcome` | Request result | Meaning |
 | --- | --- | --- |
-| `in maintenance` | 200 | The proxy has loaded the route to the back soon page, every part of the lane was read as stopped, each database server with exit code 0, and the judgement the status page draws found nothing in the lane. A second call changes nothing and answers the same. |
-| `database killed` | 422 | Everything is stopped, and a database server exited with another code than 0: Docker killed it, or it had crashed. `error` names it. Asking again answers the same until maintenance is ended and begun again. |
+| `in maintenance` | `done` | The proxy has loaded the route to the back soon page, every part of the lane was read as stopped, each database server with exit code 0, and the judgement the status page draws found nothing in the lane. A second call changes nothing and answers the same. |
+| `database killed` | `failed` | Everything is stopped, and a database server exited with another code than 0: Docker killed it, or it had crashed. `error` names it. Asking again answers the same until maintenance is ended and begun again. |
 
 ## Out of maintenance
 
@@ -60,12 +55,12 @@ Docker sends each container its image's stop signal and kills it after 30 s, or 
 
 The web address changes first going in and last coming out, so a call killed before step 7 leaves the back-soon route in place. Whatever the judgement still finds before step 7 stops the call there, with the back soon page still showing, so a lane never comes back with something left unsaid, and asking again says the same.
 
-| `outcome` | Status | Meaning |
+| `outcome` | Request result | Meaning |
 | --- | --- | --- |
-| `ended` | 200 | This request switched the web address back to the web part, and the judgement the status page draws then found nothing in the lane. A request killed after its change of the route took effect, and before it had the reply, answers this when it is taken up again: the routes file names the request and the attempt that installed it, and the change is [put down to the request](requests.md#a-change-of-the-route). |
-| `not in maintenance` | 200 | The lane's routes file did not point at the back soon page, and no change of the route is put down to this request. The current attempt started nothing and read no part of the lane. If the proxy runs and has not yet loaded that file, the call waits until it has, as a move does, and its request stays working if it does not within 10 s. With the proxy down it answers at once. |
-| `web part failed` | 422 | Docker refused to start the web part, or it failed its check. |
-| `background service failed` | 422 | Docker refused to start the background service, or it did not stay up 3 s. |
+| `ended` | `done` | This request switched the web address back to the web part, and the judgement the status page draws then found nothing in the lane. A request killed after its change of the route took effect, and before it had the reply, answers this when it is taken up again: the routes file names the request and the attempt that installed it, and the change is [put down to the request](requests.md#a-change-of-the-route). |
+| `not in maintenance` | `done` | The lane's routes file did not point at the back soon page, and no change of the route is put down to this request. The current attempt started nothing and read no part of the lane. If the proxy runs and has not yet loaded that file, the call waits until it has, as a move does, and its request stays working if it does not within 10 s. With the proxy down it answers at once. |
+| `web part failed` | `failed` | Docker refused to start the web part, or it failed its check. |
+| `background service failed` | `failed` | Docker refused to start the background service, or it did not stay up 3 s. |
 
 After either failure everything is stopped again and the back soon page stays: the lane is still in maintenance. The parts are stopped first and the failed part's log is read after. `error` has why and its last log lines, or says that the log could not be read.
 
@@ -134,7 +129,7 @@ On the test bed, November 16, with the pretend ledger product (a web part, a bac
 ## On the test bed
 
 ```
-LAUNCHPLANE_URL=http://launchplane.shiny:8700 uv run pytest tests/test_bed_maintenance.py -v
+uv run pytest tests/test_bed_maintenance.py -v
 ```
 
 It uses the lanes `test-bed-ledger/testing` and `test-bed-site/maintenance`, restarts Docker on the scratch container once, and removes what it made. The back soon page container stays.

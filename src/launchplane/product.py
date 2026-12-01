@@ -1,8 +1,7 @@
-from dataclasses import dataclass, replace
-from pathlib import Path
+from dataclasses import replace
 from typing import Self
 
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from launchplane.instance import DEFAULT_HTTP_PORT, Run
 from launchplane.odoo import Odoo
@@ -63,21 +62,3 @@ class Product(BaseModel, extra="forbid", frozen=True):
     @property
     def update(self) -> tuple[str, ...]:
         return self.odoo.update_command if self.odoo is not None and self.odoo.update else ()
-
-
-@dataclass(frozen=True)
-class ProductFolder:
-    folder: Path
-
-    def read(self, product: str) -> Product:
-        path = self.folder / f"{product}.json"
-        try:
-            text = path.read_text()
-        except FileNotFoundError:
-            return Product()
-        except OSError as error:
-            raise ProductError(f"Reading the description of {product} from {path} failed: {error}") from error
-        try:
-            return Product.model_validate_json(text)
-        except ValidationError as error:
-            raise ProductError(f"The description of {product} in {path} is not one Launchplane reads: {error}") from error

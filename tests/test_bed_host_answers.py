@@ -11,6 +11,7 @@ from launchplane.proxy import PROXY_NAME, ROUTES_FOLDER, instance_url
 from tests.bed import (
     ask,
     ask_and_wait,
+    describe_bed_product,
     hold,
     launchplane_held,
     let_go,
@@ -24,8 +25,9 @@ from tests.bed import (
     wait_for,
     wait_until_stopped_at,
 )
-from tests.test_bed_data_set import DESCRIPTION, build_pretend_product, place_description
+from tests.test_bed_data_set import DESCRIPTION, build_pretend_product
 from tests.test_bed_maintenance import BACK_SOON, shows_back_soon, visit
+from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 pytestmark = needs_test_bed
 
@@ -60,7 +62,7 @@ def retire_lane_and_its_data() -> None:
 def held_launchplane_and_the_pretend_product() -> Iterator[None]:
     build_pretend_product(BUILD_A, "a")
     build_pretend_product(BUILD_B, "b")
-    place_description(PRODUCT, DESCRIPTION)
+    describe_bed_product(PRODUCT, DESCRIPTION)
     with launchplane_held():
         yield
         let_go()
@@ -68,7 +70,8 @@ def held_launchplane_and_the_pretend_product() -> Iterator[None]:
 
 
 @pytest.fixture
-def lane_on_a(held_launchplane_and_the_pretend_product: None) -> Iterator[None]:
+def lane_on_a(request: pytest.FixtureRequest) -> Iterator[None]:
+    request.getfixturevalue("held_launchplane_and_the_pretend_product")
     retire_lane_and_its_data()
     status, body = move_lane(PRODUCT, LANE, BUILD_A)
     assert status == 200, body
@@ -229,7 +232,7 @@ def router_lane(request: pytest.FixtureRequest) -> Iterator[tuple[str, str, str]
         return
     product, lane = "executor-proof", "website"
     [original] = of_lane(read_running()["instances"], product, lane)
-    next_build = next(build for build in ("nginx:1.30.6-alpine", "nginx:1.31.8-alpine") if build != original["build"])
+    next_build = next(build for build in (WEBSITE_A, WEBSITE_B) if build != original["build"])
     try:
         yield product, lane, next_build
     finally:

@@ -11,9 +11,10 @@ import pytest
 import requests
 
 from launchplane.product import Product
+from launchplane.storage import HELPER_IMAGE
 from launchplane.workflow import Publisher
 from tests import bed
-from tests.bed_odoo import SignedIn, describe
+from tests.bed_odoo import SignedIn, describe, retire_with_its_data
 from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, first_start_product
 from tests.test_bed_odoo import visit_attachment
 from tests.website_builds import WEBSITE_A, WEBSITE_PAGE, prepare_websites
@@ -75,7 +76,8 @@ ODOO = Publication("cold-odoo", "cbusillo/odoo-tenant-tk", 46069914315, "785a68a
 
 @pytest.fixture(scope="module")
 def empty_cache() -> None:
-    assert not bed.on_scratch("docker image ls --all --quiet").strip(), "Start the isolated watch with python -m tests.cold_watch."
+    installed = bed.on_scratch("docker image ls --all --format '{{.Repository}}:{{.Tag}}'").splitlines()
+    assert set(installed) <= {HELPER_IMAGE}, "Start the isolated watch with python -m tests.cold_watch."
 
 
 def previous_site() -> str:
@@ -127,7 +129,9 @@ def check_delivery(publication: Publication, image: str) -> dict[str, Any]:
 
 
 def serving_container(result: dict[str, Any], image: str) -> str:
-    assert result["stands"] == "done" and result["answer"]["outcome"] == "switched", f"Read request {result['id']} for its outcome."
+    assert result["stands"] == "done" and result["answer"]["outcome"] == "switched", (
+        f"Request {result['id']} ended {result['stands']}: {result['error']}"
+    )
     container = result["answer"]["container_receiving_visitors"]
     running = bed.on_scratch(f"docker inspect --format '{{{{.Image}}}}' {shlex.quote(container)}")
     assert running == bed.on_scratch(f"docker image inspect --format '{{{{.Id}}}}' {shlex.quote(image)}")
@@ -135,7 +139,8 @@ def serving_container(result: dict[str, Any], image: str) -> str:
 
 
 @pytest.fixture(scope="module")
-def website_delivery(empty_cache: None) -> tuple[str, dict[str, Any]]:
+def website_delivery(request: pytest.FixtureRequest) -> tuple[str, dict[str, Any]]:
+    request.getfixturevalue("empty_cache")
     image = SITE.published_image()
     prepare_websites()
     describe(SITE.product, Product())
@@ -156,13 +161,16 @@ def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]]) -> N
     check_website(*website_delivery)
     odoo = ODOO.published_image()
     describe(ODOO.product, first_start_product())
-    result = check_delivery(ODOO, odoo)
-    container = serving_container(result, odoo)
-    assert b"csrf_token" in ODOO.visit("/web/login")
-    attachment = visit_attachment(ODOO.product, container, odoo, ATTACHMENT)
-    assert attachment == ATTACHMENT_BYTES
-    with pytest.raises(SystemExit, match="Access Denied"):
-        SignedIn(ODOO.product, "testing")
+    try:
+        result = check_delivery(ODOO, odoo)
+        container = serving_container(result, odoo)
+        assert b"csrf_token" in ODOO.visit("/web/login")
+        attachment = visit_attachment(ODOO.product, container, odoo, ATTACHMENT)
+        assert attachment == ATTACHMENT_BYTES
+        with pytest.raises(SystemExit, match="Access Denied"):
+            SignedIn(ODOO.product, "testing")
+    finally:
+        retire_with_its_data(ODOO.product, "testing")
     print(f"Outside Odoo login: HTTP 200. Odoo served {attachment!r}; factory login refused.")  # noqa: T201
 
 

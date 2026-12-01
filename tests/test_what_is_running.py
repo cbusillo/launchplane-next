@@ -1,14 +1,12 @@
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import docker
 import pytest
-from fastapi.testclient import TestClient
 
 from launchplane.act import Status
-from launchplane.api import create_app
 from launchplane.container_host import DOCKER_API_VERSION, ContainerHost
 from launchplane.docker_answers import ContainerHostError, Listed, container_summaries, on_host_from
 from launchplane.instance import (
@@ -27,9 +25,8 @@ from launchplane.instance import (
 )
 from launchplane.judge import Standing, judge, web_addresses_judged
 from launchplane.product import Product
-from tests.given_secrets import NO_SECRETS
-from tests.pretend_host import SINCE, LanesNeverAsked
-from tests.pretend_record import PretendRecord
+from launchplane.running import running_answer
+from tests.pretend_host import SINCE
 
 SAVED_CONTAINER_LIST = Path(__file__).parent / "answers" / "container-list.json"
 
@@ -64,13 +61,6 @@ def refusing_host() -> ContainerHost:
     return ContainerHost(client, "tcp://127.0.0.1:1")
 
 
-def no_wake() -> None:
-    raise AssertionError("Reading what is running woke the worker")
-
-
-type InstanceReader = Callable[[], list[RunningInstance]]
-
-
 def proxy_sending(routes: dict[str, str] | None) -> ProxySeen:
     loaded = {web_address: LoadedRoute(container, RouteStatus.ENABLED) for web_address, container in (routes or {}).items()}
     written = {web_address: WrittenRoute(route.container, SINCE) for web_address, route in loaded.items()}
@@ -86,18 +76,10 @@ def status_of(instances: list[RunningInstance], proxy: ProxySeen, failures: Mapp
     return Status(reading, judged, web_addresses_judged(reading))
 
 
-def app_reading(
-    read: InstanceReader, routes: dict[str, str] | None = None, failures: Mapping[str, str | None] | None = None
-) -> TestClient:
-    def read_status() -> Status:
-        return status_of(read(), proxy_sending(routes), failures)
-
-    return TestClient(create_app(read_status, PretendRecord(), no_wake, NO_SECRETS, LanesNeverAsked()))
-
-
-def ask_running(read: InstanceReader) -> tuple[int, dict[str, Any]]:
-    response = app_reading(read).get("/running")
-    return response.status_code, response.json()
+def running(
+    instances: list[RunningInstance], routes: dict[str, str], failures: Mapping[str, str | None] | None = None
+) -> dict[str, Any]:
+    return running_answer(status_of(instances, proxy_sending(routes), failures)).model_dump(mode="json")
 
 
 def test_a_saved_docker_answer_reads_as_instances_in_launchplane_terms() -> None:
@@ -125,23 +107,9 @@ def test_a_refused_connection_raises_with_the_real_error_instead_of_listing_noth
         refusing_host().read()
 
 
-def test_an_unreadable_host_answers_unavailable_with_the_real_error() -> None:
-    status, body = ask_running(lambda: refusing_host().read().instances)
-    assert status == 503
-    assert "Connection refused" in body["error"]
-    assert "instances" not in body
-
-
-def test_the_running_call_reads_the_host_on_every_request() -> None:
-    answers = iter([[], instances_from_answer(saved_container_list())])
-    client = app_reading(lambda: next(answers))
-    assert client.get("/running").json()["instances"] == []
-    assert len(client.get("/running").json()["instances"]) == 4
-
-
 def test_the_running_call_marks_the_instance_the_proxy_sends_visitors_to_and_no_other() -> None:
     instances = instances_from_answer(saved_container_list())
-    body = app_reading(lambda: instances, routes={"production.site.test": "site-production"}).get("/running").json()
+    body = running(instances, {"production.site.test": "site-production"})
     assert {instance["container"]: instance["receives_visitors_for"] for instance in body["instances"]} == {
         "site-production": "production.site.test",
         "site-testing": None,
@@ -153,7 +121,7 @@ def test_the_running_call_marks_the_instance_the_proxy_sends_visitors_to_and_no_
 def web_addresses_answer(
     instances: list[RunningInstance], routes: dict[str, str], failures: Mapping[str, str | None]
 ) -> dict[str, dict[str, Any]]:
-    body = app_reading(lambda: instances, routes, failures).get("/running").json()
+    body = running(instances, routes, failures)
     return {entry["web_address"]: entry for entry in body["web_addresses"]}
 
 
@@ -198,17 +166,8 @@ def test_a_route_to_an_instance_that_is_gone_is_shown_not_dropped() -> None:
     )
 
 
-def test_the_page_loads_without_reading_the_host_so_it_can_say_the_host_is_unreadable() -> None:
-    def unreadable() -> list[RunningInstance]:
-        raise AssertionError("Serving the page read the host")
-
-    response = app_reading(unreadable).get("/")
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("text/html")
-
-
 def test_a_web_address_in_maintenance_says_it_shows_the_back_soon_page() -> None:
-    body = app_reading(lambda: [lane_instance(InstanceState.STOPPED)], {"testing.site.test": BACK_SOON}).get("/running").json()
+    body = running([lane_instance(InstanceState.STOPPED)], {"testing.site.test": BACK_SOON})
     [entry] = body["web_addresses"]
     assert (entry["product"], entry["lane"], entry["shows_back_soon_page"], entry["answers"], entry["error"]) == (
         "site",
@@ -222,7 +181,7 @@ def test_a_web_address_in_maintenance_says_it_shows_the_back_soon_page() -> None
 
 def test_the_page_is_given_every_row_with_its_wording_and_colour_so_its_script_decides_none() -> None:
     attached = lane_instance().model_copy(update={"networks": (LANE_NETWORK, "bridge")})
-    body = app_reading(lambda: [attached], {"testing.site.test": "site-testing-1"}).get("/running").json()
+    body = running([attached], {"testing.site.test": "site-testing-1"})
     [card] = body["cards"]
     drawn = [(row["name"], [(pill["text"], pill["tone"]) for pill in row["pills"]]) for row in card["rows"]]
     assert (card["title"], card["pills"]) == ("site · testing", [{"text": "wrong", "tone": "wrong"}])
@@ -238,6 +197,6 @@ def test_the_page_is_given_every_row_with_its_wording_and_colour_so_its_script_d
 
 
 def test_a_host_with_nothing_marked_on_it_gives_the_page_one_card_that_says_so() -> None:
-    assert [card["title"] for card in ask_running(list)[1]["cards"]] == [
+    assert [card["title"] for card in running([], {})["cards"]] == [
         "The host answered, and nothing marked for Launchplane is on it."
     ]

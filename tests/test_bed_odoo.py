@@ -141,7 +141,8 @@ def test_a_second_move_to_the_same_build_changes_nothing(story: Story) -> None:
     )
 
 
-def test_the_lane_shows_good_with_no_finding_and_its_instance_is_read_as_its_build(story: Story) -> None:
+@pytest.mark.usefixtures("story")
+def test_the_lane_shows_good_with_no_finding_and_its_instance_is_read_as_its_build() -> None:
     running = ask("/running")[1]
     [lane] = [each for each in running["lanes"] if each["product"] == PRODUCT]
     [instance] = [each for each in running["instances"] if each["product"] == PRODUCT]
@@ -157,7 +158,8 @@ def test_the_instance_has_no_way_out_and_runs_no_scheduled_job(story: Story) -> 
     assert in_the_lanes_database(JOBS_RUN) == "0"
 
 
-def test_a_build_given_as_text_is_refused_for_the_odoo_product_and_nothing_is_kept(story: Story) -> None:
+@pytest.mark.usefixtures("story")
+def test_a_build_given_as_text_is_refused_for_the_odoo_product_and_nothing_is_kept() -> None:
     status, body = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": build_of(LATER_RUN)})
     assert (status, 'names its build as {"run": <number>' in body["error"]) == (422, True)
     assert [each for each in ask("/requests")[1]["unfinished"] if each["product"] == PRODUCT] == []
@@ -226,12 +228,17 @@ def odoo() -> Iterator[str]:
     if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
         if not os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
             pytest.fail("Install and enable the first-start test probe on the assigned throwaway before running this watch.")
-        describe(product, watch_description())
-        let_go()
+        recorded = not os.getenv("LAUNCHPLANE_FIRST_START_DESCRIPTION")
+        if recorded:
+            serve_recorded_git_host()
         try:
+            describe(product, watch_description())
+            let_go()
             yield product
         finally:
             let_go()
+            if recorded:
+                stop_recorded_git_host()
         return
     serve_recorded_git_host()
     try:

@@ -4,20 +4,14 @@ version = "0.0.0"
 requires-python = ">=3.14"
 dependencies = [
     "aiodocker>=0.27,<1",
-    "alembic>=1.20.1",
     "docker>=7.2,<8",
-    "fastapi>=0.162.6",
     "githubkit[auth-app]>=0.17",
     "hishel[httpx2]>=1.4,<2",
-    "psycopg[binary,pool]>=3.3.9",
+    "psycopg[binary]>=3.3.9",
     "pydantic>=2.14",
     "requests>=2.34",
     "scramp>=1.5.0",
-    "uvicorn>=0.54.0",
 ]
-
-[project.scripts]
-launchplane = "launchplane.api:serve"
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]

@@ -2,14 +2,13 @@ from collections.abc import Callable
 from typing import NoReturn
 
 import pytest
-from fastapi.testclient import TestClient
 
 from launchplane import plan, steps
 from launchplane.act import Lanes, Stopped, Waiting
-from launchplane.api import create_app
 from launchplane.instance import BACK_SOON, DataSetUse, HostNetwork, Mount, Unread
 from launchplane.judge import Work
 from launchplane.record import Asked, Kept, Record, Stands
+from launchplane.running import running_answer
 from launchplane.telling import LOOKS, NAMED, named
 from launchplane.worker import Worker
 from tests.given_secrets import NO_SECRETS
@@ -280,7 +279,7 @@ def test_two_routers_for_a_lanes_web_address_are_the_same_conflict_to_status_and
     request = record.write(asked, CALLER, None)
     assert worker.work_next() is True
     kept = kept_of(record, request.id)
-    running = TestClient(create_app(lanes.read_status, record, worker.wake, NO_SECRETS, lanes)).get("/running").json()
+    running = running_answer(lanes.read_status()).model_dump(mode="json")
     [lane], [web_address], [card] = running["lanes"], running["web_addresses"], running["cards"]
     [conflict] = [finding for finding in lane["findings"] if finding["shown"] == "conflicting"]
     assert all(f"the router router-{number}@file to " in conflict["sentence"] for number in (0, 1))

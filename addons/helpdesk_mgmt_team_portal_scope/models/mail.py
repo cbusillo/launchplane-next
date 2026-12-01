@@ -22,6 +22,7 @@ def document_link(name: str, model_field: str, target: str) -> fields.Many2one:
 class Message(models.Model):
     _inherit = "mail.message"
 
+    subtype_id = fields.Many2one(bypass_search_access=True)
     helpdesk_scope_ticket_id = document_link("helpdesk_scope_ticket_id", "model", "helpdesk.ticket")
 
     def _get_with_access(self, mode: str = "read", **kwargs: object) -> models.BaseModel:

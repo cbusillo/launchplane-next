@@ -1,27 +1,21 @@
-import threading
 from collections.abc import Callable
 from typing import Any, NoReturn
 
 import pytest
-from fastapi.testclient import TestClient
 
 from launchplane.act import Lanes
-from launchplane.api import create_app
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
-from launchplane.gate import GateError
 from launchplane.instance import BACK_SOON, DataSetUse, InstanceState, LaneBuild, LoadedRoute, OnHost, RouteStatus, Verdict
 from launchplane.judge import Work
-from launchplane.page import lines_of, request_note
 from launchplane.record import Asked, Record, RecordError, Request, Stands
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker
-from tests.given_secrets import NO_SECRETS, GivenSecrets
+from tests.given_secrets import NO_SECRETS
 from tests.pretend_host import (
     EARLIER,
     WEB_ADDRESS,
     WITH_DATA,
-    LanesNeverAsked,
     LaunchplaneKilled,
     PretendGate,
     PretendHost,
@@ -30,8 +24,7 @@ from tests.pretend_host import (
 )
 from tests.pretend_record import PretendRecord, begun
 from tests.test_act import lane_brought_up_with_a, lane_in_maintenance, lanes_on
-from tests.test_requests import MOVE, TO_B, Bed, bed_on
-from tests.test_worker import CALLER, MOVE_B, delete_every_event, kept_of, killed_while_checking, serving_a, stopped, wait_until
+from tests.test_worker import CALLER, MOVE_B, delete_every_event, kept_of, killed_while_checking, serving_a
 
 BY_HAND = "a call from the address 192.0.2.7"
 MOVE_C = Asked(product="site", lane="testing", work=Work.MOVE, build="site:c")
@@ -451,23 +444,6 @@ def test_a_retire_cancelled_before_it_deleted_the_named_data_set_keeps_it_and_fi
     assert (list(proxy.host.data_sets), proxy.host.instances) == (["data-1"], {})
 
 
-def test_a_cancel_that_carries_a_secret_a_container_holds_is_refused_and_marks_nothing(
-    record: Record, secrets: GivenSecrets
-) -> None:
-    bed = bed_on(record)
-    asked = bed.client.post(MOVE, json=TO_B).json()["id"]
-    assert bed.record.take_up(asked) is not None
-    secrets.seen = frozenset({"testclient"})
-    refused = bed.client.post(f"/requests/{asked}/cancel")
-    assert (refused.status_code, kept_of(record, asked).cancel_asked_by) == (422, None)
-
-
-def row_of(bed: Bed, request: int) -> tuple[list[str], str]:
-    [card] = bed.client.get("/running").json()["cards"]
-    [row] = [row for row in card["rows"] if row["name"] == f"Request {request}"]
-    return [pill["text"] for pill in row["pills"]], row["note"]
-
-
 CANCEL_ON_RECORD = {
     "not yet carried to the gate": (None, "the gate has not been asked yet, and its worker carries the cancel there."),
     "with a gate that gives no answer": (
@@ -475,132 +451,6 @@ CANCEL_ON_RECORD = {
         "the gate could not be asked whether that came in time.",
     ),
 }
-
-
-@pytest.mark.parametrize(("unreadable", "said"), CANCEL_ON_RECORD.values(), ids=CANCEL_ON_RECORD.keys())
-def test_a_working_move_with_a_cancel_on_record_shows_what_the_cancels_decided_for_it(
-    record: Record, unreadable: str | None, said: str
-) -> None:
-    bed = bed_on(record)
-    asked = bed.client.post(MOVE, json=TO_B).json()["id"]
-    notes: list[str] = []
-
-    def cancel_on_record_alone(_container: str) -> None:
-        bed.record.cancel(asked, BY_HAND)
-        bed.proxy.gate.unreadable = unreadable
-        notes.append(row_of(bed, asked)[1])
-        bed.proxy.gate.unreadable = None
-
-    bed.proxy.while_checking = cancel_on_record_alone
-    assert bed.worker.worked_one() is True
-    assert [note.endswith(f"To be cancelled by {BY_HAND}: {said}") for note in notes] == [True]
-
-
-def test_a_cancelled_request_shows_on_its_lanes_card_and_among_the_ended_with_what_was_put_back_and_by_whom(
-    record: Record,
-) -> None:
-    bed = bed_on(record)
-    asked = bed.client.post(MOVE, json=TO_B).json()["id"]
-    while_working: list[tuple[int, list[str], str]] = []
-
-    def cancel_by_the_call(_container: str) -> None:
-        answer = bed.client.post(f"/requests/{asked}/cancel")
-        while_working.append((answer.status_code, *row_of(bed, asked)))
-
-    bed.proxy.while_checking = cancel_by_the_call
-    assert bed.worker.worked_one() is True
-    by = "a call from the address testclient"
-    [(marked, pills_meanwhile, note_meanwhile)] = while_working
-    [ended] = bed.client.get("/requests").json()["ended"]
-    assert (
-        marked,
-        pills_meanwhile,
-        note_meanwhile.endswith(f"To be cancelled by {by}: the cancel won at the gate, and its worker puts the lane back."),
-    ) == (
-        202,
-        ["working"],
-        True,
-    )
-    assert row_of(bed, asked) == (
-        ["cancelled"],
-        f"The move of testing of site to site:b was cancelled by {by}. Done to put the lane back: stop {NEW}; remove {NEW}. "
-        f"Its lines: make {NEW}: done; start {NEW}: done; stop {NEW}, to put the lane back: done; "
-        f"remove {NEW}, to put the lane back: done.",
-    )
-    assert (ended["stands"], ended["answer"]["put_back"], ended["cancel_asked_by"]) == ("cancelled", REMOVED_NEW, by)
-    assert bed.client.get("/running").json()["cancels"][0]["id"] == asked
-
-
-def held_check(bed: Bed) -> tuple[threading.Event, threading.Event]:
-    checking, go_on = threading.Event(), threading.Event()
-
-    def hold_the_check(_container: str) -> None:
-        checking.set()
-        assert go_on.wait(timeout=5)
-
-    bed.proxy.while_checking = hold_the_check
-    return checking, go_on
-
-
-def test_the_cancel_call_answers_how_the_request_stands_at_once_and_how_it_ended_when_it_waits(record: Record) -> None:
-    bed = bed_on(record)
-    checking, go_on = held_check(bed)
-    threads = bed.worker.start()
-    asked = bed.client.post(MOVE, json=TO_B).json()["id"]
-    assert checking.wait(timeout=5)
-    at_once = bed.client.post(f"/requests/{asked}/cancel")
-    go_on.set()
-    with_a_wait = bed.client.post(f"/requests/{asked}/cancel?wait=5")
-    again = bed.client.post(f"/requests/{asked}/cancel")
-    stopped(bed.worker, threads)
-    assert [(each.status_code, each.json()["stands"]) for each in (at_once, with_a_wait, again)] == [
-        (202, "working"),
-        (200, "cancelled"),
-        (200, "cancelled"),
-    ]
-    assert bed.client.post("/requests/999/cancel").status_code == 404
-
-
-def test_a_call_that_waits_for_a_request_that_is_then_cancelled_answers_conflict_and_says_by_whom(record: Record) -> None:
-    bed = bed_on(record)
-    the_first_request = 1
-    bed.proxy.while_checking = cancelling(record, the_first_request)
-    threads = bed.worker.start()
-    waited = bed.client.post(f"{MOVE}?wait=5", json=TO_B)
-    stopped(bed.worker, threads)
-    assert (waited.status_code, waited.headers["location"]) == (409, f"/requests/{the_first_request}")
-    assert f"was cancelled by {BY_HAND}. Done to put the lane back: stop {NEW}; remove {NEW}." in waited.json()["error"]
-
-
-def test_the_cancel_call_says_so_when_it_is_too_late_or_the_request_had_ended(record: Record) -> None:
-    bed = bed_on(record)
-    switched, go_on = threading.Event(), threading.Event()
-
-    def hold_once_switched() -> None:
-        switched.set()
-        assert go_on.wait(timeout=5)
-
-    bed.proxy.while_awaiting = hold_once_switched
-    threads = bed.worker.start()
-    asked = bed.client.post(MOVE, json=TO_B).json()["id"]
-    assert switched.wait(timeout=5)
-    too_late: list[tuple[int, dict[str, Any]]] = []
-
-    def cancel_and_wait() -> None:
-        answer = bed.client.post(f"/requests/{asked}/cancel?wait=5")
-        too_late.append((answer.status_code, answer.json()))
-
-    caller = threading.Thread(target=cancel_and_wait)
-    caller.start()
-    wait_until(lambda: kept_of(record, asked).cancel_asked_by is not None)
-    go_on.set()
-    caller.join(timeout=5)
-    wait_until(lambda: kept_of(record, asked).stands is Stands.DONE)
-    stopped(bed.worker, threads)
-    ended = bed.client.post(f"/requests/{asked}/cancel")
-    assert [too_late[0][0], ended.status_code] == [409, 409]
-    assert "already renamed for this release" in too_late[0][1]["error"]
-    assert f"Request {asked} ended as done" in ended.json()["error"]
 
 
 def test_a_cancel_recorded_while_the_host_is_read_for_the_switch_is_seen_before_the_switch_is_decided(record: Record) -> None:
@@ -646,42 +496,6 @@ def test_a_proxy_that_does_not_load_a_renamed_route_leaves_the_release_working_h
     kept = kept_of(record, request.id)
     assert kept.answer is not None
     assert (kept.stands, kept.answer["outcome"], list(proxy.host.instances)) == (Stands.DONE, "switched", [NEW])
-
-
-class GateThatCannotBeReached(LanesNeverAsked):
-    def abandon(self, product: str, lane: str, generation: str, /) -> NoReturn:
-        raise GateError(f"The gate gave no verdict for the release {generation} of {lane} of {product}: connection refused")
-
-
-def test_a_cancel_that_cannot_reach_the_gate_says_so_and_the_worker_carries_it_there_and_puts_the_lane_back(
-    record: Record,
-) -> None:
-    worker, lanes, proxy = serving_a(record)
-    client = TestClient(create_app(lanes.read_status, record, worker.wake, NO_SECRETS, GateThatCannotBeReached()))
-    asked = client.post(MOVE, json=TO_B).json()["id"]
-    answers: list[tuple[int, str]] = []
-
-    def cancel_while_checking(_container: str) -> None:
-        answer = client.post(f"/requests/{asked}/cancel")
-        answers.append((answer.status_code, answer.json()["error"]))
-
-    proxy.while_checking = cancel_while_checking
-    assert worker.work_next() is True
-    [(status, error)] = answers
-    assert (status, "whether that came in time is not known yet" in error, "Its worker carries the cancel on" in error) == (
-        503,
-        True,
-        True,
-    )
-    assert (
-        kept_of(record, asked).stands,
-        proxy.gate.verdict(WEB_ADDRESS, kept_of(record, asked).generation),
-        list(proxy.host.instances),
-    ) == (
-        Stands.CANCELLED,
-        GateAnswer(Verdict.ABANDONED),
-        ["a"],
-    )
 
 
 def test_ending_maintenance_on_a_lane_already_out_ends_as_it_would_have_over_a_cancel_recorded_just_before(
@@ -778,60 +592,11 @@ def test_a_cancel_on_record_with_a_host_that_cannot_be_read_wins_at_the_gate_and
     assert (kept_of(record, request).stands, list(proxy.host.instances)) == (Stands.CANCELLED, ["a"])
 
 
-def test_a_cancel_that_won_and_whose_candidate_docker_refuses_to_remove_ends_as_failed_saying_it_won_and_what_is_left(
-    record: Record,
-) -> None:
-    worker, lanes, proxy = serving_a(record)
-    client = TestClient(create_app(lanes.read_status, record, worker.wake, NO_SECRETS, lanes))
-    asked = client.post(MOVE, json=TO_B).json()["id"]
-
-    def refuse(container: str, by: Witness = NOBODY) -> NoReturn:
-        raise ContainerHostRefused(f"Stopping and removing {container} on test was refused: 409 Conflict, as {by} was told")
-
-    def cancel_while_checking(_container: str) -> None:
-        proxy.host.retire_instance = refuse
-        client.post(f"/requests/{asked}/cancel")
-
-    proxy.while_checking = cancel_while_checking
-    assert (worker.work_next(), worker.work_next()) == (True, False)
-    kept, again = kept_of(record, asked), client.post(f"/requests/{asked}/cancel")
-    assert kept.error is not None and kept.error.startswith(f"The cancel won, and {NEW} could not be removed")
-    assert (kept.stands, kept.cancel_refused, again.status_code, kept.error in again.json()["error"]) == (
-        Stands.FAILED,
-        None,
-        409,
-        True,
-    )
-    assert (proxy.written, sorted(proxy.host.instances)) == ({WEB_ADDRESS: "a"}, ["a", NEW])
-    assert request_note(kept, {}) == f"{kept.error} Its lines: {'; '.join(lines_of(kept))}."
-
-
 DECIDED_AT_THE_GATE: dict[str, tuple[Callable[[PretendGate, str], object], Stands, list[str]]] = {
     "committed is finished": (lambda gate, generation: gate.switch(WEB_ADDRESS, generation, 1, NEW), Stands.DONE, [NEW]),
     "a cancel that won is put back": (lambda gate, generation: gate.abandon(WEB_ADDRESS, generation), Stands.CANCELLED, ["a"]),
 }
 DECIDED = pytest.mark.parametrize(("decide", "stands", "instances"), DECIDED_AT_THE_GATE.values(), ids=DECIDED_AT_THE_GATE.keys())
-
-
-@DECIDED
-def test_giving_up_a_move_whose_release_the_gate_has_decided_is_refused_and_it_ends_as_the_gate_decided(
-    record: Record, decide: Callable[[PretendGate, str], object], stands: Stands, instances: list[str]
-) -> None:
-    worker, lanes, proxy = serving_a(record)
-    client = TestClient(create_app(lanes.read_status, record, worker.wake, NO_SECRETS, lanes))
-    asked = client.post(MOVE, json=TO_B).json()["id"]
-    record.leave_open(begun(record, asked), "The host could not be read.")
-    proxy.host.place(TO_BUILD_B, NEW, generation=kept_of(record, asked).generation)
-    decide(proxy.gate, kept_of(record, asked).generation)
-    refused = client.post(f"/requests/{asked}/give-up")
-    assert (refused.status_code, "the gate answers" in refused.json()["error"], kept_of(record, asked).stands) == (
-        409,
-        True,
-        Stands.WORKING,
-    )
-    while worker.work_next():
-        pass
-    assert (kept_of(record, asked).stands, list(proxy.host.instances)) == (stands, instances)
 
 
 def test_a_call_to_the_host_that_got_no_answer_before_the_switch_leaves_the_move_working_and_it_is_finished_when_it_does(

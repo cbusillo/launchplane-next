@@ -1,8 +1,8 @@
 import hashlib
+import json
 import shlex
 import time
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -11,14 +11,18 @@ import pytest
 
 from tests.bed import (
     ask,
+    ask_and_wait,
     crash_odoo_service,
     describe_bed_product,
     needs_test_bed,
+    odoo_directory,
+    odoo_shell,
+    on_control,
     on_scratch,
     request_ended,
     wait_for,
 )
-from tests.bed_data import odoo_shell, on_fixture_lane, remove_fixture_lane
+from tests.bed_data import remove_fixture_lane
 from tests.bed_odoo import (
     LEAD,
     LEAD_BYTES,
@@ -26,12 +30,16 @@ from tests.bed_odoo import (
     WRITTEN,
     SignedIn,
     copies_of,
+    publisher_directory,
     read_copy,
     read_lane,
     seed,
+    serve_recorded_git_host,
+    stop_recorded_git_host,
 )
 from tests.odoo_probe import SNAPSHOT_GATE, SNAPSHOT_HELD
 from tests.odoo_product import TK
+from tests.recorded_git_host import REPOSITORY, WORKFLOW
 from tests.test_bed_odoo_executor import armed_for_address, point_reached, reached
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("storage_worker")]
@@ -107,19 +115,29 @@ printf %s changed > "/files/filestore/app/$stored"
 @pytest.fixture(scope="module")
 def lane() -> Iterator[None]:
     dockerfile = Path(__file__).resolve().parents[1] / "deploy/odoo/Dockerfile"
-    build = next(line.split()[1] for line in dockerfile.read_text().splitlines() if line.startswith("FROM "))
+    reference = next(line.split()[1] for line in dockerfile.read_text().splitlines() if line.startswith("FROM "))
+    tagged, digest = reference.split("@")
+    image = tagged.rsplit(":", 1)[0]
+    build = f"{image}@{digest}"
     on_scratch(f"docker image inspect {build} >/dev/null 2>&1 || docker pull -q {build}")
     description = TK.model_dump(mode="json")
-    description["odoo"]["modules"] = ["crm"]
-    description["odoo"]["update"] = ["crm"]
-    description["odoo"]["addons_path"] = ["/odoo/addons", "/odoo/odoo/addons"]
+    description["odoo"].update(image=image, modules=["crm"], update=["crm"], addons_path=["/odoo/addons", "/odoo/odoo/addons"])
     describe_bed_product(PRODUCT, description)
-    prepare = f"""target = LaneBuild(product=name, lane=lane, build={build!r}, published=True)
-print(lanes.move(target, generation, 1, witness).outcome.value)"""
+    folder = shlex.quote(publisher_directory())
+    publication = {"run": 1}
+    move = f"/lanes/{PRODUCT}/{LANE}/move"
     try:
-        assert on_fixture_lane(PRODUCT, LANE, prepare).strip().endswith("check failed")
-        seed(PRODUCT, LANE, ["crm"], build=build)
-        assert on_fixture_lane(PRODUCT, LANE, prepare).strip().endswith("switched")
+        on_control(f"mkdir -p {folder} && cat > {folder}/builds.json", given=json.dumps({publication["run"]: build}))
+        serve_recorded_git_host()
+        try:
+            status, refused = ask_and_wait(move, publication)
+            assert (status, refused["outcome"]) == (422, "check failed"), refused
+            seed(PRODUCT, LANE, ["crm"], build=build)
+            status, moved = ask_and_wait(move, publication)
+            assert (status, moved["outcome"], moved["build"]) == (200, "switched", build), moved
+        finally:
+            stop_recorded_git_host()
+            on_control(f"rm -f {folder}/builds.json")
         SignedIn(PRODUCT, LANE).make_lead()
         yield
     finally:
@@ -128,9 +146,8 @@ print(lanes.move(target, generation, 1, witness).outcome.value)"""
         odoo_shell(f'env["launchplane.product"].search([("name", "=", {PRODUCT!r})]).unlink()\nenv.cr.commit()')
 
 
-def test_a_whole_copy_holds_the_lead_and_its_bytes_in_volumes_of_its_own_and_the_same_instance_serves_and_takes_a_write(
-    lane: None,
-) -> None:
+@pytest.mark.usefixtures("lane")
+def test_a_whole_copy_holds_the_lead_and_its_bytes_in_volumes_of_its_own_and_the_same_instance_serves_and_takes_a_write() -> None:
     serving = read_lane(PRODUCT, LANE)
     status, admitted = ask(COPY, {})
     assert status == 202, admitted
@@ -152,10 +169,11 @@ def test_a_whole_copy_holds_the_lead_and_its_bytes_in_volumes_of_its_own_and_the
     lines = [event["did"] for event in finished["events"]]
     assert not [each for each in lines if each.startswith(("switch ", "remove the login", "make the login"))], lines
     [judged] = [each for each in ask("/running")[1]["lanes"] if each["product"] == PRODUCT]
-    assert (judged["condition"], judged["findings"]) == ("good", [])
+    assert (judged["condition"], judged["findings"]) == ("good", []), judged["findings"]
 
 
-def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original_twice(lane: None) -> None:
+@pytest.mark.usefixtures("lane")
+def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original_twice() -> None:
     serving = read_lane(PRODUCT, LANE)
     with armed_for_address("after-CloneDataSet", WEB_ADDRESS), armed_for_address("after-resume", WEB_ADDRESS):
         key = {"Idempotency-Key": str(uuid4())}
@@ -192,7 +210,8 @@ def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original
     assert clone_identity(source_volume, left["volumes"][0], kept["generation"]) == identities
 
 
-def test_an_unlabelled_writer_on_the_filestore_refuses_the_whole_copy_and_the_original_serves_again(lane: None) -> None:
+@pytest.mark.usefixtures("lane")
+def test_an_unlabelled_writer_on_the_filestore_refuses_the_whole_copy_and_the_original_serves_again() -> None:
     serving = read_lane(PRODUCT, LANE)
     _, files = serving["volumes"].split(",")
     writer = f"{PRODUCT}-writer"
@@ -211,7 +230,8 @@ def test_an_unlabelled_writer_on_the_filestore_refuses_the_whole_copy_and_the_or
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["retry", "cancel"])
-def test_killing_the_worker_inside_the_snapshot_cannot_reopen_the_database_under_the_old_helper(lane: None, cancel: bool) -> None:
+@pytest.mark.usefixtures("lane")
+def test_killing_the_worker_inside_the_snapshot_cannot_reopen_the_database_under_the_old_helper(cancel: bool) -> None:
     databases = f"docker ps -q --filter label=launchplane.product={PRODUCT} --filter label=launchplane.part=database"
     [database] = on_scratch(databases).split()
     helpers = f"docker ps -q --filter label=launchplane.test-snapshot={WEB_ADDRESS}"
@@ -265,7 +285,8 @@ def assert_waiting_for_inventory(number: int) -> None:
     assert point_reached("reread-inventory")
 
 
-def test_losing_the_final_inventory_reply_rechecks_the_existing_clone(lane: None) -> None:
+@pytest.mark.usefixtures("lane")
+def test_losing_the_final_inventory_reply_rechecks_the_existing_clone() -> None:
     with ExitStack() as holds:
         with armed_for_address("after-resume", WEB_ADDRESS):
             status, asked = ask(COPY, {})
@@ -281,50 +302,55 @@ def test_losing_the_final_inventory_reply_rechecks_the_existing_clone(lane: None
     assert (ended["stands"], ended["answer"]["outcome"], ended["answer"]["copied_to"]) == ("done", "copied", clone["data_set"])
 
 
-def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its_database_starts(lane: None) -> None:
+@pytest.mark.usefixtures("lane")
+def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its_database_starts() -> None:
     serving = read_lane(PRODUCT, LANE)
     on_scratch(
         f"docker build -q --network none -t {UPDATE_IMAGE} -", given=f"FROM {serving['build']}\nLABEL launchplane.test=update\n"
     )
-    # This branch admits literal website builds. Supply the resolved Odoo build to the real worker's first turn.
-    first_turn = f"""from odoo.addons.launchplane.store import RequestStore
-from launchplane.record import Gate
-from launchplane.worker import Worker
-store = RequestStore(env.registry, Gate(host))
-worker = Worker(store, lanes, host)
-with store.turn(name, lane) as held:
-    assert held is not None
-    values = {{"product": name, "lane": lane, "work": "moving", "build": {UPDATE_IMAGE!r}, "asked_by": "storage watch"}}
-    row = env["launchplane.request"].create(values)
-    env.cr.commit()
-    asked = store.read(row.id).model_copy(update={{"run": 1}})
-    taken = store.take_up(row.id)
-    witness = worker.witness_of(asked, taken.attempt, held, again=taken.again)
-    worker.ended_or_left_open(asked, taken.attempt, witness, taken.again)
-"""
-    with ThreadPoolExecutor(max_workers=1) as pool, ExitStack() as after_update:
-        with armed_for_address("after-Update", WEB_ADDRESS):
-            with ExitStack() as before_database:
-                with armed_for_address("after-CreateDataSetNetwork", WEB_ADDRESS):
-                    first = pool.submit(on_fixture_lane, PRODUCT, LANE, first_turn)
-                    reached("after-CreateDataSetNetwork")
-                    [asked] = [row for row in ask("/requests")[1]["unfinished"] if row["product"] == PRODUCT]
-                    [clone] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
-                    assert len(clone["networks"]) == 1 and clone["databases"] == [] and clone["storage_ready"]
-                    lose_next_inventory(before_database)
+    digest = on_scratch(f"docker image inspect -f '{{{{.Id}}}}' {UPDATE_IMAGE}").strip()
+    image = UPDATE_IMAGE.partition(":")[0]
+    candidate = f"{image}@{digest}"
+    description = TK.model_dump(mode="json")
+    description["odoo"].update(
+        image=image,
+        repository=REPOSITORY,
+        workflow=WORKFLOW,
+        modules=["crm"],
+        update=["crm"],
+        addons_path=["/odoo/addons", "/odoo/odoo/addons"],
+    )
+    describe_bed_product(PRODUCT, description)
+    folder = shlex.quote(publisher_directory())
+    fixture_run = 1
+    on_control(f"mkdir -p {folder} && cat > {folder}/builds.json", given=json.dumps({fixture_run: candidate}))
+    serve_recorded_git_host()
+    try:
+        with ExitStack() as after_update, armed_for_address("after-Update", WEB_ADDRESS):
+            with ExitStack() as before_database, armed_for_address("after-CreateDataSetNetwork", WEB_ADDRESS):
+                status, asked = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"run": fixture_run})
+                assert status == 202 and asked["build"] == candidate
+                reached("after-CreateDataSetNetwork")
+                [clone] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
+                assert len(clone["networks"]) == 1 and clone["databases"] == [] and clone["storage_ready"]
+                lose_next_inventory(before_database)
+                on_control(f"rm -f {shlex.quote(odoo_directory() + '/holds/after-CreateDataSetNetwork.reached')}")
                 assert_waiting_for_inventory(asked["id"])
                 assert site_status() == BACK_SOON
                 [waiting] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
                 assert (waiting["data_set"], waiting["databases"]) == (clone["data_set"], [])
             wait_for(lambda: point_reached("after-Update"), seconds=180)
             lose_next_inventory(after_update)
-        assert_waiting_for_inventory(asked["id"])
-    first.result()
+            on_control(f"rm -f {shlex.quote(odoo_directory() + '/holds/after-Update.reached')}")
+            assert_waiting_for_inventory(asked["id"])
+    finally:
+        stop_recorded_git_host()
+        on_control(f"rm -f {folder}/builds.json")
     ended = request_ended(asked["id"], seconds=240)
     assert ended["stands"] == "done", ended
     assert (ended["answer"]["outcome"], ended["answer"]["data_set"]) == ("switched", clone["data_set"])
     starts = [event["command"] for event in ended["events"] if event["command"] and event["command"]["verb"] == "start"]
     assert len([cmd for cmd in starts if cmd["container"].endswith("-update")]) == 1
     after = read_lane(PRODUCT, LANE)
-    assert (after["build"], after["lead"], after["attachment"]) == (UPDATE_IMAGE, serving["lead"], serving["attachment"])
+    assert (after["build"], after["lead"], after["attachment"]) == (candidate, serving["lead"], serving["attachment"])
     print(f"Request {asked['id']} reread clone {clone['data_set']} before database creation and switched after one update.")  # noqa: T201

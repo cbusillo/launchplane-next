@@ -12,12 +12,13 @@ from tests.bed import (
     describe_bed_product,
     needs_test_bed,
     odoo_compose,
+    odoo_shell,
     on_control,
     on_scratch,
     read_running,
     request_loop,
 )
-from tests.bed_data import odoo_shell, on_fixture_lane, remove_fixture_lane
+from tests.bed_data import on_fixture_lane, remove_fixture_lane
 from tests.test_bed_data_set import BUILD_A, BUILD_B, build_pretend_product, request
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("storage_worker")]

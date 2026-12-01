@@ -72,15 +72,15 @@ class TestPeople(TransactionCase):
         asked = Asked(product="same-site", lane="testing", build="site:a", work=Work.MOVE)
         raises = cast(TestCase, self).assertRaises
         with patch.object(store, "transaction", return_value=nullcontext(self.env)):
-            first = store.admit(asked, "test user", "old request")
+            first = store.admit(asked, self.env.user["id"], "old request")
             original.unlink()
             products.create(values | {"description": {"health_path": "/second"}})
             with raises(ProductError):
                 store.product_for_move(first.generation)
             with raises(Refused):
-                store.admit(asked, "test user", "old request")
-            later = store.admit(asked, "test user", "new request")
+                store.admit(asked, self.env.user["id"], "old request")
+            later = store.admit(asked, self.env.user["id"], "new request")
             self.assertNotEqual(first.id, later.id)
             self.assertEqual(store.product_for_move(later.generation).health_path, "/second")
-            self.assertEqual(store.admit(asked, "test user", "new request").id, later.id)
+            self.assertEqual(store.admit(asked, self.env.user["id"], "new request").id, later.id)
             self.assertFalse(self.env["launchplane.request"].browse(first.id)["replaced_by_id"])

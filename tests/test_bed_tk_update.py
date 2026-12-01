@@ -26,7 +26,6 @@ from tests.bed import (
     launchplane_held,
     let_go,
     needs_test_bed,
-    on_control,
     on_scratch,
     remove_product_copies,
     request_ended,
@@ -199,10 +198,10 @@ def lane() -> Iterator[None]:
     finally:
         clear_the_lane()
         stop_recorded_git_host()
-        on_control(f"rm -f /var/lib/launchplane/products/{PRODUCT}.json")
 
 
-def test_1_the_original_serves_the_lead_on_its_team_with_its_attachment_s_bytes(lane: None) -> None:
+@pytest.mark.usefixtures("lane")
+def test_1_the_original_serves_the_lead_on_its_team_with_its_attachment_s_bytes() -> None:
     serving, witness = read_lane(PRODUCT, LANE), SignedIn(PRODUCT, LANE).witness()
     kept["serving"] = {name: serving[name] for name in ("instance", "build", "volumes")}
     kept["witness"] = witness
@@ -213,7 +212,8 @@ def test_1_the_original_serves_the_lead_on_its_team_with_its_attachment_s_bytes(
     assert (witness["type"], witness["sha256"], witness["attached_to"]) == ("lead", SHA256, f"crm.lead,{witness['lead']}")
 
 
-def test_2_and_3_an_update_that_fails_on_the_copy_leaves_no_switch_and_the_original_serves_and_takes_a_write(lane: None) -> None:
+@pytest.mark.usefixtures("lane")
+def test_2_and_3_an_update_that_fails_on_the_copy_leaves_no_switch_and_the_original_serves_and_takes_a_write() -> None:
     with launchplane_held():
         hold("before.host.create_data_set_network")
         status, asked = ask(MOVE, NEXT)
@@ -261,7 +261,8 @@ def test_2_and_3_an_update_that_fails_on_the_copy_leaves_no_switch_and_the_origi
     assert (restored["reads"], restored["web_address"], restored["request"]) == (["good"], ["answering"], ["failed"])
 
 
-def test_4_a_check_that_fails_on_the_updated_copy_leaves_no_switch_and_the_original_keeps_its_lead_and_writes(lane: None) -> None:
+@pytest.mark.usefixtures("lane")
+def test_4_a_check_that_fails_on_the_updated_copy_leaves_no_switch_and_the_original_keeps_its_lead_and_writes() -> None:
     with launchplane_held():
         hold("before.proxy.check_instance")
         status, asked = ask(MOVE, NEXT)
@@ -301,7 +302,8 @@ def update_runs_in(product: str) -> bool:
     return "found" in on_scratch(f"for each in $({ran}); do docker top $each | grep -q -- --update && echo found; done; true")
 
 
-def test_5_a_kill_during_the_update_gives_that_copy_up_and_the_original_serves_every_write(lane: None) -> None:
+@pytest.mark.usefixtures("lane")
+def test_5_a_kill_during_the_update_gives_that_copy_up_and_the_original_serves_every_write() -> None:
     status, asked = ask(MOVE, NEXT)
     assert status == 202, asked
     wait_for(lambda: update_runs_in(PRODUCT), seconds=120)
@@ -326,7 +328,8 @@ def size_of(volume: str) -> str:
     return on_scratch(f"docker run --rm --network none --volume {volume}:/copy:ro busybox:1.37 sh -c '{count}'").strip()
 
 
-def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everything_written(lane: None) -> None:
+@pytest.mark.usefixtures("lane")
+def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everything_written() -> None:
     due = SignedIn(PRODUCT, LANE).due_job(make_due=True)
     old_database, old_files = kept["serving"]["volumes"].split(",")
     # noinspection SqlResolve
@@ -336,9 +339,7 @@ def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everyth
     files = size_of(old_files)
     old_copies = sorted(each["data_set"] for each in copies_of(PRODUCT, LANE))
     key = {"Idempotency-Key": f"watch-update-after-{ask('/requests')[1]['ended'][0]['id']}"}
-    behind_back_soon, (status, moved) = back_soon_seconds(
-        "/web/login", lambda: ask(f"{MOVE}?wait=290", NEXT, timeout=300, headers=key)
-    )
+    behind_back_soon, (status, moved) = back_soon_seconds("/web/login", lambda: ask_and_wait(MOVE, NEXT, timeout=300, headers=key))
     assert (status, moved["outcome"]) == (200, "switched"), moved
     [ended] = [each for each in ask("/requests")[1]["ended"] if each["product"] == PRODUCT][:1]
     ended = ask(f"/requests/{ended['id']}")[1]
@@ -463,6 +464,7 @@ def bootstrap(lane: str, run: int, build: str) -> dict[str, Any]:
 
 
 # The watch's lane made again from the fixture's old build, with both of its builds on the scratch host.
+# noinspection PyUnusedParameter
 @pytest.fixture(scope="module")
 def builds(lane: None) -> Iterator[dict[int, str]]:
     clear_the_lane()
@@ -475,6 +477,7 @@ def builds(lane: None) -> Iterator[dict[int, str]]:
     finally:
         retire_with_its_data(PRODUCT, FRESH)
         clear_the_lane()
+        stop_recorded_git_host()
         remove_builds()
 
 
@@ -496,12 +499,11 @@ def read_fixture_lane() -> dict[str, str]:
     }
 
 
-def test_8_an_update_that_fails_starts_no_web_process_of_the_new_build_and_the_old_build_serves_and_takes_a_write(
-    builds: dict[int, str],
-) -> None:
+@pytest.mark.usefixtures("builds")
+def test_8_an_update_that_fails_starts_no_web_process_of_the_new_build_and_the_old_build_serves_and_takes_a_write() -> None:
     original = read_fixture_lane()
     in_database(serving_data_set(), REFUSE_THE_FIELD)
-    behind_back_soon, (status, ended) = back_soon_seconds("/", lambda: ask(f"{MOVE}?wait=290", {"run": NEW_RUN}, timeout=300))
+    behind_back_soon, (status, ended) = back_soon_seconds("/", lambda: ask_and_wait(MOVE, {"run": NEW_RUN}, timeout=300))
     in_database(serving_data_set(), ALLOW_THE_FIELD)
     [ended] = [each for each in ask("/requests")[1]["ended"] if each["product"] == PRODUCT][:1]
     ended = failed_with_no_switch(ended["id"], "not updated")

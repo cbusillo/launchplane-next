@@ -1,48 +1,51 @@
+import json
 import os
-import time
+import shlex
 from collections.abc import Iterator
 from typing import Any
+from uuid import uuid4
 
 import pytest
 import requests
 
 from tests.bed import (
-    FORGET_STARTS,
     LAUNCHPLANE_URL,
-    START_AGAIN,
     TEST_WEBSITE,
     ask,
-    launchplane_answers,
+    hold,
+    launchplane_held,
+    let_go,
     move_lane,
     needs_test_bed,
     odoo_compose,
+    odoo_directory,
+    odoo_pid,
+    odoo_shell,
     on_control,
+    register_bed_website,
     request_ended,
-    retire,
     server_answering,
     wait_for,
+    wait_until_stopped_at,
 )
 from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
-ODOO_BED = bool(os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"))
-PRODUCT, LANE = (TEST_WEBSITE, "website") if ODOO_BED else ("test-bed-site", "requests")
+PRODUCT, LANE = TEST_WEBSITE, "website"
 BUILD_A = WEBSITE_A
 BUILD_B = WEBSITE_B
 
 
 @pytest.fixture
 def lane_on_a() -> Iterator[None]:
-    original = builds_of_the_lane() if ODOO_BED else []
+    register_bed_website(PRODUCT)
+    original = builds_of_the_lane()
     assert move_lane(PRODUCT, LANE, BUILD_A)[0] == 200
     try:
         yield
     finally:
-        if ODOO_BED:
-            assert move_lane(PRODUCT, LANE, original[0] if original else BUILD_A)[0] == 200
-        else:
-            assert retire(PRODUCT, LANE)[0] == 200
+        assert move_lane(PRODUCT, LANE, original[0] if original else BUILD_A)[0] == 200
 
 
 def builds_of_the_lane() -> list[str]:
@@ -55,38 +58,68 @@ def the_record_answers() -> bool:
 
 @pytest.mark.usefixtures("lane_on_a")
 def test_database_outage_refuses_a_move_and_preserves_the_serving_build() -> None:
-    # Debian's unit for PostgreSQL only groups the clusters, and stopping it returns before they have stopped.
     address = f"{LANE}.{PRODUCT}.test"
-    serving = server_answering(address) if ODOO_BED else None
-    on_control(f"{odoo_compose()} stop db" if ODOO_BED else "systemctl stop 'postgresql@*.service'")
+    serving = server_answering(address)
+    path, body = f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_B}
+    replay = {"Idempotency-Key": str(uuid4())}
+    on_control(f"{odoo_compose()} stop db")
     try:
-        refused: tuple[int, dict[str, Any]] = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_B})
-        if ODOO_BED:
-            for path in ("/running", "/requests"):
-                anonymous = requests.get(f"{LAUNCHPLANE_URL}{path}", timeout=15, allow_redirects=False)
-                assert anonymous.status_code == 503 and set(anonymous.json()) == {"error"}
-                status, answer = ask(path)
-                assert status == 503 and set(answer) == {"error"}
-            assert server_answering(address) == serving
-        else:
-            status, running = ask("/running")
-            assert status == 200 and "could not be reached" in running["record_error"]
+        refused: tuple[int, dict[str, Any]] = ask(path, body, headers=replay)
+        for collection in ("/running", "/requests"):
+            anonymous = requests.get(f"{LAUNCHPLANE_URL}{collection}", timeout=15, allow_redirects=False)
+            assert anonymous.status_code == 503 and set(anonymous.json()) == {"error"}
+            status, answer = ask(collection)
+            assert status == 503 and set(answer) == {"error"}
+        assert server_answering(address) == serving
     finally:
-        on_control(f"{odoo_compose()} start --wait db" if ODOO_BED else "systemctl start postgresql")
+        on_control(f"{odoo_compose()} start --wait db")
     wait_for(the_record_answers, seconds=30)
     assert (refused[0], "could not be reached" in refused[1]["error"]) == (503, True), refused
 
     def restored_inventory() -> bool:
-        result, body = ask("/running")
+        result, inventory = ask("/running")
         if result == 503:
             return False
-        assert result == 200, body
-        assert [each["build"] for each in body["instances"] if (each["product"], each["lane"]) == (PRODUCT, LANE)] == [BUILD_A]
+        assert result == 200, inventory
+        assert [each["build"] for each in inventory["instances"] if (each["product"], each["lane"]) == (PRODUCT, LANE)] == [BUILD_A]
         return True
 
     wait_for(restored_inventory, seconds=30)
-    moved = move_lane(PRODUCT, LANE, BUILD_B)
-    assert (moved[0], moved[1]["outcome"]) == (200, "switched"), moved
+    admission: dict[str, Any] = {}
+
+    def move_is_admitted() -> bool:
+        nonlocal admission
+        response_status, admission = ask(path, body, headers=replay)
+        if response_status == 503:
+            return False
+        assert response_status == 202, admission
+        return True
+
+    wait_for(move_is_admitted, seconds=30)
+    number = admission["id"]
+    moved = request_ended(number)
+    assert (moved["stands"], moved["answer"]["outcome"]) == ("done", "switched"), moved
+    wait_for(move_is_admitted, seconds=30)
+    assert admission["id"] == number
+
+
+@pytest.mark.usefixtures("lane_on_a")
+def test_a_frozen_control_database_never_returns_a_successful_inventory_or_queue() -> None:
+    compose = odoo_compose()
+    address = f"{LANE}.{PRODUCT}.test"
+    original = server_answering(address)
+    on_control(f"{compose} pause db")
+    try:
+        for path in ("/running", "/requests"):
+            try:
+                status, answer = ask(path, timeout=3)
+            except TimeoutError:
+                continue
+            assert status == 503 and set(answer) == {"error"}
+        assert server_answering(address) == original
+    finally:
+        on_control(f"{compose} unpause db")
+    wait_for(the_record_answers, seconds=30)
 
 
 @pytest.mark.usefixtures("lane_on_a")
@@ -103,26 +136,128 @@ def test_the_same_key_asked_twice_moves_the_lane_once_and_answers_with_the_one_r
     assert (other[0], builds_of_the_lane()) == (409, [BUILD_B]), other
 
 
-def how_systemd_has_launchplane() -> str:
-    return on_control("systemctl show launchplane --property=ActiveState --value").strip()
-
-
-@pytest.mark.skipif(ODOO_BED, reason="Odoo web and executor recovery run independently in the Odoo interruption matrix")
-def test_a_launchplane_that_keeps_dying_is_left_failed_by_systemd_at_its_limit_and_the_documented_command_starts_it_again() -> None:
-    def is_left_failed() -> bool:
-        return how_systemd_has_launchplane() == "failed"
-
-    limit = int(on_control("systemctl show launchplane --property=StartLimitBurst --value"))
-    on_control(FORGET_STARTS)
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
+def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_can_restart_it() -> None:
+    compose = odoo_compose()
+    register_bed_website(PRODUCT)
+    on_control(f"{compose} stop worker && docker compose start worker")
+    worker = on_control(f"{compose} ps -q worker").strip()
+    assert worker
+    marker = f"{odoo_directory()}/holds/crash-worker"
+    web = odoo_pid("odoo")
     try:
-        for _ in range(limit):
-            on_control("systemctl kill --signal=KILL launchplane")
-            wait_for(launchplane_answers, seconds=30)
-        on_control("systemctl kill --signal=KILL launchplane")
-        wait_for(is_left_failed, seconds=30)
-        time.sleep(3)
-        left_failed = (how_systemd_has_launchplane(), launchplane_answers())
+        on_control(f"touch {marker}")
+        pid = odoo_pid("worker")
+        assert pid > 1 and web > 1
+        on_control(f"kill -KILL {pid:d}")
+
+        def exhausted() -> bool:
+            state = on_control(f"docker inspect -f '{{{{.State.Status}}}} {{{{.RestartCount}}}}' {worker}").strip()
+            return state == "exited 10"
+
+        wait_for(exhausted, seconds=180)
+        status, admitted = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_A})
+        assert status == 202, admitted
+        row = ask(f"/requests/{admitted['id']}")[1]
+        assert row["stands"] == "waiting" and row["next_actor"] == "Control administrator"
+        assert row["wait_reason"] and row["expected_by"]
+        assert odoo_pid("odoo") == web
     finally:
-        on_control(START_AGAIN)
-    wait_for(launchplane_answers, seconds=30)
-    assert (limit, left_failed) == (10, ("failed", False))
+        on_control(f"rm -f {marker} && {compose} start worker")
+    assert request_ended(admitted["id"])["stands"] == "done"
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
+@pytest.mark.usefixtures("lane_on_a")
+def test_give_up_fences_a_quiescent_move_but_leaves_a_lane_with_a_candidate_to_its_worker() -> None:
+    path = f"/lanes/{PRODUCT}/{LANE}/move"
+    address = f"{LANE}.{PRODUCT}.test"
+    with launchplane_held():
+        hold("fail.host.read_for_move")
+        status, kept = ask(path, {"build": BUILD_B})
+        assert status == 202, kept
+        location = f"/requests/{kept['id']}"
+
+        def waiting() -> bool:
+            return bool(ask(location)[1].get("retry_at"))
+
+        wait_for(waiting, seconds=30)
+        before = server_answering(address)
+        status, ended = ask(f"{location}/give-up", {})
+        assert (status, ended["stands"]) == (200, "failed"), ended
+        assert server_answering(address) == before
+        let_go()
+
+        hold("before.proxy.check_instance")
+        status, kept = ask(path, {"build": BUILD_B})
+        assert status == 202
+        location = f"/requests/{kept['id']}"
+        wait_until_stopped_at("before.proxy.check_instance")
+        assert ask(f"{location}/give-up", {})[0] == 503
+        assert server_answering(address) == before
+        let_go()
+        ended = request_ended(kept["id"])
+        assert ended["stands"] == "done" and ended["release_verdict"] == "committed"
+        assert ask(f"{location}/give-up", {})[0] == 409
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_UPGRADE_IMAGE"), reason="requires a staged image and a pre-upgrade throwaway bed")
+def test_the_offline_upgrade_retires_the_prototype_and_preserves_existing_request_and_ticket() -> None:
+    candidate = os.environ["LAUNCHPLANE_UPGRADE_IMAGE"]
+    assert on_control("systemctl is-active launchplane").strip() == "active"
+    register_bed_website(PRODUCT)
+    created = json.loads(
+        odoo_shell(f"""import json
+product = env["launchplane.product"].search([("name", "=", {PRODUCT!r})])
+row = env["launchplane.request"].create({{"product": product.name, "product_id": product.id, "lane": "testing",
+                                        "work": "moving", "build": "before", "asked_by": "old operator", "stands": "done"}})
+ticket = env["helpdesk.ticket"].create({{"name": "Offline upgrade watch", "description": "Invented report",
+    "team_id": product.team_id.id, "partner_id": product.client_id.id, "launchplane_request_id": row.id}})
+attachment = env["ir.attachment"].create({{"name": "Upgrade witness.txt", "raw": b"offline pair witness",
+                                          "res_model": "helpdesk.ticket", "res_id": ticket.id}})
+env.cr.commit()
+print(json.dumps([row.id, ticket.id, attachment.id, attachment.store_fname]))
+""")
+    )
+    request, ticket, attachment, stored = created
+    assert stored
+    location = f"/requests/{request}"
+    status, before = ask(location)
+    assert status == 200
+    deploy = shlex.quote(odoo_directory())
+    command = shlex.join(["./upgrade-offline", candidate])
+    upgrade = on_control(f"cd {deploy} && {command}")
+    prefix = "Paired database and filestore backup: "
+    archive = next(line.removeprefix(prefix) for line in upgrade.splitlines() if line.startswith(prefix))
+    member = f"filestore/{stored}"
+    check_archive = f"""from zipfile import ZipFile
+with ZipFile({archive!r}) as paired:
+    assert paired.read({member!r}) == b"offline pair witness"
+    assert paired.getinfo("dump.sql").file_size
+"""
+    on_control("python3 -", given=check_archive)
+    wait_for(the_record_answers, seconds=90)
+    assert on_control("test ! -e /etc/systemd/system/launchplane.service && test ! -e /opt/launchplane/.venv/bin/launchplane") == ""
+    assert not on_control("ss -H -lnt 'sport = :8700'").strip()
+    status, after = ask(location)
+    assert status == 200 and after["lane_id"]
+    assert {key: after[key] for key in ("id", "generation", "asked_by", "stands", "build")} == {
+        key: before[key] for key in ("id", "generation", "asked_by", "stands", "build")
+    }
+    evidence = odoo_shell(f"""ticket = env["helpdesk.ticket"].browse({ticket:d})
+assert ticket.launchplane_request_id.id == {request:d}
+assert ticket.launchplane_request_id.lane_id.name == "testing"
+assert bytes(env["ir.attachment"].browse({attachment:d}).raw) == b"offline pair witness"
+print("retained")
+""")
+    assert "retained" in evidence.splitlines()
+    enrolled = on_control("systemctl is-active launchplane-control-host || true").strip() == "active"
+    if enrolled:
+        active = on_control(f"cd {deploy} && PYTHONPATH=../../src python3 self/host.py --active").strip()
+        roles = shlex.join([active, active.replace("lp-web-", "lp-worker-", 1)])
+        identity = on_control(f"docker inspect --format '{{{{.Image}}}} {{{{.State.Running}}}}' {roles}").splitlines()
+    else:
+        identity = on_control(
+            f"{odoo_compose()} ps -q odoo worker | xargs -r docker inspect --format '{{{{.Image}}}} {{{{.State.Running}}}}'"
+        ).splitlines()
+    assert identity == [f"{candidate} true"] * 2

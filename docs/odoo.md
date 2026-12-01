@@ -208,7 +208,7 @@ The check now begins when the candidate does, so it waits for Odoo to start, whi
 
 | | |
 | --- | --- |
-| A release of [the watch's fixture](the-move.md#the-update-watch) whose update fails, from the first back soon answer at `/` to the original answering there again | 28.5 s, 31.4 s and 27.3 s on `5caec07`, at load average 8 to 12. 21.3 s on `d0c7dd2`, at 6 to 7 |
+| A release of [the watch's fixture](the-move.md#on-the-test-bed) whose update fails, from the first back soon answer at `/` to the original answering there again | 28.5 s, 31.4 s and 27.3 s on `5caec07`, at load average 8 to 12. 21.3 s on `d0c7dd2`, at 6 to 7 |
 | `tests/test_bed_tk_update.py`, 9 tests | 10 min 33 s and 10 min 32 s at the higher load, 8 min 13 s at the lower |
 
 The fixture's release was also asked of `f891a17`, held with the candidate started and the update not yet sent. The candidate's bootstrap ended with `psycopg2.errors.UndefinedColumn: column website.lp_greeting does not exist`, Docker started the container again, and the update, run in a container that then stopped under it, ended with code 137: the request ended `failed`, `not updated`, with the original serving. Left alone, the same release switched there, because the update happened to add the column before the bootstrap read it.

@@ -5,11 +5,12 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import Any, Literal
+from urllib.parse import quote
 from uuid import uuid4
 
 import pytest
@@ -20,6 +21,10 @@ from tests.bed import (
     LAUNCHPLANE_URL,
     SCRATCH_ADDRESS,
     crash_odoo_service,
+    describe_bed_product,
+    hold,
+    launchplane_held,
+    let_go,
     odoo_compose,
     odoo_directory,
     odoo_pid,
@@ -29,7 +34,10 @@ from tests.bed import (
     request_loop,
     server_answering,
     wait_for,
+    wait_until_stopped_at,
 )
+from tests.bed_odoo import publisher_directory, serve_recorded_git_host, stop_recorded_git_host
+from tests.recorded_git_host import REPOSITORY, WORKFLOW
 from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 pytestmark = [
@@ -47,7 +55,7 @@ def web(lane: str) -> str:
     return f"{lane}.{PRODUCT}.test"
 
 
-def call(path: str, body: dict[str, str] | None = None, key: str | None = None) -> requests.Response:
+def call(path: str, body: Mapping[str, str | int] | None = None, key: str | None = None) -> requests.Response:
     headers = {"Authorization": f"Bearer {os.environ['LAUNCHPLANE_TEST_BEARER']}"}
     if key is not None:
         headers["Idempotency-Key"] = key
@@ -286,19 +294,19 @@ def test_cancel_before_switch_or_after_its_reply_agrees_with_the_host_rename(poi
     committed = point == "after-switch-reply"
     with route_monitor() as monitor, request_loop(partial(server_answering, web(LEFT))) as visitors:
         with armed(point, LEFT):
-            path = location(call(f"/lanes/{PRODUCT}/{LEFT}/move?wait=20", {"build": build}))
+            path = location(call(f"/lanes/{PRODUCT}/{LEFT}/move", {"build": build}))
             reached(point)
             assert renames(monitor, LEFT) == int(committed)
             if not committed:
                 web_container = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
                 wave = 2 * int(on_control(f"docker exec {web_container} nproc")) + 2
                 with ThreadPoolExecutor(max_workers=wave) as callers:
-                    replays = [callers.submit(call, f"/lanes/{PRODUCT}/{LEFT}/move?wait=20", {"build": build}) for _ in range(wave)]
+                    replays = [callers.submit(call, f"/lanes/{PRODUCT}/{LEFT}/move", {"build": build}) for _ in range(wave)]
                     assert all(location(reply.result(timeout=10)) == path for reply in replays)
                 assert call(path).json()["stands"] == "working"
                 sys.stdout.write(f"{wave} callers received the location while the switch was held.\n")
             began = time.monotonic()
-            reply = call(f"{path}/cancel?wait=20", {})
+            reply = call(f"{path}/cancel", {})
             took = time.monotonic() - began
             assert reply.status_code == (409 if committed else 202), reply.text
             assert took < 10, took
@@ -355,9 +363,9 @@ def test_a_switch_already_on_scratch_cannot_change_a_later_release_after_its_loc
     original, candidate = (A, B) if old == SERVERS[A] else (B, A)
     proxy = "docker exec launchplane-proxy"
     second = f"executor-recovery-{uuid4().hex[:10]}"
-    hold, arrived, returned = DELAY, ARRIVED, RETURNED
+    delayed, arrived, returned = DELAY, ARRIVED, RETURNED
     on_scratch(f"{proxy} rm -f {arrived} {returned}")
-    on_scratch(f"{proxy} touch {hold}")
+    on_scratch(f"{proxy} touch {delayed}")
     with route_monitor() as monitor, request_loop(partial(server_answering, web(LEFT))) as visitors:
         try:
             with armed("delay-switch", LEFT):
@@ -379,15 +387,69 @@ def test_a_switch_already_on_scratch_cannot_change_a_later_release_after_its_loc
                 assert recovered["release_verdict"] == "committed" and len(recovered["attempts"]) > 1, recovered
                 assert terminal(location(move(LEFT, original)))["release_verdict"] == "committed"
                 before = renames(monitor, LEFT)
-                on_scratch(f"{proxy} rm -f {hold}")
+                on_scratch(f"{proxy} rm -f {delayed}")
                 wait_for(lambda: on_scratch(f"{proxy} test -f {returned} && echo done || true").strip() == "done", seconds=15)
                 after = renames(monitor, LEFT)
                 assert (before, after, server_answering(web(LEFT))) == (2, 2, old)
         finally:
-            on_scratch(f"{proxy} rm -f {hold} {arrived} {returned}")
+            on_scratch(f"{proxy} rm -f {delayed} {arrived} {returned}")
             on_control(f"docker rm -f {second} >/dev/null 2>&1 || true")
     assert not visitors.failures
     assert visitors.answers_in_order() == [old, SERVERS[candidate], old]
     sys.stdout.write(
         f"Terminated the lock session. Late switch returned after two releases. {after} renames, {len(visitors.answers)} visits.\n"
     )
+
+
+def test_interrupted_preview_creation_uses_the_provider_candidate_and_unblocks_the_newer_run() -> None:
+    product = f"preview-proof-{uuid4().hex[:8]}"
+    lane = "preview-37"
+    address = f"{lane}.{product}.test"
+    image = product
+    path = f"/lanes/{product}/{lane}/move"
+    builds = {}
+    for run, tagged in enumerate((A, B), 1):
+        digest = on_scratch(f"docker image inspect -f '{{{{.Id}}}}' {tagged}").strip()
+        on_scratch(f"docker tag {tagged} {image}:{run}")
+        builds[run] = f"{image}@{digest}"
+    describe_bed_product(product, {"publisher": {"repository": REPOSITORY, "workflow": WORKFLOW, "image": image}})
+    folder = shlex.quote(publisher_directory())
+    on_control(f"mkdir -p {folder} && cat > {folder}/builds.json", given=json.dumps(builds))
+    serve_recorded_git_host()
+    try:
+        with launchplane_held():
+            hold(f"after.host.create?only={quote(product)}")
+            first = call(path, {"run": 1})
+            first_path = location(first)
+            generation = first.json()["generation"]
+            wait_until_stopped_at("after.host.create")
+            container = on_scratch(
+                f"docker ps -a --format '{{{{.Names}}}}' --filter label=launchplane.generation={generation}"
+            ).strip()
+            assert container and not call(first_path).json()["answer"]
+            hold(f"fail.host.read?only={lane}")
+            crash_odoo_service("worker")
+            let_go("after.host.create")
+            wait_for(lambda: bool(call(first_path).json()["retry_at"]), seconds=30)
+            waiting = call(first_path).json()
+            assert "host.read" in waiting["wait_reason"] and waiting["next_actor"] == "Lane worker"
+            assert waiting["expected_by"] and not waiting["answer"]
+            newer = location(call(path, {"run": 2}))
+            assert call(newer).json()["blocked_by_id"] == first.json()["id"]
+            peer = B if server_answering(web(RIGHT)) == SERVERS[A] else A
+            assert terminal(location(move(RIGHT, peer)))["stands"] == "done"
+            assert call(first_path).json()["expected_by"] == waiting["expected_by"]
+            assert call(newer).json()["attempts"] == []
+            let_go("fail.host.read")
+
+            finished = terminal(first_path)
+            assert finished["stands"] == "done"
+            first_container = finished["answer"]["container_receiving_visitors"]
+            assert first_container == container
+            assert sum(event["did"] == f"make {first_container}" for event in finished["events"]) == 1
+            result = terminal(newer)
+            assert result["stands"] == "done" and result["answer"]["build"] == builds[2]
+            assert server_answering(address) == SERVERS[B]
+    finally:
+        stop_recorded_git_host()
+        on_control(f"rm -f {folder}/builds.json")

@@ -8,9 +8,9 @@ import pytest
 from launchplane.act import Lanes
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import DataSetUse, LaneBuild, OnHost, PageFailure, PageState
-from launchplane.judge import Condition, Work
-from launchplane.page import INTERRUPTED, RECORD_UNREAD, cards
-from launchplane.record import ENDED, Asked, Interrupted, Kept, PostgresRecord, Record, RecordError, Stands
+from launchplane.judge import Work
+from launchplane.page import INTERRUPTED, cards
+from launchplane.record import ENDED, Asked, Interrupted, Kept, Record, RecordError, Stands
 from launchplane.secret_boundary import SECRET_REMOVED
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import MOST_LANES_AT_ONCE, Worker
@@ -49,10 +49,6 @@ def kept_of(record: Record, request: int) -> Kept:
 def delete_every_event(record: Record, request: int) -> None:
     if isinstance(record, PretendRecord):
         record.change(request, events=[])
-    if isinstance(record, PostgresRecord):
-        with record.session("deleting every event") as session:
-            # noinspection SqlResolve,SqlWithoutWhere
-            session.execute("delete from event")
 
 
 def other_lane(proxy: PretendProxy, lane: str) -> Asked:
@@ -279,18 +275,6 @@ def test_a_request_for_a_lane_with_nothing_on_the_host_still_shows_on_the_page(r
     assert titles == {"site · testing": [], "shop · testing": ["moving to shop:a"]}
 
 
-def test_with_the_record_unreachable_the_host_is_still_shown_and_the_page_says_the_record_cannot_be_read() -> None:
-    record = PretendRecord(reachable=False)
-    worker, lanes, proxy = serving_a(record)
-    status = lanes.read_status()
-    assert status.record_error is not None and "could not be reached" in status.record_error
-    assert ([card.title for card in cards(status)], status.lanes[0].condition) == (
-        [RECORD_UNREAD, "site · testing"],
-        Condition.UNREAD,
-    )
-    assert (worker.worked_one(), proxy.host.actions) == (False, [])
-
-
 def test_losing_the_record_for_one_write_stops_the_work_and_it_is_taken_up_again_as_interrupted_not_failed() -> None:
     record = PretendRecord()
     worker, _, proxy = serving_a(record)
@@ -380,25 +364,28 @@ def test_requests_for_different_lanes_are_worked_at_the_same_time(record: Record
     assert [kept_of(record, each.id).stands for each in asked] == [Stands.DONE, Stands.DONE]
 
 
-def test_no_more_lanes_are_worked_at_once_than_the_fixed_number(record: Record) -> None:
+def test_slow_work_for_one_product_leaves_capacity_for_another(record: Record) -> None:
     worker, _, proxy = serving_a(record)
     checking: list[str] = []
     go_on = threading.Event()
 
     def hold_the_check(container: str) -> None:
-        checking.append(container)
-        assert go_on.wait(timeout=5)
+        if proxy.host.instances[container].product == "site":
+            checking.append(container)
+            assert go_on.wait(timeout=10)
 
     proxy.while_checking = hold_the_check
-    asked = [record.write(other_lane(proxy, f"lane-{number}"), CALLER, None) for number in range(MOST_LANES_AT_ONCE + 2)]
+    slow = [record.write(other_lane(proxy, f"lane-{number}"), CALLER, None) for number in range(MOST_LANES_AT_ONCE + 2)]
     threads = worker.start()
-    wait_until(lambda: len(checking) == MOST_LANES_AT_ONCE)
-    time.sleep(0.3)
-    held_at_once = len(checking)
-    go_on.set()
-    wait_until(lambda: all(kept_of(record, each.id).stands in ENDED for each in asked))
-    stopped(worker, threads)
-    assert (held_at_once, {kept_of(record, each.id).stands for each in asked}) == (MOST_LANES_AT_ONCE, {Stands.DONE})
+    try:
+        wait_until(lambda: len(checking) == MOST_LANES_AT_ONCE - 1)
+        fresh = record.write(Asked(product="another", lane="testing", work=Work.MOVE, build="site:b"), CALLER, None)
+        wait_until(lambda: kept_of(record, fresh.id).stands == Stands.DONE)
+        assert len(checking) == MOST_LANES_AT_ONCE - 1
+    finally:
+        go_on.set()
+        stopped(worker, threads)
+    assert all(kept_of(record, entry.id).stands != Stands.FAILED for entry in slow)
 
 
 def test_two_workers_that_want_one_lane_work_it_one_at_a_time_and_take_each_of_its_requests_up_once(record: Record) -> None:

@@ -1,4 +1,3 @@
-import os
 import shlex
 import socket
 import subprocess
@@ -14,7 +13,7 @@ from tests.bed import (
     SCRATCH_ADDRESS,
     ask,
     needs_test_bed,
-    on_control,
+    odoo_pid,
     on_scratch,
     read_running,
     remove_product_copies,
@@ -46,14 +45,12 @@ def clean_scratch() -> Iterator[None]:
 
 @contextmanager
 def control_cut_off_from_scratch() -> Generator[None]:
-    namespace = ""
-    if container := os.environ.get("LAUNCHPLANE_CONTROL_CONTAINER"):
-        pid = int(on_control(f"docker inspect --format '{{{{.State.Pid}}}}' {shlex.quote(container)}"))
-        namespace = f"nsenter -t {pid} -n "
+    pid = odoo_pid("odoo")
+    assert pid > 1
     address = socket.gethostbyname(SCRATCH_ADDRESS)
     table = "launchplane_outage_watch"
     # The kernel removes an owner table when nft closes its socket, including on EOF from a killed watch.
-    command = [*CONTROL_SHELL, f"exec {namespace}timeout 30 stdbuf -oL nft -i -e"]
+    command = [*CONTROL_SHELL, f"exec nsenter -t {pid} -n timeout 30 stdbuf -oL nft -i -e"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:  # noqa: S603
         assert owner.stdin is not None and owner.stdout is not None
         owner.stdin.write(

@@ -1,0 +1,76 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT
+candidate=${1:?Supply the candidate image ID}
+[[ $candidate =~ ^sha256:[0-9a-f]{64}$ ]]
+test "$(docker image inspect --format '{{.Id}}' "$candidate")" = "$candidate"
+umask 077
+mkdir -p offline-backups
+exec 9>offline-backups/upgrade.lock
+flock -n 9 || { echo "Another control upgrade is running." >&2; exit 1; }
+enrolled=false
+if [[ -d self-state/gate/routes ]]; then
+    web=$(PYTHONPATH=../../src python3 self/host.py --active)
+    enrolled=true
+else
+    web=$(docker compose ps -aq odoo)
+fi
+test -n "$web"
+source_image=$(docker inspect --format '{{.Image}}' "$web")
+for role in odoo worker; do
+    effective=$(LAUNCHPLANE_ODOO_IMAGE="$candidate" docker compose config --format json |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$role")
+    test "$effective" = "$candidate" || { echo "Compose does not select the candidate image for $role." >&2; exit 1; }
+done
+work=$(mktemp -d "$PWD/offline-backups/upgrade-XXXXXXXX")
+printf '%s\n' "$source_image" > "$work/source-image"
+printf '%s\n' "$candidate" > "$work/candidate-image"
+if "$enrolled"; then
+    test "$(docker image inspect --format '{{.Id}}' "launchplane-approved:${candidate#sha256:}")" = "$candidate"
+    systemctl stop launchplane-control-host
+    mapfile -t slots < <(docker ps -aq --filter label=launchplane.control.role)
+    if (( ${#slots[@]} )); then
+        docker update --restart no "${slots[@]}"
+        docker stop "${slots[@]}"
+    fi
+fi
+docker compose stop odoo worker
+docker compose up -d --wait db
+./retire-prototype
+run_image() {
+    local image=$1
+    shift
+    LAUNCHPLANE_ODOO_IMAGE="$image" docker compose run --rm --pull never --no-deps -T odoo "$@"
+}
+run_image "$source_image" odoo db -c /etc/odoo.conf dump launchplane_odoo - > "$work/control.zip.partial"
+python3 - "$work/control.zip.partial" <<'PY'
+import sys
+from zipfile import ZipFile
+with ZipFile(sys.argv[1]) as archive:
+    if not {"dump.sql", "manifest.json"}.issubset(archive.namelist()) or archive.testzip() is not None:
+        raise SystemExit("Control backup is incomplete. The old web and worker are stopped.")
+PY
+mv "$work/control.zip.partial" "$work/control.zip"
+echo "Paired database and filestore backup: $work/control.zip"
+run_image "$candidate" odoo -c /etc/odoo.conf -d launchplane_odoo -u launchplane --no-http --max-cron-threads=0 --stop-after-init
+if "$enrolled"; then
+    worker=${web/lp-web-/lp-worker-}
+    docker rm "$worker" "$web"
+    PYTHONPATH=../../src python3 self/host.py --resume-upgrade "$candidate"
+    systemctl start launchplane-control-host
+else
+    settings=$(mktemp .env.upgrade-XXXXXXXX)
+    if [[ -f .env ]]; then sed '/^LAUNCHPLANE_ODOO_IMAGE=/d' .env > "$settings"; fi
+    printf '\nLAUNCHPLANE_ODOO_IMAGE=%s\n' "$candidate" >> "$settings"
+    mv "$settings" .env
+    LAUNCHPLANE_ODOO_IMAGE="$candidate" docker compose up --no-build --pull never --no-deps -d --wait odoo
+    port=$(docker compose port odoo 8069)
+    curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
+    LAUNCHPLANE_ODOO_IMAGE="$candidate" docker compose up --no-build --pull never --no-deps -d --wait worker
+    for role in odoo worker; do
+        actual=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q "$role")")
+        test "$actual" = "$candidate"
+    done
+fi

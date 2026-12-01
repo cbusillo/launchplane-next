@@ -5,6 +5,7 @@ from typing import Any
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
     DEFAULT_HTTP_PORT,
+    LANE_NETWORK,
     DataSet,
     DataSetUse,
     FirstStartState,
@@ -59,6 +60,8 @@ from launchplane.steps import (
     StartDatabase,
     StartInstance,
     StartProxy,
+    StartRefused,
+    StartStopped,
     Stop,
     StopDatabase,
     Switch,
@@ -288,6 +291,7 @@ class Move:
     generation: str
     attempt: int
     gate: GateAnswer
+    recover_first: bool = False
 
     @property
     def lane(self) -> LaneReading:
@@ -305,7 +309,33 @@ class Move:
     @property
     def candidate(self) -> RunningInstance | None:
         started = {event.container for event in self.done if isinstance(event, StartInstance)}
-        return next((instance for instance in self.lane.instances if instance.container in started), None)
+        if started:
+            return next((instance for instance in self.lane.instances if instance.container in started), None)
+        return self.first_candidate()
+
+    def first_candidate(self) -> RunningInstance | None:
+        if (
+            not self.recover_first
+            or self.product.database is not None
+            or self.lane.route.names
+            or self.lane.background_services
+            or self.lane.data_sets
+            or len(self.lane.instances) != 1
+        ):
+            return None
+        [instance] = self.lane.instances
+        if (
+            instance.generation == self.generation
+            and instance.build == self.target.build
+            and instance.other_image is None
+            and not instance.is_update
+            and not instance.mounts
+            and not instance.data_set
+            and instance.networks == (LANE_NETWORK,)
+            and instance.state in {InstanceState.RUNNING, InstanceState.STOPPED}
+        ):
+            return instance
+        return None
 
     def answer(self, **update: object) -> MoveResult:
         receiving, done = self.instance(self.lane.route.written), self.done
@@ -492,6 +522,10 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
     if (step := in_service(move)) is not None:
         return step
     if candidate is not None:
+        if start_refused := next((event for event in done if isinstance(event, StartRefused)), None):
+            return Stop(start_refused.report)
+        if candidate.state == InstanceState.STOPPED and move.first_candidate() == candidate:
+            return StartStopped(candidate.container)
         return switch_or_check(move, candidate)
     receiving = move.instance(lane.route.written)
     if (

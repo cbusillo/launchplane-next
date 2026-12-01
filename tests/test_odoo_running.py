@@ -3,7 +3,7 @@ import os
 import pytest
 import requests
 
-from launchplane.api import RequestsAnswer
+from launchplane.record import Kept, Request
 
 
 @pytest.fixture
@@ -28,8 +28,11 @@ def test_request_collection_answers_an_authorized_reader(odoo_url: str) -> None:
     response = requests.get(f"{odoo_url}/requests", headers={"Authorization": f"Bearer {token}"}, timeout=10)
     response.raise_for_status()
     body = response.json()
-    RequestsAnswer.model_validate(body)
-    assert body.keys() == RequestsAnswer.model_fields.keys()
+    assert set(body) == {"unfinished", "ended"}
+    for row in body["unfinished"]:
+        Kept.model_validate(row)
+    for row in body["ended"]:
+        Request.model_validate(row)
 
 
 def test_anonymous_cancel_is_refused_before_lookup(odoo_url: str) -> None:

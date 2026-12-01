@@ -1,6 +1,7 @@
 import logging
 import threading
 import time
+import traceback
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -10,7 +11,7 @@ from typing import Protocol
 from pydantic import BaseModel
 
 from launchplane import steps
-from launchplane.act import Cancelled, CouldNotPutBack, Stopped, Waiting
+from launchplane.act import Cancelled, CouldNotPutBack, NeedsOperator, Stopped, Waiting
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, LoginRemovalRefused
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict
@@ -18,7 +19,7 @@ from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
 from launchplane.record import Event, Held, Interrupted, Kept, RecordError, Reply, Request, Stands, WorkerRecord, put_back_told
-from launchplane.secret_boundary import Secrets
+from launchplane.secret_boundary import Secrets, cleaned
 from launchplane.steps import Command, MaintenanceOutcome, MaintenanceResult, MoveResult, Outcome, RetireOutcome, RetireResult, Sent
 from launchplane.telling import LOOKS, NOBODY, Answered, Said, Witness, observed_for_deletion
 
@@ -66,6 +67,7 @@ class Ending:
     error: str | None = None
     verdict: Verdict = Verdict.NONE
     left_open: bool = False
+    needs_operator: bool = False
     # A database server refused to remove a login. The request ends on that, and the removal is not sent again.
     write_refused: bool = False
 
@@ -217,7 +219,8 @@ class Worker:
 
     def claimed(self, lane: Lane) -> bool:
         with self.choosing:
-            if lane in self.at_work:
+            same_product = sum(product == lane[0] for product, _ in self.at_work)
+            if lane in self.at_work or same_product >= MOST_LANES_AT_ONCE - 1:
                 return False
             self.at_work.add(lane)
             return True
@@ -298,7 +301,7 @@ class Worker:
     def ended_or_left_open(self, request: Request, attempt: int, witness: Witness, again: bool) -> bool:
         came_to = self.ending_of(request, attempt, witness, again)
         if came_to.left_open:
-            return self.left_open(attempt, came_to.error or "")
+            return self.left_open(attempt, came_to.error or "", needs_operator=came_to.needs_operator)
         if came_to.verdict is Verdict.NONE and request.work is Work.MOVE:
             lane = (request.product, request.lane, request.generation, attempt)
             try:
@@ -345,9 +348,8 @@ class Worker:
 
     # No ending is written. The request is taken up again by itself, after a while and
     # ahead of newer work on its lane, which stays this worker's until then.
-    def left_open(self, attempt: int, why: str) -> bool:
-        self.record.leave_open(attempt, why)
-        self.sleep(SECONDS_BEFORE_TAKING_UP_AGAIN)
+    def left_open(self, attempt: int, why: str, *, needs_operator: bool = False) -> bool:
+        self.record.leave_open(attempt, why, needs_operator=needs_operator)
         return True
 
     def ending_of(self, request: Request, attempt: int, witness: Witness, again: bool) -> Ending:
@@ -371,12 +373,23 @@ class Worker:
             # A refusal the host answered with is an answer.
             unsure = isinstance(error, (Waiting, *HOST_UNREAD)) and not isinstance(error, ContainerHostRefused)
             why = str(error) if unsure else f"{request.attempted()} stopped, and is safe to ask again: {error}"
-            return Ending(Stands.FAILED, error=why, left_open=unsure, write_refused=isinstance(error, LoginRemovalRefused))
+            return Ending(
+                Stands.FAILED,
+                error=why,
+                left_open=unsure,
+                needs_operator=isinstance(error, NeedsOperator),
+                write_refused=isinstance(error, LoginRemovalRefused),
+            )
         # Neither is the request's own failure: it stays working, and is taken up again as interrupted.
         except Interrupted, RecordError:
             raise
-        except Exception as error:
-            log.exception("%s failed in a way Launchplane does not know", request.attempted())
+        except Exception as error:  # noqa: BLE001
+            secrets = self.secrets.secrets_seen()
+            log.error(
+                "%s failed in a way Launchplane does not know\n%s",
+                cleaned(request.attempted(), secrets),
+                cleaned(traceback.format_exc(), secrets),
+            )
             why = f"{request.attempted()} failed in a way Launchplane does not know, and is safe to ask again: {error!r}"
             return Ending(Stands.FAILED, error=why)
         if isinstance(answer, RetireResult):

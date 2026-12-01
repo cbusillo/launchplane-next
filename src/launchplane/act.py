@@ -165,6 +165,10 @@ class Waiting(Stopped):
     pass
 
 
+class NeedsOperator(Waiting):
+    pass
+
+
 # A cancel won at the gate, and Docker refused to remove a part of its release, which is still there.
 class CouldNotPutBack(Exception):
     pass
@@ -506,7 +510,9 @@ class Lanes:
             return None
 
     # The lane is read, and then the gate is asked, so the gate's answer is never older than the reading it is set beside.
-    def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY) -> MoveResult:
+    def move(
+        self, target: LaneBuild, generation: str, attempt: int, witness: Witness = NOBODY, *, recover_first: bool = False
+    ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         of = (target.model_copy(update={"run": product.run}), product, generation, attempt, witness)
 
@@ -515,7 +521,7 @@ class Lanes:
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
             nonlocal reserved
             move = self.release(judged, done, *of, fresh=reserved)
-            step = updating.decide(move, cancel, self.host.inspect_data)
+            step = updating.decide(replace(move, recover_first=recover_first), cancel, self.host.inspect_data)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
                     return literal

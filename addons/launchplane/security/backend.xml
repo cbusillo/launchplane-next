@@ -61,9 +61,53 @@
         <field name="group_id" ref="group_client"/><field name="operation">r</field>
         <field name="domain">[('res_partner_id', '=', user.partner_id.id), ('mail_message_id', 'access', 'read')]</field>
     </record>
-        <record id="client_activity" model="ir.access">
+    <record id="client_activity" model="ir.access">
         <field name="name">Empty backend activity menu</field><field name="model_id" ref="mail.model_mail_activity"/>
         <field name="group_id" ref="group_client"/><field name="operation">r</field>
         <field name="domain">[('id', '&lt;', 0)]</field>
+    </record>
+    <record id="client_scheduled_messages" model="ir.access">
+        <field name="name">Empty scheduled messages for Client chatter</field>
+        <field name="model_id" ref="mail.model_mail_scheduled_message"/>
+        <field name="group_id" ref="group_client"/><field name="operation">r</field>
+        <field name="domain">[('id', '&lt;', 0)]</field>
+    </record>
+    <record id="request_messages" model="ir.access">
+        <field name="name">Request discussion follows request access</field><field name="model_id" ref="mail.model_mail_message"/>
+        <field name="operation">crud</field>
+        <field name="domain">['|', ('model', '!=', 'launchplane.request'), ('launchplane_request_id', 'access', 'read')]</field>
+    </record>
+    <record id="client_request_messages" model="ir.access">
+        <field name="name">Client reads external request discussion</field><field name="model_id" ref="mail.model_mail_message"/>
+        <field name="operation">r</field><field name="group_id" ref="group_client"/>
+        <field name="domain">[('launchplane_request_id', 'access', 'read'), ('is_internal', '=', False), ('subtype_id', '!=', False), ('subtype_id.internal', '=', False)]</field>
+    </record>
+    <record id="request_followers" model="ir.access">
+        <field name="name">Request followers follow request access</field><field name="model_id" ref="mail.model_mail_followers"/>
+        <field name="operation">r</field>
+        <field name="domain">['|', ('res_model', '!=', 'launchplane.request'), ('launchplane_request_id', 'access', 'read')]</field>
+    </record>
+    <record id="client_request_followers" model="ir.access">
+        <field name="name">Client reads visible request followers</field><field name="model_id" ref="mail.model_mail_followers"/>
+        <field name="operation">r</field><field name="group_id" ref="group_client"/>
+        <field name="domain">[('launchplane_request_id', 'access', 'read'), ('partner_id', 'access', 'read')]</field>
+    </record>
+    <record id="request_internal_notes" model="ir.access">
+        <field name="name">Internal request notes require staff access</field><field name="model_id" ref="mail.model_mail_message"/>
+        <field name="operation">r</field>
+        <field name="domain">([] if user.has_group('launchplane.group_staff') or user.has_group('base.group_system') else
+            ['|', ('model', '!=', 'launchplane.request'), '&amp;', '&amp;', ('is_internal', '=', False), ('subtype_id', '!=', False), ('subtype_id.internal', '=', False)])</field>
+    </record>
+    <record id="request_files" model="ir.access">
+        <field name="name">Request and message files follow document access</field><field name="model_id" ref="base.model_ir_attachment"/>
+        <field name="operation">crud</field>
+        <field name="domain">['|', ('res_access_read', '=', True), '&amp;', ('launchplane_request_id', '=', False),
+            ('helpdesk_scope_message_id.launchplane_request_id', '=', False)]</field>
+    </record>
+    <record id="client_request_files" model="ir.access">
+        <field name="name">Client reads files on visible requests</field><field name="model_id" ref="base.model_ir_attachment"/>
+        <field name="operation">r</field><field name="group_id" ref="group_client"/>
+        <field name="domain">[('res_field', '=', False), '|', ('launchplane_request_id', 'access', 'read'), '&amp;',
+            ('helpdesk_scope_message_id.launchplane_request_id', '!=', False), ('helpdesk_scope_message_id', 'access', 'read')]</field>
     </record>
 </odoo>

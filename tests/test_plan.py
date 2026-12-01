@@ -54,6 +54,7 @@ from launchplane.steps import (
     StartDatabase,
     StartInstance,
     StartProxy,
+    StartStopped,
     Stop,
     Switch,
     Switched,
@@ -758,3 +759,14 @@ def test_a_routes_file_launchplane_did_not_write_is_that_lanes_fault_and_stops_i
     step = decide_move(a_move(judged, (), NO_VERDICT, Product()))
     assert [finding.shown for finding in judged.of_kind(Kind.ROUTE_UNREAD)] == ["wrong"]
     assert isinstance(step, Stop) and "so the lane is not moved" in step.reason
+
+
+def test_an_interrupted_preview_resumes_the_exact_created_candidate_and_checks_it_again() -> None:
+    new = NEW.model_copy(update={"generation": GENERATION, "state": InstanceState.STOPPED})
+    reading = Given(instances=(new,))
+    move = replace(a_move(reading.judged(Work.MOVE, Product()), (), NO_VERDICT, Product()), recover_first=True)
+    assert move.candidate == new
+    assert decide_move(move) == StartStopped(new.container)
+    running = new.model_copy(update={"state": InstanceState.RUNNING})
+    resumed = replace(move, judged=Given(instances=(running,)).judged(Work.MOVE, Product()), done=(StartStopped(new.container),))
+    assert decide_move(resumed) == Product().check(new.container)

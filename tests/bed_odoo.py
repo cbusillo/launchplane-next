@@ -7,24 +7,22 @@ Nothing here is Launchplane: the seed is a person's work on a new lane, done onc
 import base64
 import hashlib
 import json
-import os
 import shlex
 import subprocess
 import sys
 import urllib.request
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 
 from launchplane.data_set import client_environment
 from launchplane.odoo import FILES_PATH, SERVER, USER
 from launchplane.product import Product
-from tests.bed import SCRATCH_ADDRESS, SCRATCH_PORT, ask, launchplane_answers, on_control, on_scratch, retire, wait_for
+from tests.bed import ask, describe_bed_product, odoo_directory, odoo_exec, on_control, on_scratch, retire, visitor_address
 from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, MODULES, TK, TK_UPDATING
-from tests.recorded_git_host import LATER_RUN, PORT, RUN, build_of
+from tests.recorded_git_host import ANSWERS, LATER_RUN, PORT, RUN, build_of
 
-GIT_HOST_UNIT = "launchplane-recorded-git-host"
-# Launchplane as the service and as its test harness runs it both read the recorded git host.
-DROP_INS = " ".join(f"/etc/systemd/system/{unit}.service.d/recorded-git-host.conf" for unit in ("launchplane", "launchplane-held"))
+PUBLISHER = "/run/launchplane-proof/publisher"
 SEED_LOGIN, SEED_PASSWORD = "i_seed", "seed-password"
 # Launchplane removes the login by itself at the next move: no container holds it.
 MAKE_SEED_LOGIN = f"""
@@ -53,7 +51,7 @@ WITNESS = f"""
 import hashlib, json
 lead, file = env["crm.lead"].search([("name", "=", {LEAD!r})]), env["ir.attachment"].search([("name", "=", {LEAD_FILE!r})])
 print("witness=" + json.dumps({{"lead": lead.id, "team": lead.team_id.id, "type": lead.type, "attachment": file.id,
-    "attached_to": f"{{file.res_model}},{{file.res_id}}", "sha256": hashlib.sha256(file.raw).hexdigest()}}))
+    "attached_to": f"{{file.res_model}},{{file.res_id}}", "sha256": hashlib.sha256(bytes(file.raw)).hexdigest()}}))
 """
 # Odoo's own first login, which a lane seeded by hand keeps.
 ADMIN_LOGIN, ADMIN_PASSWORD = "admin", "admin"
@@ -79,41 +77,65 @@ def pull_builds() -> None:
         on_scratch(f"docker image inspect {build} >/dev/null 2>&1 || docker pull --quiet {build}")
 
 
+def publisher_directory() -> str:
+    return f"{odoo_directory()}/holds/publisher"
+
+
 def serve_recorded_git_host() -> None:
-    on_control(
-        f"systemctl stop {GIT_HOST_UNIT} 2>/dev/null; systemctl reset-failed {GIT_HOST_UNIT} 2>/dev/null; "
-        f"systemd-run --quiet --unit={GIT_HOST_UNIT} --uid=launchplane --working-directory=/opt/launchplane "
-        "--setenv=PYTHONPATH=/opt/launchplane /opt/launchplane/.venv/bin/python -m tests.recorded_git_host && "
-        f"for each in {DROP_INS}; do mkdir -p ${{each%/*}} && "
-        f"printf '[Service]\\nEnvironment=LAUNCHPLANE_GIT_HOST=http://127.0.0.1:{PORT}\\n' > $each; done && "
-        "systemctl daemon-reload && systemctl restart launchplane"
+    stop_recorded_git_host()
+    folder = shlex.quote(publisher_directory())
+    uid = int(odoo_exec("odoo", "id", "-u"))
+    gid = int(odoo_exec("odoo", "id", "-g"))
+    on_control(f"install -d -o {uid:d} -g {gid:d} {folder}")
+    source = Path(__file__).with_name("recorded_git_host.py").read_text()
+    on_control(f"cat > {folder}/recorded_git_host.py", given=source)
+    for path in sorted(ANSWERS.glob("*/*.json"), key=Path.as_posix):
+        relative = path.relative_to(ANSWERS)
+        parent = shlex.quote(f"{publisher_directory()}/answers/git_host/{relative.parent}")
+        file = shlex.quote(f"{publisher_directory()}/answers/git_host/{relative}")
+        on_control(f"mkdir -p {parent} && cat > {file}", given=path.read_text())
+    code = f"""from pathlib import Path
+from recorded_git_host import answers, bed_builds, serve
+
+root = Path({PUBLISHER!r})
+with serve(answers() | bed_builds(root / "builds.json"), {PORT}) as server:
+    (root / "url").write_text(f"http://127.0.0.1:{{server.server_port}}")
+    server.timeout = 0.1
+    while (root / "url").exists():
+        server.handle_request()
+"""
+    # The helper shares the web process network namespace, and goes away with that web container.
+    program = f"cd {PUBLISHER} && /venv/bin/python -c {shlex.quote(code)} > publisher.log 2>&1"
+    odoo_exec("odoo", "sh", "-ec", f"({program}) </dev/null >/dev/null 2>&1 &")
+    odoo_exec(
+        "odoo",
+        "sh",
+        "-ec",
+        f"for n in $(seq 50); do test ! -s {PUBLISHER}/url || exit 0; sleep .1; done; cat {PUBLISHER}/publisher.log >&2; exit 1",
     )
-    wait_for(launchplane_answers, seconds=30)
 
 
 def stop_recorded_git_host() -> None:
-    on_control(
-        f"rm -f {DROP_INS}; systemctl daemon-reload; systemctl stop {GIT_HOST_UNIT} 2>/dev/null; systemctl restart launchplane"
-    )
-    wait_for(launchplane_answers, seconds=30)
+    code = f"""from pathlib import Path
+from socket import create_connection
+from time import monotonic, sleep
+
+(Path({PUBLISHER!r}) / "url").unlink(missing_ok=True)
+deadline = monotonic() + 5
+while monotonic() < deadline:
+    try:
+        create_connection(("127.0.0.1", {PORT}), timeout=.2).close()
+    except ConnectionRefusedError:
+        break
+    sleep(.1)
+else:
+    raise SystemExit("The recorded publisher did not stop.")
+"""
+    odoo_exec("odoo", "/venv/bin/python", "-", given=code)
 
 
 def describe(product: str, description: Product = TK) -> None:
-    if container := os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
-        values = {"name": product, "description": description.model_dump(mode="json", exclude_defaults=True)}
-        shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --no-http --log-level=error"
-        on_control(
-            shlex.join(["docker", "exec", "-i", container, "sh", "-ec", shell]),
-            given=f"products = env['launchplane.product']\nrow = products.search([('name', '=', {product!r})])\n"
-            f"if row:\n    row.write({values!r})\nelse:\n    admin = env.ref('base.user_admin')\n"
-            f"    products.create({values!r} | {{'client_id': admin.partner_id.id, 'responsible_id': admin.id}})\nenv.cr.commit()\n",
-        )
-        return
-    file = f"/var/lib/launchplane/products/{product}.json"
-    on_control(
-        f"install -d -o launchplane /var/lib/launchplane/products && cat > {file} && chmod 644 {file}",
-        given=description.model_dump_json(exclude_defaults=True),
-    )
+    describe_bed_product(product, description.model_dump(mode="json", exclude_defaults=True))
 
 
 def data_set_of(product: str, lane: str) -> str:
@@ -149,7 +171,8 @@ class SignedIn:
     def ask(self, path: str, **given: object) -> Any:  # noqa: ANN401 whatever Odoo answers
         body = json.dumps({"jsonrpc": "2.0", "params": given}).encode()
         headers = {"Host": self.web_address, "Content-Type": "application/json"}
-        request = urllib.request.Request(f"http://{SCRATCH_ADDRESS}:{SCRATCH_PORT}{path}", body, headers)
+        host, port = visitor_address()
+        request = urllib.request.Request(f"http://{host}:{port}{path}", body, headers)
         with self.opener.open(request, timeout=60) as response:
             answer = json.loads(response.read())
         if "error" in answer:
@@ -280,7 +303,6 @@ def main(do: str, product: str = "watch-tk", lane: str = "testing", text: str = 
     elif do == "tear-down":
         retire_with_its_data(product, lane)
         stop_recorded_git_host()
-        on_control(f"rm -f /var/lib/launchplane/products/{product}.json")
     else:
         raise SystemExit("python -m tests.bed_odoo set-up|seed|tear-down|lead|show|write|show-copy [product] [lane] [text or copy]")
     print(json.dumps({"done": do, "product": product, "builds": {str(RUN): build_of(RUN), str(LATER_RUN): build_of(LATER_RUN)}}))  # noqa: T201

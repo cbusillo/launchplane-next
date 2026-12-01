@@ -7,7 +7,9 @@ from functools import partial, wraps
 from importlib import import_module
 from typing import Any
 
-from launchplane import worker
+from githubkit import GitHub
+
+from launchplane import git_host, worker
 from launchplane.docker_answers import ContainerHostError
 from launchplane.host_logins import HostLogins
 from launchplane.instance import BACK_SOON
@@ -144,7 +146,22 @@ def refuse_login_read(read: Callable[[HostLogins, str], list[str]]) -> Callable[
     return checked
 
 
+def use_recorded_publisher(reader: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(reader)
+    def open_reader(repository: str) -> Any:  # noqa: ANN401
+        try:
+            url = (HOLDS / "publisher" / "url").read_text()
+        except FileNotFoundError:
+            return reader(repository)
+        return GitHub(base_url=url, timeout=20, http_cache=False, auto_retry=False)
+
+    return open_reader
+
+
 def install() -> None:
+    if "lane_worker" in sys.argv and (HOLDS / "crash-worker").exists():
+        raise SystemExit(71)
+    git_host.reader = use_recorded_publisher(git_host.reader)
     HostLogins.read_logins = refuse_login_read(HostLogins.read_logins)  # pyright: ignore[reportAttributeAccessIssue]
     store = import_module("odoo.addons.launchplane.store").RequestStore
     proxy = import_module("launchplane.proxy").TraefikProxy
@@ -184,7 +201,7 @@ def install() -> None:
                 "host",
                 "create start_instance start_background_service await_background_service retire_instance "
                 "create_data_set_network create_data_set_volume create_database delete_data_set "
-                "remove_unheld_logins run_in read read_once",
+                "remove_unheld_logins run_in run_once start_database retire_container read read_for_move read_once",
             ),
         ):
             for name in methods.split():

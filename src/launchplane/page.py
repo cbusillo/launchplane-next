@@ -42,11 +42,6 @@ STANDS_TONE = {
     Stands.REPLACED: Standing.ON_PURPOSE,
     Stands.DONE: Standing.GOOD,
 }
-RECORD_UNREAD = "Launchplane's record cannot be read"
-NOT_KNOWN_AT_WORK = (
-    "What is below is read from the host. Whether a request is at work on a lane is not known, so what would be under way "
-    "or left unfinished shows as could not be read. A call that changes something is refused until the record can be read."
-)
 NOTHING_ON_THE_HOST = "The host answered, and nothing marked for Launchplane is on it."
 NO_LANE = "Marked for Launchplane, and in no lane"
 UNMARKED = "no lane label"
@@ -461,22 +456,8 @@ def request_cards(status: Status) -> list[Card]:
     ]
 
 
-def record_card(status: Status) -> list[Card]:
-    if status.record_error is None:
-        return []
-    unread = Pill(text=Shown.UNREAD, tone=Standing.UNREAD)
-    return [
-        Card(
-            title=RECORD_UNREAD,
-            pills=[unread],
-            rows=[Row(name="Record", value=[Piece(text=status.record_error)], note=NOT_KNOWN_AT_WORK)],
-        )
-    ]
-
-
 def cards(status: Status, empty_title: str = NOTHING_ON_THE_HOST) -> list[Card]:
     drawn = [
-        *record_card(status),
         *[lane_card(entry, status) for entry in status.web_addresses],
         *request_cards(status),
         *no_lane_card(status),

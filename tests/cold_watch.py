@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 import subprocess
 from collections.abc import Generator
@@ -13,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 
+from launchplane.storage import DATA, HELPER_IMAGE
 from tests import bed
 
 PROJECT = "launchplane-cold-watch"
@@ -42,7 +44,7 @@ def odoo_shell(source: str) -> str:
     return bed.on_control(shlex.join(["docker", "exec", "-i", WEB, "sh", "-ec", shell]), given=source).strip()
 
 
-def prepare_control(scratch: str) -> None:
+def prepare_control(scratch: str, dataset: str) -> None:
     primary = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
     user = bed.on_control(f"docker inspect --format '{{{{.Config.User}}}}' {primary}").strip()
     image = bed.on_control(f"docker inspect --format '{{{{.Image}}}}' {primary}").strip()
@@ -53,6 +55,7 @@ def prepare_control(scratch: str) -> None:
   user: {json.dumps(user)}
   environment:
     HOME: /volumes/data
+    LAUNCHPLANE_STORAGE_DATASET: {json.dumps(dataset)}
     LAUNCHPLANE_CONTAINER_HOST: {json.dumps(f"tcp://{scratch}:2477")}
     LAUNCHPLANE_PUBLIC_ORIGIN: {json.dumps(urlunsplit(("http", f"{scratch}:8845", "", "", "")))}
 services:
@@ -72,19 +75,23 @@ services:
     stage_credentials(primary)
 
 
-def fresh_engine() -> None:
+def fresh_engine(dataset: str) -> None:
     bed.on_scratch(
         f"set -eu; if docker container inspect {ENGINE} >/dev/null 2>&1; then "
         f"""test "$(docker inspect -f '{{{{index .Config.Labels "launchplane.proof"}}}}' {ENGINE})" = {PROJECT}; """
         f"docker rm -fv {ENGINE} >/dev/null; fi; "
+        f"zfs create -o mountpoint=none -o launchplane:proof={PROJECT} {shlex.quote(dataset)}; "
         f"docker run -d --name {ENGINE} --label launchplane.proof={PROJECT} --privileged -e DOCKER_TLS_CERTDIR= "
-        "-p 2477:2376 -p 8845:80 -v /etc/docker/tls:/bed-tls:ro docker:29-dind dockerd "
+        f"-p 2477:2376 -p 8845:80 -v /etc/docker/tls:/bed-tls:ro -v {DATA}:{DATA}:rshared docker:29-dind dockerd "
         "-H unix:///var/run/docker.sock -H tcp://0.0.0.0:2376 --tlsverify --tlscacert=/bed-tls/ca.pem "
         "--tlscert=/bed-tls/cert.pem --tlskey=/bed-tls/key.pem --bip=10.252.0.1/24 --default-address-pool=base=10.251.0.0/16,size=24"
     )
     bed.on_scratch(
         f"for n in $(seq 60); do docker exec {ENGINE} docker --host unix:///var/run/docker.sock info >/dev/null 2>&1 "
         "&& exit 0; sleep 1; done; exit 1"
+    )
+    bed.on_scratch(
+        f"docker image save {HELPER_IMAGE} | docker exec -i {ENGINE} docker --host unix:///var/run/docker.sock image load"
     )
 
 
@@ -103,13 +110,13 @@ def start_control() -> None:
     bed.on_control(f"{COMPOSE} up -d --no-build --wait odoo worker")
 
 
-def watch() -> int:
+def watch(dataset: str) -> int:
     control = urlsplit(bed.LAUNCHPLANE_URL).hostname
     if not control or not os.environ.get("LAUNCHPLANE_SCRATCH_ADDRESS") or os.environ.get("LAUNCHPLANE_TEST_ENGINE"):
         raise ValueError("Supply the assigned control URL, outer scratch address and the two bed shells for the cold watch.")
     scratch = bed.SCRATCH_ADDRESS
-    prepare_control(scratch)
-    fresh_engine()
+    prepare_control(scratch, dataset)
+    fresh_engine(dataset)
     start_control()
     key_name = f"cold-watch-{uuid4()}"
     expires = (datetime.now(UTC) + timedelta(hours=1)).replace(tzinfo=None).isoformat()
@@ -126,6 +133,7 @@ def watch() -> int:
             "LAUNCHPLANE_TEST_BEARER": token,
             "LAUNCHPLANE_URL": urlunsplit(("http", f"{control}:8876", "", "", "")),
             "LAUNCHPLANE_SCRATCH_ADDRESS": f"{scratch}:8845",
+            "LAUNCHPLANE_VISITOR_URL": urlunsplit(("http", f"{scratch}:8845", "", "", "")),
         }
         with pytest.MonkeyPatch.context() as patch:
             for name, value in environment.items():
@@ -151,15 +159,21 @@ def custody(shell: list[str], cleanup: str) -> Generator[None]:
 
 
 def replay() -> int:
+    root = bed.odoo_exec("odoo", "printenv", "LAUNCHPLANE_STORAGE_DATASET").strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)+", root):
+        raise ValueError("The cold watch needs a delegated scratch ZFS dataset.")
+    dataset = f"{root}/{PROJECT}"
     files = " ".join(f"{PRIVATE}/{name}" for name in CREDENTIALS)
     control_cleanup = f"if test -f {ROOT}/cold-watch.yaml; then {COMPOSE} down --volumes --remove-orphans; fi; rm -f -- {files}"
     engine_cleanup = (
         f"if docker container inspect {ENGINE} >/dev/null 2>&1; then "
         f"""test "$(docker inspect -f '{{{{index .Config.Labels "launchplane.proof"}}}}' {ENGINE})" = {PROJECT}; """
-        f"docker rm -fv {ENGINE}; fi"
+        f"docker rm -fv {ENGINE}; fi; "
+        f"if zfs list -H -o name {dataset} >/dev/null 2>&1; then "
+        f'test "$(zfs get -H -o value launchplane:proof {dataset})" = {PROJECT} && zfs destroy -r {dataset}; fi'
     )
     with custody(bed.CONTROL_SHELL, control_cleanup), custody(bed.SCRATCH_SHELL, engine_cleanup):
-        return watch()
+        return watch(dataset)
 
 
 if __name__ == "__main__":

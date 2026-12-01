@@ -53,6 +53,14 @@ systemctl enable --now launchplane-control-host
 
 On an enrolled host, `launchplane-control-host.service` supervises the selected deployment across restarts. `PYTHONPATH=/opt/launchplane-odoo/src python3 self/host.py --active` reads the selected container name from the gate. The independent Compose installation is the operator’s emergency recovery path. Emergency takeover requires stopping the gate supervisor and its application roles first. Restoring a backup over a live database requires the Director’s decision.
 
+## Upgrade the installed control site
+
+Use `deploy/odoo/upgrade-offline sha256:<image ID>` on the assigned control host for a change that needs an addon migration. It stops admission and the executor, writes a paired PostgreSQL and filestore archive in `offline-backups/`, then upgrades once with HTTP and scheduled jobs off. It opens the web role from the upgraded image before starting its matching executor. An enrolled site keeps its address and gate. A failed migration leaves both application roles stopped. Keep the archive and the recorded previous image together for recovery.
+
+On a bed that ran the prototype, the upgrade also stops, disables and removes that service and its installed command. Replace bookmarks and API URLs on port 8700 with the Odoo URL on 8701. The browser opens **Launchplane → Lanes** at `/odoo/launchplane-lanes`. API callers use the same request and inventory paths with a scoped Odoo bearer.
+
+A fresh bed uses `./scripts/issue-certificates` with its assigned shell helpers and built Odoo image. The client material goes into the installation’s `tls/` directory. See [the bed settings](docs/what-is-running.md#choosing-the-test-bed).
+
 ## Client issue reports
 
 Open **Helpdesk → My tickets** (or `/my/tickets`) and click **New**. Choose your product in **Team**, enter a subject and description, attach any screenshots and submit. Retrying the same form opens the same ticket. Return to the Helpdesk ticket list to read replies or continue the conversation.
@@ -211,7 +219,4 @@ Nothing below is decided. Do not build past one of Chris's questions. Each names
 
 ## What exists today
 
-- The test bed is two containers. The control container runs the prototype as the systemd service `launchplane` on port 8700 and the addon on 8701. The scratch container is a plain Docker host for the pretend products. A fresh Dokploy is installed on the control container and is not used. Neither container is connected to anything real.
-- Launchplane keeps a PostgreSQL database on the control machine. It holds what was asked, each attempt, and what was done. It is not yet backed up.
-- The pretend website and pretend Odoo product do not exist yet. Creating their repositories needs Chris.
-- An earlier build of an Odoo system usually cannot run on a database a later build has updated. Going back after a switch will often find it cannot, and then the choice is Chris's.
+The control host runs the Odoo addon with its own PostgreSQL and filestore and a separate executor from the same image. Scratch runs the product containers, proxy and route gate. The test beds use fixture products and invented data. An earlier Odoo build can serve a newer database only if it passes the checks on that data.
