@@ -1,0 +1,40 @@
+# How Launchplane's screens look and read
+
+Launchplane is an Odoo app. Every screen follows these rules. They come from the Director's reactions while the home screen was designed (November 30, 2026). When a screen breaks one, the screen changes, not the rule. When the Director's reaction shows a rule is wrong, the rule changes here first.
+
+## The home screen
+
+The home screen is a dashboard, not a to-do list.
+
+- Four number tiles sit at the top: Production state, live and healthy count, releases since the Director last looked, and releases awaiting approval.
+- Below them, one row per product, in a fixed order. Columns: Preview, Testing, Production (the widest), and Needs you on the right edge. Each row shows the product's kind and Client under its name, and a week of production uptime as a small line.
+- A row opens in place. It shows what needs deciding (a fact line plus buttons), production history, health (uptime, last verified backup, last check), and links.
+- On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
+- Odoo's activity clock in the top bar carries personal to-dos.
+
+The accepted mockup is revision 4 on the [Launchplane home mockups](https://claude.ai/artifact/2kB77Fh5Um8dHU6g2zRBny#artboard-A4Bad) canvas. Rows 1 to 4 there show what was tried and rejected.
+
+## Rules
+
+1. **Color only where there is news.** A healthy cell is a small dot and a label; a healthy screen is quiet. Severity colors:
+   - red: Down
+   - amber: Stuck, Release failed, Backup overdue
+   - blue: Deploying
+   - gray: waiting on someone (Awaiting approval, Staff testing)
+2. **Labels on the surface, sentences one click down.** A cell says "Stuck" and "PR #796 · Setup incomplete", never an explanation.
+3. **One fixed set of states, each with one meaning:** Healthy, Deploying, Down, Release failed, Stuck, Backup overdue, Awaiting approval, Staff testing, Not live, Paused. Add a state here before using it on a screen.
+4. **Down and Release failed are different.** Down means the site is not answering. Release failed means an update failed and the previous release still serves; say which release is live.
+5. **Never green without a fresh check.** A stale health check shows Stuck with its age.
+6. **No "you", no questions, no narration.** A decision is a one-line fact plus buttons: "Release 15 · No database changes · About 20 sec offline" with **Approve release** and **View changes**.
+7. **Names and numbers, not hashes.** "Release 14", "PR #812 · Fix invoice rounding". A hash appears only in detail views, for whoever needs it.
+8. **Human time, written one way:** 40 min ago, 9 hours ago, 6 days ago, Since Nov 24. Never a raw timestamp on the surface.
+9. **Truncate the title, never the age or the reason.** The end of a line is usually the part that matters.
+10. **Every element says what it is for.** If no one can say what a block is for, or which protection it serves, it goes.
+
+## How a screen gets right
+
+- Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.
+- Design the bad day, not only the good one: something down, a release failed halfway, a stale check, a deploy running, at the same time.
+- Look at it rendered, at desktop and phone width and in dark mode, before calling it done.
+- Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
+- Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
