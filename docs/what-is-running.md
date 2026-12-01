@@ -2,7 +2,7 @@
 
 `GET /running` answers what is on the container host, where the proxy sends each web address, and what Launchplane observes for each lane at the moment of asking. The Odoo Lanes list reads the same host when refreshed.
 
-Every call reads the host the same way and judges a lane the same way, so the status call, the page and a call that would act on a lane say the same of it: see [one reading](#one-reading) and [the judgement on a lane](data-sets.md#the-judgement-on-a-lane).
+Inventory and lane operations share the same host reading and [lane judgement](data-sets.md#the-judgement-on-a-lane).
 
 ## Status in Odoo
 
@@ -37,12 +37,10 @@ Data set networks and volumes carry the product, lane and data set labels too.
 | `background_services` | `product`, `lane`, `build`, `container`, `state`, `networks`, `mounts`, `data_set`, `instance`, and `running_for_seconds` by Docker's clock, `null` unless it is running and not restarting or paused. |
 | `data_sets` | `product`, `lane`, `data_set`, `networks` (each `name` and `is_quiet`), `volumes` (names, of the database), `files` (names, of [the files volume](odoo.md#the-data-set)) and `databases` (each `container`, `state`, `networks`, `mounts`, `accepts_connections`, `exit_code`, `image`, `unheld_logins`). An empty list is a missing part and two are two. For [a copy](copying.md#a-copy-on-the-host) also `copy_of`, `generation` and `copies`. |
 | `networks` | every network on the host, with `name` and `is_quiet`. |
-| `web_addresses` | `web_address`, `product`, `lane`, `sends_to_container`, `answers`, `shows_back_soon_page`, `error`, and what the page shows for it: `says` and `standing`. |
+| `web_addresses` | `web_address`, `product`, `lane`, `sends_to_container`, `answers`, `shows_back_soon_page`, `error`, `says` and `standing`. |
 | `lanes` | the judgement on each lane: see [the judgement on a lane](data-sets.md#the-judgement-on-a-lane). |
 | `requests` | every [request](requests.md) that has not ended, as `GET /requests` gives it. |
 | `cancels` | every request that ended in the last 10 minutes and had a cancel asked of it, however it ended, or was replaced by a newer request. |
-| `record_error` | `null` in a successful answer. A control database error returns HTTP 503 when Odoo can answer. |
-| `cards` | [Inventory cards](#the-inventory-cards) for each lane. |
 | `read_at` | the moment the host was asked. |
 
 - `mounts` lists everything a container has mounted, each with `source` (a volume's name, or a folder of the host) and `path`.
@@ -50,7 +48,7 @@ Data set networks and volumes carry the product, lane and data set labels too.
 - `accepts_connections` is asked at that moment of every running database server, and is `null` for one that is not running.
 - `unheld_logins` lists the [logins](data-sets.md#logins) on a server that accepts connections which no container on the host holds. It is `{"asked": "…", "why": "…"}` when the server was asked and could not tell, and `null` for a server that does not accept connections, which was not asked. An empty list is a server that was read and has none.
 - `exit_code` is the code a stopped database server exited with, and `null` while it is not stopped. `0` is a clean stop. `image` is the image the server runs.
-- `sends_to_container` names the loaded route's destination. Launchplane also visits the public address. An address that serves a page has `answers: true`, even if the page is wrong or its build cannot be identified. On an older port-80 route the matching page shows `answering` with a note about the missing instance header. The next move installs that header. A timeout shows `not yet confirmed`. When the probe cannot establish whether the address answers, `answers` is `null`. An HTTP error or a stopped proxy gives `false`. The card and lane findings explain the observation.
+- `sends_to_container` names the loaded route's destination. Launchplane also visits the public address. An address that serves a page has `answers: true`, even if the page is wrong or its build cannot be identified. An older port-80 route may answer without the instance header. The next move installs that header. A timeout shows `not yet confirmed`. When the probe cannot establish whether the address answers, `answers` is `null`. An HTTP error or a stopped proxy gives `false`. The lane findings explain the observation.
 - A web address of a lane in [maintenance](maintenance.md) has `sends_to_container` `launchplane-back-soon` and `answers` `false`. `shows_back_soon_page` is `true` while the back soon page's container runs.
 - While the proxy is not running every web address has `sends_to_container` `null`, and `error` says the proxy is not running. Each lane's judgement agrees: no instance receives visitors, because the proxy is not running. A stopped proxy leaves maintenance unconfirmed. Its route file still identifies the intended destination.
 - `state` is Launchplane's word: `running`, `paused`, `restarting`, or `stopped` for Docker's `created`, `exited`, `dead` and `removing`.
@@ -59,7 +57,7 @@ Data set networks and volumes carry the product, lane and data set labels too.
 
 ## One reading
 
-Every call gets what it knows of the host from one pass, made once for each step it takes, and takes only what it needs of it. The status call makes one pass for its answer. Before every answer but the page, the containers are also listed and described once more for the secrets they hold: see below.
+Each step reads the parts of the host it needs. The status call makes one pass for its answer. Launchplane also reads container secrets to clean its answers and logs.
 
 | What is read | Who asks for it |
 | --- | --- |
@@ -72,17 +70,16 @@ A call for one lane lists only that lane's containers, so a container of another
 
 No answer and no log line repeats a secret a container holds: see [no secret leaves Launchplane](data-sets.md#no-secret-leaves-launchplane). A `503` without `read_at` means Launchplane could not read the secrets and made no answer.
 
-Anything asked of the host has one of four answers: what is there, nothing there, could not be read, or conflicting. The four stay apart from the reading to what a call decides. What could not be read is never taken for no, for nothing or for fine: it is shown as `could not be read` with what was asked and the reason, on the lane, on the part and on the page. Two things where there must be one are shown as `conflicting`, each of them named, and neither is chosen: see [two routers](the-move.md#two-routers-for-one-web-address). What a call does without an answer depends on whether it needs it: see [logins](data-sets.md#logins).
+Anything asked of the host has one of four answers: what is there, nothing there, could not be read, or conflicting. What could not be read is shown as `could not be read` with what was asked and the reason. When two parts conflict, the lane shows `conflicting` and names both. See [two routers](the-move.md#two-routers-for-one-web-address) and [logins](data-sets.md#logins).
 
-## The inventory cards
+## Refreshing status
 
-The `/running` JSON carries the lane cards. Each has a title, conditions, maintenance time and rows for its route, findings, parts and recent requests. The Odoo views read the same host when refreshed. A failed request remains visible beside the verified serving build.
+Refresh the Odoo list to read the host again. The Lanes view shows the latest move result beside the verified serving build. The request API shows individual attempts and host actions.
 
 ## Known and not fixed
 
-- **The page reads containers and routes at two moments**, so during a switch it can show the retired instance and no instance receiving visitors for one read.
-- **The page does not show where a route to another lane's instance goes.** `/running` answers it.
-- **While a start is between making a login and making its container, a reading can find that login held by no container.** A call is at work then, so the page shows it as under way. The removal of logins reads the server first and the containers after, so it never takes that login.
+- **The inventory reads containers and routes at two moments**, so during a switch it can show the retired instance and no instance receiving visitors for one read.
+- **A start can be between making a login and making its container.** The inventory can find that login held by no container while the move is under way. Login removal reads the server before containers to preserve that login.
 - **A container that Docker keeps refusing to describe stops every call.** Every answer is cleaned of the secrets containers hold, so each call first describes every container, and answers `503` when one cannot be described.
 
 ## Measured

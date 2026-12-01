@@ -460,12 +460,6 @@ def test_a_result_already_saved_stands_whatever_comes_after_it(lane: Lane, pause
 NEVER_STARTED = "kennethreitz/httpbin@sha256:599fe5e5073102dbb0ee3dbb65f049dab44fa9fc251f6835c9990f8fb196a72b"
 
 
-def request_row_of(lane: Lane, request: int) -> tuple[list[str], str]:
-    card = next(card for card in read_running()["cards"] if card["title"] == f"{lane.product} · {lane.lane}")
-    row = next(row for row in card["rows"] if row["name"] == f"Request {request}")
-    return [pill["text"] for pill in row["pills"]], row["note"]
-
-
 def test_a_move_held_before_its_switch_finishes_as_asked_then_the_newest_waiting_runs_and_one_that_waited_between_never_starts() -> (
     None
 ):
@@ -496,8 +490,7 @@ def test_a_move_held_before_its_switch_finishes_as_asked_then_the_newest_waiting
     ), replaced
     assert (ran_next["stands"], ran_next["answer"]["outcome"], builds_of(SITE)) == ("done", "switched", [SITE.builds[2]]), ran_next
     assert (loop.failures, loop.answers_in_order()) == ([], list(SITE.answers))
-    pills, note = request_row_of(SITE, second["id"])
-    assert (pills, f"was replaced by request {third['id']} while it waited" in note) == (["replaced"], True)
+    assert replaced["replaced_by"] == third["id"]
 
 
 def test_a_move_to_the_build_already_active_cancelled_before_its_result_is_saved_ends_as_cancelled() -> None:
@@ -709,13 +702,11 @@ def test_a_move_held_before_its_switch_and_killed_four_times_is_still_at_work_an
         kill_held_launchplane()
     wait_until_stopped_at("before.proxy.switch", seconds=120)
     at_work = ask(f"/requests/{asked['id']}")[1]
-    pills, note = request_row_of(SITE, asked["id"])
     assert (at_work["stands"], [attempt["ended"] for attempt in at_work["attempts"]], case.now_serves(A)) == (
         "working",
         [*["interrupted"] * 4, None],
         True,
     )
-    assert (pills, "Taken up 5 times" in note, "Launchplane stopped" in note) == (["working"], True, True), note
     is_finished_as_asked_once_let_go(case, asked)
 
 
@@ -943,7 +934,6 @@ def test_a_move_killed_with_the_start_of_its_background_service_written_and_not_
             kill_held_launchplane()
             let_go()
             ended = request_ended(asked)
-            note = request_row_of(LEDGER, asked)[1]
     finally:
         let_go()
     service = written["command"]["container"]
@@ -956,7 +946,6 @@ def test_a_move_killed_with_the_start_of_its_background_service_written_and_not_
     )
     assert [(each["attempt"], each["outcome"] and each["outcome"]["made"]) for each in starts] == [(1, None), (2, True)]
     assert ended["answer"]["did"].count(f"start {service}") == 1
-    assert (f"start {service}: may have been sent, no answer; " in note, f"start {service}: done" in note) == (True, True)
     assert (answering(LEDGER), beside.failures, beside.answers_in_order()) == (LEDGER.answers[1], [], [untouched.answers[0]])
 
 
@@ -979,7 +968,6 @@ def test_a_move_killed_once_its_instances_login_is_made_and_before_the_instance_
             kill_held_launchplane()
             let_go()
             ended = request_ended(asked)
-            note = request_row_of(LEDGER, asked)[1]
     finally:
         let_go()
     left, lines = made["command"]["login"], login_lines(ended)
@@ -1001,5 +989,4 @@ def test_a_move_killed_once_its_instances_login_is_made_and_before_the_instance_
     assert (dids[1], [each["outcome"]["made"] for each in lines]) == (f"remove the login {left} from {database}", [True] * 4)
     assert len(set(dids)) == 4
     assert [each for each in ended["answer"]["did"] if " the login " in each] == dids
-    assert [note.index(f"{did}: done") for did in dids] == sorted(note.index(f"{did}: done") for did in dids)
     assert (answering(LEDGER), beside.failures, beside.answers_in_order()) == (LEDGER.answers[1], [], [untouched.answers[0]])

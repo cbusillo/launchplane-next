@@ -236,18 +236,20 @@ class ContainerHost:
         address: str,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        *,
+        secrets: HostSecrets | None = None,
     ) -> None:
         self.client = client
         self.address = address
         self.sleep = sleep
         self.clock = clock
-        self.secrets = HostSecrets()
+        self.secrets = secrets if secrets is not None else HostSecrets()
         self.storage = Storage.configured(client, address)
         self.images = HostImages(client, address, self.secrets)
         self.logins = HostLogins(client, address, self.secrets)
 
     @classmethod
-    def from_environment(cls) -> ContainerHost:
+    def from_environment(cls, *, secrets: HostSecrets | None = None) -> ContainerHost:
         address = os.environ["LAUNCHPLANE_CONTAINER_HOST"]
         credentials = Path(os.environ["LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS"])
         tls = TLSConfig(
@@ -256,7 +258,7 @@ class ContainerHost:
             verify=True,
         )
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
-        return cls(client, address)
+        return cls(client, address, secrets=secrets)
 
     def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | None) -> object:
         marks = PRODUCT_LABEL if lane is None else [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]

@@ -14,7 +14,7 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import NeedsOperator, Waiting
+from launchplane.act import NeedsOperator
 from launchplane.control_release import DIGEST, is_control
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.instance import BACK_SOON, LaneBuild, Reading, Verdict
@@ -40,6 +40,7 @@ from launchplane.record import (
     lane_turn,
     said,
 )
+from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Command, PutBack, Sent, Stop
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -139,17 +140,17 @@ class RequestStore:
             if owner is not None and owner != request["product_id"].id:
                 raise NeedsOperator(f"The preview at {lane}.{product}.test belongs to a different product registration.")
             if key in owners and owner is None:
-                raise Waiting(
+                raise NeedsOperator(
                     f"Scratch cannot prove that the existing resources at {lane}.{product}.test belong to this registration."
                 )
             found = resolved.reading.lane(product, lane)
             if found.route.names - {BACK_SOON, *(part.container for part in found.instances)}:
-                raise Waiting(f"Scratch cannot identify the preview instance routed at {found.web_address}.")
+                raise NeedsOperator(f"Scratch cannot identify the preview instance routed at {found.web_address}.")
             if any(
                 part.generation == generation and (part.other_image is not None or part.build != target.build)
                 for part in found.instances
             ):
-                raise Waiting(f"The preview at {found.web_address} has a candidate whose image cannot be confirmed.")
+                raise NeedsOperator(f"The preview at {found.web_address} has a candidate whose image cannot be confirmed.")
             return resolved.reading
 
     def admit(self, asked: Asked, by: int, key: str) -> Request:
@@ -220,7 +221,14 @@ class RequestStore:
                     registration = lanes.create({"product_id": product.id, "name": asked.lane})
                 matching = model.create(
                     asked.model_dump(mode="json")
-                    | {"build": build, "run": run, "asked_by_id": by, "lane_id": registration.id, "product_id": product.id}
+                    | {
+                        "build": build,
+                        "run": run,
+                        "asked_by_id": by,
+                        "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None),
+                        "lane_id": registration.id,
+                        "product_id": product.id,
+                    }
                 )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
             records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
@@ -235,11 +243,6 @@ class RequestStore:
         with self.transaction() as env:
             rows = records(env, MoveRequest).search([("stands", "in", ["waiting", "working"])])
             return [with_history(r) for r in rows]
-
-    def recently_ended(self) -> list[Request]:
-        with self.transaction() as env:
-            rows = records(env, MoveRequest).search([("stands", "in", ENDED)], order="ended_at desc, id desc", limit=20)
-            return [as_request(r) for r in rows]
 
     def ended_lately(self) -> list[Kept]:
         since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=MINUTES_AN_ENDED_REQUEST_IS_SHOWN)
@@ -335,9 +338,11 @@ class RequestStore:
             event = records(row.env, EventRecord).browse(line)
             if event["attempt_id"]["request_id"] != row["request_id"]:
                 raise Interrupted("The host command belongs to another request.")
+            # noinspection PyUnnecessaryCast
+            previous = cast(dict[str, JsonValue], event["outcome"] or {})
             event.write(
                 {
-                    "outcome": (event["outcome"] or {}) | outcome.model_dump(mode="json", exclude_unset=True),
+                    "outcome": self.gate.clean(previous | outcome.model_dump(mode="json", exclude_unset=True)),
                     "error": self.gate.clean(error) or event.error,
                 }
             )
@@ -370,7 +375,12 @@ class RequestStore:
             lock_requests(row)
             if row.stands not in ENDED and not row.cancel_asked_at:
                 now = datetime.now(UTC).replace(tzinfo=None)
-                values: dict[str, Any] = {"cancel_asked_at": now, "cancel_asked_by_id": by, "retry_at": False}
+                values: dict[str, Any] = {
+                    "cancel_asked_at": now,
+                    "cancel_asked_by_id": by,
+                    "cancel_asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None),
+                    "retry_at": False,
+                }
                 if row.stands == "waiting":
                     values.update(stands="cancelled", ended_at=now, answer=PutBack().model_dump())
                 row.write(values)
@@ -387,12 +397,17 @@ class RequestStore:
             if not row.cancel_refused:
                 row.write({"cancel_refused": self.gate.clean(why)})
 
-    def give_up(self, request: int, last: int) -> Request | None:
+    def give_up(self, request: int, last: int, *, interrupted: bool = False) -> Request | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
             lock_requests(row)
-            attempts = row["attempt_ids"]
-            if row.stands != "working" or row.cancel_asked_at or attempts[-1:].id != last or not all(attempts.mapped("ended")):
+            attempts: AttemptRecord = row["attempt_ids"]
+            if row.stands != "working" or row.cancel_asked_at or attempts[-1:].id != last:
                 return None
-            row.write({"stands": "failed", "error": GIVEN_UP, "ended_at": datetime.now(UTC).replace(tzinfo=None)})
+            unfinished = attempts.filtered(lambda attempt: not attempt.ended)
+            if unfinished and (not interrupted or unfinished != attempts[-1:]):
+                return None
+            now = datetime.now(UTC).replace(tzinfo=None)
+            unfinished.write({"ended": "interrupted", "ended_at": now})
+            row.write({"stands": "failed", "error": GIVEN_UP, "ended_at": now})
             return as_request(row)

@@ -54,7 +54,7 @@
             <list create="0" edit="0" delete="0" default_order="id desc">
                 <field name="product_id"/><field name="lane_id"/><field name="work"/><field name="build"/>
                 <field name="stands" string="Status"/><field name="wait_reason"/><field name="next_actor"/><field name="expected_by"/><field name="overdue"/>
-                <field name="asked_by_id" string="Requested by"/><field name="create_date" string="Requested at"/>
+                <field name="asked_by"/><field name="create_date" string="Requested at"/>
             </list>
         </field>
     </record>
@@ -72,7 +72,7 @@
                 <group><field name="product_id" invisible="not product_id"/><field name="product" invisible="product_id"/>
                     <field name="lane_id" invisible="not lane_id"/><field name="lane" invisible="lane_id"/>
                     <field name="work"/><field name="build"/>
-                    <field name="stands" string="Status"/><field name="asked_by_id" string="Requested by"/>
+                    <field name="stands" string="Status"/><field name="asked_by"/>
                     <field name="create_date" string="Requested at"/><field name="ended_at" string="Ended at"/>
                 </group>
                 <group invisible="not wait_reason">
@@ -81,7 +81,7 @@
                     <field name="retry_at" invisible="not retry_at"/><field name="expected_by"/><field name="overdue"/>
                 </group>
                 <group invisible="not error"><field name="error"/></group>
-                <group><field name="cancel_asked_by_id" invisible="not cancel_asked_by_id"/>
+                <group><field name="cancel_asked_by" invisible="not cancel_asked_by"/>
                     <field name="replaced_by_id" invisible="not replaced_by_id"/></group>
                 <field name="attempt_ids" readonly="1"><list create="0" edit="0" delete="0">
                     <field name="create_date" string="Started"/><field name="ended_at" string="Ended at"/><field name="ended" string="Result"/>

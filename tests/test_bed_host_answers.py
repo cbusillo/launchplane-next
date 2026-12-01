@@ -259,10 +259,9 @@ def test_two_routers_on_one_web_address_show_as_one_conflict_naming_both_and_a_m
         shown = read_running()
         [conflict] = [each["sentence"] for each in judged(product, lane)["findings"] if each["shown"] == "conflicting"]
         [web_address] = [each for each in shown["web_addresses"] if each["web_address"] == address]
-        [card] = [each for each in shown["cards"] if each["title"] == f"{product} · {lane}"]
         assert f"the router {name}@file to {target or serving['container']}" in conflict
         assert f"the router {address}@file to {serving['container']}" in conflict
-        assert (web_address["says"], web_address["error"], card["rows"][0]["note"]) == ("conflicting", conflict, conflict)
+        assert (web_address["says"], web_address["error"]) == ("conflicting", conflict)
         assert (status, kept["stands"], kept["answer"], conflict in kept["error"]) == (202, "working", None, True), kept
         assert of_lane(shown["instances"], product, lane) == [serving | {"receives_visitors_for": None}]
     finally:

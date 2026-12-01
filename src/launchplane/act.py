@@ -36,7 +36,6 @@ from launchplane.judge import (
     Judgement,
     WebAddressJudged,
     Work,
-    WorkUnread,
     is_loaded_as_written,
     judge,
     web_addresses_judged,
@@ -201,10 +200,7 @@ class Status:
     lanes: list[Judgement]
     web_addresses: list[WebAddressJudged]
     requests: list[Kept] = field(default_factory=list[Kept])
-    record_error: str | None = None
     cancels: list[Kept] = field(default_factory=list[Kept])
-    # What the gate answers for each move being worked that a cancel was asked of. None is a gate that gave no answer.
-    cancels_decided: dict[int, GateAnswer | None] = field(default_factory=dict[int, GateAnswer | None])
 
 
 # Only the process that was started is switched to. One Docker started in its place may answer where the first did not.
@@ -452,15 +448,6 @@ class Lanes:
         except RecordError as error:
             return ProductError(str(error))
 
-    @staticmethod
-    def kept_or_why_not[Read](read: Callable[[], list[Read]], unread: str | None = None) -> tuple[list[Read], str | None]:
-        if unread is not None:
-            return [], unread
-        try:
-            return read(), None
-        except RecordError as error:
-            return [], str(error)
-
     def read_status(
         self,
         only: Lane | None = None,
@@ -472,7 +459,7 @@ class Lanes:
         # A request taken up or ended while the host is read is at work on what was read.
         if deadline is None:
             deadline = monotonic() + INVENTORY_SECONDS
-        before, unread_before = self.kept_or_why_not(self.read_unfinished)
+        before = self.read_unfinished()
         by_name = cache(self.description_of)
         reading = self.read(
             EVERY_LANE if only is None else Scope(lane=only, web_addresses=True),
@@ -481,33 +468,22 @@ class Lanes:
             describe=by_name,
             describe_lane=describe_lane,
         )
-        requests, unread_after = self.kept_or_why_not(self.read_unfinished, unread_before)
-        cancels, record_error = self.kept_or_why_not(self.read_ended, unread_after)
+        requests = self.read_unfinished()
+        cancels = self.read_ended()
         # A request that ended between the two readings is shown once, as ended.
         ended = {each.id for each in cancels}
-        requests = [] if record_error else [each for each in requests if each.id not in ended]
+        requests = [each for each in requests if each.id not in ended]
         at_work = {(each.product, each.lane): each.work for each in (*before, *requests) if each.stands is Stands.WORKING}
-        # With either reading of the record missing, which lane a request is at work on is not known for any lane.
-        unread = None if record_error is None else WorkUnread(record_error)
         observed = [lane for lane in reading.lanes() if only is None or lane == only]
         judgements = [
             judge(
                 reading.lane(product, lane),
                 (describe_lane(product, lane).product if describe_lane else by_name(product)),
-                unread or at_work.get((product, lane)),
+                at_work.get((product, lane)),
             )
             for product, lane in observed
         ]
-        marked = [each for each in requests if (each.work, each.stands) == (Work.MOVE, Stands.WORKING) and each.cancel_asked_at]
-        decided = {each.id: self.cancel_decided(each) for each in marked}
-        return Status(reading, judgements, web_addresses_judged(reading), requests, record_error, cancels, decided)
-
-    # Asked as the gate is, and nothing is started to ask it: a status call changes nothing.
-    def cancel_decided(self, request: Kept) -> GateAnswer | None:
-        try:
-            return self.proxy.gate.verdict(web_address_of(request.product, request.lane), request.generation)
-        except ContainerHostError, ProxyError:
-            return None
+        return Status(reading, judgements, web_addresses_judged(reading), requests, cancels)
 
     # The lane is read, and then the gate is asked, so the gate's answer is never older than the reading it is set beside.
     def move(

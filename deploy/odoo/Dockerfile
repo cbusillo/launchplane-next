@@ -17,4 +17,5 @@ ENV PYTHONPATH=/opt/project/src:/opt/extra_addons
 ARG LAUNCHPLANE_REVISION=development
 RUN printf '%s\n' "$LAUNCHPLANE_REVISION" > /opt/project/revision
 LABEL org.opencontainers.image.revision=$LAUNCHPLANE_REVISION
+LABEL launchplane.executor.crash-window=enabled
 USER ubuntu

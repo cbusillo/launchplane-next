@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, model_validator
 from launchplane.data_set import login_of
 from launchplane.instance import LaneRoute, Verdict
 from launchplane.judge import Work
-from launchplane.secret_boundary import JsonValue, Secrets, carries_a_secret, cleaned_value
+from launchplane.secret_boundary import JsonValue, KnownSecrets, carries_a_secret, cleaned_value
 from launchplane.steps import Command, PutBack, Sent
 from launchplane.telling import TO_PUT_BACK
 
@@ -27,10 +27,6 @@ class RecordError(Exception):
 
 
 # Writing a request may or may not have reached the record, so the request may be worked.
-class Unconfirmed(RecordError):
-    pass
-
-
 class Refused(Exception):
     pass
 
@@ -47,7 +43,7 @@ class Interrupted(Exception):
 # The one place every value passes on its way into the record, which outlives the container that holds a secret. What a
 # caller sent is refused when it carries a secret a container holds; what Launchplane writes itself is cleaned of it.
 class Gate:
-    def __init__(self, secrets: Secrets) -> None:
+    def __init__(self, secrets: KnownSecrets) -> None:
         self.secrets = secrets
 
     def refuse(self, *values: JsonValue) -> None:
@@ -245,16 +241,6 @@ class WorkerRecord(Protocol):
     ) -> bool: ...
     def cancel_asked(self, request: int) -> bool: ...
     def refuse_cancel(self, request: int, why: str) -> None: ...
-
-
-class Record(WorkerRecord, Protocol):
-    def write(self, asked: Asked, asked_by: str, idempotency_key: str | None) -> Request: ...
-    def kept_for(self, asked: Asked, idempotency_key: str) -> Request | None: ...
-    def unfinished(self) -> list[Kept]: ...
-    def recently_ended(self) -> list[Request]: ...
-    def ended_lately(self) -> list[Kept]: ...
-    def give_up(self, request: int, last: int) -> Request | None: ...
-    def cancel(self, request: int, by: str) -> Request | None: ...
 
 
 # A caller never needs its key shown back, so only this is kept: a key that is a secret cannot be read from the record.

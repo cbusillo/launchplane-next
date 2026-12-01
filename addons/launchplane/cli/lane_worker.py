@@ -1,3 +1,4 @@
+import logging
 import signal
 from contextlib import closing
 from threading import Event
@@ -6,7 +7,24 @@ from typing import TYPE_CHECKING, cast
 
 from odoo.cli import Command
 from odoo.orm.registry import Registry
+from odoo.sql_db import db_connect
 from odoo.tools import config
+from psycopg2 import OperationalError
+from psycopg2.errors import UndefinedTable
+
+log = logging.getLogger(__name__)
+
+
+def requests_left_working(database: str) -> tuple[int, ...]:
+    try:
+        with db_connect(database).cursor() as cr:
+            cr.execute(  # pyright: ignore[reportUnknownMemberType]
+                "SELECT DISTINCT a.request_id FROM launchplane_attempt a JOIN launchplane_request r ON r.id = a.request_id "
+                "WHERE a.ended IS NULL AND r.stands = 'working' ORDER BY a.request_id"
+            )
+            return tuple(row[0] for row in cr.fetchall())
+    except OperationalError, UndefinedTable:
+        return ()
 
 
 class LaneWorker(Command):
@@ -16,24 +34,45 @@ class LaneWorker(Command):
     def run(args: list[str]) -> None:
         config.parse_config(args, setup_logging=True)
         if TYPE_CHECKING:
+            from ..boundary import install
+            from ..executor import restart_window
+        else:
+            from odoo.addons.launchplane.boundary import install
+            from odoo.addons.launchplane.executor import restart_window
+
+        install()
+        # noinspection PyUnnecessaryCast
+        [database] = cast(list[str], config["db_name"])
+        with restart_window(lambda: requests_left_working(database)) as window:
+            if window.stopped:
+                number = window.request()
+                if number is None:
+                    log.error("The lane worker stopped at its crash limit. No single request could be identified.")
+                else:
+                    log.error("The lane worker stopped at its crash limit while handling request %s.", number)
+                return
+            LaneWorker.serve(database)
+
+    @staticmethod
+    def serve(database: str) -> None:
+        if TYPE_CHECKING:
+            from ..boundary import container_host
             from ..executor import running_executor
             from ..self_move import BedLanes
             from ..store import RequestStore
         else:
+            from odoo.addons.launchplane.boundary import container_host
             from odoo.addons.launchplane.executor import running_executor
             from odoo.addons.launchplane.self_move import BedLanes
             from odoo.addons.launchplane.store import RequestStore
 
-        from launchplane.container_host import ContainerHost
         from launchplane.proxy import TraefikProxy
         from launchplane.record import Gate
         from launchplane.worker import SECONDS_BETWEEN_LOOKS, Worker
 
         # noinspection PyUnnecessaryCast
-        [database] = cast(list[str], config["db_name"])
-        # noinspection PyUnnecessaryCast
         registry = cast(Registry, Registry(database))
-        host = ContainerHost.from_environment()
+        host = container_host()
         with closing(host.client), running_executor():
             store = RequestStore(registry, Gate(host))
             stopped = Event()

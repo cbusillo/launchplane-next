@@ -55,7 +55,7 @@ services:
   worker:
     <<: *odoo
     # noinspection ComposeUnknownValues
-    restart: "on-failure:10"
+    restart: ${LAUNCHPLANE_WORKER_RESTART:-on-failure}
     env_file:
       - path: ./private/registry.env
         required: false

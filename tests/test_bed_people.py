@@ -295,7 +295,7 @@ def test_replacement_registration_cannot_read_the_old_host_resources() -> None:
         response.raise_for_status()
         leaked = [
             key
-            for key in ("lanes", "instances", "data_sets", "networks", "web_addresses", "cards")
+            for key in ("lanes", "instances", "data_sets", "networks", "web_addresses")
             if name in json.dumps(response.json()[key])
         ]
         counts = {model: rpc(second, model, "search_count", [domain])["result"] for model in models}

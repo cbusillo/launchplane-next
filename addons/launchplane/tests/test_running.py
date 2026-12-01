@@ -142,7 +142,7 @@ class TestRunning(TransactionCase):
         )
         shown = select_products(source, {("own", "testing", "owned-move"): 1})
         lane = judge(shown.lane("own", "testing"), Product(), None)
-        answer = running_answer(Status(shown, [lane], web_addresses_judged(shown)), product_scoped=True)
+        answer = running_answer(Status(shown, [lane], web_addresses_judged(shown)))
         self.assertEqual(answer.web_addresses[0].says, "conflicting")
         self.assertEqual(answer.instances[0].mounts[0].path, "/files")
         self.assertEqual(len(answer.instances[0].networks), 1)

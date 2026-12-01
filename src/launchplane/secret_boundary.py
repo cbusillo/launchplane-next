@@ -2,7 +2,8 @@ import json
 import logging
 import sys
 from collections.abc import Collection
-from typing import Protocol, TextIO, override
+from copy import copy
+from typing import Protocol, TextIO, cast, override
 
 SECRET_REMOVED = "[a secret Launchplane gave this lane, removed]"  # noqa: S105 what replaces a secret, not one
 JSON = "application/json"
@@ -44,8 +45,31 @@ def cleaned_body(body: bytes, media_type: str, secrets: Collection[str]) -> byte
     return cleaned(text, secrets).encode()
 
 
+class KnownSecrets(Protocol):
+    def secrets_seen(self) -> frozenset[str]: ...
+
+
+class CleanedRecord(logging.Filter):
+    def __init__(self, secrets: KnownSecrets) -> None:
+        super().__init__()
+        self.secrets = secrets
+
+    @override
+    def filter(self, record: logging.LogRecord) -> logging.LogRecord:
+        safe = copy(record)
+        secrets = self.secrets.secrets_seen()
+        safe.msg, safe.args = record.getMessage(), ()
+        if record.exc_info:
+            safe.exc_text = logging.Formatter().formatException(record.exc_info)
+            safe.exc_info = None
+        for name, value in vars(safe).items():
+            if isinstance(value, str):
+                setattr(safe, name, cleaned(value, secrets))
+        return safe
+
+
 class CleanedStream(logging.StreamHandler[TextIO]):
-    def __init__(self, secrets: Secrets, stream: TextIO) -> None:
+    def __init__(self, secrets: KnownSecrets, stream: TextIO) -> None:
         super().__init__(stream)
         self.secrets = secrets
 
@@ -55,4 +79,28 @@ class CleanedStream(logging.StreamHandler[TextIO]):
 
     @override
     def handleError(self, record: logging.LogRecord) -> None:
-        sys.stderr.write(f"A log line from {record.name} could not be written, and is not repeated here uncleaned.\n")
+        name = cleaned(record.name, self.secrets.secrets_seen())
+        sys.stderr.write(f"A log line from {name} could not be written, and is not repeated here uncleaned.\n")
+
+
+def clean_logs(secrets: KnownSecrets) -> None:
+    loggers = [
+        logging.getLogger(),
+        *(logger for logger in logging.Logger.manager.loggerDict.values() if isinstance(logger, logging.Logger)),
+    ]
+    for logger in loggers:
+        for handler in tuple(logger.handlers):
+            if isinstance(handler, CleanedStream) or any(isinstance(rule, CleanedRecord) for rule in handler.filters):
+                continue
+            if type(handler) is logging.StreamHandler:
+                # noinspection PyUnnecessaryCast
+                stream = cast(logging.StreamHandler[TextIO], handler)
+                safe = CleanedStream(secrets, stream.stream)
+                safe.setLevel(stream.level)
+                safe.setFormatter(stream.formatter)
+                for rule in stream.filters:
+                    safe.addFilter(rule)
+                logger.removeHandler(stream)
+                logger.addHandler(safe)
+            else:
+                handler.addFilter(CleanedRecord(secrets))

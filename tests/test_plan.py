@@ -770,3 +770,12 @@ def test_an_interrupted_preview_resumes_the_exact_created_candidate_and_checks_i
     running = new.model_copy(update={"state": InstanceState.RUNNING})
     resumed = replace(move, judged=Given(instances=(running,)).judged(Work.MOVE, Product()), done=(StartStopped(new.container),))
     assert decide_move(resumed) == Product().check(new.container)
+
+
+@pytest.mark.parametrize("state", [InstanceState.STOPPED, InstanceState.RESTARTING])
+def test_a_recovered_preview_that_exits_again_is_not_started_again(state: InstanceState) -> None:
+    stopped = NEW.model_copy(update={"generation": GENERATION, "state": state})
+    judged = Given(instances=(stopped,)).judged(Work.MOVE, Product())
+    move = replace(a_move(judged, (StartStopped(stopped.container),), NO_VERDICT, Product()), recover_first=True)
+    refusal = decide_move(move)
+    assert isinstance(refusal, Stop) and "stopped again" in refusal.reason

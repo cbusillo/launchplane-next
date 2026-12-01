@@ -1,10 +1,91 @@
 import fcntl
-from collections.abc import Generator
+import json
+import os
+import time
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
+from uuid import UUID
 
 from odoo.tools import config
+
+CRASH_LIMIT = 10
+CRASH_WINDOW_SECONDS = 300
+
+
+@dataclass(frozen=True)
+class Crash:
+    at: float
+    requests: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class CrashWindow:
+    running: bool = False
+    stopped: bool = False
+    crashes: tuple[Crash, ...] = ()
+
+    def restarting(self, now: float, open_requests: Callable[[], tuple[int, ...]]) -> CrashWindow:
+        if self.stopped:
+            return CrashWindow(running=True)
+        recent = tuple(crash for crash in self.crashes if now - CRASH_WINDOW_SECONDS < crash.at <= now)
+        if self.running:
+            recent += (Crash(now, open_requests()),)
+        exhausted = len(recent) >= CRASH_LIMIT
+        return CrashWindow(running=not exhausted, stopped=exhausted, crashes=recent)
+
+    def request(self) -> int | None:
+        if not self.stopped or not self.crashes:
+            return None
+        suspects = set(self.crashes[0].requests).intersection(*(crash.requests for crash in self.crashes[1:]))
+        return next(iter(suspects)) if len(suspects) == 1 else None
+
+
+def crash_file() -> Path:
+    slot = UUID(value).hex if (value := os.getenv("LAUNCHPLANE_CONTROL_SLOT")) else "compose"
+    return presence_file().with_name(f"launchplane-executor-{slot}.json")
+
+
+def read_window(path: Path) -> CrashWindow:
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return CrashWindow()
+    return CrashWindow(
+        data["running"], data["stopped"], tuple(Crash(item["at"], tuple(item["requests"])) for item in data["crashes"])
+    )
+
+
+def write_window(path: Path, window: CrashWindow) -> None:
+    temporary = path.with_suffix(".new")
+    with temporary.open("w") as stream:
+        json.dump(asdict(window), stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def executor_stop() -> CrashWindow | None:
+    window = read_window(crash_file())
+    return window if window.stopped else None
+
+
+@contextmanager
+def restart_window(open_requests: Callable[[], tuple[int, ...]]) -> Generator[CrashWindow]:
+    path = crash_file()
+    with path.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield CrashWindow(running=True)
+            return
+        started = read_window(path).restarting(time.time(), open_requests)
+        write_window(path, started)
+        yield started
+        if started.running:
+            write_window(path, CrashWindow(crashes=started.crashes))
 
 
 def presence_file() -> Path:

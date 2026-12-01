@@ -13,7 +13,7 @@ import requests
 from odoo.modules import db
 from odoo.tools import config
 
-from launchplane.act import Cancelled, Lanes, Scope, Stopped, Waiting
+from launchplane.act import Cancelled, Lanes, NeedsOperator, Scope, Stopped, Waiting, settle
 from launchplane.container_host import ContainerHost
 from launchplane.control_gate import gate
 from launchplane.control_release import (
@@ -29,11 +29,14 @@ from launchplane.control_release import (
     web_name,
 )
 from launchplane.gate import Answer
-from launchplane.instance import LaneBuild, LaneRoute, Verdict, WrittenRoute
-from launchplane.plan import too_late_to_cancel
+from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict, WrittenRoute, web_address_of
+from launchplane.judge import Judgement, Work
+from launchplane.plan import Step, own_part_step, too_late_to_cancel
+from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Interrupted
-from launchplane.steps import MoveResult, Outcome, PutBack, Sent
+from launchplane.steps import Cancel, CannotPutBack, Done, MoveResult, Outcome, PutBack, Sent
+from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Said, Witness
 
 from .requests import PREVIEW
@@ -195,12 +198,31 @@ class BedLanes(Lanes):
         if is_control(target.product, target.lane):
             return move_control(target, generation, attempt, witness, self.stopping)
         preview = bool(PREVIEW.fullmatch(target.lane))
-        if preview:
+        if preview and witness.cancel_asked():
+            address = web_address_of(target.product, target.lane)
+            if self.gate(witness).abandon(address, generation).verdict is Verdict.ABANDONED:
+                try:
+                    self.operation_product(target.product, generation)
+                except ProductError:
+                    return self.put_back_preview(target, generation, attempt, witness)
+        elif preview:
             self.read(
                 Scope(lane=(target.product, target.lane)),
                 select=partial(self.store.prove_preview, generation, target=target),
             )
         return super().move(target, generation, attempt, witness, recover_first=preview and target.published)
+
+    def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
+        product = Product()
+
+        def next_step(judged: Judgement, done: tuple[HostEvent, ...], _cancel: Cancel | None) -> Step[PutBack] | CannotPutBack:
+            lane = judged.lane
+            if BACK_SOON in lane.route.names and lane.route.installed_by.partition(" ")[0] == generation:
+                raise NeedsOperator("Restore the preview registration before bringing its original data back from maintenance.")
+            move = self.release(judged, done, target, product, generation, attempt, witness)
+            return own_part_step(move, repairs=True) or Done(PutBack())
+
+        return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
 
     @override
     def abandon(self, product: str, lane: str, generation: str) -> str | None:

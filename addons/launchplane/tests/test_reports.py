@@ -120,6 +120,37 @@ class TestReports(HttpCase):
         ticket.with_user(self.staff).write({"team_id": self.accounts[1][1]["team_id"].id})
         self.assertFalse(ticket["launchplane_request_id"])
 
+    def test_client_reads_kept_actors_and_the_request_survives_their_deletion(self) -> None:
+        client, product = self.accounts[0]
+        operator = self._make_user("request.other-admin", "base.group_system")
+        row = self.env["launchplane.request"].create(
+            {
+                "product_id": product.id,
+                "product": product["name"],
+                "lane": "testing",
+                "work": "moving",
+                "asked_by_id": operator.id,
+                "asked_by": operator["login"],
+                "cancel_asked_by_id": operator.id,
+                "cancel_asked_by": operator["login"],
+                "stands": "cancelled",
+            }
+        )
+        self.assertFalse(operator.with_user(client).has_access("read"))
+        self._sign_in(client)
+        view = self._rpc("launchplane.request", "get_views", [[(False, "form")]])["result"]["views"]["form"]["arch"]
+        self.assertIn('name="asked_by"', view)
+        self.assertIn('name="cancel_asked_by"', view)
+        self.assertNotIn('name="asked_by_id"', view)
+        specification: dict[str, dict[str, object]] = {"asked_by": {}, "cancel_asked_by": {}, "stands": {}}
+        before = self._rpc("launchplane.request", "web_read", [row.ids, specification])["result"]
+        self.assertEqual(
+            before, [{"id": row.id, "asked_by": operator["login"], "cancel_asked_by": operator["login"], "stands": "cancelled"}]
+        )
+        operator.unlink()
+        self.assertFalse(row["asked_by_id"] or row["cancel_asked_by_id"])
+        self.assertEqual(self._rpc("launchplane.request", "web_read", [row.ids, specification])["result"], before)
+
     def test_authentik_client_claim_opens_the_restricted_backend(self) -> None:
         caller = self._make_user("company.watch", "base.group_user")
         provider = self.env["auth.oauth.provider"].create(

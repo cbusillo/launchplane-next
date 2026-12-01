@@ -68,8 +68,6 @@ def remove(env: api.Environment, prefix: str) -> None:
     products.unlink()
     users = env["res.users"].search([("login", "in", names)])
     partners = users["partner_id"]
-    for actor in ("asked_by_id", "cancel_asked_by_id"):
-        requests.search(fields.Domain(actor, "in", users.ids)).write({actor: False})
     users.unlink()
     partners.unlink()
     env.cr.commit()

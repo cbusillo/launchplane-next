@@ -167,7 +167,7 @@ After Launchplane is killed mid-release and starts again, its [request](requests
 
 A move and the end of maintenance answer for the instance they serve from and that instance's data set. A fault in another data set of the lane is in the judgement and on the page, and does not stop them.
 
-See [the inventory cards](what-is-running.md#the-inventory-cards) for how the API presents a lane.
+See [the inventory response](what-is-running.md#the-answer) for how the API presents a lane.
 
 A web part, a background service and a database server are each made with the restart policy `unless-stopped`: see [what stays stopped](maintenance.md#what-stays-stopped).
 

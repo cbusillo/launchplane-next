@@ -40,10 +40,11 @@ A retire reports the previously observed route target, removed containers and re
 | `work` | `moving`, `retiring`, `beginning maintenance`, `ending maintenance` or `copying`. |
 | `build`, `delete_data_set` | Exactly what was asked: the build of a move, the data set a retire named for deleting. |
 | `run` | The [publishing run](odoo.md#a-build-is-a-publishing-run) a website or Odoo move named. Its `build` is then the image that run was verified to have published. |
-| `asked_by`, `asked_at` | The address the call came from, and when. Nobody is known by name yet. |
+| `asked_by`, `asked_at` | The recorded login of the requester and the time of admission. Older requests keep their historical actor text. |
 | `stands` | `waiting`, `working`, `done`, `failed`, `cancelled` or `replaced`. |
 | `ended_at`, `answer`, `error` | When it ended; the result a caller reads at the request’s location, or for a cancelled request what [cancelling](#cancelling) left; the real error of a request that failed, or why a request that is still working is not finished yet. |
-| `cancel_asked_at`, `cancel_asked_by` | When a cancel was asked, and by what: `a call from the address <address>`. `null` when none was asked. A request written before November 20, 2026 may say `request <id>`: a newer request then cancelled the older. |
+| `cancel_asked_at`, `cancel_asked_by` | When a cancel was requested and the recorded login of the person who requested it. Both are `null` if there is no cancel. Older requests keep their historical actor text. |
+| `wait_reason`, `next_actor`, `wait_since`, `expected_by`, `overdue` | What the request is waiting for, who can advance it, and whether the expected work window has passed. |
 | `replaced_by` | The newer request for the lane that took the waiting place from this one. `null` unless it stands as `replaced`. |
 | `cancel_refused` | Why a cancel that was asked was not carried out: see [cancelling](#cancelling). For a move it is written by whoever learns it at the gate, the call that cancels or the worker. |
 | `attempts` | Each time a worker took the request up: `number`, `began_at`, `ended_at`, and `ended` as `done`, `failed`, `cancelled`, `interrupted`, or `unfinished` for a request that could not be ended yet. A request at work that has more than one was taken up again that often, and the last one that is over says why: `interrupted` is a Launchplane that stopped, or lost its record, while at work on it, and `unfinished` has its reason in `error`. |
@@ -62,8 +63,6 @@ An edit of a lane's routes file and a release's switch are each one command sent
 
 What is put down to a request this way changes two answers and nothing else. Ending maintenance that finds its lane already out answers `ended`, not `not in maintenance`, when a line of the request sent visitors to an instance and was made or read back. A move taken up again lists a switch that was made or read back in `did`. Nothing is decided from a line: with every one deleted, Launchplane makes the same calls on the host in the same order, and answers `not in maintenance` and leaves the switch out of `did`.
 
-The page shows such a line as `about to <did>` while its attempt is open and nothing is known, then `<did>: done`, `<did>: found already as asked`, `<did>: refused` or `<did>: may have been sent, no answer`, with `, then read as made by this request` once it was read back.
-
 ### A command for a part
 
 Each command Launchplane sends to Docker for a lane's instance or background service has one line: `make`, `start`, `stop` or `remove`, and the container it names. A step that sends two commands has two lines: starting an instance is a make and a start, and retiring one is a stop and a removal.
@@ -78,8 +77,6 @@ A command Docker answered as done, and a make read back, are the request's own. 
 Nothing is decided from these lines. With every one deleted, Launchplane makes the same calls on the host in the same order.
 
 What still comes from the step and not from a line of its own: a data set's network, volume and database server, and starting the proxy. They are listed as before, once the step that did them returned, and are next.
-
-The page shows the line of a command as it shows a change of the route.
 
 ### A login made or removed
 
@@ -140,7 +137,7 @@ Odoo authenticates cancellation before looking up the ID. An anonymous caller re
 
 In order:
 
-1. **It looks at this lane only, and starts nothing.** A request with an attempt open is being worked at that moment, and is refused: one the host keeps from ending is between two attempts for 5 s at a time, so ask again. A stopped proxy is not started, and the give-up is refused.
+1. **It looks at this lane only, and starts nothing.** An open attempt is refused unless the stopped executor identified this request at its crash limit. The lane lock still has to be free and the host must show the request can be ended safely. A stopped proxy is not started, and the give-up is refused.
 2. **It fences the request's attempts at [the gate](the-move.md#the-gate),** as taking a request up does. A switch or a change of the route that an attempt sent, and that has not run yet, changes nothing when it does. A refused give-up may leave them fenced, which changes nothing for the request: its next attempt is a new one.
 3. **It asks the gate for the request's release.** A move the gate answers `committed` for has switched and is finished as asked, and is not given up.
 4. **It reads the lane.** Give-up goes on only where the lane is as the request would leave it, or as it was before the request:
@@ -160,14 +157,21 @@ In order:
 
 The separate Odoo executor runs four worker threads. It leaves one turn available for another product when three lanes of a single product are busy. Each physical lane still runs one request at a time. A request awaiting an uncertain host reply becomes eligible again after the retry interval.
 
-The request form and API show the reason, next actor, when this wait began, expected time and whether that time has passed. They show a blocking request only to viewers allowed to read it. When the worker is down, the control administrator acts. On a Compose bed, read `docker compose logs worker`, address the failure, then run `docker compose start worker`. On an enrolled control, the host journal names the stopped executor container. Use `docker logs <worker>` and `docker start <worker>` there. Docker permits up to ten retries between explicit starts of the executor container.
+The request form and API show the reason, next actor, when the wait began and when it is expected to end. The default work window is 60 seconds. The administrator can set `launchplane.expected_work_seconds` in Odoo System Parameters. A request waiting behind another uses the later of its own admission and the preceding attempt's start.
+
+After ten crashes in five minutes the executor stops. The request view, API and worker log identify the request if the open attempts identify a single recurring request. With an administrator's scoped bearer, give that request up using the number shown:
+
+```sh
+curl -fS -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_URL/requests/$REQUEST/give-up"
+```
+
+The same gate and lane checks apply. Once the request ends, start the executor with `docker compose start worker` on Compose or `docker start <worker>` on an enrolled control host. An explicit start after a crash stop begins a new crash window.
 
 
 - **A lane's turn** is a PostgreSQL advisory lock held by a connection of its own for as long as the request is worked. When the work ends or Launchplane dies, the connection closes and the turn is free. No transaction is open and no row is locked while Launchplane talks to the container host. Before each action on the host the worker asks that connection whether it still holds the lock, and when it does not it stops without acting and writes nothing more; the request is then taken up again as interrupted.
 - **After a restart, with nobody calling,** a request found working with nobody holding its lane's turn was interrupted. The worker ends that attempt as `interrupted`, begins a new one, reads the host and decides from what is there, as asking again always did. It does not go on from where the last attempt was.
-- **A request is taken up again however often it was interrupted.** No count ends a request or stops a lane. A lane whose request is at work takes a new request, which waits behind it. A request ends by finishing, on a refusal the host answered, by a [cancel](#cancelling), or by a [give-up](#giving-up). `attempts` and the page say how often it was taken up, and why the last attempt did not end it.
-- **A Launchplane that keeps dying is stopped by systemd, not by a count of its requests.** `deploy/launchplane.service` sets `StartLimitBurst=10` in `StartLimitIntervalSec=300`: after ten starts in five minutes the next is refused, the service is left `failed`, and Launchplane is down, which is what a person sees. A healthy start answers in 1 s, so a request that makes Launchplane die each time it is taken up reaches the limit in about 15 s. `systemctl reset-failed launchplane && systemctl start launchplane` on the control container starts it again and forgets the starts counted. A deploy does the same, so no deploy is refused for the starts before it.
-- **A request that cannot be ended yet is left open,** whichever of the four calls it is. Its attempt ends as `unfinished`, `error` says which read or change got no answer, the page shows that under the request, and it is taken up again after 5 s, ahead of newer work on its lane. The next attempt reads the host and goes on from what is there. That is so when the host or the proxy could not be read, when a change was sent and its reply was not had, when the proxy has two routers for the web address or still sends visitors to what would be stopped, and after 50 steps. A request ends only on a result it read, on a refusal the host answered, or by a person, so one the host keeps from ending is worked for as long as that lasts, and says why on the page: a refusal ends it as `failed` with the host's own error, also before anything was changed. For a move, see [how a request may end](the-move.md#what-it-does).
+- **The executor takes up interrupted requests again.** A crash stop leaves the request at work until the control administrator gives it up or restarts the executor. The next request waits behind it. Each attempt appears in the request form and API.
+- **A request that cannot be ended yet is left open.** Its attempt ends as `unfinished`. The request's `error` gives the reason and `retry_at` shows when it is eligible again. Each retry reads the host and takes precedence over newer work on the lane. A refusal from the host ends it as `failed` with the host's error. See [how a move may end](the-move.md#what-it-does).
 - **A change of a lane's route that was sent and has not run cannot arrive under a later request.** A retire and beginning or ending maintenance change the route by an [edit at the gate](the-move.md#the-gate). When a request is taken up, its attempts are read from the record under its lane's turn. One that has an earlier attempt is fenced through it before it reads its lane, since a Launchplane that was killed may have sent an edit. So a command Docker accepted and that runs late has either been made by then, and is read with the lane, or changes nothing. An attempt that sent an edit and got no answer never ends its request: the attempt ends as `unfinished`, and the next one fences it, reads the route and goes on from what is there, to the end of the maintenance or the retire. A request on its first attempt asks the gate for no fence. While the gate gives no answer to a fence nothing is done on the host, the attempt ends as `unfinished`, and the lane takes no other request. The gate is a command in the proxy's container, so a proxy that is not running is started to ask it. Giving a request up fences its attempts too, before it reads the lane.
 - **Nothing else is run again by itself.** A request that fails stays failed until someone asks again.
 - **Losing the record while working** stops the work at the next thing to write. The request stays working, and when the record is back it is taken up as interrupted.
@@ -240,7 +244,6 @@ The request database and Odoo filestore are paired. Use the [offline upgrade](..
 On the test bed on November 17, PostgreSQL 17, one nginx lane.
 
 - A call answered `202` in 20 to 25 ms. The worker took the request up 4 to 6 ms after it was asked.
-- A move from one build to another, with `?wait=`: 6.2 to 6.4 s, as before requests were kept. Asking again for a finished move: 0.12 s, where it was 0.07 s; the wait reads the record every 0.1 s.
 - Killed with `kill -9` while the new instance was being checked: systemd started Launchplane again, the request was taken up 1.2 s after the kill with nobody calling, and it ended `done` and `switched` 7.5 s after it was asked, with two attempts, the first `interrupted`.
 - The 58 test-bed tests passed in 21 minutes.
 

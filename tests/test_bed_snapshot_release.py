@@ -35,6 +35,8 @@ def damage_clone(source: str, generation: str, attachment: str) -> None:
         if not clones:
             return False
         [clone] = clones
+        if "-" in (clone.birth, clone.owner):
+            return False
         assert clone.birth == generation and clone.owner == f"{PRODUCT}/{LANE}"
         name = clone.name.removeprefix(root + "/")
         if clone.mounted != "yes":
@@ -95,15 +97,14 @@ def timed_release(source: str, attachment: str = "") -> tuple[float, dict[str, A
     records = records_since(start)
     assert baseline[-1] in records, "The proxy log no longer covers the start of the watch."
     seconds = outage(records, ADDRESS, generation, instance_url(result["container_receiving_visitors"]))
-    [card] = [card for card in ask("/running")[1]["cards"] if card["title"] == f"{PRODUCT} · {LANE}"]
-    [note] = [row["note"] for row in card["rows"] if row["name"] == f"Request {request['id']}"]
+    [lane] = [row for row in ask("/running")[1]["lanes"] if (row["product"], row["lane"]) == (PRODUCT, LANE)]
+    assert not lane["in_maintenance"]
     previous = 30.44 if attachment else 18.90
     print(  # noqa: T201
         f"{result['outcome']}: {seconds:.2f} s from the proxy ({seconds - previous:+.2f} s against {previous:.2f} s), "
-        f"{independent:.2f} s from the visitor ({independent - seconds:+.2f} s against the proxy). {note}",
+        f"{independent:.2f} s from the visitor ({independent - seconds:+.2f} s against the proxy). GET /requests/{request['id']}.",
         flush=True,
     )
-    assert note and all(pill["text"] != "in maintenance" for pill in card["pills"])
     return seconds, result
 
 

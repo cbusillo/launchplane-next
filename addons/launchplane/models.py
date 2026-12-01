@@ -26,7 +26,7 @@ def read_inventory(env: api.Environment) -> dict[str, Any]:
         for row in body["instances"]:
             row["product_id"] = owner(snapshot.owners, row["product"], row["lane"], row.get("generation"))
         return body
-    except inventory.HostUnreadable as error:
+    except inventory.InventoryUnavailable as error:
         raise UserError(str(error)) from error
 
 

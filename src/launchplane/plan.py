@@ -521,6 +521,9 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
         )
     if (step := in_service(move)) is not None:
         return step
+    restarted = next((event for event in done if isinstance(event, StartStopped)), None)
+    if move.recover_first and restarted is not None and (candidate is None or candidate.state != InstanceState.RUNNING):
+        return Stop(f"The recovered preview {restarted.container} stopped again after it was started.")
     if candidate is not None:
         if start_refused := next((event for event in done if isinstance(event, StartRefused)), None):
             return Stop(start_refused.report)

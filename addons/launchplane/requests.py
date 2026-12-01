@@ -10,10 +10,9 @@ from odoo.exceptions import UserError
 from launchplane.instance import new_generation
 from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
-from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from .client import is_client
-from .executor import executor_running
+from .executor import executor_running, executor_stop
 
 
 def values(row: models.BaseModel, names: Sequence[str]) -> dict[str, Any]:
@@ -32,6 +31,8 @@ def generate_release(_records: models.BaseModel) -> str:
 
 
 PREVIEW = re.compile(r"preview-([1-9][0-9]*)")
+EXPECTED_WORK_SECONDS = 60
+EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
 
 
 class LaneRegistration(models.Model):
@@ -68,9 +69,9 @@ class MoveRequest(models.Model):
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
     lane_id = fields.Many2one("launchplane.lane.registration", readonly=True, index=True)
-    asked_by_id = fields.Many2one("res.users", string="Requested by", readonly=True, ondelete="restrict")
-    cancel_asked_by_id = fields.Many2one("res.users", string="Cancellation requested by", readonly=True, ondelete="restrict")
-    asked_by = fields.Char(groups="base.group_system")
+    asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null")
+    cancel_asked_by_id = fields.Many2one("res.users", string="Cancelling user", readonly=True, ondelete="set null")
+    asked_by = fields.Char(string="Requested by", readonly=True)
     retry_at = fields.Datetime(readonly=True, index=True)
     needs_operator = fields.Boolean(readonly=True)
     waiting_since = fields.Datetime(readonly=True)
@@ -90,7 +91,7 @@ class MoveRequest(models.Model):
     answer = fields.Json()
     error = fields.Text()
     cancel_asked_at = fields.Datetime()
-    cancel_asked_by = fields.Char(groups="base.group_system")
+    cancel_asked_by = fields.Char(string="Cancellation requested by", readonly=True)
     cancel_refused = fields.Text()
     replaced_by_id = fields.Many2one("launchplane.request")
     release_verdict = fields.Char()
@@ -117,7 +118,13 @@ class MoveRequest(models.Model):
         )
         blocking = {(row.product, row.lane): row for row in active}
         running = executor_running() if any(row.stands in ("working", "waiting") for row in self) else False
+        stopped = None if running else executor_stop()
+        responsible = stopped.request() if stopped else None
+        crashed = self.search([("id", "=", responsible)], limit=1) if responsible else self.browse()
         now = datetime.now(UTC).replace(tzinfo=None)
+        # noinspection PyUnnecessaryCast,PyUnresolvedReferences
+        seconds = cast(str, self.env["ir.config_parameter"].sudo().get_str(EXPECTED_WORK_SETTING, str(EXPECTED_WORK_SECONDS)))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        window = timedelta(seconds=int(seconds) if seconds.isdecimal() and 0 < int(seconds) <= 86_400 else EXPECTED_WORK_SECONDS)
         for row in self:
             reason = actor = ""
             deadline = since = None
@@ -125,7 +132,15 @@ class MoveRequest(models.Model):
             if row.stands in ("working", "waiting"):
                 actor = "Lane worker"
                 if not running:
-                    reason = "The lane worker is stopped. Check its log and restart the worker."
+                    if crashed:
+                        reason = (
+                            f"The lane worker reached its crash limit while handling request {crashed.id}. "
+                            "Give up that request before restarting."
+                        )
+                    elif stopped:
+                        reason = "The lane worker reached its crash limit. Check its log before restarting."
+                    else:
+                        reason = "The lane worker is stopped. Check its log and restart the worker."
                     actor = "Control administrator"
                 elif row.stands == "waiting":
                     previous = blocking.get((row.product, row.lane))
@@ -140,7 +155,8 @@ class MoveRequest(models.Model):
                         actor = "Control administrator"
                 if reason:
                     since = row.waiting_since or row["create_date"] or now
-                    deadline = since + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
+                    ahead = previous["attempt_ids"][-1:]["create_date"] if previous and previous["attempt_ids"] else None
+                    deadline = max(since, ahead) + window if ahead else since + window
             row.wait_reason = reason or False
             row.wait_since = since or False
             row.blocked_by_id = previous or False
@@ -240,6 +256,8 @@ def as_request(row: MoveRequest) -> Request:
             "answer",
             "error",
             "cancel_asked_at",
+            "asked_by",
+            "cancel_asked_by",
             "cancel_refused",
             "wait_reason",
             "next_actor",
@@ -249,14 +267,6 @@ def as_request(row: MoveRequest) -> Request:
             "create_date",
         ),
     )
-    for field in ("asked_by", "cancel_asked_by"):
-        user = row[field + "_id"]
-        if user:
-            data[field] = user["login"] if user.has_access("read") else "Launchplane operator"
-        elif row.env.is_admin():
-            data[field] = row[field] or None
-        else:
-            data[field] = "Historical operator" if field == "asked_by" or row.cancel_asked_at else None
     if not data["asked_by"]:
         data["asked_by"] = "Historical operator"
     data["overdue"] = bool(row.overdue)

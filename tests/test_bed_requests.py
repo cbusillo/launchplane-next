@@ -137,6 +137,7 @@ def test_the_same_key_asked_twice_moves_the_lane_once_and_answers_with_the_one_r
 
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
+@pytest.mark.usefixtures("lane_on_a")
 def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_can_restart_it() -> None:
     compose = odoo_compose()
     register_bed_website(PRODUCT)
@@ -146,25 +147,55 @@ def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_c
     marker = f"{odoo_directory()}/holds/crash-worker"
     web = odoo_pid("odoo")
     try:
-        on_control(f"touch {marker}")
-        pid = odoo_pid("worker")
-        assert pid > 1 and web > 1
-        on_control(f"kill -KILL {pid:d}")
+        with launchplane_held():
+            hold("before.host.read_for_move")
+            status, crashing = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_B})
+            assert status == 202, crashing
+            wait_until_stopped_at("before.host.read_for_move")
+            on_control(f"touch {marker}")
+            pid = odoo_pid("worker")
+            assert pid > 1 and web > 1
+            on_control(f"kill -KILL {pid:d}")
 
         def exhausted() -> bool:
-            state = on_control(f"docker inspect -f '{{{{.State.Status}}}} {{{{.RestartCount}}}}' {worker}").strip()
-            return state == "exited 10"
+            form = shlex.quote("{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}")
+            state = on_control(f"docker inspect -f {form} {worker}").strip()
+            return state == "exited 0 10"
 
-        wait_for(exhausted, seconds=180)
+        wait_for(exhausted, seconds=240)
         status, admitted = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_A})
         assert status == 202, admitted
         row = ask(f"/requests/{admitted['id']}")[1]
         assert row["stands"] == "waiting" and row["next_actor"] == "Control administrator"
-        assert row["wait_reason"] and row["expected_by"]
+        assert f"request {crashing['id']}" in row["wait_reason"] and row["expected_by"]
+        status, given_up = ask(f"/requests/{crashing['id']}/give-up", {})
+        assert (status, given_up["stands"]) == (200, "failed"), given_up
+        assert ask(f"/requests/{crashing['id']}")[1]["attempts"][-1]["ended"] == "interrupted"
         assert odoo_pid("odoo") == web
     finally:
         on_control(f"rm -f {marker} && {compose} start worker")
     assert request_ended(admitted["id"])["stands"] == "done"
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
+@pytest.mark.parametrize("action", ["cancel", "give-up"])
+@pytest.mark.usefixtures("lane_on_a")
+def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_changed_scratch(action: str) -> None:
+    product = f"deleted-preview-{uuid4().hex[:8]}"
+    register_bed_website(product)
+    with launchplane_held():
+        hold("before.host.read")
+        status, kept = ask(f"/lanes/{product}/preview-9/move", {"build": BUILD_B})
+        assert status == 202, kept
+        wait_until_stopped_at("before.host.read")
+        odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+        let_go()
+        location = f"/requests/{kept['id']}"
+        wait_for(lambda: "original product" in (ask(location)[1].get("wait_reason") or ""), seconds=30)
+        assert ask(location)[1]["next_actor"] == "Control administrator"
+        status, answer = ask(f"{location}/{action}", {})
+        assert status == (202 if action == "cancel" else 200), answer
+        assert request_ended(kept["id"])["stands"] == ("cancelled" if action == "cancel" else "failed")
 
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")

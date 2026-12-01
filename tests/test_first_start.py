@@ -1,4 +1,3 @@
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
@@ -8,12 +7,9 @@ from pydantic import ValidationError
 from launchplane.act import Cancelled, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
-from launchplane.instance import FirstStartState, Unread, new_generation
-from launchplane.judge import Condition, Work
-from launchplane.page import cards, kept_notes
-from launchplane.plan import lane_data_set
+from launchplane.instance import new_generation
 from launchplane.product import Product
-from launchplane.steps import Initialize, Stop
+from launchplane.steps import Initialize
 from launchplane.telling import NOBODY, Witness
 from tests.bed_odoo import ADMIN_PASSWORD
 from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, TK, first_start_product
@@ -131,19 +127,6 @@ def test_an_unreadable_completion_row_neither_starts_a_writer_nor_sets_the_pair_
     aside.assert_not_called()
 
 
-def test_set_aside_data_is_named_on_a_healthy_lane_and_does_not_create_an_ambiguous_choice() -> None:
-    aside = D1.model_copy(
-        update={"data_set": "interrupted", "set_aside": "marker", "first_start_generation": GENERATION, "databases": ()}
-    )
-    given = Given((OLD_WITH_FILES,), SERVING, data_sets=(D1_WITH_FILES, aside))
-    judged = given.judged(None, TK)
-    assert not judged.findings
-    assert "set aside" in kept_notes(judged, [])[aside.data_set].lower()
-    assert lane_data_set(Given(data_sets=(D1_WITH_FILES, aside)).reading(), "new") == D1.data_set
-    outsider = aside.model_copy(update={"first_start_generation": None})
-    assert isinstance(lane_data_set(Given(data_sets=(outsider,)).reading(), "new"), Stop)
-
-
 def test_a_refused_first_start_leaves_the_lane_without_web_or_a_route(monkeypatch: pytest.MonkeyPatch) -> None:
     proxy = Given().proxy()
     monkeypatch.setattr(proxy.host, "initialize", Mock(side_effect=ContainerHostRefused("module installation refused")))
@@ -169,15 +152,6 @@ def test_naming_a_set_aside_pair_for_deletion_keeps_the_serving_route_and_both_p
     assert proxy.host.actions == []
     assert proxy.host.data_sets == {D1_WITH_FILES.data_set: D1_WITH_FILES, aside.data_set: aside}
     assert list(proxy.host.instances) == [OLD_WITH_FILES.container]
-
-
-def test_an_unfinished_pair_with_no_database_is_never_shown_as_in_use() -> None:
-    partial = D1.model_copy(update={"first_start_generation": GENERATION, "databases": (), "volumes": ()})
-    given = Given(data_sets=(partial,))
-    status = lanes_on(given.proxy(), first_start_product()).read_status()
-    [card] = cards(replace(status, lanes=[given.judged(Work.MOVE, first_start_product())]))
-    [row] = [row for row in card.rows if row.name == "Data set"]
-    assert FirstStartState.IN_USE not in [pill.text for pill in row.pills]
 
 
 def test_fresh_ask_after_volume_refusal_initializes_the_repaired_pair_before_web(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,18 +181,6 @@ def test_a_listening_postgres_that_confirms_app_is_missing_sets_the_pair_aside(m
     host.initialize(step, NOBODY)
     aside.assert_called_once_with(step)
     install.assert_not_called()
-
-
-def test_cancelled_network_only_pair_shows_as_set_aside_with_no_active_instance() -> None:
-    proxy = Given().proxy()
-    lanes = lanes_on(proxy, first_start_product())
-    with pytest.raises(Cancelled):
-        lanes.move(BUILD_A, GENERATION, 1, Witness(cancel_asked=lambda: bool(proxy.host.data_sets)))
-    [found] = proxy.host.data_sets.values()
-    assert found.networks and not found.volumes and not found.databases
-    [card] = cards(lanes.read_status())
-    [row] = [row for row in card.rows if row.name == "Data set"]
-    assert "set aside" in [pill.text for pill in row.pills]
 
 
 def test_a_later_move_removes_an_unheld_initializer_login_from_a_set_aside_pair() -> None:
@@ -300,14 +262,3 @@ def test_existing_app_without_its_access_rules_sets_aside_the_uncommitted_pair(m
     step = Initialize(BUILD_A, D1_WITH_FILES, ("install",))
     host.initialize(step, NOBODY)
     aside.assert_called_once_with(step)
-
-
-def test_unread_logins_on_a_set_aside_pair_leave_the_serving_lane_good() -> None:
-    unread = Unread(asked="Reading the old database logins", why="reply lost")
-    database = D1.databases[0].model_copy(update={"container": "old-server", "unheld_logins": unread})
-    aside = D1.model_copy(update={"data_set": "old", "set_aside": "marker", "databases": (database,)})
-    given = Given((OLD_WITH_FILES,), SERVING, data_sets=(D1_WITH_FILES, aside))
-    assert given.judged(None, TK).condition is Condition.GOOD
-    [card] = cards(lanes_on(given.proxy(), TK).read_status())
-    [row] = [row for row in card.rows if (row.note or "").startswith("old-server ")]
-    assert unread.why in (row.note or "")

@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import time
+from functools import cache
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -76,23 +77,30 @@ def approved(build: str) -> None:
         raise Refused("The published Launchplane image does not match the exact requested build.")
 
 
+@cache
+def worker_restart_policy(build: str) -> str:
+    window = docker("image", "inspect", "-f", '{{index .Config.Labels "launchplane.executor.crash-window"}}', build)
+    return "on-failure" if window == "enabled" else "on-failure:10"
+
+
 def ensure_slot(role: str, slot: str, build: str) -> str:
     name = web_name(slot) if role == "web" else f"lp-worker-{UUID(slot).hex}"
-    policy = "on-failure:10" if role == "worker" else "unless-stopped"
+    policy = worker_restart_policy(build) if role == "worker" else "unless-stopped"
     if name in containers(role):
         details = docker(
             "inspect",
             "-f",
-            "{{.Image}}|{{.State.Status}}|{{.RestartCount}}|"
+            "{{.Image}}|{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|"
             "{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}",
             name,
         )
-        actual, state, retries, restart, limit = details.split("|")
-        if role == "worker" and state == "exited" and restart == "on-failure" and int(retries) >= int(limit) > 0:
-            raise HostError(f"{name} stopped at its restart limit. Inspect its logs, then run docker start {name}.")
+        actual, state, exit_code, retries, restart, limit = details.split("|")
+        old_limit = 0 < int(limit) <= int(retries)
+        if role == "worker" and state == "exited" and restart == "on-failure" and (exit_code == "0" or old_limit):
+            raise HostError(f"{name} stopped. Read the request queue and its worker log before starting it.")
         if actual != build:
             raise HostError(f"The {name} container does not match the checked image.")
-        configured = f"{restart}:{limit}" if restart == "on-failure" else restart
+        configured = f"{restart}:{limit}" if restart == "on-failure" and int(limit) else restart
         if configured != policy:
             docker("update", "--restart", policy, name)
         if state not in ("running", "restarting"):
@@ -443,7 +451,16 @@ def main() -> None:
         slot = str(UUID(active_web().removeprefix("lp-web-")))
         web = ensure_slot("web", slot, build)
         private_health(web, build)
+        ensure_proxy()
+        until = time.monotonic() + 45
+        while loaded_build(web) != build:
+            if time.monotonic() >= until:
+                raise HostError("The control proxy did not serve the upgraded web.")
+            time.sleep(1)
         align_worker()
+        worker = web.replace("lp-web-", "lp-worker-", 1)
+        if docker("inspect", "-f", "{{.Image}} {{.State.Status}}", worker) != f"{build} running":
+            raise HostError("The worker for the upgraded control site did not start.")
         return
     if args.bootstrap:
         bootstrap(args.bootstrap, args.uid, args.gid)

@@ -7,7 +7,7 @@ import pytest
 from githubkit import GitHub
 
 from launchplane.git_host import verify_run
-from launchplane.secret_boundary import SECRET_REMOVED, CleanedStream, cleaned_body
+from launchplane.secret_boundary import SECRET_REMOVED, CleanedStream, clean_logs, cleaned_body
 from launchplane.workflow import Publisher
 from tests.given_secrets import GivenSecrets
 from tests.recorded_git_host import IMAGE, REPOSITORY, RUN, SIGNATURE, WORKFLOW, answers, build_of, serve
@@ -55,6 +55,21 @@ def test_a_log_line_that_cannot_be_written_is_not_repeated_uncleaned_by_the_logg
     complaint = str(capsys.readouterr().err)
     assert "could not be written" in complaint
     assert SECRET not in complaint
+
+
+def test_the_process_installer_cleans_an_existing_handler_with_its_original_formatter(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = io.StringIO()
+    logger = logging.Logger("web or worker")
+    handler = logging.StreamHandler(output)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    monkeypatch.setattr(logging, "getLogger", lambda: logger)
+    monkeypatch.setattr(logging.Logger.manager, "loggerDict", {})
+    clean_logs(GivenSecrets(seen=frozenset({SECRET})))
+    logger.warning("Docker said %s", SECRET, exc_info=failure_carrying_the_secret())
+    assert SECRET not in output.getvalue()
+    assert f"WARNING Docker said {SECRET_REMOVED}" in output.getvalue()
+    assert f"RuntimeError: connecting with {SECRET_REMOVED}" in output.getvalue()
 
 
 def test_no_part_of_the_signed_link_a_manifest_is_downloaded_from_is_logged(caplog: pytest.LogCaptureFixture) -> None:

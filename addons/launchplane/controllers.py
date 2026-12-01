@@ -6,11 +6,16 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from docker.errors import DockerException
 from odoo import api, http
 from odoo.http import request
 from werkzeug.exceptions import Unauthorized
 
-from .inventory import HostUnreadable, read_running
+from launchplane.docker_answers import ContainerHostError
+from launchplane.secret_boundary import JsonValue, cleaned_value
+
+from .boundary import process_secrets, read_secrets
+from .inventory import InventoryUnavailable, read_running
 from .requests import MoveRequest, as_request, records, with_history
 
 
@@ -37,7 +42,18 @@ current = cast(RoutedRequest, cast(object, request))
 
 
 def json_response(body: object, status: HTTPStatus = HTTPStatus.OK) -> http.Response:
-    return request.make_json_response(body, status=status, headers=[("Cache-Control", "no-store")])  # pyright: ignore[reportUnknownMemberType]
+    safe = cleaned_value(cast(JsonValue, body), process_secrets.secrets_seen())
+    return request.make_json_response(safe, status=status, headers=[("Cache-Control", "no-store")])  # pyright: ignore[reportUnknownMemberType]
+
+
+def records_unavailable() -> http.Response | None:
+    try:
+        read_secrets()
+    except ContainerHostError, DockerException, OSError:
+        return json_response(
+            {"error": "Could not safely read Launchplane requests. Try again when scratch answers."}, HTTPStatus.SERVICE_UNAVAILABLE
+        )
+    return None
 
 
 _bearer_route = partial(http.route, auth="bearer", bearer_scope="launchplane")  # pyright: ignore[reportArgumentType]
@@ -72,7 +88,7 @@ class Launchplane(http.Controller):
             return json_response({"error": "You cannot read Launchplane status."}, HTTPStatus.FORBIDDEN)
         try:
             body = read_running(current.env)
-        except HostUnreadable as error:
+        except InventoryUnavailable as error:
             return json_response({"read_at": datetime.now(UTC).isoformat(), "error": str(error)}, HTTPStatus.SERVICE_UNAVAILABLE)
         return http.Response(body, content_type="application/json", headers=[("Cache-Control", "no-store")])
 
@@ -90,6 +106,8 @@ class Launchplane(http.Controller):
         model = records(current.env, MoveRequest)
         if not model.has_access("read"):
             return json_response({"error": "You cannot read Launchplane requests."}, HTTPStatus.FORBIDDEN)
+        if unavailable := records_unavailable():
+            return unavailable
         unfinished = model.search([("stands", "in", ["waiting", "working"])])
         ended = model.search([("stands", "not in", ["waiting", "working"])], order="ended_at desc, id desc", limit=20)
         return json_response(

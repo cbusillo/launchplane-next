@@ -55,7 +55,9 @@ On an enrolled host, `launchplane-control-host.service` supervises the selected 
 
 ## Upgrade the installed control site
 
-Use `deploy/odoo/upgrade-offline sha256:<image ID>` on the assigned control host for a change that needs an addon migration. It stops admission and the executor, writes a paired PostgreSQL and filestore archive in `offline-backups/`, then upgrades once with HTTP and scheduled jobs off. It opens the web role from the upgraded image before starting its matching executor. An enrolled site keeps its address and gate. A failed migration leaves both application roles stopped. Keep the archive and the recorded previous image together for recovery.
+Use `deploy/odoo/upgrade-offline sha256:<image ID>` on the assigned control host for a change that needs an addon migration. It stops admission and the executor, writes a paired PostgreSQL and filestore archive in `offline-backups/`, and verifies the files referenced by Odoo before starting the migration. All Launchplane addons are updated with HTTP and scheduled jobs off. The upgraded web opens first, followed by its matching executor. An enrolled site keeps its address and gate.
+
+If the upgrade fails, retry with the same image ID or run `./upgrade-offline --restore` from the installed `deploy/odoo` directory. Restore uses the pending upgrade's verified archive and previous image. Both roles stay stopped until the recovered pair is ready. This command applies to the assigned test bed. Restoring a Live control database requires the Director’s decision.
 
 On a bed that ran the prototype, the upgrade also stops, disables and removes that service and its installed command. Replace bookmarks and API URLs on port 8700 with the Odoo URL on 8701. The browser opens **Launchplane → Lanes** at `/odoo/launchplane-lanes`. API callers use the same request and inventory paths with a scoped Odoo bearer.
 

@@ -408,8 +408,8 @@ def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, inter
         if when == "before":
             [old_pair] = [each for each in running["data_sets"] if each["data_set"] == pair]
             assert "why" in old_pair["databases"][0]["unheld_logins"]
-        [card] = [each for each in running["cards"] if each["title"] == f"{odoo} · testing"]
-        assert [pill["text"] for pill in card["pills"]] == ["good"]
+        [lane] = [each for each in running["lanes"] if (each["product"], each["lane"]) == (odoo, "testing")]
+        assert lane["condition"] == "good"
     finally:
         let_go(point)
     print(f"{interruption} {when} commit. Started on {pair}, serving from {active['data_set']}.", flush=True)  # noqa: T201
@@ -465,24 +465,18 @@ def test_first_start_fresh_ask_finishes_the_pair_after_docker_refuses_a_volume(o
 
 
 def test_first_start_cancel_before_postgres_shows_the_set_aside_pair(odoo: str) -> None:
-    def pair_badges() -> list[str]:
-        [card] = [each for each in ask("/running")[1]["cards"] if each["title"] == f"{odoo} · testing"]
-        [row] = [each for each in card["rows"] if each["name"] == "Data set"]
-        return [pill["text"] for pill in row["pills"]]
-
     point = "before.host.create_data_set_volume"
     hold(point)
     status, asked = ask(f"/lanes/{odoo}/testing/move", {"run": RUN})
     assert status == 202
     wait_until_stopped_at(point)
     [partial] = first_start_pairs(odoo)
-    assert not partial["databases"] and "in use" not in pair_badges()
+    assert not partial["databases"] and not partial["set_aside"]
     assert ask(f"/requests/{asked['id']}/cancel", {})[0] == 202
     let_go(point)
     assert request_ended(asked["id"])["stands"] == "cancelled"
     [pair] = first_start_pairs(odoo)
     assert not pair["databases"] and pair["set_aside"]
-    assert pair_badges() == ["set aside"]
 
 
 @pytest.mark.parametrize("checkpoint", ["postgres", "rules"])

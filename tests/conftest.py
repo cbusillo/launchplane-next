@@ -3,10 +3,8 @@ from collections.abc import Iterator
 
 import pytest
 
-from launchplane.record import Gate, Record
 from tests.bed import odoo_exec, reset_worker_restart_budget
 from tests.given_secrets import GivenSecrets
-from tests.pretend_record import PretendRecord
 from tests.website_builds import prepare_websites
 
 collect_ignore: list[str] = []
@@ -22,12 +20,6 @@ def secrets() -> GivenSecrets:
     return GivenSecrets()
 
 
-@pytest.fixture
-def record(secrets: GivenSecrets) -> Record:
-    return PretendRecord(gate=Gate(secrets))
-
-
-# A request left open is taken up again after a while. No test waits for that while.
 @pytest.fixture(autouse=True)
 def taken_up_again_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("launchplane.worker.SECONDS_BEFORE_TAKING_UP_AGAIN", 0)

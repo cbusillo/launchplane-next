@@ -430,15 +430,22 @@ def test_interrupted_preview_creation_uses_the_provider_candidate_and_unblocks_t
             hold(f"fail.host.read?only={lane}")
             crash_odoo_service("worker")
             let_go("after.host.create")
-            wait_for(lambda: bool(call(first_path).json()["retry_at"]), seconds=30)
-            waiting = call(first_path).json()
+            waiting: dict[str, Any] = {}
+
+            def is_waiting_between_retries() -> bool:
+                waiting.update(call(first_path).json())
+                return bool(waiting["retry_at"])
+
+            wait_for(is_waiting_between_retries, seconds=30)
             assert "host.read" in waiting["wait_reason"] and waiting["next_actor"] == "Lane worker"
             assert waiting["expected_by"] and not waiting["answer"]
             newer = location(call(path, {"run": 2}))
             assert call(newer).json()["blocked_by_id"] == first.json()["id"]
             peer = B if server_answering(web(RIGHT)) == SERVERS[A] else A
             assert terminal(location(move(RIGHT, peer)))["stands"] == "done"
-            assert call(first_path).json()["expected_by"] == waiting["expected_by"]
+            expected_by = waiting["expected_by"]
+            wait_for(is_waiting_between_retries, seconds=30)
+            assert waiting["expected_by"] == expected_by
             assert call(newer).json()["attempts"] == []
             let_go("fail.host.read")
 

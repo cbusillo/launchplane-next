@@ -179,24 +179,13 @@ def test_a_web_address_in_maintenance_says_it_shows_the_back_soon_page() -> None
     assert [instance["receives_visitors_for"] for instance in body["instances"]] == [None]
 
 
-def test_the_page_is_given_every_row_with_its_wording_and_colour_so_its_script_decides_none() -> None:
+def test_inventory_names_an_unexpected_attachment() -> None:
     attached = lane_instance().model_copy(update={"networks": (LANE_NETWORK, "bridge")})
-    body = running([attached], {"testing.site.test": "site-testing-1"})
-    [card] = body["cards"]
-    drawn = [(row["name"], [(pill["text"], pill["tone"]) for pill in row["pills"]]) for row in card["rows"]]
-    assert (card["title"], card["pills"]) == ("site · testing", [{"text": "wrong", "tone": "wrong"}])
-    assert drawn == [
-        ("Web address", [("answering", "good")]),
-        ("Found", [("wrong", "wrong")]),
-        ("Found", [("could not be read", "could not be read")]),
-        ("Instance 1", [("running", "wrong"), ("active", "good")]),
-    ]
-    assert card["rows"][1]["value"] == [
-        {"text": "The instance site-testing-1 is attached to bridge, which it must not be", "drawn_as": "text"}
-    ]
+    [lane] = running([attached], {"testing.site.test": "site-testing-1"})["lanes"]
+    assert lane["condition"] == "wrong"
+    assert "The instance site-testing-1 is attached to bridge, which it must not be" in lane["problems"]
 
 
-def test_a_host_with_nothing_marked_on_it_gives_the_page_one_card_that_says_so() -> None:
-    assert [card["title"] for card in running([], {})["cards"]] == [
-        "The host answered, and nothing marked for Launchplane is on it."
-    ]
+def test_a_host_with_nothing_marked_answers_empty_inventory() -> None:
+    body = running([], {})
+    assert body["lanes"] == body["instances"] == body["data_sets"] == []
