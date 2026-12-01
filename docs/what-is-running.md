@@ -85,7 +85,7 @@ Refresh the Odoo list to read the host again. The Lanes view shows the latest mo
 ## Measured
 
 - Listing the instances takes about 1 ms, reading the proxy's routes about 30 ms, and asking one web address through the proxy about 30 ms.
-- On bed 1, `/running` checked 34 routed web addresses in an inventory of 85 containers. Each visit keeps its 2 s timeout. Up to four visits run at once. If the checks exhaust the inventory’s 15 s budget, the call answers `503` with the reason.
+- On bed 1, `/running` checked 34 routed web addresses in an inventory of 85 containers. Each visit keeps its 2 s timeout. Up to four visits run at once. The inventory’s 15 s budget covers scratch, request reads and website checks. When it expires, the call answers `503` and can be retried. The Client bed test allows 20 s end to end for an authenticated inventory with recent request history.
 - During a move, a poll every 0.2 s saw the second instance at 0.5 s and the web address pass to it at 5.8 s, so a poll a second shows each stage.
 - Reaching Docker over TLS with a 5 s limit: an unreachable host answers in 5.0 s with `Connection to docker-lp-scratch.shiny timed out`, and a stopped Docker at once with `Connection refused`. Over SSH the real error was lost or no answer came within 120 s, so TLS is used.
 

@@ -125,6 +125,13 @@ def read_whole[Read](read_once: Callable[[], Read], address: str) -> Read:
     ) from torn
 
 
+def inventory_time_left(deadline: float, reading: str) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ContainerHostError(f"The inventory deadline expired while {reading}. Read the host again.")
+    return remaining
+
+
 class DockerAttachedNetworks(BaseModel, extra="ignore", frozen=True):
     networks: dict[str, object] = Field(alias="Networks")
 

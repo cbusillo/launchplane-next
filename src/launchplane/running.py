@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from launchplane.act import Status
 from launchplane.instance import DataSet, HostNetwork, Reading, RunningBackgroundService, RunningInstance
 from launchplane.judge import Condition, Finding, Judgement, Shown, Standing, WebAddressJudged, Work
-from launchplane.record import Kept, Stands
+from launchplane.record import Kept
 from launchplane.record import Request as KeptRequest
 
 
@@ -77,10 +77,9 @@ def host_inventory(reading: Reading, web_addresses: list[WebAddressJudged]) -> H
 
 
 def running_answer(status: Status) -> RunningAnswer:
-    cancels = (each for each in status.cancels if each.cancel_asked_at is not None or each.stands is Stands.REPLACED)
     return RunningAnswer(
         **dict(host_inventory(status.reading, status.web_addresses)),
         lanes=[lane_answer(judged) for judged in status.lanes],
         requests=status.requests,
-        cancels=list[KeptRequest](cancels),
+        cancels=status.cancels,
     )

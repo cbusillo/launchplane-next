@@ -61,6 +61,7 @@ from launchplane.docker_answers import (
     command_result,
     container_summaries,
     files_in,
+    inventory_time_left,
     is_quiet,
     observing,
     on_host_from,
@@ -244,6 +245,8 @@ class ContainerHost:
         self.sleep = sleep
         self.clock = clock
         self.secrets = secrets if secrets is not None else HostSecrets()
+        self.inventory_deadline: float | None = None
+        self.inventory_generations: Callable[[OnHost], set[str]] | None = None
         self.storage = Storage.configured(client, address)
         self.images = HostImages(client, address, self.secrets)
         self.logins = HostLogins(client, address, self.secrets)
@@ -283,17 +286,38 @@ class ContainerHost:
     def read_for_move(self, lane: Lane) -> OnHost:
         return read_whole(lambda: self.read_once(lane, storage=False), self.address)
 
+    def require_inventory_time(self) -> None:
+        if self.inventory_deadline is not None:
+            inventory_time_left(self.inventory_deadline, "reading scratch")
+
     def read_once(self, lane: Lane | None, *, storage: bool = True) -> OnHost:
+        self.require_inventory_time()
         with attempting(f"Listing the containers and volumes marked {PRODUCT_LABEL}, and the networks", self.address):
             found = self.described(lane)
             networks, volumes = self.list_networks(), self.list_marked("volumes", lane)
             system = self.system_information() if found.has_part("background-service") else None
         on_host, held = on_host_from(found, networks, volumes, system), logins_held(found)
-        data_sets = [self.probed(each, held.get((each.product, each.data_set), set())) for each in on_host.data_sets]
+        generations = self.inventory_generations(on_host) if self.inventory_generations else None
+
+        def needs_details(part: DataSet | RunningInstance) -> bool:
+            return generations is None or (isinstance(part.generation, str) and part.generation in generations)
+
+        data_sets = [
+            self.probed(each, held.get((each.product, each.data_set), set())) if needs_details(each) else each
+            for each in on_host.data_sets
+        ]
         images = {summary.name: summary.image_id for summary in found.summaries}
-        instances = [self.held_to_its_build(each, images[each.container]) for each in on_host.instances]
+        instances = [
+            self.held_to_its_build(each, images[each.container]) if needs_details(each) else each for each in on_host.instances
+        ]
         if storage and data_sets:
-            data_sets = self.read_storage(data_sets, volumes)
+            selected = [(i, pair) for i, pair in enumerate(data_sets) if needs_details(pair)]
+            if selected:
+                self.require_inventory_time()
+                checked_sets = self.read_storage([pair for _, pair in selected], volumes)
+                for (index, _), checked_pair in zip(selected, checked_sets, strict=True):
+                    data_sets[index] = checked_pair
+        self.require_inventory_time()
         return replace(on_host, data_sets=data_sets, instances=instances)
 
     def inspect_data(self, found: DataSet) -> DataSet:
@@ -316,6 +340,7 @@ class ContainerHost:
 
     # A build that names a digest is the image the host has for that digest, whatever the instance's label says.
     def held_to_its_build(self, instance: RunningInstance, image: str) -> RunningInstance:
+        self.require_inventory_time()
         build = instance.build or ""
         with attempting(f"Reading the image of the build of {instance.container}", self.address), suppress(ImageNotFound):
             if "@sha256:" not in build or self.client.images.get(build).id == image:
@@ -327,6 +352,7 @@ class ContainerHost:
         summaries = container_summaries(self.list_marked("containers", lane))
         details: dict[str, DockerContainerDetails] = {}
         for summary in summaries:
+            self.require_inventory_time()
             answer = self.describe_listed(summary.name)
             details[summary.name] = checked(DOCKER_CONTAINER_DETAILS, answer, f"description of {summary.name}")
             self.secrets.note(secrets_of(summary, details[summary.name]))
@@ -365,6 +391,7 @@ class ContainerHost:
         return found.model_copy(update={"databases": databases, "commit_seen": commit})
 
     def asked(self, database: DataSetDatabase, held: Set[str]) -> DataSetDatabase:
+        self.require_inventory_time()
         if not self.accepts_connections(database.container):
             return database.model_copy(update={"accepts_connections": False})
         try:
@@ -790,7 +817,7 @@ class ContainerHost:
             for address in pending:
                 answers[address] = await check(address, execute)
 
-        remaining = deadline - time.monotonic()
+        remaining = inventory_time_left(deadline, "checking web addresses")
         try:
             async with asyncio.timeout(remaining), async_client(self.client) as client:
                 target = DockerContainer(client, id=container)

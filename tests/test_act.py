@@ -335,8 +335,8 @@ WORKING = Kept(
 def test_a_request_taken_up_or_ended_while_the_host_is_read_is_at_work_on_what_was_read() -> None:
     proxy = PretendProxy(PretendHost())
     proxy.host.place(BUILD_A, "a")
-    for reads in ([[WORKING], []], [[], [WORKING]]):
-        lanes = Lanes(proxy.host, proxy, read_unfinished=iter(reads).__next__)
+    for before, after in (({("site", "testing"): Work.MOVE}, []), ({}, [WORKING])):
+        lanes = Lanes(proxy.host, proxy, read_working=dict(before).copy, read_unfinished=list(after).copy)
         assert [judged.work for judged in lanes.read_status().lanes] == [Work.MOVE]
 
 

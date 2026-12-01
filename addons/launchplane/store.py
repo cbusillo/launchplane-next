@@ -16,6 +16,7 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 import launchplane.git_host as git_host
 from launchplane.act import NeedsOperator
 from launchplane.control_release import DIGEST, is_control
+from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.instance import BACK_SOON, LaneBuild, Reading, Verdict
 from launchplane.judge import Work
@@ -48,7 +49,7 @@ from launchplane.workflow import Publisher
 from .description import product_description
 from .provenance import resolve
 from .reports import Product as ProductRecord
-from .requests import AttemptRecord, EventRecord, MoveRequest, RequestKey, as_request, records, with_history
+from .requests import AttemptRecord, EventRecord, MoveRequest, RequestKey, as_request, readable_links, records, with_history
 from .status import lane_owners
 
 
@@ -71,16 +72,22 @@ def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher
 
 
 class RequestStore:
-    def __init__(self, registry: Registry, gate: Gate, reader: api.Environment | None = None) -> None:
+    def __init__(
+        self, registry: Registry, gate: Gate, reader: api.Environment | None = None, *, inventory_deadline: float | None = None
+    ) -> None:
         self.registry = registry
         self.gate = gate
         self.reader = reader
+        self.inventory_deadline = inventory_deadline
 
     @contextmanager
     def transaction(self) -> Generator[api.Environment]:
         try:
             with self.registry.cursor() as cr:
                 cr.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")  # pyright: ignore[reportUnknownMemberType]
+                if self.inventory_deadline is not None:
+                    remaining = inventory_time_left(self.inventory_deadline, "reading requests")
+                    cr.execute("SELECT set_config('statement_timeout', %s, true)", (f"{max(1, int(remaining * 1000))}ms",))  # pyright: ignore[reportUnknownMemberType]
                 yield self.reader(cr=cr) if self.reader is not None else api.Environment(cr, SUPERUSER_ID, {})
         except OperationalError as error:
             raise RecordError("Launchplane's record could not be reached while processing a request.") from error
@@ -242,23 +249,22 @@ class RequestStore:
     def unfinished(self) -> list[Kept]:
         with self.transaction() as env:
             rows = records(env, MoveRequest).search([("stands", "in", ["waiting", "working"])])
-            return [with_history(r) for r in rows]
+            links = readable_links(rows)
+            return [with_history(row, links=links) for row in rows]
 
-    def ended_lately(self) -> list[Kept]:
+    def working(self) -> dict[tuple[str, str], Work]:
+        with self.transaction() as env:
+            rows = records(env, MoveRequest).search([("stands", "=", "working")])
+            return {(str(row.product), str(row.lane)): Work(row.work) for row in rows}
+
+    def recent_cancels(self) -> list[Request]:
         since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=MINUTES_AN_ENDED_REQUEST_IS_SHOWN)
         with self.transaction() as env:
-            rows = records(env, MoveRequest).search([("ended_at", ">", since)], order="ended_at desc, id desc")
-            seen: set[tuple[int, str, str]] = set()
-            kept: list[Kept] = []
-            for row in rows:
-                lane = (row["product_id"].id, str(row.product), str(row.lane))
-                if row.stands == "replaced":
-                    kept.append(with_history(row))
-                    continue
-                if lane not in seen or row.cancel_asked_at:
-                    kept.append(with_history(row))
-                seen.add(lane)
-            return sorted(kept, key=lambda entry: entry.id)
+            rows = records(env, MoveRequest).search(
+                [("ended_at", ">", since), "|", ("cancel_asked_at", "!=", False), ("stands", "=", "replaced")], order="id"
+            )
+            links = readable_links(rows)
+            return [as_request(row, links=links) for row in rows]
 
     def next_up(self) -> list[Request]:
         with self.transaction() as env:

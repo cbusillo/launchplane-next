@@ -3,6 +3,7 @@ import os
 import shlex
 from collections.abc import Generator, Iterator
 from contextlib import ExitStack, contextmanager
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -11,6 +12,8 @@ import requests
 
 from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, move_lane, odoo_shell, on_scratch, wait_for
 from tests.website_builds import WEBSITE_A, WEBSITE_B
+
+CLIENT_INVENTORY_LIMIT_SECONDS = 20
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -362,12 +365,53 @@ def test_client_sees_the_data_set_of_a_normal_move_and_staff_see_its_result(peop
     check_client_data_set_and_last_move(people, postgres_website)
 
 
+def timed_client_inventory(client: requests.Session) -> requests.Response:
+    started = monotonic()
+    response = client.get(f"{LAUNCHPLANE_URL}/running", timeout=CLIENT_INVENTORY_LIMIT_SECONDS)
+    elapsed = monotonic() - started
+    response.raise_for_status()
+    assert elapsed < CLIENT_INVENTORY_LIMIT_SECONDS, f"Client inventory took {elapsed:.2f} seconds."
+    return response
+
+
+def test_recent_completed_requests_do_not_delay_or_expand_client_inventory() -> None:
+    with sample_people() as people:
+        own, other = people["first"], people["second"]
+        expected = int(
+            odoo_shell(f"""from odoo import fields
+requests = env["launchplane.request"].with_context(tracking_disable=True)
+actor = env.ref("base.user_admin")
+now = fields.Datetime.now()
+base = {{"work": "moving", "asked_by": actor.login, "asked_by_id": actor.id, "ended_at": now}}
+requests.create([
+    base | {{"product_id": {own["product"]:d}, "product": {own["login"]!r}, "lane": f"completed-{{i}}", "stands": "done"}}
+    for i in range(32)
+])
+own, other = requests.create([
+    base | {{"product_id": product, "product": name, "lane": "testing", "stands": "cancelled",
+            "cancel_asked_at": now, "cancel_asked_by_id": user}}
+    for product, name, user in (
+        ({own["product"]:d}, {own["login"]!r}, {own["user"]:d}), ({other["product"]:d}, {other["login"]!r}, {other["user"]:d})
+    )
+])
+env.cr.commit()
+print(own.id)
+""")
+        )
+        with signed_in(own) as client:
+            response = timed_client_inventory(client)
+        body = response.json()
+        assert [row["id"] for row in body["cancels"]] == [expected]
+        assert body["cancels"][0]["asked_by_id"] is None
+        assert body["cancels"][0]["cancel_asked_by_id"] == own["user"]
+        assert not body["requests"] and other["login"] not in response.text
+
+
 def check_client_data_set_and_last_move(people: dict[str, Any], image: str) -> None:
     product, lane = people["first"]["login"], "database-watch"
     domain = [["product", "=", product], ["lane", "=", lane]]
     with signed_in(people["first"]) as client, signed_in(people["staff"]) as staff:
-        body = client.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
-        body.raise_for_status()
+        body = timed_client_inventory(client)
         sets = [row["data_set"] for row in body.json()["data_sets"] if (row["product"], row["lane"]) == (product, lane)]
         rows = rpc(client, "launchplane.data.set", "search_read", [domain, ["data_set"]])["result"]
         [moved] = rpc(staff, "launchplane.lane", "search_read", [domain, ["last_move_id", "last_move_status"]])["result"]
@@ -414,8 +458,7 @@ def test_the_creating_request_keeps_an_unstamped_volume_visible_after_a_later_mo
         with signed_in(people["first"]) as client:
             domain = [["product", "=", product], ["lane", "=", "database-watch"]]
             assert rpc(client, "launchplane.data.set", "search_count", [domain])["result"] == 0
-            body = client.get(f"{LAUNCHPLANE_URL}/running", timeout=90)
-            body.raise_for_status()
+            body = timed_client_inventory(client)
             assert not any(d["product"] == product and d["lane"] == "database-watch" for d in body.json()["data_sets"])
 
 

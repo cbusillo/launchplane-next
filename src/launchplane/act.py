@@ -42,7 +42,7 @@ from launchplane.judge import (
 )
 from launchplane.product import Product, ProductError
 from launchplane.proxy import POLL_SECONDS, CheckFailed, ProxyError
-from launchplane.record import Kept, RecordError, Stands
+from launchplane.record import Kept, RecordError, Request, Stands
 from launchplane.steps import (
     Action,
     Cancel,
@@ -200,7 +200,7 @@ class Status:
     lanes: list[Judgement]
     web_addresses: list[WebAddressJudged]
     requests: list[Kept] = field(default_factory=list[Kept])
-    cancels: list[Kept] = field(default_factory=list[Kept])
+    cancels: list[Request] = field(default_factory=list[Request])
 
 
 # Only the process that was started is switched to. One Docker started in its place may answer where the first did not.
@@ -370,7 +370,8 @@ class Lanes:
         read_product: ProductReader = lambda _product: Product(),
         name_fresh: Callable[[LaneBuild], FreshNames] = fresh_names,
         read_unfinished: KeptReader = lambda: [],
-        read_ended: KeptReader = lambda: [],
+        read_cancels: Callable[[], list[Request]] = lambda: [],
+        read_working: Callable[[], dict[Lane, Work]] = lambda: {},
         read_move_product: Callable[[str], Product] | None = None,
     ) -> None:
         self.host = host
@@ -379,7 +380,8 @@ class Lanes:
         self.read_move_product = read_move_product
         self.name_fresh = name_fresh
         self.read_unfinished = read_unfinished
-        self.read_ended = read_ended
+        self.read_cancels = read_cancels
+        self.read_working = read_working
 
     # The containers are read before the proxy, so what is secret on the host is known before anything can be said of it.
     @observing()
@@ -459,7 +461,7 @@ class Lanes:
         # A request taken up or ended while the host is read is at work on what was read.
         if deadline is None:
             deadline = monotonic() + INVENTORY_SECONDS
-        before = self.read_unfinished()
+        at_work = self.read_working()
         by_name = cache(self.description_of)
         reading = self.read(
             EVERY_LANE if only is None else Scope(lane=only, web_addresses=True),
@@ -468,12 +470,9 @@ class Lanes:
             describe=by_name,
             describe_lane=describe_lane,
         )
+        cancels = self.read_cancels()
         requests = self.read_unfinished()
-        cancels = self.read_ended()
-        # A request that ended between the two readings is shown once, as ended.
-        ended = {each.id for each in cancels}
-        requests = [each for each in requests if each.id not in ended]
-        at_work = {(each.product, each.lane): each.work for each in (*before, *requests) if each.stands is Stands.WORKING}
+        at_work.update({(each.product, each.lane): each.work for each in requests if each.stands is Stands.WORKING})
         observed = [lane for lane in reading.lanes() if only is None or lane == only]
         judgements = [
             judge(

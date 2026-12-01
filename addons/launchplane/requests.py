@@ -1,11 +1,11 @@
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
 
 from launchplane.instance import new_generation
 from launchplane.judge import Work
@@ -33,6 +33,7 @@ def generate_release(_records: models.BaseModel) -> str:
 PREVIEW = re.compile(r"preview-([1-9][0-9]*)")
 EXPECTED_WORK_SECONDS = 60
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
+REQUEST_LINKS = ("product_id", "lane_id", "blocked_by_id", "asked_by_id", "cancel_asked_by_id")
 
 
 class LaneRegistration(models.Model):
@@ -239,7 +240,27 @@ class EventRecord(models.Model):
     outcome = fields.Json()
 
 
-def as_request(row: MoveRequest) -> Request:
+def readable_ids(targets: models.BaseModel) -> set[int]:
+    if not targets or targets.env.su:
+        return set(targets.ids)
+    try:
+        return set(targets.with_context(active_test=False).search([("id", "in", targets.ids)]).ids)  # pyright: ignore[reportUnknownMemberType]
+    except AccessError:
+        return set()
+
+
+def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
+    actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"])
+    return {
+        "product_id": readable_ids(rows["product_id"]),
+        "lane_id": readable_ids(rows["lane_id"]),
+        "blocked_by_id": readable_ids(rows["blocked_by_id"]),
+        "asked_by_id": actors,
+        "cancel_asked_by_id": actors,
+    }
+
+
+def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None) -> Request:
     data = values(
         row,
         (
@@ -270,13 +291,14 @@ def as_request(row: MoveRequest) -> Request:
     if not data["asked_by"]:
         data["asked_by"] = "Historical operator"
     data["overdue"] = bool(row.overdue)
-    for link in ("product_id", "lane_id", "asked_by_id", "cancel_asked_by_id", "blocked_by_id"):
-        target = row[link]
-        data[link] = target.id if target and target.has_access("read") else None
+    allowed = readable_links(row) if links is None else links
+    for link in REQUEST_LINKS:
+        target = row[link].id
+        data[link] = target if target in allowed[link] else None
     return Request.model_validate(data | {"asked_at": data["create_date"], "replaced_by": row["replaced_by_id"].id or None})
 
 
-def with_history(row: MoveRequest) -> Kept:
+def with_history(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None) -> Kept:
     attempts: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     history: AttemptRecord = row["attempt_ids"]
@@ -288,7 +310,8 @@ def with_history(row: MoveRequest) -> Kept:
             data = values(event, ("id", "create_date", "did", "error", "action", "outcome"))
             events.append(data | {"at": data["create_date"], "attempt": number})
     return Kept.model_validate(
-        as_request(row).model_dump() | {"attempts": attempts, "events": events, "release_verdict": row.release_verdict or None}
+        as_request(row, links=links).model_dump()
+        | {"attempts": attempts, "events": events, "release_verdict": row.release_verdict or None}
     )
 
 

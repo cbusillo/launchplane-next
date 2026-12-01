@@ -1,6 +1,7 @@
 import os
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from time import monotonic
 from typing import cast
 
@@ -9,8 +10,8 @@ from odoo import api
 from odoo.http import request
 
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
-from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import InstanceState, Reading
+from launchplane.docker_answers import ContainerHostError, inventory_time_left
+from launchplane.instance import InstanceState, OnHost, Reading
 from launchplane.judge import Standing
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
@@ -20,7 +21,8 @@ from launchplane.secret_boundary import cleaned, cleaned_body
 from .boundary import container_host
 from .people import visible_products
 from .provenance import resolve
-from .status import Owners, lane_owners, part_owner
+from .requests import MoveRequest, records
+from .status import Owners, lane_owners, part_generations, part_owner
 from .store import RequestStore
 
 
@@ -74,6 +76,14 @@ def read_snapshot(env: api.Environment) -> Snapshot:
     return readings[key]
 
 
+def visible_generations(store: RequestStore, parts: OnHost, products: set[int]) -> set[str]:
+    with store.transaction() as reader:
+        rows = records(reader, MoveRequest).search(
+            [("generation", "in", sorted(part_generations(parts))), ("product_id", "in", sorted(products))]
+        )
+        return {str(row.generation) for row in rows}
+
+
 def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
     deadline = monotonic() + INVENTORY_SECONDS
     owners: Owners = {}
@@ -89,8 +99,10 @@ def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
         ) from error
     with closing(host.client):
         try:
-            host.read_secrets()
-            store = RequestStore(env.registry, Gate(host), env)
+            host.inventory_deadline = deadline
+            store = RequestStore(env.registry, Gate(host), env, inventory_deadline=deadline)
+            if products is not None:
+                host.inventory_generations = partial(visible_generations, store, products=products)
 
             def select(reading: Reading) -> Reading:
                 with store.transaction() as reader:
@@ -99,8 +111,15 @@ def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
                 settings.update(resolved.settings)
                 return resolved.reading
 
-            lanes = Lanes(host, TraefikProxy(host), read_unfinished=store.unfinished, read_ended=store.ended_lately)
+            lanes = Lanes(
+                host,
+                TraefikProxy(host),
+                read_working=store.working,
+                read_unfinished=store.unfinished,
+                read_cancels=store.recent_cancels,
+            )
             status = lanes.read_status(select=select, deadline=deadline, describe_lane=lambda product, lane: settings[product, lane])
+            inventory_time_left(deadline, "preparing the inventory answer")
             body = running_answer(status).model_dump_json().encode()
         except RecordError as error:
             raise InventoryUnavailable("Launchplane cannot check which products you can see.") from error
