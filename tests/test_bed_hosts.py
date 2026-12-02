@@ -123,16 +123,21 @@ print(row.id)
 def test_open_credential_directory_does_not_prove_an_interrupted_activation() -> None:
     host = attach()
     root = f"{DEPLOY}/tls/hosts/{ATTACHED}"
-    marker = shlex.quote(f"{root}/activation-proved")
+    marker = shlex.quote(f"{root}/renewal.json")
+    desired = shlex.quote(f"{root}/desired.json")
+    saved = shlex.quote(f"{root}/desired-{uuid4().hex}.json")
+    permissions = f"stat -c %a {shlex.quote(root)}/generations"
     with ExitStack() as restore:
         on_control("systemctl stop launchplane-host-renewal.timer")
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
-        on_control(f'test "$(stat -c %a {shlex.quote(root)}/generations)" = 755 && rm -f {marker}')
-        with stopped_executor():
+        with stopped_executor(), ExitStack() as interrupted:
+            on_control(f'test "$({permissions})" = 755 && rm -f {marker} && mv {desired} {saved}')
+            interrupted.callback(on_control, f"mv {saved} {desired}")
             on_control("systemctl start launchplane-host-renewal.service")
             blocked = renewal_card(host)
-            assert blocked["condition"] == "Stuck" and "Odoo executor" in blocked["problem"], blocked
-            on_control(f"test ! -e {marker}")
+            assert blocked["condition"] == "Stuck" and blocked["expiry"] == "Unavailable", blocked
+            assert "Odoo executor" in blocked["problem"], blocked
+            assert on_control(permissions).strip() == "700"
         on_control("systemctl start launchplane-host-renewal.service")
         on_control(f"test -s {marker}")
         on_control(f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {shlex.quote(ATTACHED)}")
@@ -207,17 +212,27 @@ def test_a_cut_or_empty_trust_proposal_leaves_the_active_issuer_working() -> Non
 cd {TRUST_QUEUE}
 systemctl stop launchplane-host-trust.timer
 saved=$(mktemp)
-cp managed.pem "$saved"
-trap 'mv "$saved" managed.pem; systemctl start launchplane-host-trust.timer' EXIT
+cp desired.json "$saved"
+trap 'mv "$saved" desired.json; systemctl start launchplane-host-trust.timer' EXIT
 before=$(sha256sum /etc/launchplane-docker-tls/ca.pem)
-for length in 0 40; do
-    head -c "$length" "$saved" > managed.pem
+reject() {{
     if python3 /opt/launchplane-host-access.py apply; then exit 1; fi
     test "$before" = "$(sha256sum /etc/launchplane-docker-tls/ca.pem)"
+}}
+for length in 0 40; do
+    head -c "$length" "$saved" > desired.json
+    reject
 done
-printf 'Both invalid requests refused.\n'
+python3 - "$saved" > desired.json <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    goal = json.load(source)
+json.dump(goal | {{"candidate": "invalid", "trial_until": ""}}, sys.stdout)
+PY
+reject
+printf 'Invalid requests refused.\n'
 """)
-    assert proof == "Both invalid requests refused."
+    assert proof == "Invalid requests refused."
     on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current"))
 
 
@@ -256,23 +271,36 @@ with TemporaryDirectory() as root:
 
 def test_a_server_certificate_the_control_cannot_verify_rolls_back() -> None:
     attach()
-    token = uuid4().hex
     active = peer(f"readlink -f {SERVER}/current")
     current = credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")
+    goal = peer(f"cat {TRUST_QUEUE}/desired.json")
+    token = uuid4().hex
+    command = "python3 /opt/launchplane-host-access.py apply"
+    script = """
+import json, sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+import runpy
+tool = runpy.run_path("/opt/launchplane-host-access.py")
+token = sys.argv[1]
+goal = json.load(sys.stdin)
+goal["candidate"] = token
+goal["trial_until"] = (datetime.now(UTC) + timedelta(seconds=10)).isoformat()
+tool["atomic"](tool["TRUST_INBOX"] / tool["DESIRED"], json.dumps(goal).encode())
+tool["apply_scratch"]()
+"""
     with ExitStack() as restore:
         on_control("systemctl stop launchplane-host-renewal.timer")
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
-        peer(f"test ! -e {TRUST_QUEUE}/server.retry")
-        restore.callback(peer, f"rm -f {TRUST_QUEUE}/server.retry")
-        peer(f"printf %s {token} > {TRUST_QUEUE}/server.request")
-        wait_for(lambda: peer(f"test ! -e {TRUST_QUEUE}/server.offer || echo offered") == "offered", 20)
-        assert peer(f"readlink -f {SERVER}/current") == active
-        peer(f"printf %s {token} > {TRUST_QUEUE}/server.accept")
-        wait_for(lambda: peer(f"test ! -e {TRUST_QUEUE}/server.ready || echo ready") == "ready", 20)
+        recovery = json.loads(goal)
+        recovery["retired_servers"].append(token)
+        restore.callback(peer, command)
+        restore.callback(peer, f"cat > {TRUST_QUEUE}/desired.json", given=json.dumps(recovery))
+        peer(f"python3 -c {shlex.quote(script)} {shlex.quote(token)}", given=goal)
+        assert peer(f"readlink -f {SERVER}/current") != active
         assert on_control(f"({current}) >/dev/null 2>&1 && echo accepted || echo refused").strip() == "refused"
-        wait_for(lambda: peer(f"readlink -f {SERVER}/current") == active, 150)
-        wait_for(lambda: on_control(f"({current}) >/dev/null 2>&1 && echo accepted || true").strip() == "accepted", 20)
-        peer(f"test ! -e {SERVER}/generations/{token}/cert.pem.key")
+        wait_for(lambda: peer(f"readlink -f {SERVER}/current") == active, 25)
+        wait_for(lambda: on_control(f"({current}) >/dev/null 2>&1 && echo accepted || true").strip() == "accepted", 15)
 
 
 def test_the_web_key_cannot_drive_the_renewal_inbox() -> None:
@@ -329,84 +357,185 @@ def test_host_card_names_a_worker_which_is_still_stopped_after_restart() -> None
         assert product in card["product_names"] and "lane worker is stopped" in card["problem"].lower(), card
 
 
-def test_trust_publication_recovers_if_control_advances_before_ownership_is_recorded() -> None:
+@pytest.mark.parametrize(
+    ("hook", "occurrence"),
+    [
+        ("save_desired", 1),
+        ("mint", 1),
+        ("publish_desired", 1),
+        ("generation_link", 1),
+        ("prove_roles", 1),
+        ("save_desired", 2),
+        ("publish_desired", 2),
+        ("prove_roles", 2),
+        ("server.save_desired", 1),
+        ("server.publish_desired", 2),
+        ("server.atomic", 1),
+        ("server.save_desired", 2),
+        ("server.publish_desired", 3),
+        ("server.prove_roles", 2),
+        ("server.save_desired", 3),
+        ("server.publish_desired", 4),
+        ("server.prove_roles", 3),
+        ("server.atomic", 2),
+    ],
+)
+def test_rollover_reconciles_after_an_interruption(hook: str, occurrence: int) -> None:
+    attach()
+    command = """
+from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import shutil, sys
+from unittest.mock import patch
+import host_access as tool
+from launchplane import host_tls
+
+name, hook, occurrence = sys.argv[1:]
+occurrence = int(occurrence)
+server_turn = hook.startswith("server.")
+hook = hook.removeprefix("server.")
+renew = tool.renew_server if server_turn else tool.renew_client
+root = Path("tls/hosts") / name
+address = (root / "address").read_text().strip()
+prior = (root / "current").resolve()
+old = tool.read_desired(address, root)
+original = getattr(tool, hook)
+count = 0
+
+class Interrupted(Exception):
+    pass
+
+def interrupt(*args, **kwargs):
+    global count
+    answer = original(*args, **kwargs)
+    if hook == "atomic" and Path(args[0]).name != "server-ca.pem":
+        return answer
+    count += 1
+    if count == occurrence:
+        raise Interrupted
+    return answer
+
+with TemporaryDirectory(dir="/run", prefix="launchplane-rollover-proof-") as saved:
+    saved = Path(saved)
+    shutil.copyfile(root / "server-ca.pem", saved / "server-ca.pem")
+    shutil.copyfile(prior / "executor.pem", saved / "cert.pem")
+    shutil.copyfile(tool.executor_key(prior), saved / "key.pem")
+    (saved / "key.pem").chmod(0o600)
+    expiry = tool.expires(prior)
+    host_tls.RENEW_BEFORE = timedelta(days=31)
+    with patch.object(tool, hook, interrupt):
+        try:
+            renew(address, root)
+        except Interrupted:
+            pass
+        else:
+            raise AssertionError("The requested rollover boundary was not reached.")
+    host_tls.RENEW_BEFORE = timedelta(days=10)
+    renew(address, root)
+    new = tool.read_desired(address, root)
+    if server_turn:
+        assert new.server != old.server and not new.server_next and old.server in new.retired_servers
+    else:
+        assert new.client != old.client and not new.client_next and old.client in new.retired_clients
+    assert tool.current_time() < expiry
+    tool.prove_roles(address, root, root / "current")
+    ca = (saved if server_turn else root) / "server-ca.pem"
+    refusal = tool.run("docker", "--host", address, "--tlsverify", "--tlscacert", str(ca),
+                       "--tlscert", str(saved / "cert.pem"), "--tlskey", str(saved / "key.pem"), "info")
+    assert refusal.returncode and any(reason in refusal.stderr.lower() for reason in (
+        b"bad certificate", b"unknown certificate authority", b"certificate required", b"unknown authority",
+    )), refusal.stderr
+    print(f"Recovered after {hook} #{occurrence}; both roles proved the replacement and the old valid key was refused.")
+"""
+    with ExitStack() as restore:
+        on_control("systemctl stop launchplane-host-renewal.timer")
+        restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
+        proof = on_control(
+            f"cd {DEPLOY} && PYTHONPATH=/opt/launchplane-odoo/src ./upgrade-offline --guard python3 - "
+            f"{shlex.quote(ATTACHED)} {shlex.quote(hook)} {occurrence}",
+            given=command,
+        )
+    assert "both roles proved the replacement and the old valid key was refused" in proof
+
+
+@pytest.mark.parametrize("hook", ["atomic", "reload_listener", "publish_observation"])
+def test_scratch_reconciles_retirement_after_each_publication_boundary(hook: str) -> None:
     attach()
     script = """
-import http.client, json, runpy, socket, ssl
+import http.client, json, runpy, socket, ssl, sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 tool = runpy.run_path("/opt/launchplane-host-access.py")
-apply = tool["apply_trust"]
+reconcile = tool["apply_scratch"]
 atomic = tool["atomic"]
-trust = tool["TRUST_INBOX"] / "managed.pem"
-owned = tool["API_TLS"] / "owned.pem"
-journal = tool["API_TLS"] / "trust.pending"
+desired = tool["TRUST_INBOX"] / tool["DESIRED"]
+baseline = json.loads(desired.read_text())
 server = tool["SERVER_TLS"]
 host = (server / "name").read_text().strip()
 address = json.loads((server / "identity.json").read_text())["address"]
-paired = trust.read_bytes()
+hook = sys.argv[1]
+original = tool[hook]
 
-def connect(credential):
+def interrupted(*args, **kwargs):
+    answer = original(*args, **kwargs)
+    if hook != "atomic" or args[0] == tool["TRUST_BUNDLE"]:
+        raise InterruptedError
+    return answer
+
+def apply(goal):
+    atomic(desired, json.dumps(goal).encode())
+    reconcile()
+
+def accepted(credential):
     tls = ssl.create_default_context(cafile=server / "current/issuer.pem")
     tls.load_cert_chain(credential / "cert.pem", credential / "key.pem")
     connection = http.client.HTTPSConnection(host, 2396, timeout=4, context=tls)
     try:
-        stream = socket.create_connection((address, 2396), timeout=4)
-        connection.sock = tls.wrap_socket(stream, server_hostname=host)
-        connection.request("GET", "/_ping")
-        with connection.getresponse() as response:
-            return response.read() if response.status == 200 else b""
+        with socket.create_connection((address, 2396), timeout=4) as stream:
+            connection.sock = tls.wrap_socket(stream, server_hostname=host)
+            connection.request("GET", "/_ping")
+            with connection.getresponse() as response:
+                return response.status == 200 and response.read() == b"OK"
     except ssl.SSLError:
-        return b""
+        return False
     finally:
         connection.close()
 
-def stop_before_ownership(path, data):
-    if path == owned:
-        raise InterruptedError("scratch stopped before saving ownership")
-    atomic(path, data)
-
-with TemporaryDirectory(prefix="launchplane-trust-recovery-", dir="/run") as directory:
-    old, replacement = (Path(directory) / name for name in ("old", "replacement"))
-    for credential in (old, replacement):
-        credential.mkdir(mode=0o700)
-        tool["make_issuer"](credential, f"/CN=Launchplane recovery {credential.name}", 2)
-        tool["sign_leaf"](credential, credential, f"/CN=Recovery {credential.name}", 1, "clientAuth")
-        (credential / "issuer-key.pem").unlink()
-    older = paired + (old / "issuer.pem").read_bytes()
-    newer = paired + (replacement / "issuer.pem").read_bytes()
-    both = older + (replacement / "issuer.pem").read_bytes()
+with TemporaryDirectory(dir="/run", prefix="launchplane-reconcile-") as folder:
+    old, new = [Path(folder) / kind for kind in ("previous", "replacement")]
+    for directory in (old, new):
+        directory.mkdir(mode=0o700)
+        tool["make_issuer"](directory, f"/CN=Reconcile {directory.name}", 2)
+        tool["sign_leaf"](directory, directory, f"/CN=Client {directory.name}", 1, "clientAuth")
+    old_ca, new_ca = [(entry / "issuer.pem").read_text() for entry in (old, new)]
     try:
-        atomic(trust, older)
-        apply()
-        atomic(trust, both)
-        apply.__globals__["atomic"] = stop_before_ownership
+        apply(baseline | {"clients": baseline["clients"] + old_ca + new_ca})
+        assert accepted(old) and accepted(new)
+        reconcile.__globals__[hook] = interrupted
         try:
-            apply()
+            apply(baseline | {"clients": baseline["clients"] + new_ca, "retired": baseline["retired"] + old_ca})
         except InterruptedError:
-            assert journal.read_bytes() == both and owned.read_bytes() == older
+            pass
         else:
-            raise AssertionError("Scratch did not stop before saving ownership.")
+            raise AssertionError("The scratch interruption did not occur.")
         finally:
-            apply.__globals__["atomic"] = atomic
-        assert connect(old) == connect(replacement) == b"OK"
-        atomic(trust, newer)
-        apply()
-        assert not journal.exists() and owned.read_bytes() == newer
-        assert connect(replacement) == b"OK" and connect(old) != b"OK"
-        print("Recovered the publication journal and refused the previous still-valid key.")
+            reconcile.__globals__[hook] = original
+        reconcile()
+        assert not accepted(old) and accepted(new)
+        print(f"Scratch converged after {hook}; the old valid key is refused.")
     finally:
-        atomic(trust, paired)
-        apply()
+        apply(baseline | {"retired": baseline["retired"] + old_ca + new_ca})
+        apply(baseline)
 """
     with ExitStack() as restore:
         on_control("systemctl stop launchplane-host-renewal.timer")
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
         peer("systemctl stop launchplane-host-trust.timer")
         restore.callback(peer, "systemctl start launchplane-host-trust.timer")
-        proof = peer("umask 077; python3 -", given=script)
-    assert proof == "Recovered the publication journal and refused the previous still-valid key."
+        proof = peer(f"umask 077; python3 - {shlex.quote(hook)}", given=script)
+    assert "the old valid key is refused" in proof
 
 
 def test_staff_and_agent_see_stopped_renewal_and_history_is_scrubbed_during_an_outage() -> None:

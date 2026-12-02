@@ -228,6 +228,9 @@ if [[ $paired == attached ]]; then
         mv -f "$file" /opt/launchplane-host-access.py
 BASH
     "${scratch_shell[@]}" "$install_access" < deploy/odoo/host_access.py
+    "${scratch_shell[@]}" 'cat > /etc/systemd/system/launchplane-host-trust.service.next &&
+        mv -f /etc/systemd/system/launchplane-host-trust.service.next /etc/systemd/system/launchplane-host-trust.service &&
+        systemctl daemon-reload' < deploy/odoo/launchplane-host-trust.service
     "${scratch_shell[@]}" 'python3 /opt/launchplane-host-access.py deploy-listener' \
         < deploy/odoo/launchplane-docker-tls.haproxy
 fi

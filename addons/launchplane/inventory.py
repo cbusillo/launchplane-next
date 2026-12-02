@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import Any, cast
@@ -174,12 +175,8 @@ def renewal_problem(target: Host, now: datetime) -> str:
             due = relative_time(datetime.fromisoformat(status["due"]), now)
             return f"{failure} Control administrator acts next. Action due {due}."
         server_confirmed = len(x509.load_pem_x509_certificates((root / "server-ca.pem").read_bytes())) == 1
-        if (
-            not (root / "approved").is_file()
-            or not (root / "activation-proved").is_file()
-            or (root / "pending").is_file()
-            or not server_confirmed
-        ):
+        desired = (root / "desired.json").read_bytes()
+        if not (root / "approved").is_file() or status.get("desired") != sha256(desired).hexdigest() or not server_confirmed:
             return "Both control roles have yet to prove the host credential. Control administrator acts next."
         service = json.loads((root.parent.parent / "renewal-service.json").read_text())
         if failure := service.get("error"):
