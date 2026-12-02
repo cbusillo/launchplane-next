@@ -1,6 +1,6 @@
 import os
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Set
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,24 +16,27 @@ from pydantic import ValidationError
 
 from launchplane import zfs_clone
 from launchplane.backup import BackupFacts, Snapshot, expired, snapshots_from_zfs
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
 from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
-from launchplane.zfs_clone import BACKUP, BIRTH, OWNER, RESTORED, TESTING_DATA, Inventory
+from launchplane.zfs_clone import BACKUP, BIRTH, OWNER, RESTORED, RESUME_GUID, RETIRED, TESTING_DATA, Inventory
 
 HELPER_IMAGE = "launchplane-storage:2"
 DATA = PurePosixPath("/srv/launchplane/data")
 
 
 def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
-    reading = args[:2] in (("zfs", "list"), ("zfs", "get"), ("zfs", "holds"))
+    reading = args[:2] in (("zfs", "list"), ("zfs", "get"), ("zfs", "holds"), ("zstream", "token"))
+    scrub_directory = args[2] if args[0] == "scrub-files" else None
     command = list(args)
     # The source inventory before maintenance must work in the same runtime that will clone it.
     if args[:2] == ("zfs", "list") or args[0] in ("clone-data", "snapshot-data"):
         command = ["python3", "-c", files("launchplane").joinpath("zfs_clone.py").read_text(), *args]
+    elif scrub_directory:
+        command = ["python3", "-c", args[1], "/copy/files"]
     with (
         attempting(f"Running {args[0]} on the delegated storage", address),
-        storage_helper(client, command, reading=reading) as helper,
+        storage_helper(client, command, reading=reading, scrub_directory=scrub_directory) as helper,
     ):
         helper.start()
         status = helper.wait(timeout=15)["StatusCode"]
@@ -51,9 +54,16 @@ def storage_helper(
     reading: bool,
     name: str | None = None,
     labels: dict[str, str] | None = None,
-    with_mount: bool = True,
+    read_only_mount: bool = False,
+    scrub_directory: str | None = None,
 ) -> Generator[Container]:
-    mount = Mount(str(DATA), str(DATA), type="bind", read_only=reading, propagation="rslave" if reading else "rshared")
+    if scrub_directory:
+        mount = Mount("/copy", scrub_directory, type="bind")
+        capabilities, devices = ["DAC_OVERRIDE"], []
+    else:
+        read_only = reading or read_only_mount
+        mount = Mount(str(DATA), str(DATA), type="bind", read_only=read_only, propagation="rslave" if read_only else "rshared")
+        capabilities, devices = ([] if reading else ["SYS_ADMIN"]), ["/dev/zfs:/dev/zfs:rw"]
     helper = client.containers.create(
         HELPER_IMAGE,
         command,
@@ -62,9 +72,9 @@ def storage_helper(
         network_mode="none",
         read_only=True,
         cap_drop=["ALL"],
-        cap_add=[] if reading else ["SYS_ADMIN"],
-        devices=["/dev/zfs:/dev/zfs:rw"],
-        mounts=[mount] if with_mount else [],
+        cap_add=capabilities,
+        devices=devices,
+        mounts=[mount],
     )
     try:
         yield helper
@@ -207,17 +217,21 @@ class Storage:
             raise ContainerHostRefused("The captured snapshot has different backup metadata.")
         return snapshot
 
-    def read_backup(self, name: str) -> Snapshot:
+    def backup_generation(self, name: str) -> str:
         dataset, delimiter, generation = name.partition("@")
         if not delimiter or not is_generation(generation) or dataset != self.name(dataset.rsplit("/", 1)[-1]):
             raise ContainerHostRefused("The backup snapshot is outside the delegated storage.")
+        return generation
+
+    def read_backup(self, name: str) -> Snapshot:
+        generation = self.backup_generation(name)
         snapshots = self.read_backups(name)
         if len(snapshots) != 1 or snapshots[0].facts.generation != generation:
             raise ContainerHostRefused(f"Snapshot {name} has no matching backup metadata.")
         return snapshots[0]
 
     def read_backups(self, *args: str) -> list[Snapshot]:
-        output = self.run("zfs", "get", "-Hp", "-o", "name,property,value,source", "guid,creation," + BACKUP, *args)
+        output = self.run("zfs", "get", "-Hp", "-o", "name,property,value,source", f"guid,creation,{BACKUP},{RESUME_GUID}", *args)
         try:
             return snapshots_from_zfs(output)
         except (KeyError, ValueError, ValidationError) as error:
@@ -249,18 +263,18 @@ class Storage:
             and inventory[each.name.partition("@")[0]].mounted == "no"
         ]
 
-    def prune_backups(self, product: str, registration: int | None, now: datetime) -> None:
+    def prune_backups(self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset()) -> None:
         owned = [
             each for each in self.backups(product) if each.facts.registration == registration and each.facts.lane == "production"
         ]
-        for snapshot in expired(owned, now):
+        for snapshot in expired(owned, now, restored):
             self.run("zfs", "destroy", "-d", snapshot.name)
 
     def restore(self, snapshot: Snapshot, lane: str, data_set: str, generation: str) -> None:
         if not is_generation(generation):
             raise ContainerHostRefused("The restore request does not identify a valid generation.")
         if not snapshot.matches(self.read_backup(snapshot.name)):
-            raise ContainerHostRefused("The replica no longer has the requested backup snapshot.")
+            raise ReplicaDamaged("The replica's snapshot metadata did not match the verified backup.")
         name, path = self.name(data_set), str(self.directory(data_set))
         owner = f"{snapshot.facts.product}/{lane}"
         existing = self.inventory().get(name)
@@ -293,20 +307,28 @@ class Storage:
         ):
             raise ContainerHostRefused(f"The existing storage for {data_set} belongs to a different restore.")
 
-    def remove(self, found: DataSet) -> None:
+    def remove(self, found: DataSet, *, displaced: bool = False) -> None:
         inventory = self.inventory()
         name = self.name(found.data_set)
         if name not in inventory:
+            self.reap_displaced(found.product)
             return
         owner = f"{found.product}/{found.lane}"
         if found.copy_of is not None and inventory[name].birth != found.generation:
             raise ContainerHostRefused(f"The existing storage for copy {found.data_set} belongs to another operation.")
         if inventory[name].owner != owner:
             raise ContainerHostRefused(f"The storage named {found.data_set} belongs to another lane.")
+        if displaced and found.lane == "testing":
+            self.detach_displaced(name, inventory)
+        else:
+            self.remove_owned(name, owner, inventory)
+        self.reap_displaced(found.product)
+
+    def remove_owned(self, name: str, owner: str, inventory: Inventory) -> None:
         for child in inventory.values():
             if child.origin.startswith(name + "@"):
                 if child.owner != owner:
-                    raise ContainerHostRefused(f"Another lane depends on {found.data_set}.")
+                    raise ContainerHostRefused(f"Another lane depends on {name.rsplit('/', 1)[-1]}.")
                 self.run("zfs", "promote", child.name)
                 inventory = self.inventory()
                 break
@@ -314,6 +336,52 @@ class Storage:
             if item.name.startswith(name + "@") and is_generation(item.birth) and item.name.endswith(f"@{item.birth}"):
                 saved = self.read_backups(item.name)
                 if any(entry.facts.lane == "production" for entry in saved):
-                    raise ContainerHostRefused(f"{found.data_set} still holds a release backup.")
+                    raise ContainerHostRefused(f"{name.rsplit('/', 1)[-1]} still holds a release backup.")
                 self.run("zfs", "destroy", item.name)
         self.run("zfs", "destroy", name)
+
+    def detach_displaced(self, name: str, inventory: Inventory) -> None:
+        snapshots = [item.name for item in inventory.values() if item.name.startswith(name + "@")]
+        if snapshots and any(entry.facts.lane == "production" for entry in self.read_backups(*snapshots)):
+            raise ContainerHostRefused(f"{name} still holds a release backup.")
+        self.run("zfs", "set", "mountpoint=none", f"{RETIRED}=yes", name)
+        for snapshot in snapshots:
+            try:
+                self.run("zfs", "destroy", "-d", snapshot)
+            except ContainerHostRefused:
+                if snapshot in self.inventory():
+                    raise
+        self.trim_displaced_head(name)
+
+    def trim_displaced_head(self, name: str) -> None:
+        while snapshots := self.run("zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-s", "createtxg", "-o", "name", name):
+            newest = snapshots.splitlines()[-1]
+            try:
+                self.run("zfs", "rollback", newest)
+            except ContainerHostRefused:
+                if newest in self.inventory():
+                    raise
+            else:
+                return
+
+    def reap_displaced(self, product: str) -> None:
+        while True:
+            inventory = self.inventory()
+            pinned = {name.partition("@")[0] for name in inventory if "@" in name}
+            unused = [
+                item.name
+                for item in inventory.values()
+                if item.owner == f"{product}/testing"
+                and item.retired == "yes"
+                and item.mounted == "no"
+                and "@" not in item.name
+                and item.name not in pinned
+            ]
+            if not unused:
+                return
+            for name in unused:
+                try:
+                    self.run("zfs", "destroy", name)
+                except ContainerHostRefused:
+                    if name in self.inventory():
+                        raise

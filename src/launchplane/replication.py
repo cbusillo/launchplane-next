@@ -1,8 +1,12 @@
 import asyncio
 import logging
+import re
 import time
-from contextlib import suppress
-from dataclasses import dataclass
+from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, replace
+from functools import partial
 from hashlib import sha256
 
 from aiodocker import DockerError
@@ -11,14 +15,16 @@ from aiodocker.stream import Stream
 from aiohttp import ClientError
 from docker import DockerClient
 from docker.errors import NotFound
+from docker.models.containers import Container
 
 from launchplane.backup import Snapshot
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_result
 from launchplane.host_images import async_client
 from launchplane.storage import HELPER_IMAGE, Storage, storage_helper
-from launchplane.zfs_clone import OWNER
+from launchplane.zfs_clone import BACKUP, OWNER, RESUME_GUID
 
 TRANSFER_SECONDS = 3600
+RECEIVE_CLOSE_CHECKS = 150
 TRANSFER_LABEL = "launchplane.replication"
 ERROR_LIMIT = 4096
 _logger = logging.getLogger(__name__)
@@ -35,6 +41,20 @@ class BackupHost:
 class ReplicaBase:
     source: Snapshot
     replica: Snapshot
+
+
+@dataclass(frozen=True)
+class ReceivedBackup:
+    snapshot: Snapshot
+    bytes_sent: int
+
+
+@dataclass(frozen=True)
+class TransferHost:
+    client: DockerClient
+    address: str
+    storage: Storage
+    container: str
 
 
 def stop_transfer(host: BackupHost, name: str, label: str) -> None:
@@ -66,10 +86,11 @@ async def copy_stream(source: Stream, destination: Stream) -> tuple[int, str]:
 async def send_stream(
     sender: DockerContainer, receiver: DockerContainer, send: list[str], receive: list[str], seconds: float
 ) -> int:
-    async with asyncio.timeout(seconds):
-        sending = await sender.exec(send, stdout=True, stderr=True)
-        receiving = await receiver.exec(receive, stdin=True, stdout=True, stderr=True)
-        async with receiving.start() as stream_in, sending.start() as stream_out:
+    sending, receiving = await asyncio.gather(
+        sender.exec(send, stdout=True, stderr=True), receiver.exec(receive, stdin=True, stdout=True, stderr=True)
+    )
+    try:
+        async with asyncio.timeout(seconds), receiving.start() as stream_in, sending.start() as stream_out:
             report = asyncio.create_task(transfer_output(stream_in))
             try:
                 size, send_error = await copy_stream(stream_out, stream_in)
@@ -84,51 +105,147 @@ async def send_stream(
                     report.cancel()
                     with suppress(asyncio.CancelledError):
                         await report
+    except ClientError, DockerError, OSError, ContainerHostRefused:
+        with suppress(ClientError, DockerError, OSError):
+            for _ in range(RECEIVE_CLOSE_CHECKS):
+                if not (await receiving.inspect())["Running"]:
+                    break
+                await asyncio.sleep(0.1)
+        raise
 
 
-async def transfer_between(
-    source: BackupHost, target: BackupHost, sender: str, receiver: str, send: list[str], receive: list[str], seconds: float
-) -> int:
+async def transfer_between(source: TransferHost, target: TransferHost, send: list[str], receive: list[str], seconds: float) -> int:
     async with async_client(source.client) as sending, async_client(target.client) as receiving:
-        source_helper = sending.containers.container(sender)  # pyright: ignore[reportUnknownMemberType]
-        target_helper = receiving.containers.container(receiver)  # pyright: ignore[reportUnknownMemberType]
+        source_helper = sending.containers.container(source.container)  # pyright: ignore[reportUnknownMemberType]
+        target_helper = receiving.containers.container(target.container)  # pyright: ignore[reportUnknownMemberType]
         return await send_stream(source_helper, target_helper, send, receive, seconds)
 
 
+def resume_full(target: Storage, destination: str, snapshot: Snapshot) -> str:
+    token = target.run("zfs", "get", "-H", "-o", "value", "receive_resume_token", destination).strip()
+    if not re.fullmatch(r"[0-9a-f]+(?:-[0-9a-f]+)+", token):
+        raise ContainerHostRefused("The destination is not a resumable full backup.")
+    fields = target.run("zstream", "token", token)
+    guid = re.search(r"^\s*toguid\s*[:=]\s*(0x[0-9a-f]+|[0-9]+)\s*$", fields, re.MULTILINE)
+    if guid is None or int(guid[1], 0) != int(snapshot.guid):
+        raise ContainerHostRefused("The interrupted receive belongs to a different backup snapshot.")
+    target.run("zfs", "set", f"{RESUME_GUID}={snapshot.guid}", destination)
+    return token
+
+
+def completed_replica(target: Storage, name: str, snapshot: Snapshot) -> Snapshot | None:
+    copies = target.read_backups(name)
+    if not copies:
+        values = target.run("zfs", "get", "-Hp", "-o", "value", f"guid,creation,{RESUME_GUID}", name).splitlines()
+        if values != [snapshot.guid, str(int(snapshot.created.timestamp())), snapshot.guid]:
+            return None
+        target.run("zfs", "set", f"{BACKUP}={snapshot.facts.model_dump_json()}", name)
+        copies = target.read_backups(name)
+    return copies[0] if len(copies) == 1 and copies[0].received and snapshot.matches(copies[0]) else None
+
+
+def transfer_label(source: BackupHost, target: BackupHost, snapshot: Snapshot, destination: str) -> str:
+    return sha256(f"{source.address}\n{snapshot.guid}\n{target.address}\n{destination}".encode()).hexdigest()
+
+
+def run_in_helper(helper: Container, address: str, *args: str) -> str:
+    with attempting(f"Running {args[0]} on the backup storage", address):
+        result = command_result(helper, list(args))
+        if not result.succeeded:
+            raise ContainerHostRefused(f"Backup storage could not complete {args[0]}: {result.output}")
+        return result.output.strip()
+
+
+@contextmanager
+def prepare_host(host: BackupHost, name: str, label: str) -> Generator[TransferHost]:
+    stop_transfer(host, name, label)
+    with (
+        attempting("Preparing a backup transfer", host.address),
+        storage_helper(
+            host.client,
+            ["sleep", str(TRANSFER_SECONDS)],
+            reading=False,
+            name=name,
+            labels={TRANSFER_LABEL: label},
+            read_only_mount=True,
+        ) as helper,
+    ):
+        helper.start()
+        container = helper.id
+        if container is None:
+            raise ContainerHostError("Docker did not identify the backup transfer helper.")
+        storage = replace(host.storage, run=partial(run_in_helper, helper, host.address))
+        yield TransferHost(host.client, host.address, storage, container)
+
+
+@contextmanager
+def transfer_hosts(
+    source: BackupHost, target: BackupHost, snapshot: Snapshot, destination: str
+) -> Generator[tuple[TransferHost, TransferHost]]:
+    label = transfer_label(source, target, snapshot, destination)
+    with ThreadPoolExecutor(max_workers=2) as pair, ExitStack() as sending, ExitStack() as receiving:
+        sender = pair.submit(sending.enter_context, prepare_host(source, f"lp-send-{label[:24]}", label))
+        receiver = pair.submit(receiving.enter_context, prepare_host(target, f"lp-receive-{label[:24]}", label))
+        wait((sender, receiver))
+        try:
+            yield sender.result(), receiver.result()
+        finally:
+            closed = (pair.submit(sending.close), pair.submit(receiving.close))
+            wait(closed)
+            for helper in closed:
+                helper.result()
+
+
 def transfer(
-    source: BackupHost, target: BackupHost, snapshot: Snapshot, destination: str, base: ReplicaBase | None, seconds: float
+    source: TransferHost,
+    target: TransferHost,
+    snapshot: Snapshot,
+    destination: str,
+    base: ReplicaBase | None,
+    seconds: float,
+    *,
+    resume: str | None = None,
 ) -> int:
     if base and (
         not base.source.matches(base.replica)
         or base.replica.facts.product != snapshot.facts.product
         or base.replica.name.partition("@")[0] != destination
         or not base.replica.matches(target.storage.read_backup(base.replica.name))
-        or not base.source.matches(source.storage.read_backup(base.source.name))
     ):
         raise ContainerHostRefused("The incremental backup base could not be verified on both hosts.")
-    send = ["zfs", "send", "-p", *(["-i", base.source.name] if base else []), snapshot.name]
+    send = (
+        ["zfs", "send", "-t", resume]
+        if resume
+        else ["zfs", "send", "-p", *(["-i", base.source.name] if base else []), snapshot.name]
+    )
     owner = f"{snapshot.facts.product}/{snapshot.facts.lane}"
-    receive = ["zfs", "receive", "-u", "-o", "canmount=off", "-o", "mountpoint=none", "-o", f"{OWNER}={owner}", destination]
-    label = sha256(f"{source.address}\n{snapshot.guid}\n{target.address}\n{destination}".encode()).hexdigest()
-    sender, receiver = f"lp-send-{label[:24]}", f"lp-receive-{label[:24]}"
-    labels = {TRANSFER_LABEL: label}
-    stop_transfer(source, sender, label)
-    stop_transfer(target, receiver, label)
-    idle = ["sleep", str(TRANSFER_SECONDS)]
-    with (
-        attempting("Transferring a backup snapshot", target.address),
-        storage_helper(source.client, idle, reading=False, name=sender, labels=labels, with_mount=False) as out,
-        storage_helper(target.client, idle, reading=False, name=receiver, labels=labels, with_mount=False) as incoming,
-    ):
-        out.start()
-        incoming.start()
-        sender_id, receiver_id = out.id, incoming.id
-        if sender_id is None or receiver_id is None:
-            raise ContainerHostError("Docker did not identify both backup transfer helpers.")
-        try:
-            return asyncio.run(transfer_between(source, target, sender_id, receiver_id, send, receive, seconds))
-        except (ClientError, DockerError, OSError) as error:
-            raise ContainerHostError(f"Backup transfer to {target.address} did not complete: {error}") from error
+    receive = [
+        "zfs",
+        "receive",
+        "-u",
+        *(["-s"] if base is None else []),
+        "-o",
+        "canmount=off",
+        "-o",
+        "mountpoint=none",
+        "-o",
+        f"{OWNER}={owner}",
+        destination,
+    ]
+    try:
+        return asyncio.run(transfer_between(source, target, send, receive, seconds))
+    except (ClientError, DockerError, OSError) as error:
+        raise ContainerHostError(f"Backup transfer to {target.address} did not complete: {error}") from error
+
+
+def verify_source(storage: Storage, snapshot: Snapshot, base: ReplicaBase | None) -> None:
+    names = (snapshot.name, base.source.name) if base else (snapshot.name,)
+    generations = {name: storage.backup_generation(name) for name in names}
+    actual = {each.name: each for each in storage.read_backups(*names) if each.facts.generation == generations.get(each.name)}
+    if snapshot.name not in actual or not snapshot.matches(actual[snapshot.name]):
+        raise ContainerHostRefused("The source no longer has the requested backup snapshot.")
+    if base and (base.source.name not in actual or not base.source.matches(actual[base.source.name])):
+        raise ContainerHostRefused("The incremental backup base could not be verified on both hosts.")
 
 
 def replicate(
@@ -139,29 +256,42 @@ def replicate(
     *,
     base: ReplicaBase | None = None,
     seconds: float = TRANSFER_SECONDS,
-) -> int:
+) -> ReceivedBackup:
     if source.address == target.address:
         raise ContainerHostRefused("A backup replica must be on a different host.")
-    if not snapshot.matches(source.storage.read_backup(snapshot.name)):
-        raise ContainerHostRefused("The source no longer has the requested backup snapshot.")
     destination = target.storage.name(replica)
-    name = f"{destination}@{snapshot.facts.generation}"
-    inventory = target.storage.inventory()
-    if name in inventory:
-        if snapshot.matches(target.storage.read_backup(name)):
-            return 0
-        raise ContainerHostRefused("The replica already has a different snapshot under this name.")
-    if (destination in inventory) != (base is not None):
-        raise ContainerHostRefused("The destination does not match the requested incremental or full backup.")
     started = time.monotonic()
-    size = transfer(source, target, snapshot, destination, base, seconds)
-    if not snapshot.matches(target.storage.read_backup(name)):
-        raise ContainerHostRefused("The completed replica does not match the source snapshot.")
+    with transfer_hosts(source, target, snapshot, destination) as (sender, receiver):
+        received = receive_backup(sender, receiver, snapshot, destination, base, seconds)
     _logger.info(
         "Verified %s backup %s after transferring %d bytes in %.2f seconds.",
         "incremental" if base else "full",
         snapshot.facts.generation,
-        size,
+        received.bytes_sent,
         time.monotonic() - started,
     )
-    return size
+    return received
+
+
+def receive_backup(
+    source: TransferHost, target: TransferHost, snapshot: Snapshot, destination: str, base: ReplicaBase | None, seconds: float
+) -> ReceivedBackup:
+    verify_source(source.storage, snapshot, base)
+    name = f"{destination}@{snapshot.facts.generation}"
+    inventory = target.storage.inventory()
+    if name in inventory:
+        if inventory[destination].mounted == "no" and (completed := completed_replica(target.storage, name, snapshot)):
+            return ReceivedBackup(completed, 0)
+        raise ContainerHostRefused("The replica already has a different snapshot under this name.")
+    resume = None
+    if destination in inventory and base is None:
+        if inventory[destination].mounted != "no":
+            raise ContainerHostRefused("The interrupted backup destination is not private.")
+        resume = resume_full(target.storage, destination, snapshot)
+    if destination not in inventory and base is not None:
+        raise ContainerHostRefused("The destination does not match the requested incremental or full backup.")
+    size = transfer(source, target, snapshot, destination, base, seconds, resume=resume)
+    completed = completed_replica(target.storage, name, snapshot)
+    if completed is None:
+        raise ContainerHostRefused("The completed replica does not match the source snapshot.")
+    return ReceivedBackup(completed, size)

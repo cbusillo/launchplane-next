@@ -206,7 +206,7 @@ class Moves(http.Controller):
             return error_response("Only the administrator can operate this lane or admit a publishing run.", HTTPStatus.FORBIDDEN)
         if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
             return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        if asked.lane == "production":
+        if asked.lane == "production" and asked.work is not Work.END_MAINTENANCE:
             return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
         key = current.httprequest.headers.get("Idempotency-Key")
         if key is None:

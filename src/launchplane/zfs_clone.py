@@ -10,7 +10,9 @@ OWNER = "launchplane:lane"
 BIRTH = "launchplane:release"
 BACKUP = "launchplane:backup"
 RESTORED = "launchplane:restored"
+RESUME_GUID = "launchplane:resume-guid"
 TESTING_DATA = "launchplane:testing-data"
+RETIRED = "launchplane:retired"
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,7 @@ class Filesystem:
     birth: str
     restored: str = "-"
     testing_data: str = "-"
+    retired: str = "-"
 
     def mounted_at(self, owner: str, path: str) -> bool:
         return self.owner == owner and self.mounted == "yes" and self.path == path
@@ -32,7 +35,7 @@ type Inventory = dict[str, Filesystem]
 
 
 def inventory(run: Callable[..., str], root: str) -> Inventory:
-    fields = f"name,origin,mounted,mountpoint,{OWNER},{BIRTH},{RESTORED},{TESTING_DATA}"
+    fields = f"name,origin,mounted,mountpoint,{OWNER},{BIRTH},{RESTORED},{TESTING_DATA},{RETIRED}"
     rows = run("zfs", "list", "-H", "-r", "-t", "filesystem,snapshot", "-o", fields, root)
     try:
         entries = [Filesystem(*row) for row in csv.reader(rows.splitlines(), delimiter="\t")]

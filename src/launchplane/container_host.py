@@ -750,8 +750,12 @@ class ContainerHost:
             if volume.attrs.get("Options") != options or volume.attrs.get("Labels") != labels:
                 raise ContainerHostRefused(f"The existing volume {name} has another owner or backing directory.")
 
-    def require_idle_storage(self, data_set: str, volumes: tuple[str, ...], *, stopped_too: bool = False) -> None:
+    def require_idle_storage(
+        self, data_set: str, volumes: tuple[str, ...], *, stopped_too: bool = False, files_only: bool = False
+    ) -> None:
         directory = self.lane_storage().directory(data_set)
+        if files_only:
+            directory /= "files"
         containers = container_summaries(self.client.api.containers(all=stopped_too))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
         listed = checked(DOCKER_VOLUME_LIST, self.client.api.volumes(), "volume list").volumes or []  # pyright: ignore[reportUnknownMemberType]
         devices = {item.name: (item.options or {}).get("device") for item in listed if item.driver == "local"}
@@ -776,6 +780,8 @@ class ContainerHost:
             raise ContainerHostRefused("The backup belongs to a different product.")
         storage = self.lane_storage()
         storage.restore(restore.snapshot, restore.lane, restore.data_set, restore.generation)
+        if restore.scrub_odoo_files and restore.snapshot.facts.files:
+            self.scrub_odoo_files(restore.product, restore.lane, restore.data_set)
         network = data_network_name(restore.data_set)
         with attempting(f"Opening the restored data set {restore.data_set}", self.address):
             try:
@@ -790,6 +796,15 @@ class ContainerHost:
         source = restore.snapshot.name.partition("@")[0].rsplit("/", 1)[-1]
         for files in (False, True) if restore.snapshot.facts.files else (False,):
             self.create_data_set_volume(restore.product, restore.lane, restore.data_set, files, source, restore.generation)
+
+    def scrub_odoo_files(self, product: str, lane: str, data_set: str) -> None:
+        from launchplane.odoo import SCRUB_FILES
+
+        self.require_idle_storage(data_set, (), stopped_too=True, files_only=True)
+        storage = self.lane_storage()
+        if not storage.mounted(storage.inventory(), f"{product}/{lane}", data_set):
+            raise ContainerHostRefused(f"The files mount of {data_set} could not be verified before scrubbing it.")
+        storage.run("scrub-files", SCRUB_FILES, str(storage.directory(data_set)))
 
     def create_database(
         self,
@@ -849,7 +864,7 @@ class ContainerHost:
                 )
             self.sleep(POLL_SECONDS)
 
-    def delete_data_set(self, found: DataSet) -> None:
+    def delete_data_set(self, found: DataSet, *, displaced: bool = False) -> None:
         with attempting(f"Deleting the data set {found.data_set}", self.address):
             if found.initializer:
                 self.retire_container(found.initializer)
@@ -860,7 +875,7 @@ class ContainerHost:
                     self.client.networks.get(network.name).remove()
             if self.storage is not None:
                 self.require_idle_storage(found.data_set, (*found.volumes, *found.files), stopped_too=True)
-                self.storage.remove(found)
+                self.storage.remove(found, displaced=displaced)
             # Last, since a copy is known as one by its volumes: one Docker refuses to delete whole is still read as a copy.
             for volume in (*found.volumes, *found.files):
                 with suppress(NotFound):

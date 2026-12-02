@@ -1,4 +1,7 @@
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -9,6 +12,7 @@ from launchplane.backup import BackupFacts, Snapshot, expired
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused
 from launchplane.instance import DataSet, InstanceState, RunningInstance
+from launchplane.odoo import SCRUB_FILES
 from launchplane.refreshing import for_preview
 from launchplane.steps import CloneDataSet
 from launchplane.storage import DATA, HELPER_IMAGE, Storage
@@ -155,7 +159,22 @@ def test_a_full_repair_does_not_count_twice_toward_the_last_two_retained_release
     latest = Snapshot("latest", "3", now - timedelta(days=40), facts)
     repair = Snapshot("repair", latest.guid, latest.created, facts, received=True)
     assert expired([oldest, older, latest, repair], now) == [oldest]
+    assert expired([oldest, older, latest, repair], now, {oldest.guid}) == []
     assert expired([oldest, older, latest, repair], now - timedelta(days=40)) == []
+
+
+def test_restored_odoo_files_keep_attachments_and_remove_copied_login_state(tmp_path: Path) -> None:
+    filestore = tmp_path / "filestore"
+    filestore.mkdir()
+    attachment = filestore / "attachment"
+    attachment.write_bytes(b"invented stored attachment")
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "production-session").write_text("invented login state")
+    (tmp_path / "outside-credential").symlink_to(attachment)
+    subprocess.run([sys.executable, "-c", SCRUB_FILES, str(tmp_path)], check=True)  # noqa: S603
+    assert list(tmp_path.iterdir()) == [filestore]
+    assert attachment.read_bytes() == b"invented stored attachment"
 
 
 def test_snapshot_age_uses_the_capture_time_at_invitation() -> None:

@@ -1,20 +1,22 @@
 import logging
 import os
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Set
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
+from time import monotonic
 from urllib.parse import urlsplit, urlunsplit
 
 from launchplane.act import ROUTES_ONLY, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
-from launchplane.instance import web_address_of
+from launchplane.instance import Conflicting, Unread, web_address_of
+from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Held, Interrupted, Request
 from launchplane.replication import BackupHost, ReplicaBase, replicate
@@ -103,12 +105,28 @@ def release_snapshot(lanes: Lanes, source: ContainerHost, request: Request, witn
 
 
 def reopen(lanes: Lanes, product: str, generation: str, witness: Witness) -> None:
-    route = lanes.read(ROUTES_ONLY).proxy.route_of(web_address_of(product, "production"))
-    if not route.in_maintenance or route.installed_by.partition(" ")[0] != generation:
-        return
-    opened = lanes.end_maintenance(product, "production", witness)
-    if opened.outcome not in (MaintenanceOutcome.ENDED, MaintenanceOutcome.NOT_IN_MAINTENANCE):
-        raise NeedsOperator(opened.error or "Production could not be reopened after taking its backup.")
+    with keep_reopening():
+        route = lanes.read(ROUTES_ONLY).proxy.route_of(web_address_of(product, "production"))
+        if isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting):
+            raise NeedsOperator("Production's route could not be confirmed after taking its backup.")
+        if route.installed_by.partition(" ")[0] != generation:
+            return
+        if not route.in_maintenance and is_loaded_as_written(route):
+            return
+        opened = lanes.end_maintenance(product, "production", witness)
+        if opened.outcome not in (MaintenanceOutcome.ENDED, MaintenanceOutcome.NOT_IN_MAINTENANCE):
+            raise NeedsOperator(opened.error or "Production could not be reopened after taking its backup.")
+
+
+@contextmanager
+def keep_reopening() -> Generator[None]:
+    try:
+        yield
+    except Interrupted, NeedsOperator:
+        raise
+    except Exception as error:
+        _logger.warning("Production reopen will be retried after %s.", type(error).__name__)
+        raise NeedsOperator("Production could not be confirmed open after its backup. Reopening it is next.") from error
 
 
 def production_lanes(source: ProductionStorage, host: ContainerHost, store: RequestStore, product: str) -> Lanes:
@@ -131,48 +149,70 @@ def send_backup(
     possible_base: Snapshot | None,
     *,
     prune: bool = True,
+    restored: Set[str] = frozenset(),
 ) -> Snapshot:
     with source.open(target) as host:
         from_storage, to_storage = host.lane_storage(), target.lane_storage()
-        backups = from_storage.backups(captured.facts.product)
-        actual = next((entry for entry in backups if captured.matches(entry)), None)
-        if actual is None:
-            raise ContainerHostRefused("The source no longer has the captured backup.")
         sender = BackupHost(host.client, host.address, from_storage)
         receiver = BackupHost(target.client, target.address, to_storage)
-        source_base = next((entry for entry in backups if possible_base and entry.matches(possible_base)), None)
-        if possible_base and source_base and from_storage.can_send_incremental(source_base, actual):
+        source_base = matching_source_base(from_storage, captured, possible_base) if possible_base else None
+        if possible_base and source_base and from_storage.can_send_incremental(source_base, captured):
             base = ReplicaBase(source_base, possible_base)
             name = possible_base.name.partition("@")[0].rsplit("/", 1)[-1]
         else:
             base = None
             name = f"replica-{captured.facts.registration}-{captured.facts.generation}"
-        replicate(sender, receiver, actual, name, base=base)
+        received = replicate(sender, receiver, captured, name, base=base)
         if prune:
-            prune_backups(from_storage, to_storage, captured.facts)
-        received = to_storage.read_backup(f"{to_storage.name(name)}@{captured.facts.generation}")
-        if not received.received or not captured.matches(received):
-            raise ContainerHostRefused("The backup host could not confirm the received snapshot.")
-        return received
+            prune_backups(from_storage, to_storage, captured.facts, restored)
+        return received.snapshot
 
 
-def prune_backups(source: Storage, target: Storage, facts: BackupFacts) -> None:
+def matching_source_base(storage: Storage, captured: Snapshot, replica: Snapshot) -> Snapshot | None:
+    name = f"{captured.name.partition('@')[0]}@{replica.facts.generation}"
+    try:
+        adjacent = storage.read_backup(name)
+    except ContainerHostRefused:
+        adjacent = None
+    if adjacent is not None and replica.matches(adjacent):
+        return adjacent
+    return next((entry for entry in storage.backups(captured.facts.product) if replica.matches(entry)), None)
+
+
+def prune_backups(source: Storage, target: Storage, facts: BackupFacts, restored: Set[str]) -> None:
     now = datetime.now(UTC)
     for storage in (source, target):
-        storage.prune_backups(facts.product, facts.registration, now)
+        storage.prune_backups(facts.product, facts.registration, now, restored)
 
 
-def prune_release(source: ProductionStorage, target: ContainerHost, facts: BackupFacts) -> None:
+def prune_release(source: ProductionStorage, target: ContainerHost, store: RequestStore, facts: BackupFacts) -> None:
     try:
         with source.open(target) as host:
-            prune_backups(host.lane_storage(), target.lane_storage(), facts)
+            if facts.registration is not None:
+                prune_backups(host.lane_storage(), target.lane_storage(), facts, store.restorable_guids(facts.registration))
     except ContainerHostError:
         _logger.warning("Could not prune expired backups for %s. Check the backup hosts' storage.", facts.product)
 
 
+def start_send(send: Callable[[], Snapshot]) -> Future[Snapshot]:
+    job: Future[Snapshot] = Future()
+
+    def run() -> None:
+        if job.set_running_or_notify_cancel():
+            try:
+                result = send()
+            except BaseException as error:  # noqa: BLE001
+                job.set_exception(error)
+            else:
+                job.set_result(result)
+
+    Thread(target=run, name="backup-send", daemon=True).start()
+    return job
+
+
 class BackupTransfers:
     def __init__(self) -> None:
-        self._sending = ThreadPoolExecutor(max_workers=2, thread_name_prefix="backup-send")
+        self._pruning = ThreadPoolExecutor(max_workers=1, thread_name_prefix="backup-prune")
         self._jobs: dict[int, Future[Snapshot]] = {}
         self._release_jobs: dict[str, Future[Snapshot]] = {}
         self._lock = Lock()
@@ -203,17 +243,19 @@ class BackupTransfers:
             job = self._release_jobs.get(captured.guid)
             if job is None or job.done():
                 self._release_jobs = {guid: active for guid, active in self._release_jobs.items() if not active.done()}
-                job = self._sending.submit(self.publish_release, connection, target, store, captured, base, registration)
-                job.add_done_callback(partial(self.schedule_release_pruning, connection, target))
+                job = start_send(partial(self.publish_release, connection, target, store, captured, base, registration))
+                job.add_done_callback(partial(self.schedule_release_pruning, connection, target, store))
                 self._release_jobs[captured.guid] = job
         try:
             job.result(timeout=RELEASE_SEND_SECONDS)
         except TimeoutError as error:
             raise Stopped("The release backup is still being sent. The original will reopen while the send completes.") from error
 
-    def schedule_release_pruning(self, connection: ProductionStorage, target: ContainerHost, job: Future[Snapshot]) -> None:
+    def schedule_release_pruning(
+        self, connection: ProductionStorage, target: ContainerHost, store: RequestStore, job: Future[Snapshot]
+    ) -> None:
         if not job.cancelled() and job.exception() is None:
-            self._sending.submit(prune_release, connection, target, job.result().facts)
+            self._pruning.submit(prune_release, connection, target, store, job.result().facts)
 
     @staticmethod
     def publish_release(
@@ -224,8 +266,10 @@ class BackupTransfers:
         base: Snapshot | None,
         registration: int,
     ) -> Snapshot:
+        started = monotonic()
         result = send_backup(connection, target, captured, base, prune=False)
         store.record_replica(registration, result)
+        _logger.info("Release backup %s published in %.2f seconds.", captured.facts.generation, monotonic() - started)
         return result
 
     @staticmethod
@@ -235,7 +279,7 @@ class BackupTransfers:
         source = ProductionStorage.configured()
         if source is None:
             raise NeedsOperator("Restore the backup source connection so production can be reopened.")
-        with store.turn(request.product, "production") as held, source.open(target) as host:
+        with keep_reopening(), store.turn(request.product, "production") as held, source.open(target) as host:
             if held is None:
                 raise NeedsOperator("Another operation is using production. Reopening it is next.")
             lanes = production_lanes(source, host, store, request.product)
@@ -276,8 +320,9 @@ class BackupTransfers:
             maintain = replace(witness, hold=lambda: require_turn(witness, held))
             captured = release_snapshot(lanes, host, request, maintain)
         witness.hold()
+        restored = store.restorable_guids(registration)
         with self._lock:
-            self._jobs[registration] = self._sending.submit(send_backup, source, target, captured, base)
+            self._jobs[registration] = start_send(partial(send_backup, source, target, captured, base, restored=restored))
         raise RefreshWaiting("The production backup is being sent to testing.", "Lane worker")
 
 

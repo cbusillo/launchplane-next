@@ -257,10 +257,29 @@ class RequestStore:
             settings: dict[str, object] = row["applied_settings"] or {}
             return product.with_testing_settings(settings)
 
-    def bind_refresh_settings(self, request: Request, settings: dict[str, object]) -> None:
+    def bind_refresh_settings(self, request: Request, settings: dict[str, object], displaced: str | None) -> None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request.id)
-            row.write({"applied_settings": settings})
+            row.write({"applied_settings": settings, "displaced_data_set": displaced})
+
+    def displaced_data(self, request: Request) -> str | None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).browse(request.id)
+            return row.displaced_data_set or None
+
+    def is_production_reopen(self, product: str, generation: str) -> bool:
+        with self.transaction() as env:
+            return bool(
+                records(env, MoveRequest).search_count(
+                    [
+                        ("product", "=", product),
+                        ("lane", "=", "production"),
+                        ("generation", "=", generation),
+                        ("work", "=", Work.END_MAINTENANCE),
+                    ],
+                    limit=1,
+                )
+            )
 
     def prove_preview(self, generation: str, reading: Reading, target: LaneBuild) -> Reading:
         with self.transaction() as env:
@@ -545,8 +564,18 @@ class RequestStore:
     def record_replica(self, product: int, snapshot: Snapshot) -> None:
         with self.transaction() as env:
             backups = records(env, Backup)
-            if not self.backup_record(backups, product, snapshot):
+            row = self.backup_record(backups, product, snapshot)
+            if not row:
                 backups.create(receipt(product, snapshot))
+            elif snapshot.received and BackupFacts.model_validate(row["facts"]) == snapshot.facts:
+                row.replica_problem = False
+
+    def restorable_guids(self, product: int) -> set[str]:
+        with self.transaction() as env:
+            rows = records(env, Backup).search(
+                [("product_id", "=", product), ("testing_data_set", "!=", False), ("replica_problem", "=", False)]
+            )
+            return {str(row.guid) for row in rows}
 
     @staticmethod
     def backup_record(backups: Backup, product: int, snapshot: Snapshot) -> Backup:
@@ -577,14 +606,17 @@ class RequestStore:
         with self.transaction() as env:
             row = self.backup_record(records(env, Backup), product, snapshot)
             if row:
-                row.write(
-                    {
-                        "checked_at": datetime.now(UTC).replace(tzinfo=None),
-                        "replica_problem": problem,
-                        "testing_build": build,
-                        "testing_data_set": data_set,
-                    }
-                )
+                if problem:
+                    row.replica_problem = problem
+                else:
+                    row.write(
+                        {
+                            "checked_at": datetime.now(UTC).replace(tzinfo=None),
+                            "replica_problem": False,
+                            "testing_build": build,
+                            "testing_data_set": data_set,
+                        }
+                    )
 
     def can_use_replica(self, product: int, snapshot: Snapshot) -> bool:
         with self.transaction() as env:

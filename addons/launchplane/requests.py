@@ -71,6 +71,7 @@ class MoveRequest(models.Model):
     delete_data_set = fields.Char()
     override_reason = fields.Char(readonly=True)
     applied_settings = fields.Json(readonly=True)
+    displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
     accepted_build = fields.Char(readonly=True)
     invited_at = fields.Datetime(readonly=True)

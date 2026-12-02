@@ -69,6 +69,10 @@ class ContainerHostRefused(ContainerHostError):
     pass
 
 
+class ReplicaDamaged(ContainerHostRefused):
+    pass
+
+
 # A database server answered no to the removal of a login. The removal failed: nothing about it is unread.
 class LoginRemovalRefused(ContainerHostRefused):
     pass

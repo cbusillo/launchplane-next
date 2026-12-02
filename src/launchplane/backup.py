@@ -1,9 +1,10 @@
+from collections.abc import Set
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel
 
-from launchplane.zfs_clone import BACKUP
+from launchplane.zfs_clone import BACKUP, RESUME_GUID
 
 RETENTION = timedelta(days=30)
 FRESHNESS = timedelta(hours=24)
@@ -53,7 +54,7 @@ def snapshots_from_zfs(listing: str) -> list[Snapshot]:
             row["guid"],
             datetime.fromtimestamp(int(row["creation"]), UTC),
             BackupFacts.model_validate_json(row[BACKUP]),
-            row["receipt"] == "received",
+            row["receipt"] == "received" or row.get(RESUME_GUID) == row["guid"],
         )
         for name, row in snapshots.items()
         if BACKUP in row
@@ -61,7 +62,8 @@ def snapshots_from_zfs(listing: str) -> list[Snapshot]:
     return sorted(found, key=lambda each: (each.created, each.name), reverse=True)
 
 
-def expired(snapshots: list[Snapshot], now: datetime) -> list[Snapshot]:
+def expired(snapshots: list[Snapshot], now: datetime, restored: Set[str] = frozenset()) -> list[Snapshot]:
     newest = sorted(snapshots, key=lambda each: (each.created, each.name), reverse=True)
     keep = set(list(dict.fromkeys(each.guid for each in newest))[:MINIMUM_BACKUPS])
+    keep.update(list(dict.fromkeys(each.guid for each in newest if each.guid in restored))[:MINIMUM_BACKUPS])
     return [each for each in newest if each.guid not in keep and each.created < now - RETENTION]

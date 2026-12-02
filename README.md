@@ -38,7 +38,9 @@ Launchplane requires a signed-in, authorized caller to read its data. When contr
 
 ## Refresh a testing lane
 
-An administrator posts an empty object to `/lanes/<product>/testing/refresh`. The request restores the newest verified production backup, takes a fresh backup when needed, and uses the build currently serving testing. Testing stays up while the worker scrubs the copy, applies the lane's settings and checks it. The switch may sign people out. The displaced data is kept.
+An administrator posts an empty object to `/lanes/<product>/testing/refresh`. The request restores the newest eligible verified production backup and uses the build currently serving testing. If a fresh backup is needed, production pauses briefly to snapshot the stopped database and files. It reopens before the send starts. A failed reopen is retried. An administrator can also post an empty object to `/lanes/<product>/production/maintenance/end` to reopen production on its own host.
+
+Testing stays up while the worker scrubs the copy, applies the lane's settings and checks it. The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage.
 
 Set or clear a testing hold with `POST /lanes/<product>/testing/hold` and `{"keep":true}` or `{"keep":false}`. A hold waits for the tester and lets maintenance proceed. An administrator can refresh over a hold by passing `{"override_reason":"The tester finished checking the data."}`. The request records the actor and reason.
 
@@ -46,11 +48,13 @@ Send the settings to change to `POST /lanes/<product>/testing/settings`. A JSON 
 
 Declare product-specific text anonymization under `odoo.testing.anonymize`. For example, `{"res.partner":{"email":"fixture-{id}@example.invalid"}}` replaces stored contact emails, including inactive records. An empty string clears the field. The private copy applies these rules during scrub and checks them again after any update. A new preview inherits the verified copy saved by its product's testing refresh. An existing preview keeps its data.
 
-If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. Stored credentials keep the copy closed until the scrub clears them. Existing Odoo passwords and API keys are cleared from the copy.
+If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. The independent check also reads raw database columns and looks for credential-shaped values such as URLs with embedded passwords. The copy stays closed until it passes. Scrub removes copied passwords, API keys, two-factor secrets, trusted devices, IAP accounts and session files. The filestore stays with the database.
 
 On the two-host test bed, the regular scratch connection points to the testing and replica host. Set `LAUNCHPLANE_BACKUP_SOURCE` and `LAUNCHPLANE_BACKUP_SOURCE_DATASET` to the assigned production fixture host and delegated root. Its existing client certificates live in the control deployment's `tls/production` directory. `setup-bed-tests` reads the paired scratch and the pinned Odoo image from the deployment and checkout. The Lanes and Requests views show the backup, hold and reason for waiting.
 
 The invitation gate reads the verified backup that produced the testing copy serving the requested build. If the backup is more than 24 hours old, the gate queues a refresh and waits for its verified result. The acceptance transaction saves that proof and the accepted description with the production request. The worker checks the proof and verifies the exact stopped-data snapshot off-host before switching. The optional `database.address` is a DNS alias on the new data set's isolated network. An accepted alias change keeps the build and takes the same backup path before checking the new connection.
+
+An interrupted full send resumes from the private receive on the replica host. Retention also keeps the newest backups that passed a restore check. A name or network clash is reported on the restore request. Confirmed replica damage is reported on the backup until a successful verification clears it.
 
 ## Release the control site on bed 3
 

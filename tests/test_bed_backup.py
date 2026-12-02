@@ -22,8 +22,10 @@ from launchplane.backup import BackupFacts
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import new_generation
 from launchplane.judge import Kind
+from launchplane.odoo import MODEL_CREDENTIALS
 from launchplane.replication import BackupHost, ReplicaBase, replicate
 from launchplane.storage import Storage
+from launchplane.test_settings import CREDENTIAL
 from launchplane.zfs_clone import BACKUP
 from tests.bed import (
     CONTROL_SHELL,
@@ -33,8 +35,8 @@ from tests.bed import (
     ask,
     ask_and_wait,
     hold,
+    holds,
     kill_launchplane,
-    launchplane_held,
     let_go,
     odoo_directory,
     odoo_shell,
@@ -42,10 +44,10 @@ from tests.bed import (
     on_scratch,
     request_ended,
     request_loop,
+    retire,
     unfinished_requests,
     visitor_address,
     wait_for,
-    wait_until_stopped_at,
 )
 
 REPLICA_ADDRESS = os.getenv("LAUNCHPLANE_REPLICA_ADDRESS")
@@ -74,7 +76,7 @@ description = {{
         "workflow": "build.yml",
         "image": image.split("@")[0],
         "addons_path": ["/odoo/odoo/addons", "/odoo/addons"],
-        "modules": ["web"],
+        "modules": ["web", "auth_totp", "iap"],
         "attachment": "backup-attachment",
         "sha256": sha256(b"invented backup attachment").hexdigest(),
         "first_start": {{"attachment": b64encode(b"invented backup attachment").decode()}},
@@ -118,6 +120,19 @@ with closing(target.client), source.open(target) as sender:
             if lane == "production":
                 code = '''
 record = env["res.partner"].create({{"name": "Step 38 invented customer", "email": "copied@example.invalid"}})
+from datetime import datetime, timedelta
+admin = env.ref("base.user_admin")
+admin.password = "invented bed-only password"
+expiry = datetime.now() + timedelta(days=1)
+env["res.users.apikeys"].with_user(admin)._generate("rpc", "invented API key", expiry)
+env["auth_totp.device"].with_user(admin)._generate("totp", "invented device", expiry)
+totp = env["res.users"].create({{"name": "Invented TOTP user", "login": "step38-otp"}})
+env.cr.execute("UPDATE res_users SET totp_secret = %s WHERE id = %s", ("JBSWY3DPEHPK3PXP", totp.id))
+service = env["iap.service"].create({{
+    "technical_name": "step38_invented", "name": "Invented", "description": "Fixture service", "unit_name": "credit",
+    "integer_balance": True,
+}})
+env["iap.account"].create({{"service_id": service.id}})
 attachment = env["ir.attachment"].search([("name", "=", "backup-attachment")])
 attachment.write({{"res_model": record._name, "res_id": record.id, "public": True}})
 integration = env["ir.model"].create({{"name": "Invented integration", "model": "x_fixture.integration"}})
@@ -148,6 +163,9 @@ print(f"attachment {{attachment.id}}")
             pairs = host.read((name, lane)).data_sets
             for pair in sorted(pairs, key=lambda item: item.copy_of is None):
                 moves.retire(name, lane, pair.data_set, witness)
+            for pair in storage.inventory().values():
+                if pair.owner == f"{{name}}/{{lane}}" and "@" not in pair.name and pair.origin != "-":
+                    storage.run("zfs", "destroy", "-r", pair.name)
             for replica in {{entry.name.split("@")[0] for entry in captures if entry.received}}:
                 storage.run("zfs", "destroy", replica)
 if product and not {start!r}:
@@ -367,8 +385,10 @@ def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(
                 patched.setattr("launchplane.replication.copy_stream", interrupt_stream)
                 with pytest.raises(ContainerHostError, match="did not complete"):
                     replicate(source, target, base, replica)
-            assert target.storage.name(replica) not in target.storage.inventory()
-            full_size = replicate(source, target, base, replica)
+            destination = target.storage.name(replica)
+            assert f"{destination}@{seed_facts.generation}" not in target.storage.inventory()
+            assert target.storage.run("zfs", "get", "-H", "-o", "value", "receive_resume_token", destination).strip() != "-"
+            full_size = replicate(source, target, base, replica).bytes_sent
             base_replica = target.storage.read_backup(f"{target.storage.name(replica)}@{seed_facts.generation}")
             on_bed(SCRATCH_SHELL, "touch", str(path / "database" / "record"), str(path / "files" / "attachment"))
 
@@ -377,8 +397,8 @@ def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(
             )
             newest = source.storage.capture(next_facts)
             older = ReplicaBase(base, base_replica)
-            assert 0 < replicate(source, target, newest, replica, base=older) < full_size
-            assert replicate(source, target, newest, replica, base=older) == 0
+            assert 0 < replicate(source, target, newest, replica, base=older).bytes_sent < full_size
+            assert replicate(source, target, newest, replica, base=older).bytes_sent == 0
             recovered = target.storage.read_backup(f"{target.storage.name(replica)}@{next_facts.generation}")
             assert newest.matches(recovered)
 
@@ -395,7 +415,7 @@ def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(
             after = source.storage.capture(next_facts.model_copy(update={"generation": new_generation()}))
             with pytest.raises(ContainerHostRefused, match="base could not be verified"):
                 replicate(source, target, after, replica, base=ReplicaBase(newest, recovered))
-            assert replicate(source, target, after, remake) > 0
+            assert replicate(source, target, after, remake).bytes_sent > 0
             assert after.matches(target.storage.read_backup(f"{target.storage.name(remake)}@{after.facts.generation}"))
         finally:
             cleanup(target, restored, replica, remake)
@@ -403,9 +423,12 @@ def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(
 
 
 async def interrupt_stream(source: Stream, destination: Stream) -> tuple[int, str]:
-    message = await source.read_out()
-    assert message is not None and message.stream == 1
-    await destination.write_in(message.data[: len(message.data) // 2])
+    received = 0
+    while received < 512 * 1024:
+        message = await source.read_out()
+        assert message is not None and message.stream == 1
+        await destination.write_in(message.data)
+        received += len(message.data)
     raise TimeoutError("The stream connection was interrupted.")
 
 
@@ -434,6 +457,9 @@ def test_held_refresh_leaves_maintenance_runnable_and_uses_a_verified_replica_on
         seeded = refresh_fixture(product, image, start=True)
         old = next(line.split()[1] for line in seeded.splitlines() if line.startswith("testing "))
         original = next(line.split()[1] for line in seeded.splitlines() if line.startswith("production "))
+        cookie = production_session(product, original)
+        old_files = bed_files(old)
+        on_scratch(f"install -d -- {shlex.quote(old_files + '/sessions')}; touch -- {shlex.quote(old_files + '/sessions/copied')}")
         assert (
             ask(
                 f"{base}/settings",
@@ -471,6 +497,9 @@ env.cr.commit()
         refreshed = refresh_under_visits(product, base)
         assert refreshed["stands"] == "done", refreshed.get("error")
         assert refreshed["answer"]["data_set"] != old
+        assert_no_copied_session(SCRATCH_ADDRESS, product, "testing", refreshed["answer"]["data_set"], cookie)
+        on_scratch(f"test ! -e {shlex.quote(old_files + '/sessions')}")
+        check_odoo_credentials(refreshed["answer"]["container_receiving_visitors"])
         attachment = next(line.split()[1] for line in seeded.splitlines() if line.startswith("attachment "))
         with requests.Session() as session:
             restored_file = visit_testing(session, product, f"/web/content/{attachment}")
@@ -518,6 +547,8 @@ env.cr.commit()
         _, inventory = ask("/running")
         [inherited] = [pair for pair in inventory["data_sets"] if pair["data_set"] == preview["answer"]["data_set"]]
         assert inherited["copy_of"] == fresh["answer"]["data_set"]
+        assert_no_copied_session(SCRATCH_ADDRESS, product, "preview-38", inherited["data_set"], cookie)
+        check_displaced_preview(product, base, fresh["answer"]["data_set"], inherited["data_set"], attachment)
         switched = released["stands"] == "done"
         fixture_shell(
             CHECK_DESTINATION.format(
@@ -545,6 +576,130 @@ env.cr.commit()
             remove_file = shlex.join(["unlink", private + "/invented"])
             remove_folders = shlex.join(["rmdir", private, private.rsplit("/", 1)[0]])
             on_control(f"{remove_file} && {remove_folders}")
+
+
+def bed_files(data_set: str) -> str:
+    return f"/srv/launchplane/data/{data_set}/files"
+
+
+def session_rpc(address: str, product: str, lane: str, operation: str, **parameters: str) -> requests.Response:
+    cookie = parameters.pop("session_id", "")
+    headers = {"Host": f"{lane}.{product}.test"}
+    if cookie:
+        headers["Cookie"] = f"session_id={cookie}"
+    # noinspection HttpUrlsUsage
+    url = f"http://{address}/web/session/{operation}"
+    return requests.post(
+        url,
+        headers=headers,
+        json={"jsonrpc": "2.0", "method": "call", "params": parameters, "id": 1},
+        timeout=10,
+    )
+
+
+def production_session(product: str, data_set: str) -> str:
+    assert REPLICA_ADDRESS is not None
+    login = session_rpc(
+        REPLICA_ADDRESS,
+        product,
+        "production",
+        "authenticate",
+        db="app",
+        login="admin",
+        password="invented bed-only password",  # noqa: S106
+    )
+    user = login.json().get("result", {}).get("uid")
+    cookie = login.cookies.get("session_id", "")
+    if not user or not cookie:
+        raise AssertionError("The fixture could not authenticate on production.")
+    authenticated = session_rpc(REPLICA_ADDRESS, product, "production", "get_session_info", session_id=cookie)
+    assert authenticated.json().get("result", {}).get("uid") == user
+    peer = shlex.split(os.environ["LAUNCHPLANE_REPLICA_SCRATCH_SHELL"])
+    subprocess.run(  # noqa: S603
+        [*peer, f'read -r sid; test -f {shlex.quote(bed_files(data_set))}/sessions/"${{sid%"${{sid#??}}"}}"/"$sid"'],
+        input=cookie + "\n",
+        text=True,
+        check=True,
+    )
+    return cookie
+
+
+def assert_no_copied_session(address: str, product: str, lane: str, data_set: str, cookie: str) -> None:
+    rejected = session_rpc(address, product, lane, "get_session_info", session_id=cookie)
+    assert not rejected.json().get("result", {}).get("uid")
+    on_scratch(
+        f'read -r sid; test ! -e {shlex.quote(bed_files(data_set))}/sessions/"${{sid%"${{sid#??}}"}}"/"$sid"',
+        given=cookie + "\n",
+    )
+
+
+def check_odoo_credentials(web: str) -> None:
+    probe = """
+assert not env["res.users.apikeys"].search_count([])
+assert not env["auth_totp.device"].search_count([])
+assert not env["iap.account"].search_count([])
+env.cr.execute("SELECT count(*) FROM res_users WHERE password IS NOT NULL OR totp_secret IS NOT NULL")
+assert env.cr.fetchone() == (0,)
+
+def must_refuse():
+    try:
+        check_model_credentials(credential)
+    except SystemExit:
+        return
+    raise AssertionError("The independent check let an invented credential through.")
+
+env.cr.execute("ALTER TABLE x_fixture_integration ADD COLUMN opaque_payload text")
+env.cr.execute("UPDATE x_fixture_integration SET opaque_payload = %s", ("invented raw value",))
+must_refuse()
+env.cr.rollback()
+
+env["res.partner"].create({"name": "Invented credential URL", "website": "https://example:fixture@example.invalid/"})
+env.flush_all()
+must_refuse()
+env.cr.rollback()
+"""
+    code = "\n".join(("import re", MODEL_CREDENTIALS, f"credential = re.compile({CREDENTIAL!r}, re.I)", probe))
+    command = shlex.join(["docker", "exec", "-i", web, "/odoo/odoo-bin", "shell", "--no-http", "--log-level=error"])
+    on_scratch(command, given=code)
+    print("The restored Odoo copy cleared native login credentials and refused raw and embedded URL credentials.")  # noqa: T201
+
+
+def check_displaced_preview(product: str, base: str, displaced: str, preview: str, attachment: str) -> None:
+    root = os.environ["LAUNCHPLANE_STORAGE_DATASET"]
+    name = f"{root}/{displaced}"
+    on_scratch(f"dd if=/dev/urandom of={shlex.quote(bed_files(displaced) + '/displaced-only')} bs=1024 count=1024 status=none")
+    status, refreshed = ask_and_wait(f"{base}/refresh", {}, timeout=180)
+    assert status == 200 and refreshed["data_set"] != displaced, refreshed
+    _, inventory = ask("/running")
+    assert all(pair["data_set"] != displaced for pair in inventory["data_sets"])
+    origin = on_scratch(f"zfs get -H -o value origin {shlex.quote(f'{root}/{preview}')}").strip()
+    assert origin.startswith(name + "@")
+    assert on_scratch(f"zfs get -H -o value mounted {shlex.quote(name)}").strip() == "no"
+    assert on_scratch(f"zfs list -H -r -t snapshot -o name {shlex.quote(name)}").splitlines() == [origin]
+    check_displaced_head(root, name)
+    address, port = visitor_address()
+    # noinspection HttpUrlsUsage
+    url = f"http://{address}:{port}/web/content/{attachment}"
+    reply = requests.get(url, headers={"Host": f"preview-38.{product}.test"}, timeout=10)
+    assert reply.status_code == 200 and reply.content == b"invented backup attachment"
+    assert retire(product, "preview-38", preview)[0] == 200
+    on_scratch(f"if zfs list -H -o name {shlex.quote(name)} >/dev/null 2>&1; then exit 1; fi")
+    print("The preview served on the detached snapshot. Retiring the preview freed its displaced testing storage.")  # noqa: T201
+
+
+def check_displaced_head(root: str, name: str) -> None:
+    snapshot = shlex.quote(f"{name}@{new_generation()}")
+    probe = f"inspect-displaced-{uuid4().hex[:10]}"
+    data_set, folder = shlex.quote(f"{root}/{probe}"), shlex.quote(f"/srv/launchplane/data/{probe}")
+    on_exit = shlex.quote(f"if zfs list -H {data_set} >/dev/null 2>&1; then zfs destroy {data_set}; fi; zfs destroy {snapshot}")
+    on_scratch(
+        f"set -eu\nzfs snapshot {snapshot}\n"
+        f"trap {on_exit} EXIT\n"
+        f"zfs clone -o readonly=on -o mountpoint={folder} {snapshot} {data_set}\n"
+        f'test "$(zfs get -H -o value mounted {data_set})" = yes\n'
+        f"test -d {folder}/files\n"
+        f"test ! -e {folder}/files/displaced-only"
+    )
 
 
 def watch_phase(product: str, what: str) -> None:
@@ -578,14 +733,26 @@ def refresh_under_visits(product: str, base: str) -> dict[str, Any]:
                 raise UnexpectedAnswer(f"Testing answered {response.status_code} during the refresh.")
             return response.headers.get("Server", "")
 
-        with launchplane_held(), request_loop(visit) as visits:
-            point = "before.record.checked_replica"
+        with request_loop(visit) as visits:
+            stage = "before.record.checked_replica"
+            point = f"{stage}?only={product}"
             hold(point)
-            status, override = ask(f"{base}/refresh", {"override_reason": "The tester finished checking the invented data."})
-            assert status == 202, override
-            wait_until_stopped_at(point, seconds=180)
-            kill_launchplane()
-            let_go(point)
+            try:
+                status, override = ask(f"{base}/refresh", {"override_reason": "The tester finished checking the invented data."})
+                assert status == 202, override
+
+                def switched() -> bool:
+                    if stage in holds()["stopped_at"]:
+                        return True
+                    _, request = ask(f"/requests/{override['id']}")
+                    if request.get("stands") in ("done", "failed", "cancelled", "replaced"):
+                        raise AssertionError(request["error"] or "Testing never reached the interrupted switch.")
+                    return False
+
+                wait_for(switched, seconds=180)
+                kill_launchplane()
+            finally:
+                let_go(point)
             result = request_ended(override["id"], seconds=180)
     assert not visits.failures and len(visits.answers) > 1, visits.failures
     print(f"Testing served {len(visits.answers)} HTTP requests during refresh without a failed visit.")  # noqa: T201
@@ -629,7 +796,7 @@ def cancel_fixture_request(request: int) -> None:
     assert status == 200, row
     if row["stands"] not in {"done", "failed", "cancelled", "replaced"}:
         status, cancellation = ask(f"/requests/{request}/cancel", {})
-        assert status in (200, 202), cancellation
+        assert status in (200, 202, 409), cancellation
         request_ended(request, seconds=30)
 
 

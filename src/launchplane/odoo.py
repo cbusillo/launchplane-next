@@ -12,6 +12,22 @@ from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
 SERVER, USER, FILES_PATH = "/odoo/odoo-bin", "ubuntu", "/volumes/data"
+SCRUB_FILES = """\
+import shutil
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+if root.is_symlink() or not root.is_dir():
+    raise SystemExit("The restored Odoo files directory could not be verified.")
+for entry in root.iterdir():
+    if entry.name == "filestore" and not entry.is_symlink() and entry.is_dir():
+        continue
+    if entry.is_symlink() or not entry.is_dir():
+        entry.unlink()
+    else:
+        shutil.rmtree(entry)
+"""
 # Odoo reads its settings and its database login from its environment. It looks for its database in the one its login
 # may connect to, answers on the port every instance does, and runs no scheduled job: that is the background service's.
 SETTINGS = {
@@ -37,6 +53,16 @@ read = [hashlib.sha256(each.raw).hexdigest() for each in env["ir.attachment"].se
 if read != [want["sha256"]]:
     raise SystemExit(f"The attachment {{want['attachment']}} of the database {{env.cr.dbname}} must be there once with the "
                      f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
+"""
+
+TESTING_FILES_CHECK = """\
+from pathlib import Path
+
+from odoo.tools import config
+
+sessions = Path(config["data_dir"]) / "sessions"
+if sessions.is_symlink() or any(path.is_symlink() or not path.is_dir() for path in sessions.rglob("*")):
+    raise SystemExit("The restored files still contain Odoo sessions.")
 """
 
 TESTING_CHECK = """\
@@ -92,38 +118,60 @@ from odoo.tools import SQL
 credential_shape = (
     r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|"
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_live_[A-Za-z0-9]{12,}|"
-    r"[Bb]earer [A-Za-z0-9_.~+/=-]{20,})"
+    r"[Bb]earer [A-Za-z0-9_.~+/=-]{20,}|[A-Za-z][A-Za-z0-9+.-]*://[^/@\\s]+:[^/@\\s]+@|"
+    r"https?://[^/\\s]+/\\S*webhooks?/\\S+|https?://hooks\\.slack\\.com/services/\\S+)"
 )
+nonsecret_columns = {
+    ("res_groups", "api_key_duration", "double precision"),
+    ("ir_ui_view", "key", "character varying"),
+}
+
+def stored_columns():
+    env.cr.execute('''
+        SELECT info.table_name, info.column_name, info.data_type
+          FROM information_schema.columns AS info
+          JOIN information_schema.tables AS relation USING (table_schema, table_name)
+         WHERE info.table_schema = current_schema() AND relation.table_type = 'BASE TABLE'
+    ''')
+    return env.cr.fetchall()
 
 def check_model_credentials(credential):
-    env.cr.execute("SELECT 1 FROM res_users WHERE password IS NOT NULL AND password <> '' LIMIT 1")
-    if env.cr.fetchone() or env["res.users.apikeys"].sudo().search_count([], limit=1):
+    if env["res.users.apikeys"].sudo().search_count([], limit=1):
         raise SystemExit("A copied Odoo login credential is still present on the testing copy.")
-    env.cr.execute("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema()")
-    columns = set(env.cr.fetchall())
+    mapped = set()
+    model_names = {}
     for model_name in sorted(env):
         model = env[model_name]
-        if model._abstract or model_name == "ir.config_parameter":
+        if model._abstract:
             continue
-        tests = []
+        model_names[model._table] = model_name
         for name, field in model._fields.items():
             if not field.store or field.inherited:
                 continue
+            mapped.add((model._table, name))
             if field.type == "binary" and field.attachment and credential.search(name):
                 if env["ir.attachment"].sudo().search_count([("res_model", "=", model_name), ("res_field", "=", name)], limit=1):
                     raise SystemExit(f"A credential is still stored in {model_name} on the testing copy.")
-            if (model._table, name) not in columns or field.type not in ("char", "text", "html", "json", "binary"):
-                continue
-            column = SQL.identifier(name)
-            if credential.search(name):
-                nonempty = "octet_length(%s) > 0" if field.type == "binary" else "%s::text NOT IN ('', 'null', '{}')"
-                tests.append(SQL(nonempty, column))
-            if field.type != "binary":
-                tests.append(SQL("%s::text ~ %s", column, credential_shape))
-        if tests:
-            env.cr.execute(SQL("SELECT 1 FROM %s WHERE %s LIMIT 1", SQL.identifier(model._table), SQL(" OR ").join(tests)))
-            if env.cr.fetchone():
-                raise SystemExit(f"A credential-shaped value is still stored in {model_name} on the testing copy.")
+    tests = {}
+    for table, name, kind in stored_columns():
+        if table in ("ir_config_parameter", "res_users_apikeys"):
+            continue
+        column = SQL.identifier(name)
+        text = kind in ("character varying", "character", "text", "json", "jsonb", "bytea")
+        if (table, name, kind) not in nonsecret_columns and (credential.search(name) or (text and (table, name) not in mapped)):
+            nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
+            check = SQL(nonempty, column)
+            if table == env["ir.actions.server"]._table and name == "webhook_url":
+                check = SQL("(%s AND %s <> %s)", check, column, "neutralization - disable webhook")
+            tests.setdefault(table, []).append(check)
+        if text:
+            value = SQL("encode(%s, 'escape')", column) if kind == "bytea" else SQL("%s::text", column)
+            tests.setdefault(table, []).append(SQL("%s ~ %s", value, credential_shape))
+    for table, checks in tests.items():
+        env.cr.execute(SQL("SELECT 1 FROM %s WHERE %s LIMIT 1", SQL.identifier(table), SQL(" OR ").join(checks)))
+        if env.cr.fetchone():
+            model = model_names.get(table, table)
+            raise SystemExit(f"A credential-shaped or unclassified value is still stored in {model} on the testing copy.")
 """
 
 ANONYMIZATION = """\
@@ -158,8 +206,18 @@ parameters = env["ir.config_parameter"].sudo()
 parameters.set_str("database.secret", secrets.token_urlsafe(48))
 parameters.set_str("database.uuid", str(uuid4()))
 credential = re.compile(pattern, re.I)
-parameters.search([]).filtered(lambda row: row.key != "database.secret" and credential.search(row.key)).unlink()
+parameters.search([]).filtered(
+    lambda row: row.key != "database.secret"
+    and (credential.search(row.key) or re.search(credential_shape, row.value or ""))
+).unlink()
+columns = {(table, name) for table, name, _kind in stored_columns()}
 env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
+if ("res_users", "totp_secret") in columns:
+    env.cr.execute("UPDATE res_users SET totp_secret = NULL WHERE totp_secret IS NOT NULL")
+if ("auth_totp_device", "key") in columns:
+    env.cr.execute("DELETE FROM auth_totp_device")
+if "iap.account" in env:
+    env["iap.account"].sudo().search([]).unlink()
 env["res.users.apikeys"].sudo().search([])._remove()
 env.cr.commit()
 """
@@ -241,16 +299,17 @@ ODOO
         return (
             "sh",
             "-ec",
-            f"{SERVER} neutralize -d {DATABASE_NAME}\n"
+            f"{shlex.join(('python3', '-c', SCRUB_FILES, FILES_PATH))}\n{SERVER} neutralize -d {DATABASE_NAME}\n"
             f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\npattern = {CREDENTIAL!r}\n"
-            f"rules = {self.testing.anonymize!r}\n{ANONYMIZATION}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
+            f"rules = {self.testing.anonymize!r}\n{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
         )
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
         return self.testing_shell(decisions, APPLY_TEST_SETTINGS)
 
-    def testing_check(self, decisions: dict[str, object]) -> tuple[str, ...]:
-        return self.testing_shell(decisions, MODEL_CREDENTIALS + TESTING_CHECK)
+    def testing_check(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
+        files = TESTING_FILES_CHECK if restored else ""
+        return self.testing_shell(decisions, files + MODEL_CREDENTIALS + TESTING_CHECK)
 
     def testing_shell(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
         rules = setting_rules(self.testing, decisions)

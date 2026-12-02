@@ -12,7 +12,10 @@ XmlId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+$")]
 SecretName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")]
 HOST_NAME = r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}[a-zA-Z0-9]$"
 SCHEDULED_JOBS = "scheduled_jobs"
-CREDENTIAL = r"(^|[._-])(password|passwd|token|secret|api[._-]?key|private[._-]?key|client[._-]?key)([._-]|$)"
+CREDENTIAL = (
+    r"(^|[._-])(?:key|tokens?|secrets?|pass(?:word|wd|phrase)?|pwd|auth(?:token|key|secret)?|"
+    r"cert(?:ificate)?|credentials?|(?:web)?hook[._-]?url|(?:api|private|client|access|consumer|signing|hmac)key)([._-]|$)"
+)
 
 
 class TestEndpoint(BaseModel, extra="forbid", frozen=True):

@@ -173,6 +173,7 @@ class RestoreDataSet:
     lane: str
     data_set: str
     generation: str
+    scrub_odoo_files: bool = False
 
 
 @dataclass(frozen=True)

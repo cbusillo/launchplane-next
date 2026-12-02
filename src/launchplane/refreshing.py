@@ -37,7 +37,10 @@ def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Od
     )
     return before + tuple(
         Update(move.target, f"{move.fresh.container}-{name}", use, command, move.generation, references)
-        for name, command in (("settings", odoo.apply_testing(settings)), ("scrub-check", odoo.testing_check(settings)))
+        for name, command in (
+            ("settings", odoo.apply_testing(settings)),
+            ("scrub-check", odoo.testing_check(settings, restored=True)),
+        )
     )
 
 
@@ -46,7 +49,7 @@ def prepare_copy(move: plan.Move, snapshot: Snapshot) -> Action | Stop:
     if product.odoo is None or product.database is None:
         return Stop("This product does not declare how to scrub a restored data set.")
     data_set = move.fresh.data_set
-    restore = steps.RestoreDataSet(snapshot, move.target.product, move.target.lane, data_set, move.generation)
+    restore = steps.RestoreDataSet(snapshot, move.target.product, move.target.lane, data_set, move.generation, scrub_odoo_files=True)
     if restore not in move.done:
         return restore
     copy = move.lane.data_set(data_set)
