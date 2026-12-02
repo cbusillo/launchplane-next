@@ -514,7 +514,8 @@ env.cr.commit()
         assert not peer.post(url, json=message, timeout=15).json().get("result")
         assert rpc(peer, "launchplane.request", "message_post", [[request]], body="External")["error"]
         path = f"{LAUNCHPLANE_URL}/web/content/{attachment}"
-        assert staff.get(path, timeout=15).status_code == 200
+        served = staff.get(path, timeout=15)
+        assert served.status_code == 200 and served.content == b"private request attachment"
         for client in (viewer, peer):
             assert client.get(path, timeout=15).status_code in (403, 404)
             assert not rpc(client, "ir.attachment", "search", [[["id", "=", attachment]]])["result"]

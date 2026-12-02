@@ -242,7 +242,7 @@ def unfinished_requests() -> list[dict[str, Any]]:
     return body["unfinished"]
 
 
-def request_ended(request: int, *, seconds: float = 120) -> dict[str, Any]:
+def request_ended(request: int, *, seconds: float = 120, with_answer: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {}
 
     def has_ended() -> bool:
@@ -251,7 +251,9 @@ def request_ended(request: int, *, seconds: float = 120) -> dict[str, Any]:
         if status == 503:
             return False
         assert status == 200, result
-        return result["stands"] in ("done", "failed", "cancelled", "replaced")
+        if result["stands"] == "done":
+            return not with_answer or isinstance(result["answer"], dict)
+        return result["stands"] in ("failed", "cancelled", "replaced")
 
     wait_for(has_ended, seconds=seconds)
     return result

@@ -9,6 +9,7 @@ if [[ ! $scratch =~ ^[a-zA-Z0-9.-]+$ ]]; then
     echo 'Supply the assigned scratch hostname in LAUNCHPLANE_SCRATCH_ADDRESS.' >&2
     exit 2
 fi
+"${scratch_shell[@]}" 'python3 - check-legacy-listener' < deploy/odoo/host_access.py
 revision=$(git rev-parse HEAD)
 paths=(deploy/odoo addons src pyproject.toml uv.lock tests/odoo_probe)
 untracked=$(git ls-files --others --exclude-standard -- "${paths[@]}")
@@ -99,14 +100,12 @@ database_group=$(docker run --rm --network none --entrypoint id "$database_image
 chown "${uid_gid%:*}:$database_group" private/odoo-password
 chmod 0640 private/odoo-password
 install -d -m 0755 tls executor-tls
-rm -f tls/ca.pem tls/cert.pem tls/key.pem
 chown "$uid_gid" tls
 
 touch .env
 set_default() {
     if ! grep -q "^$1=" .env; then printf '\n%s=%s\n' "$1" "$2" >> .env; fi
 }
-sed -i '/^LAUNCHPLANE_CONTAINER_HOST=/d' .env
 set_default LAUNCHPLANE_PUBLIC_ORIGIN "http://$scratch"
 set_default ODOO_LISTEN_ADDRESS 0.0.0.0
 set_default LAUNCHPLANE_ODOO_IMAGE "$candidate"

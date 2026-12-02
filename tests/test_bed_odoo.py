@@ -516,7 +516,7 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     read_app = f"docker exec {server['container']} psql -XAt -U postgres -d postgres -c {shlex.quote(check_app)}"
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
     on_scratch(f"docker restart {shlex.quote(server['container'])}")
-    ended = request_ended(asked["id"], seconds=UPDATE_DEADLINE_SECONDS)
+    ended = request_ended(asked["id"], seconds=UPDATE_DEADLINE_SECONDS, with_answer=True)
     assert ended["stands"] == "done", ended["error"]
     [kept] = [pair for pair in first_start_pairs(odoo) if pair["set_aside"]]
     assert kept["data_set"] == original["data_set"] != ended["answer"]["data_set"]

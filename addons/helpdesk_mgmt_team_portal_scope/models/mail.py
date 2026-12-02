@@ -45,6 +45,23 @@ def is_report_file(file: models.BaseModel) -> bool:
     )
 
 
+def files_on_unread_messages(attachments: models.BaseModel, scope: fields.Domain) -> set[int]:
+    messages = attachments.env["mail.message"]
+    linked = fields.Domain("attachment_ids", "in", attachments.ids) if attachments else fields.Domain("attachment_ids", "!=", False)
+    hidden: set[int] = set()
+    after = 0
+    while batch := messages.sudo().search(
+        fields.Domain.AND((scope, linked, fields.Domain("id", ">", after))),  # pyright: ignore[reportUnknownMemberType]
+        limit=512,
+        order="id",
+    ):
+        # noinspection PyProtectedMember
+        unread = batch - batch.sudo(False)._filtered_access("read")  # pyright: ignore[reportPrivateUsage]
+        hidden.update(unread["attachment_ids"].ids)
+        after = batch[-1].id
+    return hidden
+
+
 class Attachment(models.Model):
     _inherit = "ir.attachment"
 
@@ -65,16 +82,10 @@ class Attachment(models.Model):
         allowed = super()._access_domain(operation)
         if self.env.su or allowed.is_false():
             return allowed
-        hidden = fields.Domain(
-            [
-                ("model", "=", "helpdesk.ticket"),
-                ("helpdesk_scope_ticket_id.team_id.portal_partner_id", "!=", False),
-                "!",
-                ("id", "access", "read"),
-            ]
+        reports = fields.Domain("model", "=", "helpdesk.ticket") & fields.Domain(
+            "helpdesk_scope_ticket_id.team_id.portal_partner_id", "!=", False
         )
-        files = self.sudo()._search(fields.Domain("helpdesk_scope_message_ids", "any", hidden), bypass_access=True)
-        return allowed & ~fields.Domain("id", "in", files)
+        return allowed & ~fields.Domain("id", "in", files_on_unread_messages(self, reports))
 
     def _has_attachments_ownership(self, attachment_tokens: Iterable[str]) -> bool:
         if any(is_report_file(file) and not file.sudo(False).has_access("write") for file in self):

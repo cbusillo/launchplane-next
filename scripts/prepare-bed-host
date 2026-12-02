@@ -10,6 +10,7 @@ if [[ ${control##*/} != lp-control-tb* || ${scratch##*/} != lp-scratch-tb* || $a
     echo 'Use the assigned throwaway bed helpers and scratch address.' >&2
     exit 2
 fi
+"$scratch" 'python3 - check-legacy-listener' < deploy/odoo/host_access.py
 scratch_port="tcp://$address:2396"
 control_identity=$("$control" 'cat /etc/machine-id')
 printf -v check_control 'cd /opt/launchplane-odoo/deploy/odoo && python3 host_access.py check-prepare %q %q' "$name" "$scratch_port"

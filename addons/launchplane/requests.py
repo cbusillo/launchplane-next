@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from odoo import api, fields, http, models
-from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link
+from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link, files_on_unread_messages
 from odoo.exceptions import AccessError, UserError
 
 from launchplane.instance import new_generation
@@ -353,9 +353,8 @@ class RequestAttachment(models.Model):
         allowed = super()._access_domain(operation)
         if self.env.su or allowed.is_false():
             return allowed
-        hidden = fields.Domain("model", "=", "launchplane.request") & ~fields.Domain("id", "access", "read")
-        files = self.sudo()._search(fields.Domain("helpdesk_scope_message_ids", "any", hidden), bypass_access=True)
-        return allowed & ~fields.Domain("id", "in", files)
+        requests = fields.Domain("model", "=", "launchplane.request")
+        return allowed & ~fields.Domain("id", "in", files_on_unread_messages(self, requests))
 
     def _has_attachments_ownership(self, attachment_tokens: Iterable[str]) -> bool:
         if any(is_request_file(file) and not file.sudo(False).has_access("write") for file in self):
