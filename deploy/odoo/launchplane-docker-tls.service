@@ -1,6 +1,8 @@
 [Unit]
 Description=Mutual TLS for the attached Docker API
-After=network.target docker.socket
+Wants=network-online.target
+After=network-online.target docker.socket
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -11,6 +13,7 @@ ExecStartPre=/usr/bin/python3 /opt/launchplane-host-access.py check-server
 ExecStart=/usr/sbin/haproxy -Ws -f /etc/launchplane-docker-tls/haproxy.cfg -S /run/launchplane-docker-tls/master.sock,level,operator
 ExecReload=/bin/sh -ec 'echo reload | /usr/bin/socat -t30 UNIX-CONNECT:/run/launchplane-docker-tls/master.sock - | /bin/grep -qx Success=1'
 Restart=on-failure
+RestartSec=5s
 
 [Install]
 WantedBy=multi-user.target

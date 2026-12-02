@@ -285,24 +285,22 @@ class ContainerHost:
     @classmethod
     def from_environment(cls, *, secrets: HostSecrets | None = None) -> ContainerHost:
         credentials = Path(os.environ["LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS"])
-        if name := os.getenv("LAUNCHPLANE_DEFAULT_HOST"):
-            root = credentials / "hosts" / name
-            role = "executor" if os.getenv("LAUNCHPLANE_EXECUTOR_CREDENTIALS") else "web"
-            return cls.connect((root / "address").read_text().strip(), root / "current", secrets=secrets, role=role)
-        return cls.connect(os.environ["LAUNCHPLANE_CONTAINER_HOST"], credentials, secrets=secrets)
+        root = credentials / "hosts" / os.environ["LAUNCHPLANE_DEFAULT_HOST"]
+        role = "executor" if os.getenv("LAUNCHPLANE_EXECUTOR_CREDENTIALS") else "web"
+        return cls.connect((root / "address").read_text().strip(), root / "current", secrets=secrets, role=role)
 
     @classmethod
     def connect(
         cls, address: str, credentials: Path, *, secrets: HostSecrets | None = None, storage_root: str | None = None, role: str = ""
     ) -> ContainerHost:
-        certificate, key = ("executor.pem", "executor-key.pem") if role == "executor" else ("cert.pem", "key.pem")
+        certificate, key = ("executor.pem", "executor-key.pem") if role in ("executor", "inventory") else ("cert.pem", "key.pem")
         tls = TLSConfig(
             client_cert=(str(credentials / certificate), str(credentials / key)),
             ca_cert=str(credentials / "ca.pem"),
             verify=True,
         )
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
-        return cls(client, address, secrets=secrets, storage_root=storage_root, restricted=role == "web")
+        return cls(client, address, secrets=secrets, storage_root=storage_root, restricted=role in ("web", "inventory"))
 
     def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | None, *, secrets_only: bool = False) -> object:
         marks = PRODUCT_LABEL if lane is None else [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]

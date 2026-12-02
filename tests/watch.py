@@ -124,8 +124,9 @@ def watch() -> int:
             host = binding["HostIp"]
             url = stack.enter_context(forward(control[0], "127.0.0.1" if host == "0.0.0.0" else host, int(binding["HostPort"])))  # noqa: S104
             scratch = f"lp-scratch-{args.bed}"
+            address_file = 'cat "$LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS/hosts/$LAUNCHPLANE_DEFAULT_HOST/address"'
             scratch_uri = subprocess.check_output(  # noqa: S603
-                [*control, shlex.join(["docker", "exec", container, "printenv", "LAUNCHPLANE_CONTAINER_HOST"])], text=True
+                [*control, shlex.join(["docker", "exec", container, "sh", "-ec", address_file])], text=True
             ).strip()
             env.update(
                 LAUNCHPLANE_URL=url,

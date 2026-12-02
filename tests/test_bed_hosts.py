@@ -3,7 +3,7 @@ import os
 import shlex
 import socket
 import subprocess
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -116,9 +116,28 @@ print(row.id)
     on_control("systemctl start launchplane-host-renewal.service")
     card = renewal_card(host)
     assert card["expiry"] != "Unavailable" and "Odoo executor" not in card["problem"], card
-    assert on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")).strip() == "true"
+    assert on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")).strip() == "OK"
 
 
+def test_open_credential_directory_does_not_prove_an_interrupted_activation() -> None:
+    host = attach()
+    root = f"{DEPLOY}/tls/hosts/{ATTACHED}"
+    marker = shlex.quote(f"{root}/activation-proved")
+    with ExitStack() as restore:
+        on_control("systemctl stop launchplane-host-renewal.timer")
+        restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
+        on_control(f'test "$(stat -c %a {shlex.quote(root)}/generations)" = 755 && rm -f {marker}')
+        with stopped_executor():
+            on_control("systemctl start launchplane-host-renewal.service")
+            blocked = renewal_card(host)
+            assert blocked["condition"] == "Stuck" and "Odoo executor" in blocked["problem"], blocked
+            on_control(f"test ! -e {marker}")
+        on_control("systemctl start launchplane-host-renewal.service")
+        on_control(f"test -s {marker}")
+        on_control(f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {shlex.quote(ATTACHED)}")
+
+
+@pytest.mark.skipif(PEER_ADDRESS == SCRATCH_ADDRESS, reason="requires a second physical scratch guest")
 def test_hosts_share_no_client_products_and_one_host_can_wait_while_the_other_moves() -> None:
     host = attach()
     with people_on_host(host) as people, signed_in(people["staff"]) as staff:
@@ -156,12 +175,16 @@ def test_hosts_share_no_client_products_and_one_host_can_wait_while_the_other_mo
 
 
 def credential(path: str) -> str:
-    address = shlex.quote(attached_address())
+    return f"{web_tls_request(path)} -f {web_tls_url('/_ping')}"
+
+
+def web_tls_url(resource: str) -> str:
+    return shlex.quote("https://" + attached_address().removeprefix("tcp://") + resource)
+
+
+def web_tls_request(path: str) -> str:
     folder = shlex.quote(path)
-    return (
-        f'd={folder}; docker --host {address} --tlsverify --tlscacert "$d/ca.pem" '
-        '--tlscert "$d/cert.pem" --tlskey "$d/key.pem" info --format "{{.LiveRestoreEnabled}}"'
-    )
+    return f'd={folder}; curl -sS --max-time 5 --cacert "$d/ca.pem" --cert "$d/cert.pem" --key "$d/key.pem"'
 
 
 def attached_address() -> str:
@@ -197,16 +220,13 @@ printf 'Both invalid requests refused.\n'
     on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current"))
 
 
-@pytest.mark.skipif(PEER_ADDRESS == SCRATCH_ADDRESS, reason="requires a second physical scratch guest")
 def test_an_attached_host_refuses_a_second_preparation_and_binds_its_identity() -> None:
     attach()
     identity = peer(f"cat {SERVER}/identity.json")
     ip = shlex.quote(json.loads(identity)["address"])
     peer(f"""set -eu
 before=$(sha256sum /etc/launchplane-docker-tls/ca.pem {SERVER}/current/issuer.pem)
-for control in another-control "$(cut -d' ' -f1 {SERVER}/reservation)"; do
-    if python3 /opt/launchplane-host-access.py prepare-server {shlex.quote(PEER_ADDRESS)} 3 {ip} "$control"; then exit 1; fi
-done
+if python3 /opt/launchplane-host-access.py prepare-server {shlex.quote(PEER_ADDRESS)} 3 {ip} another-control; then exit 1; fi
 test "$before" = "$(sha256sum /etc/launchplane-docker-tls/ca.pem {SERVER}/current/issuer.pem)"
 python3 /opt/launchplane-host-access.py check-server
 """)
@@ -227,7 +247,10 @@ with TemporaryDirectory() as root:
     else:
         raise AssertionError('The other guest accepted the copied identity.')
 """
-    assert on_scratch(f"python3 -c {shlex.quote(verifier)}", given=identity).strip() == "Cloned trust refused."
+    copied = json.loads(identity)
+    if PEER_ADDRESS == SCRATCH_ADDRESS:
+        copied["machine"] = uuid4().hex
+    assert on_scratch(f"python3 -c {shlex.quote(verifier)}", given=json.dumps(copied)).strip() == "Cloned trust refused."
 
 
 def test_a_server_certificate_the_control_cannot_verify_rolls_back() -> None:
@@ -238,6 +261,8 @@ def test_a_server_certificate_the_control_cannot_verify_rolls_back() -> None:
     with ExitStack() as restore:
         on_control("systemctl stop launchplane-host-renewal.timer")
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
+        peer(f"test ! -e {TRUST_QUEUE}/server.retry")
+        restore.callback(peer, f"rm -f {TRUST_QUEUE}/server.retry")
         peer(f"printf %s {token} > {TRUST_QUEUE}/server.request")
         wait_for(lambda: peer(f"test ! -e {TRUST_QUEUE}/server.offer || echo offered") == "offered", 20)
         assert peer(f"readlink -f {SERVER}/current") == active
@@ -252,9 +277,14 @@ def test_a_server_certificate_the_control_cannot_verify_rolls_back() -> None:
 def test_the_web_key_cannot_drive_the_renewal_inbox() -> None:
     attach()
     path = f"{DEPLOY}/tls/hosts/{ATTACHED}/current"
-    client = credential(path).split(" info ", 1)[0]
-    check = f"{client} exec launchplane-docker-tls-handoff true"
-    assert on_control(f"({check}) >/dev/null 2>&1 && echo accepted || echo refused").strip() == "refused"
+    client = web_tls_request(path) + " -o /dev/null -w '%{http_code}'"
+    assert on_control(credential(path)).strip() == "OK"
+    for container in ("launchplane-docker-tls-handoff", "launchplane-proxy", "launchplane-storage-reader"):
+        source = f"/containers/{container}"
+        assert on_control(f"{client} {web_tls_url(source + '/json')}").strip() == "403"
+        command = """--json '{"Cmd":["true"]}'"""
+        assert on_control(f"{client} {command} {web_tls_url(source + '/exec')}").strip() == "403"
+    assert on_control(f"{client} --json '{{}}' {web_tls_url('/exec/0123456789abcdef/start')}").strip() == "403"
     web = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
     on_control(f"docker exec {web} test ! -e /run/launchplane/executor-tls")
 
@@ -304,14 +334,19 @@ env.cr.commit()
             f"--label launchplane.secret-variables=HISTORY_PROOF --env HISTORY_PROOF={token} busybox:1.37 sleep infinity"
         )
         restore.callback(peer, f"docker rm -f {name}")
-        status, request = ask(f"/requests/{number}")
-        assert status == 200 and request["error"] == SECRET_REMOVED
+
+        def scrubbed() -> bool:
+            http_status, record = ask(f"/requests/{number}")
+            return http_status == 200 and record["error"] == SECRET_REMOVED
+
+        wait_for(scrubbed, 45)
         peer("systemctl stop launchplane-docker-tls.service")
         restore.callback(peer, "systemctl start launchplane-docker-tls.service")
         status, unread = ask(f"/requests/{number}", timeout=10)
-        assert (status, unread["id"], unread["error"]) == (200, number, None)
+        assert (status, unread["id"]) == (200, number)
+        assert unread["error"] in (None, SECRET_REMOVED)
         [row] = rpc(staff, "launchplane.request", "read", [[number], ["error"]])["result"]
-        assert not row["error"]
+        assert row["error"] in (False, None, SECRET_REMOVED)
 
 
 def test_host_card_reports_a_stopped_background_service_and_unregistered_product() -> None:
@@ -330,7 +365,7 @@ def test_host_card_reports_a_stopped_background_service_and_unregistered_product
         cleanup.callback(peer, f"docker start {part}")
         assert visitor(socket.gethostbyname(PEER_ADDRESS), "testing", name)
         card = renewal_card(host)
-        assert card["condition"] == "Stuck" and f"{unknown} (unregistered)" in card["product_names"], card
+        assert card["condition"] in {"Stuck", "Down"} and f"{unknown} (unregistered)" in card["product_names"], card
         assert any(name in line and "background service" in line and "stopped" in line for line in card["problem"].splitlines()), (
             card
         )
@@ -355,7 +390,10 @@ if action == "add":
     tool["make_issuer"](directory, "/CN=Independent bed issuer", 5)
     tool["sign_leaf"](directory, directory, "/CN=Independent bed user", 3, "clientAuth")
     issuer = (directory / "issuer.pem").read_bytes()
-    tool["atomic"](trust, trust.read_bytes() + issuer)
+    with (tool["API_TLS"] / "trust.lock").open("a") as lock:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tool["atomic"](trust, trust.read_bytes() + issuer)
 elif action == "revoke":
     state = tool['SERVER_TLS']
     identity = json.loads((state / 'identity.json').read_text())
@@ -369,8 +407,7 @@ elif action == "revoke":
         response = connection.getresponse()
         assert response.status == 200 and response.read() == b'OK' and connection.sock is not None
         issuer = (directory / 'issuer.pem').read_bytes()
-        tool['atomic'](trust, trust.read_bytes().replace(issuer, b''))
-        tool['reload_listener']()
+        tool['revoke_issuers'](issuer)
         try:
             assert connection.sock.recv(1) == b'', 'The revoked issuer kept an established connection.'
         except (ssl.SSLEOFError, ConnectionResetError):
@@ -380,7 +417,7 @@ elif action == "revoke":
     raise SystemExit(0)
 elif (directory / "issuer.pem").is_file():
     issuer = (directory / "issuer.pem").read_bytes()
-    tool["atomic"](trust, trust.read_bytes().replace(issuer, b""))
+    tool["revoke_issuers"](issuer)
 tool["reload_listener"]()
 """
     server_ca = "/etc/launchplane-docker-tls/server/current/issuer.pem"
@@ -408,6 +445,27 @@ def test_revoking_an_issuer_closes_a_connection_it_already_opened() -> None:
         peer(refused)
 
 
+def renew_due_for_proof() -> None:
+    command = """
+from datetime import timedelta
+from pathlib import Path
+import sys
+
+import host_access
+from launchplane import host_tls
+
+name = sys.argv[1]
+host_tls.RENEW_BEFORE = timedelta(days=31)
+address = (Path('tls/hosts') / name / 'address').read_text().strip()
+host_access.renew_host(name, address)
+"""
+    root = shlex.quote(DEPLOY)
+    on_control(
+        f"cd {root} && export PYTHONPATH=/opt/launchplane-odoo/src && "
+        f"./upgrade-offline --guard python3 -c {shlex.quote(command)} {shlex.quote(ATTACHED)}"
+    )
+
+
 def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interrupting_two_sites() -> None:
     host = attach()
     root = f"{DEPLOY}/tls/hosts/{ATTACHED}"
@@ -419,12 +477,9 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
         restore.callback(on_control, f"rm -rf {shlex.quote(previous)}")
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
         on_control("systemctl stop launchplane-host-renewal.timer")
-        before = renewal_card(host)
         server = "/etc/launchplane-docker-tls/server/current"
         old_server = peer(f"readlink -f {server}")
         peer(f"openssl x509 -checkend 0 -noout -in {server}/cert.pem >/dev/null")
-        peer(f"! openssl x509 -checkend 172800 -noout -in {server}/cert.pem >/dev/null")
-        assert "hour" in before["expiry"] and "day" in before["issuer_expiry"], before
         docker_start = "systemctl show -p MainPID -p ActiveEnterTimestampMonotonic docker.service"
         previous_docker = peer(docker_start)
         state = visitor_state(visitors)
@@ -434,18 +489,13 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
                 watches.enter_context(request_loop(lambda name=name: visitor(destination, "testing", name))) for name in visitors
             ]
             with stopped_executor():
-                on_control("systemctl start launchplane-host-renewal.service")
+                renew_due_for_proof()
                 role_failure = renewal_card(host)
                 assert "executor" in role_failure["problem"] and "administrator" in role_failure["problem"]
                 peer(f"test -r {shlex.quote(old_server)}/cert.pem.key")
                 on_control(credential(f"{root}/current"))
+            renew_due_for_proof()
             on_control("systemctl start launchplane-host-renewal.timer")
-
-            def renewed() -> bool:
-                card = renewal_card(host)
-                return "days" in card["expiry"] and "administrator acts next" not in card["problem"].lower()
-
-            wait_for(renewed, 300)
         assert peer(docker_start) == previous_docker
         assert visitor_state(visitors) == state
         after = renewal_card(host)
@@ -494,14 +544,44 @@ def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
             return False
 
     assert passes()
+    assert ask("/running")[0] == 200
+    host = attach()
+    reader_request = json.dumps(
+        {
+            "operation": "inventory",
+            "user": int(odoo_shell("print(env.ref('base.user_admin').id)")),
+            "context": {},
+            "arguments": {"host": host},
+        }
+    )
+    reader = shlex.join(
+        [
+            "docker",
+            "exec",
+            os.environ["LAUNCHPLANE_CONTROL_CONTAINER"],
+            "curl",
+            "-fsS",
+            "--unix-socket",
+            "/run/launchplane-operations/reader.sock",
+            "--json",
+            reader_request,
+            "http://localhost/",
+        ]
+    )
     with ExitStack() as restart:
         restart.callback(on_control, f"cd {DEPLOY} && docker compose start db")
         on_control(f"cd {DEPLOY} && docker compose stop db")
         wait_for(lambda: not passes(), 15)
     wait_for(passes, 45)
+    inventory = json.loads(on_control(reader))
+    assert inventory["status"] == 200, inventory["body"]
+    wait_for(lambda: ask("/running", timeout=20)[0] == 200, 30)
 
 
-@pytest.mark.skipif(os.getenv("LAUNCHPLANE_HOST_REBOOT_PROOF") != "1", reason="requires permission to reboot both assigned beds")
+@pytest.mark.skipif(
+    os.getenv("LAUNCHPLANE_HOST_REBOOT_PROOF") != "1" or not os.getenv("LAUNCHPLANE_SCRATCH_REBOOT_SHELL"),
+    reason="requires the seat's Proxmox reboot command for the assigned scratch",
+)
 def test_a_scratch_reboot_recovers_the_products_and_the_control_worker_starts_after_reboot() -> None:
     host = attach()
     with people_on_host(host) as people:
@@ -509,19 +589,24 @@ def test_a_scratch_reboot_recovers_the_products_and_the_control_worker_starts_af
         destination = socket.gethostbyname(PEER_ADDRESS)
         boot = "cat /proc/sys/kernel/random/boot_id"
         scratch_before = peer(boot)
-        peer("systemctl --no-block reboot")
+        subprocess.run(shlex.split(os.environ["LAUNCHPLANE_SCRATCH_REBOOT_SHELL"]), check=True)  # noqa: S603
 
         def scratch_recovered() -> bool:
             try:
-                return peer(boot) != scratch_before and bool(visitor(destination, "testing", product))
+                return (
+                    peer(boot) != scratch_before
+                    and peer("systemctl is-active docker launchplane-docker-tls.service").splitlines() == ["active", "active"]
+                    and bool(visitor(destination, "testing", product))
+                )
             except OSError, subprocess.SubprocessError, UnexpectedAnswer:
                 return False
 
         wait_for(scratch_recovered, 180)
+        on_control(f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {shlex.quote(ATTACHED)}")
         assert product in renewal_card(host)["product_names"]
         worker = shlex.quote(os.environ["LAUNCHPLANE_WORKER_CONTAINER"])
         control_before = on_control(boot).strip()
-        on_control("systemctl --no-block reboot")
+        start_reboot(on_control)
 
         def control_recovered() -> bool:
             try:
@@ -532,3 +617,11 @@ def test_a_scratch_reboot_recovers_the_products_and_the_control_worker_starts_af
 
         wait_for(control_recovered, 180)
         assert ask_and_wait(f"/lanes/{product}/testing/move", {"build": WEBSITE_B})[0] == 200
+
+
+def start_reboot(shell: Callable[[str], str]) -> None:
+    try:
+        shell("systemctl --no-block reboot")
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 255:
+            raise

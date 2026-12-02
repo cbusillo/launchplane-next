@@ -159,7 +159,8 @@ def use_recorded_publisher(reader: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def install() -> None:
-    if "lane_worker" in sys.argv and (HOLDS / "crash-worker").exists():
+    running_worker = "lane_worker" in sys.argv and "--host-operations" not in sys.argv
+    if running_worker and (HOLDS / "crash-worker").exists():
         raise SystemExit(71)
     git_host.reader = use_recorded_publisher(git_host.reader)
     HostLogins.read_logins = refuse_login_read(HostLogins.read_logins)  # pyright: ignore[reportAttributeAccessIssue]
@@ -188,7 +189,7 @@ def install() -> None:
 
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")
-    if "lane_worker" in sys.argv:
+    if running_worker:
         container = import_module("docker.models.containers").Container
         container.remove = lifecycle.around("container.remove", container.remove)
         logins = import_module("launchplane.host_logins").HostLogins
@@ -200,6 +201,7 @@ def install() -> None:
                 host,
                 "host",
                 "create start_instance start_background_service await_background_service retire_instance "
+                "stop_part stop_database "
                 "create_data_set_network create_data_set_volume create_database delete_data_set "
                 "remove_unheld_logins run_in run_once start_database retire_container read read_for_move read_once",
             ),

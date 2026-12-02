@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import time
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -37,8 +38,10 @@ class Refused(Exception):
     pass
 
 
-def run(*args: str, image: str = "", timeout: int = 120, given: str | None = None) -> str:
+def run(*args: str, image: str = "", slot: str = "", timeout: int = 120, given: str | None = None) -> str:
     env = os.environ | ({"LAUNCHPLANE_ODOO_IMAGE": image} if image else {})
+    if slot:
+        env["LAUNCHPLANE_CONTROL_SLOT"] = slot
     result = subprocess.run(  # noqa: S603
         args,
         cwd=HERE,
@@ -56,12 +59,12 @@ def run(*args: str, image: str = "", timeout: int = 120, given: str | None = Non
     return result.stdout.strip()
 
 
-def docker(*args: str, image: str = "") -> str:
+def docker(*args: str, image: str = "", slot: str = "") -> str:
     if args[:1] == ("compose",):
         files = [HERE / name for name in ("compose.yaml", "compose.override.yaml", "compose.bed-tests.yaml", "self/compose.yaml")]
         config = [value for path in files if path.is_file() for value in ("-f", str(path))]
         args = ("compose", *config, *args[1:])
-    return run("docker", "--host", "unix:///var/run/docker.sock", *args, image=image)
+    return run("docker", "--host", "unix:///var/run/docker.sock", *args, image=image, slot=slot)
 
 
 def containers(role: str, *, running: bool = False) -> list[str]:
@@ -84,6 +87,35 @@ def worker_restart_policy(build: str) -> str:
     return "on-failure" if window == "enabled" else "on-failure:10"
 
 
+def worker_shut_down_before_boot(slot: str, finished: str) -> bool:
+    property_value = run(
+        "busctl",
+        "get-property",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "UserspaceTimestamp",
+    )
+    boot = int(property_value.removeprefix("t ")) / 1_000_000
+    if datetime.fromisoformat(finished).timestamp() >= boot:
+        return False
+    check = """
+from odoo.tools import config
+config.parse_config(["-c", "/etc/odoo.conf"], setup_logging=False)
+from odoo.addons.launchplane.executor import crash_file, read_window
+path = crash_file()
+window = read_window(path)
+print("clean" if path.is_file() and not (window.running or window.stopped) else "stopped")
+"""
+    return docker("exec", "-w", "/odoo", web_name(slot), "/venv/bin/python", "-c", check) == "clean"
+
+
+def worker_should_stay_stopped(slot: str, exit_code: str, retries: str, limit: str, finished: str) -> bool:
+    if 0 < int(limit) <= int(retries):
+        return True
+    return exit_code == "0" and not worker_shut_down_before_boot(slot, finished)
+
+
 def ensure_slot(role: str, slot: str, build: str) -> str:
     name = web_name(slot) if role == "web" else f"lp-worker-{UUID(slot).hex}"
     policy = worker_restart_policy(build) if role == "worker" else "unless-stopped"
@@ -92,12 +124,16 @@ def ensure_slot(role: str, slot: str, build: str) -> str:
             "inspect",
             "-f",
             "{{.Image}}|{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|"
-            "{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}",
+            "{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.State.FinishedAt}}",
             name,
         )
-        actual, state, exit_code, retries, restart, limit = details.split("|")
-        old_limit = 0 < int(limit) <= int(retries)
-        if role == "worker" and state == "exited" and restart == "on-failure" and (exit_code == "0" or old_limit):
+        actual, state, exit_code, retries, restart, limit, finished = details.split("|")
+        if (
+            role == "worker"
+            and state == "exited"
+            and restart == "on-failure"
+            and worker_should_stay_stopped(slot, exit_code, retries, limit, finished)
+        ):
             raise HostError(f"{name} stopped. Read the request queue and its worker log before starting it.")
         if actual != build:
             raise HostError(f"The {name} container does not match the checked image.")
@@ -184,6 +220,7 @@ def align_worker() -> None:
     ensure_slot("web", slot, build)
     if loaded_build(web) != build:
         return
+    ensure_reader(build, slot)
     target = f"lp-worker-{UUID(slot).hex}"
     previous = workers_to_stop(target)
     if previous or target not in containers("worker", running=True):
@@ -204,6 +241,16 @@ def align_worker() -> None:
     for old in set(containers("web", running=True)) - {web}:
         if old in old_webs or retired_in_odoo(old):
             docker("stop", "-t", "3", old)
+
+
+def ensure_reader(build: str, slot: str) -> None:
+    reader = docker("compose", "ps", "-q", "reader")
+    if reader:
+        seen = docker("inspect", "-f", "{{.Image}} {{.State.Health.Status}} {{json .Config.Env}}", reader)
+        selected, health, settings = seen.split(" ", 2)
+        if selected == build and health == "healthy" and f"LAUNCHPLANE_CONTROL_SLOT={slot}" in json.loads(settings):
+            return
+    docker("compose", "up", "--no-build", "--pull", "never", "--no-deps", "-d", "--wait", "reader", image=build, slot=slot)
 
 
 def retired_in_odoo(name: str) -> bool:

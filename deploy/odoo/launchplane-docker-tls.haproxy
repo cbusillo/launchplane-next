@@ -3,8 +3,6 @@ global
     group docker
     ssl-load-extra-files key
     tune.ssl.cachesize 0
-    hard-stop-after 5s
-    lua-load /etc/launchplane-docker-tls/web.lua
 
 defaults
     mode http
@@ -16,14 +14,8 @@ listen docker-api
     bind "${LAUNCHPLANE_TLS_ADDRESS}:2396" ssl crt /etc/launchplane-docker-tls/server/current/cert.pem ca-file /etc/launchplane-docker-tls/ca.pem verify required ssl-min-ver TLSv1.2 no-tls-tickets
     acl web ssl_c_s_dn(OU) -m str web
     acl reading method GET HEAD
-    acl posting method POST
-    acl web_read path_reg ^(/v[0-9]+\.[0-9]+)?/(_ping|version|info|containers/json|volumes|networks|containers/[A-Za-z0-9_.-]+/(json|logs)|images/.+/json|exec/[a-f0-9]+/json|containers/launchplane-proxy/archive)$
-    acl web_exec path_reg ^(/v[0-9]+\.[0-9]+)?/(containers/(launchplane-proxy|launchplane-storage-reader|[a-z0-9-]+-database-[a-z0-9-]+)/exec|exec/[a-f0-9]+/start)$
-    acl exec_create path_end /exec
+    acl web_read path_reg ^(/v[0-9]+\.[0-9]+)?/(_ping|version)$
     http-request allow unless web
     http-request allow if reading web_read
-    http-request wait-for-body time 5s if posting web_exec exec_create
-    http-request deny if posting web_exec exec_create !{ lua.launchplane_web_exec -m bool }
-    http-request allow if posting web_exec
     http-request deny
     server docker /run/docker.sock

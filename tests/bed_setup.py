@@ -28,6 +28,8 @@ FIXTURE_SETTINGS = (
     "LAUNCHPLANE_COLD_WORKER",
     "LAUNCHPLANE_TEST_ENGINE",
     "LAUNCHPLANE_SIZE_WATCH",
+    "LAUNCHPLANE_ENROLLED_ATTACH_PROOF",
+    "LAUNCHPLANE_SCRATCH_REBOOT_SHELL",
 )
 
 
@@ -94,16 +96,36 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     slug = shlex.quote(name)
     verify = f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {slug}"
     root = f"{DEPLOY}/tls/hosts/{slug}"
-    ready = on_bed(control, f"if test -e {root}/approved; then echo approved; elif test -L {root}/current; then echo prepared; fi")
-    if not ready:
+    ready = on_bed(control, f"if test -e {root}/approved; then echo approved; fi")
+    if ready != "approved":
         if len(control) != 1 or len(scratch) != 1:
             raise ValueError("Use the assigned single-command test-bed helpers to prepare an attachment.")
         subprocess.run([ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"], check=True)  # noqa: S603
-    if ready != "approved":
         on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
         on_bed(control, "systemctl start launchplane-host-renewal.service")
     on_bed(control, verify)
+    retire_native_docker_tls(scratch)
+    on_bed(control, verify)
     return on_bed(control, f"cat {root}/address")
+
+
+def retire_native_docker_tls(scratch: list[str]) -> None:
+    on_bed(
+        scratch,
+        """
+set -eu
+override=/etc/systemd/system/docker.service.d/launchplane-tls.conf
+[ -f "$override" ] || exit 0
+if [ -n "$(docker ps -q)" ] && [ "$(docker info --format '{{.LiveRestoreEnabled}}')" != true ]; then
+    echo 'Docker live restore is off. The old test-bed listener was kept.' >&2
+    exit 1
+fi
+rm "$override"
+systemctl daemon-reload
+systemctl restart docker.service
+docker info >/dev/null
+""",
+    )
 
 
 def deployed_settings(
@@ -151,6 +173,13 @@ def deployed_settings(
             "LAUNCHPLANE_STORAGE_DATASET": storage,
             "LAUNCHPLANE_TEST_DOCKER_PORT": str(urlsplit(docker_address).port),
             "LAUNCHPLANE_TEST_WEBSITE": env.get("LAUNCHPLANE_TEST_WEBSITE") or "people-watch-site",
+            "LAUNCHPLANE_ATTACHED_HOST": env.get("LAUNCHPLANE_ATTACHED_HOST", paired),
+            "LAUNCHPLANE_ATTACHED_SCRATCH_SHELL": env.get("LAUNCHPLANE_ATTACHED_SCRATCH_SHELL", shlex.join(scratch)),
+            "LAUNCHPLANE_ATTACHED_SCRATCH_ADDRESS": env.get(
+                "LAUNCHPLANE_ATTACHED_SCRATCH_ADDRESS", env["LAUNCHPLANE_SCRATCH_ADDRESS"]
+            ),
+            "LAUNCHPLANE_HOST_REBOOT_PROOF": env.get("LAUNCHPLANE_HOST_REBOOT_PROOF", "0"),
+            "LAUNCHPLANE_DOCKER_RESTART_PROOF": env.get("LAUNCHPLANE_DOCKER_RESTART_PROOF", "1"),
         }
     )
 

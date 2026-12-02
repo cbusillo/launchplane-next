@@ -76,6 +76,8 @@ Anything asked of the host has one of four answers: what is there, nothing there
 
 Refresh the Odoo list to read the host again. The Lanes view shows the latest move result beside the verified serving build. The request API shows individual attempts and host actions.
 
+Each web worker checks history against short-lived redaction fingerprints scoped to the viewer and host. A slow refresh keeps the last verified version of the history available in that worker. The worker withholds unverified free-form details and keeps the request's identity and queue information.
+
 ## Known and not fixed
 
 - **The inventory reads containers and routes at two moments**, so during a switch it can show the retired instance and no instance receiving visitors for one read.
@@ -91,13 +93,15 @@ Refresh the Odoo list to read the host again. The Lanes view shows the latest mo
 
 ## How Launchplane reaches the host
 
-The application uses the Docker SDK over mutual TLS with recorded attachments. `LAUNCHPLANE_DEFAULT_HOST` names the attachment for lanes without a host assignment. Compose mounts the web credential and shared certificate information in `tls/`. Only the executor mounts its private key.
+The application uses the Docker SDK over mutual TLS with recorded attachments. `LAUNCHPLANE_DEFAULT_HOST` names the attachment for lanes without a host assignment. The web credential can check the listener's identity and availability. A private control host reader supplies the web process with inventory and redaction fingerprints over a Unix socket. The reader checks the caller's recorded request and Launchplane authentication before carrying a cancellation or give-up to the gate. The executor and control host reader keep the Docker executor key in their own mounts.
 
 `./scripts/deploy-control` provisions passwords for a fresh control bed. The test setup command prepares and verifies its paired attachment. The deploy command keeps the installed `.env` settings, private credentials and control data. Existing installs use the [offline upgrade](../README.md#upgrade-the-installed-control-site).
 
 ### Attached hosts on throwaway beds
 
 Use `./scripts/prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS CLIENT_DAYS [SERVER_DAYS]` to prepare an assigned scratch host. The helper sets up HAProxy on port 2396 to authenticate the attachment and forward Docker API calls to the local socket. The control administrator runs `./upgrade-offline --guard python3 host_access.py attach NAME` from the installed control directory. That command records the attachment in Odoo and authorizes activation on the control host. The timer verifies both roles before making access available. Assign the host to a product before its first lane request. Existing lanes keep their recorded host.
+
+On scratch, run `python3 /opt/launchplane-host-access.py revoke-issuer ISSUER.pem` to revoke an issuer from the listener. This command takes the same lock as automatic renewal. It records the revocation before reloading TLS, so later proposals leave the issuer revoked. For a withdrawn attachment, the control timer hides its local keys and asks scratch to retire its issuers. An unreachable scratch leaves the withdrawal pending and the host card Stuck.
 
 The Hosts card reads Docker and shows the earlier expiry of the client certificate and the server certificate presented by the Docker API endpoint. It reports the check time, visible products and any part that failed or could not be read. Unregistered products are visible to operators. An administrator also sees renewal failures and when to act. Request history remains available if a product host is unreachable. When some hosts answer, `/running` includes their inventory and reports the other failures in `host_errors`.
 

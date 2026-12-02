@@ -157,12 +157,13 @@ def launchplane_answers() -> bool:
         return False
 
 
-def odoo_pid(service: Literal["odoo", "worker"]) -> int:
-    name = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER" if service == "odoo" else "LAUNCHPLANE_WORKER_CONTAINER")
+def odoo_pid(service: Literal["odoo", "worker", "reader"]) -> int:
+    names = {"odoo": "LAUNCHPLANE_CONTROL_CONTAINER", "worker": "LAUNCHPLANE_WORKER_CONTAINER"}
+    name = os.getenv(names[service]) if service in names else None
     if name:
         return int(on_control(f'docker inspect --format "{{{{.State.Pid}}}}" {shlex.quote(name)}').strip())
     candidates = f"{odoo_compose()} ps -aq {service}"
-    if service == "worker" and (web := os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")):
+    if service in ("worker", "reader") and (web := os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")):
         project = shlex.quote('{{index .Config.Labels "com.docker.compose.project"}}')
         candidates = (
             f"project=$(docker inspect --format {project} {shlex.quote(web)}) && "
@@ -286,6 +287,14 @@ def read_running() -> dict[str, Any]:
     status, body = ask("/running")
     if status == 503 and "The inventory deadline expired" in body.get("error", ""):
         status, body = ask("/running")
+    if status == 503 and body.get("error") == "Launchplane cannot check which products you can see.":
+
+        def control_readable() -> bool:
+            nonlocal status, body
+            status, body = ask("/running")
+            return status != 503 or body.get("error") != "Launchplane cannot check which products you can see."
+
+        wait_for(control_readable, seconds=15)
     assert status == 200, body
     return body
 

@@ -15,7 +15,8 @@ COPY --from=shared /environment_banner /opt/extra_addons/environment_banner
 COPY --from=shared /test_support /opt/extra_addons/test_support
 ENV PYTHONPATH=/opt/project/src:/opt/extra_addons
 ARG LAUNCHPLANE_REVISION=development
-RUN printf '%s\n' "$LAUNCHPLANE_REVISION" > /opt/project/revision
+RUN printf '%s\n' "$LAUNCHPLANE_REVISION" > /opt/project/revision \
+    && install -d -m 0700 -o ubuntu -g ubuntu /run/launchplane-operations
 LABEL org.opencontainers.image.revision=$LAUNCHPLANE_REVISION
 LABEL launchplane.executor.crash-window=enabled
 USER ubuntu

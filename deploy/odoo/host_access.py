@@ -4,7 +4,6 @@ import ipaddress
 import json
 import os
 import re
-import socket
 import ssl
 import subprocess
 import sys
@@ -31,6 +30,7 @@ DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 CHECK_SECONDS = 8
 APPLY_SECONDS = 35
 HANDOFF_SECONDS = 120
+SERVER_RETRY = timedelta(minutes=30)
 CLIENT_DAYS = 30
 SERVER_DAYS = 30
 ISSUER_EXTRA_DAYS = 1
@@ -474,6 +474,9 @@ def renew_server(address: str, root: Path) -> None:
         if path.read_bytes() != issuer:
             atomic(path, issuer)
         return
+    retry = scratch_file(address, using, "server.retry")
+    if retry and current_time() < datetime.fromisoformat(retry.decode()):
+        raise RenewalFailed("Scratch restored its previous server certificate. Its next attempt is delayed.")
     if not scratch_file(address, using, "server.request"):
         stage_server(address, using, "server.request", uuid4().hex)
 
@@ -525,14 +528,24 @@ def renew_host(name: str, address: str) -> None:
         if (root / "address").read_text().strip() != address:
             raise RenewalFailed("The private host address differs from the attached host.")
         if not activate_attachment(address, root):
-            renew_server(address, root)
-            renew_client(address, root)
+            renew_certificates(address, root)
     except (OSError, RenewalFailed, ValueError) as failure:
         reason = str(failure) if isinstance(failure, RenewalFailed) else "The host's private renewal files could not be read."
         prior: dict[str, str] = json.loads(status.read_text()) if status.is_file() else {}
         result |= {"error": reason, "due": prior.get("due") or (current_time() + ACTION_WINDOW).isoformat()}
         sys.stderr.write(f"{name}: {reason}\n")
     atomic(status, json.dumps(result).encode())
+
+
+def renew_certificates(address: str, root: Path) -> None:
+    failures: list[str] = []
+    for renew in (renew_server, renew_client):
+        try:
+            renew(address, root)
+        except RenewalFailed as error:
+            failures.append(str(error))
+    if failures:
+        raise RenewalFailed(" ".join(failures))
 
 
 def run_renewal() -> None:
@@ -583,34 +596,76 @@ def reload_listener() -> None:
 
 
 def apply_trust() -> None:
+    with (API_TLS / "trust.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        apply_trust_locked()
+
+
+def apply_trust_locked() -> None:
+    if (TRUST_INBOX / "attachment.revoke").exists():
+        revoke_attachment()
+        return
     owned = API_TLS / "owned.pem"
     pending = API_TLS / "trust.pending"
-    if pending.exists():
-        before, after, request = [value.encode() for value in json.loads(pending.read_text())]
-        if owned.exists() and owned.read_bytes() == request:
-            pending.unlink()
-            sync_directory(pending.parent)
-            return
-    else:
-        request = (TRUST_INBOX / "managed.pem").read_bytes()
-        requested = validate_bundle(request)
-        previous = owned.read_bytes() if owned.exists() else b""
-        former = issuers(previous)
-        if requested.keys() == former.keys():
-            return
-        before = TRUST_BUNDLE.read_bytes() if TRUST_BUNDLE.is_file() else b""
-        if former and not requested.keys() & former.keys() & issuers(before).keys():
-            raise RenewalFailed("The trust proposal would remove every currently trusted Launchplane issuer.")
-        after = merge_trust(before, previous, request)
-        validate_bundle(after)
-        atomic(pending, json.dumps([value.decode() for value in (before, after, request)]).encode())
     current = TRUST_BUNDLE.read_bytes() if TRUST_BUNDLE.is_file() else b""
-    if before != after and current == before:
+    allowed = without_revoked(current)
+    if allowed != current or pending.exists():
+        publish_trust(current, allowed)
+        current = TRUST_BUNDLE.read_bytes()
+    request = (TRUST_INBOX / "managed.pem").read_bytes()
+    requested = validate_bundle(request)
+    previous = owned.read_bytes() if owned.exists() else b""
+    former = issuers(previous)
+    if requested.keys() == former.keys():
+        return
+    if former and not requested.keys() & former.keys() & issuers(current).keys():
+        raise RenewalFailed("The trust proposal would remove every currently trusted Launchplane issuer.")
+    after = without_revoked(merge_trust(current, previous, request))
+    validate_bundle(after)
+    publish_trust(current, after)
+    atomic(owned, request)
+
+
+def without_revoked(bundle: bytes) -> bytes:
+    revoked = API_TLS / "revoked.pem"
+    return merge_trust(bundle, revoked.read_bytes(), b"") if revoked.exists() else bundle
+
+
+def publish_trust(current: bytes, after: bytes) -> None:
+    if not issuers(after):
+        after = (SERVER_TLS / "current" / "issuer.pem").read_bytes()
+    pending = API_TLS / "trust.pending"
+    atomic(pending, b"reload\n")
+    if after != current:
         atomic(TRUST_BUNDLE, after)
     reload_listener()
-    atomic(owned, request)
     pending.unlink()
     sync_directory(pending.parent)
+
+
+def revoke_issuers(certificates: bytes) -> None:
+    with (API_TLS / "trust.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        revoke_issuers_locked(certificates)
+
+
+def revoke_issuers_locked(certificates: bytes) -> None:
+    requested = validate_bundle(certificates)
+    revoked = API_TLS / "revoked.pem"
+    former = issuers(revoked.read_bytes()) if revoked.exists() else {}
+    atomic(revoked, b"".join((former | requested).values()))
+    current = TRUST_BUNDLE.read_bytes()
+    publish_trust(current, without_revoked(current))
+
+
+def revoke_attachment() -> None:
+    proof = API_TLS / "attachment-revoked"
+    proposal = (TRUST_INBOX / "attachment.revoke").read_bytes()
+    if proof.is_file() and proof.read_bytes() == proposal:
+        return
+    owned = (API_TLS / "owned.pem").read_bytes()
+    revoke_issuers_locked(owned + proposal)
+    atomic(proof, proposal)
 
 
 def server_generation(token: str, days: int) -> Path:
@@ -654,11 +709,12 @@ def host_identity(address: str) -> dict[str, str]:
     )
     if not any(item.get("local") == host for interface in interfaces for item in interface["addr_info"]):
         raise RenewalFailed("The prepared Docker address does not belong to this host.")
-    return {"address": host, "machine": Path("/etc/machine-id").read_text().strip(), "hostname": socket.gethostname()}
+    return {"address": host, "machine": Path("/etc/machine-id").read_text().strip()}
 
 
 def check_server_identity() -> None:
     expected = json.loads((SERVER_TLS / "identity.json").read_text())
+    expected.pop("hostname", None)
     if expected != host_identity(expected["address"]):
         raise RenewalFailed("This machine does not own the prepared Docker trust. Prepare it with a fresh issuer.")
 
@@ -681,7 +737,7 @@ def reserve_server(name: str, control: str, identity: dict[str, str]) -> None:
     reservation = SERVER_TLS / "reservation"
     expected = f"{control} {name}\n".encode()
     if reservation.exists():
-        if reservation.read_bytes() != expected or (TRUST_INBOX / "managed.pem").exists() or TRUST_BUNDLE.exists():
+        if reservation.read_bytes() != expected or (TRUST_INBOX / "attached").exists():
             raise RenewalFailed("This scratch host already has a prepared attachment. Its trust was kept.")
         check_server_identity()
         return
@@ -713,6 +769,9 @@ def apply_server() -> None:
         return
     request = TRUST_INBOX / "server.request"
     if not request.exists():
+        return
+    retry = TRUST_INBOX / "server.retry"
+    if retry.is_file() and current_time() < datetime.fromisoformat(retry.read_text()):
         return
     token, *specified = request.read_text().split()
     if not GENERATION.fullmatch(token):
@@ -763,6 +822,7 @@ def finish_server_turn(turn: ServerTurn) -> None:
 def restore_server(turn: ServerTurn) -> None:
     generation_link(SERVER_TLS, turn.previous)
     reload_listener()
+    atomic(TRUST_INBOX / "server.retry", (current_time() + SERVER_RETRY).isoformat().encode())
     clear_server_turn(turn.candidate)
 
 
@@ -780,9 +840,11 @@ def clear_server_turn(discard: Path) -> None:
 def activate_attachment(address: str, root: Path) -> bool:
     approval = root / "approved"
     if not approval.is_file() or approval.read_text() != attachment_proof(root, address):
+        end_attachment_access(address, root)
         raise RenewalFailed("A control administrator must approve this prepared host from the control host.")
     generations = root / "generations"
-    if generations.stat().st_mode & 0o005:
+    proved = root / "activation-proved"
+    if proved.is_file() and proved.read_text() == attachment_proof(root, address):
         return False
     active = (root / "current").resolve(strict=True)
     if not accepts(address, active):
@@ -793,17 +855,41 @@ def activate_attachment(address: str, root: Path) -> bool:
             prove_server(address, root, active, ready)
         else:
             prove_roles(address, root, active)
+        stage_server(address, active, "attached", root.name)
     except RenewalFailed:
         generations.chmod(0o700)
         raise
+    atomic(proved, attachment_proof(root, address).encode())
     return True
+
+
+def end_attachment_access(address: str, root: Path) -> None:
+    active = (root / "current").resolve(strict=True)
+    generations = active.parent
+    ending = root / "ending-access"
+    if (root / "access-ended").is_file() or not (
+        ending.is_file() or (root / "activation-proved").is_file() or generations.stat().st_mode & 0o005
+    ):
+        return
+    atomic(ending, b"\n")
+    generations.chmod(0o700)
+    issuers_to_retire = b"".join(path.read_bytes() for path in sorted(generations.glob("*/issuer.pem")))
+    if not proves_retired(address, active):
+        stage_file(address, active, "attachment.revoke", issuers_to_retire)
+        wait_until("Scratch has not refused the withdrawn attachment.", lambda: proves_retired(address, active))
+    atomic(root / "access-ended", b"\n")
+    ending.unlink(missing_ok=True)
+
+
+def check_preparation(name: str, address: str) -> None:
+    if any(attached_name == name or attached_address == address for attached_name, attached_address in attached()):
+        raise RenewalFailed("This host is already attached. Its trust is maintained by the renewal timer.")
 
 
 def prepare(name: str, address: str, storage: str, days: int) -> None:
     if not HOST_NAME.fullmatch(name) or not 1 <= days <= CLIENT_DAYS:
         raise RenewalFailed("Choose a valid prepared host name and certificate lifetime.")
-    if any(attached_name == name or attached_address == address for attached_name, attached_address in attached()):
-        raise RenewalFailed("This host is already attached. Its trust is maintained by the renewal timer.")
+    check_preparation(name, address)
     tls = CONTROL / "tls"
     hosts = tls / "hosts"
     hosts.mkdir(mode=0o755, exist_ok=True)
@@ -877,18 +963,30 @@ def verify_attachment(name: str) -> None:
     prove_roles(address, root, root / "current")
 
 
-def main() -> None:
-    if sys.argv[1:] == ["apply"]:
-        check_server_identity()
+def apply_scratch() -> None:
+    check_server_identity()
+    try:
         apply_trust()
+    finally:
         apply_server()
+
+
+def main() -> None:
+    scratch_actions = {"apply": apply_scratch, "check-server": check_server_identity}
+    if len(sys.argv) == 2 and (scratch_action := scratch_actions.get(sys.argv[1])):
+        scratch_action()
         return
     if len(sys.argv) == 6 and sys.argv[1] == "prepare-server":
         name, days, address, control = sys.argv[2:]
         initialize_server(name, int(days), address, control)
         return
-    if sys.argv[1:] == ["check-server"]:
+    if len(sys.argv) == 4 and sys.argv[1] == "check-prepare":
+        os.chdir(CONTROL)
+        check_preparation(*sys.argv[2:])
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "revoke-issuer":
         check_server_identity()
+        revoke_issuers(Path(sys.argv[2]).read_bytes())
         return
     if len(sys.argv) == 3 and sys.argv[1] == "attach":
         os.chdir(CONTROL)

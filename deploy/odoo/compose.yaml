@@ -46,6 +46,7 @@ services:
       - *config
       - *files
       - *socket
+      - operations:/run/launchplane-operations:ro
       - ./private/reader:/run/launchplane/reader:ro
     build:
       context: ../..
@@ -73,10 +74,31 @@ services:
       - path: ./private/registry.env
         required: false
     command: ["odoo", "lane_worker", "-c", "/etc/odoo.conf"]
+  reader:
+    <<: *odoo
+    environment:
+      <<: *odoo-environment
+      LAUNCHPLANE_EXECUTOR_CREDENTIALS: "1"
+      LAUNCHPLANE_HOST_OPERATIONS: "1"
+      LAUNCHPLANE_CONTROL_SLOT: ${LAUNCHPLANE_CONTROL_SLOT:-}
+    volumes:
+      - *tls
+      - *config
+      - *files
+      - *socket
+      - ./executor-tls:/run/launchplane/executor-tls:ro
+      - operations:/run/launchplane-operations
+    command: ["odoo", "lane_worker", "--host-operations", "-c", "/etc/odoo.conf"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--unix-socket", "/run/launchplane-operations/reader.sock", "http://localhost/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 volumes:
   database:
   files:
   socket:
+  operations:
 secrets:
   postgres_password:
     file: ./private/postgres-password

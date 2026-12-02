@@ -33,6 +33,9 @@ class LaneWorker(Command):
 
     @staticmethod
     def run(args: list[str]) -> None:
+        host_operations = "--host-operations" in args
+        if host_operations:
+            args = [option for option in args if option != "--host-operations"]
         config.parse_config(args, setup_logging=True)
         if TYPE_CHECKING:
             from ..executor import restart_window
@@ -41,6 +44,15 @@ class LaneWorker(Command):
 
         # noinspection PyUnnecessaryCast
         [database] = cast(list[str], config["db_name"])
+        if host_operations:
+            if TYPE_CHECKING:
+                from ..operations import serve_operations
+            else:
+                from odoo.addons.launchplane.operations import serve_operations
+
+            load_server_wide_modules()
+            serve_operations(Registry(database))  # pyright: ignore[reportUnknownArgumentType]
+            return
         with restart_window(lambda: requests_left_working(database)) as window:
             if window.stopped:
                 number = window.request()

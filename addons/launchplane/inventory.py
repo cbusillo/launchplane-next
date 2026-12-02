@@ -11,6 +11,8 @@ from cryptography import x509
 from docker.errors import DockerException
 from odoo import api
 from odoo.http import request
+from psycopg2 import OperationalError
+from pydantic import BaseModel, ValidationError
 
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
@@ -19,11 +21,12 @@ from launchplane.instance import InstanceState, OnHost, Reading
 from launchplane.judge import Condition, Standing
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
-from launchplane.running import running_answer
-from launchplane.secret_boundary import cleaned, cleaned_body
+from launchplane.running import RunningAnswer, running_answer
+from launchplane.secret_boundary import JsonValue, cleaned, cleaned_body
 
 from .boundary import process_secrets
-from .hosts import Host, HostRecord, attached_hosts, host_connection
+from .hosts import Host, HostRecord, attached_hosts, default_host_record, host_connection
+from .operations import OperationsUnavailable, call_operation, is_reader
 from .people import can_read_host, visible_products
 from .provenance import resolve
 from .requests import MoveRequest, records
@@ -35,6 +38,9 @@ class InventoryUnavailable(Exception):
     pass
 
 
+INVENTORY_ATTEMPTS = 3
+
+
 @dataclass(frozen=True)
 class Snapshot:
     body: bytes
@@ -42,6 +48,27 @@ class Snapshot:
     lanes: dict[tuple[str, str], int | None]
     serving_builds: dict[tuple[str, str], str]
     data_sets: dict[tuple[str, str | None, str], int | None]
+
+
+class InventoryAnswer(BaseModel):
+    body: str
+    owners: list[tuple[tuple[str, str, str], int]]
+    lanes: list[tuple[tuple[str, str], int | None]]
+    builds: list[tuple[tuple[str, str], str]]
+    data_sets: list[tuple[tuple[str, str | None, str], int | None]]
+
+    def snapshot(self) -> Snapshot:
+        return Snapshot(self.body.encode(), dict(self.owners), dict(self.lanes), dict(self.builds), dict(self.data_sets))
+
+    @classmethod
+    def from_snapshot(cls, snapshot: Snapshot) -> InventoryAnswer:
+        return cls(
+            body=snapshot.body.decode(),
+            owners=list(snapshot.owners.items()),
+            lanes=list(snapshot.lanes.items()),
+            builds=list(snapshot.serving_builds.items()),
+            data_sets=list(snapshot.data_sets.items()),
+        )
 
 
 @dataclass(frozen=True)
@@ -131,6 +158,14 @@ def renewal_problem(target: Host, now: datetime) -> str:
         if failure := status.get("error"):
             due = relative_time(datetime.fromisoformat(status["due"]), now)
             return f"{failure} Control administrator acts next. Action due {due}."
+        server_confirmed = len(x509.load_pem_x509_certificates((root / "server-ca.pem").read_bytes())) == 1
+        if (
+            not (root / "approved").is_file()
+            or not (root / "activation-proved").is_file()
+            or (root / "pending").is_file()
+            or not server_confirmed
+        ):
+            return "Both control roles have yet to prove the host credential. Control administrator acts next."
         service = json.loads((root.parent.parent / "renewal-service.json").read_text())
         if failure := service.get("error"):
             return f"{failure} Control administrator acts next."
@@ -183,7 +218,24 @@ def read_snapshot(env: api.Environment) -> Snapshot:
 def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
     answers: list[Snapshot] = []
     failures: dict[str, str] = {}
-    rows = attached_hosts(env, products)
+    rows = inventory_hosts(env, products)
+    if products is not None and not rows:
+        empty = (
+            RunningAnswer(
+                read_at=datetime.now(UTC),
+                instances=[],
+                background_services=[],
+                data_sets=[],
+                networks=[],
+                web_addresses=[],
+                lanes=[],
+                requests=[],
+                cancels=[],
+            )
+            .model_dump_json()
+            .encode()
+        )
+        return Snapshot(empty, {}, {}, {}, {})
     for row in rows:
         try:
             answers.append(read_from_host(env, products, host_connection(row)))
@@ -214,6 +266,24 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
     )
 
 
+def inventory_hosts(env: api.Environment, products: set[int] | None) -> list[HostRecord]:
+    hosts = attached_hosts(env, products)
+    if products:
+        legacy = records(env, MoveRequest).search_count(
+            [
+                ("product_id", "in", sorted(products)),
+                ("host_id", "=", False),
+                "|",
+                ("lane_id", "=", False),
+                ("lane_id.host_id", "=", False),
+            ],
+            limit=1,
+        )
+        if legacy and (default := default_host_record(env)) and default not in hosts:
+            hosts.append(default)
+    return hosts
+
+
 def visible_generations(store: RequestStore, parts: OnHost, products: set[int]) -> set[str]:
     with store.transaction() as reader:
         rows = records(reader, MoveRequest).search(
@@ -223,12 +293,49 @@ def visible_generations(store: RequestStore, parts: OnHost, products: set[int]) 
 
 
 def read_from_host(env: api.Environment, products: set[int] | None, target: Host) -> Snapshot:
+    if is_reader():
+        return read_inventory(env, products, target)
+    try:
+        answer = call_operation(env, "inventory", {"host": target.id}, seconds=INVENTORY_SECONDS + 1)
+        if answer.status != 200:
+            problem = answer.body.get("error") if isinstance(answer.body, dict) else None
+            raise InventoryUnavailable(problem if isinstance(problem, str) else "Launchplane could not read the assigned host.")
+        return InventoryAnswer.model_validate(answer.body).snapshot()
+    except (OperationsUnavailable, ValidationError) as error:
+        raise InventoryUnavailable("The control host reader could not check the assigned host.") from error
+
+
+def read_for_actor(env: api.Environment, host_id: JsonValue) -> JsonValue:
+    env["launchplane.product"].check_access("read")
+    products = visible_products(env)
+    rows = inventory_hosts(env, products)
+    for row in rows:
+        if row.id == host_id:
+            snapshot = read_inventory(env, products, host_connection(row))
+            return InventoryAnswer.from_snapshot(snapshot).model_dump(mode="json")
+    raise InventoryUnavailable("The requested host is unavailable.")
+
+
+def read_inventory(env: api.Environment, products: set[int] | None, target: Host) -> Snapshot:
+    for attempt in range(INVENTORY_ATTEMPTS):
+        try:
+            return inventory_once(env, products, target)
+        except InventoryUnavailable as error:
+            origin = error.__cause__
+            if not isinstance(origin, RecordError) or not isinstance(origin.__cause__, OperationalError):
+                raise
+            if attempt == INVENTORY_ATTEMPTS - 1:
+                raise
+    raise InventoryUnavailable("Launchplane could not read the assigned host.")
+
+
+def inventory_once(env: api.Environment, products: set[int] | None, target: Host) -> Snapshot:
     deadline = monotonic() + INVENTORY_SECONDS
     owners: Owners = {}
     settings: dict[tuple[str, str], LaneDescription] = {}
 
     try:
-        host = target.connect(process_secrets)
+        host = target.connect(process_secrets, reading=True)
     except (ContainerHostError, DockerException, OSError) as error:
         raise InventoryUnavailable(
             "Opening the scratch connection failed. Check the host address and client certificates."

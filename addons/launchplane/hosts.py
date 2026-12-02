@@ -47,9 +47,11 @@ class Host:
     def is_default(self) -> bool:
         return self.name == os.getenv("LAUNCHPLANE_DEFAULT_HOST")
 
-    def connect(self, secrets: HostSecrets) -> ContainerHost:
+    def connect(self, secrets: HostSecrets, *, reading: bool = False) -> ContainerHost:
         try:
             role = "executor" if os.getenv("LAUNCHPLANE_EXECUTOR_CREDENTIALS") else "web"
+            if role == "executor" and reading:
+                role = "inventory"
             return ContainerHost.connect(self.address, self.credentials, secrets=secrets, storage_root=self.storage_root, role=role)
         except (DockerException, OSError) as error:
             raise ContainerHostError(f"Opening Docker on {self.name} failed. Check its mounted credential.") from error
@@ -152,7 +154,7 @@ def default_host(env: api.Environment) -> Host | None:
 def attached_hosts(env: api.Environment, products: set[int] | None = None) -> list[HostRecord]:
     if products is None:
         return list(cast(HostRecord, env["launchplane.host"].sudo()).search([]))
-    return list(hosts_of_products(env, products) | default_host_record(env))
+    return list(hosts_of_products(env, products))
 
 
 def discover_hosts(registry: Registry, started: set[int | None], warned: set[int]) -> list[Host]:

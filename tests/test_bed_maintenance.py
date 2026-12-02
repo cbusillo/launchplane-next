@@ -231,10 +231,10 @@ def stopped(parts: list[dict[str, Any]]) -> bool:
     return bool(parts) and all(part["state"] == "stopped" for part in parts)
 
 
-BEGIN_POINTS: dict[str, Callable[[], bool]] = {
-    "the web address shows the back soon page": lambda: shows_back_soon(web_address_of(LANE)),
-    "the background service has stopped": lambda: stopped(lane_view().background_services),
-    "the web part has stopped": lambda: stopped(lane_view().instances),
+BEGIN_POINTS: dict[str, str] = {
+    "the web address shows the back soon page": "route",
+    "the background service has stopped": "background_services",
+    "the web part has stopped": "instances",
 }
 END_POINTS: dict[str, Callable[[], bool]] = {
     "the database runs again": lambda: not stopped(lane_view().data_sets[0]["databases"]),
@@ -244,10 +244,27 @@ END_POINTS: dict[str, Callable[[], bool]] = {
 
 
 @pytest.mark.usefixtures("ledger")
-@pytest.mark.parametrize("point", BEGIN_POINTS.values(), ids=BEGIN_POINTS.keys())
-def test_beginning_maintenance_killed_at_this_point_is_finished_by_asking_again(point: Callable[[], bool]) -> None:
+@pytest.mark.parametrize("part", BEGIN_POINTS.values(), ids=BEGIN_POINTS.keys())
+def test_beginning_maintenance_killed_at_this_point_is_finished_by_asking_again(ledger: LaneView, part: str) -> None:
     write_row("before the kill")
-    kill_once(begin, point)
+    address = web_address_of(LANE)
+    if part == "route":
+        hook, target = "after.proxy.edit", address
+    elif part == "background_services":
+        hook, target = "after.host.stop_part", ledger.background_services[0]["container"]
+    else:
+        hook, target = "before.host.stop_database", database_of(ledger.data_sets[0])
+    with launchplane_held():
+        hold(f"{hook}?only={target}")
+        status, request = ask(f"/lanes/{PRODUCT}/{LANE}/maintenance/begin", {})
+        assert status == 202, request
+        wait_until_stopped_at(hook)
+        if part == "route":
+            wait_for(lambda: shows_back_soon(address), seconds=30)
+        else:
+            stopped_part = target if part == "background_services" else ledger.instances[0]["container"]
+            assert on_scratch(f"docker inspect --format '{{{{.State.Running}}}}' {stopped_part}").strip() == "false"
+        kill_held_launchplane()
     status, body = begin()
     assert (status, body["outcome"]) == (200, "in maintenance"), body
     assert states(lane_view()) == {"stopped"}
