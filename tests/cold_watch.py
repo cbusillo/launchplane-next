@@ -3,18 +3,20 @@
 import json
 import os
 import re
+import runpy
 import shlex
 import subprocess
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import pytest
 
-from launchplane.storage import DATA, HELPER_IMAGE
+from launchplane.storage import DATA, HELPER_IMAGE, STORAGE_READER
 from tests import bed
 
 PROJECT = "launchplane-cold-watch"
@@ -23,6 +25,8 @@ ROOT = "/opt/launchplane-odoo/deploy/odoo"
 COMPOSE = f"cd {ROOT} && docker compose -p {PROJECT} -f compose.yaml -f cold-watch.yaml"
 WEB = f"{PROJECT}-odoo-1"
 PRIVATE = f"{ROOT}/cold-watch-private"
+COLD_HOST = "cold-scratch"
+COLD_TLS = "/run/launchplane-cold-tls"
 CREDENTIALS = ("reader/app-id", "reader/installation-id", "reader/private-key.pem", "registry.env")
 
 
@@ -37,6 +41,42 @@ def stage_credentials(primary: str) -> None:
             command += f"; chown {owner}:{group} {target}"
         with (Path("deploy/odoo/private") / name).open("rb") as source:
             subprocess.run([*bed.CONTROL_SHELL, command], stdin=source, check=True)  # noqa: S603
+
+
+def stage_isolated_tls(scratch: str, dataset: str, primary: str) -> None:
+    with TemporaryDirectory() as directory:
+        source = Path(directory)
+        tool = runpy.run_path("deploy/odoo/host_access.py")
+        tool["make_issuer"](source, "/CN=Launchplane isolated cold watch", 2)
+        copies = {role: source / role for role in ("server", "web", "executor")}
+        for role, folder in copies.items():
+            folder.mkdir()
+            usage = f"serverAuth\nsubjectAltName=DNS:{scratch}" if role == "server" else "clientAuth"
+            tool["sign_leaf"](folder, source, f"/CN={scratch if role == 'server' else role}", 1, usage)
+        host = f"{PRIVATE}/tls/hosts/{COLD_HOST}"
+        executor = f"{PRIVATE}/executor-tls/{COLD_HOST}"
+        bed.on_control(f"install -d -m 0755 {host}/generations/cold {executor}; ln -sfn generations/cold {host}/current")
+        bed.on_scratch(f"install -d -m 0700 {COLD_TLS}")
+        for role, shell, where, key, leaf in (
+            ("server", bed.SCRATCH_SHELL, COLD_TLS, "key.pem", "cert.pem"),
+            ("web", bed.CONTROL_SHELL, f"{host}/current", "key.pem", "cert.pem"),
+            ("executor", bed.CONTROL_SHELL, f"{host}/current", "executor-key.pem", "executor.pem"),
+        ):
+            for file, destination in (
+                (source / "issuer.pem", f"{where}/ca.pem"),
+                (copies[role] / "cert.pem", f"{where}/{leaf}"),
+                (copies[role] / "key.pem", f"{executor}/key.pem" if role == "executor" else f"{where}/{key}"),
+            ):
+                with file.open("rb") as stream:
+                    subprocess.run([*shell, f"umask 077; cat > {shlex.quote(destination)}"], stdin=stream, check=True)  # noqa: S603
+        owner = int(bed.on_control(f"docker exec {primary} id -u"))
+        bed.on_control(
+            f"chown -R {owner} {host}/generations/cold {executor}; "
+            f"ln -sf /run/launchplane/executor-tls/{COLD_HOST}/key.pem {host}/current/executor-key.pem"
+        )
+        bed.on_control(f"cat > {host}/address", given=f"tcp://{scratch}:2477")
+        bed.on_control(f"cat > {host}/storage", given=dataset)
+        bed.on_scratch(f"cat > {COLD_TLS}/zfs.py", given=Path("src/launchplane/zfs_clone.py").read_text())
 
 
 def odoo_shell(source: str) -> str:
@@ -57,15 +97,20 @@ def prepare_control(scratch: str, dataset: str) -> None:
     HOME: /volumes/data
     LAUNCHPLANE_STORAGE_DATASET: {json.dumps(dataset)}
     LAUNCHPLANE_CONTAINER_HOST: {json.dumps(f"tcp://{scratch}:2477")}
+    LAUNCHPLANE_DEFAULT_HOST: {COLD_HOST}
     LAUNCHPLANE_PUBLIC_ORIGIN: {json.dumps(urlunsplit(("http", f"{scratch}:8845", "", "", "")))}
 services:
   odoo:
     <<: *watch
     volumes:
       - ./cold-watch-private/reader:/run/launchplane/reader:ro
+      - ./cold-watch-private/tls:/run/launchplane/tls:ro
     ports: !override ["8876:8069"]
   worker:
     <<: *watch
+    volumes:
+      - ./cold-watch-private/tls:/run/launchplane/tls:ro
+      - ./cold-watch-private/executor-tls:/run/launchplane/executor-tls:ro
     env_file: !override
       - path: ./cold-watch-private/registry.env
         required: false
@@ -73,6 +118,7 @@ services:
     bed.on_control(f"cd {ROOT} && cat >cold-watch.yaml", given=override)
     bed.on_control(f"{COMPOSE} down --volumes --remove-orphans")
     stage_credentials(primary)
+    stage_isolated_tls(scratch, dataset, primary)
 
 
 def fresh_engine(dataset: str) -> None:
@@ -82,7 +128,7 @@ def fresh_engine(dataset: str) -> None:
         f"docker rm -fv {ENGINE} >/dev/null; fi; "
         f"zfs create -o mountpoint=none -o launchplane:proof={PROJECT} {shlex.quote(dataset)}; "
         f"docker run -d --name {ENGINE} --label launchplane.proof={PROJECT} --privileged -e DOCKER_TLS_CERTDIR= "
-        f"-p 2477:2376 -p 8845:80 -v /etc/docker/tls:/bed-tls:ro -v {DATA}:{DATA}:rshared docker:29-dind dockerd "
+        f"-p 2477:2376 -p 8845:80 -v {COLD_TLS}:/bed-tls:ro -v {DATA}:{DATA}:rshared docker:29-dind dockerd "
         "-H unix:///var/run/docker.sock -H tcp://0.0.0.0:2376 --tlsverify --tlscacert=/bed-tls/ca.pem "
         "--tlscert=/bed-tls/cert.pem --tlskey=/bed-tls/key.pem --bip=10.252.0.1/24 --default-address-pool=base=10.251.0.0/16,size=24"
     )
@@ -92,6 +138,11 @@ def fresh_engine(dataset: str) -> None:
     )
     bed.on_scratch(
         f"docker image save {HELPER_IMAGE} | docker exec -i {ENGINE} docker --host unix:///var/run/docker.sock image load"
+    )
+    bed.on_scratch(
+        f"docker exec {ENGINE} docker run -d --name {STORAGE_READER} --network none --read-only --cap-drop ALL "
+        f"--device /dev/zfs:/dev/zfs:rw -v /bed-tls/zfs.py:/launchplane-zfs.py:ro -v {DATA}:{DATA}:ro,rslave "
+        f"{HELPER_IMAGE} sleep infinity"
     )
 
 
@@ -108,6 +159,7 @@ def start_control() -> None:
         f"{COMPOSE} run --rm -T --no-deps odoo odoo -c /etc/odoo.conf -i launchplane --without-demo --no-http --stop-after-init"
     )
     bed.on_control(f"{COMPOSE} up -d --no-build --wait odoo worker")
+    odoo_shell(f"env['launchplane.host'].with_user(env.ref('base.user_admin')).create({{'name': {COLD_HOST!r}}})\nenv.cr.commit()")
 
 
 def watch(dataset: str) -> int:
@@ -164,13 +216,17 @@ def replay() -> int:
         raise ValueError("The cold watch needs a delegated scratch ZFS dataset.")
     dataset = f"{root}/{PROJECT}"
     files = " ".join(f"{PRIVATE}/{name}" for name in CREDENTIALS)
-    control_cleanup = f"if test -f {ROOT}/cold-watch.yaml; then {COMPOSE} down --volumes --remove-orphans; fi; rm -f -- {files}"
+    control_cleanup = (
+        f"if test -f {ROOT}/cold-watch.yaml; then {COMPOSE} down --volumes --remove-orphans; fi; "
+        f"rm -f -- {files}; rm -rf -- {PRIVATE}/tls {PRIVATE}/executor-tls"
+    )
     engine_cleanup = (
         f"if docker container inspect {ENGINE} >/dev/null 2>&1; then "
         f"""test "$(docker inspect -f '{{{{index .Config.Labels "launchplane.proof"}}}}' {ENGINE})" = {PROJECT}; """
         f"docker rm -fv {ENGINE}; fi; "
         f"if zfs list -H -o name {dataset} >/dev/null 2>&1; then "
-        f'test "$(zfs get -H -o value launchplane:proof {dataset})" = {PROJECT} && zfs destroy -r {dataset}; fi'
+        f'test "$(zfs get -H -o value launchplane:proof {dataset})" = {PROJECT} && zfs destroy -r {dataset}; fi; '
+        f"rm -rf -- {COLD_TLS}"
     )
     with custody(bed.CONTROL_SHELL, control_cleanup), custody(bed.SCRATCH_SHELL, engine_cleanup):
         return watch(dataset)

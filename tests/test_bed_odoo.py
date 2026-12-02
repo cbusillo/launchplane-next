@@ -222,6 +222,15 @@ def watch_description() -> Product:
     return Product.model_validate_json(supplied) if supplied else first_start_product()
 
 
+def retire_first_start(product: str) -> None:
+    status, answer = retire(product, LANE)
+    assert status == 200, answer
+    on_scratch(
+        f"docker ps --quiet --filter label=launchplane.product={shlex.quote(product)} "
+        "--filter label=launchplane.part=database | xargs -r docker stop"
+    )
+
+
 @pytest.fixture
 def odoo() -> Iterator[str]:
     product = f"step78-{uuid.uuid4().hex[:16]}"
@@ -237,6 +246,7 @@ def odoo() -> Iterator[str]:
             yield product
         finally:
             let_go()
+            retire_first_start(product)
             if recorded:
                 stop_recorded_git_host()
         return
@@ -246,6 +256,7 @@ def odoo() -> Iterator[str]:
         with bed.launchplane_held():
             yield product
     finally:
+        retire_first_start(product)
         stop_recorded_git_host()
 
 
@@ -275,10 +286,12 @@ with requests.Session() as visitor:
     return base64.b64decode(content.strip(), validate=True)
 
 
-def test_first_start_from_descriptions(odoo: str) -> None:
+def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest) -> None:
     site, failing = f"{odoo}-website", f"{odoo}-refused"
     describe(site, Product())
+    request.addfinalizer(lambda: retire_first_start(site))
     describe(failing, watch_description())
+    request.addfinalizer(lambda: retire_first_start(failing))
     print(f"New watch: website at testing.{site}.test and Odoo at testing.{odoo}.test/web/login", flush=True)  # noqa: T201
     assert ask_and_wait(f"/lanes/{site}/testing/move", {"build": WEBSITE_A})[0] == 200
     page = requests.get(urlunsplit(("http", bed.SCRATCH_ADDRESS, "/", "", "")), headers={"Host": f"testing.{site}.test"}, timeout=10)
@@ -338,7 +351,7 @@ def query_pair(odoo: str, pair: str, sql: str) -> str:
 
 @pytest.mark.parametrize(
     ("when", "interruption"),
-    [("before", "launchplane"), ("before", "docker"), ("after", "launchplane"), ("before", "cancel"), ("after", "cancel")],
+    [("before", "launchplane"), ("before", "initializer"), ("after", "launchplane"), ("before", "cancel"), ("after", "cancel")],
 )
 def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, interruption: str) -> None:
     hold(f"first-start-{when}")
@@ -367,8 +380,9 @@ def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, inter
             bed.crash_odoo_service("worker")
         else:
             bed.kill_held_launchplane()
-    elif interruption == "docker":
-        on_scratch("systemctl restart docker")
+    elif interruption == "initializer":
+        [writer] = on_scratch(select_writer).split()
+        on_scratch(f"docker kill {shlex.quote(writer)}")
     else:
         assert ask(f"/requests/{requested['id']}/cancel", {})[0] == 202
     ended = request_ended(requested["id"], seconds=UPDATE_DEADLINE_SECONDS)
@@ -501,7 +515,7 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     check_app = "select datname from pg_database where datname = 'app'"
     read_app = f"docker exec {server['container']} psql -XAt -U postgres -d postgres -c {shlex.quote(check_app)}"
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
-    on_scratch("systemctl restart docker")
+    on_scratch(f"docker restart {shlex.quote(server['container'])}")
     ended = request_ended(asked["id"], seconds=UPDATE_DEADLINE_SECONDS)
     assert ended["stands"] == "done", ended["error"]
     [kept] = [pair for pair in first_start_pairs(odoo) if pair["set_aside"]]

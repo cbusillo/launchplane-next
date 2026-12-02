@@ -18,13 +18,14 @@ from launchplane.judge import Shown, Work, judge
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, why_not_cancelled
+from launchplane.secret_boundary import JsonValue
 from launchplane.telling import Witness
 from launchplane.worker import carried_out
 
-from .boundary import process_secrets
+from .boundary import history_for_host, process_secrets
 from .controllers import bearer_get, bearer_post, current, json_response
 from .executor import executor_running, executor_stop
-from .hosts import Host, host_connection, lane_host
+from .hosts import Host, default_host, host_connection, lane_host
 from .people import can_operate
 from .requests import MoveRequest, records, with_history
 from .self_move import BedLanes
@@ -37,6 +38,12 @@ def error_response(message: str, status: HTTPStatus) -> http.Response:
     return json_response({"error": message}, status)
 
 
+def request_host(row: MoveRequest) -> Host | None:
+    record = row.sudo()
+    assigned = record["host_id"] or record["lane_id"]["host_id"]
+    return host_connection(assigned) if assigned else default_host(row.env)
+
+
 @contextmanager
 def execution(target: Host | None) -> Generator[tuple[ContainerHost, RequestStore, Lanes]]:
     registry = current.env.registry
@@ -45,8 +52,8 @@ def execution(target: Host | None) -> Generator[tuple[ContainerHost, RequestStor
     current.env.cr.rollback()
     host = target.connect(process_secrets)
     with closing(host.client):
-        store = RequestStore(registry, Gate(host), host_id=target.id)
-        yield host, store, BedLanes(host, TraefikProxy(host, attached_address=target.address if target.id else None), store)
+        store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
+        yield host, store, BedLanes(host, TraefikProxy(host, attached_address=None if target.is_default else target.address), store)
 
 
 def answer(body: BaseModel, status: HTTPStatus) -> http.Response:
@@ -201,7 +208,12 @@ class Moves(http.Controller):
         row = model.search([("id", "=", number)], limit=1)
         if not row:
             return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-        return answer(with_history(row), HTTPStatus.OK)
+        body: JsonValue = with_history(row).model_dump(mode="json")
+        try:
+            target = request_host(row)
+        except ContainerHostError:
+            target = None
+        return json_response(history_for_host(body, target))
 
     @bearer_post("/requests/<int:number>/cancel")
     def cancel(self, number: int) -> http.Response:
@@ -216,8 +228,7 @@ class Moves(http.Controller):
             return error_response("Only the administrator can cancel this operation.", HTTPStatus.FORBIDDEN)
         actor = current.env.user["id"]
         try:
-            assigned = visible.sudo()["lane_id"]["host_id"]
-            with execution(host_connection(assigned) if assigned else Host.legacy()) as (host, store, lanes):
+            with execution(request_host(visible)) as (host, store, lanes):
                 row = store.cancel(number, actor)
                 if row is None:
                     return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
@@ -245,8 +256,7 @@ class Moves(http.Controller):
         if not row:
             return error_response(f"No request {number} exists.", HTTPStatus.NOT_FOUND)
         try:
-            assigned = row.sudo()["lane_id"]["host_id"]
-            with execution(host_connection(assigned) if assigned else Host.legacy()) as (host, store, lanes):
+            with execution(request_host(row)) as (host, store, lanes):
                 host.read_secrets()
                 kept = store.read(number)
                 return give_up_request(store, lanes, number, kept)

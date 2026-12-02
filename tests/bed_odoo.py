@@ -18,7 +18,17 @@ from typing import Any
 from launchplane.data_set import client_environment
 from launchplane.odoo import FILES_PATH, SERVER, USER
 from launchplane.product import Product
-from tests.bed import ask, describe_bed_product, odoo_directory, odoo_exec, on_control, on_scratch, retire, visitor_address
+from tests.bed import (
+    ask,
+    describe_bed_product,
+    odoo_directory,
+    odoo_exec,
+    on_control,
+    on_scratch,
+    read_running,
+    retire,
+    visitor_address,
+)
 from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, MODULES, TK, TK_UPDATING
 from tests.recorded_git_host import ANSWERS, LATER_RUN, PORT, RUN, build_of
 
@@ -248,7 +258,7 @@ def witness_in(container: str) -> dict[str, Any]:
 
 
 def copies_of(product: str, lane: str) -> list[dict[str, Any]]:
-    kept = [each for each in ask("/running")[1]["data_sets"] if (each["product"], each["lane"]) == (product, lane)]
+    kept = [each for each in read_running()["data_sets"] if (each["product"], each["lane"]) == (product, lane)]
     return [each for each in kept if each["copy_of"] is not None]
 
 
@@ -263,7 +273,7 @@ def read_copy(copy: dict[str, Any]) -> dict[str, str]:
 
 # The description is what holds a lane to verified builds and to its check, so it outlives everything of the lane.
 def retire_with_its_data(product: str, lane: str) -> None:
-    found = [each for each in ask("/running")[1]["data_sets"] if (each["product"], each["lane"]) == (product, lane)]
+    found = [each for each in read_running()["data_sets"] if (each["product"], each["lane"]) == (product, lane)]
     # A copy goes before the data set it is of, whose volumes its copiers hold.
     kept = [each["data_set"] for each in sorted(found, key=lambda each: each["copy_of"] is None)]
     for data_set in kept or [None]:

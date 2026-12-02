@@ -30,6 +30,7 @@ CONTROL = urlsplit(LAUNCHPLANE_URL)
 CONTROL_ADDRESS, CONTROL_PORT = CONTROL.hostname or "", CONTROL.port or 80
 
 PAUSE_THAT_KEEPS_CLIENT_PORTS_FREE = 0.02
+SCRATCH_DOCKER_PORT = int(os.getenv("LAUNCHPLANE_TEST_DOCKER_PORT", "2396"))
 
 needs_test_bed = pytest.mark.skipif(
     not LAUNCHPLANE_URL, reason="needs the test bed: set LAUNCHPLANE_URL, e.g. http://launchplane.shiny:8701"
@@ -121,10 +122,10 @@ def odoo_exec(service: Literal["odoo", "worker"], *args: str, given: str | None 
     return on_control(f"{odoo_compose()} exec -T {service} {shlex.join(args)}", given=given)
 
 
-def odoo_shell(source: str) -> str:
+def odoo_shell(source: str, *, executor: bool = False) -> str:
     shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --no-http --log-level=error"
-    web = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")
-    command = ("docker", "exec", "-i", web) if web else ("docker", "compose", "exec", "-T", "odoo")
+    role = os.getenv("LAUNCHPLANE_WORKER_CONTAINER" if executor else "LAUNCHPLANE_CONTROL_CONTAINER")
+    command = ("docker", "exec", "-i", role) if role else ("docker", "compose", "exec", "-T", "worker" if executor else "odoo")
     return on_control(control_data_command(odoo_directory(), *command, "sh", "-ec", shell), given=source)
 
 

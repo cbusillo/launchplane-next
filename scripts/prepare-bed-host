@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ $# != 5 || ! $3 =~ ^[a-z0-9][a-z0-9-]{0,62}$ || ! $4 =~ ^[a-z0-9][a-z0-9.-]*\.shiny$ || ! $5 =~ ^[0-9]+$ ]]; then
-    echo 'Usage: prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS DAYS' >&2
+if [[ ( $# != 5 && $# != 6 ) || ! $3 =~ ^[a-z0-9][a-z0-9-]{0,62}$ || ! $4 =~ ^[a-z0-9][a-z0-9.-]*\.shiny$ || ! $5 =~ ^[0-9]+$ || ! ${6:-30} =~ ^([1-9]|[12][0-9]|30)$ ]]; then
+    echo 'Usage: prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS CLIENT_DAYS [SERVER_DAYS]' >&2
     exit 2
 fi
-control=$1 scratch=$2 name=$3 address=$4 days=$5
+control=$1 scratch=$2 name=$3 address=$4 days=$5 server_days=${6:-30}
 if [[ ${control##*/} != lp-control-tb* || ${scratch##*/} != lp-scratch-tb* || $address != lp-tb*-host.shiny ]]; then
     echo 'Use the assigned throwaway bed helpers and scratch address.' >&2
     exit 2
@@ -13,42 +13,71 @@ fi
 
 install_file() {
     local helper=$1 target=$2 source=$3 remote
-    printf -v remote 'umask 077; cat > %q; chmod 0644 %q' "$target" "$target"
+    printf -v remote 'umask 077; cat > %q && chmod 0644 %q && mv -f %q %q' "$target.new" "$target.new" "$target.new" "$target"
     "$helper" "$remote" < "$source"
 }
 
+"$scratch" '
+    set -eu
+    if ! dpkg-query -W haproxy socat lua-cjson >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends haproxy socat lua-cjson >&2
+    fi
+    install -d -m 0700 /etc/launchplane-docker-tls /var/lib/launchplane-docker-tls
+'
+install_file "$scratch" /etc/launchplane-docker-tls/haproxy.cfg deploy/odoo/launchplane-docker-tls.haproxy
+install_file "$scratch" /etc/launchplane-docker-tls/web.lua deploy/odoo/launchplane-docker-web.lua
+install_file "$scratch" /etc/launchplane-docker-tls/zfs.py src/launchplane/zfs_clone.py
 install_file "$scratch" /opt/launchplane-host-access.py deploy/odoo/host_access.py
+install_file "$scratch" /etc/systemd/system/launchplane-docker-tls.service deploy/odoo/launchplane-docker-tls.service
 for unit in launchplane-host-trust.service launchplane-host-trust.timer; do
     install_file "$scratch" "/etc/systemd/system/$unit" "deploy/odoo/$unit"
 done
-for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
+for unit in launchplane-host-renewal.service launchplane-host-renewal.timer launchplane-host-schedule.service; do
     install_file "$control" "/etc/systemd/system/$unit" "deploy/odoo/$unit"
 done
 
-if ! "$scratch" 'docker info --format "{{.LiveRestoreEnabled}}"' | grep -qx true; then
-    echo 'Docker live restore is off. Enable it on this bed before changing trust.' >&2
-    exit 1
-fi
 storage=$("$scratch" 'zfs list -H -t filesystem -o name | awk "/\/lp-beds\/[^\/]+$/ { print }"')
+scratch_port="tcp://$address:2396"
 printf -v prepare 'cd /opt/launchplane-odoo/deploy/odoo && umask 077 && python3 host_access.py prepare %q %q %q %q' \
-    "$name" "tcp://$address:2376" "$storage" "$days"
-server_ca=$("$scratch" 'test -f /var/lib/launchplane-host-trust/base.pem && cat /var/lib/launchplane-host-trust/base.pem || cat /etc/docker/tls/ca.pem')
+    "$name" "$scratch_port" "$storage" "$days"
+scratch_ip=$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$address")
+control_identity=$("$control" 'cat /etc/machine-id')
+printf -v setup_server 'umask 077 && python3 /opt/launchplane-host-access.py prepare-server %q %q %q %q' \
+    "$address" "$server_days" "$scratch_ip" "$control_identity"
+server_ca=$("$scratch" "$setup_server")
+if [[ -n $storage ]]; then
+    "$scratch" 'docker image inspect launchplane-storage:2 >/dev/null 2>&1 || sh -s' < deploy/build-storage-helper
+fi
 issuer=$(printf '%s\n' "$server_ca" | "$control" "$prepare")
-printf '%s\n' "$issuer" | "$scratch" '
+issuer_digest=$(printf '%s\n' "$issuer" | shasum -a 256 | cut -d ' ' -f 1)
+printf -v digest_assignment 'expected_digest=%q\nstorage=%q\n' "$issuer_digest" "$storage"
+read -r -d '' scratch_stage <<'SH' || true
 set -eu
-install -d -m 0700 /var/lib/launchplane-host-trust
-cd /var/lib/launchplane-host-trust
+cd /var/lib/launchplane-docker-tls
 umask 077
-if [ ! -e base.pem ]; then cp /etc/docker/tls/ca.pem base.pem; cp base.pem applied.pem; fi
-cat > managed.new
-test -s managed.new
-mv managed.new managed.pem
-if ! docker container inspect launchplane-host-trust >/dev/null 2>&1; then
-    docker run --pull never --detach --name launchplane-host-trust --network none --read-only --restart always \
-        --cap-drop ALL --mount type=bind,src=/var/lib/launchplane-host-trust,dst=/inbox busybox:1.37 tail -f /dev/null >/dev/null
+exec 8>/etc/launchplane-docker-tls/server/prepare.lock
+flock -x 8
+test ! -e managed.pem
+candidate=$(mktemp .proposal.XXXXXX)
+trap 'rm -f "$candidate"' EXIT
+cat > "$candidate"
+printf '%s  %s\n' "$expected_digest" "$candidate" | sha256sum -c - >/dev/null
+openssl crl2pkcs7 -nocrl -certfile "$candidate" -out /dev/null
+mv "$candidate" managed.pem
+if ! docker container inspect launchplane-docker-tls-handoff >/dev/null 2>&1; then
+    docker run --pull never --detach --name launchplane-docker-tls-handoff --network none --read-only --restart always \
+        --cap-drop ALL --mount type=bind,src=/var/lib/launchplane-docker-tls,dst=/inbox busybox:1.37 tail -f /dev/null >/dev/null
+fi
+if [ -n "$storage" ] && ! docker container inspect launchplane-storage-reader >/dev/null 2>&1; then
+    docker run --pull never --detach --name launchplane-storage-reader --network none --read-only --restart always \
+        --cap-drop ALL --device /dev/zfs:/dev/zfs:rw \
+        --mount type=bind,src=/etc/launchplane-docker-tls/zfs.py,dst=/launchplane-zfs.py,readonly \
+        --mount type=bind,src=/srv/launchplane/data,dst=/srv/launchplane/data,readonly,bind-propagation=rslave \
+        launchplane-storage:2 sleep infinity >/dev/null
 fi
 systemctl daemon-reload
 systemctl start launchplane-host-trust.service
-systemctl enable --now launchplane-host-trust.timer
-'
+systemctl enable --now launchplane-docker-tls.service launchplane-host-trust.timer
+SH
+printf '%s\n' "$issuer" | "$scratch" "$digest_assignment$scratch_stage"
 "$control" 'systemctl daemon-reload; systemctl enable --now launchplane-host-renewal.timer'

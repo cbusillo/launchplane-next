@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 from odoo.cli import Command
 from odoo.orm.registry import Registry
+from odoo.service.server import load_server_wide_modules
 from odoo.sql_db import db_connect
 from odoo.tools import config
 from psycopg2 import OperationalError
@@ -34,13 +35,10 @@ class LaneWorker(Command):
     def run(args: list[str]) -> None:
         config.parse_config(args, setup_logging=True)
         if TYPE_CHECKING:
-            from ..boundary import install
             from ..executor import restart_window
         else:
-            from odoo.addons.launchplane.boundary import install
             from odoo.addons.launchplane.executor import restart_window
 
-        install()
         # noinspection PyUnnecessaryCast
         [database] = cast(list[str], config["db_name"])
         with restart_window(lambda: requests_left_working(database)) as window:
@@ -51,6 +49,7 @@ class LaneWorker(Command):
                 else:
                     log.error("The lane worker stopped at its crash limit while handling request %s.", number)
                 return
+            load_server_wide_modules()
             LaneWorker.serve(database)
 
     @staticmethod
@@ -93,8 +92,8 @@ class LaneWorker(Command):
                     except ContainerHostError:
                         continue
                     shutdown.callback(host.client.close)
-                    store = RequestStore(registry, Gate(host), host_id=target.id)
-                    proxy = TraefikProxy(host, attached_address=target.address if target.id else None)
+                    store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
+                    proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
                     lanes = BedLanes(host, proxy, store)
                     lanes.stopping = stopped
                     worker = Worker(store, lanes, host)

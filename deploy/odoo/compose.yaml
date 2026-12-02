@@ -7,14 +7,16 @@ x-odoo: &odoo
       condition: service_healthy
   entrypoint: ["/bin/sh", "-ec", 'export PGPASSWORD="$$(cat /run/secrets/odoo_password)" && exec "$$@"', "odoo"]
   secrets: [odoo_password]
-  environment:
+  environment: &odoo-environment
     ODOO_SERVER_WIDE_MODULES: base,web,launchplane
     LAUNCHPLANE_STORAGE_DATASET: ${LAUNCHPLANE_STORAGE_DATASET:-}
     LAUNCHPLANE_PUBLIC_ORIGIN: ${LAUNCHPLANE_PUBLIC_ORIGIN:-}
     LAUNCHPLANE_CONTAINER_HOST: ${LAUNCHPLANE_CONTAINER_HOST:-}
+    LAUNCHPLANE_DEFAULT_HOST: ${LAUNCHPLANE_DEFAULT_HOST:-paired-scratch}
     LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS: /run/launchplane/tls
   volumes:
     - &tls ./tls:/run/launchplane/tls:ro
+    - &renewal-health /run/launchplane-renewal-health:/run/launchplane-renewal-health:ro
     - &config ./odoo.conf:/etc/odoo.conf:ro
     - &files files:/volumes/data
     - &socket socket:/var/run/postgresql
@@ -40,6 +42,7 @@ services:
     <<: *odoo
     volumes:
       - *tls
+      - *renewal-health
       - *config
       - *files
       - *socket
@@ -56,6 +59,16 @@ services:
     <<: *odoo
     # noinspection ComposeUnknownValues
     restart: ${LAUNCHPLANE_WORKER_RESTART:-on-failure}
+    environment:
+      <<: *odoo-environment
+      LAUNCHPLANE_EXECUTOR_CREDENTIALS: "1"
+    volumes:
+      - *tls
+      - *renewal-health
+      - *config
+      - *files
+      - *socket
+      - ./executor-tls:/run/launchplane/executor-tls:ro
     env_file:
       - path: ./private/registry.env
         required: false

@@ -43,17 +43,14 @@ class Host:
         storage = root / "storage"
         return cls(number, name, address, root / "current", storage.read_text().strip() if storage.is_file() else "")
 
-    @classmethod
-    def legacy(cls) -> Self | None:
-        if address := os.getenv("LAUNCHPLANE_CONTAINER_HOST"):
-            return cls(None, "Scratch", address, Path(os.environ["LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS"]))
-        return None
+    @property
+    def is_default(self) -> bool:
+        return self.name == os.getenv("LAUNCHPLANE_DEFAULT_HOST")
 
     def connect(self, secrets: HostSecrets) -> ContainerHost:
-        if self.id is None:
-            return ContainerHost.from_environment(secrets=secrets)
         try:
-            return ContainerHost.connect(self.address, self.credentials, secrets=secrets, storage_root=self.storage_root)
+            role = "executor" if os.getenv("LAUNCHPLANE_EXECUTOR_CREDENTIALS") else "web"
+            return ContainerHost.connect(self.address, self.credentials, secrets=secrets, storage_root=self.storage_root, role=role)
         except (DockerException, OSError) as error:
             raise ContainerHostError(f"Opening Docker on {self.name} failed. Check its mounted credential.") from error
 
@@ -70,6 +67,7 @@ class HostRecord(models.Model):
     condition = fields.Char(compute="_compute_card", depends_context=("uid",))
     checked = fields.Char(compute="_compute_card", depends_context=("uid",))
     expiry = fields.Char(compute="_compute_card", depends_context=("uid",))
+    issuer_expiry = fields.Char(string="Server issuer expires", compute="_compute_card", depends_context=("uid",))
     problem = fields.Text(compute="_compute_card", depends_context=("uid",))
     _unique_name = models.Constraint("unique(name)", "A host can be attached only once.")
     _unique_address = models.Constraint("unique(address)", "A Docker endpoint can be attached only once.")
@@ -113,6 +111,7 @@ class HostRecord(models.Model):
             row.condition = card.condition
             row.checked = card.checked
             row.expiry = card.expiry
+            row.issuer_expiry = card.issuer_expiry
             row.problem = card.problem
 
 
@@ -132,13 +131,28 @@ def host_connection(host: HostRecord) -> Host:
 def hosts_of_products(env: api.Environment, products: set[int]) -> HostRecord:
     registrations = env["launchplane.lane.registration"].sudo().search([("product_id", "in", sorted(products))])
     # noinspection PyUnnecessaryCast
-    return cast(HostRecord, registrations["host_id"])
+    assigned = cast(HostRecord, registrations["host_id"])
+    if any(not registration["host_id"] for registration in registrations):
+        assigned |= default_host_record(env)
+    return assigned
+
+
+def default_host_record(env: api.Environment) -> HostRecord:
+    model = cast(HostRecord, env["launchplane.host"].sudo())
+    if name := os.getenv("LAUNCHPLANE_DEFAULT_HOST"):
+        return model.search([("name", "=", name)], limit=1)
+    return model.browse()
+
+
+def default_host(env: api.Environment) -> Host | None:
+    row = default_host_record(env)
+    return host_connection(row) if row else None
 
 
 def attached_hosts(env: api.Environment, products: set[int] | None = None) -> list[HostRecord]:
     if products is None:
         return list(cast(HostRecord, env["launchplane.host"].sudo()).search([]))
-    return list(hosts_of_products(env, products))
+    return list(hosts_of_products(env, products) | default_host_record(env))
 
 
 def discover_hosts(registry: Registry, started: set[int | None], warned: set[int]) -> list[Host]:
@@ -161,8 +175,6 @@ def waiting_hosts(env: api.Environment, started: set[int | None], warned: set[in
             if number not in warned:
                 log.warning("%s", error)
                 warned.add(number)
-    if None not in started and (legacy := Host.legacy()):
-        pending.append(legacy)
     return pending
 
 
@@ -172,4 +184,4 @@ def lane_host(env: api.Environment, product: str, lane: str) -> Host | None:
         env["launchplane.lane.registration"].sudo().search([("product_id", "=", registered.id), ("name", "=", lane)], limit=1)
     )
     host: HostRecord = registration["host_id"] if registration else registered["host_id"]
-    return host_connection(host) if host else Host.legacy()
+    return host_connection(host) if host else default_host(env)

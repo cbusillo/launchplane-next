@@ -184,7 +184,7 @@ def install() -> None:
     if os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
         from .host_holds import HeldHost
 
-        host.from_environment = HeldHost.from_environment
+        host.connect = HeldHost.connect
 
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")

@@ -1,0 +1,10 @@
+[Unit]
+Description=Expose the renewal timer's active interval to Odoo
+PartOf=launchplane-host-renewal.timer
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/bin/install -d -m 0755 /run/launchplane-renewal-health
+ExecStart=/usr/bin/touch /run/launchplane-renewal-health/scheduled
+ExecStop=/usr/bin/rm -f /run/launchplane-renewal-health/scheduled

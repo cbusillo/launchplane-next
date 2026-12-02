@@ -71,6 +71,7 @@ class MoveRequest(models.Model):
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
     lane_id = fields.Many2one("launchplane.lane.registration", readonly=True, index=True)
+    host_id = fields.Many2one("launchplane.host", readonly=True, index=True)
     asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null")
     cancel_asked_by_id = fields.Many2one("res.users", string="Cancelling user", readonly=True, ondelete="set null")
     asked_by = fields.Char(string="Requested by", readonly=True)

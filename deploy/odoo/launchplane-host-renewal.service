@@ -4,6 +4,8 @@ After=docker.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=6min
 UMask=0077
 WorkingDirectory=/opt/launchplane-odoo/deploy/odoo
-ExecStart=/opt/launchplane-odoo/deploy/odoo/upgrade-offline --guard /usr/bin/python3 host_access.py renew
+Environment=PYTHONPATH=/opt/launchplane-odoo/src
+ExecStart=/usr/bin/python3 host_access.py renew

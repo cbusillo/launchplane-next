@@ -58,6 +58,7 @@ from launchplane.docker_answers import (
     TornRead,
     attempting,
     checked,
+    command_by_name,
     command_result,
     container_summaries,
     files_in,
@@ -90,7 +91,7 @@ from launchplane.instance import (
     new_password,
 )
 from launchplane.steps import CloneDataSet, Initialize, Update
-from launchplane.storage import Storage, run_on
+from launchplane.storage import Storage, read_storage_on, run_on
 from launchplane.telling import NOBODY, Said, Witness
 
 DOCKER_API_VERSION = "1.47"
@@ -222,6 +223,7 @@ async def run_check(host: ContainerHost, container: str, command: list[str], dea
         "verify": api.verify,
         "container": container,
         "command": command,
+        "restricted": host.restricted,
     }
     starting = asyncio.create_task(
         asyncio.create_subprocess_exec(
@@ -263,41 +265,50 @@ class ContainerHost:
         *,
         secrets: HostSecrets | None = None,
         storage_root: str | None = None,
+        restricted: bool = False,
     ) -> None:
         self.client = client
         self.address = address
         self.sleep = sleep
         self.clock = clock
+        self.restricted = restricted
         self.secrets = secrets if secrets is not None else HostSecrets()
         self.inventory_deadline: float | None = None
         self.inventory_generations: Callable[[OnHost], set[str]] | None = None
         self.storage = Storage.configured(client, address)
         if storage_root is not None:
-            self.storage = Storage(storage_root, partial(run_on, client, address)) if storage_root else None
+            storage_run = read_storage_on if restricted else run_on
+            self.storage = Storage(storage_root, partial(storage_run, client, address)) if storage_root else None
         self.images = HostImages(client, address, self.secrets)
-        self.logins = HostLogins(client, address, self.secrets)
+        self.logins = HostLogins(client, address, self.secrets, restricted=restricted)
 
     @classmethod
     def from_environment(cls, *, secrets: HostSecrets | None = None) -> ContainerHost:
-        address = os.environ["LAUNCHPLANE_CONTAINER_HOST"]
         credentials = Path(os.environ["LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS"])
-        return cls.connect(address, credentials, secrets=secrets)
+        if name := os.getenv("LAUNCHPLANE_DEFAULT_HOST"):
+            root = credentials / "hosts" / name
+            role = "executor" if os.getenv("LAUNCHPLANE_EXECUTOR_CREDENTIALS") else "web"
+            return cls.connect((root / "address").read_text().strip(), root / "current", secrets=secrets, role=role)
+        return cls.connect(os.environ["LAUNCHPLANE_CONTAINER_HOST"], credentials, secrets=secrets)
 
     @classmethod
     def connect(
-        cls, address: str, credentials: Path, *, secrets: HostSecrets | None = None, storage_root: str | None = None
+        cls, address: str, credentials: Path, *, secrets: HostSecrets | None = None, storage_root: str | None = None, role: str = ""
     ) -> ContainerHost:
+        certificate, key = ("executor.pem", "executor-key.pem") if role == "executor" else ("cert.pem", "key.pem")
         tls = TLSConfig(
-            client_cert=(str(credentials / "cert.pem"), str(credentials / "key.pem")),
+            client_cert=(str(credentials / certificate), str(credentials / key)),
             ca_cert=str(credentials / "ca.pem"),
             verify=True,
         )
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
-        return cls(client, address, secrets=secrets, storage_root=storage_root)
+        return cls(client, address, secrets=secrets, storage_root=storage_root, restricted=role == "web")
 
-    def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | None) -> object:
+    def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | None, *, secrets_only: bool = False) -> object:
         marks = PRODUCT_LABEL if lane is None else [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]
         if kind == "containers":
+            if secrets_only:
+                marks = [marks, SECRET_VARIABLES_LABEL] if isinstance(marks, str) else [*marks, SECRET_VARIABLES_LABEL]
             return self.client.api.containers(all=True, filters={"label": marks})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         return self.client.api.volumes(filters={"label": marks})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
 
@@ -380,8 +391,9 @@ class ContainerHost:
         return instance.model_copy(update={"other_image": image or "an image Docker does not name"})
 
     # A container's secrets are noted as it is described, before any later work that can fail and say something of it.
-    def described(self, lane: Lane | None) -> Listed:
-        summaries = container_summaries(self.list_marked("containers", lane))
+    def described(self, lane: Lane | None, *, secrets_only: bool = False) -> Listed:
+        listed = self.list_marked("containers", lane, secrets_only=secrets_only)
+        summaries = container_summaries(listed)
         details: dict[str, DockerContainerDetails] = {}
         for summary in summaries:
             self.require_inventory_time()
@@ -395,7 +407,7 @@ class ContainerHost:
     def read_secrets(self) -> frozenset[str]:
         def describe_every_container() -> None:
             with attempting("Reading the secrets Launchplane has given to what is", self.address):
-                self.described(None)
+                self.described(None, secrets_only=True)
 
         read_whole(describe_every_container, self.address)
         return self.secrets.seen
@@ -424,7 +436,12 @@ class ContainerHost:
 
     def asked(self, database: DataSetDatabase, held: Set[str]) -> DataSetDatabase:
         self.require_inventory_time()
-        if not self.accepts_connections(database.container):
+        try:
+            accepting = self.accepts_connections(database.container)
+        except ContainerHostRefused as error:
+            unheld = Unread(asked=f"The logins of the database {database.container}", why=str(error))
+            return database.model_copy(update={"unheld_logins": unheld})
+        if not accepting:
             return database.model_copy(update={"accepts_connections": False})
         try:
             with attempting(f"Reading the logins of the database {database.container}", self.address):
@@ -438,6 +455,8 @@ class ContainerHost:
             try:
                 return self.command_result_in(container, READY_COMMAND).succeeded
             except APIError as error:
+                if self.restricted and error.status_code == HTTPStatus.FORBIDDEN:
+                    raise ContainerHostRefused(f"The web credential could not check connections to {container}.") from error
                 raise TornRead(f"The database {container} was listed as running, and Docker refused to ask it: {error}") from error
 
     def background_service_running_for(self, container: str) -> float | None:
@@ -872,6 +891,8 @@ class ContainerHost:
             return self.command_result_in(container, command)
 
     def command_result_in(self, container: str, command: list[str]) -> CommandResult:
+        if self.restricted:
+            return command_by_name(self.client, container, command)
         return command_result(self.client.containers.get(container), command)
 
     def read_folder(self, container: str, folder: PurePosixPath) -> dict[str, FileRead]:
@@ -880,7 +901,10 @@ class ContainerHost:
             if found is None:
                 return {}
             try:
-                chunks, _ = found.get_archive(str(folder))
+                if self.restricted:
+                    chunks, _ = self.client.api.get_archive(container, str(folder))  # pyright: ignore[reportUnknownMemberType]
+                else:
+                    chunks, _ = found.get_archive(str(folder))
             except NotFound:
                 return {}
             return {

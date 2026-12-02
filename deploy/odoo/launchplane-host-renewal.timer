@@ -1,5 +1,7 @@
 [Unit]
 Description=Check Launchplane host certificate expiry
+Wants=launchplane-host-schedule.service
+After=launchplane-host-schedule.service
 
 [Timer]
 OnBootSec=30s

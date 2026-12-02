@@ -12,7 +12,7 @@ from werkzeug.exceptions import Unauthorized
 
 from launchplane.secret_boundary import JsonValue, cleaned_value
 
-from .boundary import process_secrets
+from .boundary import history_for, process_secrets
 from .inventory import InventoryUnavailable, read_running
 from .requests import MoveRequest, as_request, readable_links, records, with_history
 
@@ -97,9 +97,8 @@ class Launchplane(http.Controller):
         unfinished = model.search([("stands", "in", ["waiting", "working"])])
         ended = model.search([("stands", "not in", ["waiting", "working"])], order="ended_at desc, id desc", limit=20)
         links = readable_links(unfinished | ended)
-        return json_response(
-            {
-                "unfinished": [with_history(row, links=links).model_dump(mode="json") for row in unfinished],
-                "ended": [as_request(row, links=links).model_dump(mode="json") for row in ended],
-            }
-        )
+        body = {
+            "unfinished": [with_history(row, links=links).model_dump(mode="json") for row in unfinished],
+            "ended": [as_request(row, links=links).model_dump(mode="json") for row in ended],
+        }
+        return json_response(history_for(current.env, cast(JsonValue, body)))

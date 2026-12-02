@@ -12,12 +12,13 @@ from docker.errors import DockerException, NotFound
 from docker.types import Mount
 
 from launchplane import zfs_clone
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_by_name
 from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
 from launchplane.zfs_clone import OWNER, Inventory
 
 HELPER_IMAGE = "launchplane-storage:2"
+STORAGE_READER = "launchplane-storage-reader"
 DATA = PurePosixPath("/srv/launchplane/data")
 
 
@@ -49,6 +50,17 @@ def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
         finally:
             with suppress(NotFound):
                 helper.remove(force=True)
+
+
+def read_storage_on(client: docker.DockerClient, address: str, *args: str) -> str:
+    if args[:2] != ("zfs", "list"):
+        raise ContainerHostRefused("The web role can only read the delegated storage.")
+    command = ["python3", "/launchplane-zfs.py", *args]
+    with attempting("Reading the delegated storage", address):
+        result = command_by_name(client, STORAGE_READER, command)
+    if not result.succeeded:
+        raise ContainerHostError(f"The delegated storage could not be read: {result.output}")
+    return result.output
 
 
 @dataclass(frozen=True)

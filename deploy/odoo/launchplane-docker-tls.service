@@ -1,0 +1,16 @@
+[Unit]
+Description=Mutual TLS for the attached Docker API
+After=network.target docker.socket
+
+[Service]
+Type=notify
+RuntimeDirectory=launchplane-docker-tls
+RuntimeDirectoryMode=0700
+EnvironmentFile=/etc/launchplane-docker-tls/address
+ExecStartPre=/usr/bin/python3 /opt/launchplane-host-access.py check-server
+ExecStart=/usr/sbin/haproxy -Ws -f /etc/launchplane-docker-tls/haproxy.cfg -S /run/launchplane-docker-tls/master.sock,level,operator
+ExecReload=/bin/sh -ec 'echo reload | /usr/bin/socat -t30 UNIX-CONNECT:/run/launchplane-docker-tls/master.sock - | /bin/grep -qx Success=1'
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

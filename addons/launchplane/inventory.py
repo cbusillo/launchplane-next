@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from time import monotonic
 from typing import Any, cast
 
@@ -13,8 +14,9 @@ from odoo.http import request
 
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
+from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
 from launchplane.instance import InstanceState, OnHost, Reading
-from launchplane.judge import Standing
+from launchplane.judge import Condition, Standing
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
 from launchplane.running import running_answer
@@ -22,7 +24,7 @@ from launchplane.secret_boundary import cleaned, cleaned_body
 
 from .boundary import process_secrets
 from .hosts import Host, HostRecord, attached_hosts, host_connection
-from .people import visible_products
+from .people import can_read_host, visible_products
 from .provenance import resolve
 from .requests import MoveRequest, records
 from .status import Owners, lane_owners, part_generations, part_owner
@@ -49,6 +51,7 @@ class Card:
     checked: str
     expiry: str
     problem: str
+    issuer_expiry: str = "Unavailable"
 
 
 def relative_time(value: datetime, now: datetime) -> str:
@@ -71,21 +74,39 @@ def describe_host(env: api.Environment, row: HostRecord) -> Card:
     now = datetime.now(UTC)
     try:
         target = host_connection(row)
+    except ContainerHostError as failure:
+        return Card("", "Stuck", "just now", "Unavailable", str(failure))
+    renewal = renewal_problem(target, now)
+    if renewal and not can_read_host(env):
+        renewal = "The host's certificate renewal needs attention."
+    try:
         certificate = x509.load_pem_x509_certificate((target.credentials / "cert.pem").read_bytes())
-        expiry = relative_time(certificate.not_valid_after_utc, now)
-    except ContainerHostError, OSError, ValueError:
-        return Card("", "Stuck", "just now", "Unavailable", "Host credential unavailable. Control administrator acts next.")
-    renewal = renewal_problem(target, now) if env.is_admin() else ""
+    except OSError, ValueError:
+        problem = renewal or "The Docker client credential is unavailable. Control administrator acts next."
+        return Card("", "Stuck", "just now", "Unavailable", problem)
+    try:
+        serving = server_certificate(target.address, target.credentials)
+        issuer = x509.load_der_x509_certificate(serving.issuer).not_valid_after_utc
+        issuer_expiry = relative_time(issuer, now)
+        expires_at = min(certificate.not_valid_after_utc, serving.expires, issuer)
+        expiry = relative_time(expires_at, now)
+    except OSError, ValueError:
+        problem = renewal or "The Docker server certificate could not be checked. Control administrator acts next."
+        return Card("", "Stuck", "just now", "Unavailable", problem)
+    if not renewal and expires_at <= now + RENEW_BEFORE:
+        renewal = "Certificate renewal is due. Control administrator acts next."
     try:
         snapshot = read_from_host(env, visible_products(env), target)
     except InventoryUnavailable as failure:
         problem = " ".join([str(failure), renewal or "Control administrator acts next."])
-        return Card("", "Stuck", "just now", expiry, problem)
+        return Card("", "Stuck", "just now", expiry, problem, issuer_expiry)
     answer = json.loads(snapshot.body)
     owned = {lane for lane, owner in snapshot.lanes.items() if owner is not None}
-    products = ", ".join(sorted({name for name, _ in owned}))
+    registered = {name for name, _ in owned}
+    discovered = {name for name, _ in snapshot.lanes} - registered
+    products = ", ".join(sorted(registered | {f"{name} (unregistered)" for name in discovered}))
     checked = relative_time(datetime.fromisoformat(answer["read_at"]), datetime.now(UTC))
-    problems = [problem for lane in answer["lanes"] if (lane["product"], lane["lane"]) in owned for problem in lane["problems"]]
+    problems = [line for lane in answer["lanes"] for line in card_problems(lane)]
     if renewal:
         problems.insert(0, renewal)
     inactive = any(
@@ -93,19 +114,33 @@ def describe_host(env: api.Environment, row: HostRecord) -> Card:
         for check in answer["web_addresses"]
     )
     condition = "Down" if inactive else "Stuck" if problems else "Healthy"
-    return Card(products, condition, checked, expiry, "\n".join(problems))
+    return Card(products, condition, checked, expiry, "\n".join(problems), issuer_expiry)
+
+
+def card_problems(lane: dict[str, Any]) -> list[str]:
+    findings = list(dict.fromkeys([*lane["problems"], *lane["left_unfinished"]]))
+    if not findings and lane["condition"] != Condition.GOOD:
+        findings.append(str(lane["condition"]).capitalize())
+    return [f"{lane['product']} · {lane['lane']}: {finding}" for finding in findings]
 
 
 def renewal_problem(target: Host, now: datetime) -> str:
-    status = target.credentials.parent / "renewal.json"
+    root = target.credentials.parent
     try:
-        failure = json.loads(status.read_text())
-        due = relative_time(datetime.fromisoformat(failure["due"]), now)
-        return f"{failure['error']} Control administrator acts next. Action due {due}."
-    except FileNotFoundError:
-        return ""
+        status = json.loads((root / "renewal.json").read_text())
+        if failure := status.get("error"):
+            due = relative_time(datetime.fromisoformat(status["due"]), now)
+            return f"{failure} Control administrator acts next. Action due {due}."
+        service = json.loads((root.parent.parent / "renewal-service.json").read_text())
+        if failure := service.get("error"):
+            return f"{failure} Control administrator acts next."
+        if not Path("/run/launchplane-renewal-health/scheduled").is_file():
+            return "Certificate renewal is not scheduled. Control administrator acts next."
+        if any(now - datetime.fromisoformat(result["checked"]) > RENEWAL_STALE for result in (status, service)):
+            return "Certificate renewal is behind its check window. Control administrator acts next."
     except OSError, ValueError, TypeError, KeyError:
         return "Renewal result unavailable. Control administrator acts next."
+    return ""
 
 
 def serving_builds(status: Status, secrets: frozenset[str]) -> dict[tuple[str, str], str]:
@@ -149,11 +184,6 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
     answers: list[Snapshot] = []
     failures: dict[str, str] = {}
     rows = attached_hosts(env, products)
-    if legacy := Host.legacy():
-        try:
-            answers.append(read_from_host(env, products, legacy))
-        except InventoryUnavailable as failure:
-            failures[legacy.name] = str(failure)
     for row in rows:
         try:
             answers.append(read_from_host(env, products, host_connection(row)))
@@ -206,7 +236,9 @@ def read_from_host(env: api.Environment, products: set[int] | None, target: Host
     with closing(host.client):
         try:
             host.inventory_deadline = deadline
-            store = RequestStore(env.registry, Gate(host), env, inventory_deadline=deadline, host_id=target.id)
+            store = RequestStore(
+                env.registry, Gate(host), env, inventory_deadline=deadline, host_id=target.id, default=target.is_default
+            )
             if products is not None:
                 host.inventory_generations = partial(visible_generations, store, products=products)
 
@@ -219,7 +251,7 @@ def read_from_host(env: api.Environment, products: set[int] | None, target: Host
 
             lanes = Lanes(
                 host,
-                TraefikProxy(host, attached_address=target.address if target.id else None),
+                TraefikProxy(host, attached_address=None if target.is_default else target.address),
                 read_working=store.working,
                 read_unfinished=store.unfinished,
                 read_cancels=store.recent_cancels,

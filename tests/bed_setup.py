@@ -62,7 +62,7 @@ def registry_auth(control: list[str], registry: str) -> str:
     return json.dumps({"auths": {registry: {"auth": token}}})
 
 
-def prepare_odoo_images(control: list[str], scratch: list[str], scratch_address: str) -> None:
+def prepare_odoo_images(control: list[str], scratch: list[str], paired: str) -> None:
     images = (build_of(RUN), build_of(LATER_RUN))
     missing = on_bed(
         scratch,
@@ -78,12 +78,32 @@ umask 077
 config=$(mktemp -d)
 trap 'unlink "$config/config.json"; rmdir "$config"' EXIT
 cat > "$config/config.json"
+base=tls/hosts/{shlex.quote(paired)}
+certificate="$base/current"
+generation=$(basename "$(readlink -f "$certificate")")
 for image in {shlex.join(missing)}; do
-    docker --config "$config" --host {shlex.quote(f"tcp://{scratch_address}:2376")} --tlsverify \\
-        --tlscacert tls/ca.pem --tlscert tls/cert.pem --tlskey tls/key.pem pull --quiet "$image"
+    docker --config "$config" --host "$(cat "$base/address")" --tlsverify \\
+        --tlscacert "$certificate/ca.pem" --tlscert "$certificate/executor.pem" \\
+        --tlskey "executor-tls/{shlex.quote(paired)}/$generation/key.pem" pull --quiet "$image"
 done
 """
     on_bed(control, command, given=registry_auth(control, registry))
+
+
+def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str) -> str:
+    slug = shlex.quote(name)
+    verify = f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {slug}"
+    root = f"{DEPLOY}/tls/hosts/{slug}"
+    ready = on_bed(control, f"if test -e {root}/approved; then echo approved; elif test -L {root}/current; then echo prepared; fi")
+    if not ready:
+        if len(control) != 1 or len(scratch) != 1:
+            raise ValueError("Use the assigned single-command test-bed helpers to prepare an attachment.")
+        subprocess.run([ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"], check=True)  # noqa: S603
+    if ready != "approved":
+        on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
+        on_bed(control, "systemctl start launchplane-host-renewal.service")
+    on_bed(control, verify)
+    return on_bed(control, f"cat {root}/address")
 
 
 def deployed_settings(
@@ -103,6 +123,8 @@ def deployed_settings(
         if on_bed(control, command) != "1":
             raise RuntimeError(f"The test probe was not enabled in {names[role]}.")
     worker = names["LAUNCHPLANE_WORKER_CONTAINER"]
+    paired = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_DEFAULT_HOST"]))
+    docker_address = prepare_paired_host(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"], paired)
     storage = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_STORAGE_DATASET"]))
     if not storage:
         raise RuntimeError("Set LAUNCHPLANE_STORAGE_DATASET to the scratch bed's delegated filesystem before running the suite.")
@@ -111,7 +133,7 @@ def deployed_settings(
         scratch, f"docker image inspect {image} >/dev/null 2>&1 || sh -s", given=(ROOT / "deploy/build-storage-helper").read_text()
     )
     if not public_fixtures:
-        prepare_odoo_images(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"])
+        prepare_odoo_images(control, scratch, paired)
     url = test_url(env["LAUNCHPLANE_URL"])
     visitor = env.get("LAUNCHPLANE_VISITOR_URL") or urlunsplit(("http", f"{env['LAUNCHPLANE_SCRATCH_ADDRESS']}:80", "", "", ""))
     return (
@@ -127,6 +149,7 @@ def deployed_settings(
             "LAUNCHPLANE_ODOO_DEPLOY": DEPLOY,
             "LAUNCHPLANE_VISITOR_URL": visitor,
             "LAUNCHPLANE_STORAGE_DATASET": storage,
+            "LAUNCHPLANE_TEST_DOCKER_PORT": str(urlsplit(docker_address).port),
             "LAUNCHPLANE_TEST_WEBSITE": env.get("LAUNCHPLANE_TEST_WEBSITE") or "people-watch-site",
         }
     )

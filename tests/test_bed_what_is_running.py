@@ -11,6 +11,7 @@ from launchplane.running import RunningAnswer
 from tests.bed import (
     CONTROL_SHELL,
     SCRATCH_ADDRESS,
+    SCRATCH_DOCKER_PORT,
     ask,
     needs_test_bed,
     odoo_pid,
@@ -55,7 +56,7 @@ def control_cut_off_from_scratch() -> Generator[None]:
         assert owner.stdin is not None and owner.stdout is not None
         owner.stdin.write(
             f"create table ip {table} {{ flags owner; chain output {{ type filter hook output priority filter; "
-            f"ip daddr {address} tcp dport 2376 drop; }}; }}\n"
+            f"ip daddr {address} tcp dport {SCRATCH_DOCKER_PORT} drop; }}; }}\n"
         )
         owner.stdin.flush()
         assert table in owner.stdout.readline(), "Could not start the watch's connection cut"

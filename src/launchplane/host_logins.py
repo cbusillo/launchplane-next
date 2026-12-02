@@ -30,6 +30,7 @@ from launchplane.docker_answers import (
     LoginRemovalRefused,
     attempting,
     checked,
+    command_by_name,
     command_result,
     observing,
 )
@@ -54,13 +55,19 @@ class AccessRulesMismatch(ContainerHostRefused):
 
 
 class HostLogins:
-    def __init__(self, client: docker.DockerClient, address: str, secrets: HostSecrets) -> None:
+    def __init__(self, client: docker.DockerClient, address: str, secrets: HostSecrets, *, restricted: bool = False) -> None:
         self.client = client
         self.address = address
         self.secrets = secrets
+        self.restricted = restricted
 
     def answer(self, database: str, attempt: str, ask: Ask) -> str:
-        result = command_result(self.client.containers.get(database), psql_command(ask))
+        command = psql_command(ask)
+        result = (
+            command_by_name(self.client, database, command)
+            if self.restricted
+            else command_result(self.client.containers.get(database), command)
+        )
         if not result.succeeded:
             raise ContainerHostError(
                 f"{attempt} in the database {database} on {self.address} failed: {result.output or 'no answer'}"

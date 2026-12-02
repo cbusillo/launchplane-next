@@ -67,7 +67,7 @@ While an offline upgrade is pending or activating, operator commands that write 
 
 On a bed that ran the prototype, the upgrade also stops, disables and removes that service and its installed command. Replace bookmarks and API URLs on port 8700 with the Odoo URL on 8701. The browser opens **Launchplane → Lanes** at `/odoo/launchplane-lanes`. API callers use the same request and inventory paths with a scoped Odoo bearer.
 
-A fresh bed gets its scratch certificates through `./scripts/deploy-control`. The client material goes into the installation’s `tls/` directory. See [the bed settings](docs/what-is-running.md#choosing-the-test-bed).
+A fresh bed gets its paired scratch attachment through `./scripts/setup-bed-tests`. The web and executor use separate credentials. See [the bed settings](docs/what-is-running.md#choosing-the-test-bed).
 
 ## Client issue reports
 

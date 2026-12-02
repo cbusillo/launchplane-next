@@ -78,16 +78,20 @@ def move_with_unstamped_volume(env: api.Environment, name: str, lane: str, build
     from unittest.mock import patch
 
     from launchplane.act import Lanes
-    from launchplane.container_host import ContainerHost
     from launchplane.product import Product
     from launchplane.proxy import TraefikProxy
     from launchplane.record import Asked, Gate
     from launchplane.worker import Worker
 
+    from ..boundary import process_secrets
+    from ..hosts import lane_host
     from ..store import RequestStore
 
-    host = ContainerHost.from_environment()
-    store = RequestStore(env.registry, Gate(host))
+    target = lane_host(env, name, lane)
+    if target is None:
+        raise RuntimeError("The bed fixture has no attached Docker host.")
+    host = target.connect(process_secrets)
+    store = RequestStore(env.registry, Gate(host), host_id=target.id, default=target.is_default)
     description = Product.model_validate(env["launchplane.product"].search([("name", "=", name)])["description"])
     worker = Worker(store, Lanes(host, TraefikProxy(host), lambda _: description), host)
     create = host.create_data_set_volume

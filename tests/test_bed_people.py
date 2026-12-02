@@ -344,11 +344,13 @@ for pair in host.read(target).data_sets:
         lanes.retire(*target, pair.data_set)
 lanes.retire(*target)
 """,
+            executor=True,
         )
         if legacy:
             odoo_shell(
                 "from odoo.addons.launchplane.tests.people import move_with_unstamped_volume\n"
-                f"move_with_unstamped_volume(env, {name!r}, {lane!r}, {image!r})"
+                f"move_with_unstamped_volume(env, {name!r}, {lane!r}, {image!r})",
+                executor=True,
             )
         status, answer = move_lane(name, lane, image)
         assert status == 200, answer

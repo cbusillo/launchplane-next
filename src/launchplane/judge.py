@@ -467,7 +467,7 @@ def login_findings(lane: LaneReading) -> list[Found]:
     findings: list[Found] = []
     for database in lane.databases:
         subject, unheld = database.container, database.unheld_logins
-        if database.state != InstanceState.RUNNING or not database.accepts_connections:
+        if database.state != InstanceState.RUNNING or not (database.accepts_connections or isinstance(unheld, Unread)):
             continue
         if isinstance(unheld, tuple):
             held_by_none = [

@@ -3,13 +3,14 @@
         <field name="name">launchplane.host.kanban</field>
         <field name="model">launchplane.host</field>
         <field name="arch" type="xml">
-            <kanban quick_create="false">
+            <kanban create="false" quick_create="false">
                 <templates>
                     <t t-name="card">
                         <strong><field name="name"/></strong>
                         <div><field name="condition"/></div>
                         <div><field name="product_names"/></div>
                         <div>Certificate expires <field name="expiry"/></div>
+                        <div>Server issuer expires <field name="issuer_expiry"/></div>
                         <div>Checked <field name="checked"/></div>
                         <div class="text-break"><field name="problem"/></div>
                     </t>
@@ -21,7 +22,7 @@
         <field name="name">launchplane.host.form</field>
         <field name="model">launchplane.host</field>
         <field name="arch" type="xml">
-            <form edit="false" delete="false" duplicate="false">
+            <form create="false" edit="false" delete="false" duplicate="false">
                 <sheet>
                     <group><field name="name"/></group>
                     <group invisible="not id">
@@ -30,6 +31,7 @@
                         <field name="condition"/>
                         <field name="product_names"/>
                         <field name="expiry"/>
+                        <field name="issuer_expiry"/>
                         <field name="checked"/>
                         <field name="problem"/>
                     </group>

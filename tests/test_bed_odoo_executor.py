@@ -20,6 +20,7 @@ from tests.bed import (
     CONTROL_SHELL,
     LAUNCHPLANE_URL,
     SCRATCH_ADDRESS,
+    SCRATCH_DOCKER_PORT,
     crash_odoo_service,
     describe_bed_product,
     executor_container,
@@ -215,7 +216,7 @@ def test_killing_one_process_preserves_the_admission_and_the_single_host_switch(
 def block_gate_replies(pid: int, address: str) -> Generator[str]:
     table = f"reply_watch_{uuid4().hex[:12]}"
     namespace = f"nsenter -t {pid} -n"
-    peer = f"ip saddr {address} tcp sport 2376"
+    peer = f"ip saddr {address} tcp sport {SCRATCH_DOCKER_PORT}"
     # An owner table disappears even if the watch dies while Docker is replying.
     command = [*CONTROL_SHELL, f"exec {namespace} timeout 45 stdbuf -oL nft -i -e"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:  # noqa: S603
@@ -250,9 +251,9 @@ def drop_switch_reply(pid: int, path: str, monitor: str, build: str) -> None:
         wait_for(lambda: server_answering(web(LEFT)) == SERVERS[build], seconds=10)
         assert server_answering(web(RIGHT)) == SERVERS[A]
         [port] = blocked_ports(pid, table)
-        match = f"'( dst {address} and dport = :2376 and sport = :{port} )'"
+        match = f"'( dst {address} and dport = :{SCRATCH_DOCKER_PORT} and sport = :{port} )'"
         reset = on_control(f"nsenter -t {pid} -n ss -HntK state established {match}")
-        assert f":{port} " in reset and f"{address}:2376" in reset, reset
+        assert f":{port} " in reset and f"{address}:{SCRATCH_DOCKER_PORT}" in reset, reset
         sys.stdout.write(f"{path}: gate returned on scratch, one rename, worker {pid} reply blocked; reset {reset.strip()}\n")
 
 

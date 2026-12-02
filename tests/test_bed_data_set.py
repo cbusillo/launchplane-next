@@ -15,6 +15,7 @@ import pytest
 
 from launchplane.secret_boundary import SECRET_REMOVED
 from tests.bed import (
+    SCRATCH_DOCKER_PORT,
     UnexpectedAnswer,
     ask,
     ask_and_wait,
@@ -324,7 +325,7 @@ def test_a_quiet_instance_reaches_nothing_outside_until_given_a_way_out(lane_on_
     [background_service] = lane_on_a.background_services
     attempts = {
         "the control host": (on_control("hostname -I").split()[0], 22),
-        "the Docker host": (scratch_ip(), 2376),
+        "the Docker host": (scratch_ip(), SCRATCH_DOCKER_PORT),
         "the listener on the Docker host": (scratch_ip(), LISTENER_PORT),
     }
 

@@ -2,7 +2,8 @@ from tests.bed import odoo_shell
 
 
 def on_fixture_lane(product: str, lane: str, action: str) -> str:
-    return odoo_shell(f"""from launchplane.act import Lanes
+    return odoo_shell(
+        f"""from launchplane.act import Lanes
 from launchplane.container_host import ContainerHost
 from launchplane.instance import LaneBuild, new_generation
 from launchplane.proxy import TraefikProxy
@@ -16,7 +17,9 @@ lanes = Lanes(host, TraefikProxy(host), lambda _: description)
 generation = new_generation()
 witness = Witness(generation=generation, attempt=1)
 {action}
-""")
+""",
+        executor=True,
+    )
 
 
 def remove_fixture_lane(product: str, lane: str) -> None:

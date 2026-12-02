@@ -117,15 +117,27 @@ private_sql() {
     docker exec "$db" psql -XqAt -v ON_ERROR_STOP=1 -U odoo -d launchplane_odoo -c "$1"
 }
 before_attempt=$(private_sql 'SELECT coalesce(max(id),0) FROM launchplane_attempt')
+host_records=$(private_sql "SELECT name || '|' || address FROM launchplane_host ORDER BY name")
 docker run --pull never -d --label "$owner=$generation" --name "$worker" --network none --user "$actor" -e HOME=/volumes/data \
+    -e "LAUNCHPLANE_REHEARSAL_HOSTS=$host_records" -e "LAUNCHPLANE_DEFAULT_HOST=${LAUNCHPLANE_DEFAULT_HOST:-paired-scratch}" \
     -v "$socket:/var/run/postgresql" -v "$files:/volumes/data" -v "$PWD/odoo.conf:/etc/odoo.conf:ro" \
     --entrypoint sh "$build" -ec '
         umask 077
         certs=$(mktemp -d)
         openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=isolated-control-check \
             -keyout "$certs/key.pem" -out "$certs/cert.pem" >/dev/null 2>&1
-        ln "$certs/cert.pem" "$certs/ca.pem"
-        export LAUNCHPLANE_CONTAINER_HOST=tcp://127.0.0.1:2376 LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS="$certs"
+        while IFS="|" read -r name address; do
+            case "$name" in ""|*[!a-z0-9-]*) continue;; esac
+            host="$certs/hosts/$name"
+            mkdir -p "$host/current"
+            printf %s "$address" > "$host/address"
+            ln "$certs/cert.pem" "$host/current/ca.pem"
+            ln "$certs/cert.pem" "$host/current/cert.pem"
+            ln "$certs/key.pem" "$host/current/key.pem"
+        done <<HOSTS
+$LAUNCHPLANE_REHEARSAL_HOSTS
+HOSTS
+        export LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS="$certs"
         exec odoo lane_worker -c /etc/odoo.conf
     ' >/dev/null
 i=0

@@ -4,7 +4,7 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from odoo import api, models
+from odoo import api, fields, models
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.sql_db import connection_info_for  # pyright: ignore[reportUnknownVariableType]
@@ -80,15 +80,23 @@ class RequestStore:
         *,
         inventory_deadline: float | None = None,
         host_id: int | None = None,
+        default: bool = False,
     ) -> None:
         self.registry = registry
         self.gate = gate
         self.reader = reader
         self.inventory_deadline = inventory_deadline
         self.host_id = host_id
+        self.default = default
 
-    def on_host(self) -> list[tuple[str, str, int | bool]]:
-        return [("lane_id.host_id", "=", self.host_id or False)]
+    def on_host(self) -> fields.Domain:
+        unassigned = fields.Domain("host_id", "=", False)
+        lane_host = fields.Domain("lane_id.host_id", "=", self.host_id or False)
+        if self.host_id is None:
+            return unassigned & (fields.Domain("lane_id", "=", False) | lane_host)
+        if self.default:
+            lane_host |= fields.Domain("lane_id", "=", False) | fields.Domain("lane_id.host_id", "=", False)
+        return fields.Domain("host_id", "=", self.host_id) | (unassigned & lane_host)
 
     @contextmanager
     def transaction(self) -> Generator[api.Environment]:
@@ -235,11 +243,13 @@ class RequestStore:
                 lanes = env["launchplane.lane.registration"]
                 registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
                 if not registration:
-                    if product["host_id"].id != (self.host_id or False):
+                    if not self.matches_host(product["host_id"].id):
                         raise Refused("The product's host changed during admission. Retry the request.")
                     registration = lanes.create({"product_id": product.id, "name": asked.lane, "host_id": self.host_id or False})
-                elif registration["host_id"].id != (self.host_id or False):
+                elif not self.matches_host(registration["host_id"].id):
                     raise Refused("The lane's host changed during admission. Retry the request.")
+                elif not registration["host_id"] and self.host_id:
+                    registration.write({"host_id": self.host_id})
                 matching = model.create(
                     asked.model_dump(mode="json")
                     | {
@@ -248,12 +258,16 @@ class RequestStore:
                         "asked_by_id": by,
                         "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None),
                         "lane_id": registration.id,
+                        "host_id": registration["host_id"].id or False,
                         "product_id": product.id,
                     }
                 )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
             records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
             return as_request(matching)
+
+    def matches_host(self, assigned: int | bool) -> bool:
+        return assigned == (self.host_id or False) or (self.default and assigned is False)
 
     def read(self, request: int) -> Kept | None:
         with self.transaction() as env:
