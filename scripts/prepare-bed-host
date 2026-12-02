@@ -33,9 +33,9 @@ install_file() {
     fi
     install -d -m 0700 /etc/launchplane-docker-tls /var/lib/launchplane-docker-tls
 '
-install_file "$scratch" /etc/launchplane-docker-tls/haproxy.cfg deploy/odoo/launchplane-docker-tls.haproxy
 install_file "$scratch" /etc/launchplane-docker-tls/zfs.py src/launchplane/zfs_clone.py
 install_file "$scratch" /opt/launchplane-host-access.py deploy/odoo/host_access.py
+"$scratch" 'python3 /opt/launchplane-host-access.py stage-policy' < deploy/odoo/launchplane-docker-tls.haproxy
 install_file "$scratch" /etc/systemd/system/launchplane-docker-tls.service deploy/odoo/launchplane-docker-tls.service
 for unit in launchplane-host-trust.service launchplane-host-trust.timer; do
     install_file "$scratch" "/etc/systemd/system/$unit" "deploy/odoo/$unit"
@@ -85,4 +85,5 @@ systemctl start launchplane-host-trust.service
 systemctl enable --now launchplane-docker-tls.service launchplane-host-trust.timer
 SH
 printf '%s\n' "$issuer" | "$scratch" "$digest_assignment$scratch_stage"
+"$scratch" 'python3 /opt/launchplane-host-access.py deploy-listener' < deploy/odoo/launchplane-docker-tls.haproxy
 "$control" 'systemctl daemon-reload; systemctl enable --now launchplane-host-renewal.timer'

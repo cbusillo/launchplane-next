@@ -332,15 +332,27 @@ class RequestLoop:
     answers: list[str] = field(default_factory=list[str])
     failures: list[str] = field(default_factory=list[str])
     running: bool = True
+    outage_since: float | None = None
+    longest_outage: float = 0
+    last_answer_at: float = 0
 
     def run(self) -> None:
         while self.running:
+            started = time.monotonic()
             try:
                 self.answers.append(self.request_once())
+                self.last_answer_at = time.monotonic()
+                if self.outage_since is not None:
+                    self.longest_outage = max(self.longest_outage, self.last_answer_at - self.outage_since)
+                    self.outage_since = None
             # Every answer that is not whole counts: one cut off mid-body is no OSError.
             except (OSError, http.client.HTTPException, UnexpectedAnswer) as error:
                 self.failures.append(f"{datetime.now(UTC):%H:%M:%S.%f} {error!r}")
+                if self.outage_since is None:
+                    self.outage_since = started
             time.sleep(PAUSE_THAT_KEEPS_CLIENT_PORTS_FREE)
+        if self.outage_since is not None:
+            self.longest_outage = max(self.longest_outage, time.monotonic() - self.outage_since)
 
     def answers_in_order(self) -> list[str]:
         return [answer for index, answer in enumerate(self.answers) if index == 0 or self.answers[index - 1] != answer]

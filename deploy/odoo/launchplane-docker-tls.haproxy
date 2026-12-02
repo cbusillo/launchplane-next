@@ -3,6 +3,7 @@ global
     group docker
     ssl-load-extra-files key
     tune.ssl.cachesize 0
+    set-var proc.launchplane_policy str(__LAUNCHPLANE_POLICY__)
 
 defaults
     mode http
@@ -18,4 +19,5 @@ listen docker-api
     http-request allow unless web
     http-request allow if reading web_read
     http-request deny
+    http-after-response set-header X-Launchplane-Policy %[var(proc.launchplane_policy)]
     server docker /run/docker.sock

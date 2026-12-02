@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import ssl
 import subprocess
 import sys
@@ -21,6 +22,11 @@ TRUST_CONTAINER = "launchplane-docker-tls-handoff"
 TRUST_INBOX = Path("/var/lib/launchplane-docker-tls")
 API_TLS = Path("/etc/launchplane-docker-tls")
 TRUST_BUNDLE = API_TLS / "ca.pem"
+POLICY = API_TLS / "haproxy.cfg"
+POLICY_MARK = b"__LAUNCHPLANE_POLICY__"
+POLICY_DECLARATION = re.compile(rb"(?m)^[ \t]+set-var proc\.launchplane_policy str\(([a-f0-9]{64})\)$")
+MASTER_SOCKET = "/run/launchplane-docker-tls/master.sock"
+NATIVE_OVERRIDE = Path("/etc/systemd/system/docker.service.d/launchplane-tls.conf")
 SERVER_TLS = API_TLS / "server"
 CERTIFICATE = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
 GENERATION = re.compile(r"[0-9a-f]{32}")
@@ -593,6 +599,147 @@ def reload_listener() -> None:
         why="The attached Docker API listener could not load the staged TLS files.",
         seconds=APPLY_SECONDS,
     )
+    if running_policy() != saved_policy():
+        raise RenewalFailed("HAProxy did not load the saved Docker access policy.")
+
+
+def runtime(command: str) -> bytes:
+    return checked(
+        "socat",
+        "-T2",
+        "-",
+        f"UNIX-CONNECT:{MASTER_SOCKET}",
+        data=f"{command}\n".encode(),
+        why="Could not read the running Docker API listener.",
+        seconds=3,
+    )
+
+
+def running_policy(process: str = "@1") -> str:
+    answer = runtime(f"{process} get var proc.launchplane_policy")
+    matched = re.search(rb"(?m)^proc\.launchplane_policy: type=str value=<([a-f0-9]{64})>$", answer)
+    return matched[1].decode() if matched else ""
+
+
+def saved_policy() -> str:
+    config = POLICY.read_bytes()
+    matched = POLICY_DECLARATION.search(config)
+    if not matched:
+        raise RenewalFailed("The saved Docker listener has no access policy fingerprint.")
+    template = config[: matched.start(1)] + POLICY_MARK + config[matched.end(1) :]
+    expected = hashlib.sha256(template).hexdigest()
+    if expected.encode() != matched[1]:
+        raise RenewalFailed("The saved Docker listener no longer matches its access policy fingerprint.")
+    return expected
+
+
+def render_policy(source: bytes) -> bytes:
+    if source.count(POLICY_MARK) != 1:
+        raise RenewalFailed("The Docker listener policy needs one fingerprint placeholder.")
+    return source.replace(POLICY_MARK, hashlib.sha256(source).hexdigest().encode())
+
+
+def stage_policy(source: bytes) -> None:
+    config = render_policy(source)
+    if POLICY.is_file() and POLICY.read_bytes() == config:
+        return
+    address = API_TLS / "address"
+    if address.is_file():
+        with TemporaryDirectory(dir=API_TLS) as directory:
+            candidate = Path(directory) / "haproxy.cfg"
+            candidate.write_bytes(config)
+            checked(
+                "env",
+                address.read_text().strip(),
+                "haproxy",
+                "-c",
+                "-q",
+                "-f",
+                str(candidate),
+                why="The proposed Docker access policy is invalid.",
+            )
+    atomic(POLICY, config)
+
+
+def draining_workers() -> set[int]:
+    old = runtime("show proc").partition(b"# old workers\n")[2].partition(b"# programs")[0]
+    return {int(columns[0]) for line in old.splitlines() if len(columns := line.split()) > 1 and columns[1] == b"worker"}
+
+
+def terminate_worker(pid: int) -> None:
+    if sys.platform != "linux":
+        raise RenewalFailed("Docker listener revocation requires Linux process handles.")
+    try:
+        descriptor = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        if pid in draining_workers():
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    finally:
+        os.close(descriptor)
+
+
+def native_listens() -> bool:
+    return bool(checked("ss", "-H", "-ltn", "sport", "=", ":2376", why="Could not check the previous Docker listener.").strip())
+
+
+def retire_native() -> None:
+    listening = native_listens()
+    if not NATIVE_OVERRIDE.is_file() and not listening:
+        return
+    if listening and checked(*DOCKER, "ps", "-q", why="Could not check which containers need Docker live restore.").strip():
+        live = checked(*DOCKER, "info", "--format", "{{.LiveRestoreEnabled}}", why="Could not check Docker live restore.")
+        if live.strip() != b"true":
+            raise RenewalFailed("Docker live restore is off. The previous listener was kept.")
+    NATIVE_OVERRIDE.unlink(missing_ok=True)
+    checked("systemctl", "daemon-reload", why="Could not remove the previous Docker listener rule.")
+    if listening:
+        checked(
+            "systemctl", "restart", "docker.service", why="Could not retire the previous Docker listener.", seconds=APPLY_SECONDS
+        )
+    if native_listens():
+        raise RenewalFailed("The previous Docker API listener still owns port 2376.")
+
+
+def deploy_listener() -> None:
+    check_server_identity()
+    with (API_TLS / "trust.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stage_policy(sys.stdin.buffer.read())
+        expected = saved_policy()
+        if running_policy() != expected:
+            reload_listener()
+        for pid in draining_workers():
+            if running_policy(f"@!{pid}") != expected:
+                terminate_worker(pid)
+        retire_native()
+        if running_policy() != expected:
+            raise RenewalFailed("The Docker listener policy changed during cutover.")
+        (API_TLS / "web.lua").unlink(missing_ok=True)
+
+
+def issuer_fingerprints(bundle: bytes) -> set[str]:
+    return {hashlib.sha1(certificate, usedforsecurity=False).hexdigest().upper() for certificate in issuers(bundle)}
+
+
+def running_issuers(process: str = "@1") -> set[str]:
+    answer = runtime(f"{process} show ssl ca-file {TRUST_BUNDLE}")
+    return {fingerprint.decode() for fingerprint in re.findall(rb"SHA1 FingerPrint: ([A-F0-9]{40})", answer)}
+
+
+def finish_revocations(revoked: bytes) -> None:
+    revoked_ids = issuer_fingerprints(revoked)
+    if not revoked_ids:
+        return
+    if running_issuers() & revoked_ids:
+        raise RenewalFailed("The active Docker listener still trusts a revoked issuer.")
+    for pid in draining_workers():
+        trusted = running_issuers(f"@!{pid}")
+        if not trusted or trusted & revoked_ids:
+            terminate_worker(pid)
 
 
 def apply_trust() -> None:
@@ -609,12 +756,15 @@ def apply_trust_locked() -> None:
     pending = API_TLS / "trust.pending"
     current = TRUST_BUNDLE.read_bytes() if TRUST_BUNDLE.is_file() else b""
     allowed = without_revoked(current)
-    if allowed != current or pending.exists():
+    revoked = API_TLS / "revoked.pem"
+    if allowed != current or (revoked.is_file() and running_issuers() & issuer_fingerprints(revoked.read_bytes())):
         publish_trust(current, allowed)
         current = TRUST_BUNDLE.read_bytes()
+    if revoked.is_file():
+        finish_revocations(revoked.read_bytes())
+    previous = reconcile_owned(owned, pending, current)
     request = (TRUST_INBOX / "managed.pem").read_bytes()
     requested = validate_bundle(request)
-    previous = owned.read_bytes() if owned.exists() else b""
     former = issuers(previous)
     if requested.keys() == former.keys():
         return
@@ -622,8 +772,29 @@ def apply_trust_locked() -> None:
         raise RenewalFailed("The trust proposal would remove every currently trusted Launchplane issuer.")
     after = without_revoked(merge_trust(current, previous, request))
     validate_bundle(after)
+    atomic(pending, request)
     publish_trust(current, after)
     atomic(owned, request)
+    clear_pending(pending)
+
+
+def reconcile_owned(owned: Path, pending: Path, current: bytes) -> bytes:
+    previous = owned.read_bytes() if owned.exists() else b""
+    if not pending.is_file():
+        return previous
+    proposal = pending.read_bytes()
+    publish_trust(current, current)
+    proposed = issuer_fingerprints(without_revoked(proposal))
+    if issuers(proposal) and proposed <= running_issuers():
+        atomic(owned, proposal)
+        previous = proposal
+    clear_pending(pending)
+    return previous
+
+
+def clear_pending(pending: Path) -> None:
+    pending.unlink()
+    sync_directory(pending.parent)
 
 
 def without_revoked(bundle: bytes) -> bytes:
@@ -634,13 +805,13 @@ def without_revoked(bundle: bytes) -> bytes:
 def publish_trust(current: bytes, after: bytes) -> None:
     if not issuers(after):
         after = (SERVER_TLS / "current" / "issuer.pem").read_bytes()
-    pending = API_TLS / "trust.pending"
-    atomic(pending, b"reload\n")
     if after != current:
         atomic(TRUST_BUNDLE, after)
-    reload_listener()
-    pending.unlink()
-    sync_directory(pending.parent)
+        reload_listener()
+    elif running_issuers() != issuer_fingerprints(after):
+        reload_listener()
+    if running_issuers() != issuer_fingerprints(after):
+        raise RenewalFailed("The running Docker listener did not load the saved client issuers.")
 
 
 def revoke_issuers(certificates: bytes) -> None:
@@ -655,7 +826,9 @@ def revoke_issuers_locked(certificates: bytes) -> None:
     former = issuers(revoked.read_bytes()) if revoked.exists() else {}
     atomic(revoked, b"".join((former | requested).values()))
     current = TRUST_BUNDLE.read_bytes()
+    bundle = revoked.read_bytes()
     publish_trust(current, without_revoked(current))
+    finish_revocations(bundle)
 
 
 def revoke_attachment() -> None:
@@ -972,7 +1145,12 @@ def apply_scratch() -> None:
 
 
 def main() -> None:
-    scratch_actions = {"apply": apply_scratch, "check-server": check_server_identity}
+    scratch_actions = {
+        "apply": apply_scratch,
+        "check-server": check_server_identity,
+        "deploy-listener": deploy_listener,
+        "stage-policy": lambda: stage_policy(sys.stdin.buffer.read()),
+    }
     if len(sys.argv) == 2 and (scratch_action := scratch_actions.get(sys.argv[1])):
         scratch_action()
         return

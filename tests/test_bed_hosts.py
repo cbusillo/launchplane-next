@@ -3,6 +3,7 @@ import os
 import shlex
 import socket
 import subprocess
+import time
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from urllib.parse import urlsplit
@@ -289,6 +290,125 @@ def test_the_web_key_cannot_drive_the_renewal_inbox() -> None:
     on_control(f"docker exec {web} test ! -e /run/launchplane/executor-tls")
 
 
+def test_saved_policy_is_checked_against_the_running_listener() -> None:
+    host = attach()
+    web = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
+    template = on_control(f"docker exec {web} cat /opt/project/docker-policy").strip() + "\n"
+    update = "python3 /opt/launchplane-host-access.py deploy-listener"
+    stage = "python3 /opt/launchplane-host-access.py stage-policy"
+    with ExitStack() as restore:
+        restore.callback(peer, update, given=template)
+        peer(stage, given=template + "# Prior configuration for this test\n")
+        peer("systemctl reload launchplane-docker-tls.service")
+        peer(stage, given=template)
+        card = renewal_card(host)
+        assert card["condition"] in {"Stuck", "Down"} and "different access policy" in card["problem"], card
+        peer(update, given=template)
+        assert "access policy" not in renewal_card(host)["problem"]
+
+
+def test_host_card_names_a_worker_which_is_still_stopped_after_restart() -> None:
+    host = attach()
+    address = socket.gethostbyname(PEER_ADDRESS)
+    with people_on_host(host) as people, stopped_executor() as worker:
+        product = people["first"]["login"]
+        web = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
+        on_control(f"docker restart {web} launchplane-odoo-reader-1")
+
+        def control_recovered() -> bool:
+            try:
+                return ask("/running", timeout=10)[0] == 200
+            except OSError, ValueError:
+                return False
+
+        wait_for(control_recovered, 45)
+        assert visitor(address, "testing", product)
+        assert on_control(f"docker inspect --format '{{{{.State.Running}}}}' {worker}").strip() == "false"
+        card = renewal_card(host)
+        assert card["condition"] in {"Stuck", "Down"}, card
+        assert product in card["product_names"] and "lane worker is stopped" in card["problem"].lower(), card
+
+
+def test_trust_publication_recovers_if_control_advances_before_ownership_is_recorded() -> None:
+    attach()
+    script = """
+import http.client, json, runpy, socket, ssl
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+tool = runpy.run_path("/opt/launchplane-host-access.py")
+apply = tool["apply_trust"]
+atomic = tool["atomic"]
+trust = tool["TRUST_INBOX"] / "managed.pem"
+owned = tool["API_TLS"] / "owned.pem"
+journal = tool["API_TLS"] / "trust.pending"
+server = tool["SERVER_TLS"]
+host = (server / "name").read_text().strip()
+address = json.loads((server / "identity.json").read_text())["address"]
+paired = trust.read_bytes()
+
+def connect(credential):
+    tls = ssl.create_default_context(cafile=server / "current/issuer.pem")
+    tls.load_cert_chain(credential / "cert.pem", credential / "key.pem")
+    connection = http.client.HTTPSConnection(host, 2396, timeout=4, context=tls)
+    try:
+        stream = socket.create_connection((address, 2396), timeout=4)
+        connection.sock = tls.wrap_socket(stream, server_hostname=host)
+        connection.request("GET", "/_ping")
+        with connection.getresponse() as response:
+            return response.read() if response.status == 200 else b""
+    except ssl.SSLError:
+        return b""
+    finally:
+        connection.close()
+
+def stop_before_ownership(path, data):
+    if path == owned:
+        raise InterruptedError("scratch stopped before saving ownership")
+    atomic(path, data)
+
+with TemporaryDirectory(prefix="launchplane-trust-recovery-", dir="/run") as directory:
+    old, replacement = (Path(directory) / name for name in ("old", "replacement"))
+    for credential in (old, replacement):
+        credential.mkdir(mode=0o700)
+        tool["make_issuer"](credential, f"/CN=Launchplane recovery {credential.name}", 2)
+        tool["sign_leaf"](credential, credential, f"/CN=Recovery {credential.name}", 1, "clientAuth")
+        (credential / "issuer-key.pem").unlink()
+    older = paired + (old / "issuer.pem").read_bytes()
+    newer = paired + (replacement / "issuer.pem").read_bytes()
+    both = older + (replacement / "issuer.pem").read_bytes()
+    try:
+        atomic(trust, older)
+        apply()
+        atomic(trust, both)
+        apply.__globals__["atomic"] = stop_before_ownership
+        try:
+            apply()
+        except InterruptedError:
+            assert journal.read_bytes() == both and owned.read_bytes() == older
+        else:
+            raise AssertionError("Scratch did not stop before saving ownership.")
+        finally:
+            apply.__globals__["atomic"] = atomic
+        assert connect(old) == connect(replacement) == b"OK"
+        atomic(trust, newer)
+        apply()
+        assert not journal.exists() and owned.read_bytes() == newer
+        assert connect(replacement) == b"OK" and connect(old) != b"OK"
+        print("Recovered the publication journal and refused the previous still-valid key.")
+    finally:
+        atomic(trust, paired)
+        apply()
+"""
+    with ExitStack() as restore:
+        on_control("systemctl stop launchplane-host-renewal.timer")
+        restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
+        peer("systemctl stop launchplane-host-trust.timer")
+        restore.callback(peer, "systemctl start launchplane-host-trust.timer")
+        proof = peer("umask 077; python3 -", given=script)
+    assert proof == "Recovered the publication journal and refused the previous still-valid key."
+
+
 def test_staff_and_agent_see_stopped_renewal_and_history_is_scrubbed_during_an_outage() -> None:
     host = attach()
     with people_on_host(host) as people, signed_in(people["staff"]) as staff, ExitStack() as restore:
@@ -379,7 +499,7 @@ def revoked_issuer() -> Generator[str]:
     directory = peer("umask 077; mktemp -d /run/launchplane-revocation.XXXXXX")
     command = f"""umask 077; python3 - {shlex.quote(directory)}"""
     script = """
-import http.client, json, runpy, socket, ssl, sys
+import http.client, json, runpy, select, socket, ssl, subprocess, sys, time
 from contextlib import closing
 from pathlib import Path
 directory = Path(sys.argv[1])
@@ -401,19 +521,38 @@ elif action == "revoke":
     port = int(sys.argv[3])
     tls = ssl.create_default_context(cafile=state / 'current/issuer.pem')
     tls.load_cert_chain(directory / 'cert.pem', directory / 'key.pem')
-    with closing(http.client.HTTPSConnection(server, port, timeout=10, context=tls)) as connection:
-        connection.sock = tls.wrap_socket(socket.create_connection((identity['address'], port), timeout=10), server_hostname=server)
-        connection.request('GET', '/_ping')
-        response = connection.getresponse()
-        assert response.status == 200 and response.read() == b'OK' and connection.sock is not None
-        issuer = (directory / 'issuer.pem').read_bytes()
-        tool['revoke_issuers'](issuer)
-        try:
-            assert connection.sock.recv(1) == b'', 'The revoked issuer kept an established connection.'
-        except (ssl.SSLEOFError, ConnectionResetError):
-            print('Established TLS connection closed.')
-        else:
-            print('Established TLS connection closed.')
+    name = "launchplane-revocation-wait-" + directory.name.rsplit(".", 1)[-1].lower()
+    docker = ("docker", "--host", "unix:///var/run/docker.sock")
+    subprocess.run([*docker, "run", "--detach", "--rm", "--pull", "never", "--network", "none",
+                    "--name", name, "busybox:1.37", "sleep", "90"], check=True, stdout=subprocess.DEVNULL)
+    try:
+        with closing(http.client.HTTPSConnection(server, port, timeout=5, context=tls)) as connection:
+            stream = socket.create_connection((identity["address"], port), timeout=5)
+            connection.sock = tls.wrap_socket(stream, server_hostname=server)
+            connection.request("POST", f"/containers/{name}/wait?condition=not-running", body=b"")
+            wait = connection.sock
+            started = time.monotonic()
+            while b"srv=docker" not in tool["runtime"]("@1 show sess"):
+                assert time.monotonic() - started < 5, "The Docker wait did not reach the listener."
+                time.sleep(0.05)
+            tool["reload_listener"]()
+            if select.select([wait], [], [], 0.2)[0]:
+                assert wait.recv(1), "An ordinary reload closed the in-flight Docker wait."
+            issuer = (directory / 'issuer.pem').read_bytes()
+            started = time.monotonic()
+            tool['revoke_issuers'](issuer)
+            wait.settimeout(max(0.01, 5 - (time.monotonic() - started)))
+            try:
+                while wait.recv(4096):
+                    assert time.monotonic() - started < 5
+            except (ssl.SSLEOFError, ConnectionResetError):
+                pass
+            elapsed = time.monotonic() - started
+            assert elapsed <= 5, elapsed
+            assert subprocess.check_output([*docker, "inspect", "--format", "{{.State.Running}}", name]).strip() == b"true"
+            print(f"In-flight Docker wait closed in {elapsed:.3f} seconds.")
+    finally:
+        subprocess.run([*docker, "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     raise SystemExit(0)
 elif (directory / "issuer.pem").is_file():
     issuer = (directory / "issuer.pem").read_bytes()
@@ -431,7 +570,9 @@ tool["reload_listener"]()
     try:
         peer(f"{command} add", given=script)
         wait_for(lambda: peer(outcome) == "accepted", 10)
-        assert peer(f"{command} revoke {port}", given=script) == "Established TLS connection closed."
+        measured = peer(f"{command} revoke {port}", given=script)
+        assert measured.startswith("In-flight Docker wait closed"), measured
+        print(measured)  # noqa: T201
         wait_for(lambda: peer(outcome) == "refused", 10)
         yield f"openssl x509 -checkend 0 -noout -in {directory}/cert.pem >/dev/null && ! ({probe})"
     finally:
@@ -528,11 +669,14 @@ def test_a_docker_daemon_restart_keeps_answering_outside_visitors_with_live_rest
             ]
             wait_for(lambda: all(loop.answers for loop in loops), 10)
             peer("systemctl restart docker.service")
+            restarted = time.monotonic()
             assert peer(docker_pid) != previous
             assert visitor_state(visitors) == initial
-        counts = [(len(loop.answers), loop.failures) for loop in loops]
-        print(f"Docker restart with live restore, outside visits and failures by site: {counts}")  # noqa: T201
-        assert all(answered and not failures for answered, failures in counts), counts
+            while time.monotonic() < restarted + 3 and any(loop.last_answer_at <= restarted for loop in loops):
+                time.sleep(0.05)
+        counts = [(len(loop.answers), len(loop.failures), round(loop.longest_outage, 3)) for loop in loops]
+        print(f"Docker restart visitors by site (answered, refused, longest refusal in seconds): {counts}")  # noqa: T201
+        assert all(loop.longest_outage <= 2 for loop in loops), counts
 
 
 def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:

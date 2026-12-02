@@ -16,7 +16,7 @@ from pydantic import BaseModel, ValidationError
 
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
-from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
+from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, check_listener_policy, server_certificate
 from launchplane.instance import InstanceState, OnHost, Reading
 from launchplane.judge import Condition, Standing
 from launchplane.proxy import ProxyError, TraefikProxy
@@ -25,6 +25,7 @@ from launchplane.running import RunningAnswer, running_answer
 from launchplane.secret_boundary import JsonValue, cleaned, cleaned_body
 
 from .boundary import process_secrets
+from .executor import executor_running
 from .hosts import Host, HostRecord, attached_hosts, default_host_record, host_connection
 from .operations import OperationsUnavailable, call_operation, is_reader
 from .people import can_read_host, visible_products
@@ -134,6 +135,10 @@ def describe_host(env: api.Environment, row: HostRecord) -> Card:
     products = ", ".join(sorted(registered | {f"{name} (unregistered)" for name in discovered}))
     checked = relative_time(datetime.fromisoformat(answer["read_at"]), datetime.now(UTC))
     problems = [line for lane in answer["lanes"] for line in card_problems(lane)]
+    if not executor_running():
+        problems.insert(0, "The lane worker is stopped. Control administrator acts next.")
+    if policy_problem := listener_problem(target):
+        problems.insert(0, policy_problem)
     if renewal:
         problems.insert(0, renewal)
     inactive = any(
@@ -142,6 +147,16 @@ def describe_host(env: api.Environment, row: HostRecord) -> Card:
     )
     condition = "Down" if inactive else "Stuck" if problems else "Healthy"
     return Card(products, condition, checked, expiry, "\n".join(problems), issuer_expiry)
+
+
+def listener_problem(target: Host) -> str:
+    try:
+        check_listener_policy(target.address, target.credentials)
+    except ValueError as error:
+        return str(error)
+    except OSError:
+        return "The running Docker access policy could not be checked. Control administrator acts next."
+    return ""
 
 
 def card_problems(lane: dict[str, Any]) -> list[str]:

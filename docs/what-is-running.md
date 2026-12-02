@@ -101,11 +101,13 @@ The application uses the Docker SDK over mutual TLS with recorded attachments. `
 
 Use `./scripts/prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS CLIENT_DAYS [SERVER_DAYS]` to prepare an assigned scratch host. The helper sets up HAProxy on port 2396 to authenticate the attachment and forward Docker API calls to the local socket. The control administrator runs `./upgrade-offline --guard python3 host_access.py attach NAME` from the installed control directory. That command records the attachment in Odoo and authorizes activation on the control host. The timer verifies both roles before making access available. Assign the host to a product before its first lane request. Existing lanes keep their recorded host.
 
-On scratch, run `python3 /opt/launchplane-host-access.py revoke-issuer ISSUER.pem` to revoke an issuer from the listener. This command takes the same lock as automatic renewal. It records the revocation before reloading TLS, so later proposals leave the issuer revoked. For a withdrawn attachment, the control timer hides its local keys and asks scratch to retire its issuers. An unreachable scratch leaves the withdrawal pending and the host card Stuck.
+On scratch, run `python3 /opt/launchplane-host-access.py revoke-issuer ISSUER.pem` to revoke an issuer from the listener. This command takes the same lock as automatic renewal. It records the revocation before reloading TLS, so later proposals leave the issuer revoked. Explicit revocation closes connections in draining HAProxy workers that still trust the revoked issuer, including other calls on those workers. The bed test checks that an in-flight call closes within five seconds. For a withdrawn attachment, the control timer hides its local keys and asks scratch to retire its issuers. An unreachable scratch leaves the withdrawal pending and the host card Stuck.
 
 The Hosts card reads Docker and shows the earlier expiry of the client certificate and the server certificate presented by the Docker API endpoint. It reports the check time, visible products and any part that failed or could not be read. Unregistered products are visible to operators. An administrator also sees renewal failures and when to act. Request history remains available if a product host is unreachable. When some hosts answer, `/running` includes their inventory and reports the other failures in `host_errors`.
 
-The timers renew both leaves and the server issuer. The card shows the effective expiry and the server issuer's own expiry. Scratch keeps each server leaf key private. Both Odoo roles prove the replacement before scratch retires the old credential. A server replacement without confirmation returns to its previous certificate within two minutes. Connections using retired trust close within five seconds of a reload. HAProxy applies the changes while Docker keeps serving visitor traffic. To check the Launchplane site from outside control, use `/web/health?db_server_status=1` with a request timeout.
+The timers renew both leaves and the server issuer. The card shows the effective expiry and the server issuer's own expiry. Before showing Healthy, it checks the running Docker access policy and the lane worker. Normal deployment verifies the new policy from the running HAProxy process and retires the previous native listener and its rules.
+
+Scratch keeps each server leaf key private. Both Odoo roles prove the replacement before scratch retires the old credential. A server replacement without confirmation returns to its previous certificate within two minutes. HAProxy reloads gracefully during routine renewal, and Docker keeps running. A standalone Docker daemon restart can refuse visitor connections. The bed test records the longest observed interruption for each site and allows up to two seconds. To check the Launchplane site from outside control, use `/web/health?db_server_status=1` with a request timeout.
 
 ## Choosing the test bed
 
@@ -145,4 +147,4 @@ The self-release, pre-upgrade, cold-fetch and OPW-sized watches have dedicated f
 uv run pytest -v tests/test_bed_what_is_running.py
 ```
 
-The host-cut case isolates the actual web process network and checks that an unreachable scratch returns an error.
+The host-cut case isolates the private reader's network and checks that an unreachable scratch returns an error.

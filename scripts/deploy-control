@@ -218,19 +218,16 @@ BASH
 on_control "$activate" "$tag"
 paired=$("${scratch_shell[@]}" 'if test -s /etc/launchplane-docker-tls/ca.pem; then echo attached; fi')
 if [[ $paired == attached ]]; then
-    IFS= read -r -d '' update_listener <<'BASH' || true
+    IFS= read -r -d '' install_access <<'BASH' || true
         set -eu
-        cd /etc/launchplane-docker-tls
         umask 077
-        next=$(mktemp .listener.XXXXXX)
-        trap 'rm -f "$next"' EXIT
-        cat > "$next"
-        if cmp -s "$next" haproxy.cfg; then exit 0; fi
-        set -a; . ./address; set +a
-        haproxy -c -q -f "$next"
-        mv -f "$next" haproxy.cfg
-        systemctl reload launchplane-docker-tls.service
-        rm -f web.lua
+        file=$(mktemp /opt/.launchplane-host-access.XXXXXX)
+        trap 'rm -f "$file"' EXIT
+        cat > "$file"
+        chmod 0644 "$file"
+        mv -f "$file" /opt/launchplane-host-access.py
 BASH
-    "${scratch_shell[@]}" "$update_listener" < deploy/odoo/launchplane-docker-tls.haproxy
+    "${scratch_shell[@]}" "$install_access" < deploy/odoo/host_access.py
+    "${scratch_shell[@]}" 'python3 /opt/launchplane-host-access.py deploy-listener' \
+        < deploy/odoo/launchplane-docker-tls.haproxy
 fi

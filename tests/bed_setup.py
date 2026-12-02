@@ -104,28 +104,7 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
         on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
         on_bed(control, "systemctl start launchplane-host-renewal.service")
     on_bed(control, verify)
-    retire_native_docker_tls(scratch)
-    on_bed(control, verify)
     return on_bed(control, f"cat {root}/address")
-
-
-def retire_native_docker_tls(scratch: list[str]) -> None:
-    on_bed(
-        scratch,
-        """
-set -eu
-override=/etc/systemd/system/docker.service.d/launchplane-tls.conf
-[ -f "$override" ] || exit 0
-if [ -n "$(docker ps -q)" ] && [ "$(docker info --format '{{.LiveRestoreEnabled}}')" != true ]; then
-    echo 'Docker live restore is off. The old test-bed listener was kept.' >&2
-    exit 1
-fi
-rm "$override"
-systemctl daemon-reload
-systemctl restart docker.service
-docker info >/dev/null
-""",
-    )
 
 
 def deployed_settings(
