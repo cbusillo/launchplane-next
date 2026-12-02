@@ -153,7 +153,7 @@ def summarize_host(target: Host, snapshot: Snapshot, renewal: str, expiry: str, 
     if renewal:
         problems.insert(0, renewal)
     if snapshot.retired_draining is None:
-        problems.append("Certificate retirement could not be checked. Control administrator acts next.")
+        problems.append("Certificate retirement has yet to be read from the listener.")
     inactive = any(
         check["answers"] is False and not check["shows_back_soon_page"] and (check["product"], check["lane"]) in owned
         for check in answer["web_addresses"]
@@ -357,7 +357,7 @@ def read_inventory(env: api.Environment, products: set[int] | None, target: Host
 
 def retired_credential_draining(host: ContainerHost) -> bool | None:
     try:
-        result = host.run_in("launchplane-docker-tls-handoff", ["cat", "/inbox/observed.json"])
+        result = host.run_in("launchplane-docker-tls-handoff", ["python3", "/inbox/host_access.py", "live-listener"])
         if result.succeeded:
             draining = json.loads(result.output)["draining"]
             return draining if isinstance(draining, bool) else None

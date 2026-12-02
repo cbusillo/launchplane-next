@@ -52,9 +52,8 @@ scratch_ip=$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv
 printf -v setup_server 'umask 077 && python3 /opt/launchplane-host-access.py prepare-server %q %q %q %q' \
     "$address" "$server_days" "$scratch_ip" "$control_identity"
 server_ca=$("$scratch" "$setup_server")
-if [[ -n $storage ]]; then
-    "$scratch" 'docker image inspect launchplane-storage:2 >/dev/null 2>&1 || sh -s' < deploy/build-storage-helper
-fi
+"$scratch" 'docker image inspect launchplane-storage:2 >/dev/null 2>&1 || sh -s' < deploy/build-storage-helper
+"$scratch" 'sh -s' < deploy/odoo/install-tls-handoff
 issuer=$(printf '%s\n' "$server_ca" | "$control" "$prepare")
 issuer_digest=$(printf '%s\n' "$issuer" | shasum -a 256 | cut -d ' ' -f 1)
 printf -v digest_assignment 'expected_digest=%q\nstorage=%q\n' "$issuer_digest" "$storage"
@@ -70,10 +69,6 @@ cat > "$candidate"
 printf '%s  %s\n' "$expected_digest" "$candidate" | sha256sum -c - >/dev/null
 openssl crl2pkcs7 -nocrl -certfile "$candidate" -out /dev/null
 if [ -e managed.pem ]; then cmp -s "$candidate" managed.pem; else mv "$candidate" managed.pem; fi
-if ! docker container inspect launchplane-docker-tls-handoff >/dev/null 2>&1; then
-    docker run --pull never --detach --name launchplane-docker-tls-handoff --network none --read-only --restart always \
-        --cap-drop ALL --mount type=bind,src=/var/lib/launchplane-docker-tls,dst=/inbox busybox:1.37 tail -f /dev/null >/dev/null
-fi
 if [ -n "$storage" ] && ! docker container inspect launchplane-storage-reader >/dev/null 2>&1; then
     docker run --pull never --detach --name launchplane-storage-reader --network none --read-only --restart always \
         --cap-drop ALL --device /dev/zfs:/dev/zfs:rw \

@@ -753,6 +753,113 @@ with patch.dict(apply.__globals__, {"publish_trust": interrupt}):
                 peer(f"! {curl}/_ping --max-time 5")
 
 
+@contextmanager
+def paused_server_renewal() -> Generator[str]:
+    folder = on_control("mktemp -d /run/launchplane-writer-proof.XXXXXX").strip()
+    script = f"{folder}/renew.py"
+    unit = "/run/systemd/system/launchplane-host-renewal.service.d/step39-proof.conf"
+    service = "launchplane-host-renewal.service"
+    program = """
+import sys, time, traceback
+from contextlib import ExitStack
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import host_access as tool
+from launchplane import host_tls
+
+name, working = sys.argv[1:]
+directory = Path(working)
+address = (Path("tls/hosts") / name / "address").read_text().strip()
+host_tls.RENEW_BEFORE = timedelta(days=31)
+save = tool.save_desired
+
+def pause(root, expected, change):
+    if expected.trial_until and not change(expected).server_next:
+        (directory / "paused").touch()
+        until = time.monotonic() + 45
+        while not (directory / "continue").exists():
+            if time.monotonic() >= until:
+                raise RuntimeError("The writer race did not release server renewal.")
+            time.sleep(0.1)
+    return save(root, expected, change)
+
+with patch.object(tool, "save_desired", pause):
+    def trace(check):
+        def run(*args):
+            try:
+                return check(*args)
+            except (OSError, ValueError):
+                traceback.print_exc()
+                raise
+        return run
+
+    with ExitStack() as checks:
+        for action in ("renew_server", "renew_client", "confirm_revocations"):
+            checks.enter_context(patch.object(tool, action, trace(getattr(tool, action))))
+        tool.renew_host(name, address)
+"""
+    config = f"""[Service]
+WorkingDirectory={DEPLOY}
+Environment=PYTHONPATH=/opt/launchplane-odoo/src:{DEPLOY}
+ExecStart=
+ExecStart={DEPLOY}/upgrade-offline --guard /usr/bin/python3 {script} {ATTACHED} {folder}
+"""
+    with ExitStack() as cleanup:
+        cleanup.callback(on_control, f"rm -rf {shlex.quote(folder)}")
+        on_control(f"cat > {shlex.quote(script)}", given=program)
+        on_control(f'test ! -e {unit} && install -d "$(dirname {unit})" && cat > {unit}', given=config)
+        cleanup.callback(on_control, f"rm -f {unit}; systemctl daemon-reload")
+        cleanup.callback(on_control, f"touch {folder}/continue; systemctl stop {service}")
+        on_control(f"systemctl daemon-reload && systemctl restart --no-block {service}")
+        wait_for(lambda: on_control(f"test ! -e {folder}/paused || echo paused").strip() == "paused", 45)
+        yield folder
+
+
+def test_timer_server_renewal_cannot_overwrite_an_interrupted_revocation() -> None:
+    host = attach()
+    root = f"{DEPLOY}/tls/hosts/{ATTACHED}"
+    interrupt = """
+import sys
+from unittest.mock import patch
+import host_access as tool
+
+with patch.object(tool, "publish_revocations", side_effect=SystemExit(73)):
+    tool.revoke_issuer(sys.argv[1], sys.stdin.buffer.read())
+"""
+    with trusted_issuer() as (issuer, curl), paused_server_renewal() as folder:
+        before = json.loads(on_control(f"cat {root}/desired.json"))
+        on_control(
+            f"cd {DEPLOY} && PYTHONPATH=/opt/launchplane-odoo/src "
+            f'./upgrade-offline --guard python3 -c {shlex.quote(interrupt)} {shlex.quote(ATTACHED)}; test "$?" = 73',
+            given=issuer,
+        )
+        recorded = json.loads(on_control(f"cat {root}/desired.json"))
+        assert recorded["version"] > before["version"] and issuer in recorded["revoked"]
+        assert peer(f"{curl}/_ping --max-time 5") == "OK"
+        assert renewal_card(host)["condition"] != "Healthy"
+        on_control(f"touch {folder}/continue")
+
+        def refused() -> bool:
+            card = renewal_card(host)
+            accepted = peer(f"({curl}/_ping --max-time 5) >/dev/null 2>&1 && echo accepted || true") == "accepted"
+            assert not accepted or card["condition"] != "Healthy", card
+            return not accepted
+
+        wait_for(refused, 40)
+        wait_for(
+            lambda: on_control("systemctl show -p ActiveState --value launchplane-host-renewal.service").strip() == "inactive",
+            40,
+        )
+        latest = json.loads(on_control(f"cat {root}/desired.json"))
+        assert latest["version"] > recorded["version"] and issuer in latest["revoked"]
+        assert latest["server"] == before["server_next"] and not latest["server_next"]
+        renewal = json.loads(on_control(f"cat {root}/renewal.json"))
+        assert renewal.get("desired") and not renewal.get("error"), renewal
+        peer(f"! {curl}/_ping --max-time 5")
+
+
 def renew_due_for_proof() -> None:
     command = """
 from datetime import timedelta
@@ -815,7 +922,15 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
                 on_control(credential(f"{root}/current"))
             with held_docker_call(lambda container: executor_wait(root, container), on_control) as (name, call):
                 renew_due_for_proof()
-                wait_for(lambda: "retired, draining" in renewal_card(host)["problem"], 25)
+                with ExitStack() as restore_observation:
+                    peer("systemctl stop launchplane-host-trust.timer")
+                    restore_observation.callback(peer, "systemctl start launchplane-host-trust.timer")
+                    observation = f"{TRUST_QUEUE}/observed.json"
+                    previous_observation = peer(f"cat {observation}")
+                    restore_observation.callback(peer, f"cat > {observation}", given=previous_observation)
+                    stale = json.loads(previous_observation) | {"draining": False}
+                    peer(f"cat > {observation}", given=json.dumps(stale))
+                    assert "retired, draining" in renewal_card(host)["problem"]
                 on_control(f"openssl x509 -checkend 0 -noout -in {shlex.quote(previous)}/cert.pem")
                 on_control(f"cp -L {root}/current/ca.pem {shlex.quote(previous)}/ca.pem")
                 failure = on_control(f"({credential(previous)}) >/dev/null 2>&1 && echo accepted || echo refused")
@@ -895,14 +1010,23 @@ def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
             "http://localhost/",
         ]
     )
-    with ExitStack() as restart:
-        restart.callback(on_control, f"cd {DEPLOY} && docker compose start db")
-        on_control(f"cd {DEPLOY} && docker compose stop db")
-        wait_for(lambda: not passes(), 15)
-    wait_for(passes, 45)
-    inventory = json.loads(on_control(reader))
-    assert inventory["status"] == 200, inventory["body"]
-    wait_for(lambda: ask("/running", timeout=20)[0] == 200, 30)
+
+    def refresh_web_connections() -> None:
+        web = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
+        on_control(f"docker restart {web}")
+        wait_for(passes, 45)
+        wait_for(lambda: ask("/running", timeout=20)[0] == 200, 30)
+
+    with ExitStack() as cleanup:
+        cleanup.callback(refresh_web_connections)
+        with ExitStack() as restart:
+            restart.callback(on_control, f"cd {DEPLOY} && docker compose start db")
+            on_control(f"cd {DEPLOY} && docker compose stop db")
+            wait_for(lambda: not passes(), 15)
+        wait_for(passes, 45)
+        inventory = json.loads(on_control(reader))
+        assert inventory["status"] == 200, inventory["body"]
+        wait_for(lambda: ask("/running", timeout=20)[0] == 200, 30)
 
 
 @pytest.mark.skipif(

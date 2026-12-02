@@ -5,6 +5,7 @@ import json
 import os
 import re
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -25,6 +26,7 @@ TRUST_BUNDLE = API_TLS / "ca.pem"
 DESIRED = "desired.json"
 OBSERVED = "observed.json"
 REVOCATIONS = "revocations.pem"
+RETIRED_SERVERS = "retired-servers.json"
 POLICY = API_TLS / "haproxy.cfg"
 POLICY_MARK = b"__LAUNCHPLANE_POLICY__"
 POLICY_DECLARATION = re.compile(rb"(?m)^[ \t]+set-var proc\.launchplane_policy str\(([a-f0-9]{64})\)$")
@@ -398,6 +400,7 @@ class Desired:
     retired_clients: tuple[str, ...] = ()
     retired_servers: tuple[str, ...] = ()
     revoked: str = ""
+    version: int = 0
 
 
 @dataclass(frozen=True)
@@ -448,23 +451,31 @@ def client_bundle(root: Path, *names: str) -> bytes:
     return b"".join((generation(root, name) / "issuer.pem").read_bytes() for name in names if name)
 
 
-def save_desired(root: Path, desired: Desired) -> Desired:
-    atomic(root / DESIRED, json.dumps(asdict(desired)).encode())
-    return desired
+def save_desired(root: Path, expected: Desired, change: Callable[[Desired], Desired]) -> Desired:
+    with (root / "desired.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = root / DESIRED
+        current = decode_desired(path.read_bytes()) if path.is_file() else None
+        base = current if current is not None and current.version != expected.version else expected
+        changed = change(base)
+        revoked = issuers(base.revoked.encode()) | issuers(changed.revoked.encode())
+        changed = replace(changed, revoked=b"".join(revoked.values()).decode())
+        if changed == current:
+            return changed
+        changed = replace(changed, version=base.version + 1)
+        atomic(path, json.dumps(asdict(changed)).encode())
+        return changed
+
+
+def decode_desired(content: bytes) -> Desired:
+    raw = json.loads(content)
+    return Desired(**(raw | {"retired_clients": tuple(raw["retired_clients"]), "retired_servers": tuple(raw["retired_servers"])}))
 
 
 def read_desired(address: str, root: Path) -> Desired:
-    if (root / DESIRED).is_file():
-        raw = json.loads((root / DESIRED).read_text())
-        return Desired(
-            **(
-                raw
-                | {
-                    "retired_clients": tuple(raw["retired_clients"]),
-                    "retired_servers": tuple(raw["retired_servers"]),
-                }
-            )
-        )
+    path = root / DESIRED
+    if path.is_file():
+        return decode_desired(path.read_bytes())
     active = (root / "current").resolve(strict=True)
     reading = observed(address, active)
     desired = Desired(client=active.name, server=reading.server.generation)
@@ -472,7 +483,7 @@ def read_desired(address: str, root: Path) -> Desired:
     if legacy.is_file():
         old, new = legacy.read_text().split()
         desired = replace(desired, client=old, client_next=new)
-    save_desired(root, desired)
+    desired = save_desired(root, desired, lambda base: base)
     legacy.unlink(missing_ok=True)
     return desired
 
@@ -501,12 +512,40 @@ def current_issuer_revoked(root: Path, desired: Desired) -> bool:
 def publish_revocations(address: str, root: Path, desired: Desired) -> None:
     if not desired.revoked:
         return
-    using = root / "current"
-    if current_issuer_revoked(root, desired) and proves_retired(address, using):
-        return
-    revoked = desired.revoked.encode()
-    if scratch_file(address, using, REVOCATIONS) != revoked:
-        stage_file(address, using, REVOCATIONS, revoked)
+    with (root / "desired.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = decode_desired((root / DESIRED).read_bytes())
+        using = root / "current"
+        if current_issuer_revoked(root, current) and proves_retired(address, using):
+            return
+        revoked = current.revoked.encode()
+        if scratch_file(address, using, REVOCATIONS) != revoked:
+            stage_file(address, using, REVOCATIONS, revoked)
+
+
+def confirm_revocations(address: str, root: Path, desired: Desired) -> None:
+    publish_revocations(address, root, desired)
+    if current_issuer_revoked(root, desired):
+        raise RenewalFailed("The current Docker client issuer is revoked.")
+    if desired.revoked:
+        denied = issuer_fingerprints(desired.revoked.encode())
+        wait_until(
+            "Scratch has yet to refuse every revoked issuer.",
+            lambda: denied.isdisjoint(live_issuer_ids(address, root / "current")),
+        )
+
+
+def live_issuer_ids(address: str, using: Path) -> set[str]:
+    status = checked(
+        *remote(address, using),
+        "exec",
+        TRUST_CONTAINER,
+        "python3",
+        "/inbox/host_access.py",
+        "live-listener",
+        why="Could not read the running Docker listener trust.",
+    )
+    return set(json.loads(status)["clients"])
 
 
 def revoke_issuer(name: str, certificates: bytes) -> None:
@@ -515,8 +554,8 @@ def revoke_issuer(name: str, certificates: bytes) -> None:
     root = CONTROL / "tls" / "hosts" / name
     address = (root / "address").read_text().strip()
     desired = read_desired(address, root)
-    revoked = issuers(desired.revoked.encode()) | validate_bundle(certificates)
-    desired = save_desired(root, replace(desired, revoked=b"".join(revoked.values()).decode()))
+    revoked = b"".join(validate_bundle(certificates).values()).decode()
+    desired = save_desired(root, desired, lambda base: replace(base, revoked=revoked))
     publish_revocations(address, root, desired)
 
 
@@ -533,7 +572,7 @@ def renew_client(address: str, root: Path) -> None:
     desired = read_desired(address, root)
     old = generation(root, desired.client)
     if not desired.client_next and expires(old) <= current_time() + RENEW_BEFORE:
-        desired = save_desired(root, replace(desired, client_next=uuid4().hex))
+        desired = save_desired(root, desired, lambda base: replace(base, client_next=base.client_next or uuid4().hex))
     if desired.client_next:
         new = generation(root, desired.client_next)
         mint(new, root.name, CLIENT_DAYS)
@@ -549,7 +588,9 @@ def renew_client(address: str, root: Path) -> None:
                 generation_link(root, old)
             raise
         desired = save_desired(
-            root, replace(desired, client=new.name, client_next="", retired_clients=(*desired.retired_clients, old.name))
+            root,
+            desired,
+            lambda base: replace(base, client=new.name, client_next="", retired_clients=(*base.retired_clients, old.name)),
         )
     goal = publish_desired(address, root, desired)
     active = generation(root, desired.client)
@@ -613,17 +654,18 @@ def renew_server(address: str, root: Path) -> None:
         confirm_server(address, root, desired)
         if server_certificate(address, using).expires > current_time() + RENEW_BEFORE:
             return
-        desired = save_desired(root, replace(desired, server_next=uuid4().hex))
+        desired = save_desired(root, desired, lambda base: replace(base, server_next=base.server_next or uuid4().hex))
     if desired.trial_until and current_time() >= datetime.fromisoformat(desired.trial_until):
         if current_time() < datetime.fromisoformat(desired.trial_until) + SERVER_RETRY:
             raise RenewalFailed("Scratch restored its previous server certificate. Its next attempt is delayed.")
         desired = save_desired(
             root,
-            replace(
-                desired,
+            desired,
+            lambda base: replace(
+                base,
                 server_next=uuid4().hex,
                 trial_until="",
-                retired_servers=(*desired.retired_servers, desired.server_next),
+                retired_servers=(*base.retired_servers, base.server_next),
             ),
         )
     publish_desired(address, root, desired)
@@ -633,7 +675,7 @@ def renew_server(address: str, root: Path) -> None:
         first = ssl.DER_cert_to_PEM_cert(serving.issuer)
         atomic(root / "server-ca.pem", (first + offer.issuer).encode())
         deadline = current_time() + timedelta(seconds=HANDOFF_SECONDS)
-        desired = save_desired(root, replace(desired, trial_until=deadline.isoformat()))
+        desired = save_desired(root, desired, lambda base: replace(base, trial_until=base.trial_until or deadline.isoformat()))
         publish_desired(address, root, desired)
     wait_until("Scratch is not serving the trial server certificate.", lambda: serving_server(address, using, offer.digest))
     prove_roles(address, root, using, offer.digest)
@@ -641,12 +683,13 @@ def renew_server(address: str, root: Path) -> None:
         raise RenewalFailed("The server trial ended before both control roles proved it.")
     desired = save_desired(
         root,
-        replace(
-            desired,
+        desired,
+        lambda base: replace(
+            base,
             server=offer.generation,
             server_next="",
             trial_until="",
-            retired_servers=(*desired.retired_servers, desired.server),
+            retired_servers=(*base.retired_servers, base.server),
         ),
     )
     confirm_server(address, root, desired)
@@ -688,11 +731,11 @@ def renew_host(name: str, address: str) -> None:
             raise RenewalFailed("The private host address differs from the attached host.")
         activate_attachment(address, root)
         desired = read_desired(address, root)
-        publish_revocations(address, root, desired)
-        if current_issuer_revoked(root, desired):
-            raise RenewalFailed("The current Docker client issuer is revoked.")
+        confirm_revocations(address, root, desired)
         renew_certificates(address, root)
-        result["desired"] = hashlib.sha256((root / DESIRED).read_bytes()).hexdigest()
+        proved = (root / DESIRED).read_bytes()
+        confirm_revocations(address, root, decode_desired(proved))
+        result["desired"] = hashlib.sha256(proved).hexdigest()
         (root / "activation-proved").unlink(missing_ok=True)
     except (OSError, RenewalFailed, ValueError) as failure:
         reason = str(failure) if isinstance(failure, RenewalFailed) else "The host's private renewal files could not be read."
@@ -754,15 +797,16 @@ def reload_listener() -> None:
 
 
 def runtime(command: str) -> bytes:
-    return checked(
-        "socat",
-        "-T2",
-        "-",
-        f"UNIX-CONNECT:{MASTER_SOCKET}",
-        data=f"{command}\n".encode(),
-        why="Could not read the running Docker API listener.",
-        seconds=3,
-    )
+    try:
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(3)
+            stream.connect(MASTER_SOCKET)
+            stream.sendall(f"{command}\n".encode())
+            stream.shutdown(socket.SHUT_WR)
+            with stream.makefile("rb") as response:
+                return response.read()
+    except OSError as error:
+        raise RenewalFailed("Could not read the running Docker API listener.") from error
 
 
 def running_policy(process: str = "@1") -> str:
@@ -907,6 +951,7 @@ def apply_trust() -> None:
         if not (target / "cert.pem.key").is_file():
             raise RenewalFailed("The desired Docker server key is unavailable.")
         bundle = desired_bundle(current, goal, revoked)
+        stage_retired_servers(goal)
         server_changed = (SERVER_TLS / "current").resolve(strict=True) != target
         if server_changed:
             generation_link(SERVER_TLS, target)
@@ -919,7 +964,7 @@ def apply_trust() -> None:
             for name in goal.retired_servers:
                 (generation(SERVER_TLS, name) / "cert.pem.key").unlink(missing_ok=True)
             discard_legacy_turns()
-        publish_observation(target, offer, goal)
+        publish_observation(target, offer)
 
 
 def certificate_der(path: Path) -> bytes:
@@ -949,15 +994,34 @@ def certificate_fingerprint(target: Path) -> str:
     return hashlib.sha1(certificate_der(target / "cert.pem"), usedforsecurity=False).hexdigest().upper()
 
 
-def retired_workers(goal: ListenerGoal | None) -> bool:
-    if goal is None or not (workers := draining_workers()):
-        return False
-    clients = issuer_fingerprints(goal.retired.encode())
-    servers = {certificate_fingerprint(generation(SERVER_TLS, name)) for name in goal.retired_servers}
-    return any(
-        (clients and clients & running_issuers(f"@!{pid}")) or (servers and server_fingerprint(f"@!{pid}") in servers)
-        for pid in workers
-    )
+def stage_retired_servers(goal: ListenerGoal | None) -> None:
+    names = goal.retired_servers if goal else ()
+    fingerprints = {name: certificate_fingerprint(generation(SERVER_TLS, name)) for name in names}
+    path = TRUST_INBOX / RETIRED_SERVERS
+    policy = json.dumps(fingerprints).encode()
+    if not path.is_file() or path.read_bytes() != policy:
+        atomic(path, policy)
+
+
+def live_listener() -> None:
+    inbox = Path("/inbox")
+    goal = ListenerGoal(**json.loads((inbox / DESIRED).read_bytes()))
+    retired = issuer_fingerprints(goal.retired.encode())
+    policy = inbox / RETIRED_SERVERS
+    servers: dict[str, str] = json.loads(policy.read_bytes()) if policy.is_file() else {}
+    draining = False if set(servers) == set(goal.retired_servers) else None
+    clients = running_issuers()
+    if not clients:
+        raise RenewalFailed("The Docker listener's running trust could not be read.")
+    for pid in draining_workers():
+        worker = f"@!{pid}"
+        trusted = running_issuers(worker)
+        if not trusted and pid in draining_workers():
+            raise RenewalFailed("A draining Docker listener's trust could not be read.")
+        clients.update(trusted)
+        if retired & trusted or server_fingerprint(worker) in servers.values():
+            draining = True
+    sys.stdout.write(json.dumps({"clients": sorted(clients), "draining": draining}))
 
 
 def describe_server(target: Path) -> ServerReading:
@@ -966,7 +1030,7 @@ def describe_server(target: Path) -> ServerReading:
     )
 
 
-def publish_observation(server: Path, offer: Path | None, goal: ListenerGoal | None) -> None:
+def publish_observation(server: Path, offer: Path | None) -> None:
     active = describe_server(server)
     candidate = describe_server(offer) if offer else None
     reading = json.dumps(
@@ -974,7 +1038,6 @@ def publish_observation(server: Path, offer: Path | None, goal: ListenerGoal | N
             "server": asdict(active),
             "offer": asdict(candidate) if candidate else None,
             "clients": sorted(running_issuers()),
-            "draining": retired_workers(goal),
         }
     ).encode()
     path = TRUST_INBOX / OBSERVED
@@ -1231,6 +1294,7 @@ def main() -> None:
         "check-legacy-listener": check_legacy_listener,
         "check-server": check_server_identity,
         "deploy-listener": deploy_listener,
+        "live-listener": live_listener,
         "stage-policy": lambda: stage_policy(sys.stdin.buffer.read()),
     }
     if len(sys.argv) == 2 and (scratch_action := scratch_actions.get(sys.argv[1])):

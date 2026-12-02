@@ -8,6 +8,7 @@ StartLimitIntervalSec=0
 Type=notify
 RuntimeDirectory=launchplane-docker-tls
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 EnvironmentFile=/etc/launchplane-docker-tls/address
 ExecStartPre=/usr/bin/python3 /opt/launchplane-host-access.py check-server
 ExecStart=/usr/sbin/haproxy -Ws -f /etc/launchplane-docker-tls/haproxy.cfg -S /run/launchplane-docker-tls/master.sock,level,operator

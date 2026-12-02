@@ -4,7 +4,8 @@ import os
 import shlex
 import subprocess
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlunsplit
@@ -56,7 +57,9 @@ def move_to(run: int) -> dict[str, Any]:
 
 
 def clear_the_lane() -> None:
-    kept = [each["data_set"] for each in ask("/running")[1]["data_sets"] if each["product"] == PRODUCT]
+    status, inventory = ask("/running")
+    assert status == 200, inventory
+    kept = [each["data_set"] for each in inventory["data_sets"] if each["product"] == PRODUCT]
     for data_set in kept or [None]:
         status, body = retire(PRODUCT, LANE, data_set)
         assert status == 200, body
@@ -84,26 +87,51 @@ class Story:
     serving: str
 
 
-@pytest.fixture(scope="module")
-def story() -> Iterator[Story]:
+@contextmanager
+def prepare_story() -> Generator[Story]:
     try:
         pull_builds()
     except subprocess.CalledProcessError as error:
         pytest.skip(f"the scratch host does not have TK's builds and could not pull them: {error.stderr}")
     serve_recorded_git_host()
-    describe(PRODUCT)
-    clear_the_lane()
     try:
-        never_installed = move_to(RUN)
-        seed(PRODUCT, LANE, ["base"], attachment=False)
-        base_alone = move_to(RUN)
-        seed(PRODUCT, LANE)
-        seeded = move_to(RUN)
-        again = move_to(RUN)
-        yield Story(never_installed, base_alone, seeded, again, seeded["container_receiving_visitors"] or "")
-    finally:
+        describe(PRODUCT)
         clear_the_lane()
+        try:
+            never_installed = move_to(RUN)
+            seed(PRODUCT, LANE, ["base"], attachment=False)
+            base_alone = move_to(RUN)
+            seed(PRODUCT, LANE)
+            seeded = move_to(RUN)
+            again = move_to(RUN)
+            yield Story(never_installed, base_alone, seeded, again, seeded["container_receiving_visitors"] or "")
+        finally:
+            clear_the_lane()
+    finally:
         stop_recorded_git_host()
+
+
+@pytest.fixture(scope="module")
+def story_setup() -> Iterator[Callable[[], Story]]:
+    prepared = None
+    attempted = False
+    with ExitStack() as cleanup:
+
+        def setup() -> Story:
+            nonlocal attempted, prepared
+            if prepared is None:
+                if attempted:
+                    pytest.skip("The shared Odoo story setup did not complete.")
+                attempted = True
+                prepared = cleanup.enter_context(prepare_story())
+            return prepared
+
+        yield setup
+
+
+@pytest.fixture
+def story(story_setup: Callable[[], Story]) -> Story:
+    return story_setup()
 
 
 def test_a_lane_odoo_was_never_installed_in_fails_its_check_with_odoos_words_and_keeps_the_data_set_it_made(story: Story) -> None:
@@ -302,7 +330,7 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     headers = {"Idempotency-Key": str(uuid.uuid4())}
     status, admitted = ask(move, {"run": RUN}, headers=headers)
     assert status == 202, admitted
-    finished = request_ended(admitted["id"], seconds=int(PULL_SECONDS) + UPDATE_DEADLINE_SECONDS)
+    finished = request_ended(admitted["id"], seconds=int(PULL_SECONDS) + UPDATE_DEADLINE_SECONDS, with_answer=True)
     assert finished["stands"] == "done", finished["error"]
     moved = finished["answer"]
     assert moved["outcome"] == "switched", moved
