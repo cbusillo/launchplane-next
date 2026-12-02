@@ -14,7 +14,6 @@ from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused, ReplicaDamaged
 from launchplane.instance import DataSet
 from launchplane.odoo import SCRUB_FILES
-from launchplane.refreshing import for_preview
 from launchplane.steps import CloneDataSet
 from launchplane.storage import DATA, HELPER_IMAGE, Storage
 from launchplane.zfs_clone import BIRTH, OWNER
@@ -194,7 +193,25 @@ def test_snapshot_age_uses_the_capture_time_at_invitation() -> None:
     assert replica.needs_refresh_at(now + timedelta(hours=25))
 
 
-def test_preview_inheritance_uses_a_completed_refresh_of_its_registration() -> None:
+def test_preview_inherits_only_from_the_serving_data_sets_lineage_and_registration() -> None:
+    guest = Scratch()
+    storage = Storage("pool/guest", guest.run)
+    root = storage.root
+    replica = f"{root}/replica@{GENERATION}"
+    saved = f"{root}/fresh@{GENERATION}"
+    clone_base = f"{root}/fresh@build-clone"
+    unserved = f"{root}/unserved@{GENERATION}"
+    guest.rows.update(
+        {
+            replica: ["-", "-", "-", "shop/production", GENERATION],
+            f"{root}/replica": ["-", "no", "none", "shop/production", "-"],
+            f"{root}/fresh": [replica, "yes", str(DATA / "fresh"), "shop/testing", GENERATION],
+            saved: ["-", "-", "-", "shop/testing", GENERATION],
+            clone_base: ["-", "-", "-", "shop/testing", "build-clone"],
+            f"{root}/rebuilt": [clone_base, "yes", str(DATA / "rebuilt"), "shop/testing", "build-clone"],
+            unserved: ["-", "-", "-", "shop/testing", GENERATION],
+        }
+    )
     facts = BackupFacts(
         product="shop",
         lane="testing",
@@ -206,12 +223,19 @@ def test_preview_inheritance_uses_a_completed_refresh_of_its_registration() -> N
         registration=12,
     )
     now = datetime.now(UTC)
-    checked = Snapshot("fresh", "1", now, facts)
-    displaced = Snapshot("displaced", "2", now, facts.model_copy(update={"data_set": "old"}))
-    earlier_registration = Snapshot("earlier", "3", now, facts.model_copy(update={"registration": 11}))
-    production = Snapshot("production", "4", now, facts.model_copy(update={"lane": "production"}))
-    assert for_preview([displaced, earlier_registration, production, checked], 12, {facts.data_set}) == checked
-    assert for_preview([checked], 12, set()) is None
+    checked = Snapshot(saved, "1", now, facts)
+    pending = Snapshot(unserved, "2", now + timedelta(seconds=1), facts.model_copy(update={"data_set": "unserved"}))
+    metadata = {saved: checked, unserved: pending}
+
+    def read(_storage: Storage, *names: str) -> list[Snapshot]:
+        return [metadata[name] for name in names if name in metadata]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Storage, "read_backups", read)
+        for data_set in ("fresh", "rebuilt"):
+            assert storage.testing_preview("shop", 12, data_set) == checked
+            assert storage.testing_replica(storage.inventory(), "shop", data_set) == replica
+        assert storage.testing_preview("shop", 11, "fresh") is None
 
 
 @pytest.mark.parametrize(

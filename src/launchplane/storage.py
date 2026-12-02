@@ -20,7 +20,7 @@ from launchplane.backup import BackupFacts, Snapshot, expired, snapshots_from_zf
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
 from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
-from launchplane.zfs_clone import BACKUP, BIRTH, KEPT, OWNER, RESTORED, RESUME_GUID, RETIRED, TESTING_DATA, Inventory
+from launchplane.zfs_clone import BACKUP, BIRTH, KEPT, OWNER, RESTORED, RESUME_GUID, RETIRED, TESTING_DATA, Filesystem, Inventory
 
 HELPER_IMAGE = "launchplane-storage:2"
 DATA = PurePosixPath("/srv/launchplane/data")
@@ -313,6 +313,45 @@ class Storage:
     def backups(self, product: str) -> list[Snapshot]:
         return self.backups_in(product, self.inventory())
 
+    def testing_lineage(self, inventory: Inventory, product: str, data_set: str) -> list[Filesystem]:
+        owner = f"{product}/testing"
+        if not self.mounted(inventory, owner, data_set):
+            return []
+        lineage: list[Filesystem] = []
+        item = inventory[self.name(data_set)]
+        while item.owner == owner:
+            lineage.append(item)
+            origin = inventory.get(item.origin.partition("@")[0])
+            if origin is None:
+                break
+            item = origin
+        return lineage
+
+    def testing_preview(self, product: str, registration: int, data_set: str) -> Snapshot | None:
+        inventory = self.inventory()
+        lineage = {item.name for item in self.testing_lineage(inventory, product, data_set)}
+        names = [name for name in inventory if "@" in name and name.partition("@")[0] in lineage]
+        return (
+            next(
+                (
+                    copy
+                    for copy in self.read_backups(*names)
+                    if copy.facts.product == product and copy.facts.lane == "testing" and copy.facts.registration == registration
+                ),
+                None,
+            )
+            if names
+            else None
+        )
+
+    def testing_replica(self, inventory: Inventory, product: str, data_set: str) -> str | None:
+        lineage = self.testing_lineage(inventory, product, data_set)
+        if not lineage:
+            return None
+        origin = lineage[-1].origin
+        source = inventory.get(origin)
+        return origin if source is not None and source.owner == f"{product}/production" else None
+
     def can_send_incremental(self, base: Snapshot, newer: Snapshot) -> bool:
         previous = base.name.partition("@")[0]
         name = newer.name.partition("@")[0]
@@ -325,8 +364,9 @@ class Storage:
         names = [entry.name for entry in inventory.values() if "@" in entry.name and entry.owner.partition("/")[0] == product]
         return [each for each in self.read_backups(*names) if each.facts.product == product] if names else []
 
-    def replicas(self, product: str, registration: int) -> list[Snapshot]:
-        inventory = self.inventory()
+    def replicas(self, product: str, registration: int, *, inventory: Inventory | None = None) -> list[Snapshot]:
+        if inventory is None:
+            inventory = self.inventory()
         candidates = [
             each
             for each in self.backups_in(product, inventory)

@@ -52,6 +52,7 @@ from tests.bed import (
     visitor_address,
     wait_for,
 )
+from tests.test_bed_odoo_executor import armed_for_address, point_reached
 
 REPLICA_ADDRESS = os.getenv("LAUNCHPLANE_REPLICA_ADDRESS")
 pytestmark = pytest.mark.skipif(not REPLICA_ADDRESS, reason="requires two assigned delegated ZFS beds")
@@ -291,6 +292,7 @@ DAMAGE_REPLICAS = """
 import json
 from contextlib import closing
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 from odoo.addons.launchplane.boundary import container_host
 from odoo.addons.launchplane.self_move import BedLanes
@@ -311,6 +313,9 @@ with closing(host.client):
         damaged = proof.snapshot.name + '-watch-damaged'
         storage.run('zfs', 'rename', proof.snapshot.name, damaged)
         renamed.append((damaged, proof.snapshot.name))
+        with patch("odoo.addons.launchplane.inventory.visible_products", return_value={{row.id}}):
+            lane = env['launchplane.lane'].search([('product_id', '=', row.id), ('lane', '=', 'testing')]).ensure_one()
+            assert lane.backup_status == 'Backup overdue' and lane.last_backup
         request = env['launchplane.request'].create({{
             'product': row.name, 'product_id': row.id, 'build': {image!r}, 'work': 'moving', 'lane': 'production',
         }} | accepted)
@@ -564,22 +569,26 @@ def test_verified_backup_and_preview_source_survive_testing_maintenance_and_rebu
 
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
-def test_preview_keeps_refreshed_data_while_cleanup_retries_after_a_lost_reply() -> None:
+def test_preview_inherits_serving_refresh_before_the_first_inventory_retry() -> None:
     product = f"refresh-proof-{uuid4().hex[:10]}"
     image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
     request = None
-    point = f"lose.host.delete_data_set?only={product}"
+    address = f"testing.{product}.test"
+    point = f"lose.host.read?only={product}"
     try:
         seeded = refresh_fixture(product, image, start=True)
         allow_fixture_scrub(product)
-        hold(point)
-        status, admitted = ask(f"/lanes/{product}/testing/refresh", {})
-        assert status == 202, admitted
-        request = admitted["id"]
-        preview = request_ended(queue_preview_during_cleanup(product, image, request), seconds=240)
+        with armed_for_address("after-switch-reply", address):
+            status, admitted = ask(f"/lanes/{product}/testing/refresh", {})
+            assert status == 202, admitted
+            request = admitted["id"]
+            wait_for(lambda: point_reached("after-switch-reply"), seconds=REFRESH_SECONDS)
+            hold(point)
+            preview_id = queue_preview_during_inventory_retry(product, image, request)
+        preview = request_ended(preview_id, seconds=240)
         assert preview["stands"] == "done", preview.get("error")
         _, refresh = ask(f"/requests/{request}")
-        assert refresh["stands"] == "working" and "lost the reply" in refresh["error"], refresh
+        assert refresh["stands"] == "working" and "lost the reply to host.read." in refresh["error"], refresh
         inventory = read_product_running(product)
         [testing] = [row for row in inventory["instances"] if row["receives_visitors_for"] == f"testing.{product}.test"]
         [copy] = [row for row in inventory["data_sets"] if row["data_set"] == preview["answer"]["data_set"]]
@@ -590,7 +599,7 @@ def test_preview_keeps_refreshed_data_while_cleanup_retries_after_a_lost_reply()
         if request is not None:
             odoo_shell(f"""
 row = env["launchplane.request"].browse({request:d})
-if row.stands == "working" and "lost the reply to host.delete_data_set" in (row.error or ""):
+if row.stands == "working" and "lost the reply to host.read." in (row.error or ""):
     row.retry_at = False
 env.cr.commit()
 """)
@@ -606,18 +615,22 @@ def assert_preview_attachment(product: str, seeded: str) -> None:
     assert answer.status_code == 200 and answer.content == b"invented backup attachment"
 
 
-def queue_preview_during_cleanup(product: str, image: str, request: int) -> int:
+def queue_preview_during_inventory_retry(product: str, image: str, request: int) -> int:
     ready = f"""
 import time
 from datetime import UTC, datetime, timedelta
+from odoo.addons.launchplane_probe.holds import HOLDS
+
 product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
 refresh = env["launchplane.request"].browse({request:d})
+(HOLDS / "after-switch-reply.reached").unlink()
 deadline = time.monotonic() + {REFRESH_SECONDS}
-while "lost the reply to host.delete_data_set" not in (refresh.error or ""):
+while "lost the reply to host.read." not in (refresh.error or ""):
     assert refresh.stands in ("working", "waiting") and time.monotonic() < deadline, refresh.error
     env.cr.rollback()
     time.sleep(0.1)
 assert refresh.stands == "working"
+assert not env["launchplane.backup"].search_count([("product_id", "=", product.id), ("testing_data_set", "!=", False)])
 refresh.retry_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=5)
 """
     return int(fixture_shell(ready + preview_request_code(image)).strip())
@@ -1109,11 +1122,6 @@ def check_damaged_replica(product: str, image: str) -> None:
             return ask(f"/requests/{request}")[1].get("wait_reason") == "The invitation's tested backup is no longer verified."
 
         wait_for(waiting_for_replica, 25)
-        odoo_shell(f"""
-product = env["launchplane.product"].search([("name", "=", {product!r})])
-lane = env["launchplane.lane"].search([("product", "=", product.name), ("lane", "=", "testing")])
-assert lane.backup_status == "Backup overdue" and lane.last_backup
-""")
         watch_phase(product, f"Backup overdue and the release waiting in request {request}")
     finally:
         try:

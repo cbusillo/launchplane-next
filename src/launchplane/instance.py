@@ -316,6 +316,7 @@ class PageState(StrEnum):
     NO_HEADER = "missing instance header"
     UNCOMPARED = "candidate page unread"
     UNREAD = "not yet confirmed"
+    NOT_CHECKED = "not checked yet"
 
 
 @dataclass(frozen=True)
@@ -326,11 +327,11 @@ class PageFailure:
 
     @property
     def unconfirmed(self) -> bool:
-        return self.state in (PageState.NO_HEADER, PageState.UNCOMPARED, PageState.UNREAD)
+        return self.state in (PageState.NO_HEADER, PageState.UNCOMPARED, PageState.UNREAD, PageState.NOT_CHECKED)
 
     @property
     def answers(self) -> bool | None:
-        return None if self.state is PageState.UNREAD else self.state is not PageState.DOWN
+        return None if self.state in (PageState.UNREAD, PageState.NOT_CHECKED) else self.state is not PageState.DOWN
 
 
 @dataclass(frozen=True)

@@ -1,4 +1,3 @@
-from collections.abc import Set
 from dataclasses import replace
 
 from launchplane import plan, steps
@@ -8,17 +7,6 @@ from launchplane.odoo import Odoo
 from launchplane.steps import Action, Stop, Update
 
 type Decision = plan.Step[steps.MoveResult] | plan.StepBack | steps.CannotPutBack
-
-
-def for_preview(backups: list[Snapshot], registration: int, refreshed: Set[str]) -> Snapshot | None:
-    return next(
-        (
-            copy
-            for copy in backups
-            if copy.facts.lane == "testing" and copy.facts.registration == registration and copy.facts.data_set in refreshed
-        ),
-        None,
-    )
 
 
 def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Odoo) -> tuple[Update, ...]:

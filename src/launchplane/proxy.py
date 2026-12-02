@@ -535,7 +535,7 @@ wget -q -O - -T "$1" "$2" | awk '
         except InventoryDeadline:
             return {
                 address: answers.get(
-                    address, PageFailure(PageState.UNREAD, "The inventory deadline left no time to check this address.")
+                    address, PageFailure(PageState.NOT_CHECKED, "The inventory deadline left no time to check this address.")
                 )
                 for address in routes
             }

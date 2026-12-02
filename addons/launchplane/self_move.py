@@ -36,12 +36,12 @@ from launchplane.control_release import (
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
 from launchplane.gate import Answer
 from launchplane.instance import BACK_SOON, LaneBuild, LaneReading, LaneRoute, Verdict, WrittenRoute, web_address_of
-from launchplane.judge import Judgement, Work
+from launchplane.judge import Judgement, Work, serving_instance
 from launchplane.plan import Step, own_part_step, too_late_to_cancel
 from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Asked, Interrupted, Request
-from launchplane.refreshing import Decision, for_preview
+from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.steps import (
     Action,
@@ -383,9 +383,11 @@ class BedLanes(Lanes):
             return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
     def testing_source(self, product: str) -> Snapshot | None:
-        storage = self.scratch.lane_storage()
-        registration = self.store.product_registration(product)
-        return for_preview(storage.backups(product), registration, self.store.refreshed_copies(registration))
+        testing = self.read(Scope(lane=(product, "testing"), storage=False)).lane(product, "testing")
+        active = serving_instance(testing)
+        if active is None or active.data_set is None:
+            return None
+        return self.scratch.lane_storage().testing_preview(product, self.store.product_registration(product), active.data_set)
 
     @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:

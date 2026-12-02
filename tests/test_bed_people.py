@@ -82,9 +82,10 @@ def rpc(client: requests.Session, model: str, method: str, args: list[Any], **kw
     return result.json()
 
 
-def test_only_staff_can_change_testing_holds_and_the_change_is_theirs(people: dict[str, Any]) -> None:
+@pytest.mark.parametrize("operator_role", ["staff", "staff_client"])
+def test_only_staff_can_change_testing_holds_and_the_change_is_theirs(people: dict[str, Any], operator_role: str) -> None:
     owner = people["first"]
-    staff = people["staff"]
+    staff = people[operator_role]
     url = f"{LAUNCHPLANE_URL}/lanes/{owner['login']}/testing/hold"
     domain = [["product", "=", owner["login"]], ["lane", "=", "testing"]]
     registration = [["product_id", "=", owner["product"]], ["name", "=", "testing"]]

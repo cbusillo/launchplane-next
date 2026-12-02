@@ -1,5 +1,6 @@
 import json
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, LiteralString, cast
 
@@ -57,7 +58,13 @@ def human_age(value: datetime) -> str:
     return f"{days} {'day' if days == 1 else 'days'} ago"
 
 
-def live_backups(backups: Backup) -> dict[int, list[VerifiedBackup] | None]:
+@dataclass(frozen=True)
+class BackupHealth:
+    verified: list[VerifiedBackup]
+    testing_replica_missing: bool
+
+
+def live_backups(backups: Backup, testing_data_sets: dict[int, str]) -> dict[int, BackupHealth | None]:
     if not backups:
         return {}
     grouped = backups.grouped("product_id")
@@ -65,10 +72,17 @@ def live_backups(backups: Backup) -> dict[int, list[VerifiedBackup] | None]:
         host = container_host()
         with closing(host.client):
             storage = host.lane_storage()
-            result: dict[int, list[VerifiedBackup] | None] = {}
+            result: dict[int, BackupHealth | None] = {}
+            filesystems = storage.inventory()
             for product, rows in grouped.items():
                 try:
-                    result[product.id] = verified_backups(rows, storage.replicas(product.name, product.id))
+                    replicas = storage.replicas(product.name, product.id, inventory=filesystems)
+                    verified = verified_backups(rows, replicas)
+                    data_set = testing_data_sets.get(product.id)
+                    origin = storage.testing_replica(filesystems, product.name, data_set) if data_set is not None else None
+                    result[product.id] = BackupHealth(
+                        verified, origin is not None and all(backup.snapshot.name != origin for backup in verified)
+                    )
                 except ContainerHostError, KeyError, OSError:
                     result[product.id] = None
             return result
@@ -115,7 +129,7 @@ class Lane(models.Model):
     def _compute_data_health(self) -> None:
         product_ids = self["product_id"].ids
         receipts = records(self.env, Backup).search([("product_id", "in", product_ids)])
-        live = live_backups(receipts)
+        live = live_backups(receipts, inventory.read_snapshot(self.env).testing_data_sets) if receipts else {}
         pending = records(self.env, MoveRequest).search(
             [("product_id", "in", product_ids), ("stands", "in", ["working", "waiting"]), ("accepted_backup_id", "!=", False)]
         )
@@ -123,10 +137,11 @@ class Lane(models.Model):
         for request in pending:
             product = request["product_id"].id
             invited = request.invited_at
+            health = live.get(product)
             if not isinstance(invited, datetime) or not any(
                 request["accepted_backup_id"].id == backup.receipt_id
                 and not backup.snapshot.needs_refresh_at(invited.replace(tzinfo=UTC))
-                for backup in live.get(product) or []
+                for backup in (health.verified if health is not None else [])
             ):
                 overdue.add(product)
         held = records(self.env, LaneRegistration).search(
@@ -141,13 +156,14 @@ class Lane(models.Model):
         for lane in self:
             key = lane["product_id"].id
             lane.staff_testing = "Staff testing" if key in holds and lane["lane"] == "testing" else False
-            verified = live.get(key, [])
-            if not isinstance(verified, list):
+            health = live.get(key, BackupHealth([], False))
+            if health is None:
                 lane.backup_status = "Backup unread"
                 lane.last_backup = False
                 continue
-            age = verified[0].received_at if verified else None
-            lane.backup_status = "Backup overdue" if key in data and (not verified or key in overdue) else False
+            age = health.verified[0].received_at if health.verified else None
+            needs_backup = not health.verified or health.testing_replica_missing or key in overdue
+            lane.backup_status = "Backup overdue" if key in data and needs_backup else False
             lane.last_backup = human_age(age) if isinstance(age, datetime) else False
 
     def _compute_problems(self) -> None:

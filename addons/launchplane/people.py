@@ -31,9 +31,7 @@ def can_read_host(env: api.Environment) -> bool:
 
 
 def can_hold_testing(env: api.Environment) -> bool:
-    return not has_group(env, "launchplane.group_client") and (
-        has_group(env, "launchplane.group_staff") or has_group(env, "base.group_system")
-    )
+    return has_group(env, "launchplane.group_staff") or has_group(env, "base.group_system")
 
 
 def visible_products(env: api.Environment) -> set[int] | None:

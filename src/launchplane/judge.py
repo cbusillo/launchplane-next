@@ -58,6 +58,7 @@ class Kind(StrEnum):
     ROUTE_UNREAD = "the routes file is not one Launchplane writes"
     ROUTES_CONFLICT = "the proxy has more than one route for the web address"
     PUBLIC_PAGE = "public page verification"
+    PAGE_NOT_CHECKED = "public page not checked yet"
     NOT_ANSWERING = "the web address does not answer"
     BACK_SOON_STOPPED = "the back soon page is not running"
     NO_BUILD = "no build label"
@@ -506,6 +507,8 @@ def is_loaded_as_written(route: LaneRoute) -> bool:
 def page_finding(web_address: str, container: str, failure: PageFailure) -> Found:
     if failure.state is PageState.DOWN:
         return Found(Weight.WRONG, container, Kind.NOT_ANSWERING, f"{web_address} does not answer with success: {failure.why}")
+    if failure.state is PageState.NOT_CHECKED:
+        return Found(Weight.UNREAD, web_address, Kind.PAGE_NOT_CHECKED, PageState.NOT_CHECKED.value)
     return Found(Weight.UNREAD if failure.unconfirmed else Weight.WRONG, web_address, Kind.PUBLIC_PAGE, failure.why)
 
 
@@ -637,6 +640,7 @@ def judge(lane: LaneReading, product: Product | ProductError, work: Work | None)
     findings = tuple(
         Finding(subject=each.subject, kind=each.kind, sentence=each.sentence, shown=shown_for(each.weight, work))
         for each in everything_found(lane, product, work)
+        if each.kind is not Kind.PAGE_NOT_CHECKED or work is None
     )
     if isinstance(product, ProductError):
         unremarked = Standing.UNREAD

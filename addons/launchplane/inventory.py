@@ -12,7 +12,7 @@ from odoo.http import request
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
 from launchplane.instance import InstanceState, OnHost, Reading
-from launchplane.judge import Standing
+from launchplane.judge import Standing, serving_instance
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
 from launchplane.running import running_answer
@@ -37,6 +37,7 @@ class Snapshot:
     lanes: dict[tuple[str, str], int | None]
     serving_builds: dict[tuple[str, str], str]
     data_sets: dict[tuple[str, str | None, str], int | None]
+    testing_data_sets: dict[int, str]
 
 
 def serving_builds(status: Status, secrets: frozenset[str]) -> dict[tuple[str, str], str]:
@@ -128,10 +129,19 @@ def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
             raise InventoryUnavailable(message) from error
         builds = serving_builds(status, host.secrets_seen())
         registrations = lane_owners(status.reading, owners)
+        testing_data_sets: dict[int, str] = {}
+        for judged in status.lanes:
+            testing = judged.lane
+            if testing.lane != "testing" or (registration := registrations.get((testing.product, testing.lane))) is None:
+                continue
+            instance = serving_instance(testing)
+            if instance is not None and instance.data_set is not None:
+                testing_data_sets[registration] = instance.data_set
         return Snapshot(
             cleaned_body(body, "application/json", host.secrets_seen()),
             owners,
             registrations,
             builds,
             {(d.product, d.lane, d.data_set): part_owner(owners, d) for d in status.reading.parts.data_sets},
+            testing_data_sets,
         )
