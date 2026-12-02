@@ -557,15 +557,82 @@ def test_verified_backup_and_preview_source_survive_testing_maintenance_and_rebu
         [copy] = [row for row in inventory["data_sets"] if row["data_set"] == preview["answer"]["data_set"]]
         assert copy["copy_of"] == refresh["data_set"]
         assert_backup_visible(product)
-        attachment = next(line.split()[1] for line in seeded.splitlines() if line.startswith("attachment "))
-        address, port = visitor_address()
-        # noinspection HttpUrlsUsage
-        url = f"http://{address}:{port}/web/content/{attachment}"
-        answer = requests.get(url, headers={"Host": f"preview-38.{product}.test"}, timeout=10)
-        assert answer.status_code == 200 and answer.content == b"invented backup attachment"
+        assert_preview_attachment(product, seeded)
     finally:
         clean_refresh_fixture(product, image)
         on_scratch(f"if docker image inspect {rebuilt} >/dev/null 2>&1; then docker image rm {rebuilt}; fi")
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
+def test_preview_keeps_refreshed_data_while_cleanup_retries_after_a_lost_reply() -> None:
+    product = f"refresh-proof-{uuid4().hex[:10]}"
+    image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
+    request = None
+    point = f"lose.host.delete_data_set?only={product}"
+    try:
+        seeded = refresh_fixture(product, image, start=True)
+        allow_fixture_scrub(product)
+        hold(point)
+        status, admitted = ask(f"/lanes/{product}/testing/refresh", {})
+        assert status == 202, admitted
+        request = admitted["id"]
+        preview = request_ended(queue_preview_during_cleanup(product, image, request), seconds=240)
+        assert preview["stands"] == "done", preview.get("error")
+        _, refresh = ask(f"/requests/{request}")
+        assert refresh["stands"] == "working" and "lost the reply" in refresh["error"], refresh
+        inventory = read_product_running(product)
+        [testing] = [row for row in inventory["instances"] if row["receives_visitors_for"] == f"testing.{product}.test"]
+        [copy] = [row for row in inventory["data_sets"] if row["data_set"] == preview["answer"]["data_set"]]
+        assert copy["copy_of"] == testing["data_set"]
+        assert_preview_attachment(product, seeded)
+    finally:
+        let_go(point)
+        if request is not None:
+            odoo_shell(f"""
+row = env["launchplane.request"].browse({request:d})
+if row.stands == "working" and "lost the reply to host.delete_data_set" in (row.error or ""):
+    row.retry_at = False
+env.cr.commit()
+""")
+        clean_refresh_fixture(product, image)
+
+
+def assert_preview_attachment(product: str, seeded: str) -> None:
+    attachment = next(line.split()[1] for line in seeded.splitlines() if line.startswith("attachment "))
+    address, port = visitor_address()
+    # noinspection HttpUrlsUsage
+    url = f"http://{address}:{port}/web/content/{attachment}"
+    answer = requests.get(url, headers={"Host": f"preview-38.{product}.test"}, timeout=10)
+    assert answer.status_code == 200 and answer.content == b"invented backup attachment"
+
+
+def queue_preview_during_cleanup(product: str, image: str, request: int) -> int:
+    ready = f"""
+import time
+from datetime import UTC, datetime, timedelta
+product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
+refresh = env["launchplane.request"].browse({request:d})
+deadline = time.monotonic() + {REFRESH_SECONDS}
+while "lost the reply to host.delete_data_set" not in (refresh.error or ""):
+    assert refresh.stands in ("working", "waiting") and time.monotonic() < deadline, refresh.error
+    env.cr.rollback()
+    time.sleep(0.1)
+assert refresh.stands == "working"
+refresh.retry_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=5)
+"""
+    return int(fixture_shell(ready + preview_request_code(image)).strip())
+
+
+def preview_request_code(image: str) -> str:
+    return f"""
+lane = env["launchplane.lane.registration"].create({{"product_id": product.id, "name": "preview-38"}})
+preview = env["launchplane.request"].create({{
+    "product": product.name, "product_id": product.id, "lane": lane.name, "lane_id": lane.id,
+    "work": "moving", "run": "1", "build": {image!r},
+}})
+env.cr.commit()
+print(preview.id)
+"""
 
 
 def clean_refresh_fixture(product: str, image: str) -> None:
@@ -641,8 +708,7 @@ with patch.object(storage, "run_on", reported), patch(
 
 
 def rebuild_testing_and_queue_preview(product: str, image: str, rebuilt: str, refreshed: str) -> int:
-    return int(
-        fixture_shell(f"""
+    rebuild = f"""
 from contextlib import closing
 from odoo.addons.launchplane.boundary import container_host
 from odoo.addons.launchplane.description import product_description
@@ -664,13 +730,8 @@ with closing(host.client):
 requests = env["launchplane.request"]
 requests.create({{"product": product.name, "product_id": product.id, "lane": "testing", "work": "moving",
                   "generation": generation, "stands": "done", "build": {rebuilt!r}}})
-lane = env["launchplane.lane.registration"].create({{"product_id": product.id, "name": "preview-38"}})
-preview = requests.create({{"product": product.name, "product_id": product.id, "lane": lane.name, "lane_id": lane.id,
-                            "work": "moving", "run": "1", "build": {image!r}}})
-env.cr.commit()
-print(preview.id)
-""").strip()
-    )
+"""
+    return int(fixture_shell(rebuild + preview_request_code(image)).strip())
 
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")

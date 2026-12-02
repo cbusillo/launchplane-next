@@ -163,8 +163,9 @@ class RequestStore:
                 raise NeedsOperator("The original instance's released description could not be verified.")
             return description
 
-    def refreshed_copies(self, product: int) -> set[tuple[str, str]]:
+    def refreshed_copies(self, product: int) -> set[str]:
         with self.transaction() as env:
+            switched = records(env, Backup).search([("product_id", "=", product), ("testing_data_set", "!=", False)])
             rows = records(env, MoveRequest).search(
                 [
                     ("product_id", "=", product),
@@ -173,7 +174,8 @@ class RequestStore:
                     ("stands", "=", Stands.DONE),
                 ]
             )
-            return {(str(row.generation), str(row["answer"].get("data_set"))) for row in rows if row["answer"]}
+            completed = {str(row["answer"]["data_set"]) for row in rows if row["answer"] and row["answer"].get("data_set")}
+            return completed | {str(backup.testing_data_set) for backup in switched}
 
     def accepted_values(
         self,

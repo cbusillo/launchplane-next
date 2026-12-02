@@ -10,14 +10,12 @@ from launchplane.steps import Action, Stop, Update
 type Decision = plan.Step[steps.MoveResult] | plan.StepBack | steps.CannotPutBack
 
 
-def for_preview(backups: list[Snapshot], registration: int, refreshed: Set[tuple[str, str]]) -> Snapshot | None:
+def for_preview(backups: list[Snapshot], registration: int, refreshed: Set[str]) -> Snapshot | None:
     return next(
         (
             copy
             for copy in backups
-            if copy.facts.lane == "testing"
-            and copy.facts.registration == registration
-            and (copy.facts.generation, copy.facts.data_set) in refreshed
+            if copy.facts.lane == "testing" and copy.facts.registration == registration and copy.facts.data_set in refreshed
         ),
         None,
     )

@@ -210,7 +210,7 @@ def test_preview_inheritance_uses_a_completed_refresh_of_its_registration() -> N
     displaced = Snapshot("displaced", "2", now, facts.model_copy(update={"data_set": "old"}))
     earlier_registration = Snapshot("earlier", "3", now, facts.model_copy(update={"registration": 11}))
     production = Snapshot("production", "4", now, facts.model_copy(update={"lane": "production"}))
-    assert for_preview([displaced, earlier_registration, production, checked], 12, {(facts.generation, facts.data_set)}) == checked
+    assert for_preview([displaced, earlier_registration, production, checked], 12, {facts.data_set}) == checked
     assert for_preview([checked], 12, set()) is None
 
 
