@@ -16,7 +16,6 @@ x-odoo: &odoo
     LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS: /run/launchplane/tls
   volumes:
     - &tls ./tls:/run/launchplane/tls:ro
-    - &renewal-health /run/launchplane-renewal-health:/run/launchplane-renewal-health:ro
     - &config ./odoo.conf:/etc/odoo.conf:ro
     - &files files:/volumes/data
     - &socket socket:/var/run/postgresql
@@ -42,7 +41,6 @@ services:
     <<: *odoo
     volumes:
       - *tls
-      - *renewal-health
       - *config
       - *files
       - *socket
@@ -65,7 +63,6 @@ services:
       LAUNCHPLANE_EXECUTOR_CREDENTIALS: "1"
     volumes:
       - *tls
-      - *renewal-health
       - *config
       - *files
       - *socket

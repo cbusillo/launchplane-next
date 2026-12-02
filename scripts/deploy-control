@@ -9,7 +9,6 @@ if [[ ! $scratch =~ ^[a-zA-Z0-9.-]+$ ]]; then
     echo 'Supply the assigned scratch hostname in LAUNCHPLANE_SCRATCH_ADDRESS.' >&2
     exit 2
 fi
-"${scratch_shell[@]}" 'python3 - check-legacy-listener' < deploy/odoo/host_access.py
 revision=$(git rev-parse HEAD)
 paths=(deploy/odoo addons src pyproject.toml uv.lock tests/odoo_probe)
 untracked=$(git ls-files --others --exclude-standard -- "${paths[@]}")
@@ -202,7 +201,7 @@ curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-dela
 for container in "$web" "$worker"; do
     test "$(docker inspect --format '{{.Image}} {{.State.Status}}' "$container")" = "$candidate running"
 done
-for unit in launchplane-host-renewal.service launchplane-host-renewal.timer launchplane-host-schedule.service; do
+for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
     install -m 0644 "$unit" /etc/systemd/system/
 done
 systemctl daemon-reload
@@ -231,8 +230,8 @@ BASH
         "${scratch_shell[@]}" "cat > /etc/systemd/system/$unit.next &&
             mv -f /etc/systemd/system/$unit.next /etc/systemd/system/$unit" < "deploy/odoo/$unit"
     done
-    "${scratch_shell[@]}" 'docker image inspect launchplane-storage:2 >/dev/null 2>&1 || sh -s' < deploy/build-storage-helper
-    "${scratch_shell[@]}" 'systemctl daemon-reload && sh -s' < deploy/odoo/install-tls-handoff
+    "${scratch_shell[@]}" 'systemctl daemon-reload'
     "${scratch_shell[@]}" 'python3 /opt/launchplane-host-access.py deploy-listener' \
         < deploy/odoo/launchplane-docker-tls.haproxy
+    "${scratch_shell[@]}" 'docker rm -f launchplane-docker-tls-handoff >/dev/null 2>&1 || true'
 fi

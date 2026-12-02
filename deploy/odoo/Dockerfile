@@ -8,7 +8,6 @@ RUN uv export --frozen --no-dev --no-emit-project --no-hashes --output-file /tmp
     && rm /tmp/versions.txt
 COPY src/launchplane /opt/project/src/launchplane
 COPY addons /opt/project/addons
-COPY deploy/odoo/launchplane-docker-tls.haproxy /opt/project/docker-policy
 COPY --from=shared /authentik_sso /opt/extra_addons/authentik_sso
 COPY --from=shared /authentik_sso_login /opt/extra_addons/authentik_sso_login
 COPY --from=shared /house_standard /opt/extra_addons/house_standard

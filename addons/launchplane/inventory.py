@@ -3,8 +3,6 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from hashlib import sha256
-from pathlib import Path
 from time import monotonic
 from typing import Any, cast
 
@@ -16,9 +14,8 @@ from psycopg2 import OperationalError
 from pydantic import BaseModel, ValidationError
 
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
-from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
-from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, check_listener_policy, server_certificate
+from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
 from launchplane.instance import InstanceState, OnHost, Reading
 from launchplane.judge import Condition, Standing
 from launchplane.proxy import ProxyError, TraefikProxy
@@ -51,7 +48,6 @@ class Snapshot:
     lanes: dict[tuple[str, str], int | None]
     serving_builds: dict[tuple[str, str], str]
     data_sets: dict[tuple[str, str | None, str], int | None]
-    retired_draining: bool | None = False
 
 
 class InventoryAnswer(BaseModel):
@@ -60,12 +56,9 @@ class InventoryAnswer(BaseModel):
     lanes: list[tuple[tuple[str, str], int | None]]
     builds: list[tuple[tuple[str, str], str]]
     data_sets: list[tuple[tuple[str, str | None, str], int | None]]
-    retired_draining: bool | None = False
 
     def snapshot(self) -> Snapshot:
-        return Snapshot(
-            self.body.encode(), dict(self.owners), dict(self.lanes), dict(self.builds), dict(self.data_sets), self.retired_draining
-        )
+        return Snapshot(self.body.encode(), dict(self.owners), dict(self.lanes), dict(self.builds), dict(self.data_sets))
 
     @classmethod
     def from_snapshot(cls, snapshot: Snapshot) -> InventoryAnswer:
@@ -75,7 +68,6 @@ class InventoryAnswer(BaseModel):
             lanes=list(snapshot.lanes.items()),
             builds=list(snapshot.serving_builds.items()),
             data_sets=list(snapshot.data_sets.items()),
-            retired_draining=snapshot.retired_draining,
         )
 
 
@@ -128,17 +120,17 @@ def describe_host(env: api.Environment, row: HostRecord) -> Card:
     except OSError, ValueError:
         problem = renewal or "The Docker server certificate could not be checked. Control administrator acts next."
         return Card("", "Stuck", "just now", "Unavailable", problem)
-    if not renewal and expires_at <= now + RENEW_BEFORE:
+    if not renewal and certificate.not_valid_after_utc <= now + RENEW_BEFORE:
         renewal = "Certificate renewal is due. Control administrator acts next."
     try:
-        snapshot = read_from_host(env, visible_products(env), target, host_card=True)
+        snapshot = read_from_host(env, visible_products(env), target)
     except InventoryUnavailable as failure:
         problem = " ".join([str(failure), renewal or "Control administrator acts next."])
         return Card("", "Stuck", "just now", expiry, problem, issuer_expiry)
-    return summarize_host(target, snapshot, renewal, expiry, issuer_expiry)
+    return summarize_host(snapshot, renewal, expiry, issuer_expiry)
 
 
-def summarize_host(target: Host, snapshot: Snapshot, renewal: str, expiry: str, issuer_expiry: str) -> Card:
+def summarize_host(snapshot: Snapshot, renewal: str, expiry: str, issuer_expiry: str) -> Card:
     answer = json.loads(snapshot.body)
     owned = {lane for lane, owner in snapshot.lanes.items() if owner is not None}
     registered = {name for name, _ in owned}
@@ -148,30 +140,14 @@ def summarize_host(target: Host, snapshot: Snapshot, renewal: str, expiry: str, 
     problems = [line for lane in answer["lanes"] for line in card_problems(lane)]
     if not executor_running():
         problems.insert(0, "The lane worker is stopped. Control administrator acts next.")
-    if policy_problem := listener_problem(target):
-        problems.insert(0, policy_problem)
     if renewal:
         problems.insert(0, renewal)
-    if snapshot.retired_draining is None:
-        problems.append("Certificate retirement has yet to be read from the listener.")
     inactive = any(
         check["answers"] is False and not check["shows_back_soon_page"] and (check["product"], check["lane"]) in owned
         for check in answer["web_addresses"]
     )
     condition = "Down" if inactive else "Stuck" if problems else "Healthy"
-    if snapshot.retired_draining:
-        problems.append("Certificate retired, draining existing calls.")
     return Card(products, condition, checked, expiry, "\n".join(problems), issuer_expiry)
-
-
-def listener_problem(target: Host) -> str:
-    try:
-        check_listener_policy(target.address, target.credentials)
-    except ValueError as error:
-        return str(error)
-    except OSError:
-        return "The running Docker access policy could not be checked. Control administrator acts next."
-    return ""
 
 
 def card_problems(lane: dict[str, Any]) -> list[str]:
@@ -188,16 +164,7 @@ def renewal_problem(target: Host, now: datetime) -> str:
         if failure := status.get("error"):
             due = relative_time(datetime.fromisoformat(status["due"]), now)
             return f"{failure} Control administrator acts next. Action due {due}."
-        server_confirmed = len(x509.load_pem_x509_certificates((root / "server-ca.pem").read_bytes())) == 1
-        desired = (root / "desired.json").read_bytes()
-        if not (root / "approved").is_file() or status.get("desired") != sha256(desired).hexdigest() or not server_confirmed:
-            return "Both control roles have yet to prove the host credential. Control administrator acts next."
-        service = json.loads((root.parent.parent / "renewal-service.json").read_text())
-        if failure := service.get("error"):
-            return f"{failure} Control administrator acts next."
-        if not Path("/run/launchplane-renewal-health/scheduled").is_file():
-            return "Certificate renewal is not scheduled. Control administrator acts next."
-        if any(now - datetime.fromisoformat(result["checked"]) > RENEWAL_STALE for result in (status, service)):
+        if now - datetime.fromisoformat(status["checked"]) > RENEWAL_STALE:
             return "Certificate renewal is behind its check window. Control administrator acts next."
     except OSError, ValueError, TypeError, KeyError:
         return "Renewal result unavailable. Control administrator acts next."
@@ -318,11 +285,11 @@ def visible_generations(store: RequestStore, parts: OnHost, products: set[int]) 
         return {str(row.generation) for row in rows}
 
 
-def read_from_host(env: api.Environment, products: set[int] | None, target: Host, *, host_card: bool = False) -> Snapshot:
+def read_from_host(env: api.Environment, products: set[int] | None, target: Host) -> Snapshot:
     if is_reader():
-        return read_inventory(env, products, target, host_card=host_card)
+        return read_inventory(env, products, target)
     try:
-        answer = call_operation(env, "inventory", {"host": target.id, "host_card": host_card}, seconds=INVENTORY_SECONDS + 1)
+        answer = call_operation(env, "inventory", {"host": target.id}, seconds=INVENTORY_SECONDS + 1)
         if answer.status != 200:
             problem = answer.body.get("error") if isinstance(answer.body, dict) else None
             raise InventoryUnavailable(problem if isinstance(problem, str) else "Launchplane could not read the assigned host.")
@@ -331,21 +298,21 @@ def read_from_host(env: api.Environment, products: set[int] | None, target: Host
         raise InventoryUnavailable("The control host reader could not check the assigned host.") from error
 
 
-def read_for_actor(env: api.Environment, host_id: JsonValue, *, host_card: bool) -> JsonValue:
+def read_for_actor(env: api.Environment, host_id: JsonValue) -> JsonValue:
     env["launchplane.product"].check_access("read")
     products = visible_products(env)
     rows = inventory_hosts(env, products)
     for row in rows:
         if row.id == host_id:
-            snapshot = read_inventory(env, products, host_connection(row), host_card=host_card)
+            snapshot = read_inventory(env, products, host_connection(row))
             return InventoryAnswer.from_snapshot(snapshot).model_dump(mode="json")
     raise InventoryUnavailable("The requested host is unavailable.")
 
 
-def read_inventory(env: api.Environment, products: set[int] | None, target: Host, *, host_card: bool = False) -> Snapshot:
+def read_inventory(env: api.Environment, products: set[int] | None, target: Host) -> Snapshot:
     for attempt in range(INVENTORY_ATTEMPTS):
         try:
-            return inventory_once(env, products, target, host_card=host_card)
+            return inventory_once(env, products, target)
         except InventoryUnavailable as error:
             origin = error.__cause__
             if not isinstance(origin, RecordError) or not isinstance(origin.__cause__, OperationalError):
@@ -355,18 +322,7 @@ def read_inventory(env: api.Environment, products: set[int] | None, target: Host
     raise InventoryUnavailable("Launchplane could not read the assigned host.")
 
 
-def retired_credential_draining(host: ContainerHost) -> bool | None:
-    try:
-        result = host.run_in("launchplane-docker-tls-handoff", ["python3", "/inbox/host_access.py", "live-listener"])
-        if result.succeeded:
-            draining = json.loads(result.output)["draining"]
-            return draining if isinstance(draining, bool) else None
-    except ContainerHostError, ValueError, KeyError, TypeError:
-        return None
-    return None
-
-
-def inventory_once(env: api.Environment, products: set[int] | None, target: Host, *, host_card: bool = False) -> Snapshot:
+def inventory_once(env: api.Environment, products: set[int] | None, target: Host) -> Snapshot:
     deadline = monotonic() + INVENTORY_SECONDS
     owners: Owners = {}
     settings: dict[tuple[str, str], LaneDescription] = {}
@@ -401,7 +357,6 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
                 read_cancels=store.recent_cancels,
             )
             status = lanes.read_status(select=select, deadline=deadline, describe_lane=lambda product, lane: settings[product, lane])
-            draining = retired_credential_draining(host) if host_card else False
             inventory_time_left(deadline, "preparing the inventory answer")
             body = running_answer(status).model_dump_json().encode()
         except RecordError as error:
@@ -415,5 +370,4 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
             lane_owners(status.reading, owners),
             serving_builds(status, host.secrets_seen()),
             {(d.product, d.lane, d.data_set): part_owner(owners, d) for d in status.reading.parts.data_sets},
-            draining,
         )

@@ -184,7 +184,7 @@ def perform_for_actor(env: api.Environment, call: Call) -> Reply:
     from .people import can_operate
 
     if call.operation == "inventory":
-        return Reply(status=200, body=read_for_actor(env, call.arguments["host"], host_card=call.arguments.get("host_card") is True))
+        return Reply(status=200, body=read_for_actor(env, call.arguments["host"]))
     if call.operation == "history":
         return Reply(status=200, body=history_masks_for(env, call.arguments))
     if not authenticated(env, call):

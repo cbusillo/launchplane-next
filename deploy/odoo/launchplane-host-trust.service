@@ -1,8 +1,7 @@
 [Unit]
 Description=Apply prepared Docker client trust
 After=docker.service
-ConditionPathExists=|/var/lib/launchplane-docker-tls/managed.pem
-ConditionPathExists=|/var/lib/launchplane-docker-tls/desired.json
+ConditionPathExists=/etc/launchplane-docker-tls/server/current
 
 [Service]
 Type=oneshot

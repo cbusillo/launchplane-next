@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 import os
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, wraps
 from hashlib import sha256
 from http import HTTPStatus
 from secrets import token_hex
@@ -16,6 +17,8 @@ from typing import TYPE_CHECKING, cast, override
 from docker.errors import DockerException
 from odoo import api, http, models
 from odoo.http import request
+from odoo.sql_db import ConnectionPool, PsycoConnection
+from psycopg2 import OperationalError
 from pydantic import TypeAdapter, ValidationError
 from werkzeug.exceptions import HTTPException
 from werkzeug.wrappers import Request
@@ -158,6 +161,34 @@ def masks_for_admission(env: api.Environment, arguments: dict[str, JsonValue]) -
 def install() -> None:
     process_secrets.note(os.environ.get(name, "") for name in ("PGPASSWORD", "LAUNCHPLANE_REGISTRY_PASSWORD"))
     clean_logs(process_secrets)
+    install_pool_check()
+
+
+@lru_cache(maxsize=1)
+def install_pool_check() -> None:
+    borrow = cast(
+        Callable[[ConnectionPool, dict[str, object]], PsycoConnection],
+        ConnectionPool.borrow,  # pyright: ignore[reportUnknownMemberType]
+    )
+
+    @wraps(borrow)
+    def ready(self: ConnectionPool, connection_info: dict[str, object]) -> PsycoConnection:
+        while True:
+            connection = borrow(self, connection_info)
+            # A new connection has already completed its PostgreSQL handshake.
+            # noinspection PyProtectedMember
+            if not connection._pool_last_used:  # pyright: ignore[reportPrivateUsage]
+                return connection
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT 1")
+                connection.rollback()
+            except OperationalError:
+                self.give_back(connection, keep_in_pool=False)
+            else:
+                return connection
+
+    ConnectionPool.borrow = ready
 
 
 def launchplane_model() -> str | None:

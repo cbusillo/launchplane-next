@@ -8,4 +8,4 @@ TimeoutStartSec=6min
 UMask=0077
 WorkingDirectory=/opt/launchplane-odoo/deploy/odoo
 Environment=PYTHONPATH=/opt/launchplane-odoo/src
-ExecStart=/usr/bin/python3 host_access.py renew
+ExecStart=/opt/launchplane-odoo/deploy/odoo/upgrade-offline --guard /usr/bin/python3 host_access.py renew
