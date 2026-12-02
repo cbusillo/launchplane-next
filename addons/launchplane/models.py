@@ -9,6 +9,7 @@ from odoo.exceptions import UserError
 from odoo.tools import SQL
 
 from launchplane.docker_answers import ContainerHostError
+from launchplane.instance import Unread
 from launchplane.judge import Work
 
 from . import inventory
@@ -64,10 +65,12 @@ class BackupHealth:
     testing_replica_missing: bool
 
 
-def live_backups(backups: Backup, testing_data_sets: dict[int, str]) -> dict[int, BackupHealth | None]:
+def live_backups(backups: Backup, observed: inventory.Snapshot) -> dict[int, BackupHealth | None]:
     if not backups:
         return {}
     grouped = backups.grouped("product_id")
+    if not observed.proxy_runs:
+        return dict.fromkeys(product.id for product in grouped)
     try:
         host = container_host()
         with closing(host.client):
@@ -75,11 +78,15 @@ def live_backups(backups: Backup, testing_data_sets: dict[int, str]) -> dict[int
             result: dict[int, BackupHealth | None] = {}
             filesystems = storage.inventory()
             for product, rows in grouped.items():
+                name = product.name
+                data_set = observed.testing_data_sets.get(name)
+                if isinstance(data_set, Unread) or (data_set is not None and observed.lanes.get((name, "testing")) != product.id):
+                    result[product.id] = None
+                    continue
                 try:
-                    replicas = storage.replicas(product.name, product.id, inventory=filesystems)
+                    replicas = storage.replicas(name, product.id, inventory=filesystems)
                     verified = verified_backups(rows, replicas)
-                    data_set = testing_data_sets.get(product.id)
-                    origin = storage.testing_replica(filesystems, product.name, data_set) if data_set is not None else None
+                    origin = storage.testing_replica(filesystems, name, data_set) if data_set is not None else None
                     result[product.id] = BackupHealth(
                         verified, origin is not None and all(backup.snapshot.name != origin for backup in verified)
                     )
@@ -129,7 +136,7 @@ class Lane(models.Model):
     def _compute_data_health(self) -> None:
         product_ids = self["product_id"].ids
         receipts = records(self.env, Backup).search([("product_id", "in", product_ids)])
-        live = live_backups(receipts, inventory.read_snapshot(self.env).testing_data_sets) if receipts else {}
+        live = live_backups(receipts, inventory.read_snapshot(self.env)) if receipts else {}
         pending = records(self.env, MoveRequest).search(
             [("product_id", "in", product_ids), ("stands", "in", ["working", "waiting"]), ("accepted_backup_id", "!=", False)]
         )

@@ -692,7 +692,9 @@ class Lanes:
         route = self.read(ROUTES_ONLY).proxy.route_of(web_address)
         witness.look(route, ())
         if not (route.in_maintenance or isinstance(route.file, Unread) or isinstance(route.loaded, Conflicting)):
-            if route.proxy_runs and not is_loaded_as_written(route):
+            if not route.proxy_runs and isinstance(route.file, WrittenRoute):
+                self.gate(witness)
+            if (route.proxy_runs or isinstance(route.file, WrittenRoute)) and not is_loaded_as_written(route):
                 self.proxy.await_route(
                     web_address, route.written, port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT
                 )
@@ -737,7 +739,10 @@ class Lanes:
             containers = {database.container for database in action.found.databases}
         else:
             return
-        for web_address, route in sorted(self.proxy.read().loaded.items()):
+        proxy = self.proxy.read()
+        if not proxy.runs:
+            raise Waiting(f"Launchplane was about to {named(action)}. Loaded routes could not be read because the proxy is stopped.")
+        for web_address, route in sorted(proxy.loaded.items()):
             if isinstance(route, Conflicting):
                 why = f"{route}, so where those visitors go is not known"
             elif route.container in containers:

@@ -316,14 +316,16 @@ class Storage:
     def testing_lineage(self, inventory: Inventory, product: str, data_set: str) -> list[Filesystem]:
         owner = f"{product}/testing"
         if not self.mounted(inventory, owner, data_set):
-            return []
+            raise ContainerHostError(f"Storage could not verify the mounted testing data set {data_set}.")
         lineage: list[Filesystem] = []
         item = inventory[self.name(data_set)]
         while item.owner == owner:
             lineage.append(item)
-            origin = inventory.get(item.origin.partition("@")[0])
-            if origin is None:
+            if item.origin == "-":
                 break
+            origin = inventory.get(item.origin.partition("@")[0])
+            if origin is None or item.origin not in inventory:
+                raise ContainerHostError(f"Storage could not read the origin of the testing data set {data_set}.")
             item = origin
         return lineage
 
@@ -331,26 +333,25 @@ class Storage:
         inventory = self.inventory()
         lineage = {item.name for item in self.testing_lineage(inventory, product, data_set)}
         names = [name for name in inventory if "@" in name and name.partition("@")[0] in lineage]
-        return (
-            next(
-                (
-                    copy
-                    for copy in self.read_backups(*names)
-                    if copy.facts.product == product and copy.facts.lane == "testing" and copy.facts.registration == registration
-                ),
-                None,
-            )
-            if names
-            else None
-        )
+        copies = [
+            copy
+            for copy in (self.read_backups(*names) if names else [])
+            if copy.facts.product == product and copy.facts.lane == "testing"
+        ]
+        if not copies and self.is_testing_copy(inventory, data_set):
+            raise ContainerHostError(f"Storage could not read the checked snapshot of the refreshed testing data set {data_set}.")
+        return next((copy for copy in copies if copy.facts.registration == registration), None)
 
     def testing_replica(self, inventory: Inventory, product: str, data_set: str) -> str | None:
-        lineage = self.testing_lineage(inventory, product, data_set)
-        if not lineage:
-            return None
-        origin = lineage[-1].origin
+        origin = self.testing_lineage(inventory, product, data_set)[-1].origin
         source = inventory.get(origin)
-        return origin if source is not None and source.owner == f"{product}/production" else None
+        if source is not None and source.owner == f"{product}/production":
+            return origin
+        if self.is_testing_copy(inventory, data_set):
+            raise ContainerHostError(
+                f"Storage could not identify the replica that supplied the refreshed testing data set {data_set}."
+            )
+        return None
 
     def can_send_incremental(self, base: Snapshot, newer: Snapshot) -> bool:
         previous = base.name.partition("@")[0]

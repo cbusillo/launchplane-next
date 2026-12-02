@@ -499,6 +499,8 @@ def login_findings(lane: LaneReading) -> list[Found]:
 
 
 def is_loaded_as_written(route: LaneRoute) -> bool:
+    if not route.proxy_runs or isinstance(route.file, Unread):
+        return False
     if isinstance(route.loaded, LoadedRoute) and isinstance(route.file, WrittenRoute):
         return (route.loaded.container, route.loaded.port) == (route.file.container, route.file.port)
     return (route.loaded.container if isinstance(route.loaded, LoadedRoute) else route.loaded) == route.written
@@ -570,6 +572,23 @@ def serving_instance(lane: LaneReading) -> RunningInstance | None:
     if lane.active is not None or not lane.route.in_maintenance or len(web) != 1:
         return lane.active
     return web[0]
+
+
+def serving_data_set(lane: LaneReading) -> str | Unread | None:
+    route = lane.route
+    asked = f"The data set serving {lane.web_address}"
+    if not route.proxy_runs:
+        return Unread(asked=asked, why="the scratch proxy is stopped")
+    if isinstance(route.file, Unread):
+        return route.file
+    if route.file is None and route.loaded is None:
+        return None
+    instance = lane.active
+    if route.in_maintenance and route.sends_visitors_to == BACK_SOON:
+        instance = serving_instance(lane)
+    if instance is None or instance.is_update or instance.data_set is None:
+        return Unread(asked=asked, why="the loaded route does not identify a data set")
+    return instance.data_set
 
 
 def everything_found(lane: LaneReading, product: Product | ProductError, work: Work | None) -> list[Found]:

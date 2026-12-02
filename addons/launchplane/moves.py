@@ -14,7 +14,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import BACK_SOON, Verdict
+from launchplane.instance import BACK_SOON, Unread, Verdict
 from launchplane.judge import Shown, Work, judge
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
@@ -113,6 +113,8 @@ def can_leave_lane(lanes: Lanes, kept: Kept) -> bool:
     if not kept.work.switches_route:
         return unchanged(lanes, kept, cancelled=True)
     lane = lanes.read(Scope(lane=(kept.product, kept.lane), storage=False)).lane(kept.product, kept.lane)
+    if not lane.route.proxy_runs or isinstance(lane.route.file, Unread):
+        return False
     judged = judge(lane, Product(), None)
     return not (BACK_SOON in lane.route.names or judged.left_by(kept.generation) or judged.shown_as(Shown.CONFLICTING, Shown.UNREAD))
 

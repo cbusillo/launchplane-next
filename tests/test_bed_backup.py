@@ -569,6 +569,72 @@ def test_verified_backup_and_preview_source_survive_testing_maintenance_and_rebu
 
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
+def test_a_stopped_proxy_leaves_backup_unread_and_the_preview_waits_for_refreshed_testing() -> None:
+    product = f"refresh-proof-{uuid4().hex[:10]}"
+    image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
+    try:
+        seeded = refresh_fixture(product, image, start=True)
+        allow_fixture_scrub(product)
+        status, refresh = ask_and_wait(f"/lanes/{product}/testing/refresh", {}, timeout=REFRESH_SECONDS)
+        assert status == 200 and refresh["outcome"] == "switched", refresh
+        assert_backup_visible(product)
+        on_scratch("docker stop launchplane-proxy")
+        try:
+            preview_id = queue_preview_with_proxy_stopped(product, image)
+
+            def waiting_for_testing() -> bool:
+                _, pending = ask(f"/requests/{preview_id}")
+                assert pending["stands"] in ("waiting", "working"), pending
+                return "the scratch proxy is stopped" in (pending["error"] or "")
+
+            wait_for(waiting_for_testing, seconds=60)
+            assert on_scratch("docker inspect -f '{{.State.Running}}' launchplane-proxy").strip() == "false"
+            inventory = read_product_running(product)
+            assert all(pair["lane"] != "preview-38" for pair in inventory["data_sets"])
+        finally:
+            on_scratch("docker start launchplane-proxy")
+        preview = request_ended(preview_id, seconds=REFRESH_SECONDS)
+        assert preview["stands"] == "done", preview
+        inventory = read_product_running(product)
+        [copy] = [row for row in inventory["data_sets"] if row["data_set"] == preview["answer"]["data_set"]]
+        assert copy["copy_of"] == refresh["data_set"]
+        assert_preview_attachment(product, seeded)
+        assert_backup_visible(product)
+    finally:
+        clean_refresh_fixture(product, image)
+
+
+def queue_preview_with_proxy_stopped(product: str, image: str) -> int:
+    stopped = f"""
+from contextlib import closing
+from datetime import UTC, datetime
+from unittest.mock import patch
+
+from odoo.addons.launchplane.boundary import container_host
+from odoo.addons.launchplane.self_move import BedLanes
+from odoo.addons.launchplane.store import RequestStore
+from launchplane.act import RefreshWaiting
+from launchplane.proxy import TraefikProxy
+from launchplane.record import Gate
+
+product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
+with patch("odoo.addons.launchplane.inventory.visible_products", return_value={{product.id}}):
+    lane = env["launchplane.lane"].search([("product_id", "=", product.id), ("lane", "=", "testing")]).ensure_one()
+    assert (lane.backup_status, bool(lane.last_backup)) == ("Backup unread", False)
+host = container_host()
+with closing(host.client):
+    lanes = BedLanes(host, TraefikProxy(host), RequestStore(env.registry, Gate(host)))
+    try:
+        lanes.invitation_backup(product.name, {image!r}, datetime.now(UTC))
+    except RefreshWaiting as error:
+        assert "the scratch proxy is stopped" in str(error), error
+    else:
+        raise AssertionError("The invitation passed with unread testing data.")
+"""
+    return int(fixture_shell(stopped + preview_request_code(image)).strip())
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
 def test_preview_inherits_serving_refresh_before_the_first_inventory_retry() -> None:
     product = f"refresh-proof-{uuid4().hex[:10]}"
     image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]

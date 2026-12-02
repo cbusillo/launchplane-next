@@ -236,6 +236,18 @@ def test_preview_inherits_only_from_the_serving_data_sets_lineage_and_registrati
             assert storage.testing_preview("shop", 12, data_set) == checked
             assert storage.testing_replica(storage.inventory(), "shop", data_set) == replica
         assert storage.testing_preview("shop", 11, "fresh") is None
+        guest.rows[f"{root}/fresh"].extend(["42", "yes"])
+        del metadata[saved]
+        with pytest.raises(ContainerHostError, match="could not read the checked snapshot"):
+            storage.testing_preview("shop", 12, "fresh")
+        del guest.rows[replica]
+        with pytest.raises(ContainerHostError, match="could not read the origin"):
+            storage.testing_replica(storage.inventory(), "shop", "fresh")
+        guest.rows[f"{root}/fresh"][0] = "-"
+        with pytest.raises(ContainerHostError, match="could not identify the replica"):
+            storage.testing_replica(storage.inventory(), "shop", "fresh")
+        with pytest.raises(ContainerHostError, match="could not verify the mounted testing data set"):
+            storage.testing_preview("shop", 12, "missing")
 
 
 @pytest.mark.parametrize(

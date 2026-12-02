@@ -35,8 +35,8 @@ from launchplane.control_release import (
 )
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
 from launchplane.gate import Answer
-from launchplane.instance import BACK_SOON, LaneBuild, LaneReading, LaneRoute, Verdict, WrittenRoute, web_address_of
-from launchplane.judge import Judgement, Work, serving_instance
+from launchplane.instance import BACK_SOON, LaneBuild, LaneReading, LaneRoute, Unread, Verdict, WrittenRoute, web_address_of
+from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.plan import Step, own_part_step, too_late_to_cancel
 from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
@@ -224,13 +224,21 @@ class BedLanes(Lanes):
     def invitation_backup(self, product: str, build: str, at: datetime) -> InvitationBackup:
         registration = self.store.product_registration(product)
         testing = self.read(Scope(lane=(product, "testing"), web_addresses=True)).lane(product, "testing")
+        data_set = serving_data_set(testing)
+        if isinstance(data_set, Unread):
+            raise RefreshWaiting(str(data_set), "Testing operator")
+        if (failure := testing.web_address_failure) and failure.unconfirmed:
+            raise RefreshWaiting(failure.why, "Testing operator")
         active = testing.active
-        if active is None or active.build != build or active.other_image or not active.data_set or testing.web_address_failure:
+        if active is None or active.build != build or active.other_image or data_set is None or failure:
             raise Stopped("The requested build must pass testing before its invitation.")
-        replicas = self.scratch.lane_storage().replicas(product, registration)
+        storage = self.scratch.lane_storage()
+        filesystems = storage.inventory()
+        origin = storage.testing_replica(filesystems, product, data_set)
+        replicas = storage.replicas(product, registration, inventory=filesystems)
         verified = self.store.verified_replicas(registration, replicas)
-        if replica := tested_backup(verified, build, active.data_set, at):
-            return InvitationBackup(registration, product, build, active.data_set, replica, at)
+        if (replica := tested_backup(verified, build, data_set, at)) and replica.name == origin:
+            return InvitationBackup(registration, product, build, data_set, replica, at)
         newest = self.store.eligible_replica(registration, replicas)
         needs_backup = newest is None or newest.needs_refresh_at(at)
         request = self.store.admit(
@@ -342,16 +350,22 @@ class BedLanes(Lanes):
                 except ProductError:
                     return self.put_back_preview(target, generation, attempt, witness)
         elif preview:
-            reading = self.read(
-                Scope(lane=(target.product, target.lane)),
-                select=partial(self.store.prove_preview, generation, target=target),
-            )
-            lane = reading.lane(target.product, target.lane)
-            if lane.route.written is None and not lane.route.names:
+            route = self.preview_route(target, generation)
+            if route.file is None and route.loaded is None:
                 inherited = self.new_preview(target, generation, attempt, witness)
                 if inherited is not None:
                     return inherited
         return super().move(target, generation, attempt, witness, recover_first=preview and target.published)
+
+    def preview_route(self, target: LaneBuild, generation: str) -> LaneRoute:
+        reading = self.read(
+            Scope(lane=(target.product, target.lane)),
+            select=partial(self.store.prove_preview, generation, target=target),
+        )
+        route = reading.proxy.route_of(web_address_of(target.product, target.lane))
+        if isinstance(route.file, Unread):
+            raise Waiting(str(route.file))
+        return route
 
     def new_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         product = self.operation_product(target.product, generation)
@@ -361,8 +375,8 @@ class BedLanes(Lanes):
             if held is None:
                 raise Waiting("Testing is changing. The preview will use its data after that move finishes.")
             holds_turn: Callable[[], bool] = held
-            self.scratch.discard_restores(target.product, target.lane, generation)
             source = self.testing_source(target.product)
+            self.scratch.discard_restores(target.product, target.lane, generation)
             if source is None:
                 return None
             prepared = target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision})
@@ -384,10 +398,15 @@ class BedLanes(Lanes):
 
     def testing_source(self, product: str) -> Snapshot | None:
         testing = self.read(Scope(lane=(product, "testing"), storage=False)).lane(product, "testing")
-        active = serving_instance(testing)
-        if active is None or active.data_set is None:
+        data_set = serving_data_set(testing)
+        if isinstance(data_set, Unread):
+            raise Waiting(str(data_set))
+        if data_set is None:
             return None
-        return self.scratch.lane_storage().testing_preview(product, self.store.product_registration(product), active.data_set)
+        try:
+            return self.scratch.lane_storage().testing_preview(product, self.store.product_registration(product), data_set)
+        except ContainerHostError as error:
+            raise Waiting(str(error)) from error
 
     @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
@@ -448,6 +467,8 @@ class BedLanes(Lanes):
             raise Stopped("This product has no testing data to refresh.")
         if description.odoo is None:
             raise Stopped("This product does not declare how to scrub a restored data set.")
+        if isinstance(observed := serving_data_set(reading), Unread):
+            raise RefreshWaiting(str(observed), "Testing operator")
         if reading.route.in_maintenance:
             raise RefreshWaiting("Testing is in maintenance. End maintenance to refresh it.", "Testing operator")
         active = reading.active
