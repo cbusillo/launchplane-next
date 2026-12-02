@@ -76,6 +76,19 @@ def approved_test_jobs():
     return jobs
 """
 
+APPROVED_SIGN_IN = """\
+disabled_sign_in = "https://disabled.invalid/"
+
+def test_sign_in():
+    declared = settings["sign_in"]
+    if not declared:
+        return None, {}
+    provider = env.ref(declared["xml_id"])
+    if provider._name != "auth.oauth.provider":
+        raise SystemExit("The testing sign-in setting must name an Odoo OAuth provider.")
+    return provider, {name: value for name, value in declared.items() if name != "xml_id"}
+"""
+
 TESTING_CHECK = """\
 import re
 
@@ -93,8 +106,15 @@ parameter_problem = any(
 
 check_model_credentials(credential, settings["safe_fields"], restored={restored}, parameter_problem=parameter_problem)
 
-if "auth.oauth.provider" in env and env["auth.oauth.provider"].search_count([("enabled", "=", True)], limit=1):
-    raise SystemExit("An OAuth sign-in provider is still enabled on the testing copy.")
+provider, sign_in = test_sign_in()
+if "auth.oauth.provider" in env:
+    all_providers = env["auth.oauth.provider"].search([])
+    enabled = all_providers.filtered("enabled")
+    others = all_providers - provider if provider else all_providers
+    if (enabled.ids != (provider.ids if provider else [])
+        or (provider and any((provider[key] or "") != value for key, value in sign_in.items()))
+        or any(row.validation_endpoint != disabled_sign_in or row.data_endpoint for row in others)):
+        raise SystemExit("The enabled sign-in provider differs from the testing lane's decision.")
 
 if any(server.smtp_host != "invalid" or server.smtp_user or server.smtp_pass for server in env["ir.mail_server"].search([])):
     raise SystemExit("An outgoing mail server is still enabled on the testing copy.")
@@ -122,12 +142,16 @@ for records, name, pattern in anonymization(settings["anonymize"]):
 MODEL_CREDENTIALS = """\
 from odoo.tools import SQL
 
+url_credential = (
+    r"[A-Za-z][A-Za-z0-9+.-]*://[^/@\\s<>'\\u0022\\\\]+:[^/@\\s<>'\\u0022\\\\]+@|"
+    r"https?://[^/\\s<>'\\u0022\\\\]+/[^\\s<>'\\u0022\\\\]*webhooks?/[^\\s<>'\\u0022\\\\]+|"
+    r"https?://hooks\\.slack\\.com/services/[^\\s<>'\\u0022\\\\]+|"
+    r"(?:[?#&]|&amp;)(?:access_?token|refresh_?token|api_?key|client_?secret|password|token)=[A-Za-z0-9._~%+/-]+"
+)
 credential_shape = (
     r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|"
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_live_[A-Za-z0-9]{12,}|"
-    r"[Bb]earer [A-Za-z0-9_.~+/=-]{20,}|[A-Za-z][A-Za-z0-9+.-]*://[^/@\\s]+:[^/@\\s]+@|"
-    r"https?://[^/\\s]+/\\S*webhooks?/\\S+|https?://hooks\\.slack\\.com/services/\\S+|"
-    r"[?#&](access_?token|refresh_?token|api_?key|client_?secret|password|token)=[A-Za-z0-9._~%+/-]+)"
+    r"[Bb]earer [A-Za-z0-9_.~+/=-]{20,}|" + url_credential + ")"
 )
 endpoint = r"^https?://[^/@\\s?#]+([/?#][^\\s]*)?$"
 nonsecret_parameters = {
@@ -139,6 +163,7 @@ nonsecret_columns = {
     ("ir_ui_view", "key", "character varying"),
     ("ir_asset", "key", "character varying"),
     ("ir_model", "website_form_key", "character varying"),
+    ("payment_provider", "auth_msg", "jsonb"),
 }
 
 def secret_parameter(name, value, credential):
@@ -253,7 +278,8 @@ parameters.search([]).filtered(
     lambda row: row.key != "database.secret"
     and secret_parameter(row.key, row.value or "", credential)
 ).unlink()
-columns = {(table, name) for table, name, _kind in stored_columns()}
+stored = stored_columns()
+columns = {(table, name) for table, name, _kind in stored}
 env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
 for name in ("totp_secret", "oauth_access_token"):
     if ("res_users", name) in columns:
@@ -265,6 +291,21 @@ if "iap.account" in env:
     env["iap.account"].sudo().search([]).unlink()
 if "auth.oauth.provider" in env:
     env["auth.oauth.provider"].sudo().search([]).enabled = False
+portal = {env[name]._table for name in env if {"access_url", "access_token"} <= env[name]._fields.keys()}
+for table in portal:
+    if (table, "access_token") in columns:
+        env.cr.execute(SQL("UPDATE %s SET access_token = NULL WHERE access_token IS NOT NULL", SQL.identifier(table)))
+redactions = {}
+for table, column, kind in stored:
+    if kind in ("character varying", "character", "text", "json", "jsonb"):
+        redactions.setdefault(table, []).append((SQL.identifier(column), SQL(kind if kind in ("json", "jsonb") else "text")))
+for table, fields_to_redact in redactions.items():
+    assignments = SQL(", ").join(
+        SQL("%s = regexp_replace(%s::text, %s, '', 'gi')::%s", column, column, url_credential, kind)
+        for column, kind in fields_to_redact
+    )
+    matches = SQL(" OR ").join(SQL("%s::text ~* %s", column, url_credential) for column, _kind in fields_to_redact)
+    env.cr.execute(SQL("UPDATE %s SET %s WHERE %s", SQL.identifier(table), assignments, matches))
 if "website.visitor" in env:
     env["website.visitor"].sudo().search([]).unlink()
 env["res.users.apikeys"].sudo().search([])._remove()
@@ -279,6 +320,15 @@ approved = approved_test_jobs()
 allowed = approved | env.ref("base.autovacuum_job")
 env["ir.cron"].search([("id", "not in", allowed.ids)]).write({"active": False})
 approved.write({"active": True})
+provider, sign_in = test_sign_in()
+if "auth.oauth.provider" in env:
+    others = env["auth.oauth.provider"].search([])
+    (others - provider if provider else others).write({
+        "enabled": False, "auth_endpoint": disabled_sign_in, "validation_endpoint": disabled_sign_in, "data_endpoint": False,
+    })
+    env.cr.execute("UPDATE res_users SET oauth_access_token = NULL WHERE oauth_access_token IS NOT NULL")
+if provider:
+    provider.write(sign_in | {"enabled": True})
 env.cr.commit()
 """
 
@@ -366,5 +416,5 @@ ODOO
             "-c",
             f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\nimport json, os\n{rules}\n"
             'values = settings["parameters"] | {key: os.environ[var] for key, var in settings["credentials"].items()}\n'
-            f"{ANONYMIZATION}{APPROVED_TEST_JOBS}{script}ODOO\n",
+            f"{ANONYMIZATION}{APPROVED_TEST_JOBS}{APPROVED_SIGN_IN}{script}ODOO\n",
         )

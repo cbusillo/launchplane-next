@@ -46,6 +46,7 @@ from launchplane.instance import (
     WrittenRoute,
     background_service_container_of,
 )
+from launchplane.job_egress import egress_name
 from launchplane.judge import Judgement, Work, judge
 from launchplane.product import BackgroundService, Database, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError
@@ -62,6 +63,7 @@ from launchplane.steps import (
     Verb,
 )
 from launchplane.telling import NOBODY, Said, Witness
+from launchplane.test_settings import TestEndpoint
 
 WEB_ADDRESS = "testing.site.test"
 # The generations of a release under test and of one before it.
@@ -156,6 +158,14 @@ class PretendHost:
 
     def inspect_data(self, found: DataSet) -> DataSet:
         return self.data_sets[found.data_set]
+
+    @staticmethod
+    def database_write_position(container: str) -> str:
+        return f"{container} 0/0"
+
+    def connect_testing_sign_in(self, container: str, endpoints: tuple[TestEndpoint, ...]) -> None:
+        assert endpoints
+        self.attach(container, egress_name(container), quiet=True)
 
     def read_for_move(self, lane: Lane) -> OnHost:
         host = self.read(lane)

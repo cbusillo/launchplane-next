@@ -9,6 +9,7 @@ from importlib.resources import files
 from pathlib import PurePosixPath
 
 import docker
+import requests
 from docker.errors import DockerException, NotFound
 from docker.models.containers import Container
 from docker.types import Mount
@@ -24,6 +25,8 @@ from launchplane.zfs_clone import BACKUP, BIRTH, KEPT, OWNER, RESTORED, RESUME_G
 HELPER_IMAGE = "launchplane-storage:2"
 DATA = PurePosixPath("/srv/launchplane/data")
 STORAGE_PATHS = "launchplane.storage-paths"
+SCRUB_PATH = "launchplane.scrub-path"
+SCRUB_WAIT_SECONDS = 300
 
 
 def helper_paths(root: str, args: tuple[str, ...]) -> dict[str, str]:
@@ -67,16 +70,26 @@ def run_on(client: docker.DockerClient, address: str, root: str, *args: str) -> 
             command,
             reading=reading,
             scrub_directory=scrub_directory,
-            labels=helper_paths(root, args),
+            labels={SCRUB_PATH: scrub_directory} if scrub_directory else helper_paths(root, args),
             read_only_mount=args[:2] == ("zfs", "promote"),
         ) as helper,
     ):
         helper.start()
-        status = helper.wait(timeout=15)["StatusCode"]
+        status = wait_for_storage(helper, scrub=bool(scrub_directory))
         output = helper.logs().decode(errors="replace").strip()
         if status:
             raise ContainerHostRefused(f"Storage could not complete {args[0]}: {output}")
         return output
+
+
+def wait_for_storage(helper: Container, *, scrub: bool) -> int:
+    if not scrub:
+        return helper.wait(timeout=15)["StatusCode"]
+    while True:
+        try:
+            return helper.wait(timeout=SCRUB_WAIT_SECONDS)["StatusCode"]
+        except requests.exceptions.Timeout:
+            helper.reload()
 
 
 @contextmanager

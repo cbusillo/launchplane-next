@@ -168,6 +168,7 @@ class Run:
     files: str | None = None
     testing_jobs: bool = False
     testing_endpoints: tuple[TestEndpoint, ...] = ()
+    sign_in_endpoints: tuple[TestEndpoint, ...] = ()
 
 
 # `run` is filled in from the product's description by the call that moves the lane.

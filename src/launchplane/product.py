@@ -82,6 +82,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
             environment={**run.environment, "ODOO_HTTP_PORT": str(self.port)},
             testing_jobs=cron,
             testing_endpoints=self.odoo.testing.endpoints if cron else (),
+            sign_in_endpoints=self.odoo.testing.sign_in_endpoints(self.testing_settings),
         )
 
     def check(self, container: str) -> Check:

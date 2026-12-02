@@ -59,6 +59,7 @@ def test_under_two_routers_for_its_web_address_this_call_changes_nothing_and_doe
 
 
 LOOKING = (
+    steps.VerifyRollback("database"),
     steps.PrepareBuild(BUILD_A),
     steps.AwaitRoute(WEB_ADDRESS, "a"),
     steps.AwaitDatabase("database"),
@@ -79,6 +80,7 @@ LOOKING = (
     ),
 )
 CHANGING = (
+    steps.ConnectTestingSignIn("a", ()),
     steps.StartProxy(),
     steps.EditRoute(WEB_ADDRESS, "a", ""),
     steps.CreateDataSetNetwork("site", "testing", "d1"),

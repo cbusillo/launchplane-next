@@ -266,7 +266,15 @@ class BedLanes(Lanes):
             verdict = production.gate(witness).verdict(address, witness.generation).verdict
             original = None
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
-            candidates = [part for part in lane.instances if part.generation != witness.generation and not part.is_update]
+            active = lane.active
+            original_name, writes = self.store.release_recovery(
+                witness.generation, active.container if verdict is Verdict.NONE and active else None
+            )
+            candidates = [
+                part
+                for part in lane.instances
+                if part.generation != witness.generation and not part.is_update and part.container == original_name
+            ]
             if verdict is Verdict.COMMITTED or route.in_maintenance:
                 serving = next(iter(candidates), None) if len(candidates) == 1 else None
             else:
@@ -294,6 +302,7 @@ class BedLanes(Lanes):
                 witness,
                 backup=(proof.registration, verify),
                 original=original,
+                writes=writes,
             )
 
     def require_invitation_backup(self, proof: InvitationBackup) -> None:
@@ -394,7 +403,7 @@ class BedLanes(Lanes):
         verdict = self.gate(witness).verdict(reading.web_address, generation).verdict
         if verdict is Verdict.COMMITTED:
             description = self.store.staged_refresh_settings(request, self.store.product(product))
-        elif verdict is Verdict.NONE:
+        else:
             self.scratch.discard_restores(product, lane, generation)
         replica: Snapshot | None = None
         if verdict is Verdict.NONE and not witness.cancel_asked():
@@ -413,12 +422,22 @@ class BedLanes(Lanes):
             move = self.release(judged, done, target, description, generation, attempt, witness, fresh=fresh)
             return decide_refresh(move, cancel, replica)
 
-        result = settle(
-            *self.judging(product, lane, description, Work.REFRESH),
-            decide,
-            partial(self.take_refresh, request, replica, description.testing_settings),
-            witness,
-        )
+        cancelled = None
+        try:
+            result = settle(
+                *self.judging(product, lane, description, Work.REFRESH),
+                decide,
+                partial(self.take_refresh, request, replica, description.testing_settings),
+                witness,
+            )
+        except Cancelled as error:
+            cancelled = error
+            raise
+        finally:
+            if self.gate(witness).verdict(reading.web_address, generation).verdict is not Verdict.COMMITTED:
+                removed = self.scratch.discard_restores(product, lane, generation)
+                if cancelled is not None:
+                    cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
         if result.outcome == Outcome.PUBLIC_CHECK_FAILED:
             raise NeedsOperator(result.error or "Testing's new route has not yet passed its public check.")
         if result.outcome == Outcome.SWITCHED:

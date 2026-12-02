@@ -14,7 +14,7 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import NeedsOperator
+from launchplane.act import NeedsOperator, ReleaseWriteCheck
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import DIGEST, is_control
 from launchplane.docker_answers import inventory_time_left
@@ -250,6 +250,36 @@ class RequestStore:
             settings: dict[str, object] = request["lane_id"]["settings"] or {}
             return settings
         return applied_to_lane(request)
+
+    def release_recovery(self, generation: str, original: str | None = None) -> tuple[str | None, ReleaseWriteCheck]:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+            if original and not row.release_original:
+                row.release_original = original
+            if original and row.release_original != original:
+                raise NeedsOperator("Production no longer serves from the original instance recorded for this release.")
+            name = row.release_original or None
+            verified = bool(row.release_rollback_verified)
+
+        def save(position: str) -> None:
+            with self.transaction() as transaction:
+                release = records(transaction, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+                release.release_write_position = position
+
+        def verify(position: str) -> None:
+            with self.transaction() as transaction:
+                release = records(transaction, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+                if not release.release_write_position:
+                    raise NeedsOperator(
+                        "Production is in maintenance on the candidate data. No write position was saved at the switch."
+                    )
+                if release.release_write_position != position:
+                    raise NeedsOperator(
+                        "Production is in maintenance on the candidate data. Its write position changed after the switch."
+                    )
+                release.release_rollback_verified = True
+
+        return name, ReleaseWriteCheck(save, verify, verified)
 
     def staged_refresh_settings(self, request: Request, product: Product) -> Product:
         with self.transaction() as env:

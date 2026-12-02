@@ -4,7 +4,7 @@ import pytest
 from docker.errors import APIError
 
 from launchplane import steps, updating
-from launchplane.act import Cancelled, Lanes, Stopped, Waiting
+from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
@@ -87,7 +87,8 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
         return chosen
 
     lanes.read_product = description
-    result = lanes.move_with_backup(requested, GENERATION, 1, first(), backup=(11, verify))
+    writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
+    result = lanes.move_with_backup(requested, GENERATION, 1, first(), backup=(11, verify), writes=writes)
     assert verified, result
     assert verified[0].facts.build == target.build
     assert verified[0].facts.data_set == initial.data_set

@@ -1,7 +1,9 @@
 import asyncio
 import os
+import re
 import time
-from collections.abc import Awaitable, Callable, Collection, Set
+from collections.abc import Awaitable, Callable, Collection, Mapping, Set
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -55,6 +57,7 @@ from launchplane.docker_answers import (
     ContainerHostError,
     ContainerHostRefused,
     DockerContainerDetails,
+    InventoryDeadline,
     Listed,
     Part,
     TornRead,
@@ -93,12 +96,14 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import EGRESS_OUTSIDE, EGRESS_RULES, EGRESS_STAMP, TRAEFIK_IMAGE, command_for, egress_name, routes_for
 from launchplane.steps import CloneDataSet, Initialize, RestoreDataSet, Update
-from launchplane.storage import DATA, HELPER_IMAGE, STORAGE_PATHS, Storage
+from launchplane.storage import DATA, HELPER_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
 DOCKER_API_VERSION = "1.47"
 ADDRESS_CHECKS_AT_ONCE = 4
+DATABASE_CHECKS_AT_ONCE = 6
+ADDRESS_CHECK_RESERVE_SECONDS = 5
 ANSWER_TIMEOUT_SECONDS = 5
 RETIRE_GRACE_SECONDS = 30
 DATABASE_STOP_GRACE_SECONDS = 60
@@ -329,23 +334,55 @@ class ContainerHost:
         def needs_details(part: DataSet | RunningInstance) -> bool:
             return generations is None or (isinstance(part.generation, str) and part.generation in generations)
 
-        data_sets = [
-            self.probed(each, held.get((each.product, each.data_set), set())) if needs_details(each) else each
-            for each in on_host.data_sets
-        ]
+        data_sets = on_host.data_sets.copy()
+        selected = [index for index, pair in enumerate(data_sets) if needs_details(pair)]
         images = {summary.name: summary.image_id for summary in found.summaries}
         instances = [
             self.held_to_its_build(each, images[each.container]) if needs_details(each) else each for each in on_host.instances
         ]
-        if storage and data_sets:
-            selected = [(i, pair) for i, pair in enumerate(data_sets) if needs_details(pair)]
-            if selected:
-                self.require_inventory_time()
-                checked_sets = self.read_storage([pair for _, pair in selected], volumes)
-                for (index, _), checked_pair in zip(selected, checked_sets, strict=True):
-                    data_sets[index] = checked_pair
-        self.require_inventory_time()
+        if storage and selected:
+            self.require_inventory_time()
+            checked_sets = self.read_storage([data_sets[index] for index in selected], volumes)
+            for index, checked_pair in zip(selected, checked_sets, strict=True):
+                data_sets[index] = checked_pair
+        self.probe_databases(data_sets, selected, held)
         return replace(on_host, data_sets=data_sets, instances=instances)
+
+    def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
+        if self.inventory_deadline is None:
+            for index in selected:
+                pair = pairs[index]
+                pairs[index] = self.probed(pair, held.get((pair.product, pair.data_set), set()))
+            return
+        readers = ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE)
+        try:
+            pending = {
+                readers.submit(self.probed, pairs[index], held.get((pairs[index].product, pairs[index].data_set), set())): index
+                for index in selected
+                if any(db.state is InstanceState.RUNNING for db in pairs[index].databases)
+            }
+            budget = max(0, self.inventory_deadline - time.monotonic() - ADDRESS_CHECK_RESERVE_SECONDS)
+            done, _ = wait(pending, timeout=budget)
+            for future, index in pending.items():
+                if future not in done:
+                    pairs[index] = self.unread_databases(pairs[index], "The inventory deadline left no time for this database.")
+                    continue
+                try:
+                    pairs[index] = future.result()
+                except (ContainerHostError, TornRead) as error:
+                    pairs[index] = self.unread_databases(pairs[index], str(error))
+        finally:
+            readers.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def unread_databases(pair: DataSet, why: str) -> DataSet:
+        databases = tuple(
+            database.model_copy(update={"unheld_logins": Unread(asked=f"The logins of {database.container}", why=why)})
+            if database.state is InstanceState.RUNNING
+            else database
+            for database in pair.databases
+        )
+        return pair.model_copy(update={"databases": databases})
 
     def inspect_data(self, found: DataSet) -> DataSet:
         lane = (found.product, found.lane) if found.lane is not None else None
@@ -689,12 +726,21 @@ class ContainerHost:
             options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command)
             found = self.create(options)
         if found.labels.get(EGRESS_STAMP) != revision:
-            raise ContainerHostRefused("The scheduled jobs network has different approved destinations.")
+            raise ContainerHostRefused("The testing connection has different approved destinations.")
         if found.status != "running":
             path = PurePosixPath(EGRESS_RULES)
             found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
             found.start()
         return name
+
+    def connect_testing_sign_in(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
+        with attempting(f"Connecting the approved testing sign-in provider to {container}", self.address):
+            part = self.client.containers.get(container)
+            if part.labels.get(LANE_LABEL) != "testing":
+                raise ContainerHostRefused("The testing sign-in connection belongs to testing.")
+            network = self.client.networks.get(self.ensure_testing_egress(container, approved))
+            if network.name not in part.attrs.get("NetworkSettings", {}).get("Networks", {}):
+                network.connect(part)  # pyright: ignore[reportUnknownMemberType]
 
     def await_background_service(self, container: str, steady_seconds: float) -> None:
         started = self.clock()
@@ -795,7 +841,7 @@ class ContainerHost:
             source = restore.snapshot.name.partition("@")[0].rsplit("/", 1)[-1]
             for files in (False, True) if restore.snapshot.facts.files else (False,):
                 self.create_data_set_volume(restore.product, restore.lane, restore.data_set, files, source, restore.generation)
-        except ContainerHostRefused:
+        except Exception:
             self.discard_restores(restore.product, restore.lane, restore.generation, only=restore.data_set)
             raise
 
@@ -814,7 +860,7 @@ class ContainerHost:
 
     def discard_restores(
         self, product: str, lane: str, generation: str, *, only: str | None = None, other_than: str | None = None
-    ) -> None:
+    ) -> set[str]:
         storage = self.lane_storage()
         attempts = [
             name
@@ -822,17 +868,32 @@ class ContainerHost:
             if name != other_than and (only is None or name == only)
         ]
         if not attempts:
-            return
+            return set()
         observed = self.read_for_move((product, lane))
         parts = (*observed.instances, *observed.background_services)
         pairs = {item.data_set: item for item in observed.data_sets}
+        removed: set[str] = set()
         for name in attempts:
-            if any(part.data_set == name for part in parts):
+            if any(part.data_set == name for part in parts if not isinstance(part, RunningInstance) or not part.is_update):
                 continue
+            for writer in observed.instances:
+                if writer.data_set == name and writer.is_update:
+                    self.retire_instance(writer.container)
+            self.fence_file_scrub(str(storage.directory(name)))
             found = pairs.get(name)
             self.delete_data_set(
                 found or DataSet(product=product, lane=lane, data_set=name, networks=(), volumes=(), databases=()), automatic=True
             )
+            removed.add(name)
+        return removed
+
+    def fence_file_scrub(self, directory: str) -> None:
+        filters: dict[str, str | list[str] | bool] = {"label": f"{SCRUB_PATH}={directory}"}
+        with attempting(f"Stopping the earlier file scrub of {directory}", self.address):
+            for helper in self.client.containers.list(all=True, filters=filters):
+                if helper.attrs.get("Config", {}).get("Image") == HELPER_IMAGE:
+                    with suppress(NotFound):
+                        helper.remove(force=True)
 
     def scrub_odoo_files(self, product: str, lane: str, data_set: str) -> None:
         from launchplane.odoo import SCRUB_FILES
@@ -842,6 +903,27 @@ class ContainerHost:
         if not storage.mounted(storage.inventory(), f"{product}/{lane}", data_set):
             raise ContainerHostRefused(f"The files mount of {data_set} could not be verified before scrubbing it.")
         storage.run("scrub-files", SCRUB_FILES, str(storage.directory(data_set)))
+
+    def database_write_position(self, container: str) -> str:
+        result = self.run_in(
+            container,
+            [
+                "psql",
+                "-XAt",
+                "-U",
+                "postgres",
+                "-d",
+                DATABASE_NAME,
+                "-c",
+                "SELECT extract(epoch FROM pg_postmaster_start_time()), pg_current_wal_insert_lsn() "
+                "WHERE NOT EXISTS (SELECT FROM pg_class WHERE relpersistence = 'u') "
+                "AND NOT EXISTS (SELECT FROM pg_prepared_xacts)",
+            ],
+        )
+        position = result.output.strip()
+        if not result.succeeded or not re.fullmatch(r"\d+\.\d+\|[A-F0-9]+/[A-F0-9]+", position):
+            raise ContainerHostError("The candidate database cannot establish a write position for safe rollback.")
+        return f"{container} {position}"
 
     def create_database(
         self,
@@ -933,7 +1015,7 @@ class ContainerHost:
 
     def retire_instance(self, container: str, by: Witness = NOBODY) -> None:
         with attempting(f"Stopping and removing {container}", self.address):
-            helper = self.find_container(egress_name(container)) if container.endswith("-background-service") else None
+            helper = self.find_container(egress_name(container))
             self.retire_container(container, by)
             if helper is not None and helper.labels.get(EGRESS_STAMP):
                 with suppress(NotFound):
@@ -1020,7 +1102,7 @@ class ContainerHost:
                 except* (DockerError, ClientError, OSError, ContainerHostError) as errors:
                     raise ContainerHostError(f"Checking web addresses in {container} failed: {errors.exceptions[0]}") from errors
         except TimeoutError:
-            raise ContainerHostError("The inventory deadline expired while checking web addresses. Read the host again.") from None
+            raise InventoryDeadline("The inventory deadline expired while checking web addresses. Read the host again.") from None
         except (DockerError, ClientError, OSError) as error:
             raise ContainerHostError(f"Connecting to {self.address} to check web addresses failed: {error}") from error
         return answers

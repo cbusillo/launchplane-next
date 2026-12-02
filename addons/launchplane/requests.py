@@ -77,6 +77,9 @@ class MoveRequest(models.Model):
     invited_at = fields.Datetime(readonly=True)
     accepted_testing_data_set = fields.Char(readonly=True)
     accepted_description = fields.Json(readonly=True)
+    release_original = fields.Char(readonly=True)
+    release_write_position = fields.Char(readonly=True)
+    release_rollback_verified = fields.Boolean(readonly=True)
     run = fields.Char(string="Publishing run")
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)

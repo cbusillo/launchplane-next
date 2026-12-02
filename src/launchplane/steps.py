@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBuild
+from launchplane.test_settings import TestEndpoint
 
 
 class Outcome(StrEnum):
@@ -161,6 +162,17 @@ class VerifyReleaseBackup:
 
 
 @dataclass(frozen=True)
+class VerifyRollback:
+    database: str
+
+
+@dataclass(frozen=True)
+class ConnectTestingSignIn:
+    container: str
+    endpoints: tuple[TestEndpoint, ...]
+
+
+@dataclass(frozen=True)
 class SavePreviewSource:
     facts: BackupFacts
     volumes: tuple[str, ...]
@@ -266,6 +278,7 @@ class Switch:
     generation: str
     attempt: int
     port: int = DEFAULT_HTTP_PORT
+    write_database: str | None = None
 
 
 @dataclass(frozen=True)
@@ -439,6 +452,10 @@ class ReadPageAgain(Wait):
     pass
 
 
+class OperatorWait(Wait):
+    pass
+
+
 # A cancel won at the gate and a part of its release could not be removed: the lane cannot be put back.
 # A live attempt can retry the observation without losing an acknowledged update.
 class Reread(Wait):
@@ -473,6 +490,8 @@ type Action = (
     | CreateDataSetVolume
     | CloneDataSet
     | VerifyReleaseBackup
+    | VerifyRollback
+    | ConnectTestingSignIn
     | SavePreviewSource
     | RestoreDataSet
     | GiveUp

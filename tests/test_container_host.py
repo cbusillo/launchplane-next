@@ -166,9 +166,11 @@ def test_a_part_is_made_started_stopped_and_removed_by_these_docker_calls_in_thi
         "stop within 30 s",
         f"get {WEB}",
         "start",
+        f"get {WEB}-egress",
         f"get {WEB}",
         "stop within 30 s",
         "remove",
+        f"get {WEB}-egress",
         f"get {WEB}",
         f"get {WEB}",
     ]

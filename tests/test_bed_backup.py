@@ -569,7 +569,7 @@ env.cr.commit()
         assert inherited["copy_of"] == fresh["answer"]["data_set"]
         assert_no_copied_session(SCRATCH_ADDRESS, product, "preview-38", inherited["data_set"], cookie)
         check_displaced_preview(product, base, fresh["answer"]["data_set"], inherited["data_set"], attachment)
-        switched = released["stands"] == "done"
+        assert released["stands"] == "done", released
         fixture_shell(
             CHECK_DESTINATION.format(
                 product=product,
@@ -577,15 +577,11 @@ env.cr.commit()
                 generation=released["generation"],
                 image=image,
                 container=released["answer"]["container_receiving_visitors"],
-                switched=switched,
+                switched=True,
             )
         )
-        if switched:
-            assert released["answer"]["outcome"] == "switched" and released["answer"]["data_set"] != original
-            print_backup_intervals(released["events"])
-        else:
-            assert "backup is still being sent" in released["error"], released
-            print("The send passed its deadline. The original reopened and the same snapshot verified off-host.")  # noqa: T201
+        assert released["answer"]["outcome"] == "switched" and released["answer"]["data_set"] != original
+        print_backup_intervals(released["events"])
     finally:
         try:
             for pending in unfinished_requests():

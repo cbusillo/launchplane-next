@@ -18,6 +18,7 @@ from launchplane.instance import (
     Verdict,
     WrittenRoute,
 )
+from launchplane.job_egress import egress_name
 from launchplane.judge import LOGIN_KINDS, Finding, Judgement, Kind, is_loaded_as_written, subjects_of
 from launchplane.odoo import Odoo
 from launchplane.product import Database, Product
@@ -33,6 +34,7 @@ from launchplane.steps import (
     CheckRefused,
     CloneDataSet,
     Command,
+    ConnectTestingSignIn,
     CreateDatabase,
     CreateDataSetNetwork,
     CreateDataSetVolume,
@@ -310,6 +312,7 @@ class Move:
     replacement_data_set: str | None = None
     backup_registration: int | None = None
     original: Product | None = None
+    rollback_verified: bool = False
 
     @property
     def lane(self) -> LaneReading:
@@ -470,8 +473,7 @@ def background_service_step(move: Move, serving: RunningInstance, use: DataSetUs
 # Around the instance that serves: first no background service of another instance, since only one of a lane runs at a
 # time, then its own, and only then no other instance. Then the answer. A committed release has one answer, so what
 # would fail another move stops this one where it is, to be taken up again.
-def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPutBack:
-    judged, done = move.judged, move.done
+def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
         if failure.unconfirmed:
             return ReadPageAgain(failure.why)
@@ -486,6 +488,19 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
                     error=why,
                 )
             )
+    return None
+
+
+def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPutBack:
+    judged, done = move.judged, move.done
+    if step := public_failure(move, serving):
+        return step
+    if (
+        move.target.lane == "testing"
+        and (endpoints := move.product.run.sign_in_endpoints)
+        and egress_name(serving.container) not in serving.networks
+    ):
+        return ConnectTestingSignIn(serving.container, endpoints)
     if (step := old_part_step(move, serving.container, background_services_only=True)) is not None:
         return step
     use = prepared(judged, serving.data_set, None, move.product, done)
@@ -605,7 +620,13 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
             f"The instance {candidate.container} passed its check and the lane is not as it must be to switch to it, so the "
             f"web address was not switched: {'; '.join(problems)}. {changes_so_far(move.done)} Asking again replaces the instance."
         )
-    return Switch(move.lane.web_address, candidate.container, move.generation, move.attempt, move.product.port)
+    write_database = None
+    if move.backup_registration is not None:
+        copy = move.lane.data_set(candidate.data_set)
+        if copy is None or len(copy.databases) != 1:
+            return Stop("The candidate database could not be identified to save its write position.")
+        write_database = copy.databases[0].container
+    return Switch(move.lane.web_address, candidate.container, move.generation, move.attempt, move.product.port, write_database)
 
 
 def too_late_to_cancel(web_address: str) -> str:

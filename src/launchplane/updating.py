@@ -216,8 +216,6 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
         if protected:
-            if move.original is None:
-                return Wait("The public check failed. Identifying the original instance is next.")
             return steps.EditRoute(move.lane.web_address, BACK_SOON, route.installed, was=route.written)
         return step
     return (old_copy_step(move) or step) if isinstance(step, Done) else step
@@ -225,10 +223,8 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
 
 def finish_release_rollback(move: Move) -> Decided:
     lane, route = move.lane, move.lane.route
-    if move.original is None:
-        return Wait("The public check failed. Identifying the original instance is next.")
     if not is_loaded_as_written(route):
-        port = route.file.port if isinstance(route.file, WrittenRoute) else move.original.port
+        port = route.file.port if isinstance(route.file, WrittenRoute) else move.product.port
         return steps.AwaitRoute(lane.web_address, route.written, enabled=True, port=port)
     if not route.in_maintenance:
         original = lane.active
@@ -237,9 +233,13 @@ def finish_release_rollback(move: Move) -> Decided:
         return Done(
             move.answer(
                 outcome=Outcome.PUBLIC_CHECK_FAILED,
-                error="The candidate failed its public check. The original instance is back in service.",
+                error="The public check failed. No database writes were dropped. The original instance is back in service.",
             )
         )
+    if not move.rollback_verified:
+        return verify_rollback(move)
+    if move.original is None:
+        return steps.OperatorWait("Production is in maintenance. The original instance could not be identified.")
     own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
     if own:
         return steps.Retire(own[0].container)
@@ -249,6 +249,20 @@ def finish_release_rollback(move: Move) -> Decided:
         if running is not None:
             return steps.StopDatabase(running.container)
     return copying.bring_back(frozen)
+
+
+def verify_rollback(move: Move) -> Decided:
+    lane = move.lane
+    own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
+    if running := next((part for part in own if part.state is not InstanceState.STOPPED), None):
+        return steps.StopPart(running.container)
+    if move.original is None:
+        return steps.OperatorWait("Production is in maintenance. The original instance could not be identified.")
+    candidate = move.instance(move.gate.candidate)
+    copy = lane.data_set(candidate.data_set) if candidate else None
+    if copy is None or len(copy.databases) != 1:
+        return steps.OperatorWait("Production is in maintenance. The candidate database could not be identified.")
+    return steps.VerifyRollback(copy.databases[0].container)
 
 
 def not_updated(move: Move, why: str) -> Done[MoveResult]:

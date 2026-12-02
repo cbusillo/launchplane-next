@@ -57,19 +57,23 @@ def human_age(value: datetime) -> str:
     return f"{days} {'day' if days == 1 else 'days'} ago"
 
 
-def live_backups(backups: Backup) -> dict[int, list[VerifiedBackup]]:
+def live_backups(backups: Backup) -> dict[int, list[VerifiedBackup] | None]:
     if not backups:
         return {}
+    grouped = backups.grouped("product_id")
     try:
         host = container_host()
         with closing(host.client):
             storage = host.lane_storage()
-            return {
-                product.id: verified_backups(rows, storage.replicas(product.name, product.id))
-                for product, rows in backups.grouped("product_id").items()
-            }
+            result: dict[int, list[VerifiedBackup] | None] = {}
+            for product, rows in grouped.items():
+                try:
+                    result[product.id] = verified_backups(rows, storage.replicas(product.name, product.id))
+                except ContainerHostError, KeyError, OSError:
+                    result[product.id] = None
+            return result
     except ContainerHostError, KeyError, OSError:
-        return {}
+        return dict.fromkeys(product.id for product in grouped)
 
 
 class Observation(models.AbstractModel):
@@ -123,7 +127,7 @@ class Lane(models.Model):
             if not isinstance(invited, datetime) or not any(
                 request["accepted_backup_id"].id == backup.receipt_id
                 and not backup.snapshot.needs_refresh_at(invited.replace(tzinfo=UTC))
-                for backup in live.get(product, [])
+                for backup in live.get(product) or []
             ):
                 overdue.add(product)
         held = records(self.env, LaneRegistration).search(
@@ -139,6 +143,10 @@ class Lane(models.Model):
             key = lane["product_id"].id
             lane.staff_testing = "Staff testing" if key in holds and lane["lane"] == "testing" else False
             verified = live.get(key, [])
+            if not isinstance(verified, list):
+                lane.backup_status = "Backup unread"
+                lane.last_backup = False
+                continue
             active = testing.get(key)
             ready = active is not None and tested_backup(verified, *active, datetime.now(UTC)) is not None
             age = verified[0].received_at if verified else None

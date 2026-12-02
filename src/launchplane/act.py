@@ -59,10 +59,12 @@ from launchplane.steps import (
     TooLate,
 )
 from launchplane.telling import NOBODY, OF_A_PART, TO_PUT_BACK, Said, Witness, named, observed_for_deletion, told
+from launchplane.test_settings import TestEndpoint
 
 MOST_STEPS = 50
 LOG_TAIL_LINES = 20
 INVENTORY_SECONDS = 15
+INVENTORY_RESULT_SECONDS = 1
 type Lane = tuple[str, str]
 
 
@@ -71,6 +73,8 @@ class InstanceHost(Protocol):
     def read(self, lane: Lane | None = None) -> OnHost: ...
     def read_for_move(self, lane: Lane) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
+    def database_write_position(self, container: str) -> str: ...
+    def connect_testing_sign_in(self, container: str, endpoints: tuple[TestEndpoint, ...], /) -> None: ...
     def start_instance(self, to: LaneBuild, name: str, use: DataSetUse | None, generation: str | None, by: Witness, /) -> None: ...
     def start_background_service(
         self, target: LaneBuild, instance: str, use: DataSetUse | None, command: list[str], generation: str | None, by: Witness
@@ -196,6 +200,13 @@ class Cancelled(Exception):
         self.put_back = put_back
 
 
+@dataclass
+class ReleaseWriteCheck:
+    save: Callable[[str], None]
+    verify: Callable[[str], None]
+    verified: bool = False
+
+
 # What a caller needs read. A reading never holds more than was asked for, and never stands for what was not.
 @dataclass(frozen=True)
 class Scope:
@@ -240,6 +251,7 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
 
 
 TAKE: dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]] = {
+    steps.ConnectTestingSignIn: lambda host, _proxy, step, _by: host.connect_testing_sign_in(step.container, step.endpoints),
     steps.StartProxy: lambda _host, proxy, _step, _by: proxy.start(),
     steps.AwaitRoute: lambda _host, proxy, step, _by: proxy.await_route(
         step.web_address, step.container, enabled=step.enabled, port=step.port
@@ -319,6 +331,12 @@ def finished_answer[Answer](answer: Answer | PutBack, judged: Judgement, unread:
     return answer
 
 
+def stopped_at(step: Stop, unread: list[str]) -> Stopped:
+    if isinstance(step, steps.OperatorWait):
+        return NeedsOperator(step.reason)
+    return (Waiting if isinstance(step, steps.Wait) else Stopped)(" ".join([step.reason, *unread]))
+
+
 def require_step_budget(lane: LaneReading, done: list[Event], rereads: int, step: Action | str) -> None:
     if rereads + sum(not isinstance(each, steps.Command) for each in done) >= MOST_STEPS:
         raise Waiting(
@@ -373,7 +391,7 @@ def settle[Answer](
             rereads += 1
             continue
         if isinstance(step, Stop):
-            raise (Waiting if isinstance(step, steps.Wait) else Stopped)(" ".join([step.reason, *unread]))
+            raise stopped_at(step, unread)
         if isinstance(step, steps.CannotPutBack):
             raise CouldNotPutBack(step.reason)
         require_step_budget(lane, done, rereads, step)
@@ -483,7 +501,7 @@ class Lanes:
         by_name = cache(self.description_of)
         reading = self.read(
             EVERY_LANE if only is None else Scope(lane=only, web_addresses=True),
-            deadline,
+            deadline - INVENTORY_RESULT_SECONDS,
             select=select,
             describe=by_name,
             describe_lane=describe_lane,
@@ -518,6 +536,7 @@ class Lanes:
         recover_first: bool = False,
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
         original: Product | None = None,
+        writes: ReleaseWriteCheck | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         if backup is not None and target.settings_revision != product.settings_revision:
@@ -536,7 +555,11 @@ class Lanes:
             nonlocal reserved
             move = self.release(judged, done, *of, fresh=reserved)
             protected = replace(
-                move, recover_first=recover_first, backup_registration=backup[0] if backup else None, original=original
+                move,
+                recover_first=recover_first,
+                backup_registration=backup[0] if backup else None,
+                original=original,
+                rollback_verified=writes.verified if writes else False,
             )
             step = updating.decide(protected, cancel, self.host.inspect_data)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
@@ -549,23 +572,52 @@ class Lanes:
             reserved = None
             return step
 
-        def take(action: Action, by: Witness) -> Event:
-            if isinstance(action, steps.VerifyReleaseBackup):
-                if backup is None:
-                    raise Stopped("No off-host backup verifier was supplied for the accepted release.")
-                try:
-                    backup[1](action)
-                except (ContainerHostError, Stopped) as error:
-                    return steps.GiveUp(str(error))
-                return action
-            return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, by, with_logs=True)
-
         return settle(
             *self.judging(target.product, target.lane, product, Work.MOVE),
             next_step,
-            take,
+            partial(self.take_release, target, backup[1] if backup else None, writes),
             witness,
         )
+
+    def take_release(
+        self,
+        target: LaneBuild,
+        verify_backup: Callable[[steps.VerifyReleaseBackup], None] | None,
+        writes: ReleaseWriteCheck | None,
+        action: Action,
+        witness: Witness,
+    ) -> Event:
+        if isinstance(action, steps.VerifyReleaseBackup):
+            if verify_backup is None:
+                raise Stopped("No off-host backup verifier was supplied for the accepted release.")
+            try:
+                verify_backup(action)
+            except (ContainerHostError, Stopped) as error:
+                return steps.GiveUp(str(error))
+            return action
+        if isinstance(action, steps.VerifyRollback):
+            if writes is None:
+                raise NeedsOperator("Production is in maintenance. No write position was saved for this release.")
+            try:
+                writes.verify(self.host.database_write_position(action.database))
+            except ContainerHostError as error:
+                raise NeedsOperator(
+                    "Production is in maintenance on the candidate data. Its write position could not be verified."
+                ) from error
+            writes.verified = True
+            return action
+        if isinstance(action, steps.Switch) and verify_backup is not None:
+            return self.switch_with_write_position(action, witness, writes)
+        return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
+
+    def switch_with_write_position(self, action: steps.Switch, witness: Witness, writes: ReleaseWriteCheck | None) -> Event:
+        if writes is None or action.write_database is None:
+            return steps.GiveUp("The candidate database could not be identified to save its write position.")
+        try:
+            writes.save(self.host.database_write_position(action.write_database))
+        except ContainerHostError as error:
+            return steps.GiveUp(str(error))
+        return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
 
     def release(
         self,

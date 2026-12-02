@@ -18,7 +18,7 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, C
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.container_host import AddressCheck, FileRead, HelperContainer, RunCheck
-from launchplane.docker_answers import CommandResult, ContainerHostError, observing
+from launchplane.docker_answers import CommandResult, ContainerHostError, InventoryDeadline, observing
 from launchplane.gate import Answer, Gate
 from launchplane.instance import (
     BACK_SOON,
@@ -522,11 +522,23 @@ wget -q -O - -T "$1" "$2" | awk '
         )
 
     def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]:
+        answers: dict[str, PageFailure | None] = {}
+
         async def visit(address: str, run: RunCheck) -> PageFailure | None:
             container, port, health_path = routes[address]
-            return await self.visit(address, container, port, health_path, run)
+            answer = await self.visit(address, container, port, health_path, run)
+            answers[address] = answer
+            return answer
 
-        return asyncio.run(self.host.check_addresses(PROXY_NAME, routes, visit, deadline))
+        try:
+            return asyncio.run(self.host.check_addresses(PROXY_NAME, routes, visit, deadline))
+        except InventoryDeadline:
+            return {
+                address: answers.get(
+                    address, PageFailure(PageState.UNREAD, "The inventory deadline left no time to check this address.")
+                )
+                for address in routes
+            }
 
     @staticmethod
     def candidate_reader(web_address: str, container: str, port: int, run: RunCheck) -> Callable[[str], Awaitable[str | None]]:
