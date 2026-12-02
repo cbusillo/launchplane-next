@@ -93,7 +93,7 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import EGRESS_OUTSIDE, EGRESS_RULES, EGRESS_STAMP, TRAEFIK_IMAGE, command_for, egress_name, routes_for
 from launchplane.steps import CloneDataSet, Initialize, RestoreDataSet, Update
-from launchplane.storage import Storage
+from launchplane.storage import DATA, HELPER_IMAGE, STORAGE_PATHS, Storage
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -764,6 +764,13 @@ class ContainerHost:
                 backing = devices.get(mount.name or "") or mount.source
                 path = PurePosixPath(backing)
                 holds_parent = mount.writable and container.state != "exited" and directory.is_relative_to(path)
+                if holds_parent and path == DATA and container.image == HELPER_IMAGE:
+                    scopes = container.labels.get(STORAGE_PATHS)
+                    if scopes:
+                        holds_parent = any(
+                            directory.is_relative_to(scope) or scope.is_relative_to(directory)
+                            for scope in map(PurePosixPath, scopes.split(":"))
+                        )
                 if mount.name in volumes or path.is_relative_to(directory) or holds_parent:
                     raise ContainerHostRefused(
                         f"{container.name} holds a mount on data set {data_set}; its storage is still in use."
@@ -778,10 +785,21 @@ class ContainerHost:
     def restore_data_set(self, restore: RestoreDataSet) -> None:
         if restore.snapshot.facts.product != restore.product:
             raise ContainerHostRefused("The backup belongs to a different product.")
-        storage = self.lane_storage()
-        storage.restore(restore.snapshot, restore.lane, restore.data_set, restore.generation)
-        if restore.scrub_odoo_files and restore.snapshot.facts.files:
-            self.scrub_odoo_files(restore.product, restore.lane, restore.data_set)
+        self.discard_restores(restore.product, restore.lane, restore.generation, other_than=restore.data_set)
+        self.require_idle_storage(restore.data_set, (), stopped_too=True)
+        self.prepare_restore_network(restore)
+        try:
+            self.lane_storage().restore(restore.snapshot, restore.lane, restore.data_set, restore.generation)
+            if restore.scrub_odoo_files and restore.snapshot.facts.files:
+                self.scrub_odoo_files(restore.product, restore.lane, restore.data_set)
+            source = restore.snapshot.name.partition("@")[0].rsplit("/", 1)[-1]
+            for files in (False, True) if restore.snapshot.facts.files else (False,):
+                self.create_data_set_volume(restore.product, restore.lane, restore.data_set, files, source, restore.generation)
+        except ContainerHostRefused:
+            self.discard_restores(restore.product, restore.lane, restore.generation, only=restore.data_set)
+            raise
+
+    def prepare_restore_network(self, restore: RestoreDataSet) -> None:
         network = data_network_name(restore.data_set)
         with attempting(f"Opening the restored data set {restore.data_set}", self.address):
             try:
@@ -793,9 +811,28 @@ class ContainerHost:
                 known = checked(DOCKER_NETWORK, found.attrs, "restored data set network")
                 if found.attrs.get("Labels") != labels or not is_quiet(known):
                     raise ContainerHostRefused("The restored data set network belongs to a different operation.")
-        source = restore.snapshot.name.partition("@")[0].rsplit("/", 1)[-1]
-        for files in (False, True) if restore.snapshot.facts.files else (False,):
-            self.create_data_set_volume(restore.product, restore.lane, restore.data_set, files, source, restore.generation)
+
+    def discard_restores(
+        self, product: str, lane: str, generation: str, *, only: str | None = None, other_than: str | None = None
+    ) -> None:
+        storage = self.lane_storage()
+        attempts = [
+            name
+            for name in storage.restore_attempts(product, lane, generation)
+            if name != other_than and (only is None or name == only)
+        ]
+        if not attempts:
+            return
+        observed = self.read_for_move((product, lane))
+        parts = (*observed.instances, *observed.background_services)
+        pairs = {item.data_set: item for item in observed.data_sets}
+        for name in attempts:
+            if any(part.data_set == name for part in parts):
+                continue
+            found = pairs.get(name)
+            self.delete_data_set(
+                found or DataSet(product=product, lane=lane, data_set=name, networks=(), volumes=(), databases=()), automatic=True
+            )
 
     def scrub_odoo_files(self, product: str, lane: str, data_set: str) -> None:
         from launchplane.odoo import SCRUB_FILES
@@ -864,8 +901,10 @@ class ContainerHost:
                 )
             self.sleep(POLL_SECONDS)
 
-    def delete_data_set(self, found: DataSet, *, displaced: bool = False) -> None:
+    def delete_data_set(self, found: DataSet, *, displaced: bool = False, automatic: bool = False) -> None:
         with attempting(f"Deleting the data set {found.data_set}", self.address):
+            if automatic and self.storage is not None:
+                self.storage.require_not_kept(found)
             if found.initializer:
                 self.retire_container(found.initializer)
             for part in found.databases:

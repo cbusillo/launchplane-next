@@ -521,9 +521,9 @@ def test_a_third_release_deletes_the_oldest_clone_and_keeps_its_serving_descenda
     gone: list[DataSet] = []
     delete = proxy.host.delete_data_set
 
-    def note_and_delete(found: DataSet) -> None:
+    def note_and_delete(found: DataSet, *, automatic: bool = False) -> None:
         gone.append(found)
-        delete(found)
+        delete(found, automatic=automatic)
 
     monkeypatch.setattr(proxy.host, "delete_data_set", note_and_delete)
     lanes.move(BUILD_B, GENERATION, 1, first())
@@ -544,7 +544,8 @@ def test_an_old_copy_left_half_deleted_with_no_database_server_never_keeps_the_n
     proxy.host.updates_that_fail = set()
     half = copy_on(proxy).data_set
 
-    def remove_the_server_and_refuse_the_network(_host: PretendHost, found: DataSet) -> None:
+    def remove_the_server_and_refuse_the_network(_host: PretendHost, found: DataSet, *, automatic: bool = False) -> None:
+        assert automatic
         proxy.host.data_sets[found.data_set] = proxy.host.data_sets[found.data_set].model_copy(update={"databases": ()})
         raise ContainerHostRefused(f"Deleting the data set {found.data_set} on test was refused: network has active endpoints")
 

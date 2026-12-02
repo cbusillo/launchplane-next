@@ -19,7 +19,7 @@ from launchplane.instance import Conflicting, Unread, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Held, Interrupted, Request
-from launchplane.replication import BackupHost, ReplicaBase, replicate
+from launchplane.replication import BackupHost, ReplicaBase, abandoned_full_receives, replicate
 from launchplane.steps import MaintenanceOutcome, VerifyReleaseBackup
 from launchplane.storage import Storage
 from launchplane.telling import Witness
@@ -183,6 +183,7 @@ def prune_backups(source: Storage, target: Storage, facts: BackupFacts, restored
     now = datetime.now(UTC)
     for storage in (source, target):
         storage.prune_backups(facts.product, facts.registration, now, restored)
+    abandoned_full_receives(source, target, facts.product, facts.registration)
 
 
 def prune_release(source: ProductionStorage, target: ContainerHost, store: RequestStore, facts: BackupFacts) -> None:
@@ -238,7 +239,7 @@ class BackupTransfers:
             return
         if action.switching:
             raise Stopped("The verified release backup is no longer available on the replica host.")
-        base = store.eligible_replica(registration, copies)
+        base = store.incremental_replica(registration, copies)
         with self._lock:
             job = self._release_jobs.get(captured.guid)
             if job is None or job.done():

@@ -46,6 +46,7 @@ class Backup(models.Model):
     testing_build = fields.Char()
     testing_data_set = fields.Char()
     replica_problem = fields.Char()
+    restore_failed = fields.Boolean()
     _replica = models.Constraint("unique(product_id, snapshot, guid)", "This replica is already recorded.")
 
 

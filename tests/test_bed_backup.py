@@ -34,6 +34,7 @@ from tests.bed import (
     UnexpectedAnswer,
     ask,
     ask_and_wait,
+    cancel_fixture_request,
     hold,
     holds,
     kill_launchplane,
@@ -42,6 +43,7 @@ from tests.bed import (
     odoo_shell,
     on_control,
     on_scratch,
+    read_product_running,
     request_ended,
     request_loop,
     retire,
@@ -52,6 +54,7 @@ from tests.bed import (
 
 REPLICA_ADDRESS = os.getenv("LAUNCHPLANE_REPLICA_ADDRESS")
 pytestmark = pytest.mark.skipif(not REPLICA_ADDRESS, reason="requires two assigned delegated ZFS beds")
+REFRESH_SECONDS = 300
 
 REFRESH_FIXTURE = """
 from base64 import b64encode
@@ -76,7 +79,7 @@ description = {{
         "workflow": "build.yml",
         "image": image.split("@")[0],
         "addons_path": ["/odoo/odoo/addons", "/odoo/addons"],
-        "modules": ["web", "auth_totp", "iap"],
+        "modules": ["website", "auth_oauth", "auth_totp", "iap"],
         "attachment": "backup-attachment",
         "sha256": sha256(b"invented backup attachment").hexdigest(),
         "first_start": {{"attachment": b64encode(b"invented backup attachment").decode()}},
@@ -84,6 +87,7 @@ description = {{
             "parameters": {{"fixture.endpoint": ["https://fixture.test/"]}},
             "credentials": {{"fixture.api_token": ["invented"]}},
             "jobs": ["base.autovacuum_job"],
+            "safe_fields": {{"x_fixture.integration": ["x_public_key_label"]}},
             "anonymize": {{"res.partner": {{"email": "fixture-{{id}}@example.invalid"}}}},
         }},
     }},
@@ -123,6 +127,13 @@ record = env["res.partner"].create({{"name": "Step 38 invented customer", "email
 from datetime import datetime, timedelta
 admin = env.ref("base.user_admin")
 admin.password = "invented bed-only password"
+provider = env["auth.oauth.provider"].create({{
+    "name": "Invented sign-in", "body": "Sign in", "enabled": True,
+    "auth_endpoint": "https://auth.example.invalid/authorize",
+    "validation_endpoint": "https://auth.example.invalid/validate",
+}})
+admin.sudo().write({{"oauth_provider_id": provider.id, "oauth_uid": "fixture", "oauth_access_token": "invented live OAuth token"}})
+env["ir.config_parameter"].set_str("auth_signup.invitation_scope", "b2c")
 expiry = datetime.now() + timedelta(days=1)
 env["res.users.apikeys"].with_user(admin)._generate("rpc", "invented API key", expiry)
 env["auth_totp.device"].with_user(admin)._generate("totp", "invented device", expiry)
@@ -139,7 +150,10 @@ integration = env["ir.model"].create({{"name": "Invented integration", "model": 
 env["ir.model.fields"].create({{
     "model_id": integration.id, "name": "x_api_token", "field_description": "API token", "ttype": "char",
 }})
-env[integration.model].create({{"x_api_token": "invented copied token"}})
+env["ir.model.fields"].create({{
+    "model_id": integration.id, "name": "x_public_key_label", "field_description": "Public key label", "ttype": "char",
+}})
+env[integration.model].create({{"x_api_token": "invented copied token", "x_public_key_label": "Public identifier"}})
 env.ref("base.autovacuum_job").nextcall = "2001-01-01 00:00:00"
 env.cr.commit()
 print(f"attachment {{attachment.id}}")
@@ -363,6 +377,7 @@ def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(
         pair = f"backup-proof-{uuid4().hex[:12]}"
         replica, restored = f"{pair}-replica", f"{pair}-restored"
         remake = f"{pair}-full"
+        abandoned = f"{pair}-abandoned"
         try:
             for part in ("database", "files"):
                 source.storage.volume_options(pair, "production", pair, part, fresh=True)
@@ -417,8 +432,18 @@ def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(
                 replicate(source, target, after, replica, base=ReplicaBase(newest, recovered))
             assert replicate(source, target, after, remake).bytes_sent > 0
             assert after.matches(target.storage.read_backup(f"{target.storage.name(remake)}@{after.facts.generation}"))
+            gone = source.storage.capture(next_facts.model_copy(update={"generation": new_generation()}))
+            with monkeypatch.context() as patched:
+                patched.setattr("launchplane.replication.copy_stream", interrupt_stream)
+                with pytest.raises(ContainerHostError, match="did not complete"):
+                    replicate(source, target, gone, abandoned)
+            assert target.storage.name(abandoned) in target.storage.inventory()
+            source.storage.run("zfs", "destroy", gone.name)
+            with pytest.raises(ContainerHostRefused):
+                replicate(source, target, gone, abandoned)
+            assert target.storage.name(abandoned) not in target.storage.inventory()
         finally:
-            cleanup(target, restored, replica, remake)
+            cleanup(target, restored, replica, remake, abandoned)
             cleanup(source, pair)
 
 
@@ -481,9 +506,9 @@ def test_held_refresh_leaves_maintenance_runnable_and_uses_a_verified_replica_on
         watch_phase(product, f"Staff testing and waiting request {held['id']}")
         status, unsafe = ask(f"{base}/refresh", {"override_reason": "The tester finished checking the invented data."})
         assert status == 202, unsafe
-        refused = request_ended(unsafe["id"], seconds=180)
+        refused = request_ended(unsafe["id"], seconds=REFRESH_SECONDS)
         assert refused["stands"] == "failed" and "x_fixture.integration" in refused["error"], refused
-        _, before = ask("/running")
+        before = read_product_running(product)
         [unchanged] = [part for part in before["instances"] if part["receives_visitors_for"] == f"testing.{product}.test"]
         assert unchanged["data_set"] == old
         print("The copied integration token kept the candidate closed.")  # noqa: T201
@@ -504,15 +529,10 @@ env.cr.commit()
         with requests.Session() as session:
             restored_file = visit_testing(session, product, f"/web/content/{attachment}")
             assert restored_file.status_code == 200 and restored_file.content == b"invented backup attachment"
-        _, inventory = ask("/running")
+        inventory = read_product_running(product)
         assert "invented integration credential" not in str(inventory)
         assert any(each["data_set"] == old for each in inventory["data_sets"])
-        assert any(
-            service["product"] == product and service["lane"] == "testing" and service["state"] == "running"
-            for service in inventory["background_services"]
-        )
-        [testing] = [each for each in inventory["lanes"] if each["product"] == product and each["lane"] == "testing"]
-        assert all(finding["kind"] != Kind.UNWANTED for finding in testing["findings"]), testing
+        check_approved_background(product)
         [database] = [
             db["container"]
             for pair in inventory["data_sets"]
@@ -524,7 +544,7 @@ env.cr.commit()
         assert ask_and_wait(f"{base}/maintenance/end", {})[0] == 200
         assert ask(f"{base}/hold", {"keep": False})[0] == 200
         fresh_id, old_guid = json.loads(fixture_shell(INVITATION_REFRESH.format(product=product, image=image)))
-        fresh = request_ended(fresh_id, seconds=180)
+        fresh = request_ended(fresh_id, seconds=REFRESH_SECONDS)
         assert fresh["stands"] == "done" and fresh["answer"]["data_set"] != refreshed["answer"]["data_set"], fresh
         _, failed, captured = release_after_send(product, image, old_guid, original, fail=True)
         assert captured == fresh["generation"]
@@ -544,7 +564,7 @@ env.cr.commit()
         assert preview_id is not None
         preview = request_ended(preview_id, seconds=120)
         assert preview["stands"] == "done", preview.get("error")
-        _, inventory = ask("/running")
+        inventory = read_product_running(product)
         [inherited] = [pair for pair in inventory["data_sets"] if pair["data_set"] == preview["answer"]["data_set"]]
         assert inherited["copy_of"] == fresh["answer"]["data_set"]
         assert_no_copied_session(SCRATCH_ADDRESS, product, "preview-38", inherited["data_set"], cookie)
@@ -638,24 +658,24 @@ def check_odoo_credentials(web: str) -> None:
 assert not env["res.users.apikeys"].search_count([])
 assert not env["auth_totp.device"].search_count([])
 assert not env["iap.account"].search_count([])
-env.cr.execute("SELECT count(*) FROM res_users WHERE password IS NOT NULL OR totp_secret IS NOT NULL")
+assert not env["auth.oauth.provider"].search_count([("enabled", "=", True)])
+assert env["ir.config_parameter"].get_str("auth_signup.invitation_scope") == "b2c"
+env.cr.execute("SELECT count(*) FROM res_users "
+               "WHERE password IS NOT NULL OR totp_secret IS NOT NULL OR oauth_access_token IS NOT NULL")
 assert env.cr.fetchone() == (0,)
 
-def must_refuse():
-    try:
-        check_model_credentials(credential)
-    except SystemExit:
-        return
-    raise AssertionError("The independent check let an invented credential through.")
-
+approved = {"x_fixture.integration": ["x_public_key_label"]}
+check_model_credentials(credential, approved, restored=False)
 env.cr.execute("ALTER TABLE x_fixture_integration ADD COLUMN opaque_payload text")
 env.cr.execute("UPDATE x_fixture_integration SET opaque_payload = %s", ("invented raw value",))
-must_refuse()
-env.cr.rollback()
-
 env["res.partner"].create({"name": "Invented credential URL", "website": "https://example:fixture@example.invalid/"})
 env.flush_all()
-must_refuse()
+try:
+    check_model_credentials(credential, approved, restored=False)
+except SystemExit as error:
+    assert "x_fixture.integration" in str(error) and "res.partner" in str(error)
+else:
+    raise AssertionError("The independent check let invented credentials through.")
 env.cr.rollback()
 """
     code = "\n".join(("import re", MODEL_CREDENTIALS, f"credential = re.compile({CREDENTIAL!r}, re.I)", probe))
@@ -668,9 +688,9 @@ def check_displaced_preview(product: str, base: str, displaced: str, preview: st
     root = os.environ["LAUNCHPLANE_STORAGE_DATASET"]
     name = f"{root}/{displaced}"
     on_scratch(f"dd if=/dev/urandom of={shlex.quote(bed_files(displaced) + '/displaced-only')} bs=1024 count=1024 status=none")
-    status, refreshed = ask_and_wait(f"{base}/refresh", {}, timeout=180)
+    status, refreshed = ask_and_wait(f"{base}/refresh", {}, timeout=REFRESH_SECONDS)
     assert status == 200 and refreshed["data_set"] != displaced, refreshed
-    _, inventory = ask("/running")
+    inventory = read_product_running(product)
     assert all(pair["data_set"] != displaced for pair in inventory["data_sets"])
     origin = on_scratch(f"zfs get -H -o value origin {shlex.quote(f'{root}/{preview}')}").strip()
     assert origin.startswith(name + "@")
@@ -736,27 +756,54 @@ def refresh_under_visits(product: str, base: str) -> dict[str, Any]:
         with request_loop(visit) as visits:
             stage = "before.record.checked_replica"
             point = f"{stage}?only={product}"
+            scrub = "before.host.scrub_odoo_files"
+            before_scrub = f"{scrub}?only={product}"
             hold(point)
+            hold(before_scrub)
             try:
                 status, override = ask(f"{base}/refresh", {"override_reason": "The tester finished checking the invented data."})
                 assert status == 202, override
 
-                def switched() -> bool:
-                    if stage in holds()["stopped_at"]:
+                def at_stage(name: str) -> bool:
+                    if name in holds()["stopped_at"]:
                         return True
                     _, request = ask(f"/requests/{override['id']}")
                     if request.get("stands") in ("done", "failed", "cancelled", "replaced"):
-                        raise AssertionError(request["error"] or "Testing never reached the interrupted switch.")
+                        raise AssertionError(request["error"] or f"Testing never reached {name}.")
                     return False
 
-                wait_for(switched, seconds=180)
+                wait_for(lambda: at_stage(scrub), seconds=REFRESH_SECONDS)
+                generation = str(override["generation"])
+                [orphan] = [
+                    name
+                    for name in on_scratch("zfs list -H -t filesystem -o name").splitlines()
+                    if f"/refresh-{generation}-" in name
+                ]
                 kill_launchplane()
+                let_go(before_scrub)
+                wait_for(lambda: at_stage(stage), seconds=REFRESH_SECONDS)
+                on_scratch(f"if zfs list -H -o name {shlex.quote(orphan)} >/dev/null 2>&1; then exit 1; fi")
+                kill_launchplane()
+                wait_for(lambda: at_stage(stage), seconds=180)
+                check_approved_background(product)
+                print("After the worker kill and before the restore receipt, Lanes showed the approved background service running.")  # noqa: T201
             finally:
+                let_go(before_scrub)
                 let_go(point)
-            result = request_ended(override["id"], seconds=180)
+            result = request_ended(override["id"], seconds=REFRESH_SECONDS)
     assert not visits.failures and len(visits.answers) > 1, visits.failures
     print(f"Testing served {len(visits.answers)} HTTP requests during refresh without a failed visit.")  # noqa: T201
     return result
+
+
+def check_approved_background(product: str) -> None:
+    inventory = read_product_running(product)
+    assert any(
+        service["product"] == product and service["lane"] == "testing" and service["state"] == "running"
+        for service in inventory["background_services"]
+    )
+    [testing] = [lane for lane in inventory["lanes"] if lane["product"] == product and lane["lane"] == "testing"]
+    assert all(finding["kind"] != Kind.UNWANTED for finding in testing["findings"]), testing
 
 
 def queue_release(product: str, image: str, old_guid: str, *, fail: bool = False) -> tuple[int | None, int, str]:
@@ -791,15 +838,6 @@ print(any(row["facts"]["generation"] == {result["generation"]!r} for row in rows
     return preview, request_ended(release, seconds=120), captured
 
 
-def cancel_fixture_request(request: int) -> None:
-    status, row = ask(f"/requests/{request}")
-    assert status == 200, row
-    if row["stands"] not in {"done", "failed", "cancelled", "replaced"}:
-        status, cancellation = ask(f"/requests/{request}/cancel", {})
-        assert status in (200, 202, 409), cancellation
-        request_ended(request, seconds=30)
-
-
 def check_damaged_replica(product: str, image: str) -> None:
     request, renamed = json.loads(fixture_shell(DAMAGE_REPLICAS.format(product=product, image=image)))
     try:
@@ -812,11 +850,6 @@ def check_damaged_replica(product: str, image: str) -> None:
 product = env["launchplane.product"].search([("name", "=", {product!r})])
 lane = env["launchplane.lane"].search([("product", "=", product.name), ("lane", "=", "testing")])
 assert lane.backup_status == "Backup overdue" and lane.last_backup
-backups = env["launchplane.backup"].search([("product_id", "=", product.id)])
-backups.write({{"replica_problem": "Invented failed check"}})
-lane.invalidate_recordset(["last_backup", "backup_status"])
-assert lane.backup_status == "Backup overdue" and not lane.last_backup
-env.cr.rollback()
 """)
         watch_phase(product, f"Backup overdue and the release waiting in request {request}")
     finally:

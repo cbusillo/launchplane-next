@@ -35,7 +35,7 @@ from launchplane.control_release import (
 )
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
 from launchplane.gate import Answer
-from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict, WrittenRoute, web_address_of
+from launchplane.instance import BACK_SOON, LaneBuild, LaneReading, LaneRoute, Verdict, WrittenRoute, web_address_of
 from launchplane.judge import Judgement, Work
 from launchplane.plan import Step, own_part_step, too_late_to_cancel
 from launchplane.product import Product, ProductError
@@ -58,6 +58,8 @@ from launchplane.steps import (
     SavePreviewSource,
     Sent,
     Switch,
+    Update,
+    UpdateRefused,
     VerifyReleaseBackup,
 )
 from launchplane.steps import Event as HostEvent
@@ -263,14 +265,16 @@ class BedLanes(Lanes):
             route = production.read(ROUTES_ONLY).proxy.route_of(address)
             verdict = production.gate(witness).verdict(address, witness.generation).verdict
             original = None
-            if verdict is not Verdict.COMMITTED:
-                lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
-                candidates = [part for part in lane.instances if part.generation != witness.generation and not part.is_update]
-                serving = lane.active if not route.in_maintenance else next(iter(candidates), None) if len(candidates) == 1 else None
-                if serving is not None:
-                    original = self.store.released_product(serving)
-                elif route.in_maintenance or not witness.cancel_asked():
-                    raise NeedsOperator("The original instance could not be identified for recovery.")
+            lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
+            candidates = [part for part in lane.instances if part.generation != witness.generation and not part.is_update]
+            if verdict is Verdict.COMMITTED or route.in_maintenance:
+                serving = next(iter(candidates), None) if len(candidates) == 1 else None
+            else:
+                serving = lane.active
+            if serving is not None:
+                original = self.store.released_product(serving)
+            elif verdict is not Verdict.COMMITTED and (route.in_maintenance or not witness.cancel_asked()):
+                raise NeedsOperator("The original instance could not be identified for recovery.")
             if (
                 verdict is Verdict.NONE
                 and not (route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation)
@@ -348,6 +352,7 @@ class BedLanes(Lanes):
             if held is None:
                 raise Waiting("Testing is changing. The preview will use its data after that move finishes.")
             holds_turn: Callable[[], bool] = held
+            self.scratch.discard_restores(target.product, target.lane, generation)
             source = self.testing_source(target.product)
             if source is None:
                 return None
@@ -389,20 +394,11 @@ class BedLanes(Lanes):
         verdict = self.gate(witness).verdict(reading.web_address, generation).verdict
         if verdict is Verdict.COMMITTED:
             description = self.store.staged_refresh_settings(request, self.store.product(product))
+        elif verdict is Verdict.NONE:
+            self.scratch.discard_restores(product, lane, generation)
         replica: Snapshot | None = None
         if verdict is Verdict.NONE and not witness.cancel_asked():
-            self.check_hold(request, self.store.refresh_hold(generation))
-            if description.database is None:
-                raise Stopped("This product has no testing data to refresh.")
-            if description.odoo is None:
-                raise Stopped("This product does not declare how to scrub a restored data set.")
-            if reading.route.in_maintenance:
-                raise RefreshWaiting("Testing is in maintenance. End maintenance to refresh it.", "Testing operator")
-            if active is None or not active.build or request.build not in (None, active.build):
-                raise RefreshWaiting(
-                    "Testing needs the requested verified build before its data can be refreshed.", "Testing operator"
-                )
-            replica = self.backup_for_refresh(request, witness)
+            replica = self.refresh_source(request, description, reading, witness)
         target = LaneBuild(
             product=product,
             lane=lane,
@@ -423,9 +419,24 @@ class BedLanes(Lanes):
             partial(self.take_refresh, request, replica, description.testing_settings),
             witness,
         )
-        if result.outcome in (Outcome.SWITCHED, Outcome.PUBLIC_CHECK_FAILED):
+        if result.outcome == Outcome.PUBLIC_CHECK_FAILED:
+            raise NeedsOperator(result.error or "Testing's new route has not yet passed its public check.")
+        if result.outcome == Outcome.SWITCHED:
             self.confirm_refresh(request, result, witness)
         return result
+
+    def refresh_source(self, request: Request, description: Product, reading: LaneReading, witness: Witness) -> Snapshot:
+        self.check_hold(request, self.store.refresh_hold(request.generation))
+        if description.database is None:
+            raise Stopped("This product has no testing data to refresh.")
+        if description.odoo is None:
+            raise Stopped("This product does not declare how to scrub a restored data set.")
+        if reading.route.in_maintenance:
+            raise RefreshWaiting("Testing is in maintenance. End maintenance to refresh it.", "Testing operator")
+        active = reading.active
+        if active is None or not active.build or request.build not in (None, active.build):
+            raise RefreshWaiting("Testing needs the requested verified build before its data can be refreshed.", "Testing operator")
+        return self.backup_for_refresh(request, witness)
 
     def finish_displaced(self, request: Request, result: MoveResult, witness: Witness) -> None:
         name = self.store.displaced_data(request)
@@ -436,16 +447,20 @@ class BedLanes(Lanes):
         if active is None or active.data_set != result.data_set:
             raise NeedsOperator("Testing's new route could not be confirmed before retiring displaced data.")
         found = lane.data_set(name)
-        if found is None or any(part.data_set == name for part in (*lane.instances, *lane.background_services)):
+        if found is None:
             return
+        if any(part.data_set == name for part in (*lane.instances, *lane.background_services)):
+            raise NeedsOperator("A part still uses the displaced testing data. Retiring it is next.")
         witness.hold()
         try:
-            if request.override_reason or self.store.refresh_hold(request.generation):
+            storage = self.scratch.lane_storage()
+            if request.override_reason or self.store.refresh_hold(request.generation) or storage.is_kept(found):
+                storage.keep(found)
                 if found.files:
                     self.scratch.scrub_odoo_files(request.product, request.lane, found.data_set)
             else:
                 self.refuse_to_take_from_visitors(DeleteDataSet(found))
-                self.scratch.delete_data_set(found, displaced=True)
+                self.scratch.delete_data_set(found, displaced=True, automatic=True)
         except ContainerHostError as error:
             raise NeedsOperator(f"Testing serves its new data. Displaced data could not be retired or secured: {error}") from error
 
@@ -458,11 +473,10 @@ class BedLanes(Lanes):
         replica = storage.restored_snapshot(storage.inventory(), pair)
         if replica is None or not replica.received or replica.facts.registration != request.product_id:
             raise NeedsOperator("Could not verify which replica supplied the testing copy that received visitors.")
-        if not self.store.can_use_replica(request.product_id, replica):
+        if not (self.store.can_use_replica(request.product_id, replica) or self.store.restore_failed(request.product_id, replica)):
             raise NeedsOperator("The replica that supplied the testing copy no longer has a verified receipt.")
         self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
-        if result.outcome == Outcome.SWITCHED:
-            self.finish_displaced(request, result, witness)
+        self.finish_displaced(request, result, witness)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
         if request.product_id is None:
@@ -470,12 +484,26 @@ class BedLanes(Lanes):
         storage = self.scratch.lane_storage()
         copies = storage.replicas(request.product, request.product_id)
         replica = self.store.eligible_replica(request.product_id, copies)
+        failed_here = any(
+            copy.facts.generation == request.generation and self.store.restore_failed(request.product_id, copy) for copy in copies
+        )
         if replica is not None and (
             replica.facts.generation == request.generation
-            or (request.build is None and not replica.needs_refresh_at(datetime.now(UTC)))
+            or ((request.build is None or failed_here) and not replica.needs_refresh_at(datetime.now(UTC)))
         ):
             return replica
-        replica = self.backups.refresh_backup(self.scratch, self.store, request, witness, replica)
+        if failed_here:
+            raise RefreshWaiting(
+                "The new backup failed restore and no other fresh verified replica is available.", "Storage operator"
+            )
+        if (
+            replica is None
+            and request.build is None
+            and (recheck := self.store.replica_to_recheck(request.product_id, copies, request.asked_at))
+        ):
+            return recheck
+        base = self.store.incremental_replica(request.product_id, copies)
+        replica = self.backups.refresh_backup(self.scratch, self.store, request, witness, base)
         witness.hold()
         self.store.record_replica(request.product_id, replica)
         return replica
@@ -517,7 +545,21 @@ class BedLanes(Lanes):
                     raise Waiting("The current testing data could not be identified before switching.")
                 self.store.bind_refresh_settings(request, settings, active.data_set)
                 return self.take(action, witness)
-        return self.take(action, witness)
+        event = self.take(action, witness)
+        if isinstance(action, Update) and isinstance(event, UpdateRefused):
+            self.refused_restore_check(request, action, replica, witness)
+        return event
+
+    def refused_restore_check(self, request: Request, action: Update, replica: Snapshot | None, witness: Witness) -> None:
+        witness.hold()
+        failed = action.container.endswith("-restore-check") and request.product_id is not None and replica is not None
+        if failed and request.product_id is not None and replica is not None:
+            self.store.checked_replica(
+                request.product_id, replica, "The restored database and files did not pass their check.", restore_failed=True
+            )
+        self.scratch.discard_restores(request.product, request.lane, request.generation, only=action.use.data_set)
+        if failed:
+            raise RefreshWaiting("The restored copy failed its data check. Trying the next verified backup.", "Lane worker")
 
     @override
     def end_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:

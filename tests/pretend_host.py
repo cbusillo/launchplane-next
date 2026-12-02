@@ -390,7 +390,8 @@ class PretendHost:
         self.change_database(container, accepts_connections=True, unheld_logins=self.logins_left_in.get(container, ()))
         self.record(f"await {container}")
 
-    def delete_data_set(self, found: DataSet) -> None:
+    def delete_data_set(self, found: DataSet, *, automatic: bool = False) -> None:
+        assert not automatic or found.release_copy
         del self.data_sets[found.data_set]
         self.record(f"delete {found.data_set}")
 

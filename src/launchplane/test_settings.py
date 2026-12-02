@@ -13,7 +13,8 @@ SecretName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")]
 HOST_NAME = r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}[a-zA-Z0-9]$"
 SCHEDULED_JOBS = "scheduled_jobs"
 CREDENTIAL = (
-    r"(^|[._-])(?:key|tokens?|secrets?|pass(?:word|wd|phrase)?|pwd|auth(?:token|key|secret)?|"
+    r"(^|[._-])(?:key|tokens?|secrets?|pass(?:word|wd|phrase)?|pwd|auth(?:token|key|secret)?|session[._-]?id|"
+    r"(?:access|refresh)tokens?|clientsecret|secretkey|privkey|"
     r"cert(?:ificate)?|credentials?|(?:web)?hook[._-]?url|(?:api|private|client|access|consumer|signing|hmac)key)([._-]|$)"
 )
 
@@ -30,6 +31,7 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
     jobs: tuple[XmlId, ...] = ()
     endpoints: tuple[TestEndpoint, ...] = ()
     anonymize: dict[ModelName, dict[FieldName, str]] = {}
+    safe_fields: dict[ModelName, tuple[FieldName, ...]] = {}
 
     @model_validator(mode="after")
     def parameters_use_references(self) -> TestingPolicy:
@@ -72,6 +74,7 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
             "credential_pattern": CREDENTIAL,
             "jobs": self.jobs if decisions.get(SCHEDULED_JOBS) else (),
             "anonymize": self.anonymize,
+            "safe_fields": self.safe_fields,
         }
 
 

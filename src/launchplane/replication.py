@@ -121,16 +121,47 @@ async def transfer_between(source: TransferHost, target: TransferHost, send: lis
         return await send_stream(source_helper, target_helper, send, receive, seconds)
 
 
-def resume_full(target: Storage, destination: str, snapshot: Snapshot) -> str:
-    token = target.run("zfs", "get", "-H", "-o", "value", "receive_resume_token", destination).strip()
+def resume_guid(target: Storage, token: str) -> str | None:
     if not re.fullmatch(r"[0-9a-f]+(?:-[0-9a-f]+)+", token):
-        raise ContainerHostRefused("The destination is not a resumable full backup.")
+        return None
     fields = target.run("zstream", "token", token)
     guid = re.search(r"^\s*toguid\s*[:=]\s*(0x[0-9a-f]+|[0-9]+)\s*$", fields, re.MULTILINE)
-    if guid is None or int(guid[1], 0) != int(snapshot.guid):
+    return str(int(guid[1], 0)) if guid is not None else None
+
+
+def receive_token(target: Storage, destination: str) -> str:
+    return target.run("zfs", "get", "-H", "-o", "value", "receive_resume_token", destination).strip()
+
+
+def resume_full(target: Storage, destination: str, snapshot: Snapshot) -> str:
+    token = receive_token(target, destination)
+    if resume_guid(target, token) != snapshot.guid:
         raise ContainerHostRefused("The interrupted receive belongs to a different backup snapshot.")
     target.run("zfs", "set", f"{RESUME_GUID}={snapshot.guid}", destination)
     return token
+
+
+def abandoned_full_receives(source: Storage, target: Storage, product: str, registration: int | None) -> None:
+    inventory = target.inventory()
+    complete = {name.partition("@")[0] for name in inventory if "@" in name}
+    prefix = f"{target.root}/replica-{registration}-"
+    incomplete = [
+        item
+        for item in inventory.values()
+        if item.name.startswith(prefix)
+        and "@" not in item.name
+        and item.name not in complete
+        and item.owner == f"{product}/production"
+        and item.mounted == "no"
+    ]
+    if not incomplete:
+        return
+    known = {snapshot.guid for snapshot in source.backups(product)}
+    for item in incomplete:
+        token = receive_token(target, item.name)
+        guid = resume_guid(target, token)
+        if guid is not None and guid not in known:
+            target.run("zfs", "receive", "-A", item.name)
 
 
 def completed_replica(target: Storage, name: str, snapshot: Snapshot) -> Snapshot | None:
@@ -276,7 +307,7 @@ def replicate(
 def receive_backup(
     source: TransferHost, target: TransferHost, snapshot: Snapshot, destination: str, base: ReplicaBase | None, seconds: float
 ) -> ReceivedBackup:
-    verify_source(source.storage, snapshot, base)
+    verify_replication_source(source.storage, target.storage, snapshot, destination, base)
     name = f"{destination}@{snapshot.facts.generation}"
     inventory = target.storage.inventory()
     if name in inventory:
@@ -295,3 +326,21 @@ def receive_backup(
     if completed is None:
         raise ContainerHostRefused("The completed replica does not match the source snapshot.")
     return ReceivedBackup(completed, size)
+
+
+def verify_replication_source(
+    source: Storage, target: Storage, snapshot: Snapshot, destination: str, base: ReplicaBase | None
+) -> None:
+    try:
+        verify_source(source, snapshot, base)
+    except ContainerHostRefused:
+        if base is None and not any(entry.guid == snapshot.guid for entry in source.backups(snapshot.facts.product)):
+            item = target.inventory().get(destination)
+            if (
+                item
+                and item.mounted == "no"
+                and item.owner == f"{snapshot.facts.product}/{snapshot.facts.lane}"
+                and (resume_guid(target, receive_token(target, destination)) == snapshot.guid)
+            ):
+                target.run("zfs", "receive", "-A", destination)
+        raise

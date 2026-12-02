@@ -224,7 +224,7 @@ class MoveRequest(models.Model):
 
 def applied_to_lane(request: MoveRequest) -> dict[str, object]:
     applied = request
-    if request.work != Work.REFRESH or request.release_verdict != Verdict.COMMITTED:
+    if request.work != Work.REFRESH:
         applied = request.search(
             [("lane_id", "=", request["lane_id"].id), ("work", "=", Work.REFRESH), ("release_verdict", "=", Verdict.COMMITTED)],
             order="id desc",

@@ -223,13 +223,13 @@ def install() -> None:
         for owner, prefix, methods in (
             (store, "record", "turn take_up end about_to checked_replica"),
             (lanes, "lanes", "end_maintenance"),
-            (proxy, "proxy", "switch read_folder check_instance edit request_instance await_route"),
+            (proxy, "proxy", "switch read_folder check_instance edit request_instance await_route why_web_address_fails"),
             (logins, "logins", "make"),
             (
                 host,
                 "host",
                 "create start_instance start_background_service await_background_service retire_instance "
-                "create_data_set_network create_data_set_volume create_database delete_data_set restore_data_set "
+                "create_data_set_network create_data_set_volume create_database delete_data_set restore_data_set scrub_odoo_files "
                 "remove_unheld_logins run_in run_once start_database retire_container read read_for_move read_once",
             ),
         ):

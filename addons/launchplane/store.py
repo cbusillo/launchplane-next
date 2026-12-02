@@ -567,15 +567,35 @@ class RequestStore:
             row = self.backup_record(backups, product, snapshot)
             if not row:
                 backups.create(receipt(product, snapshot))
-            elif snapshot.received and BackupFacts.model_validate(row["facts"]) == snapshot.facts:
+            elif not row.restore_failed and snapshot.received and BackupFacts.model_validate(row["facts"]) == snapshot.facts:
                 row.replica_problem = False
 
     def restorable_guids(self, product: int) -> set[str]:
         with self.transaction() as env:
-            rows = records(env, Backup).search(
-                [("product_id", "=", product), ("testing_data_set", "!=", False), ("replica_problem", "=", False)]
-            )
-            return {str(row.guid) for row in rows}
+            verified = records(env, Backup).search([("product_id", "=", product), ("replica_problem", "=", False)])
+            restored = verified.filtered(lambda row: bool(row.testing_data_set))
+            return {str(row.guid) for row in restored or verified}
+
+    def restore_failed(self, product: int, snapshot: Snapshot) -> bool:
+        with self.transaction() as env:
+            return bool(self.backup_record(records(env, Backup), product, snapshot).restore_failed)
+
+    def replica_to_recheck(self, product: int, found: list[Snapshot], asked_at: datetime) -> Snapshot | None:
+        with self.transaction() as env:
+            backups = records(env, Backup)
+            cutoff = asked_at.astimezone(UTC).replace(tzinfo=None)
+            for replica in found:
+                if not replica.received or replica.needs_refresh_at(asked_at):
+                    continue
+                row = self.backup_record(backups, product, replica)
+                if (
+                    row.restore_failed
+                    and row.checked_at
+                    and row.checked_at < cutoff
+                    and BackupFacts.model_validate(row["facts"]) == replica.facts
+                ):
+                    return replica
+        return None
 
     @staticmethod
     def backup_record(backups: Backup, product: int, snapshot: Snapshot) -> Backup:
@@ -585,10 +605,12 @@ class RequestStore:
         )
 
     def eligible_replica(self, product: int, found: list[Snapshot]) -> Snapshot | None:
-        with self.transaction() as env:
-            last = records(env, Backup).search([("product_id", "=", product)], limit=1)
-            verified = verified_backups(last, found)
-            return verified[0].snapshot if verified else None
+        verified = self.verified_replicas(product, found)
+        return verified[0].snapshot if verified else None
+
+    def incremental_replica(self, product: int, found: list[Snapshot]) -> Snapshot | None:
+        newest = next(iter(found), None)
+        return newest if newest is not None and self.can_use_replica(product, newest) else None
 
     def verified_replicas(self, product: int, found: list[Snapshot]) -> list[VerifiedBackup]:
         with self.transaction() as env:
@@ -602,17 +624,25 @@ class RequestStore:
         *,
         build: str | None = None,
         data_set: str | None = None,
+        restore_failed: bool = False,
     ) -> None:
         with self.transaction() as env:
             row = self.backup_record(records(env, Backup), product, snapshot)
             if row:
                 if problem:
-                    row.replica_problem = problem
+                    row.write(
+                        {
+                            "replica_problem": problem,
+                            "restore_failed": row.restore_failed or restore_failed,
+                            "checked_at": datetime.now(UTC).replace(tzinfo=None),
+                        }
+                    )
                 else:
                     row.write(
                         {
                             "checked_at": datetime.now(UTC).replace(tzinfo=None),
                             "replica_problem": False,
+                            "restore_failed": False,
                             "testing_build": build,
                             "testing_data_set": data_set,
                         }

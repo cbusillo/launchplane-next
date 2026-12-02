@@ -5,8 +5,8 @@ from dataclasses import replace
 from launchplane import copying, maintenance, plan, steps
 from launchplane.backup import BackupFacts
 from launchplane.copying import Copying
-from launchplane.instance import DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict
-from launchplane.judge import Work, judge
+from launchplane.instance import BACK_SOON, DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict, WrittenRoute
+from launchplane.judge import Work, is_loaded_as_written, judge
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 
@@ -204,15 +204,51 @@ def old_copy_step(move: Move) -> steps.DeleteDataSet | None:
     lane = move.lane
     refused = Counter(each.container for each in move.done if isinstance(each, steps.DeletionRefused))
     old = next((each for each in lane.data_sets if why_kept(lane, each) is None and refused[each.data_set] < MOST_DELETIONS), None)
-    return steps.DeleteDataSet(old) if old is not None else None
+    return steps.DeleteDataSet(old, automatic=True) if old is not None else None
 
 
 # Old copies go last, once the release that switched has nothing else left to do, and never keep it from its answer.
 def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
+    route = move.lane.route
+    protected = move.target.lane == "production" and move.backup_registration is not None
+    if protected and route.installed_by.partition(" ")[0] == move.generation and route.written != move.gate.candidate:
+        return finish_release_rollback(move)
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
+        if protected:
+            if move.original is None:
+                return Wait("The public check failed. Identifying the original instance is next.")
+            return steps.EditRoute(move.lane.web_address, BACK_SOON, route.installed, was=route.written)
         return step
     return (old_copy_step(move) or step) if isinstance(step, Done) else step
+
+
+def finish_release_rollback(move: Move) -> Decided:
+    lane, route = move.lane, move.lane.route
+    if move.original is None:
+        return Wait("The public check failed. Identifying the original instance is next.")
+    if not is_loaded_as_written(route):
+        port = route.file.port if isinstance(route.file, WrittenRoute) else move.original.port
+        return steps.AwaitRoute(lane.web_address, route.written, enabled=True, port=port)
+    if not route.in_maintenance:
+        original = lane.active
+        if original is None or original.generation == move.generation:
+            return Wait("The original instance is not confirmed on the public route.")
+        return Done(
+            move.answer(
+                outcome=Outcome.PUBLIC_CHECK_FAILED,
+                error="The candidate failed its public check. The original instance is back in service.",
+            )
+        )
+    own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
+    if own:
+        return steps.Retire(own[0].container)
+    frozen = Copying(move.judged, move.original, move.generation, move.fresh.data_set, move.done)
+    if (copy := frozen.copy) is not None:
+        running = next((part for part in copy.databases if part.state is not InstanceState.STOPPED), None)
+        if running is not None:
+            return steps.StopDatabase(running.container)
+    return copying.bring_back(frozen)
 
 
 def not_updated(move: Move, why: str) -> Done[MoveResult]:

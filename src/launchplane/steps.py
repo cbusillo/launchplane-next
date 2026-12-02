@@ -318,6 +318,7 @@ class Retire:
 @dataclass(frozen=True)
 class DeleteDataSet:
     found: DataSet
+    automatic: bool = False
 
 
 @dataclass(frozen=True)

@@ -19,13 +19,39 @@ from launchplane.backup import BackupFacts, Snapshot, expired, snapshots_from_zf
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
 from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
-from launchplane.zfs_clone import BACKUP, BIRTH, OWNER, RESTORED, RESUME_GUID, RETIRED, TESTING_DATA, Inventory
+from launchplane.zfs_clone import BACKUP, BIRTH, KEPT, OWNER, RESTORED, RESUME_GUID, RETIRED, TESTING_DATA, Inventory
 
 HELPER_IMAGE = "launchplane-storage:2"
 DATA = PurePosixPath("/srv/launchplane/data")
+STORAGE_PATHS = "launchplane.storage-paths"
 
 
-def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
+def helper_paths(root: str, args: tuple[str, ...]) -> dict[str, str]:
+    if args[0] in ("clone-data", "snapshot-data"):
+        operands = args[2:4] if args[0] == "clone-data" else args[2:3]
+    elif args[:3] == ("zfs", "receive", "-A") or (
+        args[0] == "zfs" and args[1] in ("clone", "create", "destroy", "inherit", "rollback", "set", "snapshot")
+    ):
+        operands = tuple(argument for argument in args[2:] if argument.startswith(root + "/"))
+    elif args[0] in ("mkdir", "touch"):
+        paths = [PurePosixPath(argument) for argument in args[1:] if argument.startswith(f"{DATA}/")]
+        return (
+            {STORAGE_PATHS: ":".join(map(str, paths))}
+            if paths and ".." not in [part for path in paths for part in path.parts]
+            else {}
+        )
+    else:
+        return {}
+    names = [argument.removeprefix(root + "/").partition("@")[0] for argument in operands]
+    if not names or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name) for name in names):
+        return {}
+    mounts = [argument.removeprefix("mountpoint=") for argument in args if argument.startswith("mountpoint=/")]
+    if any(".." in PurePosixPath(mount).parts for mount in mounts):
+        return {}
+    return {STORAGE_PATHS: ":".join([*(str(DATA / name) for name in names), *mounts])}
+
+
+def run_on(client: docker.DockerClient, address: str, root: str, *args: str) -> str:
     reading = args[:2] in (("zfs", "list"), ("zfs", "get"), ("zfs", "holds"), ("zstream", "token"))
     scrub_directory = args[2] if args[0] == "scrub-files" else None
     command = list(args)
@@ -36,7 +62,14 @@ def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
         command = ["python3", "-c", args[1], "/copy/files"]
     with (
         attempting(f"Running {args[0]} on the delegated storage", address),
-        storage_helper(client, command, reading=reading, scrub_directory=scrub_directory) as helper,
+        storage_helper(
+            client,
+            command,
+            reading=reading,
+            scrub_directory=scrub_directory,
+            labels=helper_paths(root, args),
+            read_only_mount=args[:2] == ("zfs", "promote"),
+        ) as helper,
     ):
         helper.start()
         status = helper.wait(timeout=15)["StatusCode"]
@@ -98,7 +131,7 @@ class Storage:
 
     @classmethod
     def on(cls, client: docker.DockerClient, address: str, root: str) -> Storage:
-        return cls(root, partial(run_on, client, address))
+        return cls(root, partial(run_on, client, address, root))
 
     def inventory(self) -> Inventory:
         try:
@@ -306,6 +339,27 @@ class Storage:
             or existing.restored != snapshot.guid
         ):
             raise ContainerHostRefused(f"The existing storage for {data_set} belongs to a different restore.")
+
+    def restore_attempts(self, product: str, lane: str, generation: str) -> list[str]:
+        return [
+            item.name.rsplit("/", 1)[-1]
+            for item in self.inventory().values()
+            if "@" not in item.name and item.owner == f"{product}/{lane}" and item.birth == generation and item.restored != "-"
+        ]
+
+    def keep(self, found: DataSet) -> None:
+        inventory = self.inventory()
+        if not self.mounted(inventory, f"{found.product}/{found.lane}", found.data_set):
+            raise ContainerHostRefused(f"The storage for {found.data_set} could not be verified before keeping it.")
+        self.run("zfs", "set", f"{KEPT}=yes", self.name(found.data_set))
+
+    def require_not_kept(self, found: DataSet) -> None:
+        if self.is_kept(found):
+            raise ContainerHostRefused(f"The displaced data set {found.data_set} was marked to keep.")
+
+    def is_kept(self, found: DataSet) -> bool:
+        item = self.inventory().get(self.name(found.data_set))
+        return item is not None and item.kept == "yes"
 
     def remove(self, found: DataSet, *, displaced: bool = False) -> None:
         inventory = self.inventory()

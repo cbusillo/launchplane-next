@@ -282,11 +282,46 @@ class UnexpectedAnswer(Exception):
 
 
 def read_running() -> dict[str, Any]:
-    status, body = ask("/running")
-    if status == 503 and "The inventory deadline expired" in body.get("error", ""):
-        status, body = ask("/running")
-    assert status == 200, body
-    return body
+    deadline = time.monotonic() + 60
+    problem = "The read deadline expired."
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            status, body = ask("/running", timeout=min(25, remaining))
+        except (TimeoutError, urllib.error.URLError) as error:
+            problem = str(error)
+        else:
+            if status == 200:
+                return body
+            assert status == 503, body
+            problem = str(body)
+        time.sleep(0.1)
+    raise AssertionError(f"Could not read the bed inventory: {problem}")
+
+
+def read_product_running(product: str) -> dict[str, Any]:
+    return json.loads(
+        odoo_shell(f"""
+from odoo.addons.launchplane.inventory import read_from_host
+
+product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
+print(read_from_host(env, {{product.id}}).body.decode())
+""")
+    )
+
+
+def cancel_fixture_request(request: int) -> None:
+    status, row = ask(f"/requests/{request}")
+    assert status == 200, row
+    if row["stands"] not in {"done", "failed", "cancelled", "replaced"}:
+        status, cancellation = ask(f"/requests/{request}/cancel", {})
+        assert status in (200, 202, 409), cancellation
+        request_ended(request, seconds=90)
+
+
+def settle_fixture_lane(product: str, lane: str) -> None:
+    for pending in unfinished_requests():
+        if (pending["product"], pending["lane"]) == (product, lane):
+            cancel_fixture_request(pending["id"])
 
 
 @cache
