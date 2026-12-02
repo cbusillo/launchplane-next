@@ -16,14 +16,15 @@ import pytest
 import requests
 from aiodocker.stream import Stream
 from docker import DockerClient
+from docker.models.containers import Container
 from docker.tls import TLSConfig
 
 from launchplane.backup import BackupFacts
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged
 from launchplane.instance import new_generation
 from launchplane.judge import Kind
 from launchplane.odoo import MODEL_CREDENTIALS
-from launchplane.replication import BackupHost, ReplicaBase, replicate
+from launchplane.replication import BackupHost, ReplicaBase, replicate, run_in_helper
 from launchplane.storage import Storage
 from launchplane.test_settings import CREDENTIAL
 from launchplane.zfs_clone import BACKUP
@@ -412,6 +413,22 @@ def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(
             )
             newest = source.storage.capture(next_facts)
             older = ReplicaBase(base, base_replica)
+
+            def reported_error(helper: Container, address: str, *args: str) -> str:
+                result = run_in_helper(helper, address, *args)
+                if address == target.address and args[:2] == ("zpool", "status"):
+                    status = json.loads(result)
+                    pool = status["pools"][args[-1]]
+                    pool.update(error_count=1, errlist=[f"{base_replica.name}:<0x42>"])
+                    return json.dumps(status)
+                return result
+
+            with monkeypatch.context() as patched:
+                patched.setattr("launchplane.replication.run_in_helper", reported_error)
+                with pytest.raises(ReplicaDamaged, match="ZFS reports data errors"):
+                    replicate(source, target, newest, replica, base=older)
+            assert target.storage.read_backup(base_replica.name) == base_replica
+            assert all(copy.guid != newest.guid for copy in target.storage.backups(pair))
             assert 0 < replicate(source, target, newest, replica, base=older).bytes_sent < full_size
             assert replicate(source, target, newest, replica, base=older).bytes_sent == 0
             recovered = target.storage.read_backup(f"{target.storage.name(replica)}@{next_facts.generation}")
@@ -465,6 +482,195 @@ def drop_clone_reply(storage: Storage) -> Callable[..., str]:
         return result
 
     return run
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
+def test_replacing_the_client_registration_cannot_restore_the_former_clients_data() -> None:
+    product = f"refresh-proof-{uuid4().hex[:10]}"
+    image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
+    try:
+        refresh_fixture(product, image, start=True)
+        fixture_shell(f"""
+products = env["launchplane.product"]
+before = products.search([("name", "=", {product!r})]).ensure_one()
+former = before.client_id
+replacement = env["res.partner"].create({{"name": "Replacement Client for {product}"}})
+values = {{"name": before.name, "description": before.description, "responsible_id": before.responsible_id.id,
+           "client_id": replacement.id}}
+identity = before.id
+before.unlink()
+after = products.create(values)
+assert after.id != identity and after.client_id != former
+env.cr.commit()
+""")
+        status, requested = ask(f"/lanes/{product}/testing/refresh", {})
+        assert status == 202, requested
+        request = f"/requests/{requested['id']}"
+
+        def ownership_checked() -> bool:
+            _, row = ask(request)
+            assert row.get("stands") not in ("done", "failed"), row.get("error")
+            return row.get("next_actor") == "Control administrator" and "does not belong to this registration" in row["error"]
+
+        wait_for(ownership_checked, 75)
+        fixture_shell(f"""
+from contextlib import closing
+from odoo.addons.launchplane.backup_work import ProductionStorage
+from odoo.addons.launchplane.boundary import container_host
+host = container_host()
+with closing(host.client), ProductionStorage.configured().open(host) as source:
+    for place in (source, host):
+        storage = place.lane_storage()
+        assert not storage.backups({product!r})
+        assert not storage.restore_attempts({product!r}, "testing", {requested["generation"]!r})
+""")
+        assert not read_product_running(product)["instances"]
+    finally:
+        clean_refresh_fixture(product, image)
+        fixture_shell(f"""
+env["launchplane.request"].search([("product", "=", {product!r})]).unlink()
+env["res.partner"].search([("name", "=", "Replacement Client for {product}")]).unlink()
+env.cr.commit()
+""")
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
+def test_verified_backup_and_preview_source_survive_testing_maintenance_and_rebuild() -> None:
+    product = f"refresh-proof-{uuid4().hex[:10]}"
+    image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
+    rebuilt = f"{product}:rebuilt"
+    base = f"/lanes/{product}/testing"
+    try:
+        seeded = refresh_fixture(product, image, start=True)
+        allow_fixture_scrub(product)
+        status, refresh = ask_and_wait(f"{base}/refresh", {}, timeout=REFRESH_SECONDS)
+        assert status == 200 and refresh["outcome"] == "switched", refresh
+        assert ask_and_wait(f"{base}/maintenance/begin", {})[0] == 200
+        assert_backup_visible(product)
+        assert ask_and_wait(f"{base}/maintenance/end", {})[0] == 200
+        assert_reported_damage_blocks_backup(product, image)
+        on_scratch(shlex.join(["docker", "tag", image, rebuilt]))
+        preview_request = rebuild_testing_and_queue_preview(product, image, rebuilt, refresh["data_set"])
+        preview = request_ended(preview_request, seconds=REFRESH_SECONDS)
+        assert preview["stands"] == "done", preview.get("error")
+        inventory = read_product_running(product)
+        [copy] = [row for row in inventory["data_sets"] if row["data_set"] == preview["answer"]["data_set"]]
+        assert copy["copy_of"] == refresh["data_set"]
+        assert_backup_visible(product)
+        attachment = next(line.split()[1] for line in seeded.splitlines() if line.startswith("attachment "))
+        address, port = visitor_address()
+        # noinspection HttpUrlsUsage
+        url = f"http://{address}:{port}/web/content/{attachment}"
+        answer = requests.get(url, headers={"Host": f"preview-38.{product}.test"}, timeout=10)
+        assert answer.status_code == 200 and answer.content == b"invented backup attachment"
+    finally:
+        clean_refresh_fixture(product, image)
+        on_scratch(f"if docker image inspect {rebuilt} >/dev/null 2>&1; then docker image rm {rebuilt}; fi")
+
+
+def clean_refresh_fixture(product: str, image: str) -> None:
+    for pending in unfinished_requests():
+        if pending["product"] == product:
+            cancel_fixture_request(pending["id"])
+    refresh_fixture(product, image, start=False)
+
+
+def allow_fixture_scrub(product: str) -> None:
+    odoo_shell(f"""
+row = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
+description = row.description
+description["odoo"]["testing"]["anonymize"]["x_fixture.integration"] = {{"x_api_token": ""}}
+row.description = description
+env.cr.commit()
+""")
+
+
+def assert_backup_visible(product: str) -> None:
+    fixture_shell(f"""
+from unittest.mock import patch
+product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
+with patch("odoo.addons.launchplane.inventory.visible_products", return_value={{product.id}}):
+    lane = env["launchplane.lane"].search([("product", "=", product.name), ("lane", "=", "testing")]).ensure_one()
+    assert lane.last_backup and not lane.backup_status, (lane.last_backup, lane.backup_status)
+""")
+
+
+def assert_reported_damage_blocks_backup(product: str, image: str) -> None:
+    fixture_shell(f"""
+import json
+from contextlib import closing
+from datetime import UTC, datetime
+from unittest.mock import patch
+from odoo.addons.launchplane.boundary import container_host
+from odoo.addons.launchplane.self_move import BedLanes
+from odoo.addons.launchplane.store import RequestStore
+from launchplane import storage
+from launchplane.act import RefreshWaiting
+from launchplane.proxy import TraefikProxy
+from launchplane.record import Gate
+
+product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
+host = container_host()
+with closing(host.client):
+    lanes = BedLanes(host, TraefikProxy(host), RequestStore(env.registry, Gate(host)))
+    proof = lanes.invitation_backup(product.name, {image!r}, datetime.now(UTC))
+actual = storage.run_on
+def reported(client, address, root, *args):
+    output = actual(client, address, root, *args)
+    if args[:2] != ("zpool", "status"):
+        return output
+    report = json.loads(output)
+    report["pools"][args[-1]].update(error_count=1, errlist=[f"{{proof.snapshot.name}}:<0x42>"])
+    return json.dumps(report)
+with patch.object(storage, "run_on", reported), patch(
+    "odoo.addons.launchplane.inventory.visible_products", return_value={{product.id}}
+):
+    host = container_host()
+    with closing(host.client):
+        assert host.lane_storage().read_backup(proof.snapshot.name) == proof.snapshot
+        lanes = BedLanes(host, TraefikProxy(host), RequestStore(env.registry, Gate(host)))
+        try:
+            lanes.require_invitation_backup(proof)
+        except RefreshWaiting as error:
+            assert "no longer verified" in str(error)
+        else:
+            raise AssertionError("The release gate accepted the replica with reported data errors.")
+    lane = env["launchplane.lane"].search([("product", "=", product.name), ("lane", "=", "testing")]).ensure_one()
+    assert lane.backup_status == "Backup overdue" and not lane.last_backup
+""")
+
+
+def rebuild_testing_and_queue_preview(product: str, image: str, rebuilt: str, refreshed: str) -> int:
+    return int(
+        fixture_shell(f"""
+from contextlib import closing
+from odoo.addons.launchplane.boundary import container_host
+from odoo.addons.launchplane.description import product_description
+from launchplane.act import Lanes
+from launchplane.instance import LaneBuild, new_generation
+from launchplane.proxy import TraefikProxy
+from launchplane.telling import Witness
+
+product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
+description = product_description(product.description)
+description = description.model_copy(update={{"odoo": description.odoo.model_copy(update={{"update": ["website"]}})}})
+host = container_host()
+generation = new_generation()
+with closing(host.client):
+    moves = Lanes(host, TraefikProxy(host), lambda _: description)
+    target = LaneBuild(product=product.name, lane="testing", build={rebuilt!r}, published=True)
+    result = moves.move(target, generation, 1, Witness(generation=generation, attempt=1))
+    assert result.outcome == "switched" and result.data_set != {refreshed!r}, result
+requests = env["launchplane.request"]
+requests.create({{"product": product.name, "product_id": product.id, "lane": "testing", "work": "moving",
+                  "generation": generation, "stands": "done", "build": {rebuilt!r}}})
+lane = env["launchplane.lane.registration"].create({{"product_id": product.id, "name": "preview-38"}})
+preview = requests.create({{"product": product.name, "product_id": product.id, "lane": lane.name, "lane_id": lane.id,
+                            "work": "moving", "run": "1", "build": {image!r}}})
+env.cr.commit()
+print(preview.id)
+""").strip()
+    )
 
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")

@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -10,8 +11,8 @@ from docker.errors import APIError
 from launchplane import zfs_clone
 from launchplane.backup import BackupFacts, Snapshot, expired
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused
-from launchplane.instance import DataSet, InstanceState, RunningInstance
+from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused, ReplicaDamaged
+from launchplane.instance import DataSet
 from launchplane.odoo import SCRUB_FILES
 from launchplane.refreshing import for_preview
 from launchplane.steps import CloneDataSet
@@ -193,17 +194,7 @@ def test_snapshot_age_uses_the_capture_time_at_invitation() -> None:
     assert replica.needs_refresh_at(now + timedelta(hours=25))
 
 
-def test_preview_inheritance_uses_the_serving_testing_copy_of_its_registration() -> None:
-    active = RunningInstance(
-        product="shop",
-        lane="testing",
-        container="shop-testing",
-        build="shop:one",
-        data_set="fresh",
-        settings_revision="current",
-        state=InstanceState.RUNNING,
-        networks=(),
-    )
+def test_preview_inheritance_uses_a_completed_refresh_of_its_registration() -> None:
     facts = BackupFacts(
         product="shop",
         lane="testing",
@@ -219,5 +210,25 @@ def test_preview_inheritance_uses_the_serving_testing_copy_of_its_registration()
     displaced = Snapshot("displaced", "2", now, facts.model_copy(update={"data_set": "old"}))
     earlier_registration = Snapshot("earlier", "3", now, facts.model_copy(update={"registration": 11}))
     production = Snapshot("production", "4", now, facts.model_copy(update={"lane": "production"}))
-    assert for_preview(active, [displaced, earlier_registration, production, checked], 12) == checked
-    assert for_preview(active.model_copy(update={"other_image": "wrong"}), [checked], 12) is None
+    assert for_preview([displaced, earlier_registration, production, checked], 12, {(facts.generation, facts.data_set)}) == checked
+    assert for_preview([checked], 12, set()) is None
+
+
+@pytest.mark.parametrize(
+    ("report", "damaged"),
+    [
+        ({"error_count": 0, "scan_stats": {"errors": 0}}, False),
+        ({"error_count": 1, "errlist": ["pool/another/replica@copy:<0x42>"]}, False),
+        ({"error_count": 1, "errlist": ["pool/guest/replica@parent:<0x42>"]}, True),
+        ({"error_count": 1, "errlist": ["<metadata>:<0x42>"]}, True),
+        ({"error_count": 0, "scan_stats": {"errors": 1}}, True),
+    ],
+)
+def test_native_report_blocks_the_affected_replica_or_one_with_unlocated_errors(report: dict[str, object], damaged: bool) -> None:
+    storage = Storage("pool/guest", Mock(return_value=json.dumps({"pools": {"pool": report}})))
+    snapshot = "pool/guest/replica@child"
+    if damaged:
+        with pytest.raises(ReplicaDamaged, match="ZFS reports data errors"):
+            storage.require_readable_replica(snapshot)
+    else:
+        storage.require_readable_replica(snapshot)

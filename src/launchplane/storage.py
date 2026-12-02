@@ -13,7 +13,7 @@ import requests
 from docker.errors import DockerException, NotFound
 from docker.models.containers import Container
 from docker.types import Mount
-from pydantic import ValidationError
+from pydantic import BaseModel, NonNegativeInt, ValidationError
 
 from launchplane import zfs_clone
 from launchplane.backup import BackupFacts, Snapshot, expired, snapshots_from_zfs
@@ -27,6 +27,33 @@ DATA = PurePosixPath("/srv/launchplane/data")
 STORAGE_PATHS = "launchplane.storage-paths"
 SCRUB_PATH = "launchplane.scrub-path"
 SCRUB_WAIT_SECONDS = 300
+
+
+class ScrubStatus(BaseModel):
+    errors: NonNegativeInt
+
+
+class PoolStatus(BaseModel):
+    error_count: NonNegativeInt
+    scan_stats: ScrubStatus | None = None
+    errlist: list[str] | str = ""
+
+    def damaged_data_sets(self, pool: str) -> frozenset[str] | None:
+        if not self.error_count and (self.scan_stats is None or not self.scan_stats.errors):
+            return frozenset()
+        if not isinstance(self.errlist, list) or not self.errlist:
+            return None
+        damaged: set[str] = set()
+        for error in self.errlist:
+            name, separator, _ = error.partition(":")
+            if not separator or not name.startswith(pool + "/"):
+                return None
+            damaged.add(name.partition("@")[0])
+        return frozenset(damaged)
+
+
+class PoolReport(BaseModel):
+    pools: dict[str, PoolStatus]
 
 
 def helper_paths(root: str, args: tuple[str, ...]) -> dict[str, str]:
@@ -55,7 +82,7 @@ def helper_paths(root: str, args: tuple[str, ...]) -> dict[str, str]:
 
 
 def run_on(client: docker.DockerClient, address: str, root: str, *args: str) -> str:
-    reading = args[:2] in (("zfs", "list"), ("zfs", "get"), ("zfs", "holds"), ("zstream", "token"))
+    reading = args[:2] in (("zfs", "list"), ("zfs", "get"), ("zfs", "holds"), ("zstream", "token"), ("zpool", "status"))
     scrub_directory = args[2] if args[0] == "scrub-files" else None
     command = list(args)
     # The source inventory before maintenance must work in the same runtime that will clone it.
@@ -300,7 +327,7 @@ class Storage:
 
     def replicas(self, product: str, registration: int) -> list[Snapshot]:
         inventory = self.inventory()
-        return [
+        candidates = [
             each
             for each in self.backups_in(product, inventory)
             if each.received
@@ -308,6 +335,23 @@ class Storage:
             and each.facts.registration == registration
             and inventory[each.name.partition("@")[0]].mounted == "no"
         ]
+        if not candidates:
+            return []
+        damage = self.reported_replica_damage()
+        return [] if damage is None else [each for each in candidates if each.name.partition("@")[0] not in damage]
+
+    def reported_replica_damage(self) -> frozenset[str] | None:
+        pool = self.root.partition("/")[0]
+        output = self.run("zpool", "status", "-j", "-v", "--json-int", pool)
+        try:
+            return PoolReport.model_validate_json(output).pools[pool].damaged_data_sets(pool)
+        except (KeyError, ValidationError) as error:
+            raise ContainerHostError("The replica pool did not report whether its data is readable.") from error
+
+    def require_readable_replica(self, snapshot: str) -> None:
+        damage = self.reported_replica_damage()
+        if damage is None or snapshot.partition("@")[0] in damage:
+            raise ReplicaDamaged("ZFS reports data errors affecting the replica.")
 
     def prune_backups(self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset()) -> None:
         owned = [
@@ -321,6 +365,8 @@ class Storage:
             raise ContainerHostRefused("The restore request does not identify a valid generation.")
         if not snapshot.matches(self.read_backup(snapshot.name)):
             raise ReplicaDamaged("The replica's snapshot metadata did not match the verified backup.")
+        if snapshot.received:
+            self.require_readable_replica(snapshot.name)
         name, path = self.name(data_set), str(self.directory(data_set))
         owner = f"{snapshot.facts.product}/{lane}"
         existing = self.inventory().get(name)

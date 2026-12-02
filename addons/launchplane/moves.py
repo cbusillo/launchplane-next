@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from docker.errors import DockerException
 from odoo import http
+from odoo.exceptions import AccessError
 from pydantic import BaseModel
 
 from launchplane.act import Cancelled, Lanes, Scope, Stopped
@@ -25,11 +26,11 @@ from launchplane.worker import carried_out
 from .boundary import container_host
 from .controllers import bearer_get, bearer_post, current, json_response, records_unavailable
 from .executor import executor_running, executor_stop
-from .people import can_operate
+from .people import can_hold_testing, can_operate
 from .reports import Product as ProductRecord
 from .requests import MoveRequest, records, with_history
 from .self_move import BedLanes
-from .store import RequestStore
+from .store import RequestStore, set_testing_hold
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 
@@ -152,6 +153,8 @@ class Moves(http.Controller):
 
     @bearer_post("/lanes/<product>/testing/hold")
     def hold_testing(self, product: str, keep: object = None, **other: object) -> http.Response:
+        if not can_hold_testing(current.env):
+            return error_response("Only staff can set or clear a testing hold.", HTTPStatus.FORBIDDEN)
         if other or not isinstance(keep, bool):
             return error_response("Say whether testing should keep its current data.", HTTPStatus.UNPROCESSABLE_CONTENT)
         if not SLUG.fullmatch(product) or is_control(product, "testing"):
@@ -159,10 +162,10 @@ class Moves(http.Controller):
         product_row = records(current.env, ProductRecord).search([("name", "=", product)], limit=1)
         if not product_row:
             return error_response("No visible product has this name.", HTTPStatus.NOT_FOUND)
-        actor, product_id = current.env.user["id"], product_row["id"]
         try:
-            with execution() as (_host, store, _lanes):
-                since = store.set_hold(product, product_id, actor, keep)
+            since = set_testing_hold(current.env, product_row, keep)
+        except AccessError as error:
+            return error_response(str(error), HTTPStatus.FORBIDDEN)
         except RecordError, Refused, ProductError:
             return error_response("Could not confirm the testing hold.", HTTPStatus.SERVICE_UNAVAILABLE)
         return json_response({"hold_since": since.isoformat() if since else None}, HTTPStatus.OK)

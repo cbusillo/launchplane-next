@@ -165,6 +165,7 @@ def abandoned_full_receives(source: Storage, target: Storage, product: str, regi
 
 
 def completed_replica(target: Storage, name: str, snapshot: Snapshot) -> Snapshot | None:
+    target.require_readable_replica(name)
     copies = target.read_backups(name)
     if not copies:
         values = target.run("zfs", "get", "-Hp", "-o", "value", f"guid,creation,{RESUME_GUID}", name).splitlines()
@@ -244,6 +245,8 @@ def transfer(
         or not base.replica.matches(target.storage.read_backup(base.replica.name))
     ):
         raise ContainerHostRefused("The incremental backup base could not be verified on both hosts.")
+    if base:
+        target.storage.require_readable_replica(base.replica.name)
     send = (
         ["zfs", "send", "-t", resume]
         if resume

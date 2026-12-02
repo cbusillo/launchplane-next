@@ -1,7 +1,7 @@
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, Self, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link
@@ -48,6 +48,40 @@ class LaneRegistration(models.Model):
     hold_since = fields.Datetime(readonly=True)
     settings = fields.Json(readonly=True)
     _unique_lane = models.Constraint("unique(product_id, name)", "This lane already belongs to the product.")
+
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        self._require_internal_write()
+        # noinspection PyTypeChecker
+        return super().create(vals_list)
+
+    def write(self, vals: dict[str, Any]) -> Literal[True]:
+        self._require_internal_write()
+        return super().write(vals)
+
+    def _require_internal_write(self) -> None:
+        if not self.env.su:
+            # noinspection PyProtectedMember
+            raise AccessError(self.env._("Change a testing hold through the testing lane's hold operation."))  # pyright: ignore[reportUnknownMemberType]
+
+    def _set_testing_hold(self, product: int, keep: bool) -> datetime | None:
+        lane = self.search([("product_id", "=", product), ("name", "=", "testing")], limit=1)
+        if not lane:
+            if not keep:
+                return None
+            lane = super().create([{"product_id": product, "name": "testing"}])
+        # noinspection PyUnresolvedReferences
+        return lane._write_testing_hold(keep)
+
+    def _write_testing_hold(self, keep: bool) -> datetime | None:
+        self.ensure_one()
+        since = self.hold_since
+        if keep and not since:
+            since = datetime.now(UTC).replace(tzinfo=None)
+            super().write({"hold_since": since, "hold_by_id": self.env.uid})
+        elif not keep and since:
+            super().write({"hold_since": False, "hold_by_id": False})
+        return since.replace(tzinfo=UTC) if keep and isinstance(since, datetime) else None
 
     @api.depends("name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_purpose(self) -> None:

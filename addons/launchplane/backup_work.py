@@ -58,7 +58,7 @@ class ProductionStorage:
         return TraefikProxy(host, public_origin=urlunsplit(("http", address, "", "", "")))
 
 
-def release_snapshot(lanes: Lanes, source: ContainerHost, request: Request, witness: Witness) -> Snapshot:
+def release_snapshot(lanes: Lanes, source: ContainerHost, store: RequestStore, request: Request, witness: Witness) -> Snapshot:
     product, generation = request.product, request.generation
     lane = "production"
     storage = source.lane_storage()
@@ -80,6 +80,7 @@ def release_snapshot(lanes: Lanes, source: ContainerHost, request: Request, witn
     pair = reading.data_set(serving.data_set) if serving else None
     if serving is None or serving.build is None or pair is None or not source.inspect_data(pair).storage_ready:
         raise RefreshWaiting("Production has no verified paired data set to back up.", "Production operator")
+    store.released_product(serving, request.product_id)
     if not serving.settings_revision:
         raise RefreshWaiting("Production does not report which settings it applied.", "Production operator")
     facts = BackupFacts(
@@ -129,7 +130,9 @@ def keep_reopening() -> Generator[None]:
         raise NeedsOperator("Production could not be confirmed open after its backup. Reopening it is next.") from error
 
 
-def production_lanes(source: ProductionStorage, host: ContainerHost, store: RequestStore, product: str) -> Lanes:
+def production_lanes(
+    source: ProductionStorage, host: ContainerHost, store: RequestStore, product: str, registration: int | None = None
+) -> Lanes:
     proxy = source.proxy(host)
     lane = (product, "production")
     observed = Lanes(host, proxy).read(Scope(lane=lane, storage=False)).lane(*lane)
@@ -138,7 +141,7 @@ def production_lanes(source: ProductionStorage, host: ContainerHost, store: Requ
         [serving] = observed.instances
     if serving is None:
         raise NeedsOperator("The original instance could not be identified for its backup.")
-    description = store.released_product(serving)
+    description = store.released_product(serving, registration)
     return Lanes(host, proxy, lambda _name: description)
 
 
@@ -283,7 +286,7 @@ class BackupTransfers:
         with keep_reopening(), store.turn(request.product, "production") as held, source.open(target) as host:
             if held is None:
                 raise NeedsOperator("Another operation is using production. Reopening it is next.")
-            lanes = production_lanes(source, host, store, request.product)
+            lanes = production_lanes(source, host, store, request.product, request.product_id)
             maintain = replace(witness, hold=lambda: require_turn(witness, held), cancel_asked=lambda: False)
             maintain.hold()
             lanes.fence(request.product, "production", request.generation, witness.attempt - 1, maintain)
@@ -317,9 +320,9 @@ class BackupTransfers:
         with store.turn(request.product, "production") as held, source.open(target) as host:
             if held is None:
                 raise RefreshWaiting("Another operation is using production. A backup is next.", "Lane worker")
-            lanes = production_lanes(source, host, store, request.product)
+            lanes = production_lanes(source, host, store, request.product, registration)
             maintain = replace(witness, hold=lambda: require_turn(witness, held))
-            captured = release_snapshot(lanes, host, request, maintain)
+            captured = release_snapshot(lanes, host, store, request, maintain)
         witness.hold()
         restored = store.restorable_guids(registration)
         with self._lock:

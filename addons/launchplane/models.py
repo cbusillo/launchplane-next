@@ -11,7 +11,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.judge import Work
 
 from . import inventory
-from .backups import Backup, VerifiedBackup, tested_backup, verified_backups
+from .backups import Backup, VerifiedBackup, verified_backups
 from .boundary import container_host
 from .people import visible_products
 from .requests import LaneRegistration, MoveRequest, records
@@ -116,7 +116,6 @@ class Lane(models.Model):
         product_ids = self["product_id"].ids
         receipts = records(self.env, Backup).search([("product_id", "in", product_ids)])
         live = live_backups(receipts)
-        testing = inventory.read_snapshot(self.env).testing
         pending = records(self.env, MoveRequest).search(
             [("product_id", "in", product_ids), ("stands", "in", ["working", "waiting"]), ("accepted_backup_id", "!=", False)]
         )
@@ -147,10 +146,8 @@ class Lane(models.Model):
                 lane.backup_status = "Backup unread"
                 lane.last_backup = False
                 continue
-            active = testing.get(key)
-            ready = active is not None and tested_backup(verified, *active, datetime.now(UTC)) is not None
             age = verified[0].received_at if verified else None
-            lane.backup_status = "Backup overdue" if key in data and (not ready or key in overdue) else False
+            lane.backup_status = "Backup overdue" if key in data and (not verified or key in overdue) else False
             lane.last_backup = human_age(age) if isinstance(age, datetime) else False
 
     def _compute_problems(self) -> None:

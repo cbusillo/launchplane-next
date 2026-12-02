@@ -82,6 +82,31 @@ def rpc(client: requests.Session, model: str, method: str, args: list[Any], **kw
     return result.json()
 
 
+def test_only_staff_can_change_testing_holds_and_the_change_is_theirs(people: dict[str, Any]) -> None:
+    owner = people["first"]
+    staff = people["staff"]
+    url = f"{LAUNCHPLANE_URL}/lanes/{owner['login']}/testing/hold"
+    domain = [["product", "=", owner["login"]], ["lane", "=", "testing"]]
+    registration = [["product_id", "=", owner["product"]], ["name", "=", "testing"]]
+    with signed_in(staff) as operator, signed_in(owner) as client:
+        try:
+            saved = operator.post(url, json={"keep": True}, timeout=15)
+            assert saved.status_code == 200, saved.text
+            assert client.post(url, json={"keep": False}, timeout=15).status_code == 403
+            agent = {"Authorization": f"Bearer {people['agent']['key']}"}
+            assert requests.post(url, json={"keep": False}, headers=agent, timeout=15).status_code == 403
+            [lane] = rpc(client, "launchplane.lane", "search_read", [domain, ["staff_testing"]])["result"]
+            assert lane["staff_testing"] == "Staff testing"
+            [hold] = rpc(operator, "launchplane.lane.registration", "search_read", [registration, ["hold_by_id", "write_uid"]])[
+                "result"
+            ]
+            assert hold["hold_by_id"][0] == hold["write_uid"][0] == staff["user"]
+            assert rpc(operator, "launchplane.lane.registration", "write", [[hold["id"]], {"settings": {}}]).get("error")
+        finally:
+            cleared = operator.post(url, json={"keep": False}, timeout=15)
+            assert cleared.status_code == 200, cleared.text
+
+
 @pytest.mark.parametrize(("viewer", "peer"), [("first", "second"), ("second", "first")])
 def test_client_status_requests_and_rpc_follow_the_product(people: dict[str, Any], viewer: str, peer: str) -> None:
     own, other = people[viewer], people[peer]

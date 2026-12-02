@@ -75,6 +75,12 @@ def lock_lane(env: api.Environment, product: str, lane: str) -> None:
     env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
 
 
+def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -> datetime | None:
+    lock_lane(env, str(product["name"]), "testing")
+    # noinspection PyProtectedMember
+    return records(env, LaneRegistration)._set_testing_hold(product["id"], keep)  # pyright: ignore[reportPrivateUsage]
+
+
 def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher, int] | Stop:
     if is_control(asked.product, asked.lane):
         if (
@@ -135,18 +141,39 @@ class RequestStore:
         with self.transaction() as env:
             return self.registration(env, name)["id"]
 
-    def released_product(self, instance: RunningInstance) -> Product:
+    def released_product(self, instance: RunningInstance, registration: int | None = None) -> Product:
         with self.transaction() as env:
-            product = self.registration(env, instance.product)
+            product = self.registration(env, instance.product, registration)
+            if not isinstance(instance.generation, str):
+                raise NeedsOperator("The original instance does not identify a registered release.")
             row = records(env, MoveRequest).search(
-                [("product_id", "=", product.id), ("lane", "=", instance.lane), ("generation", "=", instance.generation)],
+                [
+                    ("product_id", "=", product.id),
+                    ("lane", "=", instance.lane),
+                    ("generation", "=", instance.generation),
+                    ("work", "=", Work.MOVE),
+                ],
                 limit=1,
             )
+            if not row:
+                raise NeedsOperator("The running production release does not belong to this registration. Its data was left alone.")
             saved = row["accepted_description"]
             description = product_description(saved) if saved else self.description(product)
             if instance.settings_revision != description.settings_revision:
                 raise NeedsOperator("The original instance's released description could not be verified.")
             return description
+
+    def refreshed_copies(self, product: int) -> set[tuple[str, str]]:
+        with self.transaction() as env:
+            rows = records(env, MoveRequest).search(
+                [
+                    ("product_id", "=", product),
+                    ("lane", "=", "testing"),
+                    ("work", "=", Work.REFRESH),
+                    ("stands", "=", Stands.DONE),
+                ]
+            )
+            return {(str(row.generation), str(row["answer"].get("data_set"))) for row in rows if row["answer"]}
 
     def accepted_values(
         self,
@@ -547,21 +574,6 @@ class RequestStore:
             or last.outcome is None
             or not (last.outcome.made or last.outcome.already or last.outcome.read_back_at)
         )
-
-    def set_hold(self, name: str, product: int, actor: int, keep: bool) -> datetime | None:
-        with self.transaction() as env:
-            self.registration(env, name, product)
-            lock_lane(env, name, "testing")
-            lanes = records(env, LaneRegistration)
-            lane = lanes.search([("product_id", "=", product), ("name", "=", "testing")], limit=1)
-            if not lane:
-                lane = lanes.create({"product_id": product, "name": "testing"})
-            since = lane.hold_since or datetime.now(UTC).replace(tzinfo=None)
-            if keep and not lane.hold_since:
-                lane.write({"hold_since": since, "hold_by_id": actor})
-            elif not keep and lane.hold_since:
-                lane.write({"hold_since": False, "hold_by_id": False})
-            return since.replace(tzinfo=UTC) if keep else None
 
     def set_settings(self, name: str, lane_name: str, changes: dict[str, JsonValue]) -> dict[str, object]:
         self.gate.refuse(changes)

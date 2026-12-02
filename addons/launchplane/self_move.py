@@ -280,7 +280,7 @@ class BedLanes(Lanes):
             else:
                 serving = lane.active
             if serving is not None:
-                original = self.store.released_product(serving)
+                original = self.store.released_product(serving, proof.registration)
             elif verdict is not Verdict.COMMITTED and (route.in_maintenance or not witness.cancel_asked()):
                 raise NeedsOperator("The original instance could not be identified for recovery.")
             if (
@@ -383,13 +383,9 @@ class BedLanes(Lanes):
             return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
     def testing_source(self, product: str) -> Snapshot | None:
-        testing = self.read(Scope(lane=(product, "testing"))).lane(product, "testing")
-        active = testing.active
-        if active is None or active.data_set is None:
-            return None
         storage = self.scratch.lane_storage()
         registration = self.store.product_registration(product)
-        return for_preview(active, storage.backups(product), registration)
+        return for_preview(storage.backups(product), registration, self.store.refreshed_copies(registration))
 
     @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:

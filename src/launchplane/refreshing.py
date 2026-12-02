@@ -1,26 +1,23 @@
+from collections.abc import Set
 from dataclasses import replace
 
 from launchplane import plan, steps
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.instance import DataSet, DataSetUse, InstanceState, RunningInstance, Verdict
+from launchplane.instance import DataSet, DataSetUse, InstanceState, Verdict
 from launchplane.odoo import Odoo
 from launchplane.steps import Action, Stop, Update
 
 type Decision = plan.Step[steps.MoveResult] | plan.StepBack | steps.CannotPutBack
 
 
-def for_preview(active: RunningInstance, backups: list[Snapshot], registration: int) -> Snapshot | None:
-    if active.state != InstanceState.RUNNING or active.other_image is not None:
-        return None
+def for_preview(backups: list[Snapshot], registration: int, refreshed: Set[tuple[str, str]]) -> Snapshot | None:
     return next(
         (
             copy
             for copy in backups
-            if copy.facts.product == active.product
-            and copy.facts.lane == "testing"
+            if copy.facts.lane == "testing"
             and copy.facts.registration == registration
-            and (copy.facts.data_set, copy.facts.build, copy.facts.settings_revision)
-            == (active.data_set, active.build, active.settings_revision)
+            and (copy.facts.generation, copy.facts.data_set) in refreshed
         ),
         None,
     )
