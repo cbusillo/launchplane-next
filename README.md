@@ -115,7 +115,11 @@ To record a reply from Claude Code, run the capture tool with the scoped `launch
 uv run python -m launchplane.turn_capture <launchplane-url> <transcript.jsonl> <entry-id>
 ```
 
-The tool returns the turn number. For an agent proposal, the Director chooses **Review source and confirm**, selects that turn and checks the quote and the agent's message it answered. For mixed text, enter the start and end in Unicode characters, counting from zero and leaving the end character outside the quote. The preview shows the exact selection. Only the Director sees turns. Clients see decided records for their products.
+The tool returns the turn number. For an agent proposal, the Director chooses **Review source and confirm**, selects the turn and checks the agent's message it answered. Enter the quote's start and end in Unicode characters, counting from zero and leaving the end character outside the quote. The preview shows the exact selection. Only the Director sees turns. Clients see decided records for their products.
+
+### Known limits
+
+Transcript capture stores the full agent message that the turn answered. A credential in that message would be retained in the turn and shown to the Director.
 
 ## Words
 

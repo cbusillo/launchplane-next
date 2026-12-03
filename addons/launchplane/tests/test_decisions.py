@@ -5,8 +5,8 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from odoo import fields, models
-from odoo.exceptions import AccessError, UserError
-from odoo.tests import TransactionCase
+from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.tests import Form, TransactionCase
 from psycopg2 import errorcodes, errors
 from werkzeug.datastructures import Headers
 
@@ -36,9 +36,9 @@ class TestDecisions(TransactionCase):
         # noinspection PyUnresolvedReferences
         return patch.object(decisions, "http", SimpleNamespace(request=request))
 
-    def _turn(self, text: str) -> decisions.Turn:
+    def _capture(self, text: str, **source: object) -> tuple[decisions.Turn, bool]:
         # noinspection PyProtectedMember
-        turn, _ = (
+        return (
             records(self.env, decisions.Turn)
             .sudo()
             ._capture(  # pyright: ignore[reportPrivateUsage]
@@ -54,9 +54,19 @@ class TestDecisions(TransactionCase):
                     "answered_entry": "prompt-entry",
                     "answered_text": "Which name should we use?",
                 }
+                | source
             )
         )
-        return turn
+
+    def test_another_answered_message_conflicts_with_the_immutable_receipt(self) -> None:
+        text = "Same reply with exact whitespace. "
+        turn, replayed = self._capture(text)
+        self.assertFalse(replayed)
+        self.assertEqual(self._capture(text, path="/fixture/alias.jsonl", line=5), (turn, True))
+        for source in ({"answered_entry": "another-message"}, {"answered_text": "Different context for the same ID"}):
+            with self.subTest(source=source), TestCase.assertRaises(self, decisions.ChangedTurn):
+                self._capture(text, **source)
+        self.assertEqual(self._capture(text), (turn, True))
 
     def test_agent_cannot_forge_state_or_edit_another_agents_proposal(self) -> None:
         values = {"question_id": self.question.id, "reading": "Use the release name"}
@@ -104,7 +114,7 @@ class TestDecisions(TransactionCase):
     def test_confirm_keeps_the_exact_selected_code_points_and_private_context(self) -> None:
         prefix = "🚀 Other text: "
         exact = '  excat "word"\nwith an accent é  '
-        turn = self._turn(prefix + exact + " another voice")
+        turn, _ = self._capture(prefix + exact + " another voice")
         proposal = self.decisions.create(
             {"question_id": self.question.id, "reading": "First name", "alternatives": "Second name", "ambiguous": True}
         )
@@ -119,7 +129,17 @@ class TestDecisions(TransactionCase):
         with self._session(self.director.ids[0]):
             with TestCase.assertRaises(self, UserError):
                 confirmed.action_confirm(turn.ids[0], start, end, reviewed)
-            confirmed.action_confirm(turn.ids[0], start, end, confirmed["proposal_version"])
+            opened = confirmed.action_open_confirm()
+            wizard = records(self.env, decisions.Answer).with_user(self.director).browse(opened["res_id"])
+            review = Form(wizard, view="launchplane.view_answer_form")
+            review.turn_id = turn.with_user(self.director)
+            review.save()
+            self.assertFalse(wizard["preview"])
+            with TestCase.assertRaises(self, ValidationError):
+                wizard.action_save()
+            self.assertEqual(confirmed["status"], "needs_confirming")
+            wizard.write({"span_start": start, "span_end": end})
+            wizard.action_save()
         self.assertEqual(confirmed["quote"], exact)
         self.assertEqual(confirmed["confirmed_by"], self.director)
         self.assertEqual(confirmed["status"], "decided")
@@ -181,7 +201,7 @@ class TestDecisions(TransactionCase):
             self.assertTrue({"turn_id", "span_start", "span_end", "quote"}.isdisjoint(visible.fields_get()))
 
     def test_turn_cannot_be_changed_or_deleted_by_sql(self) -> None:
-        turn = self._turn("Original source")
+        turn, _ = self._capture("Original source")
         immutable = errors.lookup(errorcodes.RAISE_EXCEPTION)
         with TestCase.assertRaises(self, immutable), self.env.cr.savepoint():
             self.env.cr.execute("UPDATE launchplane_turn SET text = %s WHERE id = %s", ("Different source", turn.id))  # pyright: ignore[reportUnknownMemberType]

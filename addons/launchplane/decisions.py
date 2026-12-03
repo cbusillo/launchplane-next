@@ -103,9 +103,9 @@ class Turn(models.Model):
         identity = fields.Domain([("harness", "=", data.harness), ("session", "=", data.session), ("entry", "=", data.entry)])
         digest = _hash(data.text)
         if turn := self.search(identity, limit=1):
-            if turn.text_sha256 != digest:
+            if (turn.text_sha256, turn.answered_entry, turn.answered_text) != (digest, data.answered_entry, data.answered_text):
                 # noinspection PyProtectedMember
-                raise ChangedTurn(self.env._("The captured source entry now has different text."))  # pyright: ignore[reportUnknownMemberType]
+                raise ChangedTurn(self.env._("The captured reply or the message it answered has changed."))  # pyright: ignore[reportUnknownMemberType]
             return turn, True
         turn = self.create(data.model_dump() | {"text_sha256": digest})
         turn.flush_recordset(["text"])
@@ -334,10 +334,10 @@ class Answer(models.TransientModel):
     preview = fields.Text(compute="_compute_preview", groups=DIRECTOR)
 
     @api.onchange("turn_id")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
-    def _pick_full_turn(self) -> None:
+    def _clear_span(self) -> None:
         for row in self:
             row.span_start = 0
-            row.span_end = len(row.source or "")
+            row.span_end = 0
 
     @api.depends("source", "span_start", "span_end")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_preview(self) -> None:
@@ -376,7 +376,7 @@ class CaptureController(http.Controller):
             # noinspection PyProtectedMember
             turn, replayed = turns._capture(values)  # pyright: ignore[reportPrivateUsage]
         except ChangedTurn:
-            return json_response({"error": "The source entry has changed."}, HTTPStatus.CONFLICT)
+            return json_response({"error": "The captured reply or the message it answered has changed."}, HTTPStatus.CONFLICT)
         except ValueError:
             return json_response({"error": "The transcript entry or its source details are invalid."}, HTTPStatus.BAD_REQUEST)
         return json_response({"id": turn.id, "text_sha256": turn.text_sha256, "replayed": replayed})
