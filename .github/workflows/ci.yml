@@ -32,3 +32,33 @@ jobs:
       - run: uv run pyright
       - run: uv run pytest
       - run: uv run python -m tests.watch --local-http
+
+  publish-production:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Publish the production image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          LAUNCHPLANE_BUILD_TARGET: production
+        run: |
+          repository="ghcr.io/$GITHUB_REPOSITORY"
+          export LAUNCHPLANE_ODOO_IMAGE="$repository:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker compose -f deploy/odoo/compose.yaml build --build-arg "LAUNCHPLANE_REVISION=$GITHUB_SHA" odoo
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
+          docker push "$LAUNCHPLANE_ODOO_IMAGE"
+          digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$LAUNCHPLANE_ODOO_IMAGE" |
+            awk -F@ -v repository="$repository" '$1 == repository { print $2 }')
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n --arg commit "$GITHUB_SHA" --arg repo "$repository" --arg digest "$digest" \
+            '{source_commit: $commit, image: {repository: $repo, digest: $digest}}' > artifact-manifest.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: artifact-manifest-${{ github.run_attempt }}
+          path: artifact-manifest.json

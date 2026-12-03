@@ -46,6 +46,18 @@ Use the real values from the seat. In Authentik, use the application's own issue
 
 Repeat the same command from the same checkout to finish an interrupted install. It reuses the database and filestore and checks the sign-in configuration again.
 
+## Release production Launchplane
+
+From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. Put the repository-scoped Actions reader's `app-id`, `installation-id` and `private-key.pem` in `/etc/launchplane/production-publisher/` with root-only access. That reader verifies the publishing run. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish so the guest can pull by digest anonymously.
+
+The timer checks the current main tip. On a verified new build it pulls the image and archives the host files from the same commit. The release makes a verified local PostgreSQL and filestore backup, updates Odoo and the sign-in setup, and checks the web privately before opening. A failure while writes are closed reopens the previous release. Recovery after opening finishes the selected release on its current data.
+
+Read the production release result and its backup path in `journalctl -u launchplane-production-release`. The guest keeps the three most recent completed release archives. Off-host protection for the control guest comes from its nightly Proxmox backup.
+
+For emergency recovery, stop `launchplane-production-release.timer` and let any active release finish or use its pending upgrade recovery. The recorded production revision is in the installed `deploy/odoo/.env`. The first-install command can be rerun from that revision. The existing Compose stack and `upgrade-offline` remain available on the guest. Restoring earlier Live data requires the Director's decision.
+
+If the signed-out write check closes the door, repair the door with the timer stopped. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
+
 ## Odoo on bed 1
 
 Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.

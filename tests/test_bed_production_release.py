@@ -1,0 +1,123 @@
+import json
+import os
+import shlex
+from collections.abc import Iterator
+
+import pytest
+import requests
+
+from tests.bed import odoo_shell, on_control, wait_for
+
+URL = os.getenv("LAUNCHPLANE_RELEASE_WATCH", "")
+pytestmark = pytest.mark.skipif(not URL, reason="needs a production install with an isolated publisher and registry")
+UNIT = "launchplane-production-release.service"
+DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
+FIXTURE = "/opt/step43"
+
+
+def answer(change: str) -> dict[str, int | str]:
+    return json.loads(on_control(f"cat {FIXTURE}/{change}.json"))
+
+
+def publish(change: str, *, event: str = "push", stale: bool = False) -> None:
+    candidate = answer(change)
+    revision = str(candidate["revision"])
+    candidate["event"] = event
+    if stale:
+        candidate["revision"] = serving()[0]
+        candidate["attempt"] = 2
+    response = shlex.quote(json.dumps(candidate))
+    on_control(
+        f"printf '%s' {response} > {FIXTURE}/answer.new && mv {FIXTURE}/answer.new {FIXTURE}/current.json && "
+        f"git -C {FIXTURE}/source.git update-ref refs/heads/main {revision}"
+    )
+
+
+def serving() -> list[str]:
+    return on_control(
+        f"cd {DEPLOY} && for role in odoo worker; do "
+        'name=$(docker compose ps -q "$role"); test -n "$name" || continue; '
+        """docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$name"; done"""
+    ).splitlines()
+
+
+def release_result(change: str) -> str:
+    revision = answer(change)["revision"]
+    return on_control(
+        f"cd {DEPLOY} && test ! -f offline-backups/pending && test ! -f offline-backups/activating && "
+        f"grep -hF {revision} offline-backups/upgrade-*/production-result 2>/dev/null || true"
+    ).strip()
+
+
+@pytest.fixture
+def door() -> Iterator[requests.Session]:
+    with requests.Session() as session:
+        session.verify = os.environ["LAUNCHPLANE_RELEASE_WATCH_CA"]
+        yield session
+
+
+def check_door(session: requests.Session, change: str) -> None:
+    front = session.get(URL, allow_redirects=False, timeout=10)
+    assert front.status_code == 303 and front.headers["Location"] == "/authentik/login"
+    assert front.headers["X-Release-Proof"] == change
+    write = session.post(URL + "/web/dataset/call_kw", json={}, timeout=10)
+    assert write.status_code in (401, 403)
+
+
+def test_tip_release_keeps_data_and_recovers_after_every_interruption(door: requests.Session) -> None:
+    original = serving()
+    assert len(original) == 2 and original[0] == original[1]
+    odoo_shell(
+        """
+if not env['ir.attachment'].search_count([('name', '=', 'step43-paired.bin')]):
+    env['ir.attachment'].create({'name': 'step43-paired.bin', 'raw': b'paired control data', 'mimetype': 'application/octet-stream'})
+env['ir.config_parameter'].set_str('step43.release-proof', 'original')
+env.cr.commit()
+"""
+    )
+    for refusal in ("pull_request", "stale"):
+        check = f"journalctl -u {UNIT} --grep='is not a push build of the current main tip' -o cat | wc -l"
+        previous_refusals = int(on_control(check))
+        publish("good", event="pull_request" if refusal == "pull_request" else "push", stale=refusal == "stale")
+
+        def refused(command: str = check, before: int = previous_refusals) -> bool:
+            return int(on_control(command)) > before
+
+        wait_for(refused, 45)
+        assert serving() == original
+        assert not release_result("good")
+
+    expected = original
+    previous_door = ""
+    failures = ("failed-check", "failed-reader")
+    uninterrupted = ("good", *failures, "final")
+    for change in ("good", *failures, "pulled", "pending", "backup", "migration", "private", "activating", "reopened", "final"):
+        if change not in uninterrupted:
+            on_control(f"rm -f {FIXTURE}/cut-hit && printf '%s' {change} > {FIXTURE}/cut")
+        publish(change)
+        wait_for(lambda selected=change: bool(release_result(selected)), 220)
+        result = release_result(change)
+        if change in (*failures, "pending", "backup", "migration", "private"):
+            assert "production rolled-back" in result
+        else:
+            assert "production released" in result
+            expected = [str(answer(change)["revision"])] * 2
+            previous_door = change
+        assert serving() == expected
+        check_door(door, previous_door)
+        current = on_control(f"cat {FIXTURE}/cut-hit 2>/dev/null || true").strip()
+        if change not in uninterrupted:
+            assert current == change
+        if change in ("migration", "reopened"):
+            value = odoo_shell("print(env['ir.config_parameter'].get_str('step43.release-proof'))").strip()
+            assert value == ("written-after-opening" if change == "reopened" else "original")
+        assert "restore" not in on_control(f"test -e {DEPLOY}/offline-backups/pending && echo restore || true")
+
+
+def test_final_release_keeps_the_attachment_and_recent_backups() -> None:
+    attachment = odoo_shell("print(env['ir.attachment'].search([('name','=','step43-paired.bin')], limit=1).raw.content.decode())")
+    assert attachment.strip() == "paired control data"
+    archive_count = on_control(f"find {DEPLOY}/offline-backups -name control.zip").splitlines()
+    assert len(archive_count) == 3
+    assert not on_control(f"find {DEPLOY}/offline-backups -name control.zip.partial").strip()
+    assert release_result("good")

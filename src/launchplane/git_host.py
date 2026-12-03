@@ -1,5 +1,6 @@
 import io
 import os
+import sys
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -43,11 +44,13 @@ def reader(repository: str) -> GitHub[AppInstallationAuthStrategy]:
 
 
 # A run can pass and publish nothing. One that published has a manifest for its attempt, which names the image by digest.
-def verify_run(client: GitHub[Any], source: Publisher, run: int) -> str:
+def verify_run(client: GitHub[Any], source: Publisher, run: int, *, main: str | None = None) -> str:
     repository, workflow, image = source.repository, source.workflow, source.image
     actions, (owner, name) = client.rest.actions, repository.split("/")
     try:
         found = actions.get_workflow_run(owner, name, run).parsed_data
+        if main is not None and (found.event, found.head_branch, found.head_sha) != ("push", "main", main):
+            raise NotABuild(f"Run {run} is not a push build of the current main tip.")
         attempt = f"artifact-manifest-{found.run_attempt}"
         artifacts = actions.list_workflow_run_artifacts(owner, name, run, name=attempt).parsed_data.artifacts
         manifests = [each for each in artifacts if each.name == attempt]
@@ -80,3 +83,30 @@ def verify_run(client: GitHub[Any], source: Publisher, run: int) -> str:
 def published_build(source: Publisher, run: int) -> str:
     with reader(source.repository) as client:
         return verify_run(client, source, run)
+
+
+def main_build(source: Publisher, commit: str) -> tuple[int, str] | None:
+    owner, name = source.repository.split("/")
+    with reader(source.repository) as client:
+        runs = client.rest.actions.list_workflow_runs(
+            owner, name, source.workflow.rsplit("/", 1)[-1], branch="main", event="push", head_sha=commit, per_page=1
+        ).parsed_data.workflow_runs
+        if not runs or runs[0].conclusion != "success":
+            return None
+        run = runs[0].id
+        return run, verify_run(client, source, run, main=commit)
+
+
+def print_production_build() -> None:
+    repository, image, commit = sys.argv[1:]
+    try:
+        build = main_build(Publisher(repository, ".github/workflows/ci.yml", image), commit)
+    except (GitHubException, GitHostError, InvalidKeyError) as error:
+        raise SystemExit(f"Could not verify the production build of {commit}: {error}") from None
+    if build is not None:
+        run, image = build
+        sys.stdout.write(f"{run} {image}\n")
+
+
+if __name__ == "__main__":
+    print_production_build()
