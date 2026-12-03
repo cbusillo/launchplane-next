@@ -4,6 +4,7 @@ services:
       - "127.0.0.1:8702:8072"
     environment:
       ODOO_HTTP_LOGGER: "odoo.http.server:CRITICAL"
+      PLATFORM_INSTANCE: prod
   worker:
     healthcheck:
       test: ["CMD-SHELL", "test -r /volumes/data/launchplane-worker.lock && ! flock -n -x /volumes/data/launchplane-worker.lock -c true"]

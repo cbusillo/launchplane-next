@@ -1,0 +1,114 @@
+<templates xml:space="preserve">
+    <t t-name="launchplane.HomeCell">
+        <div class="lp_home_cell">
+            <span class="lp_home_mobile_label" t-out="column"/>
+            <div t-if="cell.label" class="lp_home_status" t-att-data-tone="cell.tone">
+                <span class="lp_home_dot" aria-hidden="true"/>
+                <span t-out="cell.label"/>
+            </div>
+            <div t-else="" class="lp_home_muted" t-out="empty"/>
+            <div class="lp_home_muted" t-if="cell.name and column === 'Preview'" t-out="cell.name"/>
+            <div class="lp_home_muted" t-if="cell.serving and column === 'Production'">
+                Serving <t t-out="cell.serving"/>
+            </div>
+            <div class="lp_home_muted" t-if="cell.reason" t-out="cell.reason"/>
+        </div>
+    </t>
+
+    <t t-name="launchplane.Home">
+        <main class="lp_home">
+            <div class="lp_home_page">
+                <header class="lp_home_heading">
+                    <h1>Launchplane</h1>
+                    <button type="button" class="btn btn-secondary" t-on-click="() => this.refresh()" t-att-disabled="this.state.loading">Refresh</button>
+                </header>
+                <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking status…</p>
+                <p t-elif="this.state.failed" role="status" class="lp_home_muted">Dashboard unavailable</p>
+                <t t-else="">
+                    <section class="lp_home_tiles" aria-label="Overview">
+                        <article t-foreach="this.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
+                            <h2 t-out="tile.title"/>
+                            <div t-att-data-tone="tile.tone" t-att-class="{lp_home_muted: !tile.tone}">
+                                <span t-if="tile.tone" class="lp_home_dot" aria-hidden="true"/>
+                                <span t-out="tile.value"/>
+                            </div>
+                        </article>
+                    </section>
+                    <p t-if="!this.state.rows.length" class="lp_home_muted">No products registered</p>
+                    <section t-else="" class="lp_home_products" aria-label="Products">
+                        <div class="lp_home_grid lp_home_columns" aria-hidden="true">
+                            <span>Product</span><span>Preview</span><span>Testing</span><span>Production</span><span>Needs you</span>
+                        </div>
+                        <t t-foreach="this.groups" t-as="group" t-key="group.name">
+                            <h2 t-if="group.name and group.rows.length" class="lp_home_calm" t-out="group.name"/>
+                            <article t-foreach="group.rows" t-as="row" t-key="row.id" class="lp_home_product"
+                                     t-att-data-product="row.name" t-att-data-state="row.state.label">
+                                <div class="lp_home_grid" t-att-class="{lp_home_compact: group.name and !this.state.open[row.id]}">
+                                    <div class="lp_home_identity">
+                                        <button type="button" t-att-aria-expanded="!!this.state.open[row.id]"
+                                                t-att-aria-controls="'lp_home_detail_' + row.id"
+                                                t-on-click="() => this.state.open[row.id] = !this.state.open[row.id]">
+                                            <span aria-hidden="true" t-out="this.state.open[row.id] ? '⌄' : '›'"/>
+                                            <strong t-out="row.name"/>
+                                        </button>
+                                        <div class="lp_home_muted">
+                                            <span t-out="row.kind || 'Kind unrecorded'"/>
+                                            <t t-if="row.client"> · <span t-out="row.client"/></t>
+                                        </div>
+                                        <div class="lp_home_muted lp_home_uptime">Uptime unavailable</div>
+                                    </div>
+                                    <t t-call="launchplane.HomeCell"
+                                       t-call-context="{cell: row.preview, column: 'Preview', empty: row.previews.length ? 'No check yet' : 'No previews'}"/>
+                                    <t t-call="launchplane.HomeCell"
+                                       t-call-context="{cell: row.testing, column: 'Testing', empty: 'No testing lane recorded'}"/>
+                                    <t t-call="launchplane.HomeCell"
+                                       t-call-context="{cell: row.production, column: 'Production', empty: 'No production check yet'}"/>
+                                    <div class="lp_home_cell lp_home_muted">
+                                        <span class="lp_home_mobile_label">Needs you</span>Count unavailable
+                                    </div>
+                                </div>
+                                <div t-att-id="'lp_home_detail_' + row.id" t-att-hidden="!this.state.open[row.id]" class="lp_home_detail">
+                                    <section>
+                                        <h3>Lanes</h3>
+                                        <t t-set="lanes" t-value="[...row.previews, row.testing, row.production].filter((lane) => lane.observed or lane.label or lane.pr)"/>
+                                        <ul t-if="lanes.length">
+                                            <li t-foreach="lanes" t-as="lane" t-key="lane.name">
+                                                <a t-if="lane.pr" t-att-href="lane.pr" t-out="lane.name"/>
+                                                <span t-else="" t-out="lane.name"/>
+                                                <t t-if="lane.label"> · <span t-out="lane.label"/></t>
+                                                <t t-if="lane.age"> · <span t-out="lane.age"/></t>
+                                                <t t-if="lane.url"> · <a t-att-href="lane.url">Open site</a></t>
+                                                <div t-if="lane.detail" class="lp_home_muted" t-out="lane.detail"/>
+                                            </li>
+                                        </ul>
+                                        <p t-else="" class="lp_home_muted">No lanes recorded</p>
+                                        <button t-if="lanes.some((lane) => lane.observed)" type="button" class="btn btn-link p-0"
+                                                t-on-click="() => this.showRecords('launchplane.lane', row.id)">Lanes list</button>
+                                    </section>
+                                    <section>
+                                        <h3>Production history</h3>
+                                        <p t-if="row.last">
+                                            <button type="button" class="btn btn-link p-0" t-on-click="() => this.showRecords('launchplane.request', row.id, row.last.id)" t-out="row.last.name"/>
+                                            · <t t-out="row.last.result"/> <t t-if="row.last.age"> · <t t-out="row.last.age"/></t>
+                                        </p>
+                                        <p t-else="" class="lp_home_muted">No production history</p>
+                                        <button type="button" class="btn btn-link p-0" t-on-click="() => this.showRecords('launchplane.request', row.id)">Production requests</button>
+                                    </section>
+                                    <section>
+                                        <h3>Health</h3>
+                                        <dl>
+                                            <dt>Production uptime · 7 days</dt><dd>Unavailable</dd>
+                                            <dt>Last verified backup</dt><dd t-out="row.backup || 'No verified backup recorded'"/>
+                                            <dt>Last production check</dt>
+                                            <dd t-out="row.production.age || (row.production.label ? 'Check unavailable' : 'No check yet')"/>
+                                        </dl>
+                                    </section>
+                                </div>
+                            </article>
+                        </t>
+                    </section>
+                </t>
+            </div>
+        </main>
+    </t>
+</templates>

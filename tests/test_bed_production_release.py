@@ -58,7 +58,7 @@ def door() -> Iterator[requests.Session]:
 
 def check_door(session: requests.Session, change: str) -> None:
     front = session.get(URL, allow_redirects=False, timeout=10)
-    destination = "/authentik/login?redirect=/odoo/launchplane-products" if change else "/authentik/login"
+    destination = "/authentik/login?redirect=/odoo/launchplane-home" if change else "/authentik/login"
     assert front.status_code == 303 and front.headers["Location"] == destination
     if change:
         assert front.headers["X-Release-Proof"] == change

@@ -18,6 +18,8 @@ from pathlib import Path
 
 from odoo import SUPERUSER_ID, Command
 
+from launchplane.control_release import PRODUCT
+
 settings = json.loads(Path("/run/sign-in.json").read_text())
 authentik = settings["authentik"]
 production = os.environ["PRODUCTION_SIGN_IN"] == "1"
@@ -53,7 +55,7 @@ if production:
         raise SystemExit("Production sign-in needs a named, active administrator.")
     administrator.write({
         "group_ids": [Command.link(env.ref("base.group_system").id)],
-        "action_id": env.ref("launchplane.action_products").id,
+        "action_id": env.ref("launchplane.action_home").id,
     })
     if factory.active:
         factory.write({"password": "", "active": False})
@@ -63,11 +65,17 @@ if production:
     parameters.set_int("launchplane.production_admin", administrator.id)
 
     products = env["launchplane.product"]
-    product = products.search([("name", "=", "launchplane")])
+    product = products.search([("name", "=", PRODUCT)])
+    label = "Launchplane"
     if not product:
-        products.create({"name": "launchplane", "client_id": administrator.partner_id.id, "responsible_id": administrator.id})
+        products.create({
+            "name": PRODUCT, "label": label,
+            "client_id": administrator.partner_id.id, "responsible_id": administrator.id,
+        })
     elif product.client_id != administrator.partner_id:
         raise SystemExit("The Launchplane product has a different Client.")
+    elif product.label != label:
+        product.label = label
 env.cr.commit()
 PY
 }

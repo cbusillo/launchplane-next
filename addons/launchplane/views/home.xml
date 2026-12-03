@@ -1,0 +1,8 @@
+<odoo>
+    <record id="action_home" model="ir.actions.client">
+        <field name="name">Home</field>
+        <field name="tag">launchplane.home</field>
+        <field name="path">launchplane-home</field>
+    </record>
+    <menuitem id="menu_home" parent="menu_launchplane" action="action_home" groups="base.group_system" sequence="1"/>
+</odoo>
