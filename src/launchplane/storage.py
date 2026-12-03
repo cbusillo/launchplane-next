@@ -1,4 +1,3 @@
-import os
 import re
 from collections.abc import Callable, Generator, Set
 from contextlib import contextmanager, suppress
@@ -17,12 +16,13 @@ from pydantic import BaseModel, NonNegativeInt, ValidationError
 
 from launchplane import zfs_clone
 from launchplane.backup import BackupFacts, Snapshot, expired, snapshots_from_zfs
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting, command_by_name
 from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
 from launchplane.zfs_clone import BACKUP, BIRTH, KEPT, OWNER, RESTORED, RESUME_GUID, RETIRED, TESTING_DATA, Filesystem, Inventory
 
 HELPER_IMAGE = "launchplane-storage:2"
+STORAGE_READER = "launchplane-storage-reader"
 DATA = PurePosixPath("/srv/launchplane/data")
 STORAGE_PATHS = "launchplane.storage-paths"
 SCRUB_PATH = "launchplane.scrub-path"
@@ -156,18 +156,21 @@ def storage_helper(
             helper.remove(force=True)
 
 
+def read_storage_on(client: docker.DockerClient, address: str, *args: str) -> str:
+    if args[:2] not in (("zfs", "list"), ("zfs", "get"), ("zpool", "status")):
+        raise ContainerHostRefused("The inventory connection can only read the delegated storage.")
+    command = ["python3", "/launchplane-zfs.py", *args] if args[:2] == ("zfs", "list") else list(args)
+    with attempting("Reading the delegated storage", address):
+        result = command_by_name(client, STORAGE_READER, command)
+    if not result.succeeded:
+        raise ContainerHostError(f"The delegated storage could not be read: {result.output}")
+    return result.output
+
+
 @dataclass(frozen=True)
 class Storage:
     root: str
     run: Callable[..., str]
-
-    @classmethod
-    def configured(cls, client: docker.DockerClient, address: str) -> Storage | None:
-        root = os.environ.get("LAUNCHPLANE_STORAGE_DATASET")
-        if not root:
-            return None
-
-        return cls.on(client, address, root)
 
     @classmethod
     def on(cls, client: docker.DockerClient, address: str, root: str) -> Storage:

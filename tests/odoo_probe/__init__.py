@@ -1,13 +1,13 @@
 import os
 import sys
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial, wraps
 from importlib import import_module
+from socket import socket
 from typing import Any
 
-from aiodocker.stream import Stream
 from githubkit import GitHub
 
 from launchplane import git_host, replication, worker
@@ -16,6 +16,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.host_logins import HostLogins
 from launchplane.instance import BACK_SOON
 from launchplane.record import Asked
+from launchplane.replication import Frames
 from launchplane.steps import Action, EditRoute
 
 from .holds import HOLDS, Holds, consume, pause, replace
@@ -171,20 +172,21 @@ def hold_backup_send(send: Callable[..., Snapshot]) -> Callable[..., Snapshot]:
 
 
 def hold_backup_stream(
-    copy: Callable[[Stream, Stream], Awaitable[tuple[int, str]]],
-) -> Callable[[Stream, Stream], Awaitable[tuple[int, str]]]:
+    copy: Callable[[Frames, socket], tuple[int, str]],
+) -> Callable[[Frames, socket], tuple[int, str]]:
     @wraps(copy)
-    async def held(source: Stream, target: Stream) -> tuple[int, str]:
+    def held(source: Frames, target: socket) -> tuple[int, str]:
         product = backup_product.get()
         if product:
             lifecycle.pause(f"backup-send-{product}", product)
-        return await copy(source, target)
+        return copy(source, target)
 
     return held
 
 
 def install() -> None:
-    if "lane_worker" in sys.argv and (HOLDS / "crash-worker").exists():
+    running_worker = "lane_worker" in sys.argv and "--host-operations" not in sys.argv
+    if running_worker and (HOLDS / "crash-worker").exists():
         raise SystemExit(71)
     git_host.reader = use_recorded_publisher(git_host.reader)
     HostLogins.read_logins = refuse_login_read(HostLogins.read_logins)  # pyright: ignore[reportAttributeAccessIssue]
@@ -209,11 +211,11 @@ def install() -> None:
     if os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
         from .host_holds import HeldHost
 
-        host.from_environment = HeldHost.from_environment
+        host.connect = HeldHost.connect
 
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")
-    if "lane_worker" in sys.argv:
+    if running_worker:
         backups = import_module("odoo.addons.launchplane.backup_work")
         replace(backups, "send_backup", hold_backup_send(backups.send_backup))
         replace(replication, "copy_stream", hold_backup_stream(replication.copy_stream))
@@ -229,6 +231,7 @@ def install() -> None:
                 host,
                 "host",
                 "create start_instance start_background_service await_background_service retire_instance "
+                "stop_part stop_database "
                 "create_data_set_network create_data_set_volume create_database delete_data_set restore_data_set scrub_odoo_files "
                 "remove_unheld_logins run_in run_once start_database retire_container read read_for_move read_once",
             ),

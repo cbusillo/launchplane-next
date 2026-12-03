@@ -4,7 +4,8 @@ import os
 import shlex
 import subprocess
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlunsplit
@@ -56,7 +57,9 @@ def move_to(run: int) -> dict[str, Any]:
 
 
 def clear_the_lane() -> None:
-    kept = [each["data_set"] for each in ask("/running")[1]["data_sets"] if each["product"] == PRODUCT]
+    status, inventory = ask("/running")
+    assert status == 200, inventory
+    kept = [each["data_set"] for each in inventory["data_sets"] if each["product"] == PRODUCT]
     for data_set in kept or [None]:
         status, body = retire(PRODUCT, LANE, data_set)
         assert status == 200, body
@@ -84,26 +87,51 @@ class Story:
     serving: str
 
 
-@pytest.fixture(scope="module")
-def story() -> Iterator[Story]:
+@contextmanager
+def prepare_story() -> Generator[Story]:
     try:
         pull_builds()
     except subprocess.CalledProcessError as error:
         pytest.skip(f"the scratch host does not have TK's builds and could not pull them: {error.stderr}")
     serve_recorded_git_host()
-    describe(PRODUCT)
-    clear_the_lane()
     try:
-        never_installed = move_to(RUN)
-        seed(PRODUCT, LANE, ["base"], attachment=False)
-        base_alone = move_to(RUN)
-        seed(PRODUCT, LANE)
-        seeded = move_to(RUN)
-        again = move_to(RUN)
-        yield Story(never_installed, base_alone, seeded, again, seeded["container_receiving_visitors"] or "")
-    finally:
+        describe(PRODUCT)
         clear_the_lane()
+        try:
+            never_installed = move_to(RUN)
+            seed(PRODUCT, LANE, ["base"], attachment=False)
+            base_alone = move_to(RUN)
+            seed(PRODUCT, LANE)
+            seeded = move_to(RUN)
+            again = move_to(RUN)
+            yield Story(never_installed, base_alone, seeded, again, seeded["container_receiving_visitors"] or "")
+        finally:
+            clear_the_lane()
+    finally:
         stop_recorded_git_host()
+
+
+@pytest.fixture(scope="module")
+def story_setup() -> Iterator[Callable[[], Story]]:
+    prepared = None
+    attempted = False
+    with ExitStack() as cleanup:
+
+        def setup() -> Story:
+            nonlocal attempted, prepared
+            if prepared is None:
+                if attempted:
+                    pytest.skip("The shared Odoo story setup did not complete.")
+                attempted = True
+                prepared = cleanup.enter_context(prepare_story())
+            return prepared
+
+        yield setup
+
+
+@pytest.fixture
+def story(story_setup: Callable[[], Story]) -> Story:
+    return story_setup()
 
 
 def test_a_lane_odoo_was_never_installed_in_fails_its_check_with_odoos_words_and_keeps_the_data_set_it_made(story: Story) -> None:
@@ -222,6 +250,15 @@ def watch_description() -> Product:
     return Product.model_validate_json(supplied) if supplied else first_start_product()
 
 
+def retire_first_start(product: str) -> None:
+    status, answer = retire(product, LANE)
+    assert status == 200, answer
+    on_scratch(
+        f"docker ps --quiet --filter label=launchplane.product={shlex.quote(product)} "
+        "--filter label=launchplane.part=database | xargs -r docker stop"
+    )
+
+
 @pytest.fixture
 def odoo() -> Iterator[str]:
     product = f"step78-{uuid.uuid4().hex[:16]}"
@@ -237,6 +274,7 @@ def odoo() -> Iterator[str]:
             yield product
         finally:
             let_go()
+            retire_first_start(product)
             if recorded:
                 stop_recorded_git_host()
         return
@@ -246,6 +284,7 @@ def odoo() -> Iterator[str]:
         with bed.launchplane_held():
             yield product
     finally:
+        retire_first_start(product)
         stop_recorded_git_host()
 
 
@@ -275,10 +314,12 @@ with requests.Session() as visitor:
     return base64.b64decode(content.strip(), validate=True)
 
 
-def test_first_start_from_descriptions(odoo: str) -> None:
+def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest) -> None:
     site, failing = f"{odoo}-website", f"{odoo}-refused"
     describe(site, Product())
+    request.addfinalizer(lambda: retire_first_start(site))
     describe(failing, watch_description())
+    request.addfinalizer(lambda: retire_first_start(failing))
     print(f"New watch: website at testing.{site}.test and Odoo at testing.{odoo}.test/web/login", flush=True)  # noqa: T201
     assert ask_and_wait(f"/lanes/{site}/testing/move", {"build": WEBSITE_A})[0] == 200
     page = requests.get(urlunsplit(("http", bed.SCRATCH_ADDRESS, "/", "", "")), headers={"Host": f"testing.{site}.test"}, timeout=10)
@@ -289,7 +330,7 @@ def test_first_start_from_descriptions(odoo: str) -> None:
     headers = {"Idempotency-Key": str(uuid.uuid4())}
     status, admitted = ask(move, {"run": RUN}, headers=headers)
     assert status == 202, admitted
-    finished = request_ended(admitted["id"], seconds=int(PULL_SECONDS) + UPDATE_DEADLINE_SECONDS)
+    finished = request_ended(admitted["id"], seconds=int(PULL_SECONDS) + UPDATE_DEADLINE_SECONDS, with_answer=True)
     assert finished["stands"] == "done", finished["error"]
     moved = finished["answer"]
     assert moved["outcome"] == "switched", moved
@@ -338,7 +379,7 @@ def query_pair(odoo: str, pair: str, sql: str) -> str:
 
 @pytest.mark.parametrize(
     ("when", "interruption"),
-    [("before", "launchplane"), ("before", "docker"), ("after", "launchplane"), ("before", "cancel"), ("after", "cancel")],
+    [("before", "launchplane"), ("before", "initializer"), ("after", "launchplane"), ("before", "cancel"), ("after", "cancel")],
 )
 def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, interruption: str) -> None:
     hold(f"first-start-{when}")
@@ -367,8 +408,9 @@ def test_first_start_recovers_from_the_committed_row(odoo: str, when: str, inter
             bed.crash_odoo_service("worker")
         else:
             bed.kill_held_launchplane()
-    elif interruption == "docker":
-        on_scratch("systemctl restart docker")
+    elif interruption == "initializer":
+        [writer] = on_scratch(select_writer).split()
+        on_scratch(f"docker kill {shlex.quote(writer)}")
     else:
         assert ask(f"/requests/{requested['id']}/cancel", {})[0] == 202
     ended = request_ended(requested["id"], seconds=UPDATE_DEADLINE_SECONDS)
@@ -501,8 +543,8 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     check_app = "select datname from pg_database where datname = 'app'"
     read_app = f"docker exec {server['container']} psql -XAt -U postgres -d postgres -c {shlex.quote(check_app)}"
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
-    on_scratch("systemctl restart docker")
-    ended = request_ended(asked["id"], seconds=UPDATE_DEADLINE_SECONDS)
+    on_scratch(f"docker restart {shlex.quote(server['container'])}")
+    ended = request_ended(asked["id"], seconds=UPDATE_DEADLINE_SECONDS, with_answer=True)
     assert ended["stands"] == "done", ended["error"]
     [kept] = [pair for pair in first_start_pairs(odoo) if pair["set_aside"]]
     assert kept["data_set"] == original["data_set"] != ended["answer"]["data_set"]

@@ -10,3 +10,7 @@ services:
       - ./self-state/backups:/run/launchplane-self/backups
       - ./self-state/sealed:/run/launchplane-self/sealed:ro
       - ./self-state/results:/run/launchplane-self/results:ro
+  reader:
+    volumes:
+      - ./self-state/gate:/run/launchplane-self/gate:ro
+      - ./self-state/gate/gate:/run/launchplane-self/gate/gate

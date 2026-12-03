@@ -370,11 +370,13 @@ for pair in host.read(target).data_sets:
         lanes.retire(*target, pair.data_set)
 lanes.retire(*target)
 """,
+            executor=True,
         )
         if legacy:
             odoo_shell(
                 "from odoo.addons.launchplane.tests.people import move_with_unstamped_volume\n"
-                f"move_with_unstamped_volume(env, {name!r}, {lane!r}, {image!r})"
+                f"move_with_unstamped_volume(env, {name!r}, {lane!r}, {image!r})",
+                executor=True,
             )
         status, answer = move_lane(name, lane, image)
         assert status == 200, answer
@@ -538,7 +540,8 @@ env.cr.commit()
         assert not peer.post(url, json=message, timeout=15).json().get("result")
         assert rpc(peer, "launchplane.request", "message_post", [[request]], body="External")["error"]
         path = f"{LAUNCHPLANE_URL}/web/content/{attachment}"
-        assert staff.get(path, timeout=15).status_code == 200
+        served = staff.get(path, timeout=15)
+        assert served.status_code == 200 and served.content == b"private request attachment"
         for client in (viewer, peer):
             assert client.get(path, timeout=15).status_code in (403, 404)
             assert not rpc(client, "ir.attachment", "search", [[["id", "=", attachment]]])["result"]

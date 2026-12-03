@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import time
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
@@ -7,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from launchplane.data_set import READY_COMMAND
 from launchplane.proxy import PROXY_NAME, ROUTES_FOLDER, instance_url
 from tests.bed import (
     TEST_WEBSITE,
@@ -148,6 +150,8 @@ def test_a_start_on_a_database_with_another_volume_ends_failed_with_its_data_kep
     )
     not_read = f"The logins of the database {IMPOSTOR} could not be read"
     try:
+        ready = shlex.join(["docker", "exec", IMPOSTOR, *READY_COMMAND])
+        wait_for(lambda: on_scratch(f"({ready}) >/dev/null 2>&1 && echo ready || true").strip() == "ready", seconds=30)
         wait_for(lambda: not_read in json.dumps(judged()), seconds=30)
         moved, failed = move_lane(PRODUCT, LANE, BUILD_A)
         retired, answer = retire(PRODUCT, LANE)

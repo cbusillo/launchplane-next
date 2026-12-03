@@ -11,6 +11,8 @@ from threading import Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit, urlunsplit
 
+from docker.errors import DockerException
+
 from launchplane.act import ROUTES_ONLY, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
@@ -35,6 +37,7 @@ class ProductionStorage:
     address: str
     root: str
     credentials: Path
+    role: str = ""
 
     @classmethod
     def configured(cls) -> ProductionStorage | None:
@@ -43,11 +46,34 @@ class ProductionStorage:
         credentials = os.getenv("LAUNCHPLANE_BACKUP_SOURCE_CREDENTIALS")
         return cls(address, root, Path(credentials)) if address and root and credentials else None
 
+    @classmethod
+    def for_product(cls, store: RequestStore, product: str) -> ProductionStorage | None:
+        from .hosts import host_connection, lane_host
+
+        with store.transaction() as env:
+            registration = env["launchplane.lane.registration"].search(
+                [("product_id", "=", store.registration(env, product).id), ("name", "=", "production")], limit=1
+            )
+            if assigned := registration["host_id"]:
+                host = host_connection(assigned)
+                testing = lane_host(env, product, "testing")
+                if testing is None or host.id != testing.id or cls.configured() is None:
+                    return cls(host.address, host.storage_root, host.credentials, "executor")
+        return cls.configured()
+
     @contextmanager
-    def open(self, target: ContainerHost) -> Generator[ContainerHost]:
+    def open(self, target: ContainerHost, *, maintenance: bool = False) -> Generator[ContainerHost]:
         if self.address == target.address:
-            raise ContainerHostRefused("Production and the backup replica must use separate hosts.")
-        host = ContainerHost.connect(self.address, self.credentials, secrets=target.secrets, storage_root=self.root)
+            if not maintenance:
+                raise ContainerHostRefused("Production and the backup replica must use separate hosts.")
+            yield target
+            return
+        try:
+            host = ContainerHost.connect(
+                self.address, self.credentials, secrets=target.secrets, storage_root=self.root, role=self.role
+            )
+        except (DockerException, OSError) as error:
+            raise ContainerHostError("Could not open the production host. Check its mounted credential.") from error
         with closing(host.client):
             yield host
 
@@ -280,7 +306,7 @@ class BackupTransfers:
     def recover_source(target: ContainerHost, store: RequestStore, request: Request, witness: Witness) -> None:
         if not store.backup_may_have_closed_production(request):
             return
-        source = ProductionStorage.configured()
+        source = ProductionStorage.for_product(store, request.product)
         if source is None:
             raise NeedsOperator("Restore the backup source connection so production can be reopened.")
         with keep_reopening(), store.turn(request.product, "production") as held, source.open(target) as host:
@@ -314,7 +340,7 @@ class BackupTransfers:
                 return job.result()
             except ContainerHostError as error:
                 raise RefreshWaiting("The send did not complete. The same backup will be sent again.", "Storage operator") from error
-        source = ProductionStorage.configured()
+        source = ProductionStorage.for_product(store, request.product)
         if source is None:
             raise RefreshWaiting("No verified backup is available. Connect the production backup source.", "Storage operator")
         with store.turn(request.product, "production") as held, source.open(target) as host:

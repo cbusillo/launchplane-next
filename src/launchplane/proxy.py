@@ -339,10 +339,11 @@ async def public_page_failure(
     health_path: str = "/",
     root_status: Callable[[], Awaitable[str]] | None = None,
     *,
+    attached_address: str | None = None,
     public_origin: str | None = None,
 ) -> PageFailure | None:
-    origin = public_origin or os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
-    scratch = urlsplit(os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
+    origin = public_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
+    scratch = urlsplit(attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     public = urlunsplit(("http", web_address, "/", "", ""))
     ingress = origin or (urlunsplit(("http", scratch, "", "", "")) if scratch and web_address.endswith(".test") else None)
     headers = {"Host": web_address, "Cache-Control": "no-cache"}
@@ -393,6 +394,7 @@ class TraefikProxy:
     load_deadline_seconds: float = 10
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
+    attached_address: str | None = None
     public_origin: str | None = field(default=None, kw_only=True)
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
     # changed, and no longer, so no reading finds a file half put in place by another lane's worker.
@@ -518,6 +520,7 @@ wget -q -O - -T "$1" "$2" | awk '
             self.candidate_reader(address, container, port, run),
             path,
             root_status,
+            attached_address=self.attached_address,
             public_origin=self.public_origin,
         )
 

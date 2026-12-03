@@ -665,7 +665,10 @@ def test_case_2_a_rename_whose_reply_alone_is_lost_ends_done_and_switched_on_the
     case.visitors_get(A, B)
     ended = request_ended(asked["id"])
     assert (ended["stands"], ended["answer"]["outcome"]) == ("done", "switched")
-    assert [attempt["ended"] for attempt in ended["attempts"]] == ["unfinished", "done"]
+    *retries, last = [attempt["ended"] for attempt in ended["attempts"]]
+    assert retries and set(retries) == {"unfinished"} and last == "done"
+    [missed] = [event for event in route_lines(ended) if event["error"]]
+    assert missed["attempt"] == 1 and missed["outcome"]["read_back_at"]
     assert (committed_to_the_one_instance_of(SITE, asked["generation"], B), case.renames_of(asked["generation"])) == (True, 1)
 
 

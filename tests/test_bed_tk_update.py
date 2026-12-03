@@ -28,6 +28,7 @@ from tests.bed import (
     let_go,
     needs_test_bed,
     on_scratch,
+    read_running,
     remove_product_copies,
     request_ended,
     wait_for,
@@ -110,7 +111,7 @@ def site_status(path: str = "/web/login", lane: str = LANE) -> str:
 
 
 def lane_state(request: int | None = None, lane: str = LANE) -> dict[str, Any]:
-    body = ask("/running")[1]
+    body = read_running()
     address = f"{lane}.{PRODUCT}.test"
     [observed] = [row for row in body["lanes"] if (row["product"], row["lane"]) == (PRODUCT, lane)]
     [route] = [row for row in body["web_addresses"] if row["web_address"] == address]
@@ -145,7 +146,7 @@ def of_this_lane(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def candidate_of(request: dict[str, Any]) -> str:
     [candidate] = [
-        each["container"] for each in of_this_lane(ask("/running")[1]["instances"]) if each["generation"] == request["generation"]
+        each["container"] for each in of_this_lane(read_running()["instances"]) if each["generation"] == request["generation"]
     ]
     return candidate
 
@@ -375,7 +376,7 @@ def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everyth
         [("running", True)],
     )
 
-    running = ask("/running")[1]
+    running = read_running()
     [instance] = of_this_lane(running["instances"])
     [used] = [each for each in of_this_lane(running["data_sets"]) if each["data_set"] == instance["data_set"]]
     [old] = [each for each in of_this_lane(running["data_sets"]) if old_database in each["volumes"]]
@@ -435,7 +436,7 @@ def in_database(data_set: str, statements: str, lane: str = LANE) -> str:
 
 
 def serving_data_set(lane: str = LANE) -> str:
-    [instance] = [each for each in ask("/running")[1]["instances"] if each["receives_visitors_for"] == f"{lane}.{PRODUCT}.test"]
+    [instance] = [each for each in read_running()["instances"] if each["receives_visitors_for"] == f"{lane}.{PRODUCT}.test"]
     return instance["data_set"]
 
 
@@ -494,7 +495,7 @@ def test_7_the_old_build_serves_the_website_route_on_data_that_lacks_the_field(b
 
 
 def read_fixture_lane() -> dict[str, str]:
-    running = ask("/running")[1]
+    running = read_running()
     [instance] = [each for each in running["instances"] if each["receives_visitors_for"] == WEB_ADDRESS]
     [data_set] = [each for each in running["data_sets"] if each["data_set"] == instance["data_set"]]
     return {

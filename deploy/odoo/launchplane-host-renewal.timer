@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Launchplane host certificate expiry
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=1min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

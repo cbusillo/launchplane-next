@@ -264,7 +264,7 @@ class BedLanes(Lanes):
             or self.store.product_registration(target.product) != proof.registration
         ):
             raise Stopped("The backup proof belongs to a different release.")
-        connection = ProductionStorage.configured()
+        connection = ProductionStorage.for_product(self.store, target.product)
         if connection is None:
             raise Stopped("Connect the production backup source before starting this release.")
         with connection.open(self.scratch) as source:
@@ -397,6 +397,12 @@ class BedLanes(Lanes):
             return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
     def testing_source(self, product: str) -> Snapshot | None:
+        from .hosts import lane_host
+
+        with self.store.transaction() as env:
+            host = lane_host(env, product, "testing")
+        if host is not None and host.address != self.scratch.address:
+            raise Waiting("Place this preview on the testing host to use its checked data.")
         testing = self.read(Scope(lane=(product, "testing"), storage=False)).lane(product, "testing")
         data_set = serving_data_set(testing)
         if isinstance(data_set, Unread):
@@ -603,10 +609,10 @@ class BedLanes(Lanes):
     def end_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         if lane != "production":
             return super().end_maintenance(product, lane, witness)
-        connection = ProductionStorage.configured()
+        connection = ProductionStorage.for_product(self.store, product)
         if connection is None:
             raise NeedsOperator("Connect the production host to end its maintenance.")
-        with connection.open(self.scratch) as host:
+        with connection.open(self.scratch, maintenance=True) as host:
             return production_lanes(connection, host, self.store, product).end_maintenance(product, lane, witness)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
@@ -655,10 +661,10 @@ class BedLanes(Lanes):
         if not reopening and (accepted is None or accepted.invitation.product != product):
             yield None
             return
-        connection = ProductionStorage.configured()
+        connection = ProductionStorage.for_product(self.store, product)
         if connection is None:
             raise NeedsOperator("Connect the production host so Launchplane can confirm the request.")
-        with connection.open(self.scratch) as host:
+        with connection.open(self.scratch, maintenance=reopening) as host:
             if accepted is None:
                 yield production_lanes(connection, host, self.store, product)
             else:

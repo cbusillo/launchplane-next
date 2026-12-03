@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply prepared Docker client trust
+After=docker.service
+ConditionPathExists=/etc/launchplane-docker-tls/server/current
+
+[Service]
+Type=oneshot
+TimeoutStartSec=4min
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/launchplane-host-access.py apply

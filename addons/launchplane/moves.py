@@ -5,7 +5,7 @@ from http import HTTPStatus
 from uuid import uuid4
 
 from docker.errors import DockerException
-from odoo import http
+from odoo import api, http
 from odoo.exceptions import AccessError
 from pydantic import BaseModel
 
@@ -23,9 +23,10 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.telling import Witness
 from launchplane.worker import carried_out
 
-from .boundary import container_host
-from .controllers import bearer_get, bearer_post, current, json_response, records_unavailable
+from .boundary import history_for_request, process_secrets, read_admission_gate
+from .controllers import bearer_get, bearer_post, current, json_response
 from .executor import executor_running, executor_stop
+from .hosts import Host, default_host, host_connection, lane_host
 from .people import can_hold_testing, can_operate
 from .reports import Product as ProductRecord
 from .requests import MoveRequest, records, with_history
@@ -39,14 +40,22 @@ def error_response(message: str, status: HTTPStatus) -> http.Response:
     return json_response({"error": message}, status)
 
 
+def request_host(row: MoveRequest) -> Host | None:
+    record = row.sudo()
+    assigned = record["host_id"] or record["lane_id"]["host_id"]
+    return host_connection(assigned) if assigned else default_host(row.env)
+
+
 @contextmanager
-def execution() -> Generator[tuple[ContainerHost, RequestStore, Lanes]]:
-    registry = current.env.registry
-    current.env.cr.rollback()
-    host = container_host()
+def execution(env: api.Environment, target: Host | None) -> Generator[tuple[ContainerHost, RequestStore, Lanes]]:
+    registry = env.registry
+    if target is None:
+        raise ProductError("This lane has no attached host.")
+    env.cr.rollback()
+    host = target.connect(process_secrets)
     with closing(host.client):
-        store = RequestStore(registry, Gate(host))
-        yield host, store, BedLanes(host, TraefikProxy(host), store)
+        store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
+        yield host, store, BedLanes(host, TraefikProxy(host, attached_address=None if target.is_default else target.address), store)
 
 
 def answer(body: BaseModel, status: HTTPStatus) -> http.Response:
@@ -119,6 +128,98 @@ def can_leave_lane(lanes: Lanes, kept: Kept) -> bool:
     return not (BACK_SOON in lane.route.names or judged.left_by(kept.generation) or judged.shown_as(Shown.CONFLICTING, Shown.UNREAD))
 
 
+def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
+    if not can_operate(env):
+        return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
+    if not env.is_admin() and (asked.work is not Work.MOVE or is_control(asked.product, asked.lane) or asked.run is not None):
+        return error_response("Only the administrator can operate this lane or admit a publishing run.", HTTPStatus.FORBIDDEN)
+    if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
+        return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
+    if asked.lane == "production" and asked.work is not Work.END_MAINTENANCE:
+        return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
+    actor = env.user["id"]
+    try:
+        target = lane_host(env, asked.product, asked.lane)
+        if target is None:
+            raise ProductError("This lane has no attached host.")
+        gate = read_admission_gate(env, asked.product, asked.lane, target)
+        env.cr.rollback()
+        store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
+        admitted = store.admit(asked, actor, key)
+        return located(admitted, admitted.id)
+    except Refused as error:
+        return error_response(str(error), HTTPStatus.CONFLICT)
+    except (CarriesASecret, NotABuild, ProductError) as error:
+        return error_response(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
+    except GitHostError as error:
+        return error_response(str(error), HTTPStatus.SERVICE_UNAVAILABLE)
+    except RecordError, ContainerHostError, DockerException, OSError:
+        return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
+
+
+def cancel_request(env: api.Environment, number: int, *, forward: bool = False) -> http.Response:
+    if not can_operate(env):
+        return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
+    visible = records(env, MoveRequest).search([("id", "=", number)], limit=1)
+    if not visible:
+        return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
+    if problem := cancellation_permission(env, visible):
+        return error_response(problem, HTTPStatus.FORBIDDEN)
+    if forward:
+        from .operations import forward_operation
+
+        return forward_operation(env, "cancel", {"number": number})
+    return cancel_on_host(env, visible)
+
+
+def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
+    number = visible.ids[0]
+    actor = env.user["id"]
+    try:
+        with execution(env, request_host(visible)) as (host, store, lanes):
+            row = store.cancel(number, actor)
+            if row is None:
+                return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
+            host.read_secrets()
+            if Work(row.work).switches_route and row.stands == Stands.WORKING and not row.cancel_refused:
+                reason = lanes.abandon(row.product, row.lane, row.generation)
+                if reason:
+                    store.refuse_cancel(row.id, reason)
+            kept = store.read(number)
+            if kept is None:
+                raise RecordError(f"Could not confirm the status of request {number}.")
+    except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
+        return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
+    if reason := why_not_cancelled(kept):
+        return error_response(reason, HTTPStatus.CONFLICT)
+    return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
+
+
+def cancellation_permission(env: api.Environment, row: MoveRequest) -> str:
+    if row.lane == "production" and (not env.is_admin() or not row["accepted_backup_id"]):
+        return "Only an administrator can cancel an accepted production release."
+    if not env.is_admin() and (row.work != Work.MOVE.value or row.run or is_control(str(row.product), str(row.lane))):
+        return "Only the administrator can cancel this operation."
+    return ""
+
+
+def give_up_operation(env: api.Environment, number: int) -> http.Response:
+    if not env.is_admin() or not can_operate(env):
+        return error_response("An administrator is required to give up a request.", HTTPStatus.FORBIDDEN)
+    row = records(env, MoveRequest).search([("id", "=", number)], limit=1)
+    if not row:
+        return error_response(f"No request {number} exists.", HTTPStatus.NOT_FOUND)
+    if row.lane == "production":
+        return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
+    try:
+        with execution(env, request_host(row)) as (host, store, lanes):
+            host.read_secrets()
+            kept = store.read(number)
+            return give_up_request(store, lanes, number, kept)
+    except ContainerHostError, DockerException, RecordError, ProxyError, ProductError, Stopped, OSError:
+        return error_response("Could not prove the request is safe to give up.", HTTPStatus.SERVICE_UNAVAILABLE)
+
+
 class Moves(http.Controller):
     @bearer_post("/lanes/<product>/<lane>/settings")
     def settings(self, product: str, lane: str, **changes: JsonValue) -> http.Response:
@@ -129,12 +230,17 @@ class Moves(http.Controller):
         if lane == "production":
             return error_response("A production settings change needs a verified backup and private check.", HTTPStatus.FORBIDDEN)
         try:
-            with execution() as (host, store, _lanes):
-                host.read_secrets()
-                store.set_settings(product, lane, changes)
+            env = current.env
+            target = lane_host(env, product, lane)
+            if target is None:
+                raise ProductError("This lane has no attached host.")
+            gate = read_admission_gate(env, product, lane, target)
+            env.cr.rollback()
+            store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
+            store.set_settings(product, lane, changes)
         except (CarriesASecret, ProductError, ValueError) as error:
             return error_response(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
-        except ContainerHostError, RecordError, DockerException, OSError:
+        except ContainerHostError, RecordError, DockerException, OSError, Refused:
             return error_response("Could not confirm the lane's settings.", HTTPStatus.SERVICE_UNAVAILABLE)
         return json_response({"saved": True}, HTTPStatus.OK)
 
@@ -203,33 +309,10 @@ class Moves(http.Controller):
 
     @staticmethod
     def _admit(asked: Asked) -> http.Response:
-        if not can_operate(current.env):
-            return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
-        if not current.env.is_admin() and (
-            asked.work is not Work.MOVE or is_control(asked.product, asked.lane) or asked.run is not None
-        ):
-            return error_response("Only the administrator can operate this lane or admit a publishing run.", HTTPStatus.FORBIDDEN)
-        if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
-            return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        if asked.lane == "production" and asked.work is not Work.END_MAINTENANCE:
-            return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
         key = current.httprequest.headers.get("Idempotency-Key")
         if key is None:
             key = current.httprequest.environ.setdefault("launchplane.admission", str(uuid4()))
-        actor = current.env.user["id"]
-        try:
-            with execution() as (host, store, _lanes):
-                host.read_secrets()
-                admitted = store.admit(asked, actor, key)
-                return located(admitted, admitted.id)
-        except Refused as error:
-            return error_response(str(error), HTTPStatus.CONFLICT)
-        except (CarriesASecret, NotABuild, ProductError) as error:
-            return error_response(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
-        except GitHostError as error:
-            return error_response(str(error), HTTPStatus.SERVICE_UNAVAILABLE)
-        except RecordError, ContainerHostError, DockerException, OSError:
-            return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
+        return admit_request(current.env, asked, key)
 
     @http.route(
         ["/lanes/<path:_operation>", "/requests/<path:_operation>"], type="json2", auth="none", methods=["POST"], save_session=False
@@ -255,51 +338,17 @@ class Moves(http.Controller):
         row = model.search([("id", "=", number)], limit=1)
         if not row:
             return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-        if unavailable := records_unavailable():
-            return unavailable
-        return answer(with_history(row), HTTPStatus.OK)
+        body: JsonValue = with_history(row).model_dump(mode="json")
+        return json_response(history_for_request(row, body))
 
     @bearer_post("/requests/<int:number>/cancel")
     def cancel(self, number: int) -> http.Response:
-        if not can_operate(current.env):
-            return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
-        visible = records(current.env, MoveRequest).search([("id", "=", number)], limit=1)
-        if not visible:
-            return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-        if not current.env.is_admin() and (
-            visible.work != Work.MOVE.value or visible.run or is_control(str(visible.product), str(visible.lane))
-        ):
-            return error_response("Only the administrator can cancel this operation.", HTTPStatus.FORBIDDEN)
-        actor = current.env.user["id"]
-        try:
-            with execution() as (host, store, lanes):
-                row = store.cancel(number, actor)
-                if row is None:
-                    return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-                host.read_secrets()
-                if row.work.switches_route and row.stands == Stands.WORKING and not row.cancel_refused:
-                    reason = lanes.abandon(row.product, row.lane, row.generation)
-                    if reason:
-                        store.refuse_cancel(row.id, reason)
-                kept = store.read(number)
-                if kept is None:
-                    raise RecordError(f"Could not confirm the status of request {number}.")
-        except ContainerHostError, DockerException, ProxyError, RecordError, OSError:
-            return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
-        if reason := why_not_cancelled(kept):
-            return error_response(reason, HTTPStatus.CONFLICT)
-        return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
+        return cancel_request(current.env, number, forward=True)
 
     @bearer_post("/requests/<int:number>/give-up")
     def give_up(self, number: int, **body: object) -> http.Response:
-        if not current.env.is_admin() or not can_operate(current.env):
-            return error_response("An administrator is required to give up a request.", HTTPStatus.FORBIDDEN)
+        from .operations import forward_operation
+
         if body:
             return error_response("Giving up a request takes no arguments.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        try:
-            with execution() as (host, store, lanes):
-                host.read_secrets()
-                kept = store.read(number)
-                return give_up_request(store, lanes, number, kept)
-        except ContainerHostError, DockerException, RecordError, ProxyError, ProductError, Stopped, OSError:
-            return error_response("Could not prove the request is safe to give up.", HTTPStatus.SERVICE_UNAVAILABLE)
+        return forward_operation(current.env, "give_up", {"number": number})

@@ -1,20 +1,19 @@
-import io
 import json
 import os
 import shlex
 import subprocess
-import tarfile
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from socket import socket
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
 import requests
-from aiodocker.stream import Stream
 from docker import DockerClient
 from docker.models.containers import Container
 from docker.tls import TLSConfig
@@ -24,7 +23,7 @@ from launchplane.docker_answers import ContainerHostError, ContainerHostRefused,
 from launchplane.instance import new_generation
 from launchplane.judge import Kind
 from launchplane.odoo import MODEL_CREDENTIALS
-from launchplane.replication import BackupHost, ReplicaBase, replicate, run_in_helper
+from launchplane.replication import BackupHost, Frames, ReplicaBase, replicate, run_in_helper
 from launchplane.storage import Storage
 from launchplane.test_settings import CREDENTIAL
 from launchplane.zfs_clone import BACKUP
@@ -64,7 +63,7 @@ from contextlib import closing
 from hashlib import sha256
 
 from odoo.addons.launchplane.backup_work import ProductionStorage
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 from odoo.addons.launchplane.description import product_description
 
 from launchplane.act import Lanes
@@ -96,7 +95,7 @@ description = {{
 }}
 admin = env.ref("base.user_admin")
 product = env["launchplane.product"].search([("name", "=", name)])
-target = container_host()
+target = ContainerHost.from_environment()
 source = ProductionStorage.configured()
 assert source is not None
 with closing(target.client), source.open(target) as sender:
@@ -197,19 +196,17 @@ import json
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 from odoo.addons.launchplane.self_move import BedLanes
-from odoo.addons.launchplane.store import RequestStore
 
 from launchplane.act import RefreshWaiting
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Gate
 
 product = env["launchplane.product"].search([("name", "=", {product!r})])
 build = {image!r}
-host = container_host()
+host = ContainerHost.from_environment()
 with closing(host.client):
-    store = RequestStore(env.registry, Gate(host))
+    store = paired_store(host)
     lanes = BedLanes(host, TraefikProxy(host), store)
     now = datetime.now(UTC)
     before = lanes.invitation_backup(product.name, build, now)
@@ -232,17 +229,15 @@ import json
 from contextlib import closing
 from datetime import UTC, datetime
 
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 from odoo.addons.launchplane.self_move import BedLanes
-from odoo.addons.launchplane.store import RequestStore
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Gate
 
 product = env["launchplane.product"].search([("name", "=", {product!r})])
 build = {image!r}
-host = container_host()
+host = ContainerHost.from_environment()
 with closing(host.client):
-    store = RequestStore(env.registry, Gate(host))
+    store = paired_store(host)
     lanes = BedLanes(host, TraefikProxy(host), store)
     proof = lanes.invitation_backup(product.name, build, datetime.now(UTC))
     assert proof.snapshot.guid != {old_guid!r}
@@ -271,9 +266,9 @@ CHECK_DESTINATION = """
 from contextlib import closing
 
 from odoo.addons.launchplane.backup_work import ProductionStorage
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 
-root = container_host()
+root = ContainerHost.from_environment()
 source = ProductionStorage.configured()
 assert source is not None
 with closing(root.client), source.open(root) as host:
@@ -294,16 +289,14 @@ from contextlib import closing
 from datetime import UTC, datetime
 from unittest.mock import patch
 
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 from odoo.addons.launchplane.self_move import BedLanes
-from odoo.addons.launchplane.store import RequestStore
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Gate
 
 row = env['launchplane.product'].search([('name', '=', {product!r})])
-host = container_host()
+host = ContainerHost.from_environment()
 with closing(host.client):
-    store = RequestStore(env.registry, Gate(host))
+    store = paired_store(host)
     proof = BedLanes(host, TraefikProxy(host), store).invitation_backup(row.name, {image!r}, datetime.now(UTC))
     accepted = store.accepted_values(env, proof, store.product(row.name))
     storage = host.lane_storage()
@@ -329,9 +322,9 @@ with closing(host.client):
 
 REPAIR_REPLICAS = """
 from contextlib import closing
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 
-host = container_host()
+host = ContainerHost.from_environment()
 with closing(host.client):
     storage = host.lane_storage()
     for damaged, original in {renamed!r}:
@@ -346,20 +339,33 @@ def on_bed(shell: list[str], *command: str) -> bytes:
 @contextmanager
 def connect(control: list[str], address: str, root: str, path: Path) -> Generator[BackupHost]:
     path.mkdir(mode=0o700)
-    archive = on_bed(control, "tar", "-C", f"{odoo_directory()}/tls", "-cf", "-", "ca.pem", "cert.pem", "key.pem")
-    with tarfile.open(fileobj=io.BytesIO(archive)) as certs:
-        certs.extractall(path, filter="data")
-    tls = TLSConfig(
-        client_cert=(str(path / "cert.pem"), str(path / "key.pem")),
-        ca_cert=str(path / "ca.pem"),
-        verify=True,
+    deploy = shlex.quote(odoo_directory())
+    prepared = (
+        f"cd {deploy} && name=$(sed -n 's/^LAUNCHPLANE_DEFAULT_HOST=//p' .env); "
+        "name=${name:-paired-scratch}; web=tls/hosts/$name/current; "
+        'generation=$(basename "$(readlink -f "$web")"); '
     )
+    endpoint = on_bed(control, "sh", "-ec", prepared + 'exec cat "tls/hosts/$name/address"').decode().strip()
+    assert urlsplit(endpoint).hostname == address
+    sources = {
+        "ca.pem": '"$web/ca.pem"',
+        "cert.pem": '"$web/executor.pem"',
+        "key.pem": '"executor-tls/$name/$generation/key.pem"',
+    }
     try:
-        with closing(DockerClient(base_url=f"tcp://{address}:2376", tls=tls, version="1.47", timeout=5)) as client:
-            yield BackupHost(client, address, Storage.on(client, address, root))
+        for name, remote in sources.items():
+            (path / name).write_bytes(on_bed(control, "sh", "-ec", prepared + f"exec cat {remote}"))
+            (path / name).chmod(0o600)
+        tls = TLSConfig(
+            client_cert=(str(path / "cert.pem"), str(path / "key.pem")),
+            ca_cert=str(path / "ca.pem"),
+            verify=True,
+        )
+        with closing(DockerClient(base_url=endpoint, tls=tls, version="1.47", timeout=5)) as client:
+            yield BackupHost(client, endpoint, Storage.on(client, endpoint, root))
     finally:
-        for name in ("ca.pem", "cert.pem", "key.pem"):
-            (path / name).unlink()
+        for name in sources:
+            (path / name).unlink(missing_ok=True)
 
 
 def cleanup(host: BackupHost, *data_sets: str) -> None:
@@ -469,14 +475,15 @@ def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(
             cleanup(source, pair)
 
 
-async def interrupt_stream(source: Stream, destination: Stream) -> tuple[int, str]:
+def interrupt_stream(source: Frames, destination: socket) -> tuple[int, str]:
     received = 0
-    while received < 512 * 1024:
-        message = await source.read_out()
-        assert message is not None and message.stream == 1
-        await destination.write_in(message.data)
-        received += len(message.data)
-    raise TimeoutError("The stream connection was interrupted.")
+    for stream, data in source:
+        assert stream == 1
+        destination.sendall(data)
+        received += len(data)
+        if received >= 512 * 1024:
+            raise TimeoutError("The stream connection was interrupted.")
+    raise AssertionError("The send ended before it could be interrupted.")
 
 
 def drop_clone_reply(storage: Storage) -> Callable[..., str]:
@@ -521,8 +528,8 @@ env.cr.commit()
         fixture_shell(f"""
 from contextlib import closing
 from odoo.addons.launchplane.backup_work import ProductionStorage
-from odoo.addons.launchplane.boundary import container_host
-host = container_host()
+from launchplane.container_host import ContainerHost
+host = ContainerHost.from_environment()
 with closing(host.client), ProductionStorage.configured().open(host) as source:
     for place in (source, host):
         storage = place.lane_storage()
@@ -610,20 +617,18 @@ from contextlib import closing
 from datetime import UTC, datetime
 from unittest.mock import patch
 
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 from odoo.addons.launchplane.self_move import BedLanes
-from odoo.addons.launchplane.store import RequestStore
 from launchplane.act import RefreshWaiting
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Gate
 
 product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
 with patch("odoo.addons.launchplane.inventory.visible_products", return_value={{product.id}}):
     lane = env["launchplane.lane"].search([("product_id", "=", product.id), ("lane", "=", "testing")]).ensure_one()
     assert (lane.backup_status, bool(lane.last_backup)) == ("Backup unread", False)
-host = container_host()
+host = ContainerHost.from_environment()
 with closing(host.client):
-    lanes = BedLanes(host, TraefikProxy(host), RequestStore(env.registry, Gate(host)))
+    lanes = BedLanes(host, TraefikProxy(host), paired_store(host))
     try:
         lanes.invitation_backup(product.name, {image!r}, datetime.now(UTC))
     except RefreshWaiting as error:
@@ -747,34 +752,35 @@ import json
 from contextlib import closing
 from datetime import UTC, datetime
 from unittest.mock import patch
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 from odoo.addons.launchplane.self_move import BedLanes
-from odoo.addons.launchplane.store import RequestStore
-from launchplane import storage
+from launchplane import container_host, storage
 from launchplane.act import RefreshWaiting
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Gate
 
 product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
-host = container_host()
+host = ContainerHost.from_environment()
 with closing(host.client):
-    lanes = BedLanes(host, TraefikProxy(host), RequestStore(env.registry, Gate(host)))
+    lanes = BedLanes(host, TraefikProxy(host), paired_store(host))
     proof = lanes.invitation_backup(product.name, {image!r}, datetime.now(UTC))
-actual = storage.run_on
-def reported(client, address, root, *args):
-    output = actual(client, address, root, *args)
-    if args[:2] != ("zpool", "status"):
-        return output
-    report = json.loads(output)
-    report["pools"][args[-1]].update(error_count=1, errlist=[f"{{proof.snapshot.name}}:<0x42>"])
-    return json.dumps(report)
-with patch.object(storage, "run_on", reported), patch(
-    "odoo.addons.launchplane.inventory.visible_products", return_value={{product.id}}
+def report_damage(read):
+    def reported(*args):
+        output = read(*args)
+        if "zpool" not in args or args[args.index("zpool") + 1] != "status":
+            return output
+        report = json.loads(output)
+        report["pools"][args[-1]].update(error_count=1, errlist=[f"{{proof.snapshot.name}}:<0x42>"])
+        return json.dumps(report)
+    return reported
+with (
+    patch.object(storage, "run_on", report_damage(storage.run_on)),
+    patch.object(container_host, "read_storage_on", report_damage(container_host.read_storage_on)),
+    patch("odoo.addons.launchplane.inventory.visible_products", return_value={{product.id}}),
 ):
-    host = container_host()
+    host = ContainerHost.from_environment()
     with closing(host.client):
         assert host.lane_storage().read_backup(proof.snapshot.name) == proof.snapshot
-        lanes = BedLanes(host, TraefikProxy(host), RequestStore(env.registry, Gate(host)))
+        lanes = BedLanes(host, TraefikProxy(host), paired_store(host))
         try:
             lanes.require_invitation_backup(proof)
         except RefreshWaiting as error:
@@ -789,7 +795,7 @@ with patch.object(storage, "run_on", reported), patch(
 def rebuild_testing_and_queue_preview(product: str, image: str, rebuilt: str, refreshed: str) -> int:
     rebuild = f"""
 from contextlib import closing
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 from odoo.addons.launchplane.description import product_description
 from launchplane.act import Lanes
 from launchplane.instance import LaneBuild, new_generation
@@ -799,7 +805,7 @@ from launchplane.telling import Witness
 product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
 description = product_description(product.description)
 description = description.model_copy(update={{"odoo": description.odoo.model_copy(update={{"update": ["website"]}})}})
-host = container_host()
+host = ContainerHost.from_environment()
 generation = new_generation()
 with closing(host.client):
     moves = Lanes(host, TraefikProxy(host), lambda _: description)
@@ -1193,7 +1199,7 @@ def check_damaged_replica(product: str, image: str) -> None:
         try:
             cancel_fixture_request(request)
         finally:
-            odoo_shell(REPAIR_REPLICAS.format(renamed=renamed))
+            fixture_shell(REPAIR_REPLICAS.format(renamed=renamed))
 
 
 def print_backup_intervals(events: list[dict[str, str]]) -> None:
@@ -1214,8 +1220,22 @@ def refresh_fixture(product: str, image: str, *, start: bool) -> str:
 
 
 def fixture_shell(code: str) -> str:
+    paired = """
+import os
+from odoo.addons.launchplane.hosts import default_host
+from odoo.addons.launchplane.store import RequestStore
+from launchplane.record import Gate
+
+os.environ["LAUNCHPLANE_HOST_OPERATIONS"] = "1"
+
+def paired_store(host):
+    target = default_host(env)
+    assert target is not None and host.address == target.address
+    return RequestStore(env.registry, Gate(host), host_id=target.id, default=target.is_default)
+
+"""
     try:
-        return odoo_shell(code)
+        return odoo_shell(paired + code, executor=True)
     except subprocess.CalledProcessError as error:
         raise RuntimeError(f"The invented backup fixture could not finish its operation. {error.stderr}") from error
 
@@ -1224,10 +1244,11 @@ EGRESS_PROOF = """
 from contextlib import closing, suppress
 from ipaddress import IPv4Address
 from time import sleep
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from docker.errors import NotFound
-from odoo.addons.launchplane.boundary import container_host
+from launchplane.container_host import ContainerHost
 
 from launchplane.job_egress import EGRESS_OUTSIDE, egress_name
 from launchplane.test_settings import TestEndpoint
@@ -1240,7 +1261,7 @@ serve = (
     "printf allowed >/tmp/proof; "
     "exec python3 -m http.server --directory /tmp --tls-cert /tmp/cert --tls-key /tmp/key 9443"
 )
-host = container_host()
+host = ContainerHost.from_environment()
 with closing(host.client):
     host.ensure_network(EGRESS_OUTSIDE, quiet=False)
     fixture = host.client.containers.run(
@@ -1296,7 +1317,7 @@ except OSError:
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires the assigned Odoo bed image")
 def test_testing_jobs_can_reach_a_declared_endpoint_but_cannot_connect_to_its_direct_address() -> None:
     try:
-        output = odoo_shell(EGRESS_PROOF.format(image=os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]))
+        output = fixture_shell(EGRESS_PROOF.format(image=os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]))
     except subprocess.CalledProcessError as error:
         raise RuntimeError(error.stderr) from error
     assert "The declared endpoint answered. Its direct address was unreachable." in output

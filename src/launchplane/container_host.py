@@ -1,12 +1,15 @@
 import asyncio
+import json
 import os
 import re
+import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
@@ -14,9 +17,6 @@ from typing import Any, Literal
 from uuid import NAMESPACE_OID, uuid5
 
 import docker
-from aiodocker import DockerError
-from aiodocker.containers import DockerContainer
-from aiohttp import ClientError
 from docker.errors import APIError, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
@@ -63,6 +63,7 @@ from launchplane.docker_answers import (
     TornRead,
     attempting,
     checked,
+    command_by_name,
     command_result,
     container_summaries,
     files_in,
@@ -75,7 +76,7 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
-from launchplane.host_images import HostImages, async_client
+from launchplane.host_images import HostImages
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
 from launchplane.instance import (
@@ -96,7 +97,7 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import EGRESS_OUTSIDE, EGRESS_RULES, EGRESS_STAMP, TRAEFIK_IMAGE, command_for, egress_name, routes_for
 from launchplane.steps import CloneDataSet, Initialize, RestoreDataSet, Update
-from launchplane.storage import DATA, HELPER_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage
+from launchplane.storage import DATA, HELPER_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_storage_on
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -234,17 +235,41 @@ def helper_options(helper: HelperContainer) -> RunOptions:
     )
 
 
-async def run_check(container: DockerContainer, command: list[str]) -> CommandResult:
-    check = await container.exec(command)
-    output = bytearray()
-    async with check.start() as stream:
-        while message := await stream.read_out():
-            output.extend(message.data)
-    inspected = await check.inspect()
-    code = inspected.get("ExitCode")
-    if inspected.get("Running") or not isinstance(code, int):
-        raise ContainerHostError(f"Docker did not return an exit code for {command[0]}.")
-    return CommandResult(code, output.decode(errors="replace").strip())
+async def run_check(host: ContainerHost, container: str, command: list[str], deadline: float) -> CommandResult:
+    api = host.client.api
+    options = {
+        "address": host.address,
+        "version": api.api_version,
+        "cert": api.cert,
+        "verify": api.verify,
+        "container": container,
+        "command": command,
+        "restricted": host.restricted,
+    }
+    starting = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "launchplane.address_check",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    )
+    try:
+        child = await asyncio.shield(starting)
+        output, error = await child.communicate(json.dumps(options).encode())
+    except asyncio.CancelledError:
+        child = await starting
+        with suppress(ProcessLookupError):
+            child.kill()
+        await child.wait()
+        raise
+    inventory_time_left(deadline, "checking web addresses")
+    if child.returncode:
+        raise ContainerHostError(error.decode(errors="replace").strip() or "Docker did not finish checking the web address.")
+    code, page = json.loads(output)
+    return CommandResult(code, page)
 
 
 type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
@@ -260,44 +285,58 @@ class ContainerHost:
         clock: Callable[[], float] = time.monotonic,
         *,
         secrets: HostSecrets | None = None,
+        storage_root: str | None = None,
+        restricted: bool = False,
     ) -> None:
         self.client = client
         self.address = address
         self.sleep = sleep
         self.clock = clock
+        self.restricted = restricted
         self.secrets = secrets if secrets is not None else HostSecrets()
         self.inventory_deadline: float | None = None
         self.inventory_generations: Callable[[OnHost], set[str]] | None = None
-        self.storage = Storage.configured(client, address)
+        root = os.environ.get("LAUNCHPLANE_STORAGE_DATASET", "") if storage_root is None else storage_root
+        self.storage = None
+        if root:
+            self.storage = (
+                Storage(root, partial(read_storage_on, client, address)) if restricted else Storage.on(client, address, root)
+            )
         self.images = HostImages(client, address, self.secrets)
-        self.logins = HostLogins(client, address, self.secrets)
+        self.logins = HostLogins(client, address, self.secrets, restricted=restricted)
 
     @classmethod
     def from_environment(cls, *, secrets: HostSecrets | None = None) -> ContainerHost:
+        credentials = Path(os.environ["LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS"])
+        root = credentials / "hosts" / os.environ["LAUNCHPLANE_DEFAULT_HOST"]
+        role = "executor" if os.getenv("LAUNCHPLANE_EXECUTOR_CREDENTIALS") else "web"
+        storage = root / "storage"
         return cls.connect(
-            os.environ["LAUNCHPLANE_CONTAINER_HOST"],
-            Path(os.environ["LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS"]),
+            (root / "address").read_text().strip(),
+            root / "current",
             secrets=secrets,
+            storage_root=storage.read_text().strip() if storage.is_file() else "",
+            role=role,
         )
 
     @classmethod
     def connect(
-        cls, address: str, credentials: Path, *, secrets: HostSecrets | None = None, storage_root: str | None = None
+        cls, address: str, credentials: Path, *, secrets: HostSecrets | None = None, storage_root: str | None = None, role: str = ""
     ) -> ContainerHost:
+        certificate, key = ("executor.pem", "executor-key.pem") if role in ("executor", "inventory") else ("cert.pem", "key.pem")
         tls = TLSConfig(
-            client_cert=(str(credentials / "cert.pem"), str(credentials / "key.pem")),
+            client_cert=(str(credentials / certificate), str(credentials / key)),
             ca_cert=str(credentials / "ca.pem"),
             verify=True,
         )
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
-        host = cls(client, address, secrets=secrets)
-        if storage_root is not None:
-            host.storage = Storage.on(client, address, storage_root)
-        return host
+        return cls(client, address, secrets=secrets, storage_root=storage_root, restricted=role in ("web", "inventory"))
 
-    def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | None) -> object:
+    def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | None, *, secrets_only: bool = False) -> object:
         marks = PRODUCT_LABEL if lane is None else [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]
         if kind == "containers":
+            if secrets_only:
+                marks = [marks, SECRET_VARIABLES_LABEL] if isinstance(marks, str) else [*marks, SECRET_VARIABLES_LABEL]
             return self.client.api.containers(all=True, filters={"label": marks})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         return self.client.api.volumes(filters={"label": marks})  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
 
@@ -417,8 +456,9 @@ class ContainerHost:
         return instance.model_copy(update={"other_image": image or "an image Docker does not name"})
 
     # A container's secrets are noted as it is described, before any later work that can fail and say something of it.
-    def described(self, lane: Lane | None) -> Listed:
-        summaries = container_summaries(self.list_marked("containers", lane))
+    def described(self, lane: Lane | None, *, secrets_only: bool = False) -> Listed:
+        listed = self.list_marked("containers", lane, secrets_only=secrets_only)
+        summaries = container_summaries(listed)
         details: dict[str, DockerContainerDetails] = {}
         for summary in summaries:
             self.require_inventory_time()
@@ -432,7 +472,7 @@ class ContainerHost:
     def read_secrets(self) -> frozenset[str]:
         def describe_every_container() -> None:
             with attempting("Reading the secrets Launchplane has given to what is", self.address):
-                self.described(None)
+                self.described(None, secrets_only=True)
 
         read_whole(describe_every_container, self.address)
         return self.secrets.seen
@@ -461,7 +501,12 @@ class ContainerHost:
 
     def asked(self, database: DataSetDatabase, held: Set[str]) -> DataSetDatabase:
         self.require_inventory_time()
-        if not self.accepts_connections(database.container):
+        try:
+            accepting = self.accepts_connections(database.container)
+        except ContainerHostRefused as error:
+            unheld = Unread(asked=f"The logins of the database {database.container}", why=str(error))
+            return database.model_copy(update={"unheld_logins": unheld})
+        if not accepting:
             return database.model_copy(update={"accepts_connections": False})
         try:
             with attempting(f"Reading the logins of the database {database.container}", self.address):
@@ -475,6 +520,8 @@ class ContainerHost:
             try:
                 return self.command_result_in(container, READY_COMMAND).succeeded
             except APIError as error:
+                if self.restricted and error.status_code == HTTPStatus.FORBIDDEN:
+                    raise ContainerHostRefused(f"The web credential could not check connections to {container}.") from error
                 raise TornRead(f"The database {container} was listed as running, and Docker refused to ask it: {error}") from error
 
     def background_service_running_for(self, container: str) -> float | None:
@@ -1084,27 +1131,21 @@ class ContainerHost:
                 answers[address] = await check(address, execute)
 
         remaining = inventory_time_left(deadline, "checking web addresses")
+
+        async def run(command: list[str]) -> CommandResult:
+            return await run_check(self, container, command, deadline)
+
         try:
-            async with asyncio.timeout(remaining), async_client(self.client) as client:
-                target = DockerContainer(client, id=container)
-
-                async def run(command: list[str]) -> CommandResult:
-                    try:
-                        return await run_check(target, command)
-                    except (DockerError, ClientError, OSError) as cause:
-                        raise ContainerHostError(f"Reading a page in {container} failed: {cause}") from cause
-
+            async with asyncio.timeout(remaining):
                 try:
                     async with asyncio.TaskGroup() as group:
                         for _ in range(min(ADDRESS_CHECKS_AT_ONCE, len(addresses))):
                             # noinspection PyAsyncCall
                             group.create_task(check_next(run))
-                except* (DockerError, ClientError, OSError, ContainerHostError) as errors:
+                except* (OSError, ContainerHostError) as errors:
                     raise ContainerHostError(f"Checking web addresses in {container} failed: {errors.exceptions[0]}") from errors
         except TimeoutError:
             raise InventoryDeadline("The inventory deadline expired while checking web addresses. Read the host again.") from None
-        except (DockerError, ClientError, OSError) as error:
-            raise ContainerHostError(f"Connecting to {self.address} to check web addresses failed: {error}") from error
         return answers
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
@@ -1112,6 +1153,8 @@ class ContainerHost:
             return self.command_result_in(container, command)
 
     def command_result_in(self, container: str, command: list[str]) -> CommandResult:
+        if self.restricted:
+            return command_by_name(self.client, container, command)
         return command_result(self.client.containers.get(container), command)
 
     def read_folder(self, container: str, folder: PurePosixPath) -> dict[str, FileRead]:
@@ -1120,7 +1163,10 @@ class ContainerHost:
             if found is None:
                 return {}
             try:
-                chunks, _ = found.get_archive(str(folder))
+                if self.restricted:
+                    chunks, _ = self.client.api.get_archive(container, str(folder))  # pyright: ignore[reportUnknownMemberType]
+                else:
+                    chunks, _ = found.get_archive(str(folder))
             except NotFound:
                 return {}
             return {

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ ( $# != 5 && $# != 6 ) || ! $3 =~ ^[a-z0-9][a-z0-9-]{0,62}$ || ! $4 =~ ^[a-z0-9][a-z0-9.-]*\.shiny$ || ! $5 =~ ^[0-9]+$ || ! ${6:-30} =~ ^([1-9]|[12][0-9]|30)$ ]]; then
+    echo 'Usage: prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS CLIENT_DAYS [SERVER_DAYS]' >&2
+    exit 2
+fi
+control=$1 scratch=$2 name=$3 address=$4 days=$5 server_days=${6:-30}
+if [[ ${control##*/} != lp-control-tb* || ${scratch##*/} != lp-scratch-tb* || $address != lp-tb*-host.shiny ]]; then
+    echo 'Use the assigned throwaway bed helpers and scratch address.' >&2
+    exit 2
+fi
+scratch_port="tcp://$address:2396"
+control_identity=$("$control" 'cat /etc/machine-id')
+printf -v check_control 'cd /opt/launchplane-odoo/deploy/odoo && python3 host_access.py check-prepare %q %q' "$name" "$scratch_port"
+printf -v check_scratch 'test ! -e /var/lib/launchplane-docker-tls/attached && { test ! -e /etc/launchplane-docker-tls/server/reservation || grep -Fxq %q /etc/launchplane-docker-tls/server/reservation; }' "$control_identity $address"
+"$control" "$check_control"
+if ! "$scratch" "$check_scratch"; then
+    echo 'This scratch host already has a prepared attachment. Its trust was kept.' >&2
+    exit 1
+fi
+
+install_file() {
+    local helper=$1 target=$2 source=$3 remote
+    printf -v remote 'umask 077; cat > %q && chmod 0644 %q && mv -f %q %q' "$target.new" "$target.new" "$target.new" "$target"
+    "$helper" "$remote" < "$source"
+}
+
+"$scratch" '
+    set -eu
+    if ! dpkg-query -W haproxy socat >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends haproxy socat >&2
+    fi
+    install -d -m 0700 /etc/launchplane-docker-tls /var/lib/launchplane-docker-tls
+'
+install_file "$scratch" /etc/launchplane-docker-tls/zfs.py src/launchplane/zfs_clone.py
+install_file "$scratch" /opt/launchplane-host-access.py deploy/odoo/host_access.py
+install_file "$scratch" /etc/systemd/system/launchplane-docker-tls.service deploy/odoo/launchplane-docker-tls.service
+for unit in launchplane-host-trust.service launchplane-host-trust.timer; do
+    install_file "$scratch" "/etc/systemd/system/$unit" "deploy/odoo/$unit"
+done
+for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
+    install_file "$control" "/etc/systemd/system/$unit" "deploy/odoo/$unit"
+done
+
+storage=$("$scratch" 'zfs list -H -t filesystem -o name | awk "/\/lp-beds\/[^\/]+$/ { print }"')
+printf -v prepare 'cd /opt/launchplane-odoo/deploy/odoo && umask 077 && python3 host_access.py prepare %q %q %q %q' \
+    "$name" "$scratch_port" "$storage" "$days"
+scratch_ip=$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$address")
+printf -v setup_server 'umask 077 && python3 /opt/launchplane-host-access.py prepare-server %q %q %q %q' \
+    "$address" "$server_days" "$scratch_ip" "$control_identity"
+server_ca=$("$scratch" "$setup_server")
+"$scratch" 'docker image inspect launchplane-storage:2 >/dev/null 2>&1 || sh -s' < deploy/build-storage-helper
+issuer=$(printf '%s\n' "$server_ca" | "$control" "$prepare")
+issuer_digest=$(printf '%s\n' "$issuer" | shasum -a 256 | cut -d ' ' -f 1)
+printf -v digest_assignment 'expected_digest=%q\nstorage=%q\n' "$issuer_digest" "$storage"
+read -r -d '' scratch_stage <<'SH' || true
+set -eu
+cd /var/lib/launchplane-docker-tls
+umask 077
+exec 8>/etc/launchplane-docker-tls/server/prepare.lock
+flock -x 8
+candidate=$(mktemp .proposal.XXXXXX)
+trap 'rm -f "$candidate"' EXIT
+cat > "$candidate"
+printf '%s  %s\n' "$expected_digest" "$candidate" | sha256sum -c - >/dev/null
+openssl crl2pkcs7 -nocrl -certfile "$candidate" -out /dev/null
+mv "$candidate" ca.pem
+if [ -n "$storage" ] && ! docker container inspect launchplane-storage-reader >/dev/null 2>&1; then
+    docker run --pull never --detach --name launchplane-storage-reader --network none --read-only --restart always \
+        --cap-drop ALL --device /dev/zfs:/dev/zfs:rw \
+        --mount type=bind,src=/etc/launchplane-docker-tls/zfs.py,dst=/launchplane-zfs.py,readonly \
+        --mount type=bind,src=/srv/launchplane/data,dst=/srv/launchplane/data,readonly,bind-propagation=rslave \
+        launchplane-storage:2 sleep infinity >/dev/null
+fi
+systemctl daemon-reload
+SH
+printf '%s\n' "$issuer" | "$scratch" "$digest_assignment$scratch_stage"
+"$scratch" 'python3 /opt/launchplane-host-access.py deploy-listener' < deploy/odoo/launchplane-docker-tls.haproxy
+"$scratch" 'systemctl enable --now launchplane-docker-tls.service launchplane-host-trust.timer'
+"$control" 'systemctl daemon-reload; systemctl enable --now launchplane-host-renewal.timer'

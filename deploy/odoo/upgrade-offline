@@ -38,10 +38,10 @@ refuse_upgrade() {
 }
 
 mode=${1:?Supply the candidate image ID or --restore}
-lock=-xn
-if [[ $mode == --guard ]]; then lock=-sn; fi
+lock=-x
+if [[ $mode == --guard ]]; then lock=-s; fi
 exec 9>offline-backups/upgrade.lock
-if ! flock "$lock" 9; then
+if ! flock "$lock" -w "${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-0}" 9; then
     if read_upgrade; then refuse_upgrade; fi
     echo "Another control data operation is running. Retry after it finishes." >&2
     exit 1
@@ -188,7 +188,7 @@ quiesce() {
         systemctl stop launchplane-odoo
     fi
     local roles slots containers
-    roles=$(docker compose ps -aq odoo worker)
+    roles=$(docker compose ps -aq odoo worker reader)
     slots=$(docker ps -aq --filter label=launchplane.control.role)
     if [[ -n $roles || -n $slots ]]; then
         mapfile -t containers < <(printf '%s\n' "$roles" "$slots" | sed '/^$/d')
@@ -239,7 +239,7 @@ if "$enrolled"; then
     systemctl start launchplane-control-host
 else
     docker compose up -d --wait db
-    LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait odoo
+    LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait reader odoo
     port=$(docker compose port odoo 8069)
     curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
     LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait worker

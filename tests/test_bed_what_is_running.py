@@ -11,6 +11,7 @@ from launchplane.running import RunningAnswer
 from tests.bed import (
     CONTROL_SHELL,
     SCRATCH_ADDRESS,
+    SCRATCH_DOCKER_PORT,
     ask,
     needs_test_bed,
     odoo_pid,
@@ -44,8 +45,8 @@ def clean_scratch() -> Iterator[None]:
 
 
 @contextmanager
-def control_cut_off_from_scratch() -> Generator[None]:
-    pid = odoo_pid("odoo")
+def reader_cut_off_from_scratch() -> Generator[None]:
+    pid = odoo_pid("reader")
     assert pid > 1
     address = socket.gethostbyname(SCRATCH_ADDRESS)
     table = "launchplane_outage_watch"
@@ -55,7 +56,7 @@ def control_cut_off_from_scratch() -> Generator[None]:
         assert owner.stdin is not None and owner.stdout is not None
         owner.stdin.write(
             f"create table ip {table} {{ flags owner; chain output {{ type filter hook output priority filter; "
-            f"ip daddr {address} tcp dport 2376 drop; }}; }}\n"
+            f"ip daddr {address} tcp dport {SCRATCH_DOCKER_PORT} drop; }}; }}\n"
         )
         owner.stdin.flush()
         assert table in owner.stdout.readline(), "Could not start the watch's connection cut"
@@ -79,7 +80,7 @@ def test_the_running_call_follows_the_host_through_stop_start_and_a_second_lane(
 
 
 def test_an_unreachable_scratch_container_is_an_error_within_seconds_not_an_empty_answer() -> None:
-    with control_cut_off_from_scratch():
+    with reader_cut_off_from_scratch():
         started = time.monotonic()
         status, body = ask("/running")
         seconds = time.monotonic() - started

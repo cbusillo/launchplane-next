@@ -19,5 +19,6 @@
         "security/operations.xml",
         "security/operations/ir.access.csv",
         "views/status.xml",
+        "views/hosts.xml",
     ],
 }

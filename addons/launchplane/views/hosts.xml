@@ -1,0 +1,49 @@
+<odoo>
+    <record id="view_hosts_kanban" model="ir.ui.view">
+        <field name="name">launchplane.host.kanban</field>
+        <field name="model">launchplane.host</field>
+        <field name="arch" type="xml">
+            <kanban create="false" quick_create="false">
+                <templates>
+                    <t t-name="card">
+                        <strong><field name="name"/></strong>
+                        <div><field name="condition"/></div>
+                        <div><field name="product_names"/></div>
+                        <div>Certificate expires <field name="expiry"/></div>
+                        <div>Server issuer expires <field name="issuer_expiry"/></div>
+                        <div>Checked <field name="checked"/></div>
+                        <div class="text-break"><field name="problem"/></div>
+                    </t>
+                </templates>
+            </kanban>
+        </field>
+    </record>
+    <record id="view_hosts_form" model="ir.ui.view">
+        <field name="name">launchplane.host.form</field>
+        <field name="model">launchplane.host</field>
+        <field name="arch" type="xml">
+            <form create="false" edit="false" delete="false" duplicate="false">
+                <sheet>
+                    <group><field name="name"/></group>
+                    <group invisible="not id">
+                        <field name="address" groups="base.group_system"/>
+                        <field name="attached_by_id" groups="base.group_system"/>
+                        <field name="condition"/>
+                        <field name="product_names"/>
+                        <field name="expiry"/>
+                        <field name="issuer_expiry"/>
+                        <field name="checked"/>
+                        <field name="problem"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+    <record id="action_hosts" model="ir.actions.act_window">
+        <field name="name">Hosts</field>
+        <field name="res_model">launchplane.host</field>
+        <field name="view_mode">kanban,form</field>
+        <field name="path">launchplane-hosts</field>
+    </record>
+    <menuitem id="menu_hosts" parent="menu_launchplane" action="action_hosts" groups="base.group_system,group_staff,group_client" sequence="40"/>
+</odoo>

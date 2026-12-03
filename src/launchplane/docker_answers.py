@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
+import docker
 import requests
 from docker.errors import APIError, DockerException
 from docker.models.containers import Container
@@ -495,3 +496,8 @@ def command_result(container: Container, command: list[str]) -> CommandResult:
     if exit_code is None or not isinstance(output, bytes):
         raise ContainerHostError(f"Running {command[0]} in {container.name} returned before the command finished.")
     return CommandResult(exit_code=exit_code, output=output.decode(errors="replace").strip())
+
+
+def command_by_name(client: docker.DockerClient, name: str, command: list[str]) -> CommandResult:
+    container = Container(attrs={"Id": name, "Name": name}, client=client)
+    return command_result(container, command)

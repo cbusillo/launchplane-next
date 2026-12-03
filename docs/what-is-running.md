@@ -76,6 +76,8 @@ Anything asked of the host has one of four answers: what is there, nothing there
 
 Refresh the Odoo list to read the host again. The Lanes view shows the latest move result beside the verified serving build. The request API shows individual attempts and host actions.
 
+Each web worker checks history against short-lived redaction fingerprints scoped to the viewer and host. A slow refresh keeps the last verified version of the history available in that worker. The worker withholds unverified free-form details and keeps the request's identity and queue information.
+
 ## Known and not fixed
 
 - **The inventory reads containers and routes at two moments**, so during a switch it can show the retired instance and no instance receiving visitors for one read.
@@ -91,9 +93,25 @@ Refresh the Odoo list to read the host again. The Lanes view shows the latest mo
 
 ## How Launchplane reaches the host
 
-The application uses the Docker SDK over mutual TLS. The Compose environment names the scratch API in `LAUNCHPLANE_CONTAINER_HOST`, for example `tcp://docker-lp-scratch.shiny:2376`. Compose mounts the installation’s `tls/` directory at `/run/launchplane/tls` in both roles.
+The application uses the Docker SDK over mutual TLS with recorded attachments. `LAUNCHPLANE_DEFAULT_HOST` names the attachment for lanes without a host assignment. The web credential can check the listener's identity and availability. A private control host reader supplies the web process with inventory and redaction fingerprints over a Unix socket. The reader checks the caller's recorded request and Launchplane authentication before carrying a cancellation or give-up to the gate. The executor and control host reader keep the Docker executor key in their own mounts.
 
-`./scripts/deploy-control` provisions passwords for a fresh test bed and calls `./scripts/issue-certificates` when the client TLS files are missing. The certificate helper configures the scratch Docker listener and restarts Docker if that listener changes. The deploy command keeps the installed `.env` settings, private credentials and control data. Existing installs use the [offline upgrade](../README.md#upgrade-the-installed-control-site).
+`./scripts/deploy-control` provisions passwords for a fresh control bed. The test setup command prepares and verifies its paired attachment. Deployment waits up to 60 seconds for another control data operation to finish. The deploy command keeps the installed `.env` settings, private credentials and control data. Existing installs use the [offline upgrade](../README.md#upgrade-the-installed-control-site).
+
+### Attached hosts on throwaway beds
+
+Use `./scripts/prepare-bed-host CONTROL_HELPER SCRATCH_HELPER NAME SCRATCH_ADDRESS CLIENT_DAYS [SERVER_DAYS]` to prepare an assigned scratch host. The helper sets up HAProxy on port 2396 to authenticate the attachment and forward Docker API calls to the local socket. The control administrator runs `./upgrade-offline --guard python3 host_access.py attach NAME` from the installed control directory. That command records the attachment in Odoo and authorizes activation on the control host. The timer verifies both roles before making access available. Assign the host to a product before its first lane request. Existing lanes keep their recorded host.
+
+From the installed directory on control, run `./upgrade-offline --guard python3 host_access.py revoke NAME GENERATION` to revoke a client credential generation. The current generation is the directory named by `tls/hosts/NAME/current`. Control records the revocation before delivering its leaf fingerprints to scratch. Scratch adds them to HAProxy's denial list and restarts the listener, closing existing Docker API calls. The command waits for enforcement and reports “revocation pending” on timeout. The Hosts card shows the pending revocation while the timer retries. Docker keeps running. Revoking the current generation cuts off control's access to that host.
+
+The Hosts card reads Docker and shows the earlier expiry of the client certificate and the server certificate presented by the Docker API endpoint. It reports the check time, visible products and any part that failed or could not be read. Unregistered products are visible to operators. An administrator also sees renewal failures and when to act. Request history remains available if a product host is unreachable. When some hosts answer, `/running` includes their inventory and reports the other failures in `host_errors`.
+
+The timers renew the web and executor client certificates and the server certificate, including their issuers. The card shows the effective expiry and the server issuer's own expiry. Before showing Healthy, it checks the host, the lane worker and the last renewal result. Normal deployment checks the HAProxy configuration before loading it.
+
+Control keeps one directory per client generation. Both Odoo roles must connect with the replacement before control marks the old generation retired. Scratch checks its denial list first, so a later delivery of an earlier CA bundle leaves denied keys refused. Control exchanges certificate files through a temporary Docker container. Scratch preparation provisions its image. If Docker prunes the image, the next exchange pulls it again or the card names the image Docker could not pull.
+
+Scratch keeps the server key private. It publishes a replacement issuer when the current certificate has ten days left and changes certificates seven days after publication. Preparation accepts server lifetimes from ten through thirty days, leaving a margin after the publication window. Control copies the published issuers on each renewal check. On an assigned bed, run `systemctl start launchplane-host-renewal.service` on control to check immediately. To investigate a failure, read the host card and the journal for that service on control or `launchplane-host-trust.service` on scratch.
+
+HAProxy reloads gracefully during routine renewal, and Docker keeps running. Fresh calls using a retired credential are refused. Existing calls can finish for up to 30 minutes. A standalone Docker daemon restart can refuse visitor connections. The bed test records the refusals and longest observed interruption for each site. To check the Launchplane site from outside control, use `/web/health?db_server_status=1` with a request timeout.
 
 ## Choosing the test bed
 
@@ -133,4 +151,4 @@ The self-release, pre-upgrade, cold-fetch and OPW-sized watches have dedicated f
 uv run pytest -v tests/test_bed_what_is_running.py
 ```
 
-The host-cut case isolates the actual web process network and checks that an unreachable scratch returns an error.
+The host-cut case isolates the private reader's network and checks that an unreachable scratch returns an error.

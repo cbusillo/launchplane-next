@@ -1,7 +1,7 @@
 import logging
 import signal
-from contextlib import closing
-from threading import Event
+from contextlib import ExitStack
+from threading import Event, Thread
 from types import FrameType
 from typing import TYPE_CHECKING, cast
 
@@ -33,16 +33,26 @@ class LaneWorker(Command):
 
     @staticmethod
     def run(args: list[str]) -> None:
+        host_operations = "--host-operations" in args
+        if host_operations:
+            args = [option for option in args if option != "--host-operations"]
         config.parse_config(args, setup_logging=True)
         if TYPE_CHECKING:
-            from ..boundary import install
             from ..executor import restart_window
         else:
-            from odoo.addons.launchplane.boundary import install
             from odoo.addons.launchplane.executor import restart_window
 
         # noinspection PyUnnecessaryCast
         [database] = cast(list[str], config["db_name"])
+        if host_operations:
+            if TYPE_CHECKING:
+                from ..operations import serve_operations
+            else:
+                from odoo.addons.launchplane.operations import serve_operations
+
+            load_server_wide_modules()
+            serve_operations(Registry(database))  # pyright: ignore[reportUnknownArgumentType]
+            return
         with restart_window(lambda: requests_left_working(database)) as window:
             if window.stopped:
                 number = window.request()
@@ -52,45 +62,58 @@ class LaneWorker(Command):
                     log.error("The lane worker stopped at its crash limit while handling request %s.", number)
                 return
             load_server_wide_modules()
-            install()
             LaneWorker.serve(database)
 
     @staticmethod
     def serve(database: str) -> None:
         if TYPE_CHECKING:
-            from ..boundary import container_host
+            from ..boundary import process_secrets
             from ..executor import running_executor
+            from ..hosts import discover_hosts
             from ..self_move import BedLanes
             from ..store import RequestStore
         else:
-            from odoo.addons.launchplane.boundary import container_host
+            from odoo.addons.launchplane.boundary import process_secrets
             from odoo.addons.launchplane.executor import running_executor
+            from odoo.addons.launchplane.hosts import discover_hosts
             from odoo.addons.launchplane.self_move import BedLanes
             from odoo.addons.launchplane.store import RequestStore
 
+        from launchplane.docker_answers import ContainerHostError
         from launchplane.proxy import TraefikProxy
         from launchplane.record import Gate
         from launchplane.worker import SECONDS_BETWEEN_LOOKS, Worker
 
         # noinspection PyUnnecessaryCast
         registry = cast(Registry, Registry(database))
-        host = container_host()
-        with closing(host.client), running_executor():
-            store = RequestStore(registry, Gate(host))
+        with ExitStack() as shutdown, running_executor():
             stopped = Event()
-            lanes = BedLanes(host, TraefikProxy(host), store)
-            lanes.stopping = stopped
-            worker = Worker(store, lanes, host)
 
             def stop(_signal: int, _frame: FrameType | None) -> None:
                 stopped.set()
 
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
-            threads = worker.start()
-            while not stopped.wait(SECONDS_BETWEEN_LOOKS):
-                if any(not thread.is_alive() for thread in threads):
+            workers: dict[int | None, list[Thread]] = {}
+            unreachable: set[int] = set()
+            while not stopped.is_set():
+                hosts = discover_hosts(registry, set(workers), unreachable)
+                for target in hosts:
+                    try:
+                        host = target.connect(process_secrets)
+                    except ContainerHostError:
+                        continue
+                    shutdown.callback(host.client.close)
+                    store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
+                    proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
+                    lanes = BedLanes(host, proxy, store)
+                    lanes.stopping = stopped
+                    worker = Worker(store, lanes, host)
+                    threads = worker.start()
+                    for thread in threads:
+                        shutdown.callback(thread.join)
+                    shutdown.callback(worker.stop)
+                    workers[target.id] = threads
+                if any(not thread.is_alive() for threads in workers.values() for thread in threads):
                     raise SystemExit("An executor thread stopped unexpectedly. Check the worker log.")
-            worker.stop()
-            for thread in threads:
-                thread.join()
+                stopped.wait(SECONDS_BETWEEN_LOOKS)

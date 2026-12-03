@@ -1,10 +1,11 @@
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any, Literal, Self, cast
 
 from odoo import api, fields, http, models
-from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link
+from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link, files_on_unread_messages
 from odoo.exceptions import AccessError, UserError
 
 from launchplane.instance import Verdict, new_generation
@@ -30,6 +31,10 @@ def generate_release(_records: models.BaseModel) -> str:
     return new_generation()
 
 
+def wait_fingerprint(error: str) -> str:
+    return sha256(error.encode()).hexdigest()
+
+
 PREVIEW = re.compile(r"preview-([1-9][0-9]*)")
 EXPECTED_WORK_SECONDS = 60
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
@@ -41,6 +46,7 @@ class LaneRegistration(models.Model):
     _description = "Registered lane"
 
     product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    host_id = fields.Many2one("launchplane.host", readonly=True, ondelete="restrict", index=True)
     name = fields.Char(required=True)
     purpose = fields.Char(compute="_compute_purpose")
     change_number = fields.Char(compute="_compute_purpose")
@@ -69,7 +75,8 @@ class LaneRegistration(models.Model):
         if not lane:
             if not keep:
                 return None
-            lane = super().create([{"product_id": product, "name": "testing"}])
+            host = self.env["launchplane.product"].sudo().browse(product)["host_id"]
+            lane = super().create([{"product_id": product, "name": "testing", "host_id": host.id or False}])
         # noinspection PyUnresolvedReferences
         return lane._write_testing_hold(keep)
 
@@ -118,10 +125,12 @@ class MoveRequest(models.Model):
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
     lane_id = fields.Many2one("launchplane.lane.registration", readonly=True, index=True)
+    host_id = fields.Many2one("launchplane.host", readonly=True, index=True)
     asked_by_id = fields.Many2one("res.users", string="Requesting user", readonly=True, ondelete="set null")
     cancel_asked_by_id = fields.Many2one("res.users", string="Cancelling user", readonly=True, ondelete="set null")
     asked_by = fields.Char(string="Requested by", readonly=True)
     retry_at = fields.Datetime(readonly=True, index=True)
+    wait_error_digest = fields.Char(readonly=True, groups="base.group_no_one")
     needs_operator = fields.Boolean(readonly=True)
     waiting_since = fields.Datetime(readonly=True)
     waiting_for = fields.Char(readonly=True)
@@ -416,9 +425,8 @@ class RequestAttachment(models.Model):
         allowed = super()._access_domain(operation)
         if self.env.su or allowed.is_false():
             return allowed
-        hidden = fields.Domain("model", "=", "launchplane.request") & ~fields.Domain("id", "access", "read")
-        files = self.sudo()._search(fields.Domain("helpdesk_scope_message_ids", "any", hidden), bypass_access=True)
-        return allowed & ~fields.Domain("id", "in", files)
+        requests = fields.Domain("model", "=", "launchplane.request")
+        return allowed & ~fields.Domain("id", "in", files_on_unread_messages(self, requests))
 
     def _has_attachments_ownership(self, attachment_tokens: Iterable[str]) -> bool:
         if any(is_request_file(file) and not file.sudo(False).has_access("write") for file in self):

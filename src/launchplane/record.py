@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, model_validator
 from launchplane.data_set import login_of
 from launchplane.instance import LaneRoute, Verdict
 from launchplane.judge import Work
-from launchplane.secret_boundary import JsonValue, KnownSecrets, carries_a_secret, cleaned_value
+from launchplane.secret_boundary import JsonValue, KnownSecrets, cleaned_value
 from launchplane.steps import Command, PutBack, Sent
 from launchplane.telling import TO_PUT_BACK
 
@@ -47,7 +47,7 @@ class Gate:
         self.secrets = secrets
 
     def refuse(self, *values: JsonValue) -> None:
-        if carries_a_secret(list(values), self.secrets.secrets_seen()):
+        if self.clean(list(values)) != list(values):
             raise CarriesASecret(
                 "What was sent carries a secret Launchplane gave a lane, and the record keeps what was sent, so nothing was "
                 "written. Nothing was changed."

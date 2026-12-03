@@ -1,0 +1,23 @@
+global
+    user haproxy
+    group docker
+    ssl-load-extra-files key
+    tune.ssl.cachesize 0
+    hard-stop-after 30m
+
+defaults
+    mode http
+    timeout connect 5s
+    timeout client 30m
+    timeout server 30m
+
+listen docker-api
+    bind "${LAUNCHPLANE_TLS_ADDRESS}:2396" ssl crt /etc/launchplane-docker-tls/server/current/cert.pem ca-file /etc/launchplane-docker-tls/ca.pem verify required ssl-min-ver TLSv1.2 no-tls-tickets
+    acl web ssl_c_s_dn(OU) -m str web
+    acl reading method GET HEAD
+    acl web_read path_reg ^(/v[0-9]+\.[0-9]+)?/(_ping|version)$
+    http-request deny if { ssl_c_sha1,hex -m str -f /etc/launchplane-docker-tls/denied.lst }
+    http-request allow unless web
+    http-request allow if reading web_read
+    http-request deny
+    server docker /run/docker.sock

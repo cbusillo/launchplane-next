@@ -1,10 +1,21 @@
+from __future__ import annotations
+
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
-from odoo import fields, models
+from odoo import api, fields, models
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.backup import BackupFacts, Snapshot
+from launchplane.docker_answers import ContainerHostError
+from launchplane.instance import Unread
 from launchplane.product import Product
+from launchplane.secret_boundary import JsonValue
+
+if TYPE_CHECKING:
+    from .inventory import Snapshot as InventorySnapshot
 
 
 @dataclass(frozen=True)
@@ -84,3 +95,92 @@ def receipt(product: int, snapshot: Snapshot) -> dict[str, object]:
         "captured_at": snapshot.created.replace(tzinfo=None),
         "received_at": datetime.now(UTC).replace(tzinfo=None),
     }
+
+
+class BackupReading(BaseModel):
+    receipt_id: int
+    captured_at: datetime
+    received_at: datetime | None
+
+
+class BackupHealth(BaseModel):
+    verified: list[BackupReading]
+    testing_replica_missing: bool
+
+
+BACKUP_HEALTH = TypeAdapter(dict[int, BackupHealth | None])
+
+
+def live_backups(backups: Backup, observed: InventorySnapshot) -> dict[int, BackupHealth | None]:
+    from .hosts import lane_host
+    from .operations import OperationsUnavailable, call_operation, is_reader
+
+    result: dict[int, BackupHealth | None] = {}
+    by_host: dict[int, dict[str, JsonValue]] = {}
+    for product in backups.grouped("product_id"):
+        result[product.id] = None
+        try:
+            target = lane_host(backups.env, product.name, "testing")
+        except ContainerHostError:
+            continue
+        observation = observed.testing.get(target.id) if target is not None and target.id is not None else None
+        if observation is None or not observation.proxy_runs or target is None or target.id is None:
+            continue
+        data_set = observation.data_sets.get(product.name)
+        if isinstance(data_set, Unread) or (data_set is not None and observation.owners.get(product.name) != product.id):
+            continue
+        by_host.setdefault(target.id, {})[str(product.id)] = data_set
+    for host, data_sets in by_host.items():
+        try:
+            if is_reader():
+                body = backup_health_for_actor(backups.env, host, data_sets)
+            else:
+                reply = call_operation(backups.env, "backup_health", {"host": host, "data_sets": data_sets}, seconds=20)
+                if reply.status != 200:
+                    continue
+                body = reply.body
+            result.update(BACKUP_HEALTH.validate_python(body))
+        except ContainerHostError, OperationsUnavailable, ValidationError:
+            continue
+    return result
+
+
+def backup_health_for_actor(env: api.Environment, host_id: JsonValue, requested: JsonValue) -> JsonValue:
+    from .boundary import process_secrets
+    from .hosts import lane_host
+    from .requests import records
+
+    if not isinstance(requested, dict):
+        raise ValueError("The backup check needs product registrations.")
+    by_product = TypeAdapter(dict[int, str | None]).validate_python(requested)
+    receipts = records(env, Backup).search([("product_id", "in", list(by_product))])
+    result: dict[str, JsonValue] = {}
+    storage = None
+    filesystems = {}
+    with ExitStack() as connections:
+        for product, rows in receipts.grouped("product_id").items():
+            target = lane_host(env, product.name, "testing")
+            if target is None or target.id != host_id:
+                continue
+            if storage is None:
+                host = target.connect(process_secrets, reading=True)
+                connections.callback(host.client.close)
+                storage = host.lane_storage()
+                filesystems = storage.inventory()
+            data_set = by_product[product.id]
+            try:
+                replicas = storage.replicas(product.name, product.id, inventory=filesystems)
+                verified = verified_backups(rows, replicas)
+                origin = storage.testing_replica(filesystems, product.name, data_set) if data_set is not None else None
+                result[str(product.id)] = BackupHealth(
+                    verified=[
+                        BackupReading(
+                            receipt_id=backup.receipt_id, captured_at=backup.snapshot.created, received_at=backup.received_at
+                        )
+                        for backup in verified
+                    ],
+                    testing_replica_missing=origin is not None and all(backup.snapshot.name != origin for backup in verified),
+                ).model_dump(mode="json")
+            except ContainerHostError, KeyError, OSError, ValidationError:
+                result[str(product.id)] = None
+    return result

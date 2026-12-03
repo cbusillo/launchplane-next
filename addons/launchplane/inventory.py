@@ -1,25 +1,33 @@
-import os
+import json
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import partial
 from time import monotonic
-from typing import cast
+from typing import Any, cast
 
+from cryptography import x509
 from docker.errors import DockerException
 from odoo import api
 from odoo.http import request
+from psycopg2 import OperationalError
+from pydantic import BaseModel, ValidationError
 
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
+from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
 from launchplane.instance import InstanceState, OnHost, Reading, Unread
-from launchplane.judge import Standing, serving_data_set
+from launchplane.judge import Condition, Standing, serving_data_set
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
-from launchplane.running import running_answer
-from launchplane.secret_boundary import cleaned, cleaned_body
+from launchplane.running import RunningAnswer, running_answer
+from launchplane.secret_boundary import JsonValue, cleaned, cleaned_body
 
-from .boundary import container_host
-from .people import visible_products
+from .boundary import process_secrets
+from .executor import executor_running
+from .hosts import Host, HostRecord, attached_hosts, default_host_record, host_connection
+from .operations import OperationsUnavailable, call_operation, is_reader
+from .people import can_read_host, visible_products
 from .provenance import resolve
 from .requests import MoveRequest, records
 from .status import Owners, lane_owners, part_generations, part_owner
@@ -30,6 +38,9 @@ class InventoryUnavailable(Exception):
     pass
 
 
+INVENTORY_ATTEMPTS = 3
+
+
 @dataclass(frozen=True)
 class Snapshot:
     body: bytes
@@ -37,8 +48,138 @@ class Snapshot:
     lanes: dict[tuple[str, str], int | None]
     serving_builds: dict[tuple[str, str], str]
     data_sets: dict[tuple[str, str | None, str], int | None]
-    testing_data_sets: dict[str, str | Unread]
+    testing: dict[int, TestingObservation]
+
+
+class TestingObservation(BaseModel):
+    data_sets: dict[str, str | Unread]
+    owners: dict[str, int]
     proxy_runs: bool
+
+
+class InventoryAnswer(BaseModel):
+    body: str
+    owners: list[tuple[tuple[str, str, str], int]]
+    lanes: list[tuple[tuple[str, str], int | None]]
+    builds: list[tuple[tuple[str, str], str]]
+    data_sets: list[tuple[tuple[str, str | None, str], int | None]]
+    testing: dict[int, TestingObservation]
+
+    def snapshot(self) -> Snapshot:
+        return Snapshot(
+            self.body.encode(), dict(self.owners), dict(self.lanes), dict(self.builds), dict(self.data_sets), self.testing
+        )
+
+    @classmethod
+    def from_snapshot(cls, snapshot: Snapshot) -> InventoryAnswer:
+        return cls(
+            body=snapshot.body.decode(),
+            owners=list(snapshot.owners.items()),
+            lanes=list(snapshot.lanes.items()),
+            builds=list(snapshot.serving_builds.items()),
+            data_sets=list(snapshot.data_sets.items()),
+            testing=snapshot.testing,
+        )
+
+
+@dataclass(frozen=True)
+class Card:
+    products: str
+    condition: str
+    checked: str
+    expiry: str
+    problem: str
+    issuer_expiry: str = "Unavailable"
+
+
+def relative_time(value: datetime, now: datetime) -> str:
+    seconds = int((value - now).total_seconds())
+    minutes = abs(seconds) // 60
+    if minutes == 0:
+        return "in less than a minute" if seconds > 0 else "just now"
+    if minutes < 60:
+        duration = f"{minutes} min"
+    elif minutes < 1440:
+        hours = minutes // 60
+        duration = f"{hours} hour{'s' if hours != 1 else ''}"
+    else:
+        days = minutes // 1440
+        duration = f"{days} day{'s' if days != 1 else ''}"
+    return f"in {duration}" if seconds > 0 else f"{duration} ago"
+
+
+def describe_host(env: api.Environment, row: HostRecord) -> Card:
+    now = datetime.now(UTC)
+    try:
+        target = host_connection(row)
+    except ContainerHostError as failure:
+        return Card("", "Stuck", "just now", "Unavailable", str(failure))
+    renewal = renewal_problem(target, now)
+    if renewal and not can_read_host(env):
+        renewal = "The host's certificate renewal needs attention."
+    try:
+        certificate = x509.load_pem_x509_certificate((target.credentials / "cert.pem").read_bytes())
+    except OSError, ValueError:
+        problem = renewal or "The Docker client credential is unavailable. Control administrator acts next."
+        return Card("", "Stuck", "just now", "Unavailable", problem)
+    try:
+        serving = server_certificate(target.address, target.credentials)
+        issuer = x509.load_der_x509_certificate(serving.issuer).not_valid_after_utc
+        issuer_expiry = relative_time(issuer, now)
+        expires_at = min(certificate.not_valid_after_utc, serving.expires, issuer)
+        expiry = relative_time(expires_at, now)
+    except OSError, ValueError:
+        problem = renewal or "The Docker server certificate could not be checked. Control administrator acts next."
+        return Card("", "Stuck", "just now", "Unavailable", problem)
+    if not renewal and certificate.not_valid_after_utc <= now + RENEW_BEFORE:
+        renewal = "Certificate renewal is due. Control administrator acts next."
+    try:
+        snapshot = read_from_host(env, visible_products(env), target)
+    except InventoryUnavailable as failure:
+        problem = " ".join([str(failure), renewal or "Control administrator acts next."])
+        return Card("", "Stuck", "just now", expiry, problem, issuer_expiry)
+    return summarize_host(snapshot, renewal, expiry, issuer_expiry)
+
+
+def summarize_host(snapshot: Snapshot, renewal: str, expiry: str, issuer_expiry: str) -> Card:
+    answer = json.loads(snapshot.body)
+    owned = {lane for lane, owner in snapshot.lanes.items() if owner is not None}
+    registered = {name for name, _ in owned}
+    discovered = {name for name, _ in snapshot.lanes} - registered
+    products = ", ".join(sorted(registered | {f"{name} (unregistered)" for name in discovered}))
+    checked = relative_time(datetime.fromisoformat(answer["read_at"]), datetime.now(UTC))
+    problems = [line for lane in answer["lanes"] for line in card_problems(lane)]
+    if not executor_running():
+        problems.insert(0, "The lane worker is stopped. Control administrator acts next.")
+    if renewal:
+        problems.insert(0, renewal)
+    inactive = any(
+        check["answers"] is False and not check["shows_back_soon_page"] and (check["product"], check["lane"]) in owned
+        for check in answer["web_addresses"]
+    )
+    condition = "Down" if inactive else "Stuck" if problems else "Healthy"
+    return Card(products, condition, checked, expiry, "\n".join(problems), issuer_expiry)
+
+
+def card_problems(lane: dict[str, Any]) -> list[str]:
+    findings = list(dict.fromkeys([*lane["problems"], *lane["left_unfinished"]]))
+    if not findings and lane["condition"] != Condition.GOOD:
+        findings.append(str(lane["condition"]).capitalize())
+    return [f"{lane['product']} · {lane['lane']}: {finding}" for finding in findings]
+
+
+def renewal_problem(target: Host, now: datetime) -> str:
+    root = target.credentials.parent
+    try:
+        status = json.loads((root / "renewal.json").read_text())
+        if failure := status.get("error"):
+            due = relative_time(datetime.fromisoformat(status["due"]), now)
+            return f"{failure} Control administrator acts next. Action due {due}."
+        if now - datetime.fromisoformat(status["checked"]) > RENEWAL_STALE:
+            return "Certificate renewal is behind its check window. Control administrator acts next."
+    except OSError, ValueError, TypeError, KeyError:
+        return "Renewal result unavailable. Control administrator acts next."
+    return ""
 
 
 def serving_builds(status: Status, secrets: frozenset[str]) -> dict[tuple[str, str], str]:
@@ -66,7 +207,7 @@ def read_snapshot(env: api.Environment) -> Snapshot:
     env["launchplane.product"].check_access("read")
     products = visible_products(env)
     if not request:
-        return read_from_host(env, products)
+        return read_hosts(env, products)
     # noinspection PyUnnecessaryCast
     readings = cast(
         dict[tuple[api.Environment, frozenset[int] | None], Snapshot],
@@ -74,8 +215,78 @@ def read_snapshot(env: api.Environment) -> Snapshot:
     )
     key = (env, frozenset(products) if products is not None else None)
     if key not in readings:
-        readings[key] = read_from_host(env, products)
+        readings[key] = read_hosts(env, products)
     return readings[key]
+
+
+def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
+    answers: list[Snapshot] = []
+    failures: dict[str, str] = {}
+    rows = inventory_hosts(env, products)
+    if products is not None and not rows:
+        empty = (
+            RunningAnswer(
+                read_at=datetime.now(UTC),
+                instances=[],
+                background_services=[],
+                data_sets=[],
+                networks=[],
+                web_addresses=[],
+                lanes=[],
+                requests=[],
+                cancels=[],
+            )
+            .model_dump_json()
+            .encode()
+        )
+        return Snapshot(empty, {}, {}, {}, {}, {})
+    for row in rows:
+        try:
+            answers.append(read_from_host(env, products, host_connection(row)))
+        except (ContainerHostError, InventoryUnavailable) as failure:
+            failures[str(row.name)] = str(failure)
+    if not answers:
+        raise InventoryUnavailable(next(iter(failures.values()), "Launchplane has no configured host."))
+    if len(answers) == 1 and not failures:
+        return answers[0]
+    bodies = [json.loads(answer.body) for answer in answers]
+    body: dict[str, Any] = {
+        key: min(other[key] for other in bodies) if key == "read_at" else [item for other in bodies for item in other[key]]
+        for key in bodies[0]
+    }
+    if failures:
+        body["host_errors"] = failures
+    lanes: dict[tuple[str, str], int | None] = {}
+    data_sets: dict[tuple[str, str | None, str], int | None] = {}
+    for answer in answers:
+        lanes.update((key, value) for key, value in answer.lanes.items() if value is not None)
+        data_sets.update((key, value) for key, value in answer.data_sets.items() if value is not None)
+    return Snapshot(
+        json.dumps(body).encode(),
+        {key: value for answer in answers for key, value in answer.owners.items()},
+        lanes,
+        {key: value for answer in answers for key, value in answer.serving_builds.items()},
+        data_sets,
+        {key: value for answer in answers for key, value in answer.testing.items()},
+    )
+
+
+def inventory_hosts(env: api.Environment, products: set[int] | None) -> list[HostRecord]:
+    hosts = attached_hosts(env, products)
+    if products:
+        legacy = records(env, MoveRequest).search_count(
+            [
+                ("product_id", "in", sorted(products)),
+                ("host_id", "=", False),
+                "|",
+                ("lane_id", "=", False),
+                ("lane_id.host_id", "=", False),
+            ],
+            limit=1,
+        )
+        if legacy and (default := default_host_record(env)) and default not in hosts:
+            hosts.append(default)
+    return hosts
 
 
 def visible_generations(store: RequestStore, parts: OnHost, products: set[int]) -> set[str]:
@@ -86,23 +297,60 @@ def visible_generations(store: RequestStore, parts: OnHost, products: set[int]) 
         return {str(row.generation) for row in rows}
 
 
-def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
+def read_from_host(env: api.Environment, products: set[int] | None, target: Host) -> Snapshot:
+    if is_reader():
+        return read_inventory(env, products, target)
+    try:
+        answer = call_operation(env, "inventory", {"host": target.id}, seconds=INVENTORY_SECONDS + 1)
+        if answer.status != 200:
+            problem = answer.body.get("error") if isinstance(answer.body, dict) else None
+            raise InventoryUnavailable(problem if isinstance(problem, str) else "Launchplane could not read the assigned host.")
+        return InventoryAnswer.model_validate(answer.body).snapshot()
+    except (OperationsUnavailable, ValidationError) as error:
+        raise InventoryUnavailable("The control host reader could not check the assigned host.") from error
+
+
+def read_for_actor(env: api.Environment, host_id: JsonValue) -> JsonValue:
+    env["launchplane.product"].check_access("read")
+    products = visible_products(env)
+    rows = inventory_hosts(env, products)
+    for row in rows:
+        if row.id == host_id:
+            snapshot = read_inventory(env, products, host_connection(row))
+            return InventoryAnswer.from_snapshot(snapshot).model_dump(mode="json")
+    raise InventoryUnavailable("The requested host is unavailable.")
+
+
+def read_inventory(env: api.Environment, products: set[int] | None, target: Host) -> Snapshot:
+    for attempt in range(INVENTORY_ATTEMPTS):
+        try:
+            return inventory_once(env, products, target)
+        except InventoryUnavailable as error:
+            origin = error.__cause__
+            if not isinstance(origin, RecordError) or not isinstance(origin.__cause__, OperationalError):
+                raise
+            if attempt == INVENTORY_ATTEMPTS - 1:
+                raise
+    raise InventoryUnavailable("Launchplane could not read the assigned host.")
+
+
+def inventory_once(env: api.Environment, products: set[int] | None, target: Host) -> Snapshot:
     deadline = monotonic() + INVENTORY_SECONDS
     owners: Owners = {}
     settings: dict[tuple[str, str], LaneDescription] = {}
 
-    if not os.environ.get("LAUNCHPLANE_CONTAINER_HOST"):
-        raise InventoryUnavailable("Reading the scratch host failed because no host is configured.")
     try:
-        host = container_host()
-    except (DockerException, OSError) as error:
+        host = target.connect(process_secrets, reading=True)
+    except (ContainerHostError, DockerException, OSError) as error:
         raise InventoryUnavailable(
             "Opening the scratch connection failed. Check the host address and client certificates."
         ) from error
     with closing(host.client):
         try:
             host.inventory_deadline = deadline
-            store = RequestStore(env.registry, Gate(host), env, inventory_deadline=deadline)
+            store = RequestStore(
+                env.registry, Gate(host), env, inventory_deadline=deadline, host_id=target.id, default=target.is_default
+            )
             if products is not None:
                 host.inventory_generations = partial(visible_generations, store, products=products)
 
@@ -115,7 +363,7 @@ def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
 
             lanes = Lanes(
                 host,
-                TraefikProxy(host),
+                TraefikProxy(host, attached_address=None if target.is_default else target.address),
                 read_working=store.working,
                 read_unfinished=store.unfinished,
                 read_cancels=store.recent_cancels,
@@ -131,16 +379,29 @@ def read_from_host(env: api.Environment, products: set[int] | None) -> Snapshot:
         builds = serving_builds(status, host.secrets_seen())
         registrations = lane_owners(status.reading, owners)
         testing_data_sets: dict[str, str | Unread] = {}
+        testing_owners: dict[str, int] = {}
         for judged in status.lanes:
             testing = judged.lane
-            if testing.lane == "testing" and (data_set := serving_data_set(testing)) is not None:
+            if testing.lane != "testing":
+                continue
+            if (data_set := serving_data_set(testing)) is not None:
                 testing_data_sets[testing.product] = data_set
+            owner = registrations.get((testing.product, testing.lane))
+            if owner is not None:
+                testing_owners[testing.product] = owner
         return Snapshot(
             cleaned_body(body, "application/json", host.secrets_seen()),
             owners,
             registrations,
             builds,
             {(d.product, d.lane, d.data_set): part_owner(owners, d) for d in status.reading.parts.data_sets},
-            testing_data_sets,
-            status.reading.proxy.runs,
+            {
+                target.id: TestingObservation(
+                    data_sets=testing_data_sets,
+                    owners=testing_owners,
+                    proxy_runs=status.reading.proxy.runs,
+                )
+            }
+            if target.id is not None
+            else {},
         )

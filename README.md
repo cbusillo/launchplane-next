@@ -52,7 +52,7 @@ Declare product-specific text anonymization under `odoo.testing.anonymize`. For 
 
 If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. List known public metadata whose field name resembles a credential under `odoo.testing.safe_fields`, for example `{"x.integration":["x_public_key_label"]}`. The independent check still checks declared fields for credential-shaped values, checks raw database columns, and reports all blocking models. The copy stays closed until it passes. Scrub removes copied passwords, API keys, OAuth tokens, two-factor secrets, trusted devices, IAP accounts and session files. The filestore stays with the database.
 
-On the two-host test bed, the regular scratch connection points to the testing and replica host. Set `LAUNCHPLANE_BACKUP_SOURCE` and `LAUNCHPLANE_BACKUP_SOURCE_DATASET` to the assigned production fixture host and delegated root. Its existing client certificates live in the control deployment's `tls/production` directory. `setup-bed-tests` reads the paired scratch and the pinned Odoo image from the deployment and checkout. The Lanes and Requests views show the backup, hold and reason for waiting.
+On the two-host test bed, the regular scratch connection points to the testing and replica host. Set `LAUNCHPLANE_BACKUP_SOURCE` and `LAUNCHPLANE_BACKUP_SOURCE_DATASET` to the assigned production fixture host and delegated root. Its existing client certificates live in the control deployment's executor-only `executor-tls/production` directory. `setup-bed-tests` reads the paired scratch and the pinned Odoo image from the deployment and checkout. The Lanes and Requests views show the backup, hold and reason for waiting.
 
 ZFS-reported data errors make the affected replicas unverified. An error that ZFS cannot locate makes the pool's replicas unverified until storage can confirm they are readable.
 
@@ -93,7 +93,7 @@ While an offline upgrade is pending or activating, operator commands that write 
 
 On a bed that ran the prototype, the upgrade also stops, disables and removes that service and its installed command. Replace bookmarks and API URLs on port 8700 with the Odoo URL on 8701. The browser opens **Launchplane → Lanes** at `/odoo/launchplane-lanes`. API callers use the same request and inventory paths with a scoped Odoo bearer.
 
-A fresh bed gets its scratch certificates through `./scripts/deploy-control`. The client material goes into the installation’s `tls/` directory. See [the bed settings](docs/what-is-running.md#choosing-the-test-bed).
+A fresh bed gets its paired scratch attachment through `./scripts/setup-bed-tests`. The web and executor use separate credentials. See [the bed settings](docs/what-is-running.md#choosing-the-test-bed).
 
 ## Client issue reports
 

@@ -30,6 +30,7 @@ CONTROL = urlsplit(LAUNCHPLANE_URL)
 CONTROL_ADDRESS, CONTROL_PORT = CONTROL.hostname or "", CONTROL.port or 80
 
 PAUSE_THAT_KEEPS_CLIENT_PORTS_FREE = 0.02
+SCRATCH_DOCKER_PORT = int(os.getenv("LAUNCHPLANE_TEST_DOCKER_PORT", "2396"))
 
 needs_test_bed = pytest.mark.skipif(
     not LAUNCHPLANE_URL, reason="needs the test bed: set LAUNCHPLANE_URL, e.g. http://launchplane.shiny:8701"
@@ -121,10 +122,10 @@ def odoo_exec(service: Literal["odoo", "worker"], *args: str, given: str | None 
     return on_control(f"{odoo_compose()} exec -T {service} {shlex.join(args)}", given=given)
 
 
-def odoo_shell(source: str) -> str:
+def odoo_shell(source: str, *, executor: bool = False) -> str:
     shell = "export PGPASSWORD=$(cat /run/secrets/odoo_password); exec odoo shell -c /etc/odoo.conf --no-http --log-level=error"
-    web = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")
-    command = ("docker", "exec", "-i", web) if web else ("docker", "compose", "exec", "-T", "odoo")
+    role = os.getenv("LAUNCHPLANE_WORKER_CONTAINER" if executor else "LAUNCHPLANE_CONTROL_CONTAINER")
+    command = ("docker", "exec", "-i", role) if role else ("docker", "compose", "exec", "-T", "worker" if executor else "odoo")
     return on_control(control_data_command(odoo_directory(), *command, "sh", "-ec", shell), given=source)
 
 
@@ -156,12 +157,13 @@ def launchplane_answers() -> bool:
         return False
 
 
-def odoo_pid(service: Literal["odoo", "worker"]) -> int:
-    name = os.getenv("LAUNCHPLANE_CONTROL_CONTAINER" if service == "odoo" else "LAUNCHPLANE_WORKER_CONTAINER")
+def odoo_pid(service: Literal["odoo", "worker", "reader"]) -> int:
+    names = {"odoo": "LAUNCHPLANE_CONTROL_CONTAINER", "worker": "LAUNCHPLANE_WORKER_CONTAINER"}
+    name = os.getenv(names[service]) if service in names else None
     if name:
         return int(on_control(f'docker inspect --format "{{{{.State.Pid}}}}" {shlex.quote(name)}').strip())
     candidates = f"{odoo_compose()} ps -aq {service}"
-    if service == "worker" and (web := os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")):
+    if service in ("worker", "reader") and (web := os.getenv("LAUNCHPLANE_CONTROL_CONTAINER")):
         project = shlex.quote('{{index .Config.Labels "com.docker.compose.project"}}')
         candidates = (
             f"project=$(docker inspect --format {project} {shlex.quote(web)}) && "
@@ -240,7 +242,7 @@ def unfinished_requests() -> list[dict[str, Any]]:
     return body["unfinished"]
 
 
-def request_ended(request: int, *, seconds: float = 120) -> dict[str, Any]:
+def request_ended(request: int, *, seconds: float = 120, with_answer: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {}
 
     def has_ended() -> bool:
@@ -249,7 +251,9 @@ def request_ended(request: int, *, seconds: float = 120) -> dict[str, Any]:
         if status == 503:
             return False
         assert status == 200, result
-        return result["stands"] in ("done", "failed", "cancelled", "replaced")
+        if result["stands"] == "done":
+            return not with_answer or isinstance(result["answer"], dict)
+        return result["stands"] in ("failed", "cancelled", "replaced")
 
     wait_for(has_ended, seconds=seconds)
     return result
@@ -300,12 +304,17 @@ def read_running() -> dict[str, Any]:
 
 def read_product_running(product: str) -> dict[str, Any]:
     return json.loads(
-        odoo_shell(f"""
-from odoo.addons.launchplane.inventory import read_from_host
+        odoo_shell(
+            f"""
+import os
+from odoo.addons.launchplane.inventory import read_hosts
 
+os.environ["LAUNCHPLANE_HOST_OPERATIONS"] = "1"
 product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
-print(read_from_host(env, {{product.id}}).body.decode())
-""")
+print(read_hosts(env, {{product.id}}).body.decode())
+""",
+            executor=True,
+        )
     )
 
 
@@ -357,15 +366,27 @@ class RequestLoop:
     answers: list[str] = field(default_factory=list[str])
     failures: list[str] = field(default_factory=list[str])
     running: bool = True
+    outage_since: float | None = None
+    longest_outage: float = 0
+    last_answer_at: float = 0
 
     def run(self) -> None:
         while self.running:
+            started = time.monotonic()
             try:
                 self.answers.append(self.request_once())
+                self.last_answer_at = time.monotonic()
+                if self.outage_since is not None:
+                    self.longest_outage = max(self.longest_outage, self.last_answer_at - self.outage_since)
+                    self.outage_since = None
             # Every answer that is not whole counts: one cut off mid-body is no OSError.
             except (OSError, http.client.HTTPException, UnexpectedAnswer) as error:
                 self.failures.append(f"{datetime.now(UTC):%H:%M:%S.%f} {error!r}")
+                if self.outage_since is None:
+                    self.outage_since = started
             time.sleep(PAUSE_THAT_KEEPS_CLIENT_PORTS_FREE)
+        if self.outage_since is not None:
+            self.longest_outage = max(self.longest_outage, time.monotonic() - self.outage_since)
 
     def answers_in_order(self) -> list[str]:
         return [answer for index, answer in enumerate(self.answers) if index == 0 or self.answers[index - 1] != answer]

@@ -4,7 +4,7 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from odoo import api, models
+from odoo import api, fields, models
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.sql_db import connection_info_for  # pyright: ignore[reportUnknownVariableType]
@@ -61,6 +61,7 @@ from .requests import (
     as_request,
     readable_links,
     records,
+    wait_fingerprint,
     with_history,
 )
 from .status import lane_owners
@@ -96,12 +97,30 @@ def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher
 
 class RequestStore:
     def __init__(
-        self, registry: Registry, gate: Gate, reader: api.Environment | None = None, *, inventory_deadline: float | None = None
+        self,
+        registry: Registry,
+        gate: Gate,
+        reader: api.Environment | None = None,
+        *,
+        inventory_deadline: float | None = None,
+        host_id: int | None = None,
+        default: bool = False,
     ) -> None:
         self.registry = registry
         self.gate = gate
         self.reader = reader
         self.inventory_deadline = inventory_deadline
+        self.host_id = host_id
+        self.default = default
+
+    def on_host(self) -> fields.Domain:
+        unassigned = fields.Domain("host_id", "=", False)
+        lane_host = fields.Domain("lane_id.host_id", "=", self.host_id or False)
+        if self.host_id is None:
+            return unassigned & (fields.Domain("lane_id", "=", False) | lane_host)
+        if self.default:
+            lane_host |= fields.Domain("lane_id", "=", False) | fields.Domain("lane_id.host_id", "=", False)
+        return fields.Domain("host_id", "=", self.host_id) | (unassigned & lane_host)
 
     @contextmanager
     def transaction(self) -> Generator[api.Environment]:
@@ -419,7 +438,13 @@ class RequestStore:
                 lanes = env["launchplane.lane.registration"]
                 registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
                 if not registration:
-                    registration = lanes.create({"product_id": product.id, "name": asked.lane})
+                    if not self.matches_host(product["host_id"].id):
+                        raise Refused("The product's host changed during admission. Retry the request.")
+                    registration = lanes.create({"product_id": product.id, "name": asked.lane, "host_id": self.host_id or False})
+                elif not self.matches_host(registration["host_id"].id):
+                    raise Refused("The lane's host changed during admission. Retry the request.")
+                elif not registration["host_id"] and self.host_id:
+                    registration.write({"host_id": self.host_id})
                 matching = model.create(
                     asked.model_dump(mode="json")
                     | {
@@ -428,12 +453,16 @@ class RequestStore:
                         "asked_by_id": by,
                         "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None),
                         "lane_id": registration.id,
+                        "host_id": registration["host_id"].id or False,
                         "product_id": product.id,
                     }
                 )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
             records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
             return as_request(matching)
+
+    def matches_host(self, assigned: int | bool) -> bool:
+        return assigned == (self.host_id or False) or (self.default and assigned is False)
 
     def read(self, request: int) -> Kept | None:
         with self.transaction() as env:
@@ -442,27 +471,28 @@ class RequestStore:
 
     def unfinished(self) -> list[Kept]:
         with self.transaction() as env:
-            rows = records(env, MoveRequest).search([("stands", "in", ["waiting", "working"])])
+            rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["waiting", "working"])])
             links = readable_links(rows)
             return [with_history(row, links=links) for row in rows]
 
     def working(self) -> dict[tuple[str, str], Work]:
         with self.transaction() as env:
-            rows = records(env, MoveRequest).search([("stands", "=", "working")])
+            rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "=", "working")])
             return {(str(row.product), str(row.lane)): Work(row.work) for row in rows}
 
     def recent_cancels(self) -> list[Request]:
         since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=MINUTES_AN_ENDED_REQUEST_IS_SHOWN)
         with self.transaction() as env:
             rows = records(env, MoveRequest).search(
-                [("ended_at", ">", since), "|", ("cancel_asked_at", "!=", False), ("stands", "=", "replaced")], order="id"
+                [*self.on_host(), ("ended_at", ">", since), "|", ("cancel_asked_at", "!=", False), ("stands", "=", "replaced")],
+                order="id",
             )
             links = readable_links(rows)
             return [as_request(row, links=links) for row in rows]
 
     def next_up(self) -> list[Request]:
         with self.transaction() as env:
-            rows = records(env, MoveRequest).search([("stands", "in", ["working", "waiting"])], order="id")
+            rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["working", "waiting"])], order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
             heads = [
                 next((row for row in lane if row.stands == "working"), None)
@@ -516,6 +546,7 @@ class RequestStore:
             request.write(
                 {
                     "error": error,
+                    "wait_error_digest": wait_fingerprint(error) if isinstance(error, str) else False,
                     "waiting_since": since,
                     "needs_operator": needs_operator,
                     "waiting_for": waiting_for,
@@ -570,13 +601,16 @@ class RequestStore:
             lock_lane(env, name, lane_name)
             lanes = records(env, LaneRegistration)
             lane = lanes.search([("product_id", "=", product.id), ("name", "=", lane_name)], limit=1)
+            assigned = lane["host_id"] if lane else product["host_id"]
+            if not self.matches_host(assigned.id):
+                raise Refused("The lane's host changed while checking its settings. Retry the change.")
             settings: dict[str, object] = lane["settings"] or {}
             actual = {key: value for key, value in (settings | changes).items() if value is not None}
             self.description(product).with_testing_settings(actual)
             if lane:
                 lane.write({"settings": actual})
             else:
-                lanes.create({"product_id": product.id, "name": lane_name, "settings": actual})
+                lanes.create({"product_id": product.id, "name": lane_name, "host_id": self.host_id or False, "settings": actual})
             return actual
 
     @contextmanager

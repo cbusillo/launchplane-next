@@ -1,25 +1,24 @@
-import asyncio
 import logging
 import re
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
+from socket import SHUT_RDWR, socket
+from threading import Event, Timer
+from typing import cast
 
-from aiodocker import DockerError
-from aiodocker.containers import DockerContainer
-from aiodocker.stream import Stream
-from aiohttp import ClientError
 from docker import DockerClient
-from docker.errors import NotFound
+from docker.errors import DockerException, NotFound
 from docker.models.containers import Container
+from docker.utils.socket import frames_iter  # pyright: ignore[reportUnknownVariableType]
+from requests.exceptions import RequestException
 
 from launchplane.backup import Snapshot
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_result
-from launchplane.host_images import async_client
 from launchplane.storage import HELPER_IMAGE, Storage, storage_helper
 from launchplane.zfs_clone import BACKUP, OWNER, RESUME_GUID
 
@@ -65,60 +64,76 @@ def stop_transfer(host: BackupHost, name: str, label: str) -> None:
         found.remove(force=True)
 
 
-async def transfer_output(stream: Stream) -> str:
-    output = b""
-    while (message := await stream.read_out()) is not None:
-        output = (output + message.data)[-ERROR_LIMIT:]
-    return output.decode(errors="replace").strip()
+type Frames = Iterator[tuple[int, bytes]]
 
 
-async def copy_stream(source: Stream, destination: Stream) -> tuple[int, str]:
+def frames(connection: socket) -> Frames:
+    return frames_iter(connection, tty=False)  # pyright: ignore[reportUnknownVariableType]
+
+
+def copy_stream(source: Frames, destination: socket) -> tuple[int, str]:
     size, error = 0, b""
-    while (message := await source.read_out()) is not None:
-        if message.stream == 1:
-            await destination.write_in(message.data)
-            size += len(message.data)
+    for stream, data in source:
+        if stream == 1:
+            destination.sendall(data)
+            size += len(data)
         else:
-            error = (error + message.data)[-ERROR_LIMIT:]
+            error = (error + data)[-ERROR_LIMIT:]
     return size, error.decode(errors="replace").strip()
 
 
-async def send_stream(
-    sender: DockerContainer, receiver: DockerContainer, send: list[str], receive: list[str], seconds: float
-) -> int:
-    sending, receiving = await asyncio.gather(
-        sender.exec(send, stdout=True, stderr=True), receiver.exec(receive, stdin=True, stdout=True, stderr=True)
-    )
+def transfer_output(connection: socket) -> str:
+    output = b""
+    for _, data in frames(connection):
+        output = (output + data)[-ERROR_LIMIT:]
+    return output.decode(errors="replace").strip()
+
+
+def stop_streams(*connections: socket) -> None:
+    for connection in connections:
+        with suppress(OSError):
+            connection.shutdown(SHUT_RDWR)
+
+
+def send_stream(source: TransferHost, target: TransferHost, send: list[str], receive: list[str], seconds: float) -> int:
+    sender, receiver = source.client.api, target.client.api
+    sending: str = sender.exec_create(source.container, send)["Id"]  # pyright: ignore[reportUnknownMemberType]
+    receiving: str = receiver.exec_create(target.container, receive, stdin=True)["Id"]  # pyright: ignore[reportUnknownMemberType]
+    expired = Event()
     try:
-        async with asyncio.timeout(seconds), receiving.start() as stream_in, sending.start() as stream_out:
-            report = asyncio.create_task(transfer_output(stream_in))
+        with (
+            closing(cast(socket, receiver.exec_start(receiving, socket=True))) as stream_in,  # pyright: ignore[reportUnknownMemberType]
+            closing(cast(socket, sender.exec_start(sending, socket=True))) as stream_out,  # pyright: ignore[reportUnknownMemberType]
+        ):
+
+            def expire() -> None:
+                expired.set()
+                stop_streams(stream_out, stream_in)
+
+            watchdog = Timer(seconds, expire)
+            watchdog.start()
             try:
-                size, send_error = await copy_stream(stream_out, stream_in)
-                if (await sending.inspect())["ExitCode"] != 0:
+                size, send_error = copy_stream(frames(stream_out), stream_in)
+                if expired.is_set():
+                    raise TimeoutError("The backup transfer deadline expired.")
+                if sender.exec_inspect(sending)["ExitCode"] != 0:  # pyright: ignore[reportUnknownMemberType]
                     raise ContainerHostRefused(f"ZFS could not send the backup: {send_error}")
-                receive_error = await report
-                if (await receiving.inspect())["ExitCode"] != 0:
+                receive_error = transfer_output(stream_in)
+                if expired.is_set():
+                    raise TimeoutError("The backup transfer deadline expired.")
+                if receiver.exec_inspect(receiving)["ExitCode"] != 0:  # pyright: ignore[reportUnknownMemberType]
                     raise ContainerHostRefused(f"ZFS could not receive the backup: {receive_error}")
                 return size
             finally:
-                if not report.done():
-                    report.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await report
-    except ClientError, DockerError, OSError, ContainerHostRefused:
-        with suppress(ClientError, DockerError, OSError):
+                watchdog.cancel()
+                stop_streams(stream_out, stream_in)
+    except DockerException, RequestException, OSError, ContainerHostRefused:
+        with suppress(DockerException, RequestException, OSError):
             for _ in range(RECEIVE_CLOSE_CHECKS):
-                if not (await receiving.inspect())["Running"]:
+                if not receiver.exec_inspect(receiving)["Running"]:  # pyright: ignore[reportUnknownMemberType]
                     break
-                await asyncio.sleep(0.1)
+                time.sleep(0.1)
         raise
-
-
-async def transfer_between(source: TransferHost, target: TransferHost, send: list[str], receive: list[str], seconds: float) -> int:
-    async with async_client(source.client) as sending, async_client(target.client) as receiving:
-        source_helper = sending.containers.container(source.container)  # pyright: ignore[reportUnknownMemberType]
-        target_helper = receiving.containers.container(target.container)  # pyright: ignore[reportUnknownMemberType]
-        return await send_stream(source_helper, target_helper, send, receive, seconds)
 
 
 def resume_guid(target: Storage, token: str) -> str | None:
@@ -267,8 +282,8 @@ def transfer(
         destination,
     ]
     try:
-        return asyncio.run(transfer_between(source, target, send, receive, seconds))
-    except (ClientError, DockerError, OSError) as error:
+        return send_stream(source, target, send, receive, seconds)
+    except (DockerException, RequestException, OSError) as error:
         raise ContainerHostError(f"Backup transfer to {target.address} did not complete: {error}") from error
 
 
