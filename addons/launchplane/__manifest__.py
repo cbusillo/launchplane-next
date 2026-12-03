@@ -7,6 +7,9 @@
     "license": "LGPL-3",
     "depends": ["mail", "authentik_sso", "house_standard", "helpdesk_mgmt_team_portal_scope"],
     "application": True,
+    "assets": {
+        "web.assets_backend": ["launchplane/static/src/home/*"],
+    },
     "post_load": "install",
     "data": [
         "security/factory_login.xml",
@@ -20,5 +23,6 @@
         "security/operations/ir.access.csv",
         "views/status.xml",
         "views/hosts.xml",
+        "views/home.xml",
     ],
 }

@@ -13,6 +13,7 @@ class Product(models.Model):
 
     team_id = fields.Many2one("helpdesk.ticket.team", required=True, ondelete="restrict", copy=False)
     name = fields.Char(compute="_compute_name", inverse="_inverse_name", store=True, required=True, copy=True)
+    label = fields.Char(string="Display label")
     description = Description()
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
@@ -32,6 +33,11 @@ class Product(models.Model):
     def _inverse_name(self) -> None:
         for product in self:
             product["team_id"].with_context(lang="en_US").name = product["name"]
+
+    @api.depends("name", "label")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_display_name(self) -> None:
+        for product in self:
+            product.display_name = product.label or product.name
 
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:

@@ -8,6 +8,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import requests
 
+from launchplane.control_release import PRODUCT
+
 URL = os.environ.get("LAUNCHPLANE_PROOF_URL", "")
 pytestmark = pytest.mark.skipif(not URL, reason="needs the assigned HTTPS control guest and test identity provider")
 
@@ -66,39 +68,59 @@ def test_refused_sign_in_ends_at_a_static_page(browser: requests.Session) -> Non
     page = browser.get(URL + refusal.headers["Location"], timeout=10)
     assert page.status_code == 403 and "<h1>Sign-in refused</h1>" in page.text and not page.history
     assert page.headers["Content-Type"].partition(";")[0] == "text/html"
-    assert browser.get(URL + "/odoo/launchplane-products", timeout=10).status_code == 401
+    assert browser.get(URL + "/odoo/launchplane-home", timeout=10).status_code == 401
 
 
 def test_door_refuses_the_bed_app_token_pair(browser: requests.Session) -> None:
     refusal = sign_in(browser, "launchplane-beds")
     assert refusal.status_code == 303 and refusal.headers["Location"].startswith("/web/login?oauth_error=")
-    assert browser.get(URL + "/odoo/launchplane-products", timeout=10).status_code == 401
+    assert browser.get(URL + "/odoo/launchplane-home", timeout=10).status_code == 401
 
 
 def test_director_sees_one_product_and_can_sign_out(browser: requests.Session) -> None:
     result = sign_in(browser, "director")
-    assert result.status_code == 303 and result.headers["Location"].endswith("/odoo/launchplane-products")
-    home = browser.get(URL + "/odoo/launchplane-products", timeout=10)
+    assert result.status_code == 303 and result.headers["Location"].endswith("/odoo/launchplane-home")
+    home = browser.get(URL + "/odoo/launchplane-home", timeout=10)
     assert home.status_code == 200
     rpc = browser.post(
-        URL + "/web/dataset/call_kw/launchplane.product/search_read",
+        URL + "/web/dataset/call_kw/launchplane.product/home_dashboard",
         json={
             "jsonrpc": "2.0",
             "id": 1,
+            "method": "call",
+            "params": {"model": "launchplane.product", "method": "home_dashboard", "args": [], "kwargs": {}},
+        },
+        timeout=10,
+    )
+    products = rpc.json()["result"]["rows"]
+    registration = browser.post(
+        URL + "/web/dataset/call_kw/launchplane.product/search_read",
+        json={
+            "jsonrpc": "2.0",
+            "id": 4,
             "method": "call",
             "params": {
                 "model": "launchplane.product",
                 "method": "search_read",
                 "args": [[]],
-                "kwargs": {"fields": ["name", "client_id"]},
+                "kwargs": {
+                    "fields": ["name", "display_name"],
+                },
             },
         },
         timeout=10,
-    )
-    products = rpc.json()["result"]
-    assert [(row["name"], row["client_id"][1]) for row in products] == [("launchplane", "Director")]
+    ).json()["result"]
+    assert len(registration) == 1
+    assert registration[0]["name"] == PRODUCT
+    assert registration[0]["display_name"] != PRODUCT
+    assert [(row["id"], row["name"], row["client"]) for row in products] == [
+        (registration[0]["id"], registration[0]["display_name"], "Director")
+    ]
+    assert products[0]["production"]["label"] == ""
     session = browser.post(URL + "/web/session/get_session_info", json={"jsonrpc": "2.0", "id": 2}, timeout=10)
-    version = session.json()["result"]["bus_info"]["worker_version"]
+    info = session.json()["result"]
+    assert info["show_environment_banner"] is False
+    version = info["bus_info"]["worker_version"]
     headers = {
         "Connection": "Upgrade",
         "Upgrade": "websocket",
@@ -115,4 +137,4 @@ def test_director_sees_one_product_and_can_sign_out(browser: requests.Session) -
     page = browser.get(URL + logout.headers["Location"], timeout=10)
     assert page.status_code == 403 and "<h1>Signed out</h1>" in page.text and not page.history
     assert page.headers["Content-Type"].partition(";")[0] == "text/html"
-    assert browser.get(URL + "/odoo/launchplane-products", timeout=10).status_code == 401
+    assert browser.get(URL + "/odoo/launchplane-home", timeout=10).status_code == 401

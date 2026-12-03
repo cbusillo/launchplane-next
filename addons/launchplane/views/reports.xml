@@ -3,7 +3,8 @@
         <field name="name">launchplane.product.form</field>
         <field name="model">launchplane.product</field>
         <field name="arch" type="xml">
-            <form><sheet><group><field name="name"/><field name="client_id"/><field name="responsible_id"/>
+            <form><sheet><group><field name="name"/><field name="label"/>
+                <field name="client_id"/><field name="responsible_id"/>
                 <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
             </group></sheet></form>
         </field>
@@ -12,7 +13,7 @@
         <field name="name">launchplane.product.list</field>
         <field name="model">launchplane.product</field>
         <field name="arch" type="xml">
-            <list><field name="name"/><field name="client_id"/><field name="responsible_id"/></list>
+            <list><field name="display_name" string="Product"/><field name="client_id"/><field name="responsible_id"/></list>
         </field>
     </record>
     <record id="action_products" model="ir.actions.act_window">

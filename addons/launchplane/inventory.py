@@ -1,6 +1,6 @@
 import json
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from time import monotonic
@@ -49,6 +49,7 @@ class Snapshot:
     serving_builds: dict[tuple[str, str], str]
     data_sets: dict[tuple[str, str | None, str], int | None]
     testing: dict[int, TestingObservation]
+    lane_read_at: dict[tuple[str, str], datetime] = field(default_factory=dict[tuple[str, str], datetime])
 
 
 class TestingObservation(BaseModel):
@@ -64,10 +65,17 @@ class InventoryAnswer(BaseModel):
     builds: list[tuple[tuple[str, str], str]]
     data_sets: list[tuple[tuple[str, str | None, str], int | None]]
     testing: dict[int, TestingObservation]
+    lane_read_at: list[tuple[tuple[str, str], datetime]] = []
 
     def snapshot(self) -> Snapshot:
         return Snapshot(
-            self.body.encode(), dict(self.owners), dict(self.lanes), dict(self.builds), dict(self.data_sets), self.testing
+            self.body.encode(),
+            dict(self.owners),
+            dict(self.lanes),
+            dict(self.builds),
+            dict(self.data_sets),
+            self.testing,
+            dict(self.lane_read_at),
         )
 
     @classmethod
@@ -79,6 +87,7 @@ class InventoryAnswer(BaseModel):
             builds=list(snapshot.serving_builds.items()),
             data_sets=list(snapshot.data_sets.items()),
             testing=snapshot.testing,
+            lane_read_at=list(snapshot.lane_read_at.items()),
         )
 
 
@@ -268,6 +277,7 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
         {key: value for answer in answers for key, value in answer.serving_builds.items()},
         data_sets,
         {key: value for answer in answers for key, value in answer.testing.items()},
+        {key: at for answer in answers for key, at in answer.lane_read_at.items() if answer.lanes.get(key) is not None},
     )
 
 
@@ -404,4 +414,5 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
             }
             if target.id is not None
             else {},
+            dict.fromkeys(registrations, status.reading.read_at),
         )

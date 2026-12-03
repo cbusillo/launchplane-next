@@ -48,6 +48,11 @@ class TestReports(HttpCase):
     def _sign_in(self, user: models.BaseModel) -> None:
         self.authenticate(user["login"], user["login"])  # pyright: ignore[reportUnknownMemberType]
 
+    def test_bed_session_keeps_the_environment_banner(self) -> None:
+        self._sign_in(self.staff)
+        session = self._json("/web/session/get_session_info", {})
+        self.assertIs(session["result"]["show_environment_banner"], True)
+
     def _file_report(self, product: models.BaseModel) -> models.BaseModel:
         screenshot = (Path(__file__).parents[1] / "static/description/icon.png").read_bytes()
         values = {

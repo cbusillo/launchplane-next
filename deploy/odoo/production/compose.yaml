@@ -4,6 +4,7 @@ services:
       - "127.0.0.1:8702:8072"
     environment:
       ODOO_HTTP_LOGGER: "odoo.http.server:CRITICAL"
+      PLATFORM_INSTANCE: prod
   door:
     image: nginx:stable-alpine
     labels:
