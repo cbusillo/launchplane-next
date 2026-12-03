@@ -15,6 +15,7 @@ from launchplane.secret_boundary import JsonValue, cleaned_value
 
 from .boundary import HistoryChecks, history_for_request, process_secrets
 from .inventory import InventoryUnavailable, read_running
+from .people import has_group, production_id
 from .requests import MoveRequest, as_request, readable_links, records, with_history
 
 
@@ -56,6 +57,17 @@ bearer_post = partial(_bearer_route, type="json2", methods=["POST"])
 
 
 class Launchplane(http.Controller):
+    @http.route("/launchplane/session", type="http", auth="public", methods=["GET"], readonly=True, save_session=False)
+    def check_session(self) -> http.Response:
+        env = current.env
+        status = HTTPStatus.UNAUTHORIZED
+        if current.session.uid and current.session.uid == env.uid:
+            administrator = production_id(env, "admin")
+            status = (
+                HTTPStatus.NO_CONTENT if env.uid == administrator and has_group(env, "base.group_system") else HTTPStatus.FORBIDDEN
+            )
+        return http.Response(status=status, headers=[("Cache-Control", "no-store")])
+
     @http.route("/launchplane/build", type="http", auth="public", methods=["GET"], readonly=True, save_session=False)
     def serving_build(self) -> http.Response:
         if not (build := os.environ.get("LAUNCHPLANE_CONTROL_BUILD")):

@@ -6,12 +6,21 @@ from odoo.exceptions import AccessDenied
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
 
 from .contact_references import remove_unused_contact
+from .people import production_id
 
 
 class Users(models.Model):
     _inherit = "res.users"
 
     launchplane_fallback_partner_id = fields.Many2one("res.partner", copy=False, groups=fields.NO_ACCESS)
+
+    @api.model
+    def _auth_oauth_validate(self, provider: int, access_token: str) -> dict[str, Any]:
+        allowed = production_id(self.env, "provider")
+        if allowed and provider != allowed:
+            raise AccessDenied()
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        return super()._auth_oauth_validate(provider, access_token)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
 
     def _create_user_from_template(self, values: dict[str, Any]) -> models.BaseModel:
         # noinspection PyUnresolvedReferences

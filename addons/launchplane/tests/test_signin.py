@@ -1,10 +1,12 @@
 import json
 from typing import Any
 from unittest import TestCase
+from unittest.mock import patch
 
 from odoo import models
 from odoo.exceptions import AccessDenied
 from odoo.tests import TransactionCase
+from requests import Session
 
 
 class TestClientSignin(TransactionCase):
@@ -87,3 +89,18 @@ class TestClientSignin(TransactionCase):
         login = self._signin(named._generate_signup_token(), email=named.email, email_verified=True)
         self.assertEqual(self.env["res.users"].search([("login", "=", login)])["partner_id"], named)
         self.assertEqual(partners.search_count([]), before)
+
+    def test_production_refuses_another_provider_before_lookup(self) -> None:
+        alternate = self.env["auth.oauth.provider"].create(
+            {
+                "name": "Alternate",
+                "auth_endpoint": "https://other.example.test/authorize",
+                "validation_endpoint": "https://other.example.test/userinfo",
+                "body": "Alternate sign-in",
+            }
+        )
+        self.env["ir.config_parameter"].create({"key": "launchplane.production_provider", "value": str(self.provider.id)})
+        users: Any = self.env["res.users"]
+        with patch.object(Session, "request") as outbound, TestCase.assertRaises(self, AccessDenied):
+            users._auth_oauth_validate(alternate.id, "fixture-only")
+        outbound.assert_not_called()
