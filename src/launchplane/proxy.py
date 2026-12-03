@@ -332,6 +332,10 @@ async def compare_health(
     return None
 
 
+def public_lane_url(web_address: str) -> str:
+    return urlunsplit(("http", web_address, "/", "", ""))
+
+
 async def public_page_failure(
     web_address: str,
     container: str,
@@ -344,7 +348,7 @@ async def public_page_failure(
 ) -> PageFailure | None:
     origin = public_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
     scratch = urlsplit(attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
-    public = urlunsplit(("http", web_address, "/", "", ""))
+    public = public_lane_url(web_address)
     ingress = origin or (urlunsplit(("http", scratch, "", "", "")) if scratch and web_address.endswith(".test") else None)
     headers = {"Host": web_address, "Cache-Control": "no-cache"}
     identified = True

@@ -1,4 +1,5 @@
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, LiteralString, cast
 
@@ -12,6 +13,7 @@ from launchplane.judge import Work
 from . import inventory
 from .backups import Backup, BackupHealth, live_backups
 from .people import visible_products
+from .reports import Product
 from .requests import LaneRegistration, MoveRequest, records
 from .status import owner
 
@@ -55,6 +57,75 @@ def human_age(value: datetime) -> str:
     return f"{days} {'day' if days == 1 else 'days'} ago"
 
 
+@dataclass(frozen=True)
+class DataHealth:
+    held: bool
+    status: str
+    backup_age: str
+
+
+def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[int, DataHealth]:
+    env, product_ids = products.env, products.ids
+    receipts = records(env, Backup).search([("product_id", "in", product_ids)])
+    live = live_backups(receipts, observed) if receipts and observed is not None else {}
+    pending = records(env, MoveRequest).search(
+        [("product_id", "in", product_ids), ("stands", "in", ["working", "waiting"]), ("accepted_backup_id", "!=", False)]
+    )
+    overdue: set[int] = set()
+    for request in pending:
+        product = request["product_id"].id
+        invited = request.invited_at
+        health = live.get(product)
+        if not isinstance(invited, datetime) or not any(
+            request["accepted_backup_id"].id == backup.receipt_id and invited.replace(tzinfo=UTC) - backup.captured_at <= FRESHNESS
+            for backup in (health.verified if health is not None else [])
+        ):
+            overdue.add(product)
+    held = records(env, LaneRegistration).search(
+        [("product_id", "in", product_ids), ("name", "=", "testing"), ("hold_since", "!=", False)]
+    )
+    holds: set[int] = set(held["product_id"].ids)
+    result: dict[int, DataHealth] = {}
+    for product in products:
+        key = product.ids[0]
+        health = live.get(key, BackupHealth(verified=[], testing_replica_missing=False))
+        if health is None or (observed is None and product["description"] and product["description"].get("database")):
+            result[key] = DataHealth(key in holds, "Backup unread", "")
+            continue
+        age = health.verified[0].received_at if health.verified else None
+        needs_backup = not health.verified or health.testing_replica_missing or key in overdue
+        described: dict[str, Any] = product["description"] or {}
+        status = "Backup overdue" if described.get("database") and needs_backup else ""
+        result[key] = DataHealth(key in holds, status, human_age(age) if age else "")
+    return result
+
+
+def latest_moves(
+    env: api.Environment, product_ids: list[int], lanes: list[str], *, outcomes_only: bool = False
+) -> dict[tuple[int, str], MoveRequest]:
+    model = records(env, MoveRequest)
+    latest = cast(
+        list[tuple[int, str, int]],
+        model.read_group(  # pyright: ignore[reportUnknownMemberType]
+            fields.Domain.AND(  # pyright: ignore[reportUnknownMemberType]
+                [
+                    fields.Domain("product_id", "in", product_ids),
+                    fields.Domain("lane", "in", lanes),
+                    fields.Domain("work", "=", Work.MOVE.value),
+                    fields.Domain("stands", "in", ["done", "failed"])
+                    if outcomes_only
+                    else fields.Domain("stands", "not in", ["waiting", "working"]),
+                    fields.Domain("attempt_ids", "!=", False),
+                ]
+            ),
+            groupby=["product_id", "lane"],
+            aggregates=["id:max"],
+        ),
+    )
+    moves = model.browse([number for _, _, number in latest])
+    return {(move["product_id"].id, str(move.lane)): move for move in moves}
+
+
 class Observation(models.AbstractModel):
     _name = "launchplane.observation"
     _description = "Host observation"
@@ -92,44 +163,12 @@ class Lane(models.Model):
     last_backup = fields.Char(compute="_compute_data_health", depends_context=("uid",))
 
     def _compute_data_health(self) -> None:
-        product_ids = self["product_id"].ids
-        receipts = records(self.env, Backup).search([("product_id", "in", product_ids)])
-        live = live_backups(receipts, inventory.read_snapshot(self.env)) if receipts else {}
-        pending = records(self.env, MoveRequest).search(
-            [("product_id", "in", product_ids), ("stands", "in", ["working", "waiting"]), ("accepted_backup_id", "!=", False)]
-        )
-        overdue: set[int] = set()
-        for request in pending:
-            product = request["product_id"].id
-            invited = request.invited_at
-            health = live.get(product)
-            if not isinstance(invited, datetime) or not any(
-                request["accepted_backup_id"].id == backup.receipt_id
-                and invited.replace(tzinfo=UTC) - backup.captured_at <= FRESHNESS
-                for backup in (health.verified if health is not None else [])
-            ):
-                overdue.add(product)
-        held = records(self.env, LaneRegistration).search(
-            [("product_id", "in", product_ids), ("name", "=", "testing"), ("hold_since", "!=", False)]
-        )
-        holds: set[int] = set(held["product_id"].ids)
-        data: set[int] = set()
-        for row in self:
-            description: dict[str, Any] = row["product_id"]["description"] or {}
-            if description.get("database"):
-                data.add(row["product_id"].id)
+        facts = data_health(self["product_id"], inventory.read_snapshot(self.env))
         for lane in self:
-            key = lane["product_id"].id
-            lane.staff_testing = "Staff testing" if key in holds and lane["lane"] == "testing" else False
-            health = live.get(key, BackupHealth(verified=[], testing_replica_missing=False))
-            if health is None:
-                lane.backup_status = "Backup unread"
-                lane.last_backup = False
-                continue
-            age = health.verified[0].received_at if health.verified else None
-            needs_backup = not health.verified or health.testing_replica_missing or key in overdue
-            lane.backup_status = "Backup overdue" if key in data and needs_backup else False
-            lane.last_backup = human_age(age) if isinstance(age, datetime) else False
+            data = facts.get(lane["product_id"].id, DataHealth(False, "", ""))
+            lane.staff_testing = "Staff testing" if data.held and lane["lane"] == "testing" else False
+            lane.backup_status = data.status or False
+            lane.last_backup = data.backup_age or False
 
     def _compute_problems(self) -> None:
         snapshot = read_inventory(self.env)
@@ -138,25 +177,7 @@ class Lane(models.Model):
             lane.problems = problems.get((lane["product_id"].id or None, lane["product"], lane["lane"]), "")
 
     def _compute_last_move(self) -> None:
-        model = records(self.env, MoveRequest)
-        latest = cast(
-            list[tuple[models.BaseModel, str, int]],
-            model._read_group(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
-                fields.Domain.AND(  # pyright: ignore[reportUnknownMemberType]
-                    [
-                        fields.Domain("product_id", "in", self["product_id"].ids),
-                        fields.Domain("lane", "in", self.mapped("lane")),
-                        fields.Domain("work", "=", Work.MOVE.value),
-                        fields.Domain("stands", "not in", ["waiting", "working"]),
-                        fields.Domain("attempt_ids", "!=", False),
-                    ]
-                ),
-                groupby=["product_id", "lane"],
-                aggregates=["id:max"],
-            ),
-        )
-        moves = model.browse([number for _, _, number in latest])
-        move_by_lane = {(move["product_id"].id, move.lane): move for move in moves}
+        move_by_lane = latest_moves(self.env, self["product_id"].ids, cast(list[str], self.mapped("lane")))
         for lane in self:
             move = move_by_lane.get((lane["product_id"].id, lane["lane"]))
             lane["last_move_id"] = move.id if move else False
