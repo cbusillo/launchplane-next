@@ -1,0 +1,153 @@
+<odoo>
+    <record id="view_questions_list" model="ir.ui.view">
+        <field name="model">launchplane.question</field>
+        <field name="arch" type="xml">
+            <list>
+                <field name="id" string="Number"/>
+                <field name="subject"/>
+                <field name="product_id"/>
+                <field name="step"/>
+                <field name="recommendation" groups="launchplane.group_director"/>
+            </list>
+        </field>
+    </record>
+    <record id="view_question_form" model="ir.ui.view">
+        <field name="model">launchplane.question</field>
+        <field name="arch" type="xml">
+            <form edit="false" delete="false" duplicate="false">
+                <header groups="launchplane.group_director">
+                    <button name="action_open_answer" type="object" string="Answer" class="oe_highlight" invisible="not id or current_id"/>
+                    <button name="action_open_answer" type="object" string="Change answer" invisible="not current_id"/>
+                </header>
+                <sheet>
+                    <group>
+                        <field name="id" string="Number" invisible="not id"/>
+                        <field name="subject"/>
+                        <field name="product_id" options="{'no_create': True}"/>
+                        <field name="step"/>
+                        <field name="recommendation" groups="launchplane.group_director"/>
+                        <field name="current_id" invisible="not current_id"/>
+                    </group>
+                    <field name="decision_ids" readonly="1" invisible="not id">
+                        <list>
+                            <field name="id" string="Number"/>
+                            <field name="status"/>
+                            <field name="reading" string="Agent's reading"/>
+                            <field name="confirmed_at"/>
+                        </list>
+                    </field>
+                </sheet>
+            </form>
+        </field>
+    </record>
+    <record id="view_decisions_list" model="ir.ui.view">
+        <field name="model">launchplane.decision</field>
+        <field name="arch" type="xml">
+            <list create="false">
+                <field name="id" string="Number"/>
+                <field name="question_id"/>
+                <field name="status"/>
+                <field name="reading" string="Agent's reading"/>
+                <field name="confirmed_at"/>
+            </list>
+        </field>
+    </record>
+    <record id="view_decision_form" model="ir.ui.view">
+        <field name="model">launchplane.decision</field>
+        <field name="arch" type="xml">
+            <form create="false" edit="false" delete="false" duplicate="false">
+                <header>
+                    <button name="action_open_confirm" type="object" string="Review source and confirm" class="oe_highlight"
+                            groups="launchplane.group_director" invisible="state != 'proposed'"/>
+                    <field name="state" invisible="1"/>
+                </header>
+                <sheet>
+                    <group>
+                        <field name="id" string="Number"/>
+                        <field name="question_id"/>
+                        <field name="status"/>
+                        <field name="reading" string="Agent's reading" invisible="not reading"/>
+                        <field name="create_uid" string="Proposed by" invisible="not reading"/>
+                        <field name="alternatives" string="Other readings" groups="launchplane.group_director"/>
+                        <field name="confirmed_by" invisible="not confirmed_by"/>
+                        <field name="confirmed_at" invisible="not confirmed_at"/>
+                        <field name="successor_id" string="Replaced by" invisible="not successor_id"/>
+                        <field name="turn_id" groups="launchplane.group_director" invisible="not turn_id"/>
+                        <field name="quote" groups="launchplane.group_director" invisible="not quote"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+    <record id="view_turn_form" model="ir.ui.view">
+        <field name="model">launchplane.turn</field>
+        <field name="arch" type="xml">
+            <form create="false" edit="false" delete="false" duplicate="false">
+                <sheet>
+                    <group>
+                        <field name="text"/>
+                        <field name="answered_text"/>
+                        <field name="harness"/>
+                        <field name="session"/>
+                        <field name="entry"/>
+                        <field name="said_at"/>
+                        <field name="answered_entry"/>
+                        <field name="path" invisible="not path"/>
+                        <field name="line" invisible="not line"/>
+                        <field name="text_sha256"/>
+                        <field name="line_sha256" invisible="not line_sha256"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+    <record id="view_answer_form" model="ir.ui.view">
+        <field name="model">launchplane.answer</field>
+        <field name="arch" type="xml">
+            <form string="Answer">
+                <group>
+                    <field name="question_id" readonly="1"/>
+                    <field name="current_id" readonly="1" invisible="not current_id"/>
+                    <field name="proposal_id" invisible="1"/>
+                    <field name="answer" widget="text" invisible="proposal_id" required="not proposal_id"/>
+                </group>
+                <group invisible="not proposal_id" groups="launchplane.group_director">
+                    <field name="reading" string="Agent's reading"/>
+                    <field name="alternatives" string="Other readings"/>
+                    <field name="turn_id" required="proposal_id" options="{'no_create': True}"/>
+                    <field name="context_text"/>
+                    <field name="source"/>
+                    <field name="span_start" string="Start character, inclusive"/>
+                    <field name="span_end" string="End character, exclusive"/>
+                    <field name="preview" string="Exact quote"/>
+                </group>
+                <footer>
+                    <button name="action_save" type="object" string="Save decision" class="btn-primary"/>
+                    <button string="Cancel" special="cancel" class="btn-secondary"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+    <record id="action_needs_you" model="ir.actions.act_window">
+        <field name="name">Needs you</field>
+        <field name="res_model">launchplane.question</field>
+        <field name="view_mode">list,form</field>
+        <field name="domain">[('decision_ids', 'not any', [('state', '=', 'decided')])]</field>
+        <field name="path">launchplane-needs-you</field>
+    </record>
+    <record id="action_decisions" model="ir.actions.act_window">
+        <field name="name">Decisions</field>
+        <field name="res_model">launchplane.decision</field>
+        <field name="view_mode">list,form</field>
+        <field name="path">launchplane-decisions</field>
+    </record>
+    <menuitem id="menu_needs_you" parent="menu_launchplane" action="action_needs_you" groups="group_director" sequence="2"/>
+    <menuitem id="menu_decisions" parent="menu_launchplane" action="action_decisions" groups="group_director,group_client" sequence="3"/>
+    <record id="client_decision_menus" model="ir.access">
+        <field name="name">Client decision navigation</field>
+        <field name="model_id" ref="base.model_ir_ui_menu"/>
+        <field name="group_id" ref="group_client"/>
+        <field name="operation">r</field>
+        <field name="domain" eval="&quot;[('id', 'in', [%d, %d])]&quot; % (ref('menu_launchplane'), ref('menu_decisions'))"/>
+    </record>
+</odoo>

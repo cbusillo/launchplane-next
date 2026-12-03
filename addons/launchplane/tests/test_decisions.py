@@ -1,0 +1,190 @@
+from contextlib import AbstractContextManager
+from hashlib import sha256
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from odoo import fields, models
+from odoo.exceptions import AccessError, UserError
+from odoo.tests import TransactionCase
+from psycopg2 import errorcodes, errors
+from werkzeug.datastructures import Headers
+
+from .. import decisions
+from ..requests import records
+
+
+class TestDecisions(TransactionCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.director = self._user("director", "base.group_user", "launchplane.group_director")
+        self.agent = self._user("agent", "launchplane.group_agent")
+        self.questions = records(self.env, decisions.Question).with_user(self.agent)
+        self.decisions = records(self.env, decisions.Decision).with_user(self.agent)
+        self.question = self.questions.create({"subject": "Pick a name", "recommendation": "Use the shorter name", "step": "41"})
+
+    def _user(self, role: str, *groups: str) -> models.BaseModel:
+        login = f"decisions-test-{role}"
+        group_ids = [group_id for name in groups for group_id in self.env.ref(name).ids]
+        users = self.env["res.users"].with_context({"no_reset_password": True})  # pyright: ignore[reportUnknownMemberType]
+        return users.create({"name": login, "login": login, "group_ids": [fields.Command.set(group_ids)]})
+
+    @staticmethod
+    def _session(uid: int, authorization: str | None = None) -> AbstractContextManager[object]:
+        headers = Headers([("Authorization", authorization)] if authorization is not None else [])
+        request = SimpleNamespace(session=SimpleNamespace(uid=uid), httprequest=SimpleNamespace(headers=headers))
+        # noinspection PyUnresolvedReferences
+        return patch.object(decisions, "http", SimpleNamespace(request=request))
+
+    def _turn(self, text: str) -> decisions.Turn:
+        # noinspection PyProtectedMember
+        turn, _ = (
+            records(self.env, decisions.Turn)
+            .sudo()
+            ._capture(  # pyright: ignore[reportPrivateUsage]
+                {
+                    "harness": "claude_code",
+                    "session": "sample-session",
+                    "entry": "answer-entry",
+                    "text": text,
+                    "said_at": "2026-12-03T17:00:00Z",
+                    "path": "/fixture/conversation.jsonl",
+                    "line": 1,
+                    "line_sha256": sha256(b"fixture source line").hexdigest(),
+                    "answered_entry": "prompt-entry",
+                    "answered_text": "Which name should we use?",
+                }
+            )
+        )
+        return turn
+
+    def test_agent_cannot_forge_state_or_edit_another_agents_proposal(self) -> None:
+        values = {"question_id": self.question.id, "reading": "Use the release name"}
+        proposal = self.decisions.create(values)
+        proposal.write({"reading": "Use the testing release name"})
+        self.assertEqual(proposal["reading"], "Use the testing release name")
+        for forbidden in (
+            {"state": "decided"},
+            {"confirmed_by": self.director.id},
+            {"question_id": self.question.id},
+            {"span_start": 0, "span_end": 1},
+            {"predecessor_id": proposal.id},
+        ):
+            with self.subTest(fields=tuple(forbidden)), TestCase.assertRaises(self, AccessError):
+                proposal.write(forbidden)
+        with TestCase.assertRaises(self, AccessError):
+            self.decisions.create(values | {"state": "decided"})
+        other = self._user("other-agent", "launchplane.group_agent")
+        with TestCase.assertRaises(self, AccessError):
+            proposal.with_user(other).write({"reading": "Altered by someone else"})
+        self.assertEqual(proposal["status"], "proposed")
+
+    def test_answer_requires_the_directors_own_live_non_bearer_session(self) -> None:
+        question = self.question.with_user(self.director)
+        with TestCase.assertRaises(self, AccessError):
+            question.action_answer("No session")
+        admin = self.env.ref("base.user_admin")
+        for record, uid, bearer in (
+            (self.question, self.agent.ids[0], None),
+            (self.question.with_user(admin), admin.ids[0], None),
+            (question, self.agent.ids[0], None),
+            (question, self.director.ids[0], "Bearer machine-fixture"),
+            (question, self.director.ids[0], ""),
+            (question.sudo(), self.director.ids[0], None),
+        ):
+            with (
+                self.subTest(uid=uid, bearer=bool(bearer), sudo=record.env.su),
+                self._session(uid, bearer),
+                TestCase.assertRaises(self, AccessError),
+            ):
+                record.action_answer("Forged answer")
+        with self._session(self.director.ids[0]):
+            question.action_answer("Authorized answer")
+
+    def test_confirm_keeps_the_exact_selected_code_points_and_private_context(self) -> None:
+        prefix = "🚀 Other text: "
+        exact = '  excat "word"\nwith an accent é  '
+        turn = self._turn(prefix + exact + " another voice")
+        proposal = self.decisions.create(
+            {"question_id": self.question.id, "reading": "First name", "alternatives": "Second name", "ambiguous": True}
+        )
+        self.assertEqual(proposal["status"], "needs_confirming")
+        self.assertFalse(self.question.with_user(self.director)["current_id"])
+        start, end = len(prefix), len(prefix) + len(exact)
+        confirmed = proposal.with_user(self.director)
+        reviewed = confirmed["proposal_version"]
+        with self._session(self.agent.ids[0]), TestCase.assertRaises(self, AccessError):
+            proposal.action_confirm(turn.ids[0], start, end, reviewed)
+        proposal.write({"reading": "A different first name"})
+        with self._session(self.director.ids[0]):
+            with TestCase.assertRaises(self, UserError):
+                confirmed.action_confirm(turn.ids[0], start, end, reviewed)
+            confirmed.action_confirm(turn.ids[0], start, end, confirmed["proposal_version"])
+        self.assertEqual(confirmed["quote"], exact)
+        self.assertEqual(confirmed["confirmed_by"], self.director)
+        self.assertEqual(confirmed["status"], "decided")
+        self.assertEqual(self.question.with_user(self.director)["current_id"], confirmed)
+        with TestCase.assertRaises(self, AccessError):
+            proposal.write({"reading": "Changed after confirmation"})
+        with TestCase.assertRaises(self, AccessError):
+            turn.with_user(self.agent).read(["text"])
+        self.assertNotIn(exact, str(turn.display_name))
+        self.assertTrue({"turn_id", "span_start", "span_end", "quote"}.isdisjoint(proposal.fields_get()))
+
+    def test_change_adds_a_decision_without_rewriting_the_closed_answer(self) -> None:
+        question = self.question.with_user(self.director)
+        exact = "  First ansewr\nwith space  "
+        with self._session(self.director.ids[0]):
+            first = self.decisions.with_user(self.director).browse(question.action_answer(exact)["res_id"])
+            with TestCase.assertRaises(self, UserError):
+                question.action_answer("Repeated answer")
+        proposal = self.decisions.create({"question_id": question.id, "reading": "Change the name"})
+        proposal.flush_recordset(["predecessor_id"])
+        duplicate = errors.lookup(errorcodes.UNIQUE_VIOLATION)
+        with TestCase.assertRaises(self, duplicate), self.env.cr.savepoint():
+            self.env.cr.execute("UPDATE launchplane_decision SET state = 'decided' WHERE id = %s", (proposal.id,))  # pyright: ignore[reportUnknownMemberType]
+        self.env.cr.execute("UPDATE launchplane_decision SET predecessor_id = %s WHERE id = %s", (first.id, proposal.id))  # pyright: ignore[reportUnknownMemberType]
+        proposal.invalidate_recordset(["predecessor_id"], flush=False)
+        first.invalidate_recordset(["status", "successor_id", "successor_ids"])
+        self.assertEqual(first["status"], "decided")
+        self.assertFalse(first["successor_id"])
+        with self._session(self.director.ids[0]):
+            second = self.decisions.with_user(self.director).browse(
+                question.action_change_answer("Second answer", first.ids[0])["res_id"]
+            )
+            with TestCase.assertRaises(self, UserError):
+                question.action_change_answer("Stale change", first.ids[0])
+        self.assertEqual(first["status"], "replaced")
+        self.assertEqual(first["quote"], exact)
+        self.assertEqual(first["successor_id"], second)
+        self.assertEqual(second["predecessor_id"], first)
+        with TestCase.assertRaises(self, duplicate), self.env.cr.savepoint():
+            self.env.cr.execute("UPDATE launchplane_decision SET state = 'decided' WHERE id = %s", (proposal.id,))  # pyright: ignore[reportUnknownMemberType]
+
+    def test_clients_read_only_their_product_and_cannot_read_turns(self) -> None:
+        clients = [self._user(name, "launchplane.group_client") for name in ("first-client", "second-client")]
+        products = self.env["launchplane.product"].create(
+            [
+                {"name": client["name"], "client_id": client["partner_id"].id, "responsible_id": self.director.id}
+                for client in clients
+            ]
+        )
+        questions = self.questions.create(
+            [{"subject": "Which name?", "recommendation": "The short name", "product_id": product.id} for product in products]
+        )
+        with self._session(self.director.ids[0]):
+            answered = [row.action_answer("The short name") for row in questions.with_user(self.director)]
+            self.question.with_user(self.director).action_answer("Private step answer")
+        for client, action in zip(clients, answered, strict=True):
+            visible = self.decisions.with_user(client).search([])
+            self.assertEqual(visible.ids, [action["res_id"]])
+            self.assertTrue({"turn_id", "span_start", "span_end", "quote"}.isdisjoint(visible.fields_get()))
+
+    def test_turn_cannot_be_changed_or_deleted_by_sql(self) -> None:
+        turn = self._turn("Original source")
+        immutable = errors.lookup(errorcodes.RAISE_EXCEPTION)
+        with TestCase.assertRaises(self, immutable), self.env.cr.savepoint():
+            self.env.cr.execute("UPDATE launchplane_turn SET text = %s WHERE id = %s", ("Different source", turn.id))  # pyright: ignore[reportUnknownMemberType]
+        with TestCase.assertRaises(self, immutable), self.env.cr.savepoint():
+            self.env.cr.execute("DELETE FROM launchplane_turn WHERE id = %s", (turn.id,))  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(turn["text"], "Original source")
