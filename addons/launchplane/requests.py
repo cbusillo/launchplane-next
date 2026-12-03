@@ -1,6 +1,7 @@
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any, Literal, Self, cast
 
 from odoo import api, fields, http, models
@@ -28,6 +29,10 @@ def records[T: models.BaseModel](env: api.Environment, model: type[T]) -> T:
 
 def generate_release(_records: models.BaseModel) -> str:
     return new_generation()
+
+
+def wait_fingerprint(error: str) -> str:
+    return sha256(error.encode()).hexdigest()
 
 
 PREVIEW = re.compile(r"preview-([1-9][0-9]*)")
@@ -125,6 +130,7 @@ class MoveRequest(models.Model):
     cancel_asked_by_id = fields.Many2one("res.users", string="Cancelling user", readonly=True, ondelete="set null")
     asked_by = fields.Char(string="Requested by", readonly=True)
     retry_at = fields.Datetime(readonly=True, index=True)
+    wait_error_digest = fields.Char(readonly=True, groups="base.group_no_one")
     needs_operator = fields.Boolean(readonly=True)
     waiting_since = fields.Datetime(readonly=True)
     waiting_for = fields.Char(readonly=True)

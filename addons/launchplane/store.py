@@ -61,6 +61,7 @@ from .requests import (
     as_request,
     readable_links,
     records,
+    wait_fingerprint,
     with_history,
 )
 from .status import lane_owners
@@ -545,6 +546,7 @@ class RequestStore:
             request.write(
                 {
                     "error": error,
+                    "wait_error_digest": wait_fingerprint(error) if isinstance(error, str) else False,
                     "waiting_since": since,
                     "needs_operator": needs_operator,
                     "waiting_for": waiting_for,

@@ -44,6 +44,8 @@ type HistoryChecks = dict[HistoryKey, bool]
 MASK_LIST = TypeAdapter(frozenset[tuple[int, str]])
 ADMISSION_READ_SECONDS = 15
 HISTORY_MODELS = {"launchplane.request", "launchplane.attempt", "launchplane.event"}
+MODEL_METADATA_METHODS = {"fields_get", "get_view", "get_views"}
+REQUEST_LINK_METHODS = {"action_file_issue", "action_issues"}
 RPC_DENIALS = {
     "odoo.exceptions.AccessError": "This account cannot access the requested Launchplane record.",
     "odoo.exceptions.AccessDenied": "This account cannot access the requested Launchplane record.",
@@ -209,12 +211,31 @@ def history_for_request(row: MoveRequest, body: JsonValue, checks: HistoryChecks
         if answer is not None:
             return answer
     safe = safe_history(body)
-    if isinstance(safe, dict) and isinstance(body, dict):
-        if row.stands == "waiting" and "wait_reason" in body:
-            safe["wait_reason"] = body["wait_reason"]
-        if body.get("next_actor") in ("Lane worker", "Control administrator"):
-            safe["next_actor"] = body["next_actor"]
+    return saved_history(row, body, safe) if isinstance(safe, dict) and isinstance(body, dict) else safe
+
+
+def saved_history(row: MoveRequest, body: dict[str, JsonValue], safe: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    for key in ("asked_by", "cancel_asked_by"):
+        if isinstance(actor := body.get(key), str) and actor == row[key]:
+            safe[key] = actor
+    if (error := body.get("error")) == SECRET_REMOVED or (isinstance(error, str) and error in process_secrets.secrets_seen()):
+        safe["error"] = SECRET_REMOVED
+    if row.stands in ("working", "waiting"):
+        keep_wait(row, body, safe)
+    if body.get("next_actor") in ("Lane worker", "Control administrator"):
+        safe["next_actor"] = body["next_actor"]
     return safe
+
+
+def keep_wait(row: MoveRequest, body: dict[str, JsonValue], safe: dict[str, JsonValue]) -> None:
+    from .requests import wait_fingerprint
+
+    error = row.error
+    saved = isinstance(error, str) and row.sudo()["wait_error_digest"] == wait_fingerprint(error)
+    if saved and body.get("error") == error:
+        safe["error"] = error
+    if (reason := body.get("wait_reason")) and reason == row.wait_reason and (saved or reason != error):
+        safe["wait_reason"] = reason
 
 
 def checked_history(row: MoveRequest, target: Host, body: JsonValue, checks: HistoryChecks) -> JsonValue:
@@ -303,9 +324,13 @@ def safe_history(value: JsonValue, name: str = "") -> JsonValue:
     return answer
 
 
-def rpc_history(body: JsonValue, env: api.Environment, model: str) -> JsonValue:
+def rpc_history(body: JsonValue, env: api.Environment, model: str, method: object) -> JsonValue:
     if not isinstance(body, dict) or "result" not in body:
         return safe_rpc_error(body)
+    if isinstance(method, str) and (
+        method in MODEL_METADATA_METHODS or (model == "launchplane.request" and method in REQUEST_LINK_METHODS)
+    ):
+        return body
     result = body["result"]
     return body | {"result": rpc_history_rows(result, env, model)}
 
@@ -355,7 +380,8 @@ def clean_rpc_response(response: http.Response, model: str) -> None:
         return
     if model in HISTORY_MODELS:
         body = json.loads(response.get_data())  # pyright: ignore[reportUnknownMemberType]
-        body = rpc_history(body, request.env, model) if request.env is not None else safe_history(body)
+        params = cast(dict[str, object], request.params)  # pyright: ignore[reportUnknownMemberType]
+        body = rpc_history(body, request.env, model, params.get("method")) if request.env is not None else safe_history(body)
         response.set_data(json.dumps(body).encode())  # pyright: ignore[reportUnknownMemberType]
     secrets = process_secrets.secrets_seen()
     if secrets:
