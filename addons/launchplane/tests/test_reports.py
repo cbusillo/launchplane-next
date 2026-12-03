@@ -231,7 +231,11 @@ class TestReports(HttpCase):
             for model in ("document.page", "helpdesk.ticket.tag", "ir.module.module"):
                 self.assertEqual(self._rpc(model, "search", [[]])["error"]["data"]["name"], "odoo.exceptions.AccessError")
             menus = self._rpc("ir.ui.menu", "load_menus", [False])["result"]
-            self.assertEqual(menus["root"]["children"], self.env.ref("helpdesk_mgmt.helpdesk_ticket_main_menu").ids)
+            launchplane = self.env.ref("launchplane.menu_launchplane")
+            self.assertCountEqual(
+                menus["root"]["children"], (launchplane | self.env.ref("helpdesk_mgmt.helpdesk_ticket_main_menu")).ids
+            )
+            self.assertEqual(menus[str(launchplane.id)]["children"], self.env.ref("launchplane.menu_decisions").ids)
         observer = self._make_user("reports.unassigned", "base.group_user")
         self._sign_in(observer)
         team_ids = [product["team_id"].id for _, product in self.accounts]

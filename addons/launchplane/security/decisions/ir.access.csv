@@ -1,0 +1,12 @@
+id,name,model_id,group_id/id,operation,domain
+director_questions,Director reads and asks questions,launchplane.question,launchplane.group_director,cr,
+director_decisions,Director reads decisions,launchplane.decision,launchplane.group_director,r,
+director_turns,Director reads private turns,launchplane.turn,launchplane.group_director,r,
+director_answer,Director fills the answer form,launchplane.answer,launchplane.group_director,crud,
+agent_ask,Agent submits a question,launchplane.question,launchplane.group_agent,c,
+agent_questions,Agent reads their questions,launchplane.question,launchplane.group_agent,r,"[('create_uid', '=', user.id)]"
+agent_propose,Agent submits a proposal,launchplane.decision,launchplane.group_agent,c,
+agent_decisions,Agent reads their proposals,launchplane.decision,launchplane.group_agent,r,"[('create_uid', '=', user.id)]"
+agent_edit_proposal,Agent updates their proposal,launchplane.decision,launchplane.group_agent,u,"[('create_uid', '=', user.id), ('state', '=', 'proposed')]"
+client_questions,Client reads questions on their products,launchplane.question,launchplane.group_client,r,"[('product_id.client_id', '=', user.partner_id.id)]"
+client_decisions,Client reads decisions on their products,launchplane.decision,launchplane.group_client,r,"[('question_id.product_id.client_id', '=', user.partner_id.id), ('state', '=', 'decided')]"

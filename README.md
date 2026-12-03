@@ -127,6 +127,22 @@ Each product has one Helpdesk team. Its team leader owns new reports and receive
 
 The Authentik groups `Launchplane Clients` and `Launchplane Staff` map to Odoo backend groups. Client model permissions must be explicitly assigned to `launchplane.group_client`. Clients see their own products and reports and the people on them. Staff and administrators who are also Clients keep their staff access. On first company sign-in as a Client, including when the company assigns the Client group after an earlier sign-in, Authentik must supply a verified email matching exactly one existing contact named on a product. The same account uses that contact. Later sign-ins keep the established link. A fallback contact created by Launchplane is removed after relinking only if it has no other references. If the match is missing or ambiguous, sign-in stops without creating a user or contact and staff resolve the link.
 
+## Questions and decisions
+
+Agents submit a question with a subject, recommendation and either a product or a step. In **Needs you**, the Director opens the numbered question and chooses **Answer**. The form records the text as submitted. **Change answer** records a new decision and links it from the old one.
+
+To record a reply from Claude Code, run the capture tool with the scoped `launchplane.capture` bearer in `LAUNCHPLANE_CAPTURE_TOKEN`.
+
+```sh
+uv run python -m launchplane.turn_capture <launchplane-url> <transcript.jsonl> <entry-id>
+```
+
+The tool returns the turn number. For an agent proposal, the Director chooses **Review source and confirm**, selects the turn and checks the agent's message it answered. Enter the quote's start and end in Unicode characters, counting from zero and leaving the end character outside the quote. The preview shows the exact selection. Only the Director sees turns. Clients see decided records for their products.
+
+### Known limits
+
+Transcript capture stores the full agent message that the turn answered. A credential in that message would be retained in the turn and shown to the Director.
+
 ## Words
 
 - **Director:** Chris. Decides design, and holds admin.
