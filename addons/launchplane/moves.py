@@ -157,7 +157,7 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
-def cancel_request(env: api.Environment, number: int) -> http.Response:
+def cancel_request(env: api.Environment, number: int, *, forward: bool = False) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
     visible = records(env, MoveRequest).search([("id", "=", number)], limit=1)
@@ -165,6 +165,15 @@ def cancel_request(env: api.Environment, number: int) -> http.Response:
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
     if problem := cancellation_permission(env, visible):
         return error_response(problem, HTTPStatus.FORBIDDEN)
+    if forward:
+        from .operations import forward_operation
+
+        return forward_operation(env, "cancel", {"number": number})
+    return cancel_on_host(env, visible)
+
+
+def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
+    number = visible.ids[0]
     actor = env.user["id"]
     try:
         with execution(env, request_host(visible)) as (host, store, lanes):
@@ -334,9 +343,7 @@ class Moves(http.Controller):
 
     @bearer_post("/requests/<int:number>/cancel")
     def cancel(self, number: int) -> http.Response:
-        from .operations import forward_operation
-
-        return forward_operation(current.env, "cancel", {"number": number})
+        return cancel_request(current.env, number, forward=True)
 
     @bearer_post("/requests/<int:number>/give-up")
     def give_up(self, number: int, **body: object) -> http.Response:
