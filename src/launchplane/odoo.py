@@ -7,10 +7,27 @@ from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import Run
+from launchplane.test_settings import CREDENTIAL, TestingPolicy, setting_rules
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
 SERVER, USER, FILES_PATH = "/odoo/odoo-bin", "ubuntu", "/volumes/data"
+SCRUB_FILES = """\
+import shutil
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+if root.is_symlink() or not root.is_dir():
+    raise SystemExit("The restored Odoo files directory could not be verified.")
+for entry in root.iterdir():
+    if entry.name == "filestore" and not entry.is_symlink() and entry.is_dir():
+        continue
+    if entry.is_symlink() or not entry.is_dir():
+        entry.unlink()
+    else:
+        shutil.rmtree(entry)
+"""
 # Odoo reads its settings and its database login from its environment. It looks for its database in the one its login
 # may connect to, answers on the port every instance does, and runs no scheduled job: that is the background service's.
 SETTINGS = {
@@ -38,6 +55,283 @@ if read != [want["sha256"]]:
                      f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
 """
 
+TESTING_FILES_CHECK = """\
+from pathlib import Path
+
+from odoo.tools import config
+
+sessions = Path(config["data_dir"]) / "sessions"
+if sessions.is_symlink() or any(path.is_symlink() or not path.is_dir() for path in sessions.rglob("*")):
+    raise SystemExit("The restored files still contain Odoo sessions.")
+"""
+
+APPROVED_TEST_JOBS = """\
+def approved_test_jobs():
+    jobs = env["ir.cron"]
+    for xml_id in settings["jobs"]:
+        job = env.ref(xml_id)
+        if job._name != "ir.cron":
+            raise SystemExit("An approved scheduled job does not identify an Odoo scheduled action.")
+        jobs |= job
+    return jobs
+"""
+
+APPROVED_SIGN_IN = """\
+disabled_sign_in = "https://disabled.invalid/"
+
+def test_sign_in():
+    declared = settings["sign_in"]
+    if not declared:
+        return None, {}
+    provider = env.ref(declared["xml_id"])
+    if provider._name != "auth.oauth.provider":
+        raise SystemExit("The testing sign-in setting must name an Odoo OAuth provider.")
+    return provider, {name: value for name, value in declared.items() if name != "xml_id"}
+"""
+
+TESTING_CHECK = """\
+import re
+
+parameters = env["ir.config_parameter"].sudo()
+if parameters.get_str("database.is_neutralized") != "True":
+    raise SystemExit("The restored database has not been neutralized.")
+
+credential = re.compile(settings["credential_pattern"], re.I)
+local_keys = {"database.secret"}
+parameter_problem = any(
+    row.key not in local_keys and row.value and values.get(row.key) != row.value
+    and secret_parameter(row.key, row.value, credential)
+    for row in parameters.search([])
+)
+
+check_model_credentials(credential, settings["safe_fields"], restored={restored}, parameter_problem=parameter_problem)
+
+provider, sign_in = test_sign_in()
+if "auth.oauth.provider" in env:
+    all_providers = env["auth.oauth.provider"].search([])
+    enabled = all_providers.filtered("enabled")
+    others = all_providers - provider if provider else all_providers
+    if (enabled.ids != (provider.ids if provider else [])
+        or (provider and any((provider[key] or "") != value for key, value in sign_in.items()))
+        or any(row.validation_endpoint != disabled_sign_in or row.data_endpoint for row in others)):
+        raise SystemExit("The enabled sign-in provider differs from the testing lane's decision.")
+
+if any(server.smtp_host != "invalid" or server.smtp_user or server.smtp_pass for server in env["ir.mail_server"].search([])):
+    raise SystemExit("An outgoing mail server is still enabled on the testing copy.")
+if "payment.provider" in env and env["payment.provider"].search_count(
+    ["|", ("is_published", "=", True), ("is_live", "=", True)], limit=1
+):
+    raise SystemExit("A payment provider is still enabled on the testing copy.")
+if "fetchmail.server" in env and env["fetchmail.server"].search_count([], limit=1):
+    raise SystemExit("An incoming mail server is still enabled on the testing copy.")
+if env["ir.actions.server"].search_count(
+    [("state", "=", "webhook"), ("webhook_url", "!=", "neutralization - disable webhook")], limit=1
+):
+    raise SystemExit("An outgoing webhook is still configured on the testing copy.")
+autovacuum = env.ref("base.autovacuum_job")
+if env["ir.cron"].search([]) - autovacuum != approved_test_jobs() - autovacuum:
+    raise SystemExit("The enabled scheduled jobs differ from the testing lane's decision.")
+for key in settings["remove"]:
+    if parameters.get_str(key, "") != values.get(key, ""):
+        raise SystemExit("A test connection differs from the testing lane's decision.")
+for records, name, pattern in anonymization(settings["anonymize"]):
+    if any((row[name] or "") != pattern.replace("{id}", str(row.id)) for row in records):
+        raise SystemExit("The testing copy still contains data covered by its anonymization rules.")
+"""
+
+MODEL_CREDENTIALS = """\
+from odoo.tools import SQL
+
+url_credential = (
+    r"[A-Za-z][A-Za-z0-9+.-]*://[^/@\\s<>'\\u0022\\\\]+:[^/@\\s<>'\\u0022\\\\]+@|"
+    r"https?://[^/\\s<>'\\u0022\\\\]+/[^\\s<>'\\u0022\\\\]*webhooks?/[^\\s<>'\\u0022\\\\]+|"
+    r"https?://hooks\\.slack\\.com/services/[^\\s<>'\\u0022\\\\]+|"
+    r"(?:[?#&]|&amp;)(?:access_?token|refresh_?token|api_?key|client_?secret|password|token)=[A-Za-z0-9._~%+/-]+"
+)
+credential_shape = (
+    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_live_[A-Za-z0-9]{12,}|"
+    r"[Bb]earer [A-Za-z0-9_.~+/=-]{20,}|" + url_credential + ")"
+)
+endpoint = r"^https?://[^/@\\s?#]+([/?#][^\\s]*)?$"
+nonsecret_parameters = {
+    "auth_oauth.authorization_header", "auth_signup.invitation_scope", "auth_signup.reset_password",
+    "auth_signup.template_user_id", "auth_totp.policy",
+}
+nonsecret_columns = {
+    ("res_groups", "api_key_duration", "double precision"),
+    ("ir_ui_view", "key", "character varying"),
+    ("ir_asset", "key", "character varying"),
+    ("ir_model", "website_form_key", "character varying"),
+    ("payment_provider", "auth_msg", "jsonb"),
+}
+
+def secret_parameter(name, value, credential):
+    return bool(re.search(credential_shape, value, re.I) or (name not in nonsecret_parameters and credential.search(name)))
+
+def stored_columns():
+    env.cr.execute('''
+        SELECT info.table_name, info.column_name, info.data_type
+          FROM information_schema.columns AS info
+          JOIN information_schema.tables AS relation USING (table_schema, table_name)
+         WHERE info.table_schema = current_schema() AND relation.table_type = 'BASE TABLE'
+    ''')
+    return env.cr.fetchall()
+
+def approved_fields(declarations):
+    approved = set()
+    for name, fields in declarations.items():
+        if name not in env:
+            raise SystemExit("A safe field declaration names a model that is not installed.")
+        model = env[name]
+        for name in fields:
+            field = model._fields.get(name)
+            if field is None or not field.store or field.inherited:
+                raise SystemExit(f"A safe field declaration must name a stored field in {model._name}.")
+            approved.add((model._table, name))
+    return approved
+
+
+def check_model_credentials(credential, declarations=None, *, restored=True, parameter_problem=False):
+    blocked = {"ir.config_parameter"} if parameter_problem else set()
+    approved = approved_fields(declarations or {})
+    if env["res.users.apikeys"].sudo().search_count([], limit=1):
+        blocked.add("res.users.apikeys")
+    mapped = {}
+    model_names = {}
+    for model_name in sorted(env):
+        model = env[model_name]
+        if model._abstract:
+            continue
+        model_names[model._table] = model_name
+        for name, field in model._fields.items():
+            if not field.store or field.inherited:
+                continue
+            pair = (model._table, name)
+            mapped[pair] = field.type
+            if field.type == "binary" and field.attachment and credential.search(name) and pair not in approved:
+                if env["ir.attachment"].sudo().search_count([("res_model", "=", model_name), ("res_field", "=", name)], limit=1):
+                    blocked.add(model_name)
+    tests = {}
+    for table, name, kind in stored_columns():
+        if table in ("ir_config_parameter", "res_users_apikeys"):
+            continue
+        column = SQL.identifier(name)
+        pair = (table, name)
+        text = kind in ("character varying", "character", "text", "json", "jsonb", "bytea")
+        named = credential.search(name) and mapped.get(pair) not in ("boolean", "selection")
+        unclassified = text and pair not in mapped
+        visitor = not restored and pair == ("website_visitor", "access_token")
+        if (table, name, kind) not in nonsecret_columns and pair not in approved and not visitor and (named or unclassified):
+            nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
+            check = SQL(nonempty, column)
+            if table == env["ir.actions.server"]._table and name == "webhook_url":
+                check = SQL("(%s AND %s <> %s)", check, column, "neutralization - disable webhook")
+            if not unclassified and name.endswith("_endpoint") and mapped.get(pair) == "char":
+                check = SQL("(%s AND %s !~* %s)", check, column, endpoint)
+            tests.setdefault(table, []).append(check)
+        if text:
+            value = SQL("encode(%s, 'escape')", column) if kind == "bytea" else SQL("%s::text", column)
+            tests.setdefault(table, []).append(SQL("%s ~* %s", value, credential_shape))
+    for table, checks in tests.items():
+        env.cr.execute(SQL("SELECT 1 FROM %s WHERE %s LIMIT 1", SQL.identifier(table), SQL(" OR ").join(checks)))
+        if env.cr.fetchone():
+            blocked.add(model_names.get(table, table))
+    if blocked:
+        models = ", ".join(sorted(blocked))
+        raise SystemExit(f"A credential-shaped or unclassified value is still stored in {models} on the testing copy.")
+"""
+
+ANONYMIZATION = """\
+def anonymization(rules):
+    for model, fields in rules.items():
+        if model not in env:
+            raise SystemExit("An anonymization rule names a model that is not installed.")
+        records = env[model].sudo().with_context(active_test=False)
+        for name, replacement in fields.items():
+            field = records._fields.get(name)
+            if field is None or not field.store or field.compute or field.type not in ("char", "text", "html"):
+                raise SystemExit("An anonymization rule needs a stored text field.")
+            yield records.search([]), name, replacement
+"""
+
+ANONYMIZE = """\
+for records, name, pattern in anonymization(rules):
+    if "{id}" not in pattern:
+        records.write({name: pattern or False})
+    else:
+        for row in records:
+            row.write({name: pattern.replace("{id}", str(row.id))})
+env.cr.commit()
+"""
+
+SCRUB_CREDENTIALS = """\
+import re
+import secrets
+from uuid import uuid4
+
+parameters = env["ir.config_parameter"].sudo()
+parameters.set_str("database.secret", secrets.token_urlsafe(48))
+parameters.set_str("database.uuid", str(uuid4()))
+credential = re.compile(pattern, re.I)
+parameters.search([]).filtered(
+    lambda row: row.key != "database.secret"
+    and secret_parameter(row.key, row.value or "", credential)
+).unlink()
+stored = stored_columns()
+columns = {(table, name) for table, name, _kind in stored}
+env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
+for name in ("totp_secret", "oauth_access_token"):
+    if ("res_users", name) in columns:
+        column = SQL.identifier(name)
+        env.cr.execute(SQL("UPDATE res_users SET %s = NULL WHERE %s IS NOT NULL", column, column))
+if ("auth_totp_device", "key") in columns:
+    env.cr.execute("DELETE FROM auth_totp_device")
+if "iap.account" in env:
+    env["iap.account"].sudo().search([]).unlink()
+if "auth.oauth.provider" in env:
+    env["auth.oauth.provider"].sudo().search([]).enabled = False
+portal = {env[name]._table for name in env if {"access_url", "access_token"} <= env[name]._fields.keys()}
+for table in portal:
+    if (table, "access_token") in columns:
+        env.cr.execute(SQL("UPDATE %s SET access_token = NULL WHERE access_token IS NOT NULL", SQL.identifier(table)))
+redactions = {}
+for table, column, kind in stored:
+    if kind in ("character varying", "character", "text", "json", "jsonb"):
+        redactions.setdefault(table, []).append((SQL.identifier(column), SQL(kind if kind in ("json", "jsonb") else "text")))
+for table, fields_to_redact in redactions.items():
+    assignments = SQL(", ").join(
+        SQL("%s = regexp_replace(%s::text, %s, '', 'gi')::%s", column, column, url_credential, kind)
+        for column, kind in fields_to_redact
+    )
+    matches = SQL(" OR ").join(SQL("%s::text ~* %s", column, url_credential) for column, _kind in fields_to_redact)
+    env.cr.execute(SQL("UPDATE %s SET %s WHERE %s", SQL.identifier(table), assignments, matches))
+if "website.visitor" in env:
+    env["website.visitor"].sudo().search([]).unlink()
+env["res.users.apikeys"].sudo().search([])._remove()
+env.cr.commit()
+"""
+
+APPLY_TEST_SETTINGS = """\
+parameters = env["ir.config_parameter"].sudo()
+for key in settings["remove"]:
+    parameters.set_str(key, values.get(key) or False)
+approved = approved_test_jobs()
+allowed = approved | env.ref("base.autovacuum_job")
+env["ir.cron"].search([("id", "not in", allowed.ids)]).write({"active": False})
+approved.write({"active": True})
+provider, sign_in = test_sign_in()
+if "auth.oauth.provider" in env:
+    others = env["auth.oauth.provider"].search([])
+    (others - provider if provider else others).write({
+        "enabled": False, "auth_endpoint": disabled_sign_in, "validation_endpoint": disabled_sign_in, "data_endpoint": False,
+    })
+    env.cr.execute("UPDATE res_users SET oauth_access_token = NULL WHERE oauth_access_token IS NOT NULL")
+if provider:
+    provider.write(sign_in | {"enabled": True})
+env.cr.commit()
+"""
+
 
 class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
@@ -52,6 +346,7 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     # The modules a release to another build updates, on a copy of the lane's data. With none, a release copies nothing.
     update: list[str] = []
     first_start: FirstStart | None = None
+    testing: TestingPolicy = TestingPolicy()
 
     @model_validator(mode="after")
     def check_attachment_digest(self) -> Self:
@@ -90,5 +385,36 @@ ODOO
 
     @property
     def check(self) -> tuple[str, ...]:
-        script = CHECK.format(want=json.dumps(self.model_dump(include={"modules", "attachment", "sha256"})))
+        return self.check_data(self.modules)
+
+    def check_data(self, modules: list[str]) -> tuple[str, ...]:
+        expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
+        script = CHECK.format(want=json.dumps(expected))
         return "sh", "-c", f"exec {SERVER} shell --no-http --log-level=error <<'CHECK'\n{script}CHECK\n"
+
+    @property
+    def scrub(self) -> tuple[str, ...]:
+        return (
+            "sh",
+            "-ec",
+            f"{shlex.join(('python3', '-c', SCRUB_FILES, FILES_PATH))}\n{SERVER} neutralize -d {DATABASE_NAME}\n"
+            f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\npattern = {CREDENTIAL!r}\n"
+            f"rules = {self.testing.anonymize!r}\n{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
+        )
+
+    def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
+        return self.testing_shell(decisions, APPLY_TEST_SETTINGS)
+
+    def testing_check(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
+        files = TESTING_FILES_CHECK if restored else ""
+        return self.testing_shell(decisions, files + MODEL_CREDENTIALS + TESTING_CHECK.replace("{restored}", repr(restored)))
+
+    def testing_shell(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
+        rules = setting_rules(self.testing, decisions)
+        return (
+            "sh",
+            "-c",
+            f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\nimport json, os\n{rules}\n"
+            'values = settings["parameters"] | {key: os.environ[var] for key, var in settings["credentials"].items()}\n'
+            f"{ANONYMIZATION}{APPROVED_TEST_JOBS}{APPROVED_SIGN_IN}{script}ODOO\n",
+        )

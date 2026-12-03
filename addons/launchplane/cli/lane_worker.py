@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 from odoo.cli import Command
 from odoo.orm.registry import Registry
+from odoo.service.server import load_server_wide_modules
 from odoo.sql_db import db_connect
 from odoo.tools import config
 from psycopg2 import OperationalError
@@ -40,7 +41,6 @@ class LaneWorker(Command):
             from odoo.addons.launchplane.boundary import install
             from odoo.addons.launchplane.executor import restart_window
 
-        install()
         # noinspection PyUnnecessaryCast
         [database] = cast(list[str], config["db_name"])
         with restart_window(lambda: requests_left_working(database)) as window:
@@ -51,6 +51,8 @@ class LaneWorker(Command):
                 else:
                     log.error("The lane worker stopped at its crash limit while handling request %s.", number)
                 return
+            load_server_wide_modules()
+            install()
             LaneWorker.serve(database)
 
     @staticmethod

@@ -10,6 +10,7 @@ from launchplane.judge import Kind, Shown
 from launchplane.odoo import FILES_PATH
 from launchplane.product import Product
 from launchplane.steps import Check, Outcome
+from launchplane.test_settings import TestingPolicy as Policy
 from tests.odoo_product import ADDONS_PATH, ATTACHMENT, ATTACHMENT_BYTES, ATTACHMENT_SHA256, BUILD_A, BUILD_B, MODULES, TK
 from tests.pretend_host import (
     D1,
@@ -24,6 +25,13 @@ from tests.pretend_host import (
     lanes_on,
 )
 from tests.test_act import BUILD_A as WEBSITE_BUILD
+
+
+@pytest.mark.parametrize("name", ["accesstoken", "refreshtoken", "clientsecret", "secretkey", "privkey", "session_id"])
+def test_compact_credential_names_require_private_references(name: str) -> None:
+    with pytest.raises(ValueError, match="Declare testing credentials by private reference"):
+        Policy(parameters={name: ["invented"]})
+
 
 D1_WITH_FILES = D1.model_copy(update={"files": ("files-d1",)})
 OLD_WITH_FILES = OLD_ON_D1.model_copy(update={"mounts": (Mount(source="files-d1", path=FILES_PATH),)})

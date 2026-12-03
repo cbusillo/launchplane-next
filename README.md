@@ -36,6 +36,32 @@ The Odoo web process admits a move for a registered product. A separate worker f
 
 Launchplane requires a signed-in, authorized caller to read its data. When control PostgreSQL is stopped, `/running` and `/requests` return 503. If PostgreSQL hangs during Odoo dispatch, Launchplane is down.
 
+## Refresh a testing lane
+
+An administrator posts an empty object to `/lanes/<product>/testing/refresh`. The request restores the newest eligible verified production backup and uses the build currently serving testing. If a fresh backup is needed, production pauses briefly to snapshot the stopped database and files. It reopens before the send starts. A failed reopen is retried. An administrator can also post an empty object to `/lanes/<product>/production/maintenance/end` to reopen production on its own host.
+
+Testing stays up while the worker scrubs the copy, applies the lane's settings and checks it. The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage.
+
+Staff can set or clear a testing hold with `POST /lanes/<product>/testing/hold` and `{"keep":true}` or `{"keep":false}`. A hold waits for the tester and lets maintenance proceed. An administrator can refresh over a hold by passing `{"override_reason":"The tester finished checking the data."}`. The request records the actor and reason.
+
+Send the settings to change to `POST /lanes/<product>/testing/settings`. A JSON null clears a setting. The Odoo product description supplies the valid parameter values, credential references, scheduled action IDs and approved HTTPS endpoints. Put the approved test credential files in the control deployment's `tls/testing-settings/<product>/testing` directory. The API saves the file names. A refresh applies the selected values. The background service runs the selected jobs after the switch and reaches the declared HTTPS destinations through a separate network.
+
+For staff sign-in, declare test OAuth providers under `odoo.testing.sign_in_providers`, keyed by the installed provider's Odoo external ID. Each declaration gives the test client ID, authorization and validation URLs, and optionally a data URL and scope. The validation and data URLs need matching approved HTTPS destinations with their test IP addresses. Set `sign_in_provider` to the approved external ID. The private copy clears copied login tokens and enables only that provider. The testing web part can reach its approved sign-in destinations after switching.
+
+Declare product-specific text anonymization under `odoo.testing.anonymize`. For example, `{"res.partner":{"email":"fixture-{id}@example.invalid"}}` replaces stored contact emails, including inactive records. An empty string clears the field. The private copy applies these rules during scrub and checks them again after any update. A new preview inherits the verified copy saved by its product's testing refresh. An existing preview keeps its data.
+
+If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. List known public metadata whose field name resembles a credential under `odoo.testing.safe_fields`, for example `{"x.integration":["x_public_key_label"]}`. The independent check still checks declared fields for credential-shaped values, checks raw database columns, and reports all blocking models. The copy stays closed until it passes. Scrub removes copied passwords, API keys, OAuth tokens, two-factor secrets, trusted devices, IAP accounts and session files. The filestore stays with the database.
+
+On the two-host test bed, the regular scratch connection points to the testing and replica host. Set `LAUNCHPLANE_BACKUP_SOURCE` and `LAUNCHPLANE_BACKUP_SOURCE_DATASET` to the assigned production fixture host and delegated root. Its existing client certificates live in the control deployment's `tls/production` directory. `setup-bed-tests` reads the paired scratch and the pinned Odoo image from the deployment and checkout. The Lanes and Requests views show the backup, hold and reason for waiting.
+
+ZFS-reported data errors make the affected replicas unverified. An error that ZFS cannot locate makes the pool's replicas unverified until storage can confirm they are readable.
+
+The invitation gate reads the verified backup that produced the testing copy serving the requested build. If the backup is more than 24 hours old, the gate queues a refresh and waits for its verified result. The acceptance transaction saves that proof and the accepted description with the production request. The worker checks the proof and verifies the exact stopped-data snapshot off-host before switching. The optional `database.address` is a DNS alias on the new data set's isolated network. An accepted alias change keeps the build and takes the same backup path before checking the new connection.
+
+If the public check fails after switching, production goes into maintenance. Launchplane reopens the original only when it can still verify the candidate database's write position from the switch. Otherwise the candidate's data stays available for recovery and the request names the control administrator as next actor.
+
+An interrupted full send resumes from the private receive on the replica host. Retention also keeps the newest backups that passed a restore check. A name or network clash is reported on the restore request. Confirmed replica damage is reported on the backup until a successful verification clears it.
+
 ## Release the control site on bed 3
 
 The installed control site accepts an administrator’s `POST /lanes/launchplane/testing/move` with `{"build":"sha256:<image ID>"}` and returns 202 with the request location. The normal release path is this API call, including a return to an earlier compatible image. `GET /launchplane/build` identifies the web image actually answering. A successful request ends only after the selected web serves through the proxy and the executor from the selected slot has taken over.
@@ -190,23 +216,26 @@ Launchplane must release its own web and worker build on a test bed through the 
 
 Not part of this finish line, and not built until Chris says: scheduled backups and disaster restore, telling the Director when a lane goes red, setting up hosts, the full interface, and Client agents.
 
-## Open, and who settles it
+## Decisions for the rebuild
 
-Nothing below is decided. Do not build past one of Chris's questions. Each names the first step it blocks.
+The direction seat recorded these outcomes on November 28, 2026. Where the record quotes Chris, his words are shown with the outcome.
+
+1. The direction seat confirmed that Chris is the Client of both invented products and that his standing acceptance covers the exact builds. The finish line also proves that a different Client's release waits for their acceptance. [Acceptance in the finish line](https://github.com/cbusillo/direction/issues/194#issuecomment-7244710936)
+2. An ordinary data release targets 30 seconds or less on the back-soon page. A longer measured window is shown before acceptance. Chris, November 28, 2026, “lets go with 1”. [Release interruption](https://github.com/cbusillo/direction/issues/194#issuecomment-7243588057)
+3. A candidate starts quietly with outbound connections closed and jobs off. It cannot cause a second outside effect while the old instance is serving. This is the direction seat's summary of the quiet-start rule carried into the plan. [Release plan](https://github.com/cbusillo/launchplane-next/issues/83)
+4. The release snapshot is the backup. A completed checksummed send with matching metadata verifies it. Testing refresh exercises restore. Both hosts keep 30 days and the last two snapshots. Product data requires ZFS. Chris, November 28, 2026, “Backups should be very fast, they should use snapshots and metadata backups”. [Backups](https://github.com/cbusillo/direction/issues/194#issuecomment-7244197209)
+5. Each kind supplies one scrub and an independent check. Products declare their integrations. The check runs after every testing update. Only approved test connections may return, outgoing mail stays blocked, and a failed check keeps the candidate closed. Chris, November 28, 2026, “yes”. [Scrub](https://github.com/cbusillo/direction/issues/194#issuecomment-7243840724)
+6. A requested build opens an invitation once it passes testing and refresh. A newer requested and ready build can replace an unanswered invitation. The rejection keeps the Client's words, and a retry of the same build reuses its acceptance. Chris, November 28, 2026, “agree”. [Invitations](https://github.com/cbusillo/direction/issues/194#issuecomment-7243979466)
+7. People sign in through Authentik and Clients are matched to the product. Agents use individual machine identities and cannot accept. Only the Director marks a product Live. Chris, November 28, 2026, “Agree”. [Identity](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710)
+8. A Live settings change first takes a snapshot. A changed destination is checked privately. The earlier setting remains available. Settings changes need no acceptance. Chris, November 28, 2026, “agree”. [Live settings](https://github.com/cbusillo/direction/issues/194#issuecomment-7244710936)
+9. Testing restores the newest verified production snapshot. A snapshot more than 24 hours old at invitation requires a new backup. Retrying the invitation reuses its result. Chris, November 28, 2026, “agree”. [Fresh testing data](https://github.com/cbusillo/direction/issues/194#issuecomment-7243956607)
+10. Testing serves until the replacement passes. The switch may sign testers out and lose unsaved work. Existing previews keep their edits. New previews copy refreshed testing. A hold has no timer. A testing override records who and why and keeps the displaced data. Chris, November 28, 2026, “agree”. [Testing and previews](https://github.com/cbusillo/direction/issues/194#issuecomment-7243871875)
+11. An administrator attaches a host. Launchplane proves and switches to the replacement certificate while the existing one is valid. A person acts on renewal failure. Chris, November 28, 2026, “yes”. [Host attachment and renewal](https://github.com/cbusillo/direction/issues/194#issuecomment-7243676901)
+
+## Open, and who settles it
 
 **Chris decides**
 
-1. Who accepts during the finish-line test. The test runs with nobody touching anything, and no automated identity may release. Blocks the first release to production.
-2. How long an interruption is acceptable while production's data is being updated. For that time the lane is in maintenance. Blocks the move for any product with a database.
-3. What the instance of production may do before the switch. It holds production's keys and scheduled jobs, and must not send mail, take payments or push to outside services twice. Blocks the same step.
-4. What "verified" means for a backup, and how long backups are kept. Blocks the first production move.
-5. What scrub must remove, for each kind, and what proves it ran. Blocks any real data reaching testing.
-6. What triggers an acceptance request, what a rejection records, and what happens to a waiting request when a newer build arrives. Blocks the accept page.
-7. How a Client proves who they are, how an agent is told apart from the Director, and who may mark a product Live. Blocks the accept page and the API's first protected call.
-8. Whether a setting that can change what a Live site does, such as a database address or a payment key, needs acceptance or a backup first. Blocks settings changes on production.
-9. What "fresh" production data means before an acceptance request: a new clone each time, a maximum age, or a recheck. Blocks the testing refresh.
-10. What happens to a Client's test session and to previews when testing is rebuilt. Blocks the testing refresh.
-11. How a real host is attached, and how its certificates are issued and renewed without stopping what runs on it. Restarting Docker stops its containers unless Docker is set to keep them running.
 12. How a product that cannot run two instances at once is released. Discord Blue holds one Discord connection and one shared state folder. Its new instance may start, but must not connect or write state until the old one has stopped, and then catches up what arrived in the gap. Its health can only be checked once it has connected, so it is checked after the old one stops, and a failed check puts the old one back. That gap is normal and does not turn the status page red. Blocks the release of Discord Blue, or any product like it.
 
 **The builder measures, then Chris decides**

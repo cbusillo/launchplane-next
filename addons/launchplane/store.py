@@ -14,11 +14,12 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import NeedsOperator
+from launchplane.act import NeedsOperator, ReleaseWriteCheck
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import DIGEST, is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import BACK_SOON, LaneBuild, Reading, Verdict
+from launchplane.instance import BACK_SOON, LaneBuild, Reading, RunningInstance, Verdict, web_address_of
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
 from launchplane.record import (
@@ -46,16 +47,38 @@ from launchplane.steps import Command, PutBack, Sent, Stop
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
+from .backups import AcceptedRelease, Backup, InvitationBackup, VerifiedBackup, receipt, verified_backups
 from .description import product_description
 from .provenance import resolve
 from .reports import Product as ProductRecord
-from .requests import AttemptRecord, EventRecord, MoveRequest, RequestKey, as_request, readable_links, records, with_history
+from .requests import (
+    AttemptRecord,
+    EventRecord,
+    LaneRegistration,
+    MoveRequest,
+    RequestKey,
+    applied_to_lane,
+    as_request,
+    readable_links,
+    records,
+    with_history,
+)
 from .status import lane_owners
 
 
 def lock_requests(rows: models.BaseModel) -> None:
     rows.env.cr.execute("SELECT id FROM launchplane_request WHERE id = ANY(%s) ORDER BY id FOR UPDATE", [rows.ids])  # pyright: ignore[reportUnknownMemberType]
     rows.invalidate_recordset()
+
+
+def lock_lane(env: api.Environment, product: str, lane: str) -> None:
+    env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
+
+
+def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -> datetime | None:
+    lock_lane(env, str(product["name"]), "testing")
+    # noinspection PyProtectedMember
+    return records(env, LaneRegistration)._set_testing_hold(product["id"], keep)  # pyright: ignore[reportPrivateUsage]
 
 
 def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher, int] | Stop:
@@ -114,6 +137,103 @@ class RequestStore:
         with self.transaction() as env:
             return self.description(self.registration(env, name))
 
+    def product_registration(self, name: str) -> int:
+        with self.transaction() as env:
+            return self.registration(env, name)["id"]
+
+    def released_product(self, instance: RunningInstance, registration: int | None = None) -> Product:
+        with self.transaction() as env:
+            product = self.registration(env, instance.product, registration)
+            if not isinstance(instance.generation, str):
+                raise NeedsOperator("The original instance does not identify a registered release.")
+            row = records(env, MoveRequest).search(
+                [
+                    ("product_id", "=", product.id),
+                    ("lane", "=", instance.lane),
+                    ("generation", "=", instance.generation),
+                    ("work", "=", Work.MOVE),
+                ],
+                limit=1,
+            )
+            if not row:
+                raise NeedsOperator("The running production release does not belong to this registration. Its data was left alone.")
+            saved = row["accepted_description"]
+            description = product_description(saved) if saved else self.description(product)
+            if instance.settings_revision != description.settings_revision:
+                raise NeedsOperator("The original instance's released description could not be verified.")
+            return description
+
+    def accepted_values(
+        self,
+        env: api.Environment,
+        proof: InvitationBackup,
+        description: Product,
+    ) -> dict[str, object]:
+        row = self.backup_record(records(env, Backup), proof.registration, proof.snapshot)
+        if not row or row.replica_problem or not self.matches_testing(row, proof):
+            raise Refused("The tested backup could not be confirmed for this acceptance.")
+        return {
+            "accepted_backup_id": row.id,
+            "accepted_build": proof.build,
+            "accepted_testing_data_set": proof.data_set,
+            "invited_at": proof.invited_at.astimezone(UTC).replace(tzinfo=None),
+            "accepted_description": description.model_dump(mode="json"),
+        }
+
+    @staticmethod
+    def matches_testing(row: Backup, proof: InvitationBackup) -> bool:
+        return (
+            BackupFacts.model_validate(row["facts"]) == proof.snapshot.facts
+            and (row.testing_build, row.testing_data_set) == (proof.build, proof.data_set)
+            and not proof.snapshot.needs_refresh_at(proof.invited_at)
+        )
+
+    def accepted_release(self, generation: str) -> AcceptedRelease | None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search(
+                [
+                    ("generation", "=", generation),
+                    ("lane", "=", "production"),
+                    ("work", "=", Work.MOVE),
+                    ("accepted_backup_id", "!=", False),
+                ],
+                limit=1,
+            )
+            if not row:
+                return None
+            backup: Backup = row["accepted_backup_id"]
+            product = row["product_id"]
+            if not product or backup["product_id"] != product:
+                raise Refused("The accepted backup belongs to a different product.")
+            captured, invited = backup.captured_at, row.invited_at
+            if (
+                not isinstance(captured, datetime)
+                or not isinstance(invited, datetime)
+                or not backup.snapshot
+                or not backup.guid
+                or not row.product
+                or not row.accepted_build
+                or row.build != row.accepted_build
+                or not row.accepted_testing_data_set
+            ):
+                raise Refused("The accepted release is missing its tested backup binding.")
+            snapshot = Snapshot(
+                backup.snapshot,
+                backup.guid,
+                captured.replace(tzinfo=UTC),
+                BackupFacts.model_validate(backup["facts"]),
+                received=True,
+            )
+            proof = InvitationBackup(
+                product.id,
+                row.product,
+                row.accepted_build,
+                row.accepted_testing_data_set,
+                snapshot,
+                invited.replace(tzinfo=UTC),
+            )
+            return AcceptedRelease(proof, product_description(row["accepted_description"]))
+
     @staticmethod
     def replay(env: api.Environment, digest: str | None, asked: Asked, product: ProductRecord) -> Request | None:
         keys = records(env, RequestKey)
@@ -129,10 +249,82 @@ class RequestStore:
 
     def product_for_move(self, generation: str) -> Product:
         with self.transaction() as env:
-            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)["product_id"]
-            if not row:
+            request = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            product = request["product_id"]
+            if not product:
                 raise ProductError("The registration that requested this move no longer exists.")
-            return self.description(row)
+            description = self.description(product)
+            try:
+                return description.with_testing_settings(self.move_settings(request))
+            except ValueError as error:
+                raise ProductError(str(error)) from error
+
+    @staticmethod
+    def move_settings(request: MoveRequest) -> dict[str, object]:
+        if request.work == Work.REFRESH:
+            settings: dict[str, object] = request["lane_id"]["settings"] or {}
+            return settings
+        return applied_to_lane(request)
+
+    def release_recovery(self, generation: str, original: str | None = None) -> tuple[str | None, ReleaseWriteCheck]:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+            if original and not row.release_original:
+                row.release_original = original
+            if original and row.release_original != original:
+                raise NeedsOperator("Production no longer serves from the original instance recorded for this release.")
+            name = row.release_original or None
+            verified = bool(row.release_rollback_verified)
+
+        def save(position: str) -> None:
+            with self.transaction() as transaction:
+                release = records(transaction, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+                release.release_write_position = position
+
+        def verify(position: str) -> None:
+            with self.transaction() as transaction:
+                release = records(transaction, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+                if not release.release_write_position:
+                    raise NeedsOperator(
+                        "Production is in maintenance on the candidate data. No write position was saved at the switch."
+                    )
+                if release.release_write_position != position:
+                    raise NeedsOperator(
+                        "Production is in maintenance on the candidate data. Its write position changed after the switch."
+                    )
+                release.release_rollback_verified = True
+
+        return name, ReleaseWriteCheck(save, verify, verified)
+
+    def staged_refresh_settings(self, request: Request, product: Product) -> Product:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).browse(request.id)
+            settings: dict[str, object] = row["applied_settings"] or {}
+            return product.with_testing_settings(settings)
+
+    def bind_refresh_settings(self, request: Request, settings: dict[str, object], displaced: str | None) -> None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).browse(request.id)
+            row.write({"applied_settings": settings, "displaced_data_set": displaced})
+
+    def displaced_data(self, request: Request) -> str | None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).browse(request.id)
+            return row.displaced_data_set or None
+
+    def is_production_reopen(self, product: str, generation: str) -> bool:
+        with self.transaction() as env:
+            return bool(
+                records(env, MoveRequest).search_count(
+                    [
+                        ("product", "=", product),
+                        ("lane", "=", "production"),
+                        ("generation", "=", generation),
+                        ("work", "=", Work.END_MAINTENANCE),
+                    ],
+                    limit=1,
+                )
+            )
 
     def prove_preview(self, generation: str, reading: Reading, target: LaneBuild) -> Reading:
         with self.transaction() as env:
@@ -203,7 +395,7 @@ class RequestStore:
                     raise NotABuild(named.reason)
                 if isinstance(named, tuple) and named[0] != source:
                     raise Refused("The publisher changed during verification. Retry the move.")
-            env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{asked.product}/{asked.lane}"])  # pyright: ignore[reportUnknownMemberType]
+            lock_lane(env, asked.product, asked.lane)
             model = records(env, MoveRequest)
             lane = [("product", "=", asked.product), ("lane", "=", asked.lane)]
             active = model.search([*lane, ("stands", "in", ["working", "waiting"])], order="id")
@@ -219,7 +411,9 @@ class RequestStore:
                 )
             )[:1]
             if not matching:
-                waiting = active.filtered(lambda r: r.stands == "waiting")
+                waiting = active.filtered(
+                    lambda r: r.stands == "waiting" and (r.work == Work.REFRESH) == (asked.work == Work.REFRESH)
+                )
                 waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
                 waiting.flush_recordset(["stands"])
                 lanes = env["launchplane.lane.registration"]
@@ -270,7 +464,11 @@ class RequestStore:
         with self.transaction() as env:
             rows = records(env, MoveRequest).search([("stands", "in", ["working", "waiting"])], order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
-            heads = [lane[0] for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
+            heads = [
+                next((row for row in lane if row.stands == "working"), None)
+                or next((row for row in lane if row.work != Work.REFRESH), lane[0])
+                for lane in rows.grouped(lambda r: (r.product, r.lane)).values()
+            ]
             ready = [row for row in heads if not row.retry_at or row.retry_at <= now]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             return [as_request(row) for row in ready]
@@ -306,21 +504,184 @@ class RequestStore:
                 raise Interrupted(f"Attempt {attempt} has ended. Its worker must stop.")
             yield row
 
-    def leave_open(self, attempt: int, why: str, *, needs_operator: bool = False) -> None:
+    def leave_open(self, attempt: int, why: str, *, needs_operator: bool = False, waiting_for: str | None = None) -> None:
         with self.open_attempt(attempt) as row:
             row.write({"ended": "unfinished", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
             request = row["request_id"]
             error = self.gate.clean(why)
             now = datetime.now(UTC).replace(tzinfo=None)
             since = request.waiting_since if request.error == error and request.waiting_since else now
+            if waiting_for and request.work == Work.REFRESH:
+                self.wait_for_refresh(request, now)
             request.write(
                 {
                     "error": error,
                     "waiting_since": since,
                     "needs_operator": needs_operator,
+                    "waiting_for": waiting_for,
                     "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
                 }
             )
+
+    @staticmethod
+    def wait_for_refresh(request: MoveRequest, now: datetime) -> None:
+        if request.cancel_asked_at:
+            request.write({"stands": "cancelled", "ended_at": now, "answer": PutBack().model_dump()})
+            return
+        queued = request.search(
+            [
+                ("product", "=", request.product),
+                ("lane", "=", request.lane),
+                ("work", "=", Work.REFRESH),
+                ("stands", "=", "waiting"),
+            ],
+            limit=1,
+        )
+        if queued:
+            request.write({"stands": "replaced", "ended_at": now, "replaced_by_id": queued.id})
+            return
+        request.stands = Stands.WAITING
+
+    def refresh_hold(self, generation: str) -> bool:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            return bool(row and row["lane_id"]["hold_since"])
+
+    def backup_may_have_closed_production(self, request: Request) -> bool:
+        kept = self.read(request.id)
+        if kept is None:
+            return False
+        address = web_address_of(request.product, "production")
+        last = next(
+            (line for line in reversed(kept.events) if line.action and line.action.web_address == address),
+            None,
+        )
+        return last is not None and (
+            last.action is None
+            or last.action.to == BACK_SOON
+            or last.outcome is None
+            or not (last.outcome.made or last.outcome.already or last.outcome.read_back_at)
+        )
+
+    def set_settings(self, name: str, lane_name: str, changes: dict[str, JsonValue]) -> dict[str, object]:
+        self.gate.refuse(changes)
+        with self.transaction() as env:
+            product = self.registration(env, name)
+            lock_lane(env, name, lane_name)
+            lanes = records(env, LaneRegistration)
+            lane = lanes.search([("product_id", "=", product.id), ("name", "=", lane_name)], limit=1)
+            settings: dict[str, object] = lane["settings"] or {}
+            actual = {key: value for key, value in (settings | changes).items() if value is not None}
+            self.description(product).with_testing_settings(actual)
+            if lane:
+                lane.write({"settings": actual})
+            else:
+                lanes.create({"product_id": product.id, "name": lane_name, "settings": actual})
+            return actual
+
+    @contextmanager
+    def before_refresh_switch(self, lane_id: int | None) -> Generator[tuple[bool, dict[str, object]]]:
+        if lane_id is None:
+            raise RecordError("The refresh does not have a registered lane.")
+        with self.transaction() as env:
+            env.cr.execute("SELECT id FROM launchplane_lane_registration WHERE id = %s FOR UPDATE", [lane_id])  # pyright: ignore[reportUnknownMemberType]
+            lane = records(env, LaneRegistration).browse(lane_id).exists()
+            if not lane:
+                raise RecordError("The testing lane registration changed.")
+            settings: dict[str, object] = lane["settings"] or {}
+            yield bool(lane.hold_since), settings
+
+    def record_replica(self, product: int, snapshot: Snapshot) -> None:
+        with self.transaction() as env:
+            backups = records(env, Backup)
+            row = self.backup_record(backups, product, snapshot)
+            if not row:
+                backups.create(receipt(product, snapshot))
+            elif not row.restore_failed and snapshot.received and BackupFacts.model_validate(row["facts"]) == snapshot.facts:
+                row.replica_problem = False
+
+    def restorable_guids(self, product: int) -> set[str]:
+        with self.transaction() as env:
+            verified = records(env, Backup).search([("product_id", "=", product), ("replica_problem", "=", False)])
+            restored = verified.filtered(lambda row: bool(row.testing_data_set))
+            return {str(row.guid) for row in restored or verified}
+
+    def restore_failed(self, product: int, snapshot: Snapshot) -> bool:
+        with self.transaction() as env:
+            return bool(self.backup_record(records(env, Backup), product, snapshot).restore_failed)
+
+    def replica_to_recheck(self, product: int, found: list[Snapshot], asked_at: datetime) -> Snapshot | None:
+        with self.transaction() as env:
+            backups = records(env, Backup)
+            cutoff = asked_at.astimezone(UTC).replace(tzinfo=None)
+            for replica in found:
+                if not replica.received or replica.needs_refresh_at(asked_at):
+                    continue
+                row = self.backup_record(backups, product, replica)
+                if (
+                    row.restore_failed
+                    and row.checked_at
+                    and row.checked_at < cutoff
+                    and BackupFacts.model_validate(row["facts"]) == replica.facts
+                ):
+                    return replica
+        return None
+
+    @staticmethod
+    def backup_record(backups: Backup, product: int, snapshot: Snapshot) -> Backup:
+        return backups.search(
+            [("product_id", "=", product), ("snapshot", "=", snapshot.name), ("guid", "=", snapshot.guid)],
+            limit=1,
+        )
+
+    def eligible_replica(self, product: int, found: list[Snapshot]) -> Snapshot | None:
+        verified = self.verified_replicas(product, found)
+        return verified[0].snapshot if verified else None
+
+    def incremental_replica(self, product: int, found: list[Snapshot]) -> Snapshot | None:
+        newest = next(iter(found), None)
+        return newest if newest is not None and self.can_use_replica(product, newest) else None
+
+    def verified_replicas(self, product: int, found: list[Snapshot]) -> list[VerifiedBackup]:
+        with self.transaction() as env:
+            return verified_backups(records(env, Backup).search([("product_id", "=", product)]), found)
+
+    def checked_replica(
+        self,
+        product: int,
+        snapshot: Snapshot,
+        problem: str | None = None,
+        *,
+        build: str | None = None,
+        data_set: str | None = None,
+        restore_failed: bool = False,
+    ) -> None:
+        with self.transaction() as env:
+            row = self.backup_record(records(env, Backup), product, snapshot)
+            if row:
+                if problem:
+                    row.write(
+                        {
+                            "replica_problem": problem,
+                            "restore_failed": row.restore_failed or restore_failed,
+                            "checked_at": datetime.now(UTC).replace(tzinfo=None),
+                        }
+                    )
+                else:
+                    row.write(
+                        {
+                            "checked_at": datetime.now(UTC).replace(tzinfo=None),
+                            "replica_problem": False,
+                            "restore_failed": False,
+                            "testing_build": build,
+                            "testing_data_set": data_set,
+                        }
+                    )
+
+    def can_use_replica(self, product: int, snapshot: Snapshot) -> bool:
+        with self.transaction() as env:
+            row = self.backup_record(records(env, Backup), product, snapshot)
+            return bool(verified_backups(row, [snapshot]))
 
     def note(self, attempt: int, did: str, error: str | None) -> None:
         with self.open_attempt(attempt) as row:
@@ -358,7 +719,11 @@ class RequestStore:
     ) -> bool:
         with self.open_attempt(attempt) as row:
             request: MoveRequest = row["request_id"]
-            if request.work == Work.MOVE and request.cancel_asked_at and decided not in (Verdict.COMMITTED, Verdict.ABANDONED):
+            if (
+                Work(request.work).switches_route
+                and request.cancel_asked_at
+                and decided not in (Verdict.COMMITTED, Verdict.ABANDONED)
+            ):
                 return False
             now = datetime.now(UTC).replace(tzinfo=None)
             row.write({"ended": stands.value, "ended_at": now})
@@ -368,7 +733,7 @@ class RequestStore:
                     "answer": self.gate.clean(answer),
                     "error": self.gate.clean(error),
                     "ended_at": now,
-                    "release_verdict": decided.value if request.work == Work.MOVE and decided else None,
+                    "release_verdict": decided.value if Work(request.work).switches_route and decided else None,
                 }
             )
             return True

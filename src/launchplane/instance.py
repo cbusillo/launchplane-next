@@ -8,6 +8,8 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
+from launchplane.test_settings import TestEndpoint
+
 LANE_NETWORK = "launchplane-lanes"
 LANE_DOMAIN = "test"
 BACK_SOON = "launchplane-back-soon"
@@ -64,6 +66,7 @@ class RunningInstance(BaseModel, frozen=True):
     generation: Stamp = None
     # The image it runs, where its build names a digest and the host has another image for that digest, or none.
     other_image: str | None = None
+    settings_revision: str | None = Field(default=None, exclude=True)
     # The build run once to update a copy of the lane's data. It is no web part: it answers nobody and is sent nobody.
     is_update: bool = False
 
@@ -132,6 +135,7 @@ class DataSet(BaseModel, frozen=True):
     release_copy: bool = Field(default=False, exclude=True)
     storage_ready: bool = False
     storage_error: str | None = None
+    testing_copy: bool = Field(default=False, exclude=True)
 
     commit_seen: bool | Unread | None = None
 
@@ -162,6 +166,9 @@ class Run:
     environment: Mapping[str, str] = field(default_factory=dict[str, str])
     user: str | None = None
     files: str | None = None
+    testing_jobs: bool = False
+    testing_endpoints: tuple[TestEndpoint, ...] = ()
+    sign_in_endpoints: tuple[TestEndpoint, ...] = ()
 
 
 # `run` is filled in from the product's description by the call that moves the lane.
@@ -171,6 +178,7 @@ class LaneBuild(BaseModel, frozen=True):
     build: str
     run: Run = Run()
     published: bool = False
+    settings_revision: str | None = Field(default=None, exclude=True)
 
 
 @dataclass(frozen=True)
@@ -179,6 +187,7 @@ class DataSetUse:
     network: str
     database_container: str
     files: str | None = None
+    database_address: str | None = None
 
 
 # What the gate has decided for a generation, and the only thing it is told apart by from then on.
@@ -307,6 +316,7 @@ class PageState(StrEnum):
     NO_HEADER = "missing instance header"
     UNCOMPARED = "candidate page unread"
     UNREAD = "not yet confirmed"
+    NOT_CHECKED = "not checked yet"
 
 
 @dataclass(frozen=True)
@@ -317,11 +327,11 @@ class PageFailure:
 
     @property
     def unconfirmed(self) -> bool:
-        return self.state in (PageState.NO_HEADER, PageState.UNCOMPARED, PageState.UNREAD)
+        return self.state in (PageState.NO_HEADER, PageState.UNCOMPARED, PageState.UNREAD, PageState.NOT_CHECKED)
 
     @property
     def answers(self) -> bool | None:
-        return None if self.state is PageState.UNREAD else self.state is not PageState.DOWN
+        return None if self.state in (PageState.UNREAD, PageState.NOT_CHECKED) else self.state is not PageState.DOWN
 
 
 @dataclass(frozen=True)

@@ -1,9 +1,11 @@
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 import pytest
 
 from launchplane import plan, steps
 from launchplane.act import Lanes, Stopped, Waiting
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.instance import DataSetUse, HostNetwork
 from launchplane.judge import Work
 from launchplane.record import Asked
@@ -57,6 +59,7 @@ def test_under_two_routers_for_its_web_address_this_call_changes_nothing_and_doe
 
 
 LOOKING = (
+    steps.VerifyRollback("database"),
     steps.PrepareBuild(BUILD_A),
     steps.AwaitRoute(WEB_ADDRESS, "a"),
     steps.AwaitDatabase("database"),
@@ -64,14 +67,58 @@ LOOKING = (
     steps.AwaitBackgroundService("a"),
     steps.ReadLog("a"),
     steps.Abandon(WEB_ADDRESS, GENERATION),
+    steps.VerifyReleaseBackup(
+        BackupFacts(
+            product="site",
+            lane="production",
+            data_set="d1",
+            generation=GENERATION,
+            build=BUILD_A.build,
+            settings_revision="first",
+            files=False,
+        )
+    ),
 )
 CHANGING = (
+    steps.ConnectTestingSignIn("a", ()),
     steps.StartProxy(),
     steps.EditRoute(WEB_ADDRESS, "a", ""),
     steps.CreateDataSetNetwork("site", "testing", "d1"),
     steps.CreateDataSetVolume("site", "testing", "d1"),
     steps.CreateDatabase("site", "testing", "d1", "network", "volume", "image"),
     steps.CloneDataSet("site", "testing", "d1", "d2", GENERATION, ("volume",)),
+    steps.SavePreviewSource(
+        BackupFacts(
+            product="site",
+            lane="testing",
+            data_set="d1",
+            generation=GENERATION,
+            build=BUILD_A.build,
+            settings_revision="first",
+            files=False,
+        ),
+        ("volume",),
+    ),
+    steps.RestoreDataSet(
+        Snapshot(
+            f"pool/copy@{GENERATION}",
+            "123",
+            datetime.now(UTC),
+            BackupFacts(
+                product="site",
+                lane="production",
+                data_set="d1",
+                generation=GENERATION,
+                build=BUILD_A.build,
+                settings_revision="first",
+                files=False,
+            ),
+        ),
+        "site",
+        "testing",
+        "d2",
+        GENERATION,
+    ),
     steps.GiveUp("The database did not stop cleanly."),
     steps.Initialize(BUILD_A, D1, ()),
     steps.Update(BUILD_A, "a", DataSetUse("d1", "network", "database"), ("update",)),

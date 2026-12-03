@@ -9,6 +9,7 @@ import pytest
 
 from launchplane.proxy import PROXY_NAME, ROUTES_FOLDER, instance_url
 from tests.bed import (
+    TEST_WEBSITE,
     ask,
     ask_and_wait,
     describe_bed_product,
@@ -230,7 +231,7 @@ def router_lane(request: pytest.FixtureRequest) -> Iterator[tuple[str, str, str]
         request.getfixturevalue("lane_on_a")
         yield PRODUCT, LANE, BUILD_B
         return
-    product, lane = "executor-proof", "website"
+    product, lane = TEST_WEBSITE, "website"
     [original] = of_lane(read_running()["instances"], product, lane)
     next_build = next(build for build in (WEBSITE_A, WEBSITE_B) if build != original["build"])
     try:

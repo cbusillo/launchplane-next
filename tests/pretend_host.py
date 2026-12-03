@@ -46,9 +46,11 @@ from launchplane.instance import (
     WrittenRoute,
     background_service_container_of,
 )
+from launchplane.job_egress import egress_name
 from launchplane.judge import Judgement, Work, judge
 from launchplane.product import BackgroundService, Database, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError
+from launchplane.record import Request
 from launchplane.steps import (
     CloneDataSet,
     CopyResult,
@@ -61,6 +63,7 @@ from launchplane.steps import (
     Verb,
 )
 from launchplane.telling import NOBODY, Said, Witness
+from launchplane.test_settings import TestEndpoint
 
 WEB_ADDRESS = "testing.site.test"
 # The generations of a release under test and of one before it.
@@ -155,6 +158,14 @@ class PretendHost:
 
     def inspect_data(self, found: DataSet) -> DataSet:
         return self.data_sets[found.data_set]
+
+    @staticmethod
+    def database_write_position(container: str) -> str:
+        return f"{container} 0/0"
+
+    def connect_testing_sign_in(self, container: str, endpoints: tuple[TestEndpoint, ...]) -> None:
+        assert endpoints
+        self.attach(container, egress_name(container), quiet=True)
 
     def read_for_move(self, lane: Lane) -> OnHost:
         host = self.read(lane)
@@ -329,7 +340,18 @@ class PretendHost:
         self.change_data_set(copy.product, copy.lane, copy.destination, storage_ready=True)
         self.record(f"clone {copy.source} to {copy.destination}")
 
-    def create_database(self, product: str, lane: str, data_set: str, network: str, volume: str, image: str) -> None:
+    # noinspection PyUnusedParameter
+    def create_database(
+        self,
+        product: str,
+        lane: str,
+        data_set: str,
+        network: str,
+        volume: str,
+        image: str,
+        *,
+        address: str | None = None,
+    ) -> None:
         database = DataSetDatabase(
             container=f"database-{data_set}",
             state=InstanceState.RUNNING,
@@ -378,7 +400,8 @@ class PretendHost:
         self.change_database(container, accepts_connections=True, unheld_logins=self.logins_left_in.get(container, ()))
         self.record(f"await {container}")
 
-    def delete_data_set(self, found: DataSet) -> None:
+    def delete_data_set(self, found: DataSet, *, automatic: bool = False) -> None:
+        assert not automatic or found.release_copy
         del self.data_sets[found.data_set]
         self.record(f"delete {found.data_set}")
 
@@ -513,6 +536,9 @@ class GateNeverAsked:
 class LanesNeverAsked(GateNeverAsked):
     def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness, /) -> MoveResult:
         raise AssertionError(f"a move to {target} was asked for as {generation}, attempt {attempt}, by {witness}")
+
+    def refresh(self, request: Request, attempt: int, witness: Witness, /) -> MoveResult:
+        raise AssertionError(f"a refresh was asked for as {request}, attempt {attempt}, by {witness}")
 
     def retire(self, product: str, lane: str, delete_data_set: str | None, witness: Witness, /) -> RetireResult:
         raise AssertionError(f"a retire of {lane} of {product} was asked for, deleting {delete_data_set}, by {witness}")

@@ -11,7 +11,7 @@ from launchplane.product import Product, ProductError
 from launchplane.steps import Check, CreateDataSetNetwork, CreateDataSetVolume
 from launchplane.telling import named
 
-from .requests import EventRecord, MoveRequest, records
+from .requests import EventRecord, MoveRequest, applied_to_lane, records
 from .status import Owners, host_generations, lane_owners, select_products
 
 type Stamp = tuple[str, str, str]
@@ -102,6 +102,15 @@ def checked_path(row: MoveRequest, container: str) -> str | None:
     return None
 
 
+def testing_description(description: Product | ProductError | None, row: MoveRequest | None) -> Product | ProductError | None:
+    if not row or not isinstance(description, Product):
+        return description
+    try:
+        return description.with_testing_settings(applied_to_lane(row))
+    except ValueError as error:
+        return ProductError(str(error))
+
+
 def resolve(env: api.Environment, reading: Reading, products: set[int] | None) -> ResolvedInventory:
     domain = fields.Domain("generation", "in", sorted(host_generations(reading)))
     if products is not None:
@@ -132,6 +141,8 @@ def resolve(env: api.Environment, reading: Reading, products: set[int] | None) -
         elif isinstance(route := lane.route.file, WrittenRoute) and route.by and route.container == target:
             row = rows.get((*key, route.by.partition(" ")[0]))
         description = descriptions.get(product_id) if product_id else None
+        if key[1] == "testing":
+            description = testing_description(description, row)
         if active and isinstance(description, Product):
             path = description.health_path
         else:

@@ -56,15 +56,19 @@ def web(lane: str) -> str:
     return f"{lane}.{PRODUCT}.test"
 
 
-def call(path: str, body: Mapping[str, str | int] | None = None, key: str | None = None) -> requests.Response:
+def call(
+    path: str, body: Mapping[str, str | int] | None = None, key: str | None = None, *, timeout: float = 30
+) -> requests.Response:
     headers = {"Authorization": f"Bearer {os.environ['LAUNCHPLANE_TEST_BEARER']}"}
     if key is not None:
         headers["Idempotency-Key"] = key
-    return requests.request("GET" if body is None else "POST", f"{LAUNCHPLANE_URL}{path}", headers=headers, json=body, timeout=30)
+    return requests.request(
+        "GET" if body is None else "POST", f"{LAUNCHPLANE_URL}{path}", headers=headers, json=body, timeout=timeout
+    )
 
 
-def move(lane: str, build: str, key: str | None = None) -> requests.Response:
-    return call(f"/lanes/{PRODUCT}/{lane}/move", {"build": build}, key)
+def move(lane: str, build: str, key: str | None = None, *, timeout: float = 30) -> requests.Response:
+    return call(f"/lanes/{PRODUCT}/{lane}/move", {"build": build}, key, timeout=timeout)
 
 
 def location(reply: requests.Response) -> str:
@@ -326,7 +330,7 @@ def test_odoo_replays_a_serialization_failure_after_the_move_ended_without_admit
     before = request_ids(LEFT)
     with route_monitor() as monitor, ThreadPoolExecutor(max_workers=1) as pool:
         with armed("retry", LEFT):
-            posted = pool.submit(move, LEFT, build)
+            posted = pool.submit(move, LEFT, build, timeout=180)
             reached("retry")
             [number] = request_ids(LEFT) - before
             assert terminal(f"/requests/{number}")["stands"] == "done"

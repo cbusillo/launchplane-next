@@ -1,4 +1,6 @@
+import json
 from dataclasses import replace
+from hashlib import sha256
 from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
@@ -6,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 from launchplane.instance import DEFAULT_HTTP_PORT, Run
 from launchplane.odoo import Odoo
 from launchplane.steps import Check, Stop
+from launchplane.test_settings import SCHEDULED_JOBS
 from launchplane.workflow import Publisher
 
 
@@ -15,6 +18,7 @@ class ProductError(Exception):
 
 class Database(BaseModel, extra="forbid", frozen=True):
     image: str
+    address: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{0,62}$", exclude_if=lambda value: value is None)
 
 
 class BackgroundService(BaseModel, extra="forbid", frozen=True):
@@ -28,6 +32,25 @@ class Product(BaseModel, extra="forbid", frozen=True):
     database: Database | None = None
     background_service: BackgroundService | None = None
     odoo: Odoo | None = None
+    testing_settings: dict[str, object] = Field(default_factory=dict, exclude=True)
+
+    def with_testing_settings(self, settings: dict[str, object]) -> Product:
+        if not settings:
+            return self
+        if self.odoo is None:
+            raise ProductError("The product declares no testing settings.")
+        self.odoo.testing.check(settings)
+        background = self.background_service
+        if settings.get(SCHEDULED_JOBS):
+            if background is not None:
+                raise ProductError("The product already has a background service.")
+            background = BackgroundService(command=["/odoo/odoo-bin", "--no-http", "--max-cron-threads=1"])
+        return self.model_copy(update={"testing_settings": settings, "background_service": background})
+
+    @property
+    def settings_revision(self) -> str:
+        facts = self.model_dump(mode="json", exclude={"publisher"})
+        return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
 
     @model_validator(mode="after")
     def check_odoo_description(self) -> Self:
@@ -53,7 +76,14 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.odoo is None:
             return Run()
         run = self.odoo.run
-        return replace(run, environment={**run.environment, "ODOO_HTTP_PORT": str(self.port)})
+        cron = bool(self.testing_settings.get(SCHEDULED_JOBS))
+        return replace(
+            run,
+            environment={**run.environment, "ODOO_HTTP_PORT": str(self.port)},
+            testing_jobs=cron,
+            testing_endpoints=self.odoo.testing.endpoints if cron else (),
+            sign_in_endpoints=self.odoo.testing.sign_in_endpoints(self.testing_settings),
+        )
 
     def check(self, container: str) -> Check:
         return Check(container, self.health_path, () if self.odoo is None else self.odoo.check, port=self.port)

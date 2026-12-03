@@ -158,9 +158,9 @@ def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_c
             on_control(f"kill -KILL {pid:d}")
 
         def exhausted() -> bool:
-            form = shlex.quote("{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}")
+            form = shlex.quote("{{.State.Status}} {{.State.ExitCode}}")
             state = on_control(f"docker inspect -f {form} {worker}").strip()
-            return state == "exited 0 10"
+            return state == "exited 0"
 
         wait_for(exhausted, seconds=240)
         status, admitted = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_A})

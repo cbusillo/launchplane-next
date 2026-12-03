@@ -1,6 +1,7 @@
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import NoReturn, cast
 
 import pytest
@@ -46,6 +47,23 @@ DATA_SET_NETWORK = "launchplane-data-d1"
 DATABASE = "shop-testing-database-d1"
 LINK = DataSetUse("d1", DATA_SET_NETWORK, DATABASE)
 STARTED = "2026-11-15T20:00:00.000000001Z"
+
+
+def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_TEST_SETTINGS_DIR", str(tmp_path))
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    private = tmp_path / TARGET.product / TARGET.lane
+    private.mkdir(parents=True)
+    value = "invented integration credential"
+    (private / "approved").write_text(value)
+    assert host.testing_secrets(TARGET, {"SETTING": "approved"}) == {"SETTING": value}
+    assert value in host.secrets_seen()
+    (private / "other").symlink_to(private.parent / "other" / "credential")
+    with pytest.raises(ContainerHostRefused, match="outside"):
+        host.testing_secrets(TARGET, {"SETTING": "other"})
 
 
 def network(
@@ -148,9 +166,11 @@ def test_a_part_is_made_started_stopped_and_removed_by_these_docker_calls_in_thi
         "stop within 30 s",
         f"get {WEB}",
         "start",
+        f"get {WEB}-egress",
         f"get {WEB}",
         "stop within 30 s",
         "remove",
+        f"get {WEB}-egress",
         f"get {WEB}",
         f"get {WEB}",
     ]

@@ -20,5 +20,11 @@ access_staff_event,Read event through attempt_id,launchplane.event,launchplane.g
 access_agent_event,Agent reads event,launchplane.event,launchplane.group_agent,r,
 access_admin_registered_lanes,Administrator reads registered lanes,launchplane.lane.registration,base.group_system,r,
 access_staff_registered_lanes,Staff reads registered lanes,launchplane.lane.registration,launchplane.group_staff,r,
+access_admin_testing_hold,Administrator changes testing holds,launchplane.lane.registration,base.group_system,cu,"[('name', '=', 'testing')]"
+access_staff_testing_hold,Staff changes testing holds,launchplane.lane.registration,launchplane.group_staff,cu,"[('name', '=', 'testing')]"
 access_client_registered_lanes,Client reads product lanes,launchplane.lane.registration,launchplane.group_client,r,"[('product_id', 'access', 'read')]"
 access_agent_registered_lanes,Agent reads registered lanes,launchplane.lane.registration,launchplane.group_agent,r,
+access_admin_backups,Administrator reads backup evidence,launchplane.backup,base.group_system,r,
+access_staff_backups,Staff reads backup evidence,launchplane.backup,launchplane.group_staff,r,
+access_client_backups,Client reads product backup evidence,launchplane.backup,launchplane.group_client,r,"[('product_id', 'access', 'read')]"
+access_agent_backups,Agent reads backup evidence,launchplane.backup,launchplane.group_agent,r,

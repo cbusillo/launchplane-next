@@ -3,9 +3,10 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from launchplane import copying, maintenance, plan, steps
+from launchplane.backup import BackupFacts
 from launchplane.copying import Copying
-from launchplane.instance import DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict
-from launchplane.judge import Work, judge
+from launchplane.instance import BACK_SOON, DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict, WrittenRoute
+from launchplane.judge import Work, is_loaded_as_written, judge
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 
@@ -52,7 +53,7 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
     if candidate is not None:
         step = plan.switch_or_check(replace(move, judged=judged), candidate)
         return replace(step, first_process=True) if isinstance(step, steps.Check) else step
-    if any(isinstance(each, steps.Update) for each in move.done):
+    if not move.product.update or any(isinstance(each, steps.Update) for each in move.done):
         return steps.StartInstance(move.target, move.fresh.container, use, move.generation)
     return steps.Update(move.target, f"{move.fresh.container}-update", use, move.product.update, move.generation)
 
@@ -71,7 +72,7 @@ def back_step(move: Move, of: Copying) -> steps.Action | Wait:
         return steps.StopDatabase(running)
     started = {each.container for each in move.done if isinstance(each, steps.StartInstance)}
     seen = tuple(each for each in move.done if not (isinstance(each, steps.Refused) and each.container in started))
-    return copying.bring_back(replace(of, done=seen))
+    return copying.bring_back(replace(of, product=move.original or of.product, done=seen))
 
 
 def update_outcome_is_unknown(move: Move, copy: DataSet) -> bool:
@@ -88,20 +89,65 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
         return back_step(move, of)
     copy = of.copy
     if copy is None:
-        return copying.copy_step(of)
+        return clone_step(move, on_original(of, move))
     if update_outcome_is_unknown(move, copy):
         return GiveUp(NOT_FINISHED)
     cloned = any(isinstance(step, steps.CloneDataSet) and step.destination == copy.data_set for step in move.done)
     if not cloned and not copy.databases:
         if not copy.networks:
-            return copying.copy_step(of)
+            return clone_step(move, on_original(of, move))
         if maintenance.next_to_stop(move.lane) is not None:
             return GiveUp("The original is restarting, so its earlier copy is left offline.")
     return checked_candidate_step(move, of, copy)
 
 
+def on_original(of: Copying, move: Move) -> Copying:
+    if move.original is None:
+        return of
+    return replace(of, product=move.original, judged=judge(move.lane, move.original, Work.MOVE))
+
+
+def backup_facts(move: Move, data_set: str | None) -> BackupFacts | None:
+    pair = move.lane.data_set(data_set)
+    sources = [part for part in move.lane.instances if part.data_set == data_set and not part.is_update]
+    if pair is None or len(sources) != 1:
+        return None
+    [source] = sources
+    if not source.build or not source.settings_revision or not move.target.settings_revision:
+        return None
+    return BackupFacts(
+        product=move.target.product,
+        lane=move.target.lane,
+        data_set=pair.data_set,
+        generation=move.generation,
+        build=source.build,
+        settings_revision=source.settings_revision,
+        files=bool(pair.files),
+        registration=move.backup_registration,
+        release_build=move.target.build,
+        release_settings=move.target.settings_revision,
+    )
+
+
+def clone_step(move: Move, of: Copying) -> steps.Action | Wait:
+    step = copying.copy_step(of)
+    if move.backup_registration is None or not isinstance(step, steps.CloneDataSet):
+        return step
+    facts = backup_facts(move, step.source)
+    if facts is None:
+        return GiveUp("Could not identify the build, data and settings that the release must back up.")
+    return replace(step, backup=facts)
+
+
 def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
     step = candidate_step(move, copy)
+    if move.backup_registration is not None:
+        facts = backup_facts(move, copy.copy_of)
+        if facts is None:
+            return GiveUp("Could not confirm which original data the release must back up.")
+        verify = steps.VerifyReleaseBackup(facts, switching=isinstance(step, steps.Switch))
+        if verify not in move.done:
+            return verify
     # Stops, waits and HTTP checks do not attach or route data. Read storage as each consumer is about to use it.
     if isinstance(
         step,
@@ -113,7 +159,21 @@ def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
             return steps.Reread(verified.storage_error) if copy.databases else Wait(verified.storage_error)
         if not of.has_expected_volumes(verified) or not verified.is_whole_copy:
             return GiveUp(f"The clone {copy.data_set} is not mounted with its expected origin and volumes.")
+        if isinstance(step, steps.StartInstance) and verified.testing_copy and move.target.lane != "production":
+            return check_testing_update(move, step)
     return GiveUp(step.reason) if type(step) is Stop else step
+
+
+def check_testing_update(move: Move, start: steps.StartInstance) -> steps.Action:
+    odoo = move.product.odoo
+    if odoo is None or start.use is None:
+        return GiveUp("This product does not declare a check for updated testing data.")
+    settings = move.product.testing_settings
+    references = odoo.testing.private_references(settings)
+    for name, command in (("settings", odoo.apply_testing(settings)), ("scrub-check", odoo.testing_check(settings))):
+        if not any(isinstance(step, steps.Update) and step.command == command and step.use == start.use for step in move.done):
+            return steps.Update(move.target, f"{start.container}-{name}", start.use, command, move.generation, references)
+    return start
 
 
 # The one rule of what a lane keeps of its data: why this data set stays, or None for a copy that goes once a release
@@ -144,15 +204,65 @@ def old_copy_step(move: Move) -> steps.DeleteDataSet | None:
     lane = move.lane
     refused = Counter(each.container for each in move.done if isinstance(each, steps.DeletionRefused))
     old = next((each for each in lane.data_sets if why_kept(lane, each) is None and refused[each.data_set] < MOST_DELETIONS), None)
-    return steps.DeleteDataSet(old) if old is not None else None
+    return steps.DeleteDataSet(old, automatic=True) if old is not None else None
 
 
 # Old copies go last, once the release that switched has nothing else left to do, and never keep it from its answer.
 def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
+    route = move.lane.route
+    protected = move.target.lane == "production" and move.backup_registration is not None
+    if protected and route.installed_by.partition(" ")[0] == move.generation and route.written != move.gate.candidate:
+        return finish_release_rollback(move)
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
+        if protected:
+            return steps.EditRoute(move.lane.web_address, BACK_SOON, route.installed, was=route.written)
         return step
     return (old_copy_step(move) or step) if isinstance(step, Done) else step
+
+
+def finish_release_rollback(move: Move) -> Decided:
+    lane, route = move.lane, move.lane.route
+    if not is_loaded_as_written(route):
+        port = route.file.port if isinstance(route.file, WrittenRoute) else move.product.port
+        return steps.AwaitRoute(lane.web_address, route.written, enabled=True, port=port)
+    if not route.in_maintenance:
+        original = lane.active
+        if original is None or original.generation == move.generation:
+            return Wait("The original instance is not confirmed on the public route.")
+        return Done(
+            move.answer(
+                outcome=Outcome.PUBLIC_CHECK_FAILED,
+                error="The public check failed. No database writes were dropped. The original instance is back in service.",
+            )
+        )
+    if not move.rollback_verified:
+        return verify_rollback(move)
+    if move.original is None:
+        return steps.OperatorWait("Production is in maintenance. The original instance could not be identified.")
+    own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
+    if own:
+        return steps.Retire(own[0].container)
+    frozen = Copying(move.judged, move.original, move.generation, move.fresh.data_set, move.done)
+    if (copy := frozen.copy) is not None:
+        running = next((part for part in copy.databases if part.state is not InstanceState.STOPPED), None)
+        if running is not None:
+            return steps.StopDatabase(running.container)
+    return copying.bring_back(frozen)
+
+
+def verify_rollback(move: Move) -> Decided:
+    lane = move.lane
+    own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
+    if running := next((part for part in own if part.state is not InstanceState.STOPPED), None):
+        return steps.StopPart(running.container)
+    if move.original is None:
+        return steps.OperatorWait("Production is in maintenance. The original instance could not be identified.")
+    candidate = move.instance(move.gate.candidate)
+    copy = lane.data_set(candidate.data_set) if candidate else None
+    if copy is None or len(copy.databases) != 1:
+        return steps.OperatorWait("Production is in maintenance. The candidate database could not be identified.")
+    return steps.VerifyRollback(copy.databases[0].container)
 
 
 def not_updated(move: Move, why: str) -> Done[MoveResult]:
@@ -180,7 +290,8 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
     route = move.lane.route
     if move.gate.verdict is Verdict.COMMITTED:
         return finish_step(move, cancel)
-    if not move.product.update:
+    protected = move.backup_registration is not None and move.product.database is not None
+    if not protected and not move.product.update:
         return plan.decide_move(move, cancel)
     if (step := plan.loading_step(move.judged)) is not None:
         return step
@@ -193,6 +304,12 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
     if (stopped := open_copy_result(move, of)) is not None:
         return stopped
     receiving = move.instance(route.written)
-    if receiving is None or receiving.build == move.target.build:
+    if protected and receiving is None:
+        return Stop("Production has no serving data to back up before this release.")
+    if receiving is None or (
+        receiving.build == move.target.build and (not protected or receiving.settings_revision == move.target.settings_revision)
+    ):
         return plan.decide_move(move, cancel)
-    return plan.in_service(move) or copying.begin_step(of, release_copy=True)
+    if protected and backup_facts(move, receiving.data_set) is None:
+        return Stop("Production does not report the build, data and settings needed for the release backup.")
+    return plan.in_service(move) or copying.begin_step(on_original(of, move), release_copy=True)

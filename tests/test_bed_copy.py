@@ -19,6 +19,7 @@ from tests.bed import (
     odoo_shell,
     on_control,
     on_scratch,
+    read_product_running,
     request_ended,
     wait_for,
 )
@@ -168,7 +169,7 @@ def test_a_whole_copy_holds_the_lead_and_its_bytes_in_volumes_of_its_own_and_the
     assert read_lane(PRODUCT, LANE)["written"].split(",")[-1] == f"{WRITTEN}after the whole copy"
     lines = [event["did"] for event in finished["events"]]
     assert not [each for each in lines if each.startswith(("switch ", "remove the login", "make the login"))], lines
-    [judged] = [each for each in ask("/running")[1]["lanes"] if each["product"] == PRODUCT]
+    [judged] = [each for each in read_product_running(PRODUCT)["lanes"] if each["lane"] == LANE]
     assert (judged["condition"], judged["findings"]) == ("good", []), judged["findings"]
 
 

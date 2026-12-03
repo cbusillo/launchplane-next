@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from docker.errors import DockerException
 from odoo import http
+from odoo.exceptions import AccessError
 from pydantic import BaseModel
 
 from launchplane.act import Cancelled, Lanes, Scope, Stopped
@@ -13,21 +14,23 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import BACK_SOON, Verdict
+from launchplane.instance import BACK_SOON, Unread, Verdict
 from launchplane.judge import Shown, Work, judge
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, why_not_cancelled
+from launchplane.secret_boundary import JsonValue
 from launchplane.telling import Witness
 from launchplane.worker import carried_out
 
 from .boundary import container_host
 from .controllers import bearer_get, bearer_post, current, json_response, records_unavailable
 from .executor import executor_running, executor_stop
-from .people import can_operate
+from .people import can_hold_testing, can_operate
+from .reports import Product as ProductRecord
 from .requests import MoveRequest, records, with_history
 from .self_move import BedLanes
-from .store import RequestStore
+from .store import RequestStore, set_testing_hold
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 
@@ -107,14 +110,68 @@ def give_up_request(store: RequestStore, lanes: Lanes, number: int, kept: Kept |
 def can_leave_lane(lanes: Lanes, kept: Kept) -> bool:
     if unchanged(lanes, kept):
         return True
-    if kept.work != Work.MOVE:
+    if not kept.work.switches_route:
         return unchanged(lanes, kept, cancelled=True)
     lane = lanes.read(Scope(lane=(kept.product, kept.lane), storage=False)).lane(kept.product, kept.lane)
+    if not lane.route.proxy_runs or isinstance(lane.route.file, Unread):
+        return False
     judged = judge(lane, Product(), None)
     return not (BACK_SOON in lane.route.names or judged.left_by(kept.generation) or judged.shown_as(Shown.CONFLICTING, Shown.UNREAD))
 
 
 class Moves(http.Controller):
+    @bearer_post("/lanes/<product>/<lane>/settings")
+    def settings(self, product: str, lane: str, **changes: JsonValue) -> http.Response:
+        if not can_operate(current.env) or not current.env.is_admin():
+            return error_response("Only an administrator can change lane settings.", HTTPStatus.FORBIDDEN)
+        if not SLUG.fullmatch(product) or not SLUG.fullmatch(lane) or is_control(product, lane):
+            return error_response("Name a product lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        if lane == "production":
+            return error_response("A production settings change needs a verified backup and private check.", HTTPStatus.FORBIDDEN)
+        try:
+            with execution() as (host, store, _lanes):
+                host.read_secrets()
+                store.set_settings(product, lane, changes)
+        except (CarriesASecret, ProductError, ValueError) as error:
+            return error_response(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
+        except ContainerHostError, RecordError, DockerException, OSError:
+            return error_response("Could not confirm the lane's settings.", HTTPStatus.SERVICE_UNAVAILABLE)
+        return json_response({"saved": True}, HTTPStatus.OK)
+
+    @bearer_post("/lanes/<product>/testing/refresh")
+    def refresh(self, product: str, override_reason: object = None, **other: object) -> http.Response:
+        if other or (override_reason is not None and (not isinstance(override_reason, str) or not override_reason.strip())):
+            return error_response(
+                "A refresh takes an optional reason for overriding a testing hold.", HTTPStatus.UNPROCESSABLE_CONTENT
+            )
+        return self._admit(
+            Asked(
+                product=product,
+                lane="testing",
+                work=Work.REFRESH,
+                override_reason=override_reason,
+            )
+        )
+
+    @bearer_post("/lanes/<product>/testing/hold")
+    def hold_testing(self, product: str, keep: object = None, **other: object) -> http.Response:
+        if not can_hold_testing(current.env):
+            return error_response("Only staff can set or clear a testing hold.", HTTPStatus.FORBIDDEN)
+        if other or not isinstance(keep, bool):
+            return error_response("Say whether testing should keep its current data.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        if not SLUG.fullmatch(product) or is_control(product, "testing"):
+            return error_response("Name a product testing lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        product_row = records(current.env, ProductRecord).search([("name", "=", product)], limit=1)
+        if not product_row:
+            return error_response("No visible product has this name.", HTTPStatus.NOT_FOUND)
+        try:
+            since = set_testing_hold(current.env, product_row, keep)
+        except AccessError as error:
+            return error_response(str(error), HTTPStatus.FORBIDDEN)
+        except RecordError, Refused, ProductError:
+            return error_response("Could not confirm the testing hold.", HTTPStatus.SERVICE_UNAVAILABLE)
+        return json_response({"hold_since": since.isoformat() if since else None}, HTTPStatus.OK)
+
     @bearer_post("/lanes/<product>/<lane>/move")
     def move(self, product: str, lane: str, build: str | None = None, run: int | None = None, **other: object) -> http.Response:
         literal = isinstance(build, str) and bool(build) and run is None
@@ -154,7 +211,7 @@ class Moves(http.Controller):
             return error_response("Only the administrator can operate this lane or admit a publishing run.", HTTPStatus.FORBIDDEN)
         if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
             return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        if asked.lane == "production":
+        if asked.lane == "production" and asked.work is not Work.END_MAINTENANCE:
             return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
         key = current.httprequest.headers.get("Idempotency-Key")
         if key is None:
@@ -220,7 +277,7 @@ class Moves(http.Controller):
                 if row is None:
                     return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
                 host.read_secrets()
-                if row.work == Work.MOVE and row.stands == Stands.WORKING and not row.cancel_refused:
+                if row.work.switches_route and row.stands == Stands.WORKING and not row.cancel_refused:
                     reason = lanes.abandon(row.product, row.lane, row.generation)
                     if reason:
                         store.refuse_cancel(row.id, reason)
