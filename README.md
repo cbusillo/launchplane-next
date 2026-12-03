@@ -34,11 +34,15 @@ On the fresh `launchplane` guest, run `sudo ./scripts/deploy-production /path/to
   "proxy_address": "192.0.2.10",
   "admin_login": "verified-shiny-email@example.invalid",
   "admin_name": "Chris",
-  "authentik": {"base_url": "https://login.example.invalid", "client_id": "production-client-id"}
+  "authentik": {
+    "base_url": "https://login.example.invalid",
+    "client_id": "production-client-id",
+    "application_slug": "launchplane-production"
+  }
 }
 ```
 
-Use the real values from the seat. The settings file takes the application's public client ID. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Set the NPMplus route's request logs to omit query strings. The OAuth callback carries a token in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Products. The HTTPS address only accepts browser sessions for this install.
+Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Products. The HTTPS address only accepts browser sessions for this install.
 
 Repeat the same command from the same checkout to finish an interrupted install. It reuses the database and filestore and checks the sign-in configuration again.
 

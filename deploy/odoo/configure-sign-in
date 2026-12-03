@@ -37,6 +37,8 @@ if production:
         raise SystemExit("Production Authentik did not start in existing-user mode.")
     (providers - provider).write({"enabled": False})
     parameters.set_int("launchplane.production_provider", provider.id)
+    issuer = f"{authentik['base_url']}/application/o/{authentik['application_slug']}/"
+    parameters.set_str("launchplane.production_issuer", issuer)
     parameters.set_bool("auth_oauth.authorization_header", True)
 
     users = env["res.users"]

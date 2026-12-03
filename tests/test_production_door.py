@@ -65,6 +65,13 @@ def test_refused_sign_in_ends_at_a_static_page(browser: requests.Session) -> Non
     assert refusal.status_code == 303 and refusal.headers["Location"].startswith("/web/login?oauth_error=")
     page = browser.get(URL + refusal.headers["Location"], timeout=10)
     assert page.status_code == 403 and "<h1>Sign-in refused</h1>" in page.text and not page.history
+    assert page.headers["Content-Type"].partition(";")[0] == "text/html"
+    assert browser.get(URL + "/odoo/launchplane-products", timeout=10).status_code == 401
+
+
+def test_door_refuses_the_bed_app_token_pair(browser: requests.Session) -> None:
+    refusal = sign_in(browser, "launchplane-beds")
+    assert refusal.status_code == 303 and refusal.headers["Location"].startswith("/web/login?oauth_error=")
     assert browser.get(URL + "/odoo/launchplane-products", timeout=10).status_code == 401
 
 
@@ -107,4 +114,5 @@ def test_director_sees_one_product_and_can_sign_out(browser: requests.Session) -
     assert logout.status_code == 303 and logout.headers["Location"] == "/web/login"
     page = browser.get(URL + logout.headers["Location"], timeout=10)
     assert page.status_code == 403 and "<h1>Signed out</h1>" in page.text and not page.history
+    assert page.headers["Content-Type"].partition(";")[0] == "text/html"
     assert browser.get(URL + "/odoo/launchplane-products", timeout=10).status_code == 401

@@ -36,12 +36,18 @@ def read_settings(raw: str) -> Settings:
         raise ValueError("Supply the name and verified email of the production administrator.")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", authentik["client_id"]):
         raise ValueError("Supply the production Authentik application's client ID.")
+    if not re.fullmatch(r"[a-z0-9_-]+", authentik["application_slug"]):
+        raise ValueError("Supply the production Authentik application's slug.")
     return {
         "web_base_url": values["web_base_url"],
         "proxy_address": values["proxy_address"],
         "admin_login": values["admin_login"].lower(),
         "admin_name": values["admin_name"],
-        "authentik": {"base_url": authentik["base_url"], "client_id": authentik["client_id"], "callback_mode": "existing_user"},
+        "authentik": {
+            "base_url": authentik["base_url"],
+            "client_id": authentik["client_id"],
+            "application_slug": authentik["application_slug"],
+        },
     }
 
 
@@ -76,4 +82,4 @@ if __name__ == "__main__":
     try:
         prepare(read_settings(sys.argv[1]), sys.argv[2], sys.argv[3])
     except SETTINGS_ERRORS:
-        sys.exit("Production settings need the HTTPS origins, Authentik client ID, proxy IPv4 address and administrator.")
+        sys.exit("Supply HTTPS origins, Authentik client ID and app slug, proxy IPv4 and administrator.")

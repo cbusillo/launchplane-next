@@ -1,6 +1,12 @@
 import json
+from base64 import urlsafe_b64encode
+from functools import lru_cache
+from hashlib import sha256
+from hmac import compare_digest
 from typing import Any, cast
 
+import jwt
+from jwt import PyJWKClient, PyJWTError
 from odoo import api, fields, models
 from odoo.exceptions import AccessDenied
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
@@ -9,18 +15,51 @@ from .contact_references import remove_unused_contact
 from .people import production_id
 
 
+@lru_cache(maxsize=4)
+def signing_keys(issuer: str) -> PyJWKClient:
+    return PyJWKClient(f"{issuer}jwks/", timeout=5)
+
+
+def ensure_token_pair(issuer: str, client_id: str, identity_token: str, access_token: str) -> None:
+    if not (issuer and client_id and identity_token and access_token and access_token.isascii()):
+        raise AccessDenied()
+    try:
+        key = signing_keys(issuer).get_signing_key_from_jwt(identity_token)
+        claims = jwt.decode(
+            identity_token,
+            key,
+            algorithms=["RS256"],
+            issuer=issuer,
+            audience=client_id,
+            options={"require": ["iss", "aud", "exp", "at_hash"], "strict_aud": True},
+        )
+    except PyJWTError, ValueError, TypeError:
+        raise AccessDenied() from None
+    claimed_hash = claims["at_hash"]
+    expected_hash = urlsafe_b64encode(sha256(access_token.encode("ascii")).digest()[:16]).rstrip(b"=")
+    if not isinstance(claimed_hash, str) or not compare_digest(claimed_hash.encode(), expected_hash):
+        raise AccessDenied()
+
+
 class Users(models.Model):
     _inherit = "res.users"
 
     launchplane_fallback_partner_id = fields.Many2one("res.partner", copy=False, groups=fields.NO_ACCESS)
 
     @api.model
-    def _auth_oauth_validate(self, provider: int, access_token: str) -> dict[str, Any]:
+    def auth_oauth(self, provider: int, params: dict[str, str]) -> tuple[str, str, str]:
         allowed = production_id(self.env, "provider")
-        if allowed and provider != allowed:
-            raise AccessDenied()
-        # noinspection PyProtectedMember,PyUnresolvedReferences
-        return super()._auth_oauth_validate(provider, access_token)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        if allowed:
+            if provider != allowed:
+                raise AccessDenied()
+            client_id = self.env["auth.oauth.provider"].sudo().browse(allowed)["client_id"]
+            settings = self.env["ir.config_parameter"].sudo()
+            issuer = settings.search([("key", "=", "launchplane.production_issuer")])["value"]
+            if not isinstance(issuer, str) or not isinstance(client_id, str):
+                raise AccessDenied()
+            ensure_token_pair(issuer, client_id, params.get("id_token", ""), params.get("access_token", ""))
+        # noinspection PyUnresolvedReferences
+        return super().auth_oauth(provider, params)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
 
     def _create_user_from_template(self, values: dict[str, Any]) -> models.BaseModel:
         # noinspection PyUnresolvedReferences
