@@ -200,13 +200,59 @@ done
     assert on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")).strip() == "OK"
 
 
+def test_deploy_waits_for_the_control_data_lock() -> None:
+    directory = on_control("mktemp -d /run/launchplane-deploy-lock.XXXXXX").strip()
+    lock = f"{DEPLOY}/offline-backups/upgrade.lock"
+    ready = f"{directory}/ready"
+    released = f"{directory}/release"
+    hold = f"touch {ready}; while test ! -e {released}; do sleep 0.2; done"
+    with ThreadPoolExecutor(max_workers=2) as calls:
+        holder = calls.submit(on_control, f"timeout 55 flock -x {lock} sh -ec {shlex.quote(hold)}")
+        try:
+            wait_for(lambda: on_control(f"test ! -e {ready} || echo ready").strip() == "ready", 10)
+            deployed = calls.submit(
+                subprocess.run, ["./scripts/deploy-control"], capture_output=True, text=True, check=False, timeout=100
+            )
+            wait_for(
+                lambda: deployed.done() or bool(on_control(f"lslocks -bnro MODE,PATH | grep -F '* {lock}' || true").strip()),
+                40,
+            )
+            assert not deployed.done(), deployed.result().stderr if deployed.done() else ""
+        finally:
+            on_control(f"touch {released}")
+            holder.result(timeout=10)
+            on_control(f"rm -rf {shlex.quote(directory)}")
+        result = deployed.result(timeout=60)
+        assert result.returncode == 0, result.stderr
+        assert ask("/running")[0] == 200
+
+
+def test_renewal_pulls_the_missing_exchange_image() -> None:
+    attach()
+    image = "busybox:1.37"
+    saved = f"launchplane-exchange-proof:{uuid4().hex}"
+    with ExitStack() as restore:
+        on_control("systemctl stop launchplane-host-renewal.timer")
+        restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
+        peer(f"docker tag {image} {saved}")
+        restore.callback(
+            peer, f"docker image inspect {image} >/dev/null 2>&1 || docker tag {saved} {image}; docker image rm {saved}"
+        )
+        peer(f"docker image rm {image} && ! docker image inspect {image} >/dev/null 2>&1")
+        on_control("systemctl start launchplane-host-renewal.service")
+        renewed = json.loads(on_control(f"cat {DEPLOY}/tls/hosts/{ATTACHED}/renewal.json"))
+        assert not renewed.get("error"), renewed
+        peer(f"docker image inspect {image} >/dev/null")
+        assert on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")).strip() == "OK"
+
+
 def test_an_attached_host_refuses_a_second_preparation_and_binds_its_identity() -> None:
     attach()
     identity = peer(f"cat {SERVER}/identity.json")
     ip = shlex.quote(json.loads(identity)["address"])
     peer(f"""set -eu
 before=$(sha256sum /etc/launchplane-docker-tls/ca.pem {SERVER}/current/issuer.pem)
-if python3 /opt/launchplane-host-access.py prepare-server {shlex.quote(PEER_ADDRESS)} 3 {ip} another-control; then exit 1; fi
+if python3 /opt/launchplane-host-access.py prepare-server {shlex.quote(PEER_ADDRESS)} 30 {ip} another-control; then exit 1; fi
 test "$before" = "$(sha256sum /etc/launchplane-docker-tls/ca.pem {SERVER}/current/issuer.pem)"
 python3 /opt/launchplane-host-access.py check-server
 """)
@@ -231,6 +277,13 @@ with TemporaryDirectory() as root:
     if PEER_ADDRESS == SCRATCH_ADDRESS:
         copied["machine"] = uuid4().hex
     assert on_scratch(f"python3 -c {shlex.quote(verifier)}", given=json.dumps(copied)).strip() == "Cloned trust refused."
+
+
+def test_preparation_refuses_a_server_certificate_shorter_than_its_publication_window() -> None:
+    ip = shlex.quote(json.loads(peer(f"cat {SERVER}/identity.json"))["address"])
+    command = f"python3 /opt/launchplane-host-access.py prepare-server {shlex.quote(PEER_ADDRESS)} 3 {ip} unused-control"
+    failure = peer(f"if {command} 2>&1; then exit 1; fi")
+    assert "Choose a Docker server certificate lifetime" in failure
 
 
 def test_the_web_key_cannot_drive_the_renewal_inbox() -> None:
@@ -312,11 +365,13 @@ with TemporaryDirectory(dir="/run", prefix="launchplane-rollover-proof-") as sav
     assert current != prior and (prior / "retired").exists()
     assert tool.current_time() < tool.expires(prior)
     tool.prove_roles(address, root, current)
-    refusal = tool.run("docker", "--host", address, "--tlsverify", "--tlscacert", str(root / "server-ca.pem"),
-                       "--tlscert", str(saved / "cert.pem"), "--tlskey", str(saved / "key.pem"), "info")
-    assert refusal.returncode and any(reason in refusal.stderr.lower() for reason in (
-        b"bad certificate", b"unknown certificate authority", b"certificate required", b"403 forbidden",
-    )), refusal.stderr
+    refusal = tool.run("curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
+                       "--cacert", str(root / "server-ca.pem"), "--cert", str(saved / "cert.pem"),
+                       "--key", str(saved / "key.pem"), "https://" + address.removeprefix("tcp://") + "/_ping")
+    rejected = any(reason in refusal.stderr.lower() for reason in (
+        b"alert bad certificate", b"alert unknown ca", b"alert certificate required",
+    ))
+    assert refusal.stdout == b"403" or (refusal.returncode and rejected), refusal.stderr
 """
     with ExitStack() as restore:
         on_control("systemctl stop launchplane-host-renewal.timer")
@@ -435,8 +490,9 @@ def held_docker_call(request: Callable[[str], str], caller: Callable[[str], str]
             peer(f"docker rm -f {name} >/dev/null 2>&1 || true")
 
 
-def test_revocation_survives_stale_trust_and_closes_in_flight_calls() -> None:
-    attach()
+@pytest.mark.parametrize("target", ["other", "current"])
+def test_revocation_survives_stale_trust_and_closes_in_flight_calls(target: str) -> None:
+    host = attach()
     token = uuid4().hex
     root = f"{DEPLOY}/tls/hosts/{ATTACHED}"
     control = f"cd {DEPLOY} && ./upgrade-offline --guard python3"
@@ -458,16 +514,33 @@ print((path / "issuer.pem").read_text(), end="")
         stale = original + issuer
         restore.callback(stage_client_bundle, original)
         stage_client_bundle(stale)
+        prior = on_control(f"readlink -f {root}/current").strip()
+        if target == "current":
+            link = on_control(f"readlink {root}/current").strip()
+            restore.callback(on_control, f"ln -sfn {shlex.quote(link)} {root}/current")
+            on_control(f"ln -sfn generations/{token} {root}/current")
+        probe = credential(f"{root}/generations/{token}")
+        revoke = f"{control} host_access.py revoke {shlex.quote(ATTACHED)} {token}"
+        peer("systemctl stop launchplane-host-trust.timer")
+        restore.callback(peer, "systemctl start launchplane-host-trust.timer")
+        pending = on_control(f"if {revoke} 2>&1; then exit 1; fi")
+        assert "Revocation pending" in pending
+        assert "Revocation pending" in renewal_card(host)["problem"]
+        assert on_control(probe).strip() == "OK"
+        listener = peer("systemctl show -p MainPID -p ActiveEnterTimestampMonotonic launchplane-docker-tls.service")
+        daemon = peer("systemctl show -p MainPID -p ActiveEnterTimestampMonotonic docker.service")
         with held_docker_call(lambda container: executor_wait(root, container, token), on_control) as (name, call):
-            on_control(f"{control} host_access.py revoke {shlex.quote(ATTACHED)} {token}")
+            peer("systemctl start launchplane-host-trust.timer")
+            on_control(revoke)
             assert call.result(timeout=10).strip() == "refused"
             assert peer(f"docker inspect --format '{{{{.State.Running}}}}' {name}") == "true"
-        probe = credential(f"{root}/generations/{token}")
+        assert peer("systemctl show -p MainPID -p ActiveEnterTimestampMonotonic launchplane-docker-tls.service") != listener
+        assert peer("systemctl show -p MainPID -p ActiveEnterTimestampMonotonic docker.service") == daemon
         assert on_control(f"({probe}) >/dev/null 2>&1 && echo accepted || echo refused").strip() == "refused"
         stage_client_bundle(stale)
         denied = f"{web_tls_request(f'{root}/generations/{token}')} -o /dev/null -w '%{{http_code}}' {web_tls_url('/_ping')}"
         assert on_control(denied).strip() == "403"
-        assert on_control(credential(f"{root}/current")).strip() == "OK"
+        assert on_control(credential(prior)).strip() == "OK"
 
 
 def renew_due_for_proof() -> None:

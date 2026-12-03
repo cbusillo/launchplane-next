@@ -38,10 +38,10 @@ refuse_upgrade() {
 }
 
 mode=${1:?Supply the candidate image ID or --restore}
-lock=-xn
-if [[ $mode == --guard ]]; then lock=-sn; fi
+lock=-x
+if [[ $mode == --guard ]]; then lock=-s; fi
 exec 9>offline-backups/upgrade.lock
-if ! flock "$lock" 9; then
+if ! flock "$lock" -w "${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-0}" 9; then
     if read_upgrade; then refuse_upgrade; fi
     echo "Another control data operation is running. Retry after it finishes." >&2
     exit 1

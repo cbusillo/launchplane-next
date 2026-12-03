@@ -149,6 +149,7 @@ archive_checkout | on_control "$prepare" "$revision" "$tag" "$scratch" "$storage
 
 IFS= read -r -d '' activate <<'BASH' || true
 set -euo pipefail
+export LAUNCHPLANE_UPGRADE_LOCK_WAIT=60
 cd /opt/launchplane-odoo/deploy/odoo
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT

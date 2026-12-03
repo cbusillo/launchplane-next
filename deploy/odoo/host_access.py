@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,9 +29,11 @@ GENERATION = re.compile(r"[0-9a-f]{32}")
 CONTROL = Path("/opt/launchplane-odoo/deploy/odoo")
 EXECUTOR_MOUNT = Path("/run/launchplane/executor-tls")
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+EXCHANGE_IMAGE = "busybox:1.37"
 CHECK_SECONDS = 8
 APPLY_SECONDS = 35
 HANDOFF_SECONDS = 120
+REVOCATION_SECONDS = 25
 SERVER_PUBLISH_BEFORE = timedelta(days=10)
 SERVER_PUBLISH_AHEAD = timedelta(days=7)
 CLIENT_DAYS = 30
@@ -73,13 +76,16 @@ def checked(*args: str, why: str, data: bytes | None = None, seconds: int = CHEC
 
 
 def atomic(path: Path, data: bytes) -> None:
-    temporary = path.with_name(f".{path.name}.new")
-    with temporary.open("wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fchmod(handle.fileno(), 0o644)
-        os.fsync(handle.fileno())
-    temporary.replace(path)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}")
+    try:
+        with temporary.open("xb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o644)
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
     sync_directory(path.parent)
 
 
@@ -255,23 +261,41 @@ def remote(address: str, credential: Path) -> tuple[str, ...]:
 
 def ping(address: str, credential: Path) -> subprocess.CompletedProcess[bytes]:
     try:
-        return run(*remote(address, credential), "info", "--format", "{{.LiveRestoreEnabled}}")
+        return run(
+            "curl",
+            "--silent",
+            "--show-error",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+            "--cacert",
+            str(credential / "ca.pem"),
+            "--cert",
+            str(credential / "executor.pem"),
+            "--key",
+            str(executor_key(credential)),
+            f"https://{address.removeprefix('tcp://')}/_ping",
+        )
     except subprocess.TimeoutExpired as error:
         raise RenewalFailed("Docker did not answer the certificate check.") from error
 
 
 def accepts(address: str, credential: Path) -> bool:
-    return ping(address, credential).returncode == 0
+    answer = ping(address, credential)
+    return answer.returncode == 0 and answer.stdout == b"200"
 
 
 def proves_retired(address: str, credential: Path) -> bool:
     answer = ping(address, credential)
-    rejected = (b"certificate required", b"bad certificate", b"unknown certificate authority", b"403 forbidden")
-    return answer.returncode != 0 and any(reason in answer.stderr.lower() for reason in rejected)
+    if answer.returncode == 0:
+        return answer.stdout == b"403"
+    rejected = (b"alert certificate required", b"alert bad certificate", b"alert unknown ca")
+    return any(reason in answer.stderr.lower() for reason in rejected)
 
 
-def wait_until(why: str, check: Callable[[], bool]) -> None:
-    until = time.monotonic() + HANDOFF_SECONDS
+def wait_until(why: str, check: Callable[[], bool], *, seconds: int = HANDOFF_SECONDS) -> None:
+    until = time.monotonic() + seconds
     while time.monotonic() < until:
         try:
             if check():
@@ -337,13 +361,15 @@ def generation_link(root: Path, new: Path) -> None:
 
 
 def handoff(address: str, using: Path, *command: str, data: bytes | None = None) -> bytes:
+    client = remote(address, using)
+    ensure_exchange_image(client)
     return checked(
-        *remote(address, using),
+        *client,
         "run",
         "--rm",
         "-i",
         "--pull",
-        "never",
+        "missing",
         "--network",
         "none",
         "--read-only",
@@ -355,12 +381,25 @@ def handoff(address: str, using: Path, *command: str, data: bytes | None = None)
         f"type=bind,src={DENIED},dst=/denied.lst,readonly",
         "--mount",
         f"type=bind,src={TRUST_BUNDLE},dst=/active-ca,readonly",
-        "busybox:1.37",
+        EXCHANGE_IMAGE,
         *command,
         data=data,
         why="The Docker host could not exchange certificate files.",
         seconds=APPLY_SECONDS,
     )
+
+
+def ensure_exchange_image(client: tuple[str, ...]) -> None:
+    try:
+        checked(*client, "image", "inspect", EXCHANGE_IMAGE, why=f"Docker could not find {EXCHANGE_IMAGE}.")
+    except RenewalFailed:
+        checked(
+            *client,
+            "pull",
+            EXCHANGE_IMAGE,
+            why=f"Docker could not pull the certificate exchange image {EXCHANGE_IMAGE}.",
+            seconds=APPLY_SECONDS,
+        )
 
 
 def stage_file(address: str, using: Path, file: str, value: bytes) -> None:
@@ -429,12 +468,41 @@ def revoke(name: str, token: str) -> None:
     credential = generation(root, token)
     address = (root / "address").read_text().strip()
     mark(credential, "revoked")
-    deliver_revocation(address, root / "current", credential)
+    try:
+        deliver_revocation(address, root / "current", credential)
+    except RenewalFailed as error:
+        report_renewal_failure(root, str(error))
+        raise
 
 
 def deliver_revocation(address: str, using: Path, credential: Path) -> None:
-    if using.resolve() != credential or not proves_retired(address, using):
+    current = using.resolve() == credential
+    with suppress(RenewalFailed):
+        if current and denies_client(address, credential):
+            return
+    # A restart can close the delivery connection after scratch queues the denial.
+    with suppress(RenewalFailed):
         send_denial(address, using, credential, "revoke")
+    wait_until(
+        f"Revocation pending for generation {credential.name}.",
+        lambda: revocation_enforced(address, using, credential, current=current),
+        seconds=REVOCATION_SECONDS,
+    )
+
+
+def denies_client(address: str, credential: Path) -> bool:
+    answer = ping(address, credential)
+    return answer.returncode == 0 and answer.stdout == b"403"
+
+
+def revocation_enforced(address: str, using: Path, credential: Path, *, current: bool) -> bool:
+    if current:
+        return denies_client(address, credential)
+    handoff(address, using, "grep", "-Fxq", f"# revoke-{credential.name}.lst", "/denied.lst")
+    # Cleanup erases the key only after a fresh refusal was proved.
+    if not executor_key(credential).exists():
+        return True
+    return proves_retired(address, credential)
 
 
 def renew_client(address: str, root: Path) -> None:
@@ -484,6 +552,7 @@ def retire_clients(address: str, chosen: Path, existing: list[Path]) -> None:
     stage_file(address, chosen, "ca.pem", client_bundle([chosen]))
     for credential in previous:
         wait_until("Scratch still accepts a retired client credential.", lambda prior=credential: proves_retired(address, prior))
+        mark(credential, "retired")
         (credential / "key.pem").unlink(missing_ok=True)
         executor_key(credential).unlink(missing_ok=True)
 
@@ -541,10 +610,18 @@ def renew_host(name: str, address: str) -> None:
             stage_file(address, root / "current", "attached", root.name.encode())
     except (OSError, RenewalFailed, ValueError) as failure:
         reason = str(failure) if isinstance(failure, RenewalFailed) else "The host's private renewal files could not be read."
-        prior: dict[str, str] = json.loads(status.read_text()) if status.is_file() else {}
-        result |= {"error": reason, "due": prior.get("due") or (current_time() + ACTION_WINDOW).isoformat()}
-        sys.stderr.write(f"{name}: {reason}\n")
+        report_renewal_failure(root, reason)
+        return
     atomic(status, json.dumps(result).encode())
+
+
+def report_renewal_failure(root: Path, reason: str) -> None:
+    status = root / "renewal.json"
+    prior: dict[str, str] = json.loads(status.read_text()) if status.is_file() else {}
+    now = current_time()
+    result = {"checked": now.isoformat(), "error": reason, "due": prior.get("due") or (now + ACTION_WINDOW).isoformat()}
+    atomic(status, json.dumps(result).encode())
+    sys.stderr.write(f"{root.name}: {reason}\n")
 
 
 def issuers(bundle: bytes) -> dict[bytes, bytes]:
@@ -606,8 +683,6 @@ def apply_denials(files: list[Path]) -> None:
         values = file.read_bytes().splitlines()
         if not values or not all(re.fullmatch(rb"[A-F0-9]{40}", value) for value in values):
             raise RenewalFailed("The Docker listener denial list needs complete leaf fingerprints.")
-        if file.name.startswith("revoke-"):
-            values.append(f"# {file.name}".encode())
         added.extend(value for value in values if value not in recorded and value not in added)
     if added:
         atomic(DENIED, b"\n".join([*recorded, *added]) + b"\n")
@@ -642,6 +717,10 @@ def apply_trust(*, reload: bool = False) -> None:
         check_policy()
         command = "restart" if revoked else "reload-or-restart"
         checked("systemctl", command, "launchplane-docker-tls", why="Could not apply Docker listener trust.", seconds=APPLY_SECONDS)
+        if revoked:
+            recorded = DENIED.read_bytes().splitlines()
+            receipts = [f"# {file.name}".encode() for file in revoked]
+            atomic(DENIED, b"\n".join([*recorded, *(line for line in receipts if line not in recorded)]) + b"\n")
         for file in [*revoked, *retired]:
             file.unlink(missing_ok=True)
         for prior in older_servers:
@@ -706,12 +785,17 @@ def check_server_identity() -> None:
 def initialize_server(name: str, days: int, address: str, control: str) -> None:
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*[a-z0-9]", name):
         raise RenewalFailed("Name the Docker server to prepare.")
+    if not SERVER_PUBLISH_BEFORE.days <= days <= SERVER_DAYS:
+        raise RenewalFailed(
+            f"Choose a Docker server certificate lifetime from {SERVER_PUBLISH_BEFORE.days} through {SERVER_DAYS} days."
+        )
     SERVER_TLS.mkdir(mode=0o700, exist_ok=True)
     (SERVER_TLS / "generations").mkdir(mode=0o700, exist_ok=True)
     identity = host_identity(address)
     with (SERVER_TLS / "prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         reserve_server(name, control, identity)
+        ensure_exchange_image(DOCKER)
         if not (SERVER_TLS / "current").is_symlink():
             generation_link(SERVER_TLS, server_generation(uuid4().hex, days))
     sys.stdout.buffer.write((SERVER_TLS / "current" / "issuer.pem").read_bytes())
