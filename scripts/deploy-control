@@ -2,44 +2,68 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-read -r -a control <<< "${LAUNCHPLANE_CONTROL_SHELL:-lp-control}"
-read -r -a scratch_shell <<< "${LAUNCHPLANE_SCRATCH_SHELL:-lp-scratch}"
-scratch=${LAUNCHPLANE_SCRATCH_ADDRESS:-docker-lp-scratch.shiny}
-if [[ ! $scratch =~ ^[a-zA-Z0-9.-]+$ ]]; then
-    echo 'Supply the assigned scratch hostname in LAUNCHPLANE_SCRATCH_ADDRESS.' >&2
-    exit 2
-fi
-revision=$(git rev-parse HEAD)
-paths=(deploy/odoo addons src pyproject.toml uv.lock tests/odoo_probe)
-untracked=$(git ls-files --others --exclude-standard -- "${paths[@]}")
-if [[ -n $untracked ]] || ! git diff --quiet HEAD -- "${paths[@]}"; then
-    checksum=$(
-        {
-            git diff --binary HEAD -- "${paths[@]}"
-            git ls-files -z --others --exclude-standard -- "${paths[@]}" |
-                while IFS= read -r -d '' file; do
-                    printf '%s %s\n' "$(git hash-object -- "$file")" "$file"
-                done
-        } | git hash-object --stdin
-    )
-    revision=$revision-worktree-${checksum:0:12}
-fi
-tag=launchplane-bed:$revision
-storage=${LAUNCHPLANE_STORAGE_DATASET:-}
-if [[ -z $storage ]]; then
-    storage=$("${scratch_shell[@]}" 'zfs list -H -t filesystem -o name 2>/dev/null' |
-        awk '/\/lp-beds\/[^\/]+$/ {bed=$0; count++} END {if (count == 1) print bed}' || true)
-fi
-if [[ -n $storage && ! $storage =~ ^[a-zA-Z0-9_./:-]+$ ]]; then
-    echo 'Supply one delegated filesystem in LAUNCHPLANE_STORAGE_DATASET.' >&2
-    exit 2
-fi
+production=0
+sign_in=
+scratch=
+storage=
 probe=0
-if [[ ${LAUNCHPLANE_EXECUTOR_PROOF:-0} == 1 || ${LAUNCHPLANE_FIRST_START_PROBE:-0} == 1 ]]; then probe=1; fi
+revision=$(git rev-parse HEAD)
+paths=(deploy/odoo addons src pyproject.toml uv.lock)
+if [[ ${1:-} == --production ]]; then
+    if [[ $# != 2 || ! -s $2 ]]; then
+        echo 'Supply the production sign-in settings file.' >&2
+        exit 2
+    fi
+    if [[ -n $(git status --porcelain --untracked-files=normal) ]]; then
+        echo 'Install production from a clean checkout.' >&2
+        exit 2
+    fi
+    production=1
+    sign_in=$(< "$2")
+    tag=launchplane-control:$revision
+    read -r -a control <<< "${LAUNCHPLANE_CONTROL_SHELL:-bash -c}"
+else
+    read -r -a control <<< "${LAUNCHPLANE_CONTROL_SHELL:-lp-control}"
+    read -r -a scratch_shell <<< "${LAUNCHPLANE_SCRATCH_SHELL:-lp-scratch}"
+    scratch=${LAUNCHPLANE_SCRATCH_ADDRESS:-docker-lp-scratch.shiny}
+    paths+=(tests/odoo_probe)
+    if [[ ! $scratch =~ ^[a-zA-Z0-9.-]+$ ]]; then
+        echo 'Supply the assigned scratch hostname in LAUNCHPLANE_SCRATCH_ADDRESS.' >&2
+        exit 2
+    fi
+    untracked=$(git ls-files --others --exclude-standard -- "${paths[@]}")
+    if [[ -n $untracked ]] || ! git diff --quiet HEAD -- "${paths[@]}"; then
+        checksum=$(
+            {
+                git diff --binary HEAD -- "${paths[@]}"
+                git ls-files -z --others --exclude-standard -- "${paths[@]}" |
+                    while IFS= read -r -d '' file; do
+                        printf '%s %s\n' "$(git hash-object -- "$file")" "$file"
+                    done
+            } | git hash-object --stdin
+        )
+        revision=$revision-worktree-${checksum:0:12}
+    fi
+    tag=launchplane-bed:$revision
+    storage=${LAUNCHPLANE_STORAGE_DATASET:-}
+    if [[ -z $storage ]]; then
+        storage=$("${scratch_shell[@]}" 'zfs list -H -t filesystem -o name 2>/dev/null' |
+            awk '/\/lp-beds\/[^\/]+$/ {bed=$0; count++} END {if (count == 1) print bed}' || true)
+    fi
+    if [[ -n $storage && ! $storage =~ ^[a-zA-Z0-9_./:-]+$ ]]; then
+        echo 'Supply one delegated filesystem in LAUNCHPLANE_STORAGE_DATASET.' >&2
+        exit 2
+    fi
+    if [[ ${LAUNCHPLANE_EXECUTOR_PROOF:-0} == 1 || ${LAUNCHPLANE_FIRST_START_PROBE:-0} == 1 ]]; then probe=1; fi
+fi
 
 on_control() {
     local command
-    printf -v command 'bash -c %q bash' "$1"
+    local shell='bash -c'
+    if [[ $production == 1 ]]; then
+        shell='env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -c'
+    fi
+    printf -v command '%s %q bash' "$shell" "$1"
     shift
     local argument
     for argument in "$@"; do printf -v command '%s %q' "$command" "$argument"; done
@@ -52,22 +76,54 @@ archive_checkout() {
             if [[ -e $file || -L $file ]]; then printf '%s\0' "$file"; fi
         done | COPYFILE_DISABLE=1 tar -cf - --no-xattrs --null -T -
     else
-        git archive HEAD "${paths[@]}"
+        git archive "$revision" "${paths[@]}"
     fi
 }
 
 IFS= read -r -d '' prepare <<'BASH' || true
 set -euo pipefail
-revision=$1 tag=$2 scratch=$3 storage=$4 probe=$5
+revision=$1 tag=$2 scratch=$3 storage=$4 probe=$5 production=$6 sign_in=$7
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 umask 077
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
-(umask 022; tar -xf - -C "$stage")
+install_root=/opt/launchplane-odoo
+installed=$install_root/deploy/odoo
+target=bed
+if [[ $production == 1 ]]; then
+    target=production
+    if [[ -e $installed/.env ]]; then
+        if ! grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$revision" "$installed/.env"; then
+            echo 'The production installer needs a fresh guest or its original installed revision.' >&2
+            exit 1
+        fi
+    elif docker volume inspect launchplane-odoo_database >/dev/null 2>&1; then
+        echo 'The existing control database has no production install settings.' >&2
+        exit 1
+    fi
+    for path in tests deploy/odoo/compose.bed-tests.yaml deploy/odoo/holds deploy/odoo/self-state deploy/odoo/private/registry.env; do
+        if [[ -e $install_root/$path ]]; then
+            echo "Production cannot start with $path on the guest." >&2
+            exit 1
+        fi
+    done
+    if [[ -n $(find "$installed/tls" "$installed/executor-tls" "$installed/private/reader" ! -type d -print 2>/dev/null) ]]; then
+        echo 'Production cannot start with product host or reader credentials already installed.' >&2
+        exit 1
+    fi
+    (umask 022; tar --exclude=tests --exclude='*/tests' -xf - -C "$stage")
+else
+    if [[ -f $installed/.env ]] && grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' "$installed/.env"; then
+        echo 'Use the production installer on this guest.' >&2
+        exit 1
+    fi
+    (umask 022; tar -xf - -C "$stage")
+fi
 # Keep the source image available for offline backup on redeploy.
 if ! docker image inspect "$tag" >/dev/null 2>&1; then
-    LAUNCHPLANE_ODOO_IMAGE="$tag" docker compose -f "$stage/deploy/odoo/compose.yaml" build --build-arg "LAUNCHPLANE_REVISION=$revision" odoo
+    LAUNCHPLANE_ODOO_IMAGE="$tag" LAUNCHPLANE_BUILD_TARGET="$target" docker compose \
+        -f "$stage/deploy/odoo/compose.yaml" build --build-arg "LAUNCHPLANE_REVISION=$revision" odoo
 fi
 if [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag") != "$revision" ]]; then
     echo "The staged image $tag does not identify checkout $revision." >&2
@@ -77,10 +133,14 @@ candidate=$(docker image inspect --format '{{.Id}}' "$tag")
 docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec \
     'test -r /opt/project/addons/launchplane/__manifest__.py && test -r /opt/project/addons/helpdesk_mgmt_team_portal_scope/__manifest__.py'
 
-mkdir -p /opt/launchplane-odoo
-cp -a "$stage"/{deploy,addons,src,tests,pyproject.toml,uv.lock} /opt/launchplane-odoo/
-cd /opt/launchplane-odoo/deploy/odoo
+mkdir -p "$install_root"
+cp -a "$stage"/{deploy,addons,src,pyproject.toml,uv.lock} "$install_root/"
+if [[ $production == 0 ]]; then cp -a "$stage/tests" "$install_root/"; fi
+cd "$installed"
 install -d -m 700 private
+if [[ $production == 1 ]]; then
+    python3 production/settings.py "$sign_in" "$revision" "$candidate"
+fi
 if ! docker volume inspect launchplane-odoo_database >/dev/null 2>&1; then
     for password in odoo-password postgres-password; do
         if [[ ! -s private/$password ]]; then openssl rand -hex 32 > "private/$password"; fi
@@ -94,12 +154,18 @@ for password in odoo-password postgres-password; do
 done
 
 uid_gid=$(docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec 'printf "%s:%s" "$(id -u)" "$(id -g)"')
+if [[ $production == 1 ]]; then
+    chown "$uid_gid" private/production-sign-in.json
+    chmod 0400 private/production-sign-in.json
+fi
 database_image=$(docker compose config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["db"]["image"])')
 database_group=$(docker run --rm --network none --entrypoint id "$database_image" -g postgres)
 chown "${uid_gid%:*}:$database_group" private/odoo-password
 chmod 0640 private/odoo-password
 install -d -m 0755 tls executor-tls
 chown "$uid_gid" tls
+
+if [[ $production == 1 ]]; then exit 0; fi
 
 touch .env
 set_default() {
@@ -145,16 +211,17 @@ YAML
     esac
 fi
 BASH
-archive_checkout | on_control "$prepare" "$revision" "$tag" "$scratch" "$storage" "$probe"
 
 IFS= read -r -d '' activate <<'BASH' || true
 set -euo pipefail
+production=$2
 export LAUNCHPLANE_UPGRADE_LOCK_WAIT=60
 cd /opt/launchplane-odoo/deploy/odoo
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 candidate=$(docker image inspect --format '{{.Id}}' "$1")
-./upgrade-offline --guard bash -se <<'BACKUP_CREDENTIALS'
+if [[ $production == 0 ]]; then
+    ./upgrade-offline --guard bash -se <<'BACKUP_CREDENTIALS'
 if [[ -e tls/production ]]; then
     if [[ -e executor-tls/production ]]; then
         echo "Confirm the backup source credential in executor-tls/production, then remove the copy under tls/production." >&2
@@ -163,6 +230,7 @@ if [[ -e tls/production ]]; then
     mv -- tls/production executor-tls/production
 fi
 BACKUP_CREDENTIALS
+fi
 runs_candidate() {
     [[ -n $1 && $(docker inspect --format '{{.Image}} {{.State.Status}}' "$1") == "$candidate running" ]]
 }
@@ -186,17 +254,17 @@ if [[ -d self-state/gate/routes ]]; then
 else
     web=$(docker compose ps -aq odoo)
     worker=$(docker compose ps -aq worker)
-    if runs_candidate "$web" && runs_candidate "$worker"; then
+    if [[ $production == 1 && -n $web$worker ]] || { runs_candidate "$web" && runs_candidate "$worker"; }; then
         LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard docker compose up -d --no-build --pull never --wait odoo worker reader </dev/null
     elif [[ -n $web || -n $worker ]]; then
         ./upgrade-offline --new "$candidate"
     else
-        LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard bash -se <<'INITIALIZE'
+        LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard bash -se -- "$production" <<'INITIALIZE'
 test -z "$(docker compose ps -aq odoo worker)"
 docker compose up -d --wait db </dev/null
 docker compose run --rm --pull never --no-deps -T odoo odoo -c /etc/odoo.conf \
     -d launchplane_odoo -i launchplane --without-demo --no-http --max-cron-threads=0 --stop-after-init </dev/null
-./retire-prototype
+if [[ $1 == 0 ]]; then ./retire-prototype; fi
 docker compose up -d --no-build --pull never --wait odoo worker reader </dev/null
 INITIALIZE
     fi
@@ -212,19 +280,44 @@ curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-dela
 for container in "$web" "$worker"; do
     test "$(docker inspect --format '{{.Image}} {{.State.Status}}' "$container")" = "$candidate running"
 done
-for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
-    install -m 0644 "$unit" /etc/systemd/system/
-done
-systemctl daemon-reload
-systemctl enable launchplane-host-renewal.timer
-systemctl restart launchplane-host-renewal.timer
+if [[ $production == 1 ]]; then
+    test "$port" = "127.0.0.1:8701"
+    test "$(docker compose port odoo 8072)" = "127.0.0.1:8702"
+    origin=$(sed -n 's/^LAUNCHPLANE_PUBLIC_ORIGIN=//p' .env)
+    test "$(docker exec "$web" printenv LAUNCHPLANE_PUBLIC_ORIGIN)" = "$origin"
+    test -z "$(docker exec "$web" printenv LAUNCHPLANE_DEFAULT_HOST)"
+    ./configure-sign-in --production
+    test "$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8701/launchplane/session')" = 401
+    ./upgrade-offline --guard docker compose up -d --wait door
+    printf 'Launchplane is installed at %s. The HTTPS proxy uses guest port 8780.\n' "$origin"
+else
+    for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
+        install -m 0644 "$unit" /etc/systemd/system/
+    done
+    systemctl daemon-reload
+    systemctl enable launchplane-host-renewal.timer
+    systemctl restart launchplane-host-renewal.timer
+fi
 printf 'Odoo is serving on port 8701 from %s.\n' "$candidate"
 web_name=$(docker inspect --format '{{.Name}}' "$web")
 worker_name=$(docker inspect --format '{{.Name}}' "$worker")
 printf 'LAUNCHPLANE_CONTROL_CONTAINER=%s\n' "${web_name#/}"
 printf 'LAUNCHPLANE_WORKER_CONTAINER=%s\n' "${worker_name#/}"
 BASH
-on_control "$activate" "$tag"
+if [[ $production == 1 ]]; then
+    IFS= read -r -d '' install_production <<'BASH' || true
+set -euo pipefail
+exec 8>/run/lock/launchplane-install.lock
+flock -x 8
+bash -c "$1" bash "${@:3}"
+bash -c "$2" bash "$4" "${8}"
+BASH
+    archive_checkout | on_control "$install_production" "$prepare" "$activate" \
+        "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in"
+    exit 0
+fi
+archive_checkout | on_control "$prepare" "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in"
+on_control "$activate" "$tag" "$production"
 paired=$("${scratch_shell[@]}" 'if test -s /etc/launchplane-docker-tls/ca.pem; then echo attached; fi')
 if [[ $paired == attached ]]; then
     IFS= read -r -d '' install_access <<'BASH' || true

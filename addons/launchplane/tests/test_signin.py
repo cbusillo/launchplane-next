@@ -1,10 +1,20 @@
 import json
+from base64 import urlsafe_b64encode
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any
 from unittest import TestCase
+from unittest.mock import patch
 
+import jwt
+from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
+from jwt import PyJWKClient
 from odoo import models
 from odoo.exceptions import AccessDenied
 from odoo.tests import TransactionCase
+from requests import Session
+
+from ..signin import ensure_token_pair
 
 
 class TestClientSignin(TransactionCase):
@@ -87,3 +97,50 @@ class TestClientSignin(TransactionCase):
         login = self._signin(named._generate_signup_token(), email=named.email, email_verified=True)
         self.assertEqual(self.env["res.users"].search([("login", "=", login)])["partner_id"], named)
         self.assertEqual(partners.search_count([]), before)
+
+    def test_production_refuses_another_provider_before_lookup(self) -> None:
+        alternate = self.env["auth.oauth.provider"].create(
+            {
+                "name": "Alternate",
+                "auth_endpoint": "https://other.example.test/authorize",
+                "validation_endpoint": "https://other.example.test/userinfo",
+                "body": "Alternate sign-in",
+            }
+        )
+        self.env["ir.config_parameter"].create({"key": "launchplane.production_provider", "value": str(self.provider.id)})
+        users: Any = self.env["res.users"]
+        with patch.object(Session, "request") as outbound, TestCase.assertRaises(self, AccessDenied):
+            users.auth_oauth(alternate.id, {"access_token": "fixture-only"})
+        outbound.assert_not_called()
+
+    def test_production_requires_a_signed_current_token_pair_for_the_configured_app(self) -> None:
+        issuer, audience, access = "https://issuer.example.test/app/", "production", "fixture-only"
+        key = generate_private_key(public_exponent=65537, key_size=2048)
+        different_key = generate_private_key(public_exponent=65537, key_size=2048)
+        public = jwt.get_algorithm_by_name("RS256").to_jwk(key.public_key(), as_dict=True)
+        jwks = {"keys": [dict(public, kid="signing")]}
+        claims = {
+            "iss": issuer,
+            "aud": audience,
+            "exp": datetime.now(UTC) + timedelta(minutes=10),
+            "at_hash": urlsafe_b64encode(sha256(access.encode()).digest()[:16]).rstrip(b"=").decode(),
+        }
+        header = {"kid": "signing"}
+        valid = jwt.encode(claims, key, algorithm="RS256", headers=header)
+        changed_claims = {
+            "another issuer": {"iss": "https://other.example.test/"},
+            "another audience": {"aud": "launchplane-beds"},
+            "expired assertion": {"exp": datetime.now(UTC) - timedelta(minutes=1)},
+        }
+        refusals: dict[str, tuple[str, str]] = {
+            "access token alone": ("", access),
+            "wrong signing key": (jwt.encode(claims, different_key, algorithm="RS256", headers=header), access),
+            "another access token": (valid, "unpaired-token"),
+        }
+        for case, change in changed_claims.items():
+            refusals[case] = (jwt.encode(claims | change, key, algorithm="RS256", headers=header), access)
+        with patch.object(PyJWKClient, "fetch_data", return_value=jwks):
+            ensure_token_pair(issuer, audience, valid, access)
+            for case, (identity, supplied_access) in refusals.items():
+                with self.subTest(case=case), TestCase.assertRaises(self, AccessDenied):
+                    ensure_token_pair(issuer, audience, identity, supplied_access)

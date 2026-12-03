@@ -1,0 +1,118 @@
+import json
+import os
+import re
+from collections.abc import Iterator
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+import requests
+
+URL = os.environ.get("LAUNCHPLANE_PROOF_URL", "")
+pytestmark = pytest.mark.skipif(not URL, reason="needs the assigned HTTPS control guest and test identity provider")
+
+
+@pytest.fixture
+def browser() -> Iterator[requests.Session]:
+    with requests.Session() as session:
+        session.verify = os.environ["LAUNCHPLANE_PROOF_CA"]
+        yield session
+
+
+def test_anonymous_requests_cannot_reach_odoo(browser: requests.Session) -> None:
+    routes: list[list[str]] = json.loads(Path(os.environ["LAUNCHPLANE_PROOF_ROUTES"]).read_text())
+    routes.extend(
+        [
+            ["GET", "/missing-route"],
+            ["GET", "/web/static/img/favicon.ico"],
+            ["GET", "/web/webclient/version_info"],
+            ["GET", "/launchplane/session"],
+            ["GET", "/_launchplane_session"],
+            ["GET", "/web/health"],
+            ["GET", "/websocket"],
+        ]
+    )
+    for method, path in routes:
+        if method == "GET" and path in ("/", "/authentik/login", "/auth_oauth/signin"):
+            continue
+        result = browser.request(method, URL + path, allow_redirects=False, timeout=10)
+        assert result.status_code in (401, 403, 404, 405), (method, path, result.status_code)
+    assert browser.get(URL + "/running", headers={"Authorization": "Bearer invalid"}, timeout=10).status_code == 401
+
+
+def sign_in(browser: requests.Session, identity: str) -> requests.Response:
+    entry = browser.get(URL + "/", allow_redirects=False, timeout=10)
+    assert entry.status_code == 303 and entry.headers["Location"] == "/authentik/login"
+    start = browser.get(
+        URL + entry.headers["Location"],
+        headers={"X-Forwarded-Proto": "http", "X-Forwarded-Host": "invalid.example"},
+        allow_redirects=False,
+        timeout=10,
+    )
+    assert start.status_code == 303
+    begin = start.headers["Location"]
+    expected_callback = URL + "/auth_oauth/signin"
+    assert parse_qs(urlsplit(begin).query)["redirect_uri"] == [expected_callback]
+    provider = browser.get(begin + "&identity=" + identity, allow_redirects=False, timeout=10)
+    callback = urlsplit(provider.headers["Location"])
+    assert callback._replace(fragment="").geturl() == expected_callback
+    assert "<script>" in browser.get(expected_callback, timeout=10).text
+    return browser.get(expected_callback + "?" + callback.fragment, allow_redirects=False, timeout=10)
+
+
+def test_refused_sign_in_ends_at_a_static_page(browser: requests.Session) -> None:
+    refusal = sign_in(browser, "other")
+    assert refusal.status_code == 303 and refusal.headers["Location"].startswith("/web/login?oauth_error=")
+    page = browser.get(URL + refusal.headers["Location"], timeout=10)
+    assert page.status_code == 403 and "<h1>Sign-in refused</h1>" in page.text and not page.history
+    assert page.headers["Content-Type"].partition(";")[0] == "text/html"
+    assert browser.get(URL + "/odoo/launchplane-products", timeout=10).status_code == 401
+
+
+def test_door_refuses_the_bed_app_token_pair(browser: requests.Session) -> None:
+    refusal = sign_in(browser, "launchplane-beds")
+    assert refusal.status_code == 303 and refusal.headers["Location"].startswith("/web/login?oauth_error=")
+    assert browser.get(URL + "/odoo/launchplane-products", timeout=10).status_code == 401
+
+
+def test_director_sees_one_product_and_can_sign_out(browser: requests.Session) -> None:
+    result = sign_in(browser, "director")
+    assert result.status_code == 303 and result.headers["Location"].endswith("/odoo/launchplane-products")
+    home = browser.get(URL + "/odoo/launchplane-products", timeout=10)
+    assert home.status_code == 200
+    rpc = browser.post(
+        URL + "/web/dataset/call_kw/launchplane.product/search_read",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "call",
+            "params": {
+                "model": "launchplane.product",
+                "method": "search_read",
+                "args": [[]],
+                "kwargs": {"fields": ["name", "client_id"]},
+            },
+        },
+        timeout=10,
+    )
+    products = rpc.json()["result"]
+    assert [(row["name"], row["client_id"][1]) for row in products] == [("launchplane", "Director")]
+    session = browser.post(URL + "/web/session/get_session_info", json={"jsonrpc": "2.0", "id": 2}, timeout=10)
+    version = session.json()["result"]["bus_info"]["worker_version"]
+    headers = {
+        "Connection": "Upgrade",
+        "Upgrade": "websocket",
+        "Origin": URL,
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13",
+    }
+    with browser.get(URL + "/websocket", params={"version": version}, headers=headers, stream=True, timeout=10) as socket:
+        assert socket.status_code == 101
+    csrf = re.search(r"""csrf_token\s*:\s*['"]([^'"]+)['"]""", home.text)
+    assert csrf
+    logout = browser.post(URL + "/web/session/logout", data={"csrf_token": csrf[1]}, allow_redirects=False, timeout=10)
+    assert logout.status_code == 303 and logout.headers["Location"] == "/web/login"
+    page = browser.get(URL + logout.headers["Location"], timeout=10)
+    assert page.status_code == 403 and "<h1>Signed out</h1>" in page.text and not page.history
+    assert page.headers["Content-Type"].partition(";")[0] == "text/html"
+    assert browser.get(URL + "/odoo/launchplane-products", timeout=10).status_code == 401

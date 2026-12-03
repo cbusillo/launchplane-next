@@ -12,7 +12,7 @@ x-odoo: &odoo
     LAUNCHPLANE_STORAGE_DATASET: ${LAUNCHPLANE_STORAGE_DATASET:-}
     LAUNCHPLANE_PUBLIC_ORIGIN: ${LAUNCHPLANE_PUBLIC_ORIGIN:-}
     LAUNCHPLANE_CONTAINER_HOST: ${LAUNCHPLANE_CONTAINER_HOST:-}
-    LAUNCHPLANE_DEFAULT_HOST: ${LAUNCHPLANE_DEFAULT_HOST:-paired-scratch}
+    LAUNCHPLANE_DEFAULT_HOST: ${LAUNCHPLANE_DEFAULT_HOST-paired-scratch}
     LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS: /run/launchplane/tls
     LAUNCHPLANE_BACKUP_SOURCE: ${LAUNCHPLANE_BACKUP_SOURCE:-}
     LAUNCHPLANE_BACKUP_SOURCE_DATASET: ${LAUNCHPLANE_BACKUP_SOURCE_DATASET:-}
@@ -52,9 +52,10 @@ services:
     build:
       context: ../..
       dockerfile: deploy/odoo/Dockerfile
+      target: ${LAUNCHPLANE_BUILD_TARGET:-bed}
       additional_contexts:
         shared: https://github.com/cbusillo/odoo-shared-addons.git#d07d6add72bcaa6514a2f7bf47513a8050f0f94b
-    command: ["/bin/sh", "-ec", 'exec odoo -c /etc/odoo.conf --workers="$$((2 * $$(nproc) + 1))"']
+    command: ["/bin/sh", "-ec", 'exec odoo -c /etc/odoo.conf --workers="$$((2 * $$(nproc) + 1))" $${ODOO_HTTP_LOGGER:+--log-handler="$$ODOO_HTTP_LOGGER"}']
     ports:
       - "${ODOO_LISTEN_ADDRESS:-127.0.0.1}:8701:8069"
   worker:

@@ -1,0 +1,20 @@
+services:
+  odoo:
+    ports:
+      - "127.0.0.1:8702:8072"
+    environment:
+      ODOO_HTTP_LOGGER: "odoo.http.server:CRITICAL"
+  door:
+    image: nginx:stable-alpine
+    labels:
+      launchplane.door.config: "${LAUNCHPLANE_DOOR_CONFIG:?Set by the production installer}"
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./private/production-door.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./production/session-headers.conf:/etc/nginx/launchplane-session-headers.conf:ro
+    healthcheck:
+      test: ["CMD", "nginx", "-t", "-q"]
+      interval: 3s
+      timeout: 3s
+      retries: 10

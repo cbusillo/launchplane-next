@@ -1,17 +1,73 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-exec ./upgrade-offline --guard docker compose run --rm -T -v "$PWD/sign-in.json:/run/sign-in.json:ro" odoo \
+settings=sign-in.json
+production=0
+if [ "${1:-}" = --production ]; then
+    settings=private/production-sign-in.json
+    production=1
+elif [ -f .env ] && grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env; then
+    echo 'Run the production installer to configure sign-in on this guest.' >&2
+    exit 1
+fi
+exec ./upgrade-offline --guard docker compose run --rm -T -e "PRODUCTION_SIGN_IN=$production" \
+    -v "$PWD/$settings:/run/sign-in.json:ro" odoo \
     odoo shell -c /etc/odoo.conf --no-http <<'PY'
 import json
+import os
 from pathlib import Path
 
+from odoo import SUPERUSER_ID, Command
+
 settings = json.loads(Path("/run/sign-in.json").read_text())
-env["authentik.sso.config"].apply_from_values(settings["authentik"])
+authentik = settings["authentik"]
+production = os.environ["PRODUCTION_SIGN_IN"] == "1"
+if production:
+    authentik["callback_mode"] = "existing_user"
+env["authentik.sso.config"].apply_from_values(authentik)
 env["authentik.sso.group.mapping"].ensure_default_mappings()
 parameters = env["ir.config_parameter"]
 parameters.set_str("web.base.url", settings["web_base_url"])
 parameters.set_bool("web.base.url.freeze", True)
 parameters.set_bool("authentik_sso.staff_login_only", True)
+if production:
+    providers = env["auth.oauth.provider"].search([("enabled", "=", True)])
+    provider = providers.filtered(lambda row: row.name == "Authentik" and row.client_id == authentik["client_id"])
+    if len(provider) != 1 or parameters.get_str("authentik_sso.callback_mode") != "existing_user":
+        raise SystemExit("Production Authentik did not start in existing-user mode.")
+    (providers - provider).write({"enabled": False})
+    parameters.set_int("launchplane.production_provider", provider.id)
+    issuer = f"{authentik['base_url']}/application/o/{authentik['application_slug']}/"
+    parameters.set_str("launchplane.production_issuer", issuer)
+    parameters.set_bool("auth_oauth.authorization_header", True)
+
+    users = env["res.users"]
+    login = settings["admin_login"]
+    administrator = users.search([("login", "=", login)])
+    original = parameters.get_int("launchplane.production_admin")
+    if original and administrator.id != original:
+        raise SystemExit("The configured production administrator does not match the existing account.")
+    factory = env.ref("base.user_admin")
+    if not administrator:
+        administrator = users.create({"name": settings["admin_name"], "login": login, "email": login})
+    if administrator == factory or not administrator.active:
+        raise SystemExit("Production sign-in needs a named, active administrator.")
+    administrator.write({
+        "group_ids": [Command.link(env.ref("base.group_system").id)],
+        "action_id": env.ref("launchplane.action_products").id,
+    })
+    if factory.active:
+        factory.write({"password": "", "active": False})
+    other_admins = users.search([("id", "not in", [SUPERUSER_ID, administrator.id])])
+    if any(user.has_group("base.group_system") for user in other_admins):
+        raise SystemExit("More than one interactive administrator is configured.")
+    parameters.set_int("launchplane.production_admin", administrator.id)
+
+    products = env["launchplane.product"]
+    product = products.search([("name", "=", "launchplane")])
+    if not product:
+        products.create({"name": "launchplane", "client_id": administrator.partner_id.id, "responsible_id": administrator.id})
+    elif product.client_id != administrator.partner_id:
+        raise SystemExit("The Launchplane product has a different Client.")
 env.cr.commit()
 PY

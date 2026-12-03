@@ -1,0 +1,85 @@
+import json
+import re
+import sys
+from hashlib import sha256
+from ipaddress import IPv4Address
+from pathlib import Path
+from typing import TypedDict
+from urllib.parse import urlsplit
+
+SETTINGS_ERRORS = (KeyError, TypeError, ValueError, AttributeError)
+
+
+class Settings(TypedDict):
+    web_base_url: str
+    proxy_address: str
+    admin_login: str
+    admin_name: str
+    authentik: dict[str, str]
+
+
+def https_host(url: str) -> str:
+    parsed = urlsplit(url)
+    host = parsed.hostname
+    if not host or f"https://{host}" != url or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host):
+        raise ValueError("Supply a canonical HTTPS origin with a DNS name and no path or port.")
+    return host
+
+
+def read_settings(raw: str) -> Settings:
+    values: Settings = json.loads(raw)
+    authentik = values["authentik"]
+    https_host(values["web_base_url"])
+    https_host(authentik["base_url"])
+    IPv4Address(values["proxy_address"])
+    if not values["admin_name"].strip() or not re.fullmatch(r"[^\s@]+@[^\s@]+", values["admin_login"]):
+        raise ValueError("Supply the name and verified email of the production administrator.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", authentik["client_id"]):
+        raise ValueError("Supply the production Authentik application's client ID.")
+    if not re.fullmatch(r"[a-z0-9_-]+", authentik["application_slug"]):
+        raise ValueError("Supply the production Authentik application's slug.")
+    return {
+        "web_base_url": values["web_base_url"],
+        "proxy_address": values["proxy_address"],
+        "admin_login": values["admin_login"].lower(),
+        "admin_name": values["admin_name"],
+        "authentik": {
+            "base_url": authentik["base_url"],
+            "client_id": authentik["client_id"],
+            "application_slug": authentik["application_slug"],
+        },
+    }
+
+
+def write_file(path: Path, content: str) -> None:
+    if path.is_file() and path.read_text() == content:
+        return
+    temporary = path.with_suffix(".new")
+    temporary.write_text(content)
+    temporary.replace(path)
+
+
+def prepare(settings: Settings, revision: str, image: str) -> None:
+    origin = settings["web_base_url"]
+    nginx = Path("production/door.conf").read_text()
+    nginx = nginx.replace("@SITE@", https_host(origin)).replace("@PROXY@", settings["proxy_address"])
+    write_file(Path("private/production-door.conf"), nginx)
+    write_file(Path("private/production-sign-in.json"), json.dumps(settings))
+    variables = {
+        "COMPOSE_FILE": "compose.yaml:production/compose.yaml",
+        "LAUNCHPLANE_BUILD_TARGET": "production",
+        "LAUNCHPLANE_PRODUCTION_REVISION": revision,
+        "LAUNCHPLANE_PUBLIC_ORIGIN": origin,
+        "LAUNCHPLANE_DEFAULT_HOST": "",
+        "LAUNCHPLANE_DOOR_CONFIG": sha256(nginx.encode()).hexdigest(),
+        "LAUNCHPLANE_ODOO_IMAGE": image,
+        "ODOO_LISTEN_ADDRESS": "127.0.0.1",
+    }
+    write_file(Path(".env"), "".join(f"{key}={value}\n" for key, value in variables.items()))
+
+
+if __name__ == "__main__":
+    try:
+        prepare(read_settings(sys.argv[1]), sys.argv[2], sys.argv[3])
+    except SETTINGS_ERRORS:
+        sys.exit("Supply HTTPS origins, Authentik client ID and app slug, proxy IPv4 and administrator.")

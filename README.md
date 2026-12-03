@@ -24,6 +24,28 @@ For a bed using the default `launchplane-odoo` Compose project, omit `--project`
 
 From the checkout, run `./scripts/deploy-control` with the assigned `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_SCRATCH_ADDRESS`. It builds the checked-out source on control, initializes a fresh Odoo database or runs the existing offline upgrade, and prints the verified web and executor names. For the checker, `./scripts/setup-bed-tests -- uv run pytest @bed.args` deploys the checkout, sets up the bed tests and revokes their bearer on exit. [Bed settings and test options](docs/what-is-running.md#choosing-the-test-bed)
 
+## First production install
+
+On the fresh `launchplane` guest, run `sudo ./scripts/deploy-production /path/to/settings.json` from the clean checkout selected for the install. The guest needs the house base with Docker Compose. The seat supplies the HTTPS address, the NPMplus source address as seen by the guest, and the Authentik application. For the first public address, register the exact redirect URI `https://launchplane-production.shinycomputers.com/auth_oauth/signin` and restrict the application to Chris's Shiny account. The shared Odoo sign-in requests `id_token token` and requires a verified email for the first account link.
+
+```json
+{
+  "web_base_url": "https://launchplane-production.shinycomputers.com",
+  "proxy_address": "192.0.2.10",
+  "admin_login": "verified-shiny-email@example.invalid",
+  "admin_name": "Chris",
+  "authentik": {
+    "base_url": "https://login.example.invalid",
+    "client_id": "production-client-id",
+    "application_slug": "launchplane-production"
+  }
+}
+```
+
+Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Products. The HTTPS address only accepts browser sessions for this install.
+
+Repeat the same command from the same checkout to finish an interrupted install. It reuses the database and filestore and checks the sign-in configuration again.
+
 ## Odoo on bed 1
 
 Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.

@@ -1,9 +1,18 @@
-from typing import cast
+from typing import Literal, Protocol, cast
 
 from odoo import api, models
 
 from .reports import Product as ProductRecord
 from .requests import records
+
+
+class Configuration(Protocol):
+    def get_int(self, key: str) -> int: ...
+
+
+def production_id(env: api.Environment, name: Literal["admin", "provider"]) -> int:
+    parameters = cast(Configuration, cast(object, env["ir.config_parameter"].sudo()))
+    return parameters.get_int(f"launchplane.production_{name}")
 
 
 class Groups(models.Model):
