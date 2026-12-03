@@ -19,12 +19,12 @@ from launchplane.data_set import client_environment
 from launchplane.odoo import FILES_PATH, SERVER, USER
 from launchplane.product import Product
 from tests.bed import (
-    ask,
     describe_bed_product,
     odoo_directory,
     odoo_exec,
     on_control,
     on_scratch,
+    read_product_running,
     read_running,
     retire,
     visitor_address,
@@ -148,9 +148,13 @@ def describe(product: str, description: Product = TK) -> None:
     describe_bed_product(product, description.model_dump(mode="json", exclude_defaults=True))
 
 
+def data_sets_of(product: str, lane: str) -> list[dict[str, Any]]:
+    return [each for each in read_product_running(product)["data_sets"] if (each["product"], each["lane"]) == (product, lane)]
+
+
 def data_set_of(product: str, lane: str) -> str:
-    [found] = [each["data_set"] for each in ask("/running")[1]["data_sets"] if (each["product"], each["lane"]) == (product, lane)]
-    return found
+    [found] = data_sets_of(product, lane)
+    return found["data_set"]
 
 
 # Odoo as the kind runs it, once, on the lane's own database and files, from the build the lane will run.
@@ -244,7 +248,7 @@ class SignedIn:
 
 # The instance the web address is sent to, its build and its volumes, as the host shows them, then what Odoo reads there.
 def read_lane(product: str, lane: str) -> dict[str, str]:
-    running = ask("/running")[1]
+    running = read_product_running(product)
     [instance] = [each for each in running["instances"] if each["receives_visitors_for"] == f"{lane}.{product}.test"]
     [data_set] = [each for each in running["data_sets"] if each["data_set"] == instance["data_set"]]
     volumes = ",".join((*data_set["volumes"], *data_set["files"]))
@@ -258,8 +262,7 @@ def witness_in(container: str) -> dict[str, Any]:
 
 
 def copies_of(product: str, lane: str) -> list[dict[str, Any]]:
-    kept = [each for each in read_running()["data_sets"] if (each["product"], each["lane"]) == (product, lane)]
-    return [each for each in kept if each["copy_of"] is not None]
+    return [each for each in data_sets_of(product, lane) if each["copy_of"] is not None]
 
 
 # Read from the copy's two volumes and from nothing else.

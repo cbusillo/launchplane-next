@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from launchplane.docker_answers import ContainerHostError
 from launchplane.secret_boundary import JsonValue
 
-type Operation = Literal["inventory", "history", "admission_masks", "cancel", "give_up"]
+type Operation = Literal["inventory", "backup_health", "history", "admission_masks", "cancel", "give_up"]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
 DATABASE_ATTEMPTS = 3
 
@@ -179,12 +179,15 @@ def connect_database(registry: Registry, call: Call) -> tuple[ExitStack, api.Env
 
 
 def perform_for_actor(env: api.Environment, call: Call) -> Reply:
+    from .backups import backup_health_for_actor
     from .boundary import history_masks_for, masks_for_admission
     from .inventory import read_for_actor
     from .people import can_operate
 
     if call.operation == "inventory":
         return Reply(status=200, body=read_for_actor(env, call.arguments["host"]))
+    if call.operation == "backup_health":
+        return Reply(status=200, body=backup_health_for_actor(env, call.arguments["host"], call.arguments["data_sets"]))
     if call.operation == "history":
         return Reply(status=200, body=history_masks_for(env, call.arguments))
     if not authenticated(env, call):

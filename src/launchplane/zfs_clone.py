@@ -8,6 +8,12 @@ from dataclasses import dataclass
 
 OWNER = "launchplane:lane"
 BIRTH = "launchplane:release"
+BACKUP = "launchplane:backup"
+RESTORED = "launchplane:restored"
+RESUME_GUID = "launchplane:resume-guid"
+TESTING_DATA = "launchplane:testing-data"
+RETIRED = "launchplane:retired"
+KEPT = "launchplane:kept"
 
 
 @dataclass(frozen=True)
@@ -18,6 +24,10 @@ class Filesystem:
     path: str
     owner: str
     birth: str
+    restored: str = "-"
+    testing_data: str = "-"
+    retired: str = "-"
+    kept: str = "-"
 
     def mounted_at(self, owner: str, path: str) -> bool:
         return self.owner == owner and self.mounted == "yes" and self.path == path
@@ -27,7 +37,7 @@ type Inventory = dict[str, Filesystem]
 
 
 def inventory(run: Callable[..., str], root: str) -> Inventory:
-    fields = f"name,origin,mounted,mountpoint,{OWNER},{BIRTH}"
+    fields = f"name,origin,mounted,mountpoint,{OWNER},{BIRTH},{RESTORED},{TESTING_DATA},{RETIRED},{KEPT}"
     rows = run("zfs", "list", "-H", "-r", "-t", "filesystem,snapshot", "-o", fields, root)
     try:
         entries = [Filesystem(*row) for row in csv.reader(rows.splitlines(), delimiter="\t")]
@@ -36,19 +46,50 @@ def inventory(run: Callable[..., str], root: str) -> Inventory:
     return {entry.name: entry for entry in entries}
 
 
-def clone(
-    run: Callable[..., str], root: str, source: str, destination: str, owner: str, generation: str, source_path: str, mount: str
-) -> None:
-    found = inventory(run, root)
+def snapshot(
+    run: Callable[..., str],
+    root: str,
+    source: str,
+    owner: str,
+    generation: str,
+    source_path: str,
+    metadata: str = "",
+    *,
+    found: Inventory | None = None,
+) -> str:
+    if found is None:
+        found = inventory(run, root)
     original = found.get(source)
     if original is None or not original.mounted_at(owner, source_path):
-        raise ValueError(f"The source of the copy of {source} cannot be verified.")
-    snapshot = f"{source}@{generation}"
+        raise ValueError(f"The source of the snapshot of {source} cannot be verified.")
+    name = f"{source}@{generation}"
+    existing = found.get(name)
+    if existing is None:
+        properties = ["-o", f"{BACKUP}={metadata}"] if metadata else []
+        run("zfs", "snapshot", "-o", f"{BIRTH}={generation}", *properties, name)
+    elif existing.birth != generation or existing.owner != owner:
+        raise ValueError(f"The existing snapshot {name} belongs to another operation.")
+    elif metadata and run("zfs", "get", "-Hp", "-o", "value", BACKUP, name).strip() != metadata:
+        raise ValueError(f"The existing snapshot {name} has different backup metadata.")
+    return name
+
+
+def clone(
+    run: Callable[..., str],
+    root: str,
+    source: str,
+    destination: str,
+    owner: str,
+    generation: str,
+    source_path: str,
+    mount: str,
+    metadata: str = "",
+) -> None:
+    name = f"{source}@{generation}"
+    found = inventory(run, root)
     if destination not in found:
-        if snapshot not in found:
-            run("zfs", "snapshot", "-o", f"{BIRTH}={generation}", snapshot)
-        elif found[snapshot].birth != generation:
-            raise ValueError(f"The existing snapshot {snapshot} belongs to another operation.")
+        snapshot(run, root, source, owner, generation, source_path, metadata, found=found)
+        provenance = ["-o", f"{TESTING_DATA}=yes"] if found[source].testing_data == "yes" else []
         run(
             "zfs",
             "clone",
@@ -58,13 +99,28 @@ def clone(
             f"{BIRTH}={generation}",
             "-o",
             f"mountpoint={mount}",
-            snapshot,
+            *provenance,
+            name,
             destination,
         )
         found = inventory(run, root)
     existing = found.get(destination)
-    if existing is None or existing.origin != snapshot or existing.birth != generation or not existing.mounted_at(owner, mount):
-        raise ValueError(f"The mount or origin of the copy {destination} does not match {snapshot}.")
+    original = found.get(source)
+    birth = found.get(name)
+    if (
+        original is None
+        or not original.mounted_at(owner, source_path)
+        or birth is None
+        or birth.birth != generation
+        or birth.owner != owner
+        or existing is None
+        or existing.origin != name
+        or existing.birth != generation
+        or not existing.mounted_at(owner, mount)
+    ):
+        raise ValueError(f"The mount or origin of the copy {destination} does not match {name}.")
+    if metadata and run("zfs", "get", "-Hp", "-o", "value", BACKUP, name).strip() != metadata:
+        raise ValueError(f"The snapshot {name} has different release metadata.")
 
 
 def run_zfs(*command: str) -> str:
@@ -80,6 +136,8 @@ if __name__ == "__main__":
             sys.stdout.write(run_zfs(*sys.argv[1:]))
         elif sys.argv[1] == "clone-data":
             clone(run_zfs, *sys.argv[2:])
+        elif sys.argv[1] == "snapshot-data":
+            sys.stdout.write(snapshot(run_zfs, *sys.argv[2:]))
         else:
             sys.exit("Unknown storage helper operation.")
     except ValueError as refusal:

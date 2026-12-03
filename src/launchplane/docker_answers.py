@@ -32,6 +32,7 @@ from launchplane.telling import Said, Witness
 PRODUCT_LABEL = "launchplane.product"
 LANE_LABEL = "launchplane.lane"
 BUILD_LABEL = "launchplane.build"
+SETTINGS_LABEL = "launchplane.settings-revision"
 PART_LABEL = "launchplane.part"
 DATA_SET_LABEL = "launchplane.data-set"
 INSTANCE_LABEL = "launchplane.instance"
@@ -60,12 +61,20 @@ class ContainerHostError(Exception):
     pass
 
 
+class InventoryDeadline(ContainerHostError):
+    pass
+
+
 class TornRead(Exception):
     pass
 
 
 # The host answered, and the answer is no: Docker will not do it, or what was read of the host forbids it.
 class ContainerHostRefused(ContainerHostError):
+    pass
+
+
+class ReplicaDamaged(ContainerHostRefused):
     pass
 
 
@@ -129,7 +138,7 @@ def read_whole[Read](read_once: Callable[[], Read], address: str) -> Read:
 def inventory_time_left(deadline: float, reading: str) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ContainerHostError(f"The inventory deadline expired while {reading}. Read the host again.")
+        raise InventoryDeadline(f"The inventory deadline expired while {reading}. Read the host again.")
     return remaining
 
 
@@ -265,6 +274,7 @@ def instance_from(summary: DockerContainerSummary) -> RunningInstance:
         product=required_label(summary.labels, PRODUCT_LABEL, summary.name),
         lane=summary.labels.get(LANE_LABEL),
         build=summary.labels.get(BUILD_LABEL),
+        settings_revision=summary.labels.get(SETTINGS_LABEL),
         container=summary.name,
         state=state_of(summary),
         networks=attached_networks(summary),

@@ -18,7 +18,7 @@ from launchplane.instance import (
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
 from launchplane.record import Asked, Kept, Stands
-from launchplane.steps import MaintenanceOutcome, Outcome, RetireOutcome
+from launchplane.steps import MaintenanceOutcome, Outcome, Retire, RetireOutcome
 from tests.pretend_host import (
     EARLIER,
     GENERATION,
@@ -315,6 +315,22 @@ def test_ending_maintenance_on_a_lane_not_in_maintenance_reads_no_container_at_a
     proxy.host.lanes_read.clear()
     result = lanes_on(proxy).end_maintenance("site", "testing")
     assert (result.outcome, proxy.host.lanes_read) == (MaintenanceOutcome.NOT_IN_MAINTENANCE, [])
+
+
+def test_ending_maintenance_checks_the_loaded_route_after_a_stopped_proxy_restarts() -> None:
+    lanes, proxy = lanes_serving(BUILD_A, "a")
+    proxy.running = False
+    result = lanes.end_maintenance("site", "testing")
+    assert result.outcome is MaintenanceOutcome.NOT_IN_MAINTENANCE
+    assert proxy.host.actions == ["start proxy"]
+    assert proxy.read().route_of(WEB_ADDRESS).sends_visitors_to == "a"
+
+
+def test_a_stopped_proxy_leaves_the_visitor_check_unread_before_retiring_a_part() -> None:
+    lanes, proxy = lanes_serving(BUILD_A, "a")
+    proxy.running = False
+    with pytest.raises(Waiting, match="Loaded routes could not be read"):
+        lanes.refuse_to_take_from_visitors(Retire("a"))
 
 
 WORKING = Kept(

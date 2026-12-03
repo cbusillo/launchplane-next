@@ -1,12 +1,19 @@
+import json
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from docker.errors import APIError
 
 from launchplane import zfs_clone
+from launchplane.backup import BackupFacts, Snapshot, expired
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused, ReplicaDamaged
 from launchplane.instance import DataSet
+from launchplane.odoo import SCRUB_FILES
 from launchplane.steps import CloneDataSet
 from launchplane.storage import DATA, HELPER_IMAGE, Storage
 from launchplane.zfs_clone import BIRTH, OWNER
@@ -81,6 +88,25 @@ def test_a_snapshot_name_collision_cannot_supply_a_clone() -> None:
     assert guest.changed == ["create"]
 
 
+def test_a_damaged_restore_origin_marks_the_pair_unverified_without_breaking_inventory() -> None:
+    guest = Scratch()
+    storage = Storage("pool/guest", guest.run)
+    origin = f"pool/guest/replica@{GENERATION}-damaged"
+    guest.rows[origin] = ["-", "-", "-", "shop/production", GENERATION]
+    guest.rows["pool/guest/restored"] = [origin, "yes", str(DATA / "restored"), "shop/testing", GENERATION, "42", "yes"]
+    restored = DataSet(
+        product="shop",
+        lane="testing",
+        data_set="restored",
+        copy_of="replica",
+        generation=GENERATION,
+        volumes=(),
+        databases=(),
+        networks=(),
+    )
+    assert not storage.ready(storage.inventory(), restored)
+
+
 def test_a_promoted_clone_requires_its_birth_snapshot_to_belong_to_the_same_operation() -> None:
     guest = Scratch()
     storage = Storage("pool/guest", guest.run)
@@ -115,3 +141,130 @@ def test_a_source_database_waits_if_its_old_snapshot_cannot_be_stopped_and_leave
         host.start_set_up(database)
     other.remove.assert_not_called()
     database.start.assert_not_called()
+
+
+def test_a_full_repair_does_not_count_twice_toward_the_last_two_retained_releases() -> None:
+    now = datetime.now(UTC)
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="data",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="one",
+        files=True,
+    )
+    oldest = Snapshot("oldest", "1", now - timedelta(days=60), facts)
+    older = Snapshot("older", "2", now - timedelta(days=50), facts)
+    latest = Snapshot("latest", "3", now - timedelta(days=40), facts)
+    repair = Snapshot("repair", latest.guid, latest.created, facts, received=True)
+    assert expired([oldest, older, latest, repair], now) == [oldest]
+    assert expired([oldest, older, latest, repair], now, {oldest.guid}) == []
+    assert expired([oldest, older, latest, repair], now - timedelta(days=40)) == []
+
+
+def test_restored_odoo_files_keep_attachments_and_remove_copied_login_state(tmp_path: Path) -> None:
+    filestore = tmp_path / "filestore"
+    filestore.mkdir()
+    attachment = filestore / "attachment"
+    attachment.write_bytes(b"invented stored attachment")
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "production-session").write_text("invented login state")
+    (tmp_path / "outside-credential").symlink_to(attachment)
+    subprocess.run([sys.executable, "-c", SCRUB_FILES, str(tmp_path)], check=True)  # noqa: S603
+    assert list(tmp_path.iterdir()) == [filestore]
+    assert attachment.read_bytes() == b"invented stored attachment"
+
+
+def test_snapshot_age_uses_the_capture_time_at_invitation() -> None:
+    now = datetime.now(UTC)
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="data",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="one",
+        files=True,
+    )
+    replica = Snapshot("replica", "42", now, facts, received=True)
+    assert not replica.needs_refresh_at(now + timedelta(hours=24))
+    assert replica.needs_refresh_at(now + timedelta(hours=25))
+
+
+def test_preview_inherits_only_from_the_serving_data_sets_lineage_and_registration() -> None:
+    guest = Scratch()
+    storage = Storage("pool/guest", guest.run)
+    root = storage.root
+    replica = f"{root}/replica@{GENERATION}"
+    saved = f"{root}/fresh@{GENERATION}"
+    clone_base = f"{root}/fresh@build-clone"
+    unserved = f"{root}/unserved@{GENERATION}"
+    guest.rows.update(
+        {
+            replica: ["-", "-", "-", "shop/production", GENERATION],
+            f"{root}/replica": ["-", "no", "none", "shop/production", "-"],
+            f"{root}/fresh": [replica, "yes", str(DATA / "fresh"), "shop/testing", GENERATION],
+            saved: ["-", "-", "-", "shop/testing", GENERATION],
+            clone_base: ["-", "-", "-", "shop/testing", "build-clone"],
+            f"{root}/rebuilt": [clone_base, "yes", str(DATA / "rebuilt"), "shop/testing", "build-clone"],
+            unserved: ["-", "-", "-", "shop/testing", GENERATION],
+        }
+    )
+    facts = BackupFacts(
+        product="shop",
+        lane="testing",
+        data_set="fresh",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="current",
+        files=True,
+        registration=12,
+    )
+    now = datetime.now(UTC)
+    checked = Snapshot(saved, "1", now, facts)
+    pending = Snapshot(unserved, "2", now + timedelta(seconds=1), facts.model_copy(update={"data_set": "unserved"}))
+    metadata = {saved: checked, unserved: pending}
+
+    def read(_storage: Storage, *names: str) -> list[Snapshot]:
+        return [metadata[name] for name in names if name in metadata]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Storage, "read_backups", read)
+        for data_set in ("fresh", "rebuilt"):
+            assert storage.testing_preview("shop", 12, data_set) == checked
+            assert storage.testing_replica(storage.inventory(), "shop", data_set) == replica
+        assert storage.testing_preview("shop", 11, "fresh") is None
+        guest.rows[f"{root}/fresh"].extend(["42", "yes"])
+        del metadata[saved]
+        with pytest.raises(ContainerHostError, match="could not read the checked snapshot"):
+            storage.testing_preview("shop", 12, "fresh")
+        del guest.rows[replica]
+        with pytest.raises(ContainerHostError, match="could not read the origin"):
+            storage.testing_replica(storage.inventory(), "shop", "fresh")
+        guest.rows[f"{root}/fresh"][0] = "-"
+        with pytest.raises(ContainerHostError, match="could not identify the replica"):
+            storage.testing_replica(storage.inventory(), "shop", "fresh")
+        with pytest.raises(ContainerHostError, match="could not verify the mounted testing data set"):
+            storage.testing_preview("shop", 12, "missing")
+
+
+@pytest.mark.parametrize(
+    ("report", "damaged"),
+    [
+        ({"error_count": 0, "scan_stats": {"errors": 0}}, False),
+        ({"error_count": 1, "errlist": ["pool/another/replica@copy:<0x42>"]}, False),
+        ({"error_count": 1, "errlist": ["pool/guest/replica@parent:<0x42>"]}, True),
+        ({"error_count": 1, "errlist": ["<metadata>:<0x42>"]}, True),
+        ({"error_count": 0, "scan_stats": {"errors": 1}}, True),
+    ],
+)
+def test_native_report_blocks_the_affected_replica_or_one_with_unlocated_errors(report: dict[str, object], damaged: bool) -> None:
+    storage = Storage("pool/guest", Mock(return_value=json.dumps({"pools": {"pool": report}})))
+    snapshot = "pool/guest/replica@child"
+    if damaged:
+        with pytest.raises(ReplicaDamaged, match="ZFS reports data errors"):
+            storage.require_readable_replica(snapshot)
+    else:
+        storage.require_readable_replica(snapshot)

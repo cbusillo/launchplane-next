@@ -154,7 +154,15 @@ cd /opt/launchplane-odoo/deploy/odoo
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 candidate=$(docker image inspect --format '{{.Id}}' "$1")
-./upgrade-offline --guard true
+./upgrade-offline --guard bash -se <<'BACKUP_CREDENTIALS'
+if [[ -e tls/production ]]; then
+    if [[ -e executor-tls/production ]]; then
+        echo "Confirm the backup source credential in executor-tls/production, then remove the copy under tls/production." >&2
+        exit 1
+    fi
+    mv -- tls/production executor-tls/production
+fi
+BACKUP_CREDENTIALS
 runs_candidate() {
     [[ -n $1 && $(docker inspect --format '{{.Image}} {{.State.Status}}' "$1") == "$candidate running" ]]
 }
@@ -163,8 +171,10 @@ if [[ -d self-state/gate/routes ]]; then
     worker=${web/lp-web-/lp-worker-}
     matches_settings() {
         local role=$1 container=$2 wanted actual
-        wanted=$(docker compose config --format json | python3 -c 'import json, sys; env = json.load(sys.stdin)["services"][sys.argv[1]]["environment"]; print(*(env.get(k, "") for k in ("LAUNCHPLANE_STORAGE_DATASET", "ODOO_SERVER_WIDE_MODULES", "LAUNCHPLANE_FIRST_START_PROBE")), sep="\n")' "$role")
-        actual=$(docker inspect --format '{{json .Config.Env}}' "$container" | python3 -c 'import json, sys; env = dict(v.split("=", 1) for v in json.load(sys.stdin)); print(*(env.get(k, "") for k in ("LAUNCHPLANE_STORAGE_DATASET", "ODOO_SERVER_WIDE_MODULES", "LAUNCHPLANE_FIRST_START_PROBE")), sep="\n")')
+        local keys=(LAUNCHPLANE_STORAGE_DATASET ODOO_SERVER_WIDE_MODULES LAUNCHPLANE_FIRST_START_PROBE
+            LAUNCHPLANE_BACKUP_SOURCE LAUNCHPLANE_BACKUP_SOURCE_DATASET LAUNCHPLANE_BACKUP_SOURCE_CREDENTIALS)
+        wanted=$(docker compose config --format json | python3 -c 'import json, sys; env = json.load(sys.stdin)["services"][sys.argv[1]]["environment"]; print(*(env.get(k, "") for k in sys.argv[2:]), sep="\n")' "$role" "${keys[@]}")
+        actual=$(docker inspect --format '{{json .Config.Env}}' "$container" | python3 -c 'import json, sys; env = dict(v.split("=", 1) for v in json.load(sys.stdin)); print(*(env.get(k, "") for k in sys.argv[1:]), sep="\n")' "${keys[@]}")
         [[ $wanted == "$actual" ]]
     }
     if ! runs_candidate "$web" || ! runs_candidate "$worker" ||

@@ -11,7 +11,7 @@ from typing import Protocol
 from pydantic import BaseModel
 
 from launchplane import steps
-from launchplane.act import Cancelled, CouldNotPutBack, NeedsOperator, Stopped, Waiting
+from launchplane.act import Cancelled, CouldNotPutBack, NeedsOperator, RefreshWaiting, Stopped, Waiting
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, LoginRemovalRefused
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, LaneBuild, LaneRoute, Verdict
@@ -48,6 +48,7 @@ type Lane = tuple[str, str]
 
 class Carries(Protocol):
     def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness, /) -> MoveResult: ...
+    def refresh(self, request: Request, attempt: int, witness: Witness, /) -> MoveResult: ...
     def clean_up(self, product: str, lane: str, generation: str, attempt: int, by: Witness, /, *, logins: bool) -> list[str]: ...
     def fence(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY, /) -> GateAnswer: ...
     def abandon(self, product: str, lane: str, generation: str, /) -> str | None: ...
@@ -68,6 +69,7 @@ class Ending:
     verdict: Verdict = Verdict.NONE
     left_open: bool = False
     needs_operator: bool = False
+    waiting_for: str | None = None
     # A database server refused to remove a login. The request ends on that, and the removal is not sent again.
     write_refused: bool = False
 
@@ -80,6 +82,8 @@ def carried_out(lanes: Carries, request: Request, attempt: int, witness: Witness
                 raise Stopped("The request names no build to move to. Nothing was changed.")
             target = LaneBuild(product=product, lane=lane, build=request.build, published=request.run is not None)
             return lanes.move(target, request.generation, attempt, witness)
+        case Work.REFRESH:
+            return lanes.refresh(request, attempt, witness)
         case Work.RETIRE:
             return lanes.retire(product, lane, request.delete_data_set, witness)
         case Work.BEGIN_MAINTENANCE:
@@ -301,8 +305,11 @@ class Worker:
     def ended_or_left_open(self, request: Request, attempt: int, witness: Witness, again: bool) -> bool:
         came_to = self.ending_of(request, attempt, witness, again)
         if came_to.left_open:
-            return self.left_open(attempt, came_to.error or "", needs_operator=came_to.needs_operator)
-        if came_to.verdict is Verdict.NONE and request.work is Work.MOVE:
+            self.record.leave_open(
+                attempt, came_to.error or "", needs_operator=came_to.needs_operator, waiting_for=came_to.waiting_for
+            )
+            return True
+        if came_to.verdict is Verdict.NONE and request.work.switches_route:
             lane = (request.product, request.lane, request.generation, attempt)
             try:
                 fenced = self.lanes.fence(*lane).verdict
@@ -378,6 +385,7 @@ class Worker:
                 error=why,
                 left_open=unsure,
                 needs_operator=isinstance(error, NeedsOperator),
+                waiting_for=error.actor if isinstance(error, RefreshWaiting) else None,
                 write_refused=isinstance(error, LoginRemovalRefused),
             )
         # Neither is the request's own failure: it stays working, and is taken up again as interrupted.

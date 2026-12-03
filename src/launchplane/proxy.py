@@ -18,7 +18,7 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, C
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.container_host import AddressCheck, FileRead, HelperContainer, RunCheck
-from launchplane.docker_answers import CommandResult, ContainerHostError, observing
+from launchplane.docker_answers import CommandResult, ContainerHostError, InventoryDeadline, observing
 from launchplane.gate import Answer, Gate
 from launchplane.instance import (
     BACK_SOON,
@@ -33,6 +33,7 @@ from launchplane.instance import (
     Unread,
     WrittenRoute,
 )
+from launchplane.job_egress import TRAEFIK_IMAGE
 
 PROXY_NAME = "launchplane-proxy"
 # The routes the proxy loads and the gate's folder lie beside each other in the one volume: the gate renames within one
@@ -45,7 +46,7 @@ PROXY_PORT = 80
 ROUTES_FOLDER_THEN_TRAEFIK = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
 PROXY = HelperContainer(
     container=PROXY_NAME,
-    image="traefik:v3.7.18",
+    image=TRAEFIK_IMAGE,
     command=[
         *ROUTES_FOLDER_THEN_TRAEFIK,
         f"--entrypoints.{ENTRY_POINT}.address=:{PROXY_PORT}",
@@ -339,8 +340,9 @@ async def public_page_failure(
     root_status: Callable[[], Awaitable[str]] | None = None,
     *,
     attached_address: str | None = None,
+    public_origin: str | None = None,
 ) -> PageFailure | None:
-    origin = None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")
+    origin = public_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
     scratch = urlsplit(attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     public = urlunsplit(("http", web_address, "/", "", ""))
     ingress = origin or (urlunsplit(("http", scratch, "", "", "")) if scratch and web_address.endswith(".test") else None)
@@ -393,6 +395,7 @@ class TraefikProxy:
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     attached_address: str | None = None
+    public_origin: str | None = field(default=None, kw_only=True)
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
     # changed, and no longer, so no reading finds a file half put in place by another lane's worker.
     routes_folder: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
@@ -518,14 +521,27 @@ wget -q -O - -T "$1" "$2" | awk '
             path,
             root_status,
             attached_address=self.attached_address,
+            public_origin=self.public_origin,
         )
 
     def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]:
+        answers: dict[str, PageFailure | None] = {}
+
         async def visit(address: str, run: RunCheck) -> PageFailure | None:
             container, port, health_path = routes[address]
-            return await self.visit(address, container, port, health_path, run)
+            answer = await self.visit(address, container, port, health_path, run)
+            answers[address] = answer
+            return answer
 
-        return asyncio.run(self.host.check_addresses(PROXY_NAME, routes, visit, deadline))
+        try:
+            return asyncio.run(self.host.check_addresses(PROXY_NAME, routes, visit, deadline))
+        except InventoryDeadline:
+            return {
+                address: answers.get(
+                    address, PageFailure(PageState.NOT_CHECKED, "The inventory deadline left no time to check this address.")
+                )
+                for address in routes
+            }
 
     @staticmethod
     def candidate_reader(web_address: str, container: str, port: int, run: RunCheck) -> Callable[[str], Awaitable[str | None]]:

@@ -16,8 +16,8 @@ from pydantic import BaseModel, ValidationError
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
 from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
-from launchplane.instance import InstanceState, OnHost, Reading
-from launchplane.judge import Condition, Standing
+from launchplane.instance import InstanceState, OnHost, Reading, Unread
+from launchplane.judge import Condition, Standing, serving_data_set
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
 from launchplane.running import RunningAnswer, running_answer
@@ -48,6 +48,13 @@ class Snapshot:
     lanes: dict[tuple[str, str], int | None]
     serving_builds: dict[tuple[str, str], str]
     data_sets: dict[tuple[str, str | None, str], int | None]
+    testing: dict[int, TestingObservation]
+
+
+class TestingObservation(BaseModel):
+    data_sets: dict[str, str | Unread]
+    owners: dict[str, int]
+    proxy_runs: bool
 
 
 class InventoryAnswer(BaseModel):
@@ -56,9 +63,12 @@ class InventoryAnswer(BaseModel):
     lanes: list[tuple[tuple[str, str], int | None]]
     builds: list[tuple[tuple[str, str], str]]
     data_sets: list[tuple[tuple[str, str | None, str], int | None]]
+    testing: dict[int, TestingObservation]
 
     def snapshot(self) -> Snapshot:
-        return Snapshot(self.body.encode(), dict(self.owners), dict(self.lanes), dict(self.builds), dict(self.data_sets))
+        return Snapshot(
+            self.body.encode(), dict(self.owners), dict(self.lanes), dict(self.builds), dict(self.data_sets), self.testing
+        )
 
     @classmethod
     def from_snapshot(cls, snapshot: Snapshot) -> InventoryAnswer:
@@ -68,6 +78,7 @@ class InventoryAnswer(BaseModel):
             lanes=list(snapshot.lanes.items()),
             builds=list(snapshot.serving_builds.items()),
             data_sets=list(snapshot.data_sets.items()),
+            testing=snapshot.testing,
         )
 
 
@@ -228,7 +239,7 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
             .model_dump_json()
             .encode()
         )
-        return Snapshot(empty, {}, {}, {}, {})
+        return Snapshot(empty, {}, {}, {}, {}, {})
     for row in rows:
         try:
             answers.append(read_from_host(env, products, host_connection(row)))
@@ -256,6 +267,7 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
         lanes,
         {key: value for answer in answers for key, value in answer.serving_builds.items()},
         data_sets,
+        {key: value for answer in answers for key, value in answer.testing.items()},
     )
 
 
@@ -364,10 +376,32 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
         except (ContainerHostError, ProxyError, Stopped) as error:
             message = cleaned(str(error), host.secrets_seen()) if products is None else "Could not read your products from the host."
             raise InventoryUnavailable(message) from error
+        builds = serving_builds(status, host.secrets_seen())
+        registrations = lane_owners(status.reading, owners)
+        testing_data_sets: dict[str, str | Unread] = {}
+        testing_owners: dict[str, int] = {}
+        for judged in status.lanes:
+            testing = judged.lane
+            if testing.lane != "testing":
+                continue
+            if (data_set := serving_data_set(testing)) is not None:
+                testing_data_sets[testing.product] = data_set
+            owner = registrations.get((testing.product, testing.lane))
+            if owner is not None:
+                testing_owners[testing.product] = owner
         return Snapshot(
             cleaned_body(body, "application/json", host.secrets_seen()),
             owners,
-            lane_owners(status.reading, owners),
-            serving_builds(status, host.secrets_seen()),
+            registrations,
+            builds,
             {(d.product, d.lane, d.data_set): part_owner(owners, d) for d in status.reading.parts.data_sets},
+            {
+                target.id: TestingObservation(
+                    data_sets=testing_data_sets,
+                    owners=testing_owners,
+                    proxy_runs=status.reading.proxy.runs,
+                )
+            }
+            if target.id is not None
+            else {},
         )

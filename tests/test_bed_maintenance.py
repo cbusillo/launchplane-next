@@ -113,13 +113,7 @@ def verdict_of(product: str, lane: str) -> dict[str, Any]:
 
 def restart_docker_on_scratch() -> None:
     on_scratch("systemctl restart docker")
-
-    def inventory_available() -> bool:
-        with suppress(OSError):
-            return ask("/running", timeout=10)[0] == 200
-        return False
-
-    wait_for(inventory_available, seconds=60)
+    read_running()
 
 
 @pytest.fixture(scope="module", autouse=True)

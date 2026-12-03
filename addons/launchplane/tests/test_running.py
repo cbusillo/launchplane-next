@@ -45,10 +45,10 @@ class TestRunning(TransactionCase):
             model = self.env[model_name].with_user(admin)
             with self.subTest(action=action), patch.object(inventory, "read_snapshot") as read:
                 snapshot: dict[str, list[dict[str, str]]] = {"lanes": [], "instances": [], "data_sets": [], "web_addresses": []}
-                read.return_value = inventory.Snapshot(json.dumps(snapshot).encode(), {}, {}, {}, {})
+                read.return_value = inventory.Snapshot(json.dumps(snapshot).encode(), {}, {}, {}, {}, {})
                 self.assertEqual(model.search_count([]), 0)
                 snapshot[collection] = [{"product": "fixture", "lane": "testing", field: "from-host"}]
-                read.return_value = inventory.Snapshot(json.dumps(snapshot).encode(), {}, {}, {}, {})
+                read.return_value = inventory.Snapshot(json.dumps(snapshot).encode(), {}, {}, {}, {}, {})
                 self.assertEqual(model.search([])[field], "from-host")
                 for operation in ("create", "write", "unlink"):
                     self.assertFalse(model.has_access(operation), operation)
@@ -74,7 +74,7 @@ class TestRunning(TransactionCase):
                     owners[product["name"], "testing"] = product.ids[0]
             marks = [{"product": name, "lane": lane} for name, lane in owners]
             body = json.dumps({"lanes": marks, "instances": [], "web_addresses": [], "data_sets": []}).encode()
-            return inventory.Snapshot(body, {}, owners, {}, {})
+            return inventory.Snapshot(body, {}, owners, {}, {}, {})
 
         with patch.object(inventory, "read_snapshot", side_effect=live_rows):
             lanes = self.env["launchplane.lane"].search([])

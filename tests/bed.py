@@ -286,19 +286,51 @@ class UnexpectedAnswer(Exception):
 
 
 def read_running() -> dict[str, Any]:
-    status, body = ask("/running")
-    if status == 503 and "The inventory deadline expired" in body.get("error", ""):
-        status, body = ask("/running")
-    if status == 503 and body.get("error") == "Launchplane cannot check which products you can see.":
+    deadline = time.monotonic() + 60
+    problem = "The read deadline expired."
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            status, body = ask("/running", timeout=min(25, remaining))
+        except (TimeoutError, urllib.error.URLError) as error:
+            problem = str(error)
+        else:
+            if status == 200:
+                return body
+            assert status == 503, body
+            problem = str(body)
+        time.sleep(0.1)
+    raise AssertionError(f"Could not read the bed inventory: {problem}")
 
-        def control_readable() -> bool:
-            nonlocal status, body
-            status, body = ask("/running")
-            return status != 503 or body.get("error") != "Launchplane cannot check which products you can see."
 
-        wait_for(control_readable, seconds=15)
-    assert status == 200, body
-    return body
+def read_product_running(product: str) -> dict[str, Any]:
+    return json.loads(
+        odoo_shell(
+            f"""
+import os
+from odoo.addons.launchplane.inventory import read_hosts
+
+os.environ["LAUNCHPLANE_HOST_OPERATIONS"] = "1"
+product = env["launchplane.product"].search([("name", "=", {product!r})]).ensure_one()
+print(read_hosts(env, {{product.id}}).body.decode())
+""",
+            executor=True,
+        )
+    )
+
+
+def cancel_fixture_request(request: int) -> None:
+    status, row = ask(f"/requests/{request}")
+    assert status == 200, row
+    if row["stands"] not in {"done", "failed", "cancelled", "replaced"}:
+        status, cancellation = ask(f"/requests/{request}/cancel", {})
+        assert status in (200, 202, 409), cancellation
+        request_ended(request, seconds=90)
+
+
+def settle_fixture_lane(product: str, lane: str) -> None:
+    for pending in unfinished_requests():
+        if (pending["product"], pending["lane"]) == (product, lane):
+            cancel_fixture_request(pending["id"])
 
 
 @cache

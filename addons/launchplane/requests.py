@@ -1,13 +1,13 @@
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, Self, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link, files_on_unread_messages
 from odoo.exceptions import AccessError, UserError
 
-from launchplane.instance import new_generation
+from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
 
@@ -45,7 +45,45 @@ class LaneRegistration(models.Model):
     name = fields.Char(required=True)
     purpose = fields.Char(compute="_compute_purpose")
     change_number = fields.Char(compute="_compute_purpose")
+    hold_by_id = fields.Many2one("res.users", readonly=True, ondelete="set null")
+    hold_since = fields.Datetime(readonly=True)
+    settings = fields.Json(readonly=True)
     _unique_lane = models.Constraint("unique(product_id, name)", "This lane already belongs to the product.")
+
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        self._require_internal_write()
+        # noinspection PyTypeChecker
+        return super().create(vals_list)
+
+    def write(self, vals: dict[str, Any]) -> Literal[True]:
+        self._require_internal_write()
+        return super().write(vals)
+
+    def _require_internal_write(self) -> None:
+        if not self.env.su:
+            # noinspection PyProtectedMember
+            raise AccessError(self.env._("Change a testing hold through the testing lane's hold operation."))  # pyright: ignore[reportUnknownMemberType]
+
+    def _set_testing_hold(self, product: int, keep: bool) -> datetime | None:
+        lane = self.search([("product_id", "=", product), ("name", "=", "testing")], limit=1)
+        if not lane:
+            if not keep:
+                return None
+            host = self.env["launchplane.product"].sudo().browse(product)["host_id"]
+            lane = super().create([{"product_id": product, "name": "testing", "host_id": host.id or False}])
+        # noinspection PyUnresolvedReferences
+        return lane._write_testing_hold(keep)
+
+    def _write_testing_hold(self, keep: bool) -> datetime | None:
+        self.ensure_one()
+        since = self.hold_since
+        if keep and not since:
+            since = datetime.now(UTC).replace(tzinfo=None)
+            super().write({"hold_since": since, "hold_by_id": self.env.uid})
+        elif not keep and since:
+            super().write({"hold_since": False, "hold_by_id": False})
+        return since.replace(tzinfo=UTC) if keep and isinstance(since, datetime) else None
 
     @api.depends("name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_purpose(self) -> None:
@@ -67,6 +105,17 @@ class MoveRequest(models.Model):
     lane = fields.Char(string="Lane name", required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
+    override_reason = fields.Char(readonly=True)
+    applied_settings = fields.Json(readonly=True)
+    displaced_data_set = fields.Char(readonly=True)
+    accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
+    accepted_build = fields.Char(readonly=True)
+    invited_at = fields.Datetime(readonly=True)
+    accepted_testing_data_set = fields.Char(readonly=True)
+    accepted_description = fields.Json(readonly=True)
+    release_original = fields.Char(readonly=True)
+    release_write_position = fields.Char(readonly=True)
+    release_rollback_verified = fields.Boolean(readonly=True)
     run = fields.Char(string="Publishing run")
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
@@ -78,6 +127,7 @@ class MoveRequest(models.Model):
     retry_at = fields.Datetime(readonly=True, index=True)
     needs_operator = fields.Boolean(readonly=True)
     waiting_since = fields.Datetime(readonly=True)
+    waiting_for = fields.Char(readonly=True)
     wait_reason = fields.Text(compute="_compute_wait")
     wait_since = fields.Datetime(compute="_compute_wait")
     blocked_by_id = fields.Many2one("launchplane.request", compute="_compute_wait")
@@ -101,9 +151,10 @@ class MoveRequest(models.Model):
     attempt_ids = fields.One2many("launchplane.attempt", "request_id")
 
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
-    _place = models.UniqueIndex("(product, lane, stands) WHERE stands IN ('waiting', 'working')")
+    _place = models.UniqueIndex("(product, lane, stands) WHERE stands = 'working' OR (stands = 'waiting' AND work <> 'refreshing')")
+    _refresh_place = models.UniqueIndex("(product, lane) WHERE stands = 'waiting' AND work = 'refreshing'")
 
-    @api.depends("stands", "create_date", "waiting_since", "retry_at", "needs_operator", "error", "product", "lane")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends("stands", "create_date", "waiting_since", "retry_at", "needs_operator", "error", "product", "lane", "waiting_for")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_wait(self) -> None:
         waiting = self.filtered(lambda row: row.stands == "waiting")
         active = (
@@ -145,17 +196,15 @@ class MoveRequest(models.Model):
                     else:
                         reason = "The lane worker is stopped. Check its log and restart the worker."
                     actor = "Control administrator"
-                elif row.stands == "waiting":
+                elif row.stands == "waiting" and not row.waiting_for:
                     previous = blocking.get((row.product, row.lane))
                     reason = (
                         f"Waiting for request {previous.id} to finish on this lane."
                         if previous
                         else "Waiting for the lane worker to pick up this request. An earlier move may still hold this address."
                     )
-                elif row.retry_at:
-                    reason = row.error
-                    if row.needs_operator:
-                        actor = "Control administrator"
+                else:
+                    reason, actor = row._retry_reason()
                 if reason:
                     since = row.waiting_since or row["create_date"] or now
                     ahead = previous["attempt_ids"][-1:]["create_date"] if previous and previous["attempt_ids"] else None
@@ -166,6 +215,10 @@ class MoveRequest(models.Model):
             row.next_actor = actor if reason else False
             row.expected_by = deadline or False
             row.overdue = deadline is not None and now > deadline
+
+    def _retry_reason(self) -> tuple[str, str]:
+        reason = (self.error or "") if self.retry_at or self.waiting_for else ""
+        return reason, self.waiting_for or ("Control administrator" if self.needs_operator else "Lane worker")
 
     def _notify_get_recipients(self, message: models.Model, **kwargs: object) -> list[dict[str, Any]]:
         # noinspection PyProtectedMember,PyUnnecessaryCast,PyUnresolvedReferences
@@ -207,6 +260,18 @@ class MoveRequest(models.Model):
     def action_issues(self) -> dict[str, str]:
         self._report_product()
         return {"type": "ir.actions.act_url", "url": f"/my/tickets?search_in=request&search={self.id}", "target": "self"}
+
+
+def applied_to_lane(request: MoveRequest) -> dict[str, object]:
+    applied = request
+    if request.work != Work.REFRESH:
+        applied = request.search(
+            [("lane_id", "=", request["lane_id"].id), ("work", "=", Work.REFRESH), ("release_verdict", "=", Verdict.COMMITTED)],
+            order="id desc",
+            limit=1,
+        )
+    settings: dict[str, object] = applied["applied_settings"] or {}
+    return settings
 
 
 class RequestKey(models.Model):
@@ -272,6 +337,7 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
             "work",
             "build",
             "delete_data_set",
+            "override_reason",
             "run",
             "generation",
             "stands",

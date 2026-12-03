@@ -29,6 +29,7 @@ from launchplane.instance import (
     WrittenRoute,
     web_address_of,
 )
+from launchplane.job_egress import egress_name
 from launchplane.product import Product, ProductError
 
 BACKGROUND_SERVICE_STEADY_SECONDS = 3.0
@@ -36,10 +37,15 @@ BACKGROUND_SERVICE_STEADY_SECONDS = 3.0
 
 class Work(StrEnum):
     MOVE = "moving"
+    REFRESH = "refreshing"
     RETIRE = "retiring"
     BEGIN_MAINTENANCE = "beginning maintenance"
     END_MAINTENANCE = "ending maintenance"
     COPY = "copying"
+
+    @property
+    def switches_route(self) -> bool:
+        return self in (Work.MOVE, Work.REFRESH)
 
 
 class Kind(StrEnum):
@@ -52,6 +58,7 @@ class Kind(StrEnum):
     ROUTE_UNREAD = "the routes file is not one Launchplane writes"
     ROUTES_CONFLICT = "the proxy has more than one route for the web address"
     PUBLIC_PAGE = "public page verification"
+    PAGE_NOT_CHECKED = "public page not checked yet"
     NOT_ANSWERING = "the web address does not answer"
     BACK_SOON_STOPPED = "the back soon page is not running"
     NO_BUILD = "no build label"
@@ -278,6 +285,9 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
     # An update is on its data set's network alone: nobody is sent to it.
     of_the_lane: set[str] = set() if instance.is_update else {LANE_NETWORK}
     networks = of_the_lane | of.network_names(instance.data_set)
+    sign_in = egress_name(instance.container)
+    if serves and of.lane.lane == "testing" and of.product and of.product.run.sign_in_endpoints and sign_in in instance.networks:
+        networks.add(sign_in)
     return [
         *([Found(Weight.WRONG, subject, Kind.NO_BUILD, f"{part} does not say which build it is")] if instance.build is None else []),
         *stamp_findings(subject, instance.generation),
@@ -365,12 +375,20 @@ def data_set_findings(found: DataSet, of: Judged) -> list[Found]:
 
 def connection_findings(running: RunningBackgroundService, beside: RunningInstance, of: Judged) -> list[Found]:
     part, subject = f"The background service {running.container}", running.container
-    expected = of.network_names(beside.data_set) if of.lane.data_set(beside.data_set) is not None else {LANE_NETWORK}
+    data = of.lane.data_set(beside.data_set)
+    expected = of.network_names(beside.data_set) if data is not None else {LANE_NETWORK}
+    mounts: tuple[Mount, ...] = ()
+    run = of.product.run if of.product else None
+    if run is not None and run.testing_jobs and data is not None:
+        if run.testing_endpoints:
+            expected.add(egress_name(running.container))
+        if run.files is not None and len(data.files) == 1:
+            mounts = (Mount(source=data.files[0], path=run.files),)
     labelled = f"{part} says it runs against the data set {running.data_set}, not {beside.data_set}"
     return [
         *([] if running.data_set == beside.data_set else [Found(Weight.FAULT, subject, Kind.MISPLACED, labelled)]),
         *attachment_findings(part, subject, running.networks, expected, of.lane),
-        *mount_findings(part, subject, running.mounts, ()),
+        *mount_findings(part, subject, running.mounts, mounts),
     ]
 
 
@@ -481,6 +499,8 @@ def login_findings(lane: LaneReading) -> list[Found]:
 
 
 def is_loaded_as_written(route: LaneRoute) -> bool:
+    if not route.proxy_runs or isinstance(route.file, Unread):
+        return False
     if isinstance(route.loaded, LoadedRoute) and isinstance(route.file, WrittenRoute):
         return (route.loaded.container, route.loaded.port) == (route.file.container, route.file.port)
     return (route.loaded.container if isinstance(route.loaded, LoadedRoute) else route.loaded) == route.written
@@ -489,6 +509,8 @@ def is_loaded_as_written(route: LaneRoute) -> bool:
 def page_finding(web_address: str, container: str, failure: PageFailure) -> Found:
     if failure.state is PageState.DOWN:
         return Found(Weight.WRONG, container, Kind.NOT_ANSWERING, f"{web_address} does not answer with success: {failure.why}")
+    if failure.state is PageState.NOT_CHECKED:
+        return Found(Weight.UNREAD, web_address, Kind.PAGE_NOT_CHECKED, PageState.NOT_CHECKED.value)
     return Found(Weight.UNREAD if failure.unconfirmed else Weight.WRONG, web_address, Kind.PUBLIC_PAGE, failure.why)
 
 
@@ -550,6 +572,23 @@ def serving_instance(lane: LaneReading) -> RunningInstance | None:
     if lane.active is not None or not lane.route.in_maintenance or len(web) != 1:
         return lane.active
     return web[0]
+
+
+def serving_data_set(lane: LaneReading) -> str | Unread | None:
+    route = lane.route
+    asked = f"The data set serving {lane.web_address}"
+    if not route.proxy_runs:
+        return Unread(asked=asked, why="the scratch proxy is stopped")
+    if isinstance(route.file, Unread):
+        return route.file
+    if route.file is None and route.loaded is None:
+        return None
+    instance = lane.active
+    if route.in_maintenance and route.sends_visitors_to == BACK_SOON:
+        instance = serving_instance(lane)
+    if instance is None or instance.is_update or instance.data_set is None:
+        return Unread(asked=asked, why="the loaded route does not identify a data set")
+    return instance.data_set
 
 
 def everything_found(lane: LaneReading, product: Product | ProductError, work: Work | None) -> list[Found]:
@@ -620,6 +659,7 @@ def judge(lane: LaneReading, product: Product | ProductError, work: Work | None)
     findings = tuple(
         Finding(subject=each.subject, kind=each.kind, sentence=each.sentence, shown=shown_for(each.weight, work))
         for each in everything_found(lane, product, work)
+        if each.kind is not Kind.PAGE_NOT_CHECKED or work is None
     )
     if isinstance(product, ProductError):
         unremarked = Standing.UNREAD

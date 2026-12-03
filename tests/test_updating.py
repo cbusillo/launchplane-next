@@ -4,7 +4,7 @@ import pytest
 from docker.errors import APIError
 
 from launchplane import steps, updating
-from launchplane.act import Cancelled, Lanes, Stopped, Waiting
+from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
@@ -12,6 +12,7 @@ from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, Verdict
 from launchplane.judge import Condition
 from launchplane.plan import Move, lane_data_set
+from launchplane.product import Database, Product
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import Witness
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
@@ -41,6 +42,88 @@ def serving() -> tuple[Lanes, PretendProxy, str]:
     lanes.move(BUILD_A, EARLIER, 1)
     proxy.host.actions.clear()
     return lanes, proxy, proxy.written[WEB_ADDRESS]
+
+
+@pytest.mark.parametrize("same_build", [True, False])
+@pytest.mark.parametrize("send_stalls", [True, False])
+def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
+    same_build: bool,
+    send_stalls: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy = PretendProxy(PretendHost())
+    original = Product(database=Database(image="postgres:18"))
+    target = BUILD_A.model_copy(update={"lane": "production", "build": "website:one", "published": False})
+    lanes = lanes_on(proxy, original)
+    initial = lanes.move(target, EARLIER, 1)
+    assert initial.container_receiving_visitors
+    old = initial.container_receiving_visitors
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": original.settings_revision})
+    chosen = original.model_copy(update={"database": Database(image="postgres:18", address="next-db")}) if same_build else original
+    requested = target.model_copy(
+        update={
+            "build": target.build if same_build else "website:two",
+            "settings_revision": chosen.settings_revision,
+        }
+    )
+    clone = proxy.host.clone_data_set
+    made: list[CloneDataSet] = []
+    verified: list[steps.VerifyReleaseBackup] = []
+
+    def capture(copy: CloneDataSet) -> None:
+        made.append(copy)
+        clone(copy)
+
+    def verify(action: steps.VerifyReleaseBackup) -> None:
+        assert made[-1].backup == action.facts
+        assert proxy.loaded_to(initial.web_address) == BACK_SOON
+        verified.append(action)
+        if send_stalls:
+            raise Stopped("The release backup send is pending.")
+
+    monkeypatch.setattr(proxy.host, "clone_data_set", capture)
+
+    def description(_name: str) -> Product:
+        return chosen
+
+    lanes.read_product = description
+    writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
+    result = lanes.move_with_backup(requested, GENERATION, 1, first(), backup=(11, verify), writes=writes)
+    assert verified, result
+    assert verified[0].facts.build == target.build
+    assert verified[0].facts.data_set == initial.data_set
+    assert verified[0].facts.release_build == requested.build
+    assert verified[0].facts.release_settings == chosen.settings_revision
+    if send_stalls:
+        assert result.outcome == Outcome.NOT_UPDATED and result.container_receiving_visitors == old
+    else:
+        assert [check.switching for check in verified] == [False, True]
+        assert result.outcome == Outcome.SWITCHED and result.data_set != initial.data_set
+
+
+def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_check_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lanes, proxy, old = serving()
+    inspect = proxy.host.inspect_data
+    run_once = proxy.host.run_once
+    assert TK_UPDATING.odoo is not None
+    expected_check = TK_UPDATING.odoo.testing_check({})
+
+    def restored(pair: DataSet) -> DataSet:
+        return inspect(pair).model_copy(update={"testing_copy": True})
+
+    def check(update: Update, by: Witness) -> CommandResult:
+        if update.command == expected_check:
+            return CommandResult(exit_code=1, output="A live credential was found.")
+        return run_once(update, by)
+
+    monkeypatch.setattr(proxy.host, "inspect_data", restored)
+    monkeypatch.setattr(proxy.host, "run_once", check)
+    result = lanes.move(BUILD_B, GENERATION, 1, first())
+    assert result.outcome == Outcome.NOT_UPDATED
+    assert result.error and "A live credential was found." in result.error
+    assert proxy.loaded_to(WEB_ADDRESS) == old
 
 
 def test_an_unavailable_clone_interpreter_refuses_the_release_while_the_original_still_serves(
@@ -439,9 +522,9 @@ def test_a_third_release_deletes_the_oldest_clone_and_keeps_its_serving_descenda
     gone: list[DataSet] = []
     delete = proxy.host.delete_data_set
 
-    def note_and_delete(found: DataSet) -> None:
+    def note_and_delete(found: DataSet, *, automatic: bool = False) -> None:
         gone.append(found)
-        delete(found)
+        delete(found, automatic=automatic)
 
     monkeypatch.setattr(proxy.host, "delete_data_set", note_and_delete)
     lanes.move(BUILD_B, GENERATION, 1, first())
@@ -462,7 +545,8 @@ def test_an_old_copy_left_half_deleted_with_no_database_server_never_keeps_the_n
     proxy.host.updates_that_fail = set()
     half = copy_on(proxy).data_set
 
-    def remove_the_server_and_refuse_the_network(_host: PretendHost, found: DataSet) -> None:
+    def remove_the_server_and_refuse_the_network(_host: PretendHost, found: DataSet, *, automatic: bool = False) -> None:
+        assert automatic
         proxy.host.data_sets[found.data_set] = proxy.host.data_sets[found.data_set].model_copy(update={"databases": ()})
         raise ContainerHostRefused(f"Deleting the data set {found.data_set} on test was refused: network has active endpoints")
 

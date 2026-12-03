@@ -45,13 +45,9 @@ def test_url(value: str) -> str:
     return urlunsplit((url.scheme, authority, "", "", ""))
 
 
-def registry_auth(control: list[str], registry: str) -> str:
+def registry_auth(registry: str) -> str:
     local = ROOT / "deploy/odoo/private/registry.env"
-    source = (
-        local.read_text()
-        if local.is_file()
-        else on_bed(control, f"test ! -f {DEPLOY}/private/registry.env || cat {DEPLOY}/private/registry.env")
-    )
+    source = local.read_text() if local.is_file() else ""
     values = dict(item.split("=", 1) for item in shlex.split(source, comments=True) if "=" in item)
     if (
         values.get("LAUNCHPLANE_REGISTRY") != registry
@@ -89,7 +85,46 @@ for image in {shlex.join(missing)}; do
         --tlskey "executor-tls/{shlex.quote(paired)}/$generation/key.pem" pull --quiet "$image"
 done
 """
-    on_bed(control, command, given=registry_auth(control, registry))
+    on_bed(control, command, given=registry_auth(registry))
+
+
+def prepare_storage(scratch: list[str]) -> None:
+    image = shlex.quote(HELPER_IMAGE)
+    on_bed(
+        scratch, f"docker image inspect {image} >/dev/null 2>&1 || sh -s", given=(ROOT / "deploy/build-storage-helper").read_text()
+    )
+
+
+def replica_settings(control: list[str], scratch: list[str], worker: str, env: dict[str, str]) -> dict[str, str]:
+    def deployed(name: str) -> str:
+        return on_bed(control, shlex.join(["docker", "exec", worker, "printenv", name]))
+
+    source = deployed("LAUNCHPLANE_BACKUP_SOURCE")
+    if not source:
+        return {}
+    address = urlsplit(source).hostname
+    root = deployed("LAUNCHPLANE_BACKUP_SOURCE_DATASET")
+    if address is None or not root:
+        raise ValueError("Set the paired scratch address and delegated filesystem for the backup bed tests.")
+    suffix = address.partition(".")[0].removeprefix("lp-").removesuffix("-host")
+    peer_control = shlex.split(
+        env.get("LAUNCHPLANE_REPLICA_CONTROL_SHELL") or str(Path(control[0]).with_name(f"lp-control-{suffix}"))
+    )
+    peer_scratch = shlex.split(
+        env.get("LAUNCHPLANE_REPLICA_SCRATCH_SHELL") or str(Path(scratch[0]).with_name(f"lp-scratch-{suffix}"))
+    )
+    with (ROOT / "deploy/odoo/Dockerfile").open() as dockerfile:
+        image = next(line.split()[1] for line in dockerfile if line.startswith("FROM "))
+    prepare_storage(peer_scratch)
+    for shell in (scratch, peer_scratch):
+        on_bed(shell, f"docker image inspect {shlex.quote(image)} >/dev/null 2>&1 || docker pull --quiet {shlex.quote(image)}")
+    return {
+        "LAUNCHPLANE_REPLICA_ADDRESS": address,
+        "LAUNCHPLANE_REPLICA_STORAGE_DATASET": root,
+        "LAUNCHPLANE_REPLICA_CONTROL_SHELL": shlex.join(peer_control),
+        "LAUNCHPLANE_REPLICA_SCRATCH_SHELL": shlex.join(peer_scratch),
+        "LAUNCHPLANE_BACKUP_ODOO_IMAGE": image,
+    }
 
 
 def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str) -> str:
@@ -129,10 +164,7 @@ def deployed_settings(
     storage = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_STORAGE_DATASET"]))
     if not storage:
         raise RuntimeError("Set LAUNCHPLANE_STORAGE_DATASET to the scratch bed's delegated filesystem before running the suite.")
-    image = shlex.quote(HELPER_IMAGE)
-    on_bed(
-        scratch, f"docker image inspect {image} >/dev/null 2>&1 || sh -s", given=(ROOT / "deploy/build-storage-helper").read_text()
-    )
+    prepare_storage(scratch)
     if not public_fixtures:
         prepare_odoo_images(control, scratch, paired)
     url = test_url(env["LAUNCHPLANE_URL"])
@@ -141,6 +173,7 @@ def deployed_settings(
         {key: env[key] for key in FIXTURE_SETTINGS if key in env}
         | names
         | PROBES
+        | replica_settings(control, scratch, worker, env)
         | {
             "LAUNCHPLANE_URL": url,
             "LAUNCHPLANE_ODOO_URL": url,

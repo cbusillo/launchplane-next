@@ -4,7 +4,7 @@ from pydantic import BaseModel
 
 from launchplane.act import Status
 from launchplane.instance import DataSet, HostNetwork, Reading, RunningBackgroundService, RunningInstance
-from launchplane.judge import Condition, Finding, Judgement, Shown, Standing, WebAddressJudged, Work
+from launchplane.judge import Condition, Finding, Judgement, Kind, Shown, Standing, WebAddressJudged, Work
 from launchplane.record import Kept
 from launchplane.record import Request as KeptRequest
 
@@ -53,7 +53,11 @@ def lane_answer(judged: Judgement) -> LaneAnswer:
         in_maintenance=judged.lane.in_maintenance,
         in_maintenance_since=judged.lane.maintenance_since,
         findings=list(judged.findings),
-        problems=judged.shown_as(Shown.CONFLICTING, Shown.WRONG, Shown.UNREAD),
+        problems=[
+            finding.sentence
+            for finding in judged.findings
+            if finding.shown in (Shown.CONFLICTING, Shown.WRONG, Shown.UNREAD) and finding.kind is not Kind.PAGE_NOT_CHECKED
+        ],
         release_under_way=judged.shown_as(Shown.UNDER_WAY),
         left_unfinished=judged.shown_as(Shown.LEFT_UNFINISHED),
         parts=dict(judged.parts),

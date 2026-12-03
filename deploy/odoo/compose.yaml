@@ -14,6 +14,9 @@ x-odoo: &odoo
     LAUNCHPLANE_CONTAINER_HOST: ${LAUNCHPLANE_CONTAINER_HOST:-}
     LAUNCHPLANE_DEFAULT_HOST: ${LAUNCHPLANE_DEFAULT_HOST:-paired-scratch}
     LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS: /run/launchplane/tls
+    LAUNCHPLANE_BACKUP_SOURCE: ${LAUNCHPLANE_BACKUP_SOURCE:-}
+    LAUNCHPLANE_BACKUP_SOURCE_DATASET: ${LAUNCHPLANE_BACKUP_SOURCE_DATASET:-}
+    LAUNCHPLANE_BACKUP_SOURCE_CREDENTIALS: /run/launchplane/executor-tls/production
   volumes:
     - &tls ./tls:/run/launchplane/tls:ro
     - &config ./odoo.conf:/etc/odoo.conf:ro

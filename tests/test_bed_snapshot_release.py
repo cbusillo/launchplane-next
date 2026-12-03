@@ -3,6 +3,7 @@ import re
 import shlex
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -60,12 +61,12 @@ def visit(session: requests.Session) -> int:
     return session.get(f"http://{host}:{port}/web/login", headers={"Host": ADDRESS}, timeout=15, allow_redirects=False).status_code
 
 
-def drive_visitors() -> float:
+def drive_visitors(visit_once: Callable[[requests.Session], int] = visit) -> float:
     with requests.Session() as session:
         deadline = time.monotonic() + 240
         first_down = None
         while time.monotonic() < deadline:
-            status = visit(session)
+            status = visit_once(session)
             now = time.monotonic()
             if status == 503 and first_down is None:
                 first_down = now

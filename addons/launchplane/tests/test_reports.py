@@ -77,6 +77,26 @@ class TestReports(HttpCase):
         self.assertFalse(ticket.with_user(client).has_access("read"))
         self.assertEqual(teams.with_user(client).search([]), product["team_id"])
 
+    def test_a_client_cannot_read_another_products_backup_metadata_over_rpc(self) -> None:
+        when = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+        backups = self.env["launchplane.backup"].create(
+            [
+                {
+                    "product_id": product.id,
+                    "snapshot": f"replica/{product['name']}@snapshot",
+                    "guid": str(product.id),
+                    "facts": {"product": product["name"]},
+                    "captured_at": when,
+                    "received_at": when,
+                }
+                for _, product in self.accounts
+            ]
+        )
+        self._sign_in(self.accounts[0][0])
+        self.assertEqual(self._rpc("launchplane.backup", "search", [[]])["result"], backups[:1].ids)
+        refused = self._rpc("launchplane.backup", "read", [backups[1:].ids, ["snapshot", "facts"]])
+        self.assertIn("error", refused)
+
     def test_request_links_file_and_find_only_tickets_for_that_request(self) -> None:
         client, product = self.accounts[0]
         self._sign_in(client)

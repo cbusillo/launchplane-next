@@ -5,23 +5,27 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial, wraps
 from importlib import import_module
+from socket import socket
 from typing import Any
 
 from githubkit import GitHub
 
-from launchplane import git_host, worker
+from launchplane import git_host, replication, worker
+from launchplane.backup import Snapshot
 from launchplane.docker_answers import ContainerHostError
 from launchplane.host_logins import HostLogins
 from launchplane.instance import BACK_SOON
 from launchplane.record import Asked
+from launchplane.replication import Frames
 from launchplane.steps import Action, EditRoute
 
-from .holds import HOLDS, Holds, consume, pause
+from .holds import HOLDS, Holds, consume, pause, replace
 
 lifecycle = Holds(HOLDS / "lifecycle")
 admitting = ContextVar("admitting", default="")
 working = ContextVar("working", default="")
 delayed = ContextVar("delayed", default=False)
+backup_product = ContextVar("backup_product", default="")
 
 
 def track_lane(admit: Callable[..., Any], scope: ContextVar[str]) -> Callable[..., Any]:
@@ -158,6 +162,28 @@ def use_recorded_publisher(reader: Callable[..., Any]) -> Callable[..., Any]:
     return open_reader
 
 
+def hold_backup_send(send: Callable[..., Snapshot]) -> Callable[..., Snapshot]:
+    @wraps(send)
+    def held(connection: object, host: object, captured: Snapshot, *args: object, **kwargs: object) -> Snapshot:
+        with backup_product.set(captured.facts.product):
+            return send(connection, host, captured, *args, **kwargs)
+
+    return held
+
+
+def hold_backup_stream(
+    copy: Callable[[Frames, socket], tuple[int, str]],
+) -> Callable[[Frames, socket], tuple[int, str]]:
+    @wraps(copy)
+    def held(source: Frames, target: socket) -> tuple[int, str]:
+        product = backup_product.get()
+        if product:
+            lifecycle.pause(f"backup-send-{product}", product)
+        return copy(source, target)
+
+    return held
+
+
 def install() -> None:
     running_worker = "lane_worker" in sys.argv and "--host-operations" not in sys.argv
     if running_worker and (HOLDS / "crash-worker").exists():
@@ -190,19 +216,23 @@ def install() -> None:
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")
     if running_worker:
+        backups = import_module("odoo.addons.launchplane.backup_work")
+        replace(backups, "send_backup", hold_backup_send(backups.send_backup))
+        replace(replication, "copy_stream", hold_backup_stream(replication.copy_stream))
         container = import_module("docker.models.containers").Container
         container.remove = lifecycle.around("container.remove", container.remove)
         logins = import_module("launchplane.host_logins").HostLogins
         for owner, prefix, methods in (
-            (store, "record", "turn take_up end about_to"),
-            (proxy, "proxy", "switch read_folder check_instance edit request_instance await_route"),
+            (store, "record", "turn take_up end about_to checked_replica"),
+            (lanes, "lanes", "end_maintenance"),
+            (proxy, "proxy", "switch read_folder check_instance edit request_instance await_route why_web_address_fails"),
             (logins, "logins", "make"),
             (
                 host,
                 "host",
                 "create start_instance start_background_service await_background_service retire_instance "
                 "stop_part stop_database "
-                "create_data_set_network create_data_set_volume create_database delete_data_set "
+                "create_data_set_network create_data_set_volume create_database delete_data_set restore_data_set scrub_odoo_files "
                 "remove_unheld_logins run_in run_once start_database retire_container read read_for_move read_once",
             ),
         ):
@@ -215,6 +245,8 @@ def watch_method(owner: type, name: str, point: str) -> None:
 
     @wraps(method)
     def held(instance: object, *args: object, **kwargs: object) -> object:
+        if point == "lanes.end_maintenance" and lifecycle.consume(f"unknown.{point}", repr(args)):
+            raise RuntimeError("The bed lost the production reopen in an unexpected way.")
         return lifecycle.around(point, partial(method, instance))(*args, **kwargs)
 
     setattr(owner, name, held)

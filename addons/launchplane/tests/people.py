@@ -11,16 +11,21 @@ def prepare(env: api.Environment, prefix: str) -> dict[str, Any]:
     now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
     users = env["res.users"].with_context({"no_reset_password": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
     people: dict[str, Any] = {}
-    for role, group in (
-        ("staff", "launchplane.group_staff"),
-        ("first", "launchplane.group_client"),
-        ("second", "launchplane.group_client"),
-        ("agent", "launchplane.group_agent"),
-        ("visitor", "base.group_user"),
+    for role, groups in (
+        ("staff", ("launchplane.group_staff",)),
+        ("staff_client", ("launchplane.group_staff", "launchplane.group_client")),
+        ("first", ("launchplane.group_client",)),
+        ("second", ("launchplane.group_client",)),
+        ("agent", ("launchplane.group_agent",)),
+        ("visitor", ("base.group_user",)),
     ):
         login = f"{prefix}-{role}"
         password = secrets.token_urlsafe() if role != "agent" else None
-        values: dict[str, Any] = {"name": login, "login": login, "group_ids": [fields.Command.set(env.ref(group).ids)]}
+        values: dict[str, Any] = {
+            "name": login,
+            "login": login,
+            "group_ids": [fields.Command.set([group_id for group in groups for group_id in env.ref(group).ids])],
+        }
         if password:
             values["password"] = password
         user = users.create(values)
@@ -57,7 +62,7 @@ def prepare(env: api.Environment, prefix: str) -> dict[str, Any]:
 
 
 def remove(env: api.Environment, prefix: str) -> None:
-    names = [f"{prefix}-{role}" for role in ("first", "second", "staff", "agent", "visitor")]
+    names = [f"{prefix}-{role}" for role in ("first", "second", "staff", "staff_client", "agent", "visitor")]
     keys = env["res.users.apikeys"].search(fields.Domain("name", "=", prefix))
     # noinspection PyProtectedMember,PyUnresolvedReferences
     keys._remove()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]

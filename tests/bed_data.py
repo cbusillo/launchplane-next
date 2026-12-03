@@ -11,7 +11,7 @@ from launchplane.product import Product
 from launchplane.telling import Witness
 name, lane = {product!r}, {lane!r}
 row = env["launchplane.product"].search([("name", "=", name)], limit=1)
-description = Product.model_validate(row.description)
+description = Product.model_validate(row.description or {{}})
 host = ContainerHost.from_environment()
 lanes = Lanes(host, TraefikProxy(host), lambda _: description)
 generation = new_generation()

@@ -5,7 +5,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBuild
+from launchplane.test_settings import TestEndpoint
 
 
 class Outcome(StrEnum):
@@ -150,6 +152,40 @@ class CloneDataSet:
     destination: str
     generation: str
     volumes: tuple[str, ...]
+    backup: BackupFacts | None = None
+
+
+@dataclass(frozen=True)
+class VerifyReleaseBackup:
+    facts: BackupFacts
+    switching: bool = False
+
+
+@dataclass(frozen=True)
+class VerifyRollback:
+    database: str
+
+
+@dataclass(frozen=True)
+class ConnectTestingSignIn:
+    container: str
+    endpoints: tuple[TestEndpoint, ...]
+
+
+@dataclass(frozen=True)
+class SavePreviewSource:
+    facts: BackupFacts
+    volumes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RestoreDataSet:
+    snapshot: Snapshot
+    product: str
+    lane: str
+    data_set: str
+    generation: str
+    scrub_odoo_files: bool = False
 
 
 @dataclass(frozen=True)
@@ -165,6 +201,7 @@ class CreateDatabase:
     network: str
     volume: str
     image: str
+    address: str | None = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +247,7 @@ class Update:
     use: DataSetUse
     command: tuple[str, ...]
     generation: str | None = None
+    setting_secrets: dict[str, str] = field(default_factory=dict[str, str])
 
 
 @dataclass(frozen=True)
@@ -240,6 +278,7 @@ class Switch:
     generation: str
     attempt: int
     port: int = DEFAULT_HTTP_PORT
+    write_database: str | None = None
 
 
 @dataclass(frozen=True)
@@ -292,6 +331,7 @@ class Retire:
 @dataclass(frozen=True)
 class DeleteDataSet:
     found: DataSet
+    automatic: bool = False
 
 
 @dataclass(frozen=True)
@@ -412,6 +452,10 @@ class ReadPageAgain(Wait):
     pass
 
 
+class OperatorWait(Wait):
+    pass
+
+
 # A cancel won at the gate and a part of its release could not be removed: the lane cannot be put back.
 # A live attempt can retry the observation without losing an acknowledged update.
 class Reread(Wait):
@@ -445,6 +489,11 @@ type Action = (
     | CreateDataSetNetwork
     | CreateDataSetVolume
     | CloneDataSet
+    | VerifyReleaseBackup
+    | VerifyRollback
+    | ConnectTestingSignIn
+    | SavePreviewSource
+    | RestoreDataSet
     | GiveUp
     | CreateDatabase
     | StartDatabase

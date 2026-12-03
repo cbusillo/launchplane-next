@@ -1,9 +1,12 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from launchplane.container_host import ContainerHost
+from launchplane.docker_answers import InventoryDeadline
 from launchplane.instance import (
     BACK_SOON,
     LANE_NETWORK,
@@ -11,13 +14,16 @@ from launchplane.instance import (
     InstanceState,
     LoadedRoute,
     Mount,
+    PageState,
     RouteStatus,
     RunningBackgroundService,
     RunningInstance,
+    Unread,
     WrittenRoute,
 )
-from launchplane.judge import Work
+from launchplane.judge import Condition, Shown, Work, judge, serving_data_set
 from launchplane.product import Product, ProductError
+from launchplane.proxy import TraefikProxy
 from launchplane.running import lane_answer
 from tests.pretend_host import (
     D1,
@@ -245,6 +251,35 @@ def test_the_three_lists_of_sentences_are_the_findings_by_how_each_is_shown() ->
     beside, unread = (finding.sentence for finding in at_rest.findings)
     assert (at_rest.problems, at_rest.left_unfinished, at_rest.release_under_way) == ([unread], [beside], [])
     assert (moving.problems, moving.left_unfinished, moving.release_under_way) == ([unread], [], [beside])
+
+
+def test_an_address_the_inventory_did_not_check_is_unread_and_does_not_mark_a_healthy_release() -> None:
+    lane = serving(NEW_ON_D1, data_sets=(D1,)).judged(None).lane
+    host = Mock(spec=ContainerHost)
+    host.check_addresses.side_effect = InventoryDeadline("The inventory deadline expired while checking web addresses.")
+    [failure] = TraefikProxy(host).check_web_addresses({lane.web_address: (NEW_ON_D1.container, 80, "/")}, 0).values()
+    assert failure is not None and failure.state is PageState.NOT_CHECKED and failure.answers is None
+    lane = replace(lane, web_address_failure=failure)
+    at_rest = lane_answer(judge(lane, WITH_DATA, None))
+    assert at_rest.condition is Condition.UNREAD and not at_rest.problems
+    assert [(finding.shown, finding.sentence) for finding in at_rest.findings] == [(Shown.UNREAD, "not checked yet")]
+    moving = lane_answer(judge(lane, WITH_DATA, Work.MOVE))
+    assert moving.condition is Condition.UNDER_WAY and not moving.findings
+
+
+def test_serving_data_is_absent_only_after_the_routes_are_read() -> None:
+    lane = serving(NEW_ON_D1, data_sets=(D1,)).reading()
+    assert serving_data_set(lane) == NEW_ON_D1.data_set
+    empty = replace(lane.route, loaded=None, file=None)
+    assert serving_data_set(replace(lane, route=empty)) is None
+    assert isinstance(serving_data_set(replace(lane, route=replace(empty, proxy_runs=False))), Unread)
+    assert isinstance(serving_data_set(replace(lane, route=replace(lane.route, loaded=None))), Unread)
+    assert isinstance(serving_data_set(replace(lane, instances=())), Unread)
+    unread = Unread(asked="The testing route file", why="it was not a route Launchplane writes")
+    assert serving_data_set(replace(lane, route=replace(lane.route, file=unread))) == unread
+    paused = IN_MAINTENANCE.reading()
+    assert serving_data_set(paused) == OLD_ON_D1.data_set
+    assert isinstance(serving_data_set(replace(paused, route=replace(paused.route, proxy_runs=False))), Unread)
 
 
 def test_a_release_clone_cannot_confirm_maintenance_if_it_can_write_the_original() -> None:

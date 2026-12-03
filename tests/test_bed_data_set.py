@@ -33,6 +33,7 @@ from tests.bed import (
     request_loop,
     retire,
     scratch_connection,
+    settle_fixture_lane,
     stopped_executor,
     wait_for,
 )
@@ -116,6 +117,7 @@ def lane_view(lane: str = LANE) -> LaneView:
 
 
 def retire_lane_and_its_data(lane: str) -> None:
+    settle_fixture_lane(PRODUCT, lane)
     for data_set in lane_view(lane).data_sets:
         status, body = retire(PRODUCT, lane, data_set["data_set"])
         assert status == 200, body
@@ -240,9 +242,11 @@ def fresh_lane() -> Iterator[None]:
 @pytest.fixture
 def lane_on_a() -> Iterator[LaneView]:
     retire_lane_and_its_data(LANE)
-    move(BUILD_A)
-    yield lane_view()
-    retire_lane_and_its_data(LANE)
+    try:
+        move(BUILD_A)
+        yield lane_view()
+    finally:
+        retire_lane_and_its_data(LANE)
 
 
 @pytest.mark.usefixtures("fresh_lane")
