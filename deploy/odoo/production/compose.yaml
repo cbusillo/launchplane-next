@@ -4,6 +4,12 @@ services:
       - "127.0.0.1:8702:8072"
     environment:
       ODOO_HTTP_LOGGER: "odoo.http.server:CRITICAL"
+  worker:
+    healthcheck:
+      test: ["CMD-SHELL", "test -r /volumes/data/launchplane-worker.lock && ! flock -n -x /volumes/data/launchplane-worker.lock -c true"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
   door:
     image: nginx:stable-alpine
     labels:
@@ -13,6 +19,7 @@ services:
     volumes:
       - ./private/production-door.conf:/etc/nginx/conf.d/default.conf:ro
       - ./production/session-headers.conf:/etc/nginx/launchplane-session-headers.conf:ro
+      - ./private/release-status:/run/launchplane-release:ro
     healthcheck:
       test: ["CMD", "nginx", "-t", "-q"]
       interval: 3s

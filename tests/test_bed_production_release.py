@@ -58,8 +58,10 @@ def door() -> Iterator[requests.Session]:
 
 def check_door(session: requests.Session, change: str) -> None:
     front = session.get(URL, allow_redirects=False, timeout=10)
-    assert front.status_code == 303 and front.headers["Location"] == "/authentik/login"
-    assert front.headers["X-Release-Proof"] == change
+    destination = "/authentik/login?redirect=/odoo/launchplane-products" if change else "/authentik/login"
+    assert front.status_code == 303 and front.headers["Location"] == destination
+    if change:
+        assert front.headers["X-Release-Proof"] == change
     write = session.post(URL + "/web/dataset/call_kw", json={}, timeout=10)
     assert write.status_code in (401, 403)
 
@@ -89,24 +91,47 @@ env.cr.commit()
 
     expected = original
     previous_door = ""
-    failures = ("failed-check", "failed-reader")
-    uninterrupted = ("good", *failures, "final")
-    for change in ("good", *failures, "pulled", "pending", "backup", "migration", "private", "activating", "reopened", "final"):
-        if change not in uninterrupted:
+    failures = ("failed-check", "failed-reader", "failed-worker")
+    interrupted = ("pending", "backup", "migration", "private")
+    public_failures = ("public-000", "public-502", "public-403")
+    cases = (
+        "failed-check",
+        "good",
+        "failed-reader",
+        "failed-worker",
+        "pulled",
+        *interrupted,
+        "activating",
+        *public_failures,
+        "reopened",
+        "final",
+    )
+    selected_cases = os.getenv("LAUNCHPLANE_RELEASE_WATCH_CASES")
+    for change in selected_cases.split(",") if selected_cases else cases:
+        if change not in (*failures, "good", "final"):
             on_control(f"rm -f {FIXTURE}/cut-hit && printf '%s' {change} > {FIXTURE}/cut")
         publish(change)
-        wait_for(lambda selected=change: bool(release_result(selected)), 220)
+        if change in public_failures:
+            wait_for(
+                lambda: bool(on_control(f"test -e {DEPLOY}/private/release-status/needs-person && echo needs-person || true")), 175
+            )
+            seen = door.get(URL + "/launchplane/release-status", timeout=10)
+            assert seen.status_code == 503 and "Release needs a person" in seen.text
+            assert serving() == [str(answer(change)["revision"])] * 2
+            assert not release_result(change)
+            on_control(f"rm {FIXTURE}/cut")
+        result_word = "rolled-back" if change in failures else "released"
+        wait_for(lambda selected=change, word=result_word: f"production {word}" in release_result(selected), 350)
         result = release_result(change)
-        if change in (*failures, "pending", "backup", "migration", "private"):
-            assert "production rolled-back" in result
-        else:
-            assert "production released" in result
+        if change in interrupted:
+            assert "production interrupted" in result
+        if change not in failures:
             expected = [str(answer(change)["revision"])] * 2
             previous_door = change
         assert serving() == expected
         check_door(door, previous_door)
         current = on_control(f"cat {FIXTURE}/cut-hit 2>/dev/null || true").strip()
-        if change not in uninterrupted:
+        if change not in (*failures, *public_failures, "good", "final"):
             assert current == change
         if change in ("migration", "reopened"):
             value = odoo_shell("print(env['ir.config_parameter'].get_str('step43.release-proof'))").strip()

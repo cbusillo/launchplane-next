@@ -7,5 +7,5 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/opt/launchplane-odoo/production-release
-TimeoutStartSec=20min
+TimeoutStartSec=infinity
 UMask=0077

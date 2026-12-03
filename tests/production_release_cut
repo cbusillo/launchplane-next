@@ -23,6 +23,13 @@ write_fixture() {
 }
 
 case "$phase:$command" in
+    public-000:curl|public-502:curl|public-403:curl)
+        if [[ -f $state/activating && $* == *https://*/web ]]; then
+            printf '%s ' "${phase#public-}"
+            if [[ $phase == public-000 ]]; then exit 7; fi
+            exit 0
+        fi
+        ;;
     pulled:docker)
         if [[ $* == '--config '*" pull "* ]]; then
             "$real" "$@"
