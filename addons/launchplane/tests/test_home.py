@@ -1,4 +1,6 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
@@ -7,6 +9,7 @@ from odoo import fields
 from odoo.exceptions import AccessError
 from odoo.tests import TransactionCase
 
+from launchplane.backup import ControlBackupStatus
 from launchplane.control_release import PRODUCT
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Standing, WebAddressJudged, Work
@@ -41,6 +44,29 @@ class TestHome(TransactionCase):
     def _dashboard(self) -> dict[str, Any]:
         admin = self.env.ref("base.user_admin")
         return records(self.env, home.HomeProduct).with_user(admin).home_dashboard()
+
+    def test_home_only_calls_the_control_copy_received_intact_after_a_good_receive(self) -> None:
+        product = self._product(PRODUCT)
+        self._product("Some product")
+        now = datetime.now(UTC)
+        status = ControlBackupStatus(guid="42", captured_at=now - timedelta(hours=3), checked_at=now, intact=True)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "status.json"
+            with (
+                patch.dict("os.environ", {"LAUNCHPLANE_CONTROL_BACKUP": "1"}),
+                patch.object(home, "CONTROL_STATUS", path),
+                patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Bed unreachable")),
+            ):
+                rows = {row["id"]: row for row in self._dashboard()["rows"]}
+                self.assertEqual(rows[product.id]["backup"], "No backup receipt available")
+                path.write_text(status.model_dump_json())
+                rows = {row["id"]: row for row in self._dashboard()["rows"]}
+                self.assertEqual(rows[product.id]["backup"], "Received intact 3 hours ago")
+                self.assertEqual(rows[product.id]["backup_label"], "Off-host backup")
+                self.assertFalse(next(row for row in rows.values() if row["name"] == "Some product")["backup"])
+                path.write_text(status.model_copy(update={"intact": False}).model_dump_json())
+                rows = {row["id"]: row for row in self._dashboard()["rows"]}
+                self.assertEqual(rows[product.id]["backup"], "Backup check failed · Received intact 3 hours ago")
 
     def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
         product = self._product(PRODUCT)

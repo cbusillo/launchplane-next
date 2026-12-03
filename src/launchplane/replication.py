@@ -7,6 +7,8 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
+from io import RawIOBase
+from os import dup
 from socket import SHUT_RDWR, socket
 from threading import Event, Timer
 from typing import cast
@@ -15,6 +17,7 @@ from docker import DockerClient
 from docker.errors import DockerException, NotFound
 from docker.models.containers import Container
 from docker.utils.socket import frames_iter  # pyright: ignore[reportUnknownVariableType]
+from requests import Response
 from requests.exceptions import RequestException
 
 from launchplane.backup import Snapshot
@@ -95,6 +98,17 @@ def stop_streams(*connections: socket) -> None:
             connection.shutdown(SHUT_RDWR)
 
 
+@contextmanager
+def exec_socket(connection: socket | RawIOBase) -> Generator[socket]:
+    response = getattr(connection, "_response", None)
+    with closing(response if isinstance(response, Response) else connection):
+        if isinstance(connection, socket):
+            yield connection
+        else:
+            with socket(fileno=dup(connection.fileno())) as stream:
+                yield stream
+
+
 def send_stream(source: TransferHost, target: TransferHost, send: list[str], receive: list[str], seconds: float) -> int:
     sender, receiver = source.client.api, target.client.api
     sending: str = sender.exec_create(source.container, send)["Id"]  # pyright: ignore[reportUnknownMemberType]
@@ -102,8 +116,8 @@ def send_stream(source: TransferHost, target: TransferHost, send: list[str], rec
     expired = Event()
     try:
         with (
-            closing(cast(socket, receiver.exec_start(receiving, socket=True))) as stream_in,  # pyright: ignore[reportUnknownMemberType]
-            closing(cast(socket, sender.exec_start(sending, socket=True))) as stream_out,  # pyright: ignore[reportUnknownMemberType]
+            exec_socket(cast(socket | RawIOBase, receiver.exec_start(receiving, socket=True))) as stream_in,  # pyright: ignore[reportUnknownMemberType]
+            exec_socket(cast(socket | RawIOBase, sender.exec_start(sending, socket=True))) as stream_out,  # pyright: ignore[reportUnknownMemberType]
         ):
 
             def expire() -> None:

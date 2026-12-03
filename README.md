@@ -46,6 +46,25 @@ Use the real values from the seat. In Authentik, use the application's own issue
 
 Repeat the same command from the same checkout to finish an interrupted install. It reuses the database and filestore and checks the sign-in configuration again.
 
+### Back up Launchplane's control data
+
+The guest takes one ZFS snapshot of the running PostgreSQL cluster and the Odoo filestore. PostgreSQL replays its log when the copy starts. The snapshot waits while an offline upgrade is pending or activating. The first send is full. Later sends use a matching backup on both hosts. If that base is gone, the guest sends a new full copy.
+
+For setup, the seat delegates one source data set with no children at `/srv/launchplane/data/launchplane-control`, owned by `launchplane/production` in ZFS metadata. It holds `database/` and `filestore/`. Keep the stopped original volumes through verification. Put the tracked `production/control-data.yaml` in `private/control-data.yaml`, create `private/control-backup-status` with mode `0755`, and add `LAUNCHPLANE_CONTROL_DATA_COMPOSE=private/control-data.yaml` to the production `.env`. The production installer preserves this selection on repeat. The regular and quiet production runs both use this mount file. Before moving the volumes, check that the installed release and its recovery bundle both support the mount file. The backup refuses a missing cluster or a mount that differs from the running database or filestore.
+
+Use a separate delegated ZFS root on the assigned receiver. Both hosts need the existing Launchplane storage helper. Set these values in the host-only `/etc/launchplane-control-backup/receiver.env` with mode `0600`.
+
+```sh
+LP_CONTROL_BACKUP_SOURCE=tank/launchplane-control-source
+LP_CONTROL_BACKUP_RECEIVER=https://receiver.example.invalid:2396
+LP_CONTROL_BACKUP_TARGET=backup/launchplane-control
+LP_CONTROL_BACKUP_CERTIFICATES=/etc/launchplane-control-backup/tls
+```
+
+The certificate directory holds `ca.pem`, `executor.pem` and `executor-key.pem` for this receiver. Install the host runtime with `uv sync --project /opt/launchplane-odoo --locked --no-dev --no-install-project`. Install and enable the `launchplane-control-backup.timer` with its matching service from `production/`. To run by hand, start `launchplane-control-backup.service`. Read its result with `journalctl -u launchplane-control-backup.service`. Home shows when the last copy was received intact and how old its data is.
+
+To make a private restore, run `python -m launchplane.control_backup restore RECEIVED-SNAPSHOT PRIVATE-DATA-SET` with the host runtime from the receiver or a host configured to reach it. On the receiver itself, set only `LP_CONTROL_BACKUP_TARGET`. The command checks the received snapshot and clones it into the supplied data set. Use the matching PostgreSQL image digest and Odoo build to open the clone with a private socket and no network. Restoring older data over a site that has taken writes requires the Director's decision.
+
 ## Odoo on bed 1
 
 Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.

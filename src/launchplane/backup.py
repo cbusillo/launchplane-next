@@ -1,14 +1,29 @@
 from collections.abc import Set
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, ValidationError
 
 from launchplane.zfs_clone import BACKUP, RESUME_GUID
 
 RETENTION = timedelta(days=30)
 FRESHNESS = timedelta(hours=24)
 MINIMUM_BACKUPS = 2
+
+
+class ControlBackupStatus(BaseModel, frozen=True):
+    guid: str | None = None
+    captured_at: AwareDatetime | None = None
+    checked_at: AwareDatetime
+    intact: bool
+
+
+def read_control_backup_status(path: Path) -> ControlBackupStatus | None:
+    try:
+        return ControlBackupStatus.model_validate_json(path.read_bytes())
+    except OSError, ValidationError:
+        return None
 
 
 class BackupFacts(BaseModel, extra="forbid", frozen=True):

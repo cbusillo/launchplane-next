@@ -2,11 +2,14 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from os import getenv
+from pathlib import Path
 from typing import Any
 
 from odoo import api, models
 from odoo.exceptions import AccessError
 
+from launchplane.backup import FRESHNESS, read_control_backup_status
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
@@ -23,6 +26,8 @@ from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
 type LaneKey = tuple[int, str]
+
+CONTROL_STATUS = Path("/run/launchplane-control-backup/status.json")
 
 
 @dataclass(frozen=True)
@@ -131,6 +136,18 @@ def lane_card(name: str, check: LaneCheck | None, surface: Surface, serving: Mov
     }
 
 
+def control_backup_age() -> str:
+    status = read_control_backup_status(CONTROL_STATUS)
+    if status is None:
+        return "No backup receipt available"
+    last = f"Received intact {human_age(status.captured_at)}" if status.guid and status.captured_at else "No intact copy recorded"
+    if not status.intact:
+        return f"Backup check failed · {last}" if status.guid else "Backup check failed"
+    if datetime.now(UTC) - status.checked_at > FRESHNESS:
+        return f"Backup check overdue · {last}"
+    return last
+
+
 def product_row(
     product: Product,
     observed: Observed,
@@ -165,6 +182,8 @@ def product_row(
     testing, production = cards.pop("testing"), cards.pop("production")
     host = product["host_id"]
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
+    control_backup = product.name == CONTROL_PRODUCT and getenv("LAUNCHPLANE_CONTROL_BACKUP") == "1"
+    product_backup = data.backup_age or ("Backup unread" if data.status == "Backup unread" else "")
     return {
         "id": product_id,
         "name": product.display_name,
@@ -174,7 +193,8 @@ def product_row(
         "production": production,
         "previews": list(cards.values()),
         "preview": {"label": "Stuck", "reason": "Host check unavailable"} if previews_unread else {"label": "", "reason": ""},
-        "backup": data.backup_age or ("Backup unread" if data.status == "Backup unread" else ""),
+        "backup_label": "Off-host backup" if control_backup else "Last verified backup",
+        "backup": control_backup_age() if control_backup else product_backup,
         "last": {
             "id": last_production.id,
             "name": last_production.display_name,
