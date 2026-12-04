@@ -10,7 +10,7 @@ from urllib.parse import SplitResult, urljoin, urlsplit
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, ThreadedResolver
 from aiohttp.abc import ResolveResult
 
-from launchplane.proxy import health_status_ok, page_redirect, page_text, product_page_identity, protected_root
+from launchplane.proxy import access_refused, health_status_ok, health_url, page_redirect, page_text, product_page_identity
 
 REFERENCE = "https://www.google.com/generate_204"
 CHECK_SECONDS = 5
@@ -18,6 +18,7 @@ SWEEP_SECONDS = 20
 PARALLEL_CHECKS = 8
 MAX_REDIRECTS = 5
 DNS_NAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.ASCII | re.IGNORECASE)
+SIGN_IN_PATHS = frozenset({"/authentik/login", "/web/login", "/login", "/signin", "/sign-in", "/accounts/login", "/users/sign_in"})
 
 
 class Outcome(StrEnum):
@@ -43,7 +44,7 @@ class PublicAddressError(ValueError):
     pass
 
 
-def public_url(address: str) -> SplitResult:
+def public_url(address: str, *, allow_query: bool = False) -> SplitResult:
     url = urlsplit(address)
     host = url.hostname
     if (
@@ -51,7 +52,7 @@ def public_url(address: str) -> SplitResult:
         or not host
         or not DNS_NAME.fullmatch(host)
         or url.netloc.lower() not in (host, f"{host}:443")
-        or url.query
+        or (url.query and not allow_query)
         or url.fragment
         or any(ord(char) <= 32 or char == "\\" for char in address)
     ):
@@ -84,11 +85,25 @@ async def reference_online(visitor: ClientSession) -> bool:
         return False
 
 
+def redirect_destination(url: SplitResult, location: str) -> SplitResult | None:
+    try:
+        destination = public_url(urljoin(url.geturl(), location), allow_query=True)
+    except ValueError:
+        return None
+    return destination if destination.hostname == url.hostname else None
+
+
+def leads_to_sign_in(destination: SplitResult | None) -> bool:
+    return destination is not None and destination.path.rstrip("/") in SIGN_IN_PATHS
+
+
 async def read_health(visitor: ClientSession, url: SplitResult) -> Result | None:
     async with visitor.get(url.geturl(), allow_redirects=False) as response:
-        if page_redirect(response.status, response.headers.get("Location")):
-            return Result(Outcome.DOWN, "Health path redirected")
-        if not health_status_ok(response.status):
+        location = response.headers.get("Location")
+        if location and page_redirect(response.status, location):
+            if not leads_to_sign_in(redirect_destination(url, location)):
+                return Result(Outcome.DOWN, "Health path redirected")
+        elif not (health_status_ok(response.status) or access_refused(response.status)):
             return Result(Outcome.DOWN, f"Health path returned HTTP {response.status}")
     return None
 
@@ -96,7 +111,7 @@ async def read_health(visitor: ClientSession, url: SplitResult) -> Result | None
 async def read_public_page(visitor: ClientSession, target: Target) -> Result:
     origin = public_url(target.address)
     if target.health_path != "/":
-        health = public_url(origin._replace(path=target.health_path).geturl())
+        health = health_url(origin, target.health_path)
         if failure := await read_health(visitor, health):
             return failure
 
@@ -105,14 +120,14 @@ async def read_public_page(visitor: ClientSession, target: Target) -> Result:
         async with visitor.get(url.geturl(), allow_redirects=False) as response:
             location = response.headers.get("Location")
             if location and page_redirect(response.status, location):
-                try:
-                    url = public_url(urljoin(url.geturl(), location))
-                except ValueError:
+                destination = redirect_destination(url, location)
+                if leads_to_sign_in(destination):
+                    return Result(Outcome.HEALTHY)
+                if destination is None or destination.query:
                     return Result(Outcome.DOWN, "Redirected")
-                if url.hostname != origin.hostname:
-                    return Result(Outcome.DOWN, "Redirected")
+                url = destination
                 continue
-            if protected_root(response.status, target.health_path != "/", url.path or "/"):
+            if access_refused(response.status):
                 return Result(Outcome.HEALTHY)
             if response.status != 200:
                 return Result(Outcome.DOWN, f"Site returned HTTP {response.status}")
@@ -122,7 +137,7 @@ async def read_public_page(visitor: ClientSession, target: Target) -> Result:
     return Result(Outcome.DOWN, "Redirected")
 
 
-async def check_product(visitor: ClientSession, target: Target, online: asyncio.Task[bool], slots: asyncio.Semaphore) -> Result:
+async def check_product(visitor: ClientSession, target: Target, slots: asyncio.Semaphore) -> Result | None:
     async with slots:
         try:
             async with asyncio.timeout(CHECK_SECONDS):
@@ -130,9 +145,7 @@ async def check_product(visitor: ClientSession, target: Target, online: asyncio.
         except ValueError:
             return Result(Outcome.STUCK, "Public address or health path unavailable")
         except ClientError, TimeoutError, OSError:
-            if await online:
-                return Result(Outcome.DOWN, "Site unreachable")
-            return Result(Outcome.STUCK, "Internet check unavailable")
+            return None
 
 
 async def check_products(targets: dict[int, Target]) -> dict[int, Result]:
@@ -147,8 +160,25 @@ async def check_products(targets: dict[int, Target]) -> dict[int, Result]:
     ) as visitor:
         async with asyncio.TaskGroup() as sweep:
             online = sweep.create_task(reference_online(visitor))
-            checks = {number: sweep.create_task(check_product(visitor, target, online, slots)) for number, target in targets.items()}
-            _, pending = await asyncio.wait(checks.values(), timeout=SWEEP_SECONDS)
+            checks = {number: sweep.create_task(check_product(visitor, target, slots)) for number, target in targets.items()}
+            _, pending = await asyncio.wait(checks.values(), timeout=SWEEP_SECONDS - CHECK_SECONDS)
             for task in pending:
                 task.cancel()
-        return {number: task.result() for number, task in checks.items() if not task.cancelled()}
+        results: dict[int, Result] = {}
+        unreachable: list[int] = []
+        for number, task in checks.items():
+            if task.cancelled():
+                continue
+            if result := task.result():
+                results[number] = result
+            else:
+                unreachable.append(number)
+        if unreachable:
+            still_online = await reference_online(visitor)
+            failure = (
+                Result(Outcome.DOWN, "Site unreachable")
+                if online.result() and still_online
+                else Result(Outcome.STUCK, "Internet check unavailable")
+            )
+            results.update(dict.fromkeys(unreachable, failure))
+        return results

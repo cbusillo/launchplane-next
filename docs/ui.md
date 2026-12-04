@@ -33,6 +33,12 @@ The accepted mockup is revision 4 on the [Launchplane home mockups](https://clau
 
 For a product registered without a host, set **Public production address** on its product form. Use the final HTTPS address if the site redirects to another host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Refresh Home to pick up the next result.
 
+An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering.
+
+## Known limits
+
+A proxy can return a generic web server page with HTTP 200 while the product is down. The public check rejects the stock nginx page. Other default pages can still read as Healthy.
+
 ## How a screen gets right
 
 - Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.

@@ -22,11 +22,23 @@ class Page:
     location: str = ""
 
 
-def run_checks(pages: Mapping[str, Page | Exception], targets: dict[int, Target]) -> dict[int, tuple[Outcome, str]]:
+def run_checks(
+    pages: Mapping[str, Page | Exception],
+    targets: dict[int, Target],
+    *,
+    later_reference: Page | Exception | None = None,
+) -> dict[int, tuple[Outcome, str]]:
+    reference_reads = 0
+
     @asynccontextmanager
     async def get(url: str, *, allow_redirects: bool) -> AsyncGenerator[ClientResponse]:
+        nonlocal reference_reads
         assert not allow_redirects
         page = pages[url]
+        if url == REFERENCE:
+            reference_reads += 1
+            if reference_reads > 1 and later_reference is not None:
+                page = later_reference
         if isinstance(page, Exception):
             raise page
         reply = MagicMock(spec=ClientResponse)
@@ -37,7 +49,9 @@ def run_checks(pages: Mapping[str, Page | Exception], targets: dict[int, Target]
 
     with patch.object(ClientSession, "get", side_effect=get) as requested:
         results = asyncio.run(check_products(targets))
-    assert sum(call.args == (REFERENCE,) for call in requested.call_args_list) == 1
+    if later_reference is not None:
+        assert reference_reads == 2
+        assert requested.call_args_list[-1].args == (REFERENCE,)
     return {number: (result.outcome, result.reason) for number, result in results.items()}
 
 
@@ -51,8 +65,20 @@ def test_transport_failure_uses_an_independent_reference_even_for_one_product(fa
 def test_shared_product_outage_stays_red_and_http_failure_does_not_need_a_reference() -> None:
     targets = {1: Target(SITE, "/"), 2: Target(OTHER_SITE, "/")}
     pages = {SITE: TimeoutError(), OTHER_SITE: TimeoutError(), REFERENCE: Page(204)}
-    assert run_checks(pages, targets) == {1: (Outcome.DOWN, "Site unreachable"), 2: (Outcome.DOWN, "Site unreachable")}
+    assert run_checks(pages, targets, later_reference=Page(204)) == {
+        1: (Outcome.DOWN, "Site unreachable"),
+        2: (Outcome.DOWN, "Site unreachable"),
+    }
     assert run_checks({SITE: Page(503), REFERENCE: TimeoutError()}, {1: targets[1]}) == {1: (Outcome.DOWN, "Site returned HTTP 503")}
+
+
+def test_reference_lost_after_the_first_probe_keeps_transport_failures_stuck() -> None:
+    targets = {1: Target(SITE, "/"), 2: Target(OTHER_SITE, "/")}
+    pages = {SITE: TimeoutError(), OTHER_SITE: TimeoutError(), REFERENCE: Page(204)}
+    assert run_checks(pages, targets, later_reference=TimeoutError()) == {
+        1: (Outcome.STUCK, "Internet check unavailable"),
+        2: (Outcome.STUCK, "Internet check unavailable"),
+    }
 
 
 @pytest.mark.parametrize(
@@ -62,7 +88,6 @@ def test_shared_product_outage_stays_red_and_http_failure_does_not_need_a_refere
         (Page(200, b" "), Outcome.DOWN),
         (Page(200, b"<title>Welcome to nginx!</title>"), Outcome.DOWN),
         (Page(204), Outcome.DOWN),
-        (Page(403), Outcome.DOWN),
     ],
 )
 def test_public_root_uses_the_lane_page_rule(page: Page, outcome: Outcome) -> None:
@@ -70,16 +95,48 @@ def test_public_root_uses_the_lane_page_rule(page: Page, outcome: Outcome) -> No
 
 
 @pytest.mark.parametrize("status", [401, 403])
-def test_protected_root_needs_a_successful_public_health_path(status: int) -> None:
+def test_bare_access_refusal_proves_a_site_door_is_answering(status: int) -> None:
+    assert run_checks({SITE: Page(status), REFERENCE: Page(204)}, {1: Target(SITE, "/")}) == {1: (Outcome.HEALTHY, "")}
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_protected_health_path_keeps_an_answering_root_healthy(status: int) -> None:
     targets = {1: Target(SITE, "/health")}
-    pages = {SITE: Page(status), f"{SITE}/health": Page(204), REFERENCE: Page(204)}
+    pages = {SITE: Page(200), f"{SITE}/health": Page(status), REFERENCE: Page(204)}
+    assert run_checks(pages, targets) == {1: (Outcome.HEALTHY, "")}
+    pages[SITE] = Page(503)
+    assert run_checks(pages, targets) == {1: (Outcome.DOWN, "Site returned HTTP 503")}
+
+
+def test_a_protected_root_still_reports_a_public_health_failure() -> None:
+    targets = {1: Target(SITE, "/health")}
+    pages = {SITE: Page(401), f"{SITE}/health": Page(204), REFERENCE: Page(204)}
     assert run_checks(pages, targets) == {1: (Outcome.HEALTHY, "")}
     pages[f"{SITE}/health"] = Page(503)
     assert run_checks(pages, targets) == {1: (Outcome.DOWN, "Health path returned HTTP 503")}
 
 
-def test_cross_origin_redirect_is_reported_without_visiting_it() -> None:
-    pages = {SITE: Page(301, location="/welcome"), f"{SITE}/welcome": Page(302, location=OTHER_SITE), REFERENCE: Page(204)}
+@pytest.mark.parametrize("path", ["/", "/health"])
+def test_same_origin_sign_in_redirect_counts_as_answering_without_visiting_it(path: str) -> None:
+    pages = {SITE: Page(200), REFERENCE: Page(204)}
+    address = SITE if path == "/" else f"{SITE}{path}"
+    pages[address] = Page(303, location=f"/authentik/login?redirect={path}")
+    assert run_checks(pages, {1: Target(SITE, path)}) == {1: (Outcome.HEALTHY, "")}
+
+
+def test_health_path_keeps_its_query() -> None:
+    path = "/web/health?db_server_status=1&name=one%2Btwo"
+    pages = {SITE: Page(200), f"{SITE}{path}": Page(204), REFERENCE: Page(204)}
+    assert run_checks(pages, {1: Target(SITE, path)}) == {1: (Outcome.HEALTHY, "")}
+
+
+@pytest.mark.parametrize("path", ["/", "/web/login?redirect=/"])
+def test_cross_origin_redirect_is_reported_without_visiting_it(path: str) -> None:
+    pages = {
+        SITE: Page(301, location="/welcome"),
+        f"{SITE}/welcome": Page(302, location=f"{OTHER_SITE}{path}"),
+        REFERENCE: Page(204),
+    }
     assert run_checks(pages, {1: Target(SITE, "/")}) == {1: (Outcome.DOWN, "Redirected")}
 
 

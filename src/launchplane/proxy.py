@@ -12,7 +12,7 @@ from html.parser import HTMLParser
 from importlib.resources import files
 from pathlib import PurePosixPath
 from typing import Protocol
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -266,8 +266,12 @@ def health_status_ok(status: int) -> bool:
     return 200 <= status < 300
 
 
+def access_refused(status: int) -> bool:
+    return status in (401, 403)
+
+
 def protected_root(status: int, has_health: bool, path: str) -> bool:
-    return has_health and path == "/" and status in (401, 403)
+    return has_health and path == "/" and access_refused(status)
 
 
 def page_redirect(status: int, location: str | None) -> bool:
@@ -299,11 +303,15 @@ async def compare_page(
     return None
 
 
+def health_url(origin: SplitResult, health_path: str) -> SplitResult:
+    path, _, query = health_path.partition("?")
+    return origin._replace(path=path, query=query)
+
+
 async def routed_health(
     visitor: ClientSession, origin: str, headers: dict[str, str], container: str, health_path: str
 ) -> tuple[str, bool] | PageFailure:
-    path, _, query = health_path.partition("?")
-    url = urlsplit(origin)._replace(path=path, query=query).geturl()
+    url = health_url(urlsplit(origin), health_path).geturl()
     async with visitor.get(url, headers=headers, allow_redirects=False) as response:
         if not health_status_ok(response.status):
             return PageFailure(PageState.DOWN, f"The configured health check returned HTTP {response.status}.")
