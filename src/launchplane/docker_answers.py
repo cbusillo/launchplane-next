@@ -26,6 +26,7 @@ from launchplane.instance import (
     Unread,
     is_generation,
 )
+from launchplane.sizing import SIZE_LABEL
 from launchplane.steps import Verb
 from launchplane.telling import Said, Witness
 
@@ -275,6 +276,7 @@ def instance_from(summary: DockerContainerSummary) -> RunningInstance:
         lane=summary.labels.get(LANE_LABEL),
         build=summary.labels.get(BUILD_LABEL),
         settings_revision=summary.labels.get(SETTINGS_LABEL),
+        size_mark=summary.labels.get(SIZE_LABEL),
         container=summary.name,
         state=state_of(summary),
         networks=attached_networks(summary),

@@ -80,6 +80,17 @@ class TestPublishing(TransactionCase):
             self.store.admit(self.asked, self.env.user["id"], "changed")
         self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", self.asked.product)]), 0)
 
+    def test_a_product_default_only_sizes_new_lanes_and_a_request_keeps_its_chosen_size(self) -> None:
+        size = {"cpu_millis": 500, "memory_mib": 256}
+        with patch.object(git_host, "published_build", return_value=self.image):
+            old = self.store.admit(self.asked, self.env.user["id"], "old")
+            self.site.write({"description": {"publisher": self.source, "sizing": size}})
+            preview = self.store.admit(self.asked.model_copy(update={"lane": "preview-7"}), self.env.user["id"], "preview")
+        self.store.set_settings("site", "preview-7", {"sizing": None})
+        self.assertIsNone(self.store.product_for_move(old.generation).sizing)
+        picked = self.store.product_for_move(preview.generation).sizing
+        self.assertEqual(picked.model_dump() if picked else None, size)
+
     def test_a_verified_run_cannot_enqueue_against_a_replacement_registration(self) -> None:
         def replace_registration(*_args: object) -> str:
             self.site.unlink()

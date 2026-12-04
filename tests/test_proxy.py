@@ -595,6 +595,19 @@ def test_a_nonstandard_port_survives_writing_and_loading_the_route() -> None:
     assert not is_loaded_as_written(lane_route(host))
 
 
+def test_a_prefork_odoo_switch_waits_for_its_own_websocket_route() -> None:
+    host = ProxyHost({WEB_ADDRESS: "old"})
+    filename = route_file_of(WEB_ADDRESS)
+    host.files[filename] = route_text(WEB_ADDRESS, "new", events=True)
+    host.load()
+    route = lane_route(host)
+    assert is_loaded_as_written(route)
+    assert route.sends_visitors_to == "new"
+    host.loaded = host.loaded.replace("http://new:8072", "http://old:8072")
+    with pytest.raises(ProxyError, match="different instance"):
+        lane_route(host)
+
+
 def test_an_existing_route_without_an_instance_header_can_be_read_and_upgraded() -> None:
     host = ProxyHost({})
     host.files[route_file_of(WEB_ADDRESS)] = route_text(WEB_ADDRESS, "old", identified=False)

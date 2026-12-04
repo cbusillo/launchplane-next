@@ -8,12 +8,18 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
+from launchplane.sizing import Limit
 from launchplane.test_settings import TestEndpoint
 
 LANE_NETWORK = "launchplane-lanes"
 LANE_DOMAIN = "test"
 BACK_SOON = "launchplane-back-soon"
 DEFAULT_HTTP_PORT = 80
+DEFAULT_EVENTS_PORT = 8072
+
+
+def events_port_for(http_port: int) -> int:
+    return DEFAULT_EVENTS_PORT + int(http_port == DEFAULT_EVENTS_PORT)
 
 
 class InstanceState(StrEnum):
@@ -69,6 +75,7 @@ class RunningInstance(BaseModel, frozen=True):
     settings_revision: str | None = Field(default=None, exclude=True)
     # The build run once to update a copy of the lane's data. It is no web part: it answers nobody and is sent nobody.
     is_update: bool = False
+    size_mark: str | None = Field(default=None, exclude=True)
 
 
 class RunningBackgroundService(BaseModel, frozen=True):
@@ -169,6 +176,8 @@ class Run:
     testing_jobs: bool = False
     testing_endpoints: tuple[TestEndpoint, ...] = ()
     sign_in_endpoints: tuple[TestEndpoint, ...] = ()
+    limit: Limit | None = None
+    size_mark: str | None = None
 
 
 # `run` is filled in from the product's description by the call that moves the lane.
@@ -210,6 +219,7 @@ class LoadedRoute:
     # Which of the proxy's routers it is: what tells two for one web address apart, and nothing else.
     router: str = field(default="", compare=False)
     port: int = DEFAULT_HTTP_PORT
+    events: bool = False
 
     def __str__(self) -> str:
         return f"the router {self.router} to {self.container}, {self.status}"
@@ -224,6 +234,7 @@ class WrittenRoute:
     by: str = field(default="", compare=False)
     port: int = DEFAULT_HTTP_PORT
     identified: bool = True
+    events: bool = False
 
 
 # What the proxy has loaded and what the routes file says are two observations. A file ahead of the proxy is a wait.

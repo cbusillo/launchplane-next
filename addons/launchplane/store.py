@@ -43,6 +43,7 @@ from launchplane.record import (
     said,
 )
 from launchplane.secret_boundary import JsonValue
+from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, PutBack, Sent, Stop
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -180,7 +181,10 @@ class RequestStore:
             description = product_description(saved) if saved else self.description(product)
             if instance.settings_revision != description.settings_revision:
                 raise NeedsOperator("The original instance's released description could not be verified.")
-            return description
+            try:
+                return description.model_copy(update={"sizing": Size.from_mark(instance.size_mark)})
+            except ValueError as error:
+                raise NeedsOperator("The original instance's recorded size could not be read.") from error
 
     def accepted_values(
         self,
@@ -191,6 +195,8 @@ class RequestStore:
         row = self.backup_record(records(env, Backup), proof.registration, proof.snapshot)
         if not row or row.replica_problem or not self.matches_testing(row, proof):
             raise Refused("The tested backup could not be confirmed for this acceptance.")
+        lane = records(env, LaneRegistration).search([("product_id", "=", proof.registration), ("name", "=", "production")], limit=1)
+        description = description.with_lane_size(lane["settings"] or {})
         return {
             "accepted_backup_id": row.id,
             "accepted_build": proof.build,
@@ -274,7 +280,9 @@ class RequestStore:
                 raise ProductError("The registration that requested this move no longer exists.")
             description = self.description(product)
             try:
-                return description.with_testing_settings(self.move_settings(request))
+                settings = self.move_settings(request)
+                sizing = settings if request.work == Work.REFRESH else request["applied_settings"] or {}
+                return description.with_testing_settings(settings).with_lane_size(sizing)
             except ValueError as error:
                 raise ProductError(str(error)) from error
 
@@ -319,7 +327,7 @@ class RequestStore:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request.id)
             settings: dict[str, object] = row["applied_settings"] or {}
-            return product.with_testing_settings(settings)
+            return product.with_testing_settings(settings).with_lane_size(settings)
 
     def bind_refresh_settings(self, request: Request, settings: dict[str, object], displaced: str | None) -> None:
         with self.transaction() as env:
@@ -440,11 +448,22 @@ class RequestStore:
                 if not registration:
                     if not self.matches_host(product["host_id"].id):
                         raise Refused("The product's host changed during admission. Retry the request.")
-                    registration = lanes.create({"product_id": product.id, "name": asked.lane, "host_id": self.host_id or False})
+                    registration = lanes.create(
+                        {
+                            "product_id": product.id,
+                            "name": asked.lane,
+                            "host_id": self.host_id or False,
+                            "settings": description.lane_settings()
+                            if asked.work == Work.MOVE and asked.lane != "production"
+                            else {},
+                        }
+                    )
                 elif not self.matches_host(registration["host_id"].id):
                     raise Refused("The lane's host changed during admission. Retry the request.")
                 elif not registration["host_id"] and self.host_id:
                     registration.write({"host_id": self.host_id})
+                settings: dict[str, object] = registration["settings"] or {}
+                sizing = {SIZE_SETTING: settings[SIZE_SETTING]} if SIZE_SETTING in settings else {}
                 matching = model.create(
                     asked.model_dump(mode="json")
                     | {
@@ -455,6 +474,7 @@ class RequestStore:
                         "lane_id": registration.id,
                         "host_id": registration["host_id"].id or False,
                         "product_id": product.id,
+                        "applied_settings": sizing if asked.lane != "production" and asked.work == Work.MOVE else {},
                     }
                 )
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
@@ -606,7 +626,8 @@ class RequestStore:
                 raise Refused("The lane's host changed while checking its settings. Retry the change.")
             settings: dict[str, object] = lane["settings"] or {}
             actual = {key: value for key, value in (settings | changes).items() if value is not None}
-            self.description(product).with_testing_settings(actual)
+            description = self.description(product)
+            description.with_testing_settings(actual).with_lane_size(actual)
             if lane:
                 lane.write({"settings": actual})
             else:

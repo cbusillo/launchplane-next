@@ -21,7 +21,7 @@ from launchplane.proxy import ProxyError
 from launchplane.record import Event, Held, Interrupted, Kept, RecordError, Reply, Request, Stands, WorkerRecord, put_back_told
 from launchplane.secret_boundary import Secrets, cleaned
 from launchplane.steps import Command, MaintenanceOutcome, MaintenanceResult, MoveResult, Outcome, RetireOutcome, RetireResult, Sent
-from launchplane.telling import LOOKS, NOBODY, Answered, Said, Witness, observed_for_deletion
+from launchplane.telling import CAPACITY_CHECK, LOOKS, NOBODY, Answered, Said, Witness, observed_for_deletion
 
 SECONDS_BETWEEN_LOOKS = 0.5
 # Lanes worked at once. Each holds one connection for its turn, and all share the one container host.
@@ -253,10 +253,9 @@ class Worker:
 
     # Each change of the route an earlier attempt sent with no answer is looked for in every reading this attempt makes
     # anyway: it may land late. A make is looked for in the first only: a container this attempt then makes is its own.
-    def reading_back(self, request: Request, attempt: int) -> Callable[[LaneRoute, Collection[str]], None]:
-        kept = self.record.read(request.id)
-        lines = [] if kept is None else kept.lines_to_read_back()
-        stamps = {} if kept is None else {each.number: f"{request.generation} {each.id}" for each in kept.attempts}
+    def reading_back(self, kept: Kept, attempt: int) -> Callable[[LaneRoute, Collection[str]], None]:
+        lines = kept.lines_to_read_back()
+        stamps = {each.number: f"{kept.generation} {each.id}" for each in kept.attempts}
 
         def look(route: LaneRoute, made: Collection[str]) -> None:
             for line in list(lines):
@@ -293,10 +292,24 @@ class Worker:
         def refuse_cancel(why: str) -> None:
             self.record.refuse_cancel(request.id, why)
 
-        look = self.reading_back(request, attempt) if again else NOBODY.look
+        kept = self.record.read(request.id) if again else None
+        look = self.reading_back(kept, attempt) if kept else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
         return Witness(
-            tell, hold, asked, refuse_cancel, request.generation, attempt, look=look, write=written, wait_for_read=wait_for_read
+            tell,
+            hold,
+            asked,
+            refuse_cancel,
+            request.generation,
+            attempt,
+            look=look,
+            write=written,
+            wait_for_read=wait_for_read,
+            capacity_checks=(
+                frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
+                if kept
+                else frozenset()
+            ),
         )
 
     # One round of any request: the call, then for a move the gate's word on its ending, then the record. A move's ending

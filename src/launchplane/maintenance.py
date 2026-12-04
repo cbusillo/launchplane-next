@@ -192,7 +192,7 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
     if instance.state == InstanceState.STOPPED and start not in done:
         return start
     if not is_checked(instance, product, done):
-        return product.check(instance.container)
+        return product.check(instance.container, sized=bool(instance.size_mark))
     problems = problems_switching_to(judged, instance)
     if problems:
         return Stop(
@@ -201,7 +201,13 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
             "Beginning maintenance again stops what was started."
         )
     step = background_service_step(judged, done) or rest_step(judged, instance, done)
-    return step or EditRoute(answer.web_address, instance.container, lane.route.installed, port=product.port)
+    return step or EditRoute(
+        answer.web_address,
+        instance.container,
+        lane.route.installed,
+        port=product.port,
+        events=bool(product.odoo and instance.size_mark),
+    )
 
 
 def decide_end(
