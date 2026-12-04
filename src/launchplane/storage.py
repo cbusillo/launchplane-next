@@ -6,6 +6,7 @@ from datetime import datetime
 from functools import partial
 from importlib.resources import files
 from pathlib import PurePosixPath
+from time import sleep
 
 import docker
 import requests
@@ -27,6 +28,7 @@ DATA = PurePosixPath("/srv/launchplane/data")
 STORAGE_PATHS = "launchplane.storage-paths"
 SCRUB_PATH = "launchplane.scrub-path"
 SCRUB_WAIT_SECONDS = 300
+BUSY_DESTROY_BACKOFF = (0.1, 0.25, 0.5, 1.0)
 
 
 class ScrubStatus(BaseModel):
@@ -498,6 +500,19 @@ class Storage:
                 if any(entry.facts.lane == "production" for entry in saved):
                     raise ContainerHostRefused(f"{name.rsplit('/', 1)[-1]} still holds a release backup.")
                 self.run("zfs", "destroy", item.name)
+        self.destroy_filesystem(name)
+
+    def destroy_filesystem(self, name: str) -> None:
+        busy = f"Storage could not complete zfs: cannot destroy '{name}': dataset is busy"
+        for seconds in BUSY_DESTROY_BACKOFF:
+            try:
+                self.run("zfs", "destroy", name)
+            except ContainerHostRefused as error:
+                if str(error) != busy:
+                    raise
+            else:
+                return
+            sleep(seconds)
         self.run("zfs", "destroy", name)
 
     def detach_displaced(self, name: str, inventory: Inventory) -> None:
@@ -541,7 +556,7 @@ class Storage:
                 return
             for name in unused:
                 try:
-                    self.run("zfs", "destroy", name)
+                    self.destroy_filesystem(name)
                 except ContainerHostRefused:
                     if name in self.inventory():
                         raise

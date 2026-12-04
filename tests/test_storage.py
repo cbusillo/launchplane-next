@@ -110,6 +110,47 @@ def test_a_snapshot_name_collision_cannot_supply_a_clone() -> None:
     assert guest.changed == ["create"]
 
 
+@pytest.mark.parametrize(
+    ("reason", "clears"),
+    [
+        pytest.param("dataset is busy", True, id="mount-released"),
+        pytest.param("dataset is busy", False, id="mount-still-held"),
+        pytest.param("permission denied", False, id="other-refusal"),
+    ],
+)
+def test_retiring_a_dataset_allows_a_busy_mount_to_clear_without_ignoring_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, reason: str, clears: bool
+) -> None:
+    guest = Scratch()
+    storage = Storage("pool/guest", guest.run)
+    storage.volume_options("shop", "testing", "data", "database", fresh=True)
+    found = DataSet(product="shop", lane="testing", data_set="data", volumes=(), databases=(), networks=())
+    name = storage.name(found.data_set)
+    refusal = ContainerHostRefused(f"Storage could not complete zfs: cannot destroy '{name}': {reason}")
+    destroy = Mock(side_effect=[refusal, ""] if clears else refusal)
+    monkeypatch.setattr("launchplane.storage.sleep", Mock())
+
+    def run(*args: str) -> str:
+        if args == ("zfs", "destroy", name):
+            destroy()
+        return guest.run(*args)
+
+    retiring = Storage(storage.root, run)
+    if clears:
+        retiring.remove(found)
+        assert name not in retiring.inventory()
+        assert destroy.call_count == 2
+    else:
+        with pytest.raises(ContainerHostRefused) as stopped:
+            retiring.remove(found)
+        assert stopped.value is refusal
+        assert name in retiring.inventory()
+        if reason == "dataset is busy":
+            assert 1 < destroy.call_count < 10
+        else:
+            destroy.assert_called_once()
+
+
 def test_a_damaged_restore_origin_marks_the_pair_unverified_without_breaking_inventory() -> None:
     guest = Scratch()
     storage = Storage("pool/guest", guest.run)
