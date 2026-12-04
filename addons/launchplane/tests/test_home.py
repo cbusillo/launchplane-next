@@ -16,8 +16,9 @@ from odoo.tests import TransactionCase
 from psycopg2 import ProgrammingError
 from werkzeug.datastructures import Headers
 
-from launchplane.backup import ControlBackupStatus
+import launchplane.host_backup as host_backup
 from launchplane.control_release import PRODUCT
+from launchplane.host_backup import BackupStatus
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
@@ -26,6 +27,7 @@ from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
 from .. import decisions, home, inventory
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
+from ..moves import Moves
 from ..reports import Product
 from ..requests import MoveRequest, records
 
@@ -53,38 +55,33 @@ class TestHome(TransactionCase):
         admin = self.env.ref("base.user_admin")
         return records(self.env, home.HomeProduct).with_user(admin).home_dashboard()
 
-    def test_home_keeps_data_age_separate_from_verification_and_reports_no_receipt(self) -> None:
+    def test_home_rereads_the_host_allowance_and_shows_an_unread_report(self) -> None:
         product = self._product(PRODUCT)
-        self._product("Some product")
+        product.backup_binding = "control"
         now = datetime.now(UTC)
-        status = ControlBackupStatus(guid="42", captured_at=now - timedelta(hours=3, minutes=10), verified_at=now, intact=True)
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "status.json"
-            with (
-                patch.dict("os.environ", {"LAUNCHPLANE_CONTROL_BACKUP": "1"}),
-                patch.object(home, "CONTROL_STATUS", path),
-                patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Bed unreachable")),
+        status = BackupStatus(
+            checked_at=now,
+            valid_until=now + timedelta(minutes=1),
+            newest_at=now - timedelta(minutes=3, seconds=10),
+            max_age_seconds=600,
+        )
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(host_backup, "STATUS_DIRECTORY", Path(folder)),
+            patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Bed unreachable")),
+        ):
+            path = Path(folder) / "control.json"
+            for publication, expected in (
+                (status, ("", "3 min ago", status.valid_until.isoformat())),
+                (
+                    status.model_copy(update={"max_age_seconds": 120}),
+                    ("Backup overdue", "3 min ago", status.valid_until.isoformat()),
+                ),
+                (status.model_copy(update={"valid_until": now}), ("Backup unread", "", None)),
             ):
-                rows = {row["id"]: row for row in self._dashboard()["rows"]}
-                self.assertEqual(rows[product.id]["backup"], "Backup overdue · No off-host copy yet")
-                path.write_text(status.model_dump_json())
-                rows = {row["id"]: row for row in self._dashboard()["rows"]}
-                self.assertEqual(rows[product.id]["backup"], "Data from 3 hours ago · Verified 0 min ago")
-                self.assertEqual(rows[product.id]["backup_label"], "Off-host backup")
-                self.assertFalse(next(row for row in rows.values() if row["name"] == "Some product")["backup"])
-                path.write_text("Unreadable receipt.")
-                self.assertEqual(home.control_backup_age(), "Backup overdue · No off-host copy yet")
-
-                for hours, prefix in ((25, ""), (27, "Backup overdue · ")):
-                    path.write_text(status.model_copy(update={"captured_at": now - timedelta(hours=hours)}).model_dump_json())
-                    self.assertEqual(home.control_backup_age(), f"{prefix}Data from 1 day ago · Verified 0 min ago")
-
-                path.write_text(status.model_copy(update={"intact": False, "deferred": True}).model_dump_json())
-                self.assertEqual(
-                    home.control_backup_age(), "Backup deferred for upgrade · Data from 3 hours ago · Verified 0 min ago"
-                )
-                path.write_text(status.model_copy(update={"intact": False}).model_dump_json())
-                self.assertEqual(home.control_backup_age(), "Backup check failed · Data from 3 hours ago · Verified 0 min ago")
+                path.write_text(publication.model_dump_json())
+                row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+                self.assertEqual((row["backup_status"], row["backup"], row.get("backup_valid_until")), expected)
 
     def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
         product = self._product(PRODUCT)
@@ -110,6 +107,10 @@ class TestHome(TransactionCase):
         )
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.HomeProduct).with_user(client).home_dashboard()
+
+    def test_a_move_body_cannot_supply_the_backup_binding(self) -> None:
+        answer = Moves().move("control", "testing", build="fixture", backup_binding="another-host")
+        self.assertEqual(answer.status_code, 422)
 
     def test_record_only_production_check_survives_missing_inventory_and_yields_to_a_host(self) -> None:
         product = self._product("external")
