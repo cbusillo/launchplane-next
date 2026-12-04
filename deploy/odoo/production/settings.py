@@ -75,6 +75,8 @@ def prepare(settings: Settings, revision: str, image: str) -> None:
         "LAUNCHPLANE_ODOO_IMAGE": image,
         "ODOO_LISTEN_ADDRESS": "127.0.0.1",
     }
+    if Path("private/control-data.yaml").is_file():
+        variables["LAUNCHPLANE_CONTROL_DATA_COMPOSE"] = "private/control-data.yaml"
     write_file(Path(".env"), "".join(f"{key}={value}\n" for key, value in variables.items()))
 
 

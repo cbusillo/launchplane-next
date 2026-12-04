@@ -339,19 +339,29 @@ def on_bed(shell: list[str], *command: str) -> bytes:
 @contextmanager
 def connect(control: list[str], address: str, root: str, path: Path) -> Generator[BackupHost]:
     path.mkdir(mode=0o700)
-    deploy = shlex.quote(odoo_directory())
-    prepared = (
-        f"cd {deploy} && name=$(sed -n 's/^LAUNCHPLANE_DEFAULT_HOST=//p' .env); "
-        "name=${name:-paired-scratch}; web=tls/hosts/$name/current; "
-        'generation=$(basename "$(readlink -f "$web")"); '
-    )
-    endpoint = on_bed(control, "sh", "-ec", prepared + 'exec cat "tls/hosts/$name/address"').decode().strip()
+    if os.getenv("LP_CONTROL_BACKUP_BED") == "1":
+        prepared = ". /etc/launchplane-control-backup/receiver.env; "
+        read_address = 'printf "%s\n" "$LP_CONTROL_BACKUP_RECEIVER"'
+        sources = {
+            "ca.pem": '"$LP_CONTROL_BACKUP_CERTIFICATES/ca.pem"',
+            "cert.pem": '"$LP_CONTROL_BACKUP_CERTIFICATES/executor.pem"',
+            "key.pem": '"$LP_CONTROL_BACKUP_CERTIFICATES/executor-key.pem"',
+        }
+    else:
+        deploy = shlex.quote(odoo_directory())
+        prepared = (
+            f"cd {deploy} && name=$(sed -n 's/^LAUNCHPLANE_DEFAULT_HOST=//p' .env); "
+            "name=${name:-paired-scratch}; web=tls/hosts/$name/current; "
+            'generation=$(basename "$(readlink -f "$web")"); '
+        )
+        read_address = 'exec cat "tls/hosts/$name/address"'
+        sources = {
+            "ca.pem": '"$web/ca.pem"',
+            "cert.pem": '"$web/executor.pem"',
+            "key.pem": '"executor-tls/$name/$generation/key.pem"',
+        }
+    endpoint = on_bed(control, "sh", "-ec", prepared + read_address).decode().strip()
     assert urlsplit(endpoint).hostname == address
-    sources = {
-        "ca.pem": '"$web/ca.pem"',
-        "cert.pem": '"$web/executor.pem"',
-        "key.pem": '"executor-tls/$name/$generation/key.pem"',
-    }
     try:
         for name, remote in sources.items():
             (path / name).write_bytes(on_bed(control, "sh", "-ec", prepared + f"exec cat {remote}"))
