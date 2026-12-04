@@ -22,6 +22,7 @@ def answer(change: str) -> dict[str, int | str]:
 def publish(change: str, *, event: str = "push", stale: bool = False) -> None:
     candidate = answer(change)
     revision = str(candidate["revision"])
+    main = str(candidate.get("main", revision))
     candidate["event"] = event
     if stale:
         candidate["revision"] = serving()[0]
@@ -29,7 +30,9 @@ def publish(change: str, *, event: str = "push", stale: bool = False) -> None:
     response = shlex.quote(json.dumps(candidate))
     on_control(
         f"printf '%s' {response} > {FIXTURE}/answer.new && mv {FIXTURE}/answer.new {FIXTURE}/current.json && "
-        f"git -C {FIXTURE}/source.git update-ref refs/heads/main {revision}"
+        f"printf 'update refs/heads/main %s\nupdate refs/heads/bed-suite-passed %s\n' {main} {revision} "
+        f"| git -C {FIXTURE}/source.git update-ref --stdin && "
+        f"touch -d '5 minutes ago' {DEPLOY}/offline-backups/public-lookup"
     )
 
 
@@ -78,7 +81,7 @@ env.cr.commit()
 """
     )
     for refusal in ("pull_request", "stale"):
-        check = f"journalctl -u {UNIT} --grep='is not a push build of the current main tip' -o cat | wc -l"
+        check = f"journalctl -u {UNIT} --grep='is not a push build of the selected main commit' -o cat | wc -l"
         previous_refusals = int(on_control(check))
         publish("good", event="pull_request" if refusal == "pull_request" else "push", stale=refusal == "stale")
 
@@ -167,3 +170,22 @@ def test_release_retries_the_same_revision_after_the_backup_releases_its_lock() 
         on_control(f"systemctl stop step43-backup-lock; rm -f {FIXTURE}/backup-locked")
     wait_for(lambda: "production released" in release_result(candidate), 240)
     assert serving() == [str(answer(candidate)["revision"])] * 2
+
+
+def test_a_public_digest_with_wrong_attempt_labels_waits_under_the_lookup_limit() -> None:
+    candidate = "wrong-attempt"
+    before = serving()
+    start = on_control("date +%s").strip()
+    source = answer(candidate)
+    publish(candidate)
+    release_log = f"journalctl -u {UNIT} --since=@{start} -o cat"
+    wait_for(lambda: "labels do not match" in on_control(release_log), 45)
+    queries = shlex.quote(f"head_sha={source['revision']}|/runs/{source['run']}/attempts/")
+    request_count = f"journalctl -u step43-publisher --since=@{start} -o cat | grep -E {queries} | wc -l"
+    assert int(on_control(request_count)) == 2
+    finished = "Finished launchplane-production-release.service"
+    prior_ticks = on_control(release_log).count(finished)
+    wait_for(lambda: on_control(release_log).count(finished) > prior_ticks, 45)
+    assert int(on_control(request_count)) == 2
+    assert serving() == before
+    assert not release_result(candidate)
