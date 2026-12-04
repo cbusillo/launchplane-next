@@ -1,6 +1,7 @@
 from . import (
     backups,
     client,
+    contacts,
     controllers,
     decisions,
     home,
@@ -18,6 +19,7 @@ from .boundary import install
 __all__ = [
     "backups",
     "client",
+    "contacts",
     "controllers",
     "decisions",
     "home",

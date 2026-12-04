@@ -21,6 +21,7 @@ class Product(models.Model):
     public_address = fields.Char(string="Public production address", groups="base.group_system", copy=False)
     director_standing = fields.Boolean(string="Director's standing acceptance", groups="base.group_system", copy=False)
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
+    backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
     client_id = fields.Many2one(

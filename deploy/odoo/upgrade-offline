@@ -36,7 +36,6 @@ refuse_upgrade() {
         printf 'Control upgrade %s is activating. The database is ready. Run %q %s to finish it.\n' \
             "$name" "$PWD/upgrade-offline" "$recorded_image" >&2
     fi
-    if [[ $mode == --guard ]]; then exit 75; fi
     exit 1
 }
 
@@ -53,7 +52,6 @@ if (( lock_result )); then
     fi
     if read_upgrade; then refuse_upgrade; fi
     echo "Another control data operation is running. Retry after it finishes." >&2
-    if [[ $mode == --guard ]]; then exit 75; fi
     exit 1
 fi
 

@@ -1,0 +1,20 @@
+<odoo>
+    <record id="external_system_github" model="external.system">
+        <field name="name">GitHub</field>
+        <field name="code">github</field>
+        <field name="url">https://github.com</field>
+        <field name="applicable_model_ids" eval="[Command.link(ref('base.model_res_partner'))]"/>
+    </record>
+    <record id="external_system_people" model="external.system">
+        <field name="name">People</field>
+        <field name="code">people</field>
+        <field name="applicable_model_ids" eval="[Command.link(ref('base.model_res_partner'))]"/>
+    </record>
+    <record id="external_url_github_profile" model="external.system.url">
+        <field name="name">GitHub profile</field>
+        <field name="code">profile</field>
+        <field name="system_id" ref="external_system_github"/>
+        <field name="res_model_id" ref="base.model_res_partner"/>
+        <field name="template">{base}/{gid}</field>
+    </record>
+</odoo>

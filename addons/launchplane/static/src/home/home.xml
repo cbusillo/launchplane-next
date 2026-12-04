@@ -116,7 +116,14 @@
                                         <h3>Health</h3>
                                         <dl>
                                             <dt>Production uptime · 7 days</dt><dd>Unavailable</dd>
-                                            <dt t-out="row.backup_label"/><dd t-out="row.backup || 'No verified backup recorded'"/>
+                                            <dt>Last verified backup</dt>
+                                            <dd>
+                                                <span t-if="row.backup_status" data-tone="warning">
+                                                    <span class="lp_home_dot" aria-hidden="true"/> <t t-out="row.backup_status"/>
+                                                </span>
+                                                <t t-if="row.backup_status and row.backup"> · </t><t t-out="row.backup"/>
+                                                <t t-if="!row.backup and !row.backup_status">No verified backup recorded</t>
+                                            </dd>
                                             <dt>Last production check</dt>
                                             <dd t-out="row.production.age || (row.production.label ? 'Check unavailable' : 'No check yet')"/>
                                         </dl>

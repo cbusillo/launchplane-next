@@ -110,7 +110,19 @@ class Home extends Component {
             const state = worst([preview, testing, production]);
             const openQuestions = questions?.by_product[row.id];
             const questionCount = questions?.total === null ? null : (openQuestions?.count ?? 0);
-            return { ...row, previews, preview, testing, production, state, questionCount, firstQuestion: openQuestions?.first };
+            const backupExpired = row.backup_valid_until && this.age(row.backup_valid_until) >= 0;
+            return {
+                ...row,
+                previews,
+                preview,
+                testing,
+                production,
+                state,
+                questionCount,
+                firstQuestion: openQuestions?.first,
+                backup_status: backupExpired ? "Backup unread" : row.backup_status,
+                backup: backupExpired ? "" : row.backup,
+            };
         });
     }
 

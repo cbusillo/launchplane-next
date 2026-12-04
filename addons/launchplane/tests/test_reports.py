@@ -124,6 +124,14 @@ class TestReports(HttpCase):
         refused = self._rpc("launchplane.backup", "read", [backups[1:].ids, ["snapshot", "facts"]])
         self.assertIn("error", refused)
 
+    def test_client_cannot_replace_its_products_backup_binding(self) -> None:
+        client, product = self.accounts[0]
+        product["backup_binding"] = "assigned-by-admin"
+        self._sign_in(client)
+        refused = self._rpc("launchplane.product", "write", [product.ids, {"backup_binding": "another-host"}])
+        self.assertIn("error", refused)
+        self.assertEqual(product["backup_binding"], "assigned-by-admin")
+
     def test_request_links_file_and_find_only_tickets_for_that_request(self) -> None:
         client, product = self.accounts[0]
         self._sign_in(client)

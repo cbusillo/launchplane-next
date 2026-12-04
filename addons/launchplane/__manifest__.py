@@ -2,13 +2,14 @@
 {  # pyright: ignore[reportUnusedExpression]
     "name": "Launchplane",
     "summary": "Operate lanes and discuss product issues with Clients",
-    "version": "20.0.1.14.0",
+    "version": "20.0.1.15.0",
     "author": "Shiny Computers",
     "license": "LGPL-3",
-    "depends": ["mail", "authentik_sso", "house_standard", "helpdesk_mgmt_team_portal_scope"],
+    "depends": ["mail", "authentik_sso", "house_standard", "helpdesk_mgmt_team_portal_scope", "external_ids"],
     "application": True,
     "assets": {
         "web.assets_backend": ["launchplane/static/src/home/*"],
+        "web.assets_unit_tests": ["launchplane/static/tests/home.test.js"],
     },
     "post_load": "install",
     "data": [
@@ -28,5 +29,7 @@
         "security/decisions/ir.access.csv",
         "views/decisions.xml",
         "views/release_reviews.xml",
+        "data/contact_systems.xml",
+        "views/contacts.xml",
     ],
 }

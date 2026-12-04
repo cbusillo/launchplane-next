@@ -7,6 +7,7 @@
                 <field name="client_id"/><field name="responsible_id"/>
                 <field name="director_standing"/><field name="releases_held"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>
+                <field name="backup_binding" groups="base.group_system"/>
                 <field name="host_id" groups="base.group_system" options="{'no_create': True}"/>
             </group><group string="Lane sizing" groups="base.group_system" invisible="not sizing_lines">
                 <field name="sizing_lines" nolabel="1" readonly="1"/>
