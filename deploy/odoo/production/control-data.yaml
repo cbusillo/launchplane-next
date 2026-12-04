@@ -23,16 +23,8 @@ services:
         bind:
           create_host_path: false
   odoo:
-    environment:
-      LAUNCHPLANE_CONTROL_BACKUP: "1"
     volumes:
       - *filestore
-      - type: bind
-        source: /opt/launchplane-odoo/deploy/odoo/private/control-backup-status
-        target: /run/launchplane-control-backup
-        read_only: true
-        bind:
-          create_host_path: false
   worker:
     volumes:
       - *filestore
