@@ -53,7 +53,7 @@ class Home extends Component {
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            open: {},
+            open: {}, questions: null,
         });
         useListener(document, "visibilitychange", () => this.tick());
         const timer = window.setInterval(() => this.tick(), 1000);
@@ -71,11 +71,13 @@ class Home extends Component {
         try {
             const data = await this.orm.call("launchplane.product", "home_dashboard");
             this.state.rows = data.rows;
+            this.state.questions = data.questions;
             this.state.at = Date.parse(data.at);
             this.state.received = performance.now();
             this.tick();
         } catch {
             this.state.rows = [];
+            this.state.questions = null;
             this.state.failed = true;
         } finally {
             this.state.loading = false;
@@ -99,13 +101,16 @@ class Home extends Component {
     }
 
     get rows() {
+        const questions = this.state.questions;
         return this.state.rows.map((row) => {
             const previews = row.previews.map((lane) => this.cell(lane));
             const testing = this.cell(row.testing);
             const production = this.cell(row.production);
             const preview = previews.length ? worst(previews) : this.cell(row.preview);
             const state = worst([preview, testing, production]);
-            return { ...row, previews, preview, testing, production, state };
+            const openQuestions = questions?.by_product[row.id];
+            const questionCount = questions?.total == null ? null : (openQuestions?.count ?? 0);
+            return { ...row, previews, preview, testing, production, state, questionCount, firstQuestion: openQuestions?.first };
         });
     }
 
@@ -128,10 +133,25 @@ class Home extends Component {
         }
         const attention = rows.filter((row) => needsAttention(row.state));
         attention.sort((a, b) => rank(a.state) - rank(b.state));
+        const waiting = rows.filter((row) => !needsAttention(row.state) && row.questionCount > 0);
         return [
-            { name: "", rows: attention },
-            { name: "Calm", rows: rows.filter((row) => !needsAttention(row.state)) },
+            { name: "", rows: [...attention, ...waiting] },
+            { name: "Calm", rows: rows.filter((row) => !needsAttention(row.state) && !row.questionCount) },
         ];
+    }
+
+    showQuestions(product = null, question = null) {
+        const action = { ...this.state.questions.action };
+        if (product !== null) {
+            delete action.id;
+            delete action.path;
+            action.domain = [...action.domain, ["product_id", "=", product]];
+        }
+        if (question !== null) {
+            action.views = action.views.filter(([, type]) => type === "form");
+            action.res_id = question;
+        }
+        return this.action.doAction(action);
     }
 
     showRecords(model, product, id = null) {

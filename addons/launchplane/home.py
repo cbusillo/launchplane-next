@@ -1,11 +1,15 @@
 import json
+import logging
+from ast import literal_eval
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
-from odoo import api, models
-from odoo.exceptions import AccessError
+from odoo import api, fields, models
+from odoo.exceptions import AccessError, MissingError
+from psycopg2 import ProgrammingError
+from psycopg2.errors import QueryCanceled
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.instance import InstanceState, web_address_of
@@ -15,12 +19,15 @@ from launchplane.record import Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
 
 from . import inventory
+from .decisions import Question, is_director_session
 from .description import product_description
 from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
+
+_logger = logging.getLogger(__name__)
 
 type LaneKey = tuple[int, str]
 
@@ -186,6 +193,31 @@ def product_row(
     }
 
 
+def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
+    if not is_director_session(env):
+        return None
+    try:
+        with env.cr.savepoint(flush=False):
+            action = env.ref("launchplane.action_needs_you").read(
+                ["context", "domain", "name", "path", "res_model", "target", "type", "views"]
+            )[0]
+            scope = fields.Domain("product_id", "in", products) | fields.Domain("product_id", "=", False)
+            domain = fields.Domain(literal_eval(action["domain"])) & scope
+            # noinspection PyProtectedMember
+            groups = cast(
+                list[tuple[Product, int, int]],
+                records(env, Question)._read_group(domain, ["product_id"], ["__count", "id:min"]),  # pyright: ignore[reportPrivateUsage,reportUnknownMemberType]
+            )
+    except (AccessError, MissingError, ProgrammingError, QueryCanceled, ValueError, SyntaxError) as error:
+        _logger.warning("Could not read open questions for Home (%s)", type(error).__name__)
+        return {"total": None, "by_product": {}, "action": None}
+    return {
+        "total": sum(count for _, count, _ in groups),
+        "by_product": {product.id: {"count": count, "first": first} for product, count, first in groups if product},
+        "action": {**action, "domain": list(domain)},
+    }
+
+
 class HomeProduct(models.Model):
     _inherit = "launchplane.product"
 
@@ -233,4 +265,5 @@ class HomeProduct(models.Model):
                 for product in products
             ],
             "at": datetime.now(UTC).isoformat(),
+            "questions": _open_questions(self.env, products.ids),
         }

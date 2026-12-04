@@ -34,10 +34,18 @@
                             </div>
                         </article>
                     </section>
+                    <section t-if="this.state.questions" class="lp_home_question_total" aria-label="Open questions">
+                        <h2 class="lp_home_muted">Needs you</h2>
+                        <button t-if="this.state.questions.total" type="button" class="btn btn-link p-0 lp_home_muted"
+                                aria-label="Open all questions" t-on-click="() => this.showQuestions()" t-out="this.state.questions.total"/>
+                        <span t-elif="this.state.questions.total === 0" class="lp_home_muted">0</span>
+                        <span t-else="" class="lp_home_muted">Count unavailable</span>
+                    </section>
                     <p t-if="!this.state.rows.length" class="lp_home_muted">No products registered</p>
-                    <section t-else="" class="lp_home_products" aria-label="Products">
+                    <section t-else="" class="lp_home_products" aria-label="Products" t-att-class="{lp_home_with_questions: this.state.questions}">
                         <div class="lp_home_grid lp_home_columns" aria-hidden="true">
-                            <span>Product</span><span>Preview</span><span>Testing</span><span>Production</span><span>Needs you</span>
+                            <span>Product</span><span>Preview</span><span>Testing</span><span>Production</span>
+                            <span t-if="this.state.questions">Needs you</span>
                         </div>
                         <t t-foreach="this.groups" t-as="group" t-key="group.name">
                             <h2 t-if="group.name and group.rows.length" class="lp_home_calm" t-out="group.name"/>
@@ -63,11 +71,21 @@
                                        t-call-context="{cell: row.testing, column: 'Testing', empty: 'No testing lane recorded'}"/>
                                     <t t-call="launchplane.HomeCell"
                                        t-call-context="{cell: row.production, column: 'Production', empty: 'No production check yet'}"/>
-                                    <div class="lp_home_cell lp_home_muted">
-                                        <span class="lp_home_mobile_label">Needs you</span>Count unavailable
+                                    <div t-if="this.state.questions" class="lp_home_cell lp_home_question_count lp_home_muted">
+                                        <span class="lp_home_mobile_label">Needs you</span>
+                                        <button t-if="row.questionCount" type="button" class="btn btn-link p-0 lp_home_muted"
+                                                t-att-aria-label="'Open questions · ' + row.name" t-on-click="() => this.showQuestions(row.id)"
+                                                t-out="row.questionCount"/>
+                                        <span t-elif="row.questionCount === 0">0</span>
+                                        <span t-else="">Count unavailable</span>
                                     </div>
                                 </div>
                                 <div t-att-id="'lp_home_detail_' + row.id" t-att-hidden="!this.state.open[row.id]" class="lp_home_detail">
+                                    <div t-if="row.firstQuestion" class="lp_home_question_detail lp_home_muted">
+                                        <span>Question <t t-out="row.firstQuestion"/></span>
+                                        <button type="button" class="btn btn-link p-0 lp_home_muted"
+                                                t-on-click="() => this.showQuestions(row.id, row.firstQuestion)">Open question</button>
+                                    </div>
                                     <section>
                                         <h3>Lanes</h3>
                                         <t t-set="lanes" t-value="[...row.previews, row.testing, row.production].filter((lane) => lane.observed or lane.label or lane.pr)"/>

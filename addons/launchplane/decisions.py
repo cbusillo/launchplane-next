@@ -18,11 +18,16 @@ QUESTION_FIELDS = {"subject", "recommendation", "product_id", "step"}
 PROPOSAL_FIELDS = {"reading", "alternatives", "ambiguous"}
 
 
-def _director_session(env: api.Environment) -> None:
+def is_director_session(env: api.Environment) -> bool:
     if http.request and not env.su:
         incoming = cast(RoutedRequest, cast(object, http.request))
-        if incoming.session.uid == env.uid and "Authorization" not in incoming.httprequest.headers and has_group(env, DIRECTOR):
-            return
+        return incoming.session.uid == env.uid and "Authorization" not in incoming.httprequest.headers and has_group(env, DIRECTOR)
+    return False
+
+
+def _director_session(env: api.Environment) -> None:
+    if is_director_session(env):
+        return
     # noinspection PyProtectedMember
     raise AccessError(env._("Only the Director can answer or confirm a decision in a signed-in session."))  # pyright: ignore[reportUnknownMemberType]
 
