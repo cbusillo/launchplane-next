@@ -5,7 +5,7 @@
     "version": "20.0.1.12.0",
     "author": "Shiny Computers",
     "license": "LGPL-3",
-    "depends": ["mail", "authentik_sso", "house_standard", "helpdesk_mgmt_team_portal_scope"],
+    "depends": ["mail", "portal", "auth_oauth", "authentik_sso", "house_standard", "helpdesk_mgmt_team_portal_scope", "web"],
     "application": True,
     "assets": {
         "web.assets_backend": ["launchplane/static/src/home/*"],

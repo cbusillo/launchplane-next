@@ -242,7 +242,6 @@ END_POINTS: dict[str, Callable[[], bool]] = {
 }
 
 
-@pytest.mark.usefixtures("ledger")
 @pytest.mark.parametrize("part", BEGIN_POINTS.values(), ids=BEGIN_POINTS.keys())
 def test_beginning_maintenance_killed_at_this_point_is_finished_by_asking_again(ledger: LaneView, part: str) -> None:
     write_row("before the kill")

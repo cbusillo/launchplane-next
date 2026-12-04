@@ -1,0 +1,36 @@
+schema_version = 1
+tenant = "launchplane-next"
+
+[workspace]
+name = "launchplane-next"
+python = "3.14"
+
+[repos.tenant]
+name = "launchplane-next"
+path = "."
+
+[repos.devkit]
+name = "odoo-devkit"
+repository = "cbusillo/odoo-devkit"
+ref = "7923e73ee139e37ef00780668d27b93b37489f7e"
+
+[repos.shared_addons]
+name = "odoo-shared-addons"
+build_context = "shared"
+modules = ["authentik_sso", "authentik_sso_login", "house_standard", "environment_banner", "test_support"]
+
+[runtime]
+context = "launchplane-next"
+instance = "local"
+database = "launchplane_odoo"
+addons_paths = ["sources/tenant/addons", "sources/shared-addons"]
+
+[ide]
+mode = "tenant_repo"
+focus_paths = ["addons", "src", "tests", "workspace.toml"]
+attached_paths = ["sources/shared-addons"]
+
+[ide.image_addons]
+compose_file = "deploy/odoo/compose.yaml"
+service = "odoo"
+base_stage = "production"

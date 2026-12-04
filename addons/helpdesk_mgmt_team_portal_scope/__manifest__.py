@@ -7,7 +7,7 @@
     "category": "After-Sales",
     "license": "AGPL-3",
     "author": "Shiny Computers",
-    "depends": ["helpdesk_mgmt"],
+    "depends": ["helpdesk_mgmt", "mail", "portal"],
     "data": ["security/access.xml", "views/team.xml", "views/portal.xml"],
     "installable": True,
 }

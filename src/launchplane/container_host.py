@@ -301,7 +301,7 @@ class ContainerHost:
         self.inventory_deadline: float | None = None
         self.inventory_generations: Callable[[OnHost], set[str]] | None = None
         root = os.environ.get("LAUNCHPLANE_STORAGE_DATASET", "") if storage_root is None else storage_root
-        self.storage = None
+        self.storage: Storage | None = None
         if root:
             self.storage = (
                 Storage(root, partial(read_storage_on, client, address)) if restricted else Storage.on(client, address, root)

@@ -1,4 +1,15 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>cbusillo/.github//renovate/default"]
+  "extends": ["github>cbusillo/.github//renovate/default"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^scripts\\/inspect$/"],
+      "matchStrings": ["(?:^|\\n)CATALOG_COMMIT=(?<currentDigest>[0-9a-f]{40})(?:\\n|$)"],
+      "currentValueTemplate": "main",
+      "depNameTemplate": "cbusillo/agent-catalog",
+      "packageNameTemplate": "https://github.com/cbusillo/agent-catalog",
+      "datasourceTemplate": "git-refs"
+    }
+  ]
 }

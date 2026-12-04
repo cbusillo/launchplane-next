@@ -4,7 +4,6 @@ from collections.abc import Iterator
 import pytest
 
 from tests.bed import odoo_exec, reset_worker_restart_budget
-from tests.given_secrets import GivenSecrets
 from tests.website_builds import prepare_websites
 
 collect_ignore: list[str] = []
@@ -12,12 +11,6 @@ if not os.getenv("LAUNCHPLANE_PEOPLE_PROOF"):
     collect_ignore.append("test_bed_people.py")
 if not os.getenv("LAUNCHPLANE_ODOO_URL"):
     collect_ignore.append("test_odoo_running.py")
-
-
-# The secrets the record's gate knows. A test changes what is seen to say what containers hold at that moment.
-@pytest.fixture
-def secrets() -> GivenSecrets:
-    return GivenSecrets()
 
 
 @pytest.fixture(autouse=True)

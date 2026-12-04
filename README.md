@@ -6,6 +6,38 @@ A product can be maintained without anyone touching Launchplane. That is the tes
 
 Clients file and discuss issues, see their products, and accept their releases. The full interface comes after the product works.
 
+## Inspect the checkout
+
+On a Mac with `uv` and `jq`, run `uv sync --locked` and `./scripts/inspect`.
+The Agent Catalog runs PyCharm on a private copy. It returns 0 for clean, 1 for
+findings, or 2 for UNKNOWN. The first run installs its pinned PyCharm build.
+
+Use the Launchplane workspace manifest to prepare sources for the IDE. Check
+out the devkit ref from [workspace.toml](workspace.toml) and set
+`ODOO_DEVKIT_REPO` to that checkout. Set `ODOO_SOURCE` to a clean Odoo
+checkout outside this repository. Set `ODOO_SERIES` and `ODOO_COMMIT` from
+the base image index's `io.github.cbusillo.odoo-series` and
+`io.github.cbusillo.odoo-source-revision` annotations and use that commit for
+the checkout. Read the index with `docker buildx imagetools inspect --raw`
+using the image reference in the `production` stage of
+[the Dockerfile](deploy/odoo/Dockerfile).
+
+Devkit uses Compose and Buildx to resolve the shared add-on pin and extract
+the base image's add-ons, including Helpdesk. Set `ODOO_WORKSPACE_ROOT` to
+a separate workspace directory outside the checkout for each linked worktree.
+
+```sh
+uv run --project "$ODOO_DEVKIT_REPO" --locked platform workspace sync \
+  --manifest "$PWD/workspace.toml"
+uv run --project "$ODOO_DEVKIT_REPO" --locked platform workspace prepare-ide \
+  --manifest "$PWD/workspace.toml" --odoo-source "$ODOO_SOURCE" \
+  --odoo-series "$ODOO_SERIES" --odoo-commit "$ODOO_COMMIT"
+```
+
+Devkit writes the source roots into ignored PyCharm metadata. The pinned
+catalog version omits that metadata from its private copy, so the inspection
+verdict for this repository is UNKNOWN until the catalog can see those roots.
+
 ## Watch Launchplane in Odoo
 
 The isolated lane-lifecycle watch on bed 1 uses control loopback port 8733. From the Studio, run `bash /Volumes/Developer-Artifacts/task-evidence/direction/builder-watch/step-33-correction-proof/watch.sh`. The skeleton deployment uses port 8701 below.

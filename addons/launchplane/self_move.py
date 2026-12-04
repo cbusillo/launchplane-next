@@ -285,7 +285,7 @@ class BedLanes(Lanes):
                 if part.generation != witness.generation and not part.is_update and part.container == original_name
             ]
             if verdict is Verdict.COMMITTED or route.in_maintenance:
-                serving = next(iter(candidates), None) if len(candidates) == 1 else None
+                serving = candidates[0] if len(candidates) == 1 else None
             else:
                 serving = lane.active
             if serving is not None:
