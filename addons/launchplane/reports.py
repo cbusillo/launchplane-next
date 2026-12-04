@@ -3,6 +3,8 @@ from typing import Any, Literal, Self
 from odoo import api, fields, models
 from odoo.exceptions import ValidationError
 
+from launchplane.public_check import public_url
+
 from .description import Description
 
 
@@ -15,6 +17,7 @@ class Product(models.Model):
     name = fields.Char(compute="_compute_name", inverse="_inverse_name", store=True, required=True, copy=True)
     label = fields.Char(string="Display label")
     description = Description()
+    public_address = fields.Char(string="Public production address", groups="base.group_system", copy=False)
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
     client_id = fields.Many2one(
@@ -24,6 +27,18 @@ class Product(models.Model):
         related="team_id.user_id", string="Report owner", readonly=False, store=True, required=True, copy=True
     )
     _unique_team = models.Constraint("UNIQUE(team_id)", "A Helpdesk team can represent only one product.")
+
+    @api.constrains("public_address")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _check_public_address(self) -> None:
+        for product in self:
+            if address := product.public_address:
+                try:
+                    public_url(address)
+                except ValueError:
+                    # noinspection PyProtectedMember
+                    raise ValidationError(
+                        self.env._("Enter a public HTTPS address without sign-in details, a query, or a fragment.")  # pyright: ignore[reportUnknownMemberType]
+                    ) from None
 
     @api.depends("team_id.name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_name(self) -> None:

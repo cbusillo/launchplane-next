@@ -1,15 +1,21 @@
+import asyncio
 import json
 import logging
 from ast import literal_eval
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from os import getenv
 from pathlib import Path
+from threading import Event
+from time import monotonic
 from typing import Any, cast
 
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, MissingError
+from odoo.http import request
+from odoo.orm.registry import Registry
+from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
@@ -18,10 +24,12 @@ from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
+from launchplane.public_check import Outcome, Result, Target, check_products
 from launchplane.record import Stands
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAddressJudged
 
 from . import inventory
+from .controllers import current as current_request
 from .decisions import Question, is_director_session
 from .description import product_description
 from .hosts import default_host_record
@@ -30,11 +38,115 @@ from .people import has_group
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
+type LaneKey = tuple[int, str]
+CONTROL_STATUS = Path("/run/launchplane-control-backup/status.json")
+PUBLIC_CHECK_INTERVAL = 30
 _logger = logging.getLogger(__name__)
 
-type LaneKey = tuple[int, str]
 
-CONTROL_STATUS = Path("/run/launchplane-control-backup/status.json")
+class PublicCheck(models.Model):
+    _name = "launchplane.public.check"
+    _description = "Public production check"
+
+    product_id = fields.Many2one("launchplane.product", required=True, ondelete="cascade", index=True)
+    address = fields.Char(required=True)
+    health_path = fields.Char(required=True)
+    outcome = fields.Selection([(value.value, value.value) for value in Outcome], required=True)  # pyright: ignore[reportArgumentType]
+    reason = fields.Char()
+    observed = fields.Datetime(required=True)
+    previous_observed = fields.Datetime()
+    checked = fields.Datetime()
+    latest = fields.Boolean()
+
+    _one_latest = models.UniqueIndex("(product_id) WHERE latest")
+
+
+def latest_public_checks(env: api.Environment, products: list[int]) -> dict[int, PublicCheck]:
+    rows = records(env, PublicCheck).sudo().search([("latest", "=", True), ("product_id", "in", products)])
+    return {row["product_id"].id: row for row in rows}
+
+
+def public_targets(env: api.Environment) -> dict[int, Target]:
+    products = records(env, Product).search([("public_address", "!=", False), ("host_id", "=", False)])
+    registrations = records(env, LaneRegistration).search([("product_id", "in", products.ids)])
+    managed = set(registrations["product_id"].ids)
+    return {
+        row.ids[0]: Target(row["public_address"], product_description(row["description"]).health_path)
+        for row in products
+        if row.ids[0] not in managed
+    }
+
+
+def same_target(row: PublicCheck | None, target: Target) -> bool:
+    return bool(row and row.address == target.address and row.health_path == target.health_path)
+
+
+def save_public_checks(env: api.Environment, targets: dict[int, Target], results: dict[int, Result]) -> None:
+    model = records(env, PublicCheck)
+    latest = latest_public_checks(env, list(results))
+    current = public_targets(env)
+    new: list[dict[str, Any]] = []
+    for number, result in results.items():
+        target = targets[number]
+        if current.get(number) != target:
+            continue
+        row = latest.get(number)
+        at = result.at.replace(tzinfo=None)
+        previous = row.observed if row else False
+        if previous and previous >= at:
+            continue
+        same = same_target(row, target)
+        previous_check = row.checked if row and same else False
+        values = {
+            "product_id": number,
+            "address": target.address,
+            "health_path": target.health_path,
+            "outcome": result.outcome.value,
+            "reason": result.reason,
+            "observed": at,
+            "checked": previous_check if result.outcome is Outcome.STUCK else at,
+        }
+        gap = bool(previous and at - previous > timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL))
+        if not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK):
+            new.append(values | {"previous_observed": previous if same else False})
+        if row:
+            row.write(values)
+        else:
+            new.append(values | {"latest": True})
+    if new:
+        model.create(new)
+
+
+def sweep_public_checks(registry: Registry, stopped: Event) -> None:
+    with registry.cursor() as cursor:
+        env = api.Environment(cursor, SUPERUSER_ID, {})
+        targets = public_targets(env)
+        last_attempt = {
+            number: at.replace(tzinfo=UTC)
+            for number, row in latest_public_checks(env, list(targets)).items()
+            if (at := row.observed)
+        }
+        order = sorted(targets, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
+    if not targets or stopped.is_set():
+        return
+    try:
+        results = asyncio.run(check_products({number: targets[number] for number in order}))
+    except Exception:
+        _logger.exception("The public production sweep failed.")
+        results = {number: Result(Outcome.STUCK, "Public check unavailable") for number in targets}
+    if results and not stopped.is_set():
+        with registry.cursor() as cursor:
+            save_public_checks(api.Environment(cursor, SUPERUSER_ID, {}), targets, results)
+
+
+def run_public_checks(registry: Registry, stopped: Event) -> None:
+    while not stopped.is_set():
+        next_sweep = monotonic() + PUBLIC_CHECK_INTERVAL
+        try:
+            sweep_public_checks(registry, stopped)
+        except Exception:
+            _logger.exception("Could not read or save public production checks.")
+        stopped.wait(max(0, next_sweep - monotonic()))
 
 
 @dataclass(frozen=True)
@@ -143,6 +255,18 @@ def lane_card(name: str, check: LaneCheck | None, surface: Surface, serving: Mov
     }
 
 
+def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None) -> dict[str, Any]:
+    if not check or not same_target(check, target):
+        return card | {"url": target.address}
+    return card | {
+        "label": check.outcome,
+        "reason": check.reason or "",
+        "checked": check.checked.replace(tzinfo=UTC).isoformat() if check.checked else None,
+        "observed": check.observed.replace(tzinfo=UTC).isoformat() if check.observed else None,
+        "url": target.address,
+    }
+
+
 def control_backup_age() -> str:
     status = read_control_backup_status(CONTROL_STATUS)
     if status is None:
@@ -171,6 +295,7 @@ def product_row(
     latest: dict[LaneKey, MoveRequest],
     generations: dict[tuple[int, str], MoveRequest],
     data: DataHealth,
+    public: PublicCheck | None,
 ) -> dict[str, Any]:
     product_id = product.ids[0]
     description = product_description(product["description"])
@@ -196,6 +321,8 @@ def product_row(
     last_production = latest.get((product_id, "production"))
     testing, production = cards.pop("testing"), cards.pop("production")
     host = product["host_id"]
+    if not host and not registered and not checks and (address := product["public_address"]):
+        production = public_card(production, Target(address, description.health_path), public)
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
     control_backup = product.name == CONTROL_PRODUCT and getenv("LAUNCHPLANE_CONTROL_BACKUP") == "1"
     product_backup = data.backup_age or ("Backup unread" if data.status == "Backup unread" else "")
@@ -256,6 +383,8 @@ class HomeProduct(models.Model):
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only administrators can open Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
         products = records(self.env, Product).search([])
+        signed_in = not request or current_request.session.uid == self.env.uid
+        public = latest_public_checks(self.env, products.ids) if signed_in else {}
         try:
             snapshot = inventory.read_snapshot(self.env)
         except inventory.InventoryUnavailable:
@@ -289,7 +418,16 @@ class HomeProduct(models.Model):
         }
         return {
             "rows": [
-                product_row(product, observed, registered[product.ids[0]], moves, latest, generations, backups[product.ids[0]])
+                product_row(
+                    product,
+                    observed,
+                    registered[product.ids[0]],
+                    moves,
+                    latest,
+                    generations,
+                    backups[product.ids[0]],
+                    public.get(product.ids[0]),
+                )
                 for product in products
             ],
             "at": datetime.now(UTC).isoformat(),

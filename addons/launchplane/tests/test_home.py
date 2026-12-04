@@ -1,13 +1,17 @@
+import os
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from odoo import fields, models
-from odoo.exceptions import AccessError
+from odoo.exceptions import AccessError, ValidationError
+from odoo.orm.registry import Registry
 from odoo.tests import TransactionCase
 from psycopg2 import ProgrammingError
 from werkzeug.datastructures import Headers
@@ -17,6 +21,7 @@ from launchplane.control_release import PRODUCT
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
+from launchplane.public_check import Outcome, Result
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
 from .. import decisions, home, inventory
@@ -105,6 +110,90 @@ class TestHome(TransactionCase):
         )
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.HomeProduct).with_user(client).home_dashboard()
+
+    def test_record_only_production_check_survives_missing_inventory_and_yields_to_a_host(self) -> None:
+        product = self._product("external")
+        product.public_address = "https://example.com"
+        at = datetime.now(UTC).replace(microsecond=0)
+        home.save_public_checks(self.env, home.public_targets(self.env), {product.ids[0]: Result(Outcome.HEALTHY, at=at)})
+        with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
+            cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertEqual(cell["label"], "Healthy")
+            self.assertEqual(cell["observed"], at.isoformat())
+            self.assertEqual(cell["checked"], cell["observed"])
+            self.assertEqual(cell["url"], product.public_address)
+            product.public_address = "https://example.org"
+            cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertEqual(cell["label"], "")
+            product.public_address = "https://example.com"
+            with TemporaryDirectory() as root, patch.dict(os.environ, {"LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS": root}):
+                prepared = Path(root) / "hosts" / "external-host"
+                prepared.mkdir(parents=True)
+                (prepared / "address").write_text("tcp://external.test:2376")
+                (prepared / "current").symlink_to("fixture")
+                host = self.env["launchplane.host"].create({"name": "external-host"})
+            product.host_id = host
+            self.assertNotIn(product.id, home.public_targets(self.env))
+            cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertEqual(cell["label"], "")
+
+    def test_latest_attempt_ages_separately_from_its_last_conclusive_check(self) -> None:
+        product = self._product("external")
+        product.public_address = "https://example.com"
+        targets = home.public_targets(self.env)
+        start = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=1)
+        for offset, outcome in [(0, Outcome.HEALTHY), (10, Outcome.HEALTHY), (20, Outcome.STUCK), (30, Outcome.STUCK)]:
+            home.save_public_checks(self.env, targets, {product.ids[0]: Result(outcome, at=start + timedelta(seconds=offset))})
+        model = records(self.env, home.PublicCheck)
+        rows = model.search([("product_id", "=", product.id)], order="observed")
+        self.assertEqual(
+            [(row.latest, row.outcome, row.observed) for row in rows],
+            [
+                (False, Outcome.HEALTHY, start.replace(tzinfo=None)),
+                (False, Outcome.STUCK, (start + timedelta(seconds=20)).replace(tzinfo=None)),
+                (True, Outcome.STUCK, (start + timedelta(seconds=30)).replace(tzinfo=None)),
+            ],
+        )
+        with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
+            cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+        self.assertEqual(cell["label"], "Stuck")
+        self.assertEqual(cell["observed"], (start + timedelta(seconds=30)).isoformat())
+        self.assertEqual(cell["checked"], (start + timedelta(seconds=10)).isoformat())
+
+    def test_public_checks_have_no_direct_admin_model_access(self) -> None:
+        with cast(TestCase, self).assertRaises(AccessError):
+            records(self.env, home.PublicCheck).with_user(self.env.ref("base.user_admin")).search([])
+
+    def test_the_sweep_records_stuck_and_returns_when_the_checker_raises(self) -> None:
+        product = self._product("external")
+        product.public_address = "https://example.com"
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        with patch.object(home, "check_products", side_effect=RuntimeError("fixture failure")), self.assertLogs(home.__name__):
+            home.sweep_public_checks(registry, Event())
+        check = home.latest_public_checks(self.env, product.ids)[product.ids[0]]
+        self.assertEqual(check.outcome, Outcome.STUCK)
+        self.assertTrue(check.observed)
+        self.assertFalse(check.checked)
+
+    def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
+        product = self._product("external")
+        product.public_address = "https://example.com"
+        number = product.ids[0]
+        targets = home.public_targets(self.env)
+        start = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+        for offset in [0, 30, 180, 210]:
+            home.save_public_checks(self.env, targets, {number: Result(Outcome.HEALTHY, at=start + timedelta(seconds=offset))})
+        model = records(self.env, home.PublicCheck)
+        first, recovered = model.search([("product_id", "=", number), ("latest", "=", False)], order="observed")
+        self.assertFalse(first.previous_observed)
+        self.assertEqual(recovered.previous_observed, (start + timedelta(seconds=30)).replace(tzinfo=None))
+        self.assertEqual(recovered.observed, (start + timedelta(seconds=180)).replace(tzinfo=None))
+
+    def test_public_address_cannot_include_login_details(self) -> None:
+        product = self._product("external")
+        with cast(TestCase, self).assertRaises(ValidationError), self.env.cr.savepoint():
+            product.public_address = "https://user:password@example.com"
 
     def _director(self) -> models.BaseModel:
         admin = self.env.ref("base.user_admin")

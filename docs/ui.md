@@ -31,6 +31,18 @@ The accepted mockup is revision 4 on the [Launchplane home mockups](https://clau
 9. **Truncate the title, never the age or the reason.** The end of a line is usually the part that matters.
 10. **Every element says what it is for.** If no one can say what a block is for, or which protection it serves, it goes.
 
+For a product registered without a host, set **Public production address** on its product form. Use the final HTTPS address if the site redirects to another host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Refresh Home to pick up the next result.
+
+An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering.
+
+## Known limits
+
+A proxy can return a generic web server page with HTTP 200 while the product is down. The public check rejects the stock nginx page. Other default pages can still read as Healthy.
+
+A sign-in door can return HTTP 401 while the app behind it is down. Home shows Healthy because the door answers.
+
+A short checker outage can fall entirely between the two HTTPS reference probes. A product request that fails during that gap can show Down.
+
 ## How a screen gets right
 
 - Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.
