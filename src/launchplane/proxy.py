@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from html.parser import HTMLParser
 from importlib.resources import files
+from math import ceil
 from pathlib import PurePosixPath
 from typing import Protocol
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
@@ -549,12 +550,11 @@ class TraefikProxy:
         text = "" if container is None else route_text(web_address, container, generation, attempt, port, events=events)
         return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address))
 
-    @staticmethod
-    def fetch_command(*request: str) -> list[str]:
-        return ["wget", "-q", "-O", "/dev/null", "-T", str(CHECK_REQUEST_SECONDS), *request]
-
-    def request_instance(self, container: str, health_path: str, port: int = DEFAULT_HTTP_PORT) -> CommandResult:
-        return self.host.run_in(PROXY_NAME, self.fetch_command(instance_url(container, port) + health_path))
+    def request_instance(
+        self, container: str, health_path: str, port: int = DEFAULT_HTTP_PORT, *, seconds: int = CHECK_REQUEST_SECONDS
+    ) -> CommandResult:
+        url = instance_url(container, port) + health_path
+        return self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "/dev/null", "-T", str(seconds), url])
 
     def check_page(self, container: str, port: int, health_path: str = "/") -> None:
         result = self.host.run_in(
@@ -644,14 +644,16 @@ wget -q -O - -T "$1" "$2" | awk '
         return candidate_page
 
     def await_steady_http(self, container: str, health_path: str, port: int, *, page: bool = True) -> None:
-        started = self.clock()
+        now = self.clock()
+        deadline = now + self.check_deadline_seconds
         answering_since: float | None = None
         while True:
-            result = self.request_instance(container, health_path, port)
+            seconds = max(1, ceil(deadline - now)) if answering_since is None else CHECK_REQUEST_SECONDS
+            result = self.request_instance(container, health_path, port, seconds=seconds)
             now = self.clock()
             if not result.succeeded:
                 answering_since = None
-                if now - started >= self.check_deadline_seconds:
+                if now >= deadline:
                     raise CheckFailed(
                         f"{instance_url(container, port)}{health_path} did not answer the proxy with success "
                         f"within {self.check_deadline_seconds:g} s: {result.output}"
