@@ -268,7 +268,8 @@ class BedLanes(Lanes):
         if connection is None:
             raise Stopped("Connect the production backup source before starting this release.")
         with connection.open(self.scratch) as source:
-            production = Lanes(source, connection.proxy(source), lambda _product: accepted.description)
+            description = accepted.description
+            production = Lanes(source, connection.proxy(source), lambda _product: description)
             address = web_address_of(target.product, target.lane)
             route = production.read(ROUTES_ONLY).proxy.route_of(address)
             verdict = production.gate(witness).verdict(address, witness.generation).verdict
@@ -289,6 +290,8 @@ class BedLanes(Lanes):
                 serving = lane.active
             if serving is not None:
                 original = self.store.released_product(serving, proof.registration)
+                if serving.build == target.build:
+                    description = accepted.description.model_copy(update={"sizing": original.sizing})
             elif verdict is not Verdict.COMMITTED and (route.in_maintenance or not witness.cancel_asked()):
                 raise NeedsOperator("The original instance could not be identified for recovery.")
             if (
@@ -304,7 +307,7 @@ class BedLanes(Lanes):
                 verify_release(action)
 
             return production.move_with_backup(
-                target.model_copy(update={"published": True, "settings_revision": accepted.description.settings_revision}),
+                target.model_copy(update={"published": True, "settings_revision": description.settings_revision}),
                 witness.generation,
                 witness.attempt,
                 witness,
@@ -376,9 +379,10 @@ class BedLanes(Lanes):
                 raise Waiting("Testing is changing. The preview will use its data after that move finishes.")
             holds_turn: Callable[[], bool] = held
             source = self.testing_source(target.product)
-            self.scratch.discard_restores(target.product, target.lane, generation)
             if source is None:
                 return None
+            self.check_deployment_room(target.product, target.lane, product, witness)
+            self.scratch.discard_restores(target.product, target.lane, generation)
             prepared = target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision})
             fresh = FreshNames(self.name_fresh(prepared).container, f"preview-{generation}-{attempt}")
 
@@ -427,6 +431,7 @@ class BedLanes(Lanes):
         if verdict is Verdict.COMMITTED:
             description = self.store.staged_refresh_settings(request, self.store.product(product))
         else:
+            self.check_deployment_room(product, lane, description, witness)
             self.scratch.discard_restores(product, lane, generation)
         replica: Snapshot | None = None
         if verdict is Verdict.NONE and not witness.cancel_asked():
@@ -450,7 +455,7 @@ class BedLanes(Lanes):
             result = settle(
                 *self.judging(product, lane, description, Work.REFRESH),
                 decide,
-                partial(self.take_refresh, request, replica, description.testing_settings),
+                partial(self.take_refresh, request, replica, description.lane_settings()),
                 witness,
             )
         except Cancelled as error:

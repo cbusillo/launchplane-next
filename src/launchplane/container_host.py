@@ -21,6 +21,7 @@ from docker.errors import APIError, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
 from docker.types import EndpointConfig
+from pydantic import ValidationError
 
 from launchplane.data_set import (
     CLIENT_PASSWORD_VARIABLE,
@@ -76,6 +77,7 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
+from launchplane.docker_sizing import HostCapacity, charged_for, configured_limit, enforced_limit
 from launchplane.host_images import HostImages
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
@@ -96,6 +98,7 @@ from launchplane.instance import (
     new_password,
 )
 from launchplane.job_egress import EGRESS_OUTSIDE, EGRESS_RULES, EGRESS_STAMP, TRAEFIK_IMAGE, command_for, egress_name, routes_for
+from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
 from launchplane.steps import CloneDataSet, Initialize, RestoreDataSet, Update
 from launchplane.storage import DATA, HELPER_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_storage_on
 from launchplane.telling import NOBODY, Said, Witness
@@ -174,6 +177,7 @@ class RunOptions:
     ports: dict[int, int] = field(default_factory=dict[int, int])
     restart: RestartPolicy = STAYS_STOPPED_WHEN_STOPPED
     user: str | None = None
+    limit: Limit | None = None
 
 
 def endpoints(networks: dict[str, list[str]]) -> dict[str, EndpointConfig]:
@@ -348,6 +352,49 @@ class ContainerHost:
 
     def system_information(self) -> object:
         return self.client.api.info()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
+    def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None:
+        try:
+            room, observed = self.deployment_capacity()
+        except (ContainerHostError, ValidationError) as error:
+            if not first:
+                raise ContainerHostError("Could not read deployment capacity. Retry when the host answers.") from error
+            by.tell("check capacity · Host use could not be read for the lane's first deployment.", None)
+            return
+        cpu = room.cpu_millis - sum(used.cpu_millis for used, _ in observed)
+        memory = room.memory - sum(used.memory for used, _ in observed)
+        if any(estimated for _, estimated in observed):
+            by.tell("check capacity · Uncapped containers count at observed use plus headroom.", None)
+        by.tell("check capacity · Storage helpers, backup jobs and one-shot updates have no reserved allowance.", None)
+        if limit.cpu_millis > cpu or limit.memory > memory:
+            needed = f"{limit.cpu_millis / MILLICPU:g} CPU and {limit.memory // MIB} MiB"
+            left = f"{max(0, cpu) / MILLICPU:g} CPU and {max(0, memory) // MIB} MiB"
+            why = f"Deployment needs {needed}. The host has {left} left."
+            if not first:
+                raise ContainerHostRefused(why)
+            by.tell(f"check capacity · {why} This is the lane's first deployment.", None)
+
+    def deployment_capacity(self) -> tuple[Limit, list[tuple[Limit, bool]]]:
+        with attempting("Reading deployment capacity", self.address):
+            host = HostCapacity.model_validate(self.system_information())
+            containers = self.client.containers.list(ignore_removed=True)
+            with ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE) as readers:
+                use = partial(charged_for, host)
+                observed = list(readers.map(use, containers))
+        return room_after_reserve(host.cpu_count * MILLICPU, host.memory), observed
+
+    def enforces_sizing(self, names: list[tuple[str, Limit]]) -> bool:
+        with attempting("Checking container sizing", self.address):
+            host = HostCapacity.model_validate(self.system_information())
+            return host.memory_limit and host.swap_limit and all(self.enforces_limit(name, limit) for name, limit in names)
+
+    def enforces_limit(self, name: str, desired: Limit) -> bool:
+        caps = configured_limit(self.client.containers.get(name))
+        if (caps.nano_cpus, caps.memory) != (desired.nano_cpus, desired.memory):
+            return False
+        root = "/sys/fs/cgroup"
+        answer = self.command_result_in(name, ["cat", f"{root}/memory.max", f"{root}/memory.swap.max", f"{root}/cpu.max"])
+        return answer.succeeded and enforced_limit(caps, answer.output)
 
     # One pass over one lane, or over every lane: each container is listed once and described, and that list says what
     # each one holds.
@@ -566,6 +613,7 @@ class ContainerHost:
     def create(self, options: RunOptions) -> Container:
         # The stubs name only two of Docker's restart policies; Docker takes unless-stopped.
         restart: Any = {"Name": options.restart}
+        limit = options.limit
         return self.client.containers.create(
             options.image,
             options.command,
@@ -578,6 +626,9 @@ class ContainerHost:
             ports={f"{inside}/tcp": outside for inside, outside in options.ports.items()},
             restart_policy=restart,
             user=options.user,
+            nano_cpus=limit.nano_cpus if limit else None,
+            mem_limit=limit.memory if limit else None,
+            memswap_limit=limit.memory if limit else None,
         )
 
     def run_part(
@@ -601,6 +652,8 @@ class ContainerHost:
         files = {} if use is None or use.files is None or run.files is None else {use.files: run.files}
         options = part_options(target, container, part, networks, [*run.command] or None)
         stamped = replace(options, labels=options.labels | stamp_of(generation), volumes=files, user=run.user)
+        if part == "web" and run.limit and run.size_mark:
+            stamped = replace(stamped, limit=run.limit, labels=stamped.labels | {SIZE_LABEL: run.size_mark})
         return replace(stamped, environment=dict(run.environment))
 
     def prepare_build(self, target: LaneBuild) -> None:
@@ -982,11 +1035,14 @@ class ContainerHost:
         image: str,
         *,
         address: str | None = None,
+        limit: Limit | None = None,
     ) -> None:
         with attempting(f"Making the database of the data set {data_set}", self.address):
             throwaway_password = new_password()
             self.secrets.note([throwaway_password])
             options = database_options(product, lane, data_set, network, volume, image, address)
+            if limit:
+                options = replace(options, limit=limit, command=limit.postgres())
             self.images.ensure(image)
             self.start_set_up(self.create(replace(options, environment=server_environment(throwaway_password))))
 

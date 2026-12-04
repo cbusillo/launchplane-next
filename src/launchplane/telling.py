@@ -41,6 +41,7 @@ class Witness:
     purpose: str = ""
     unmade: bool = False
     wait_for_read: Callable[[], None] | None = None
+    retrying: bool = False
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

@@ -20,6 +20,7 @@ from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, why_not_cancelled
 from launchplane.secret_boundary import JsonValue
+from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
 from launchplane.worker import carried_out
 
@@ -227,7 +228,7 @@ class Moves(http.Controller):
             return error_response("Only an administrator can change lane settings.", HTTPStatus.FORBIDDEN)
         if not SLUG.fullmatch(product) or not SLUG.fullmatch(lane) or is_control(product, lane):
             return error_response("Name a product lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        if lane == "production":
+        if lane == "production" and changes.keys() != {SIZE_SETTING}:
             return error_response("A production settings change needs a verified backup and private check.", HTTPStatus.FORBIDDEN)
         try:
             env = current.env

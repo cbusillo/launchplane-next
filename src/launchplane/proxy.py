@@ -6,7 +6,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from html.parser import HTMLParser
 from importlib.resources import files
@@ -32,6 +32,7 @@ from launchplane.instance import (
     RouteStatus,
     Unread,
     WrittenRoute,
+    events_port_for,
 )
 from launchplane.job_egress import TRAEFIK_IMAGE
 
@@ -41,6 +42,7 @@ PROXY_NAME = "launchplane-proxy"
 VOLUME_FOLDER = PurePosixPath("/etc/traefik/launchplane")
 ROUTES_FOLDER = VOLUME_FOLDER / "routes"
 ENTRY_POINT = "web"
+EVENTS_SUFFIX = "-events"
 PROXY_PORT = 80
 # Traefik watches no folder that is missing when it starts, and a new volume has none.
 ROUTES_FOLDER_THEN_TRAEFIK = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
@@ -152,18 +154,28 @@ def route_text(
     port: int = DEFAULT_HTTP_PORT,
     *,
     identified: bool = True,
+    events: bool = False,
 ) -> str:
-    route = route_body(web_address, container, generation or web_address, port, identified)
+    route = route_body(web_address, container, generation or web_address, port, identified, events=events)
     return f"# {generation} {attempt}\n{route}" if generation else route
 
 
-def route_body(web_address: str, container: str, service: str, port: int, identified: bool) -> str:
+def events_rule(web_address: str) -> str:
+    return f"Host(`{web_address}`) && PathPrefix(`/websocket`)"
+
+
+def route_body(web_address: str, container: str, service: str, port: int, identified: bool, *, events: bool = False) -> str:
     router: dict[str, object] = {"rule": f"Host(`{web_address}`)", "entryPoints": [ENTRY_POINT], "service": service}
-    target = {"loadBalancer": {"servers": [{"url": instance_url(container, port)}]}}
-    http: dict[str, object] = {"routers": {web_address: router}, "services": {service: target}}
+    routers = {web_address: router}
+    services = {service: {"loadBalancer": {"servers": [{"url": instance_url(container, port)}]}}}
+    http: dict[str, object] = {"routers": routers, "services": services}
     if identified and container != BACK_SOON:
         router["middlewares"] = [web_address]
         http["middlewares"] = {web_address: {"headers": {"customResponseHeaders": {INSTANCE_HEADER: container}}}}
+    if events:
+        event_service = service + EVENTS_SUFFIX
+        routers[web_address + EVENTS_SUFFIX] = router | {"rule": events_rule(web_address), "service": event_service}
+        services[event_service] = {"loadBalancer": {"servers": [{"url": instance_url(container, events_port_for(port))}]}}
     return json.dumps({"http": http}, indent=2)
 
 
@@ -191,15 +203,32 @@ type Loaded = LoadedRoute | Conflicting[LoadedRoute]
 # Two routers for one web address are a conflict whatever each sends it to, and in whatever order the proxy lists them.
 def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
     seen: dict[str, list[LoadedRoute]] = {}
+    events: dict[str, LoadedRouter] = {}
     for key, router in sorted(routes.routers.items()):
-        if key.endswith(FROM_ROUTES_FILE):
-            found = seen.setdefault(web_address_in(router), [])
-            container, port = container_behind(router, routes.services)
-            found.append(LoadedRoute(container, router.status, key, port))
+        if not key.endswith(FROM_ROUTES_FILE):
+            continue
+        name = key.removesuffix(FROM_ROUTES_FILE)
+        if name.endswith(EVENTS_SUFFIX):
+            events[name.removesuffix(EVENTS_SUFFIX)] = router
+            continue
+        found = seen.setdefault(web_address_in(router), [])
+        container, port = container_behind(router, routes.services)
+        found.append(LoadedRoute(container, router.status, key, port))
+    for address, router in events.items():
+        seen[address] = [with_events_route(address, seen.get(address, []), router, routes.services)]
     return {
         web_address: found[0] if len(found) == 1 else Conflicting(f"Where the proxy sends {web_address}", tuple(found))
         for web_address, found in seen.items()
     }
+
+
+def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
+    if len(main) != 1 or router.rule != events_rule(address):
+        raise ProxyError(f"The websocket route for {address} does not match its web route.")
+    [web] = main
+    if container_behind(router, services) != (web.container, events_port_for(web.port)) or web.container == BACK_SOON:
+        raise ProxyError(f"The websocket route for {address} points to a different instance.")
+    return replace(web, events=router.status == RouteStatus.ENABLED)
 
 
 # A first line the proxy reads as a comment is not part of the route. A file that is otherwise not the route Launchplane
@@ -211,19 +240,29 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
     stamp = first.removeprefix("# ") if first.startswith("# ") else ""
     generation = stamp.partition(" ")[0]
     if found and (port := int(found["port"])) <= 65535 and (found["container"] != BACK_SOON or port == DEFAULT_HTTP_PORT):
-        for identified in (True, False) if port == DEFAULT_HTTP_PORT else (True,):
+        shapes = [(True, False), (False, False)] if port == DEFAULT_HTTP_PORT else [(True, False)]
+        if found["container"] != BACK_SOON:
+            shapes.append((True, True))
+        for identified, events in shapes:
             if any(
-                body == route_body(web_address, found["container"], service, port, identified)
+                body == route_body(web_address, found["container"], service, port, identified, events=events)
                 for service in (generation or web_address, web_address)
             ):
-                return WrittenRoute(found["container"], written_at, text, stamp, port, identified)
+                return WrittenRoute(found["container"], written_at, text, stamp, port, identified, events)
     return Unread(asked=f"The routes file {route_file_of(web_address)}", why="it is not the route Launchplane writes")
 
 
-def is_loaded(route: Loaded | None, container: str | None, *, enabled: bool, port: int = DEFAULT_HTTP_PORT) -> bool:
+def is_loaded(
+    route: Loaded | None, container: str | None, *, enabled: bool, port: int = DEFAULT_HTTP_PORT, events: bool = False
+) -> bool:
     if not isinstance(route, LoadedRoute) or container is None:
         return route is None and container is None
-    return route.container == container and route.port == port and (route.status == RouteStatus.ENABLED or not enabled)
+    return (
+        route.container == container
+        and route.port == port
+        and route.events == events
+        and (route.status == RouteStatus.ENABLED or not enabled)
+    )
 
 
 class PageContent(HTMLParser):
@@ -445,9 +484,11 @@ class TraefikProxy:
         }
         return ProxySeen(runs, self.host.is_running(BACK_SOON), written, self.read_routes() if runs else {})
 
-    def await_route(self, web_address: str, container: str | None, *, enabled: bool = False, port: int = DEFAULT_HTTP_PORT) -> None:
+    def await_route(
+        self, web_address: str, container: str | None, *, enabled: bool = False, port: int = DEFAULT_HTTP_PORT, events: bool = False
+    ) -> None:
         started = self.clock()
-        while not is_loaded(loaded := self.read_routes().get(web_address), container, enabled=enabled, port=port):
+        while not is_loaded(loaded := self.read_routes().get(web_address), container, enabled=enabled, port=port, events=events):
             if self.clock() - started >= self.load_deadline_seconds:
                 raise ProxyError(
                     f"The proxy did not load the routes file of {web_address} within {self.load_deadline_seconds:g} s: "
@@ -461,16 +502,26 @@ class TraefikProxy:
         return Gate(self.host, PROXY_NAME, VOLUME_FOLDER, self.routes_folder)
 
     # The one moment a release becomes real, asked of the gate for the exact candidate of one attempt.
-    def switch(self, web_address: str, generation: str, attempt: int, candidate: str, port: int = DEFAULT_HTTP_PORT) -> Answer:
-        text = route_text(web_address, candidate, generation, attempt, port)
+    def switch(
+        self, web_address: str, generation: str, attempt: int, candidate: str, port: int = DEFAULT_HTTP_PORT, *, events: bool = False
+    ) -> Answer:
+        text = route_text(web_address, candidate, generation, attempt, port, events=events)
         return self.gate.switch(web_address, generation, attempt, candidate, text, route_file_of(web_address))
 
     def edit(
-        self, web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = DEFAULT_HTTP_PORT
+        self,
+        web_address: str,
+        generation: str,
+        attempt: int,
+        read: str,
+        container: str | None,
+        port: int = DEFAULT_HTTP_PORT,
+        *,
+        events: bool = False,
     ) -> str:
         if container == BACK_SOON:
             self.host.ensure_helper(BACK_SOON_PAGE)
-        text = "" if container is None else route_text(web_address, container, generation, attempt, port)
+        text = "" if container is None else route_text(web_address, container, generation, attempt, port, events=events)
         return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address))
 
     @staticmethod

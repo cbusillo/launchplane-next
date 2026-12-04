@@ -51,6 +51,7 @@ from launchplane.judge import Judgement, Work, judge
 from launchplane.product import BackgroundService, Database, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError
 from launchplane.record import Request
+from launchplane.sizing import Limit
 from launchplane.steps import (
     CloneDataSet,
     CopyResult,
@@ -87,6 +88,9 @@ class LaunchplaneKilled(BaseException):
 
 
 class PretendHost:
+    def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None:
+        self.record(f"check room for {limit.cpu_millis} mCPU and {limit.memory} bytes")
+
     def __init__(self) -> None:
         self.refuses_helpers = False
         self.instances: dict[str, RunningInstance] = {}
@@ -351,6 +355,7 @@ class PretendHost:
         image: str,
         *,
         address: str | None = None,
+        limit: Limit | None = None,
     ) -> None:
         database = DataSetDatabase(
             container=f"database-{data_set}",
@@ -560,6 +565,7 @@ class PretendProxy:
         self.written: dict[str, str] = {}
         self.edited: dict[str, tuple[str, str]] = {}
         self.ports: dict[str, int] = {}
+        self.events_for: set[str] = set()
         self.gate = PretendGate(self)
         self.unread: dict[str, Unread] = {}
         # While held, a written route stays unloaded and the proxy goes on sending visitors where it did.
@@ -584,7 +590,12 @@ class PretendProxy:
             back_soon_runs=self.back_soon_runs,
             written={
                 web_address: WrittenRoute(
-                    to, SINCE, text := self.installed(web_address), text.removeprefix(to).strip(), self.ports.get(to, 80)
+                    to,
+                    SINCE,
+                    text := self.installed(web_address),
+                    text.removeprefix(to).strip(),
+                    self.ports.get(to, 80),
+                    events=to in self.events_for,
                 )
                 for web_address, to in self.written.items()
             }
@@ -606,16 +617,20 @@ class PretendProxy:
         self.written[web_address] = container
         self.loaded[web_address] = LoadedRoute(container, RouteStatus.ENABLED)
 
-    def await_route(self, web_address: str, container: str | None, *, enabled: bool = False, port: int = 80) -> None:
+    def await_route(
+        self, web_address: str, container: str | None, *, enabled: bool = False, port: int = 80, events: bool = False
+    ) -> None:
         assert enabled in (True, False)
         written = self.written.get(web_address)
         assert container is None or self.ports.get(container, 80) == port
+        assert events == (container in self.events_for if container else False)
         assert written == container, f"awaited {web_address} at {container}, written to {written}"
         if self.holds_delivery:
             raise ProxyError(f"The proxy did not load the routes file of {web_address} within 10 s.")
         twice = {each: route for each, route in self.loaded.items() if isinstance(route, Conflicting)}
         self.loaded = {
-            each: LoadedRoute(to, RouteStatus.ENABLED, port=self.ports.get(to, 80)) for each, to in self.written.items()
+            each: LoadedRoute(to, RouteStatus.ENABLED, port=self.ports.get(to, 80), events=to in self.events_for)
+            for each, to in self.written.items()
         } | twice
         self.while_awaiting()
 
@@ -626,11 +641,23 @@ class PretendProxy:
         return text if to and to == container else to
 
     # As the gate does it.
-    def edit(self, web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = 80) -> str:
+    def edit(
+        self,
+        web_address: str,
+        generation: str,
+        attempt: int,
+        read: str,
+        container: str | None,
+        port: int = 80,
+        *,
+        events: bool = False,
+    ) -> str:
         if container == BACK_SOON and self.host.refuses_helpers:
             raise ContainerHostRefused(f"Starting Launchplane's own container {BACK_SOON} was refused: pull access denied")
         if container is not None:
             self.ports[container] = port
+            if events:
+                self.events_for.add(container)
         text = "" if container is None else f"{container} {generation} {attempt}"
         installed = self.installed(web_address)
         if installed == text:
@@ -645,8 +672,12 @@ class PretendProxy:
         return DONE
 
     # As on the host, the two that pass the gate exclude each other: one finds what the other did.
-    def switch(self, web_address: str, generation: str, attempt: int, candidate: str, port: int = 80) -> GateAnswer:
+    def switch(
+        self, web_address: str, generation: str, attempt: int, candidate: str, port: int = 80, *, events: bool = False
+    ) -> GateAnswer:
         self.ports[candidate] = port
+        if events:
+            self.events_for.add(candidate)
         return self.gate.switch(web_address, generation, attempt, candidate)
 
     def check_instance(

@@ -6,6 +6,12 @@ A release to another build of a product that declares `update` is made on [a cop
 
 ## The description
 
+Administrators can save a lane size through the lane settings endpoint. Send `{"sizing":{"cpu_millis":2000,"memory_mib":4096}}` to `POST /lanes/<product>/<lane>/settings`. Send `{"sizing":null}` to clear it.
+
+An explicit sizing default in the product description is copied when a new testing or preview lane is registered for a move. Existing lanes without a recorded size stay uncapped. A production size takes effect through the next accepted release that changes the build. A database that a move reuses keeps its existing limits.
+
+The product page shows the serving size and any size saved for the next deploy. It shows **Not enforced** when the host or kernel limits cannot be verified.
+
 ```json
 {
   "health_path": "/web/login",

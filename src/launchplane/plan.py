@@ -22,6 +22,7 @@ from launchplane.job_egress import egress_name
 from launchplane.judge import LOGIN_KINDS, Finding, Judgement, Kind, is_loaded_as_written, subjects_of
 from launchplane.odoo import Odoo
 from launchplane.product import Database, Product
+from launchplane.sizing import Limit
 from launchplane.steps import (
     Abandon,
     Action,
@@ -130,6 +131,7 @@ def loading_step(judged: Judgement) -> Action | None:
             judged.lane.web_address,
             route.written,
             port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT,
+            events=isinstance(route.file, WrittenRoute) and route.file.events,
         )
     return None
 
@@ -151,7 +153,8 @@ def unread_route(lane: LaneReading, attempted: str, done: tuple[Event, ...]) -> 
 
 
 def is_fit(judged: Judgement, instance: RunningInstance, target: LaneBuild) -> bool:
-    return instance.build == target.build and not judged.about_instance(instance)
+    sized = target.lane == "production" or instance.size_mark == target.run.size_mark
+    return instance.build == target.build and sized and not judged.about_instance(instance)
 
 
 def data_set_change(lane: LaneReading, switching_to: RunningInstance) -> list[str]:
@@ -193,7 +196,9 @@ def lane_data_set(lane: LaneReading, fresh: str) -> str | Stop:
     return names[0] if names else fresh
 
 
-def step_toward_ready(found: DataSet, kinds: set[Kind], lane: LaneReading, database: Database, generation: str | None) -> Action:
+def step_toward_ready(
+    found: DataSet, kinds: set[Kind], lane: LaneReading, database: Database, generation: str | None, limit: Limit | None
+) -> Action:
     if Kind.NO_NETWORK in kinds:
         return CreateDataSetNetwork(lane.product, lane.lane, found.data_set, found.first_start_generation or generation)
     if kinds & {Kind.NO_VOLUME, Kind.NO_FILES}:
@@ -213,6 +218,7 @@ def step_toward_ready(found: DataSet, kinds: set[Kind], lane: LaneReading, datab
             found.volumes[0],
             database.image,
             database.address,
+            limit,
         )
     server = found.databases[0]
     return StartDatabase(server.container) if Kind.STOPPED in kinds else AwaitDatabase(server.container)
@@ -245,7 +251,9 @@ def prepared(
             f"{sentences(beyond)}. {changes_so_far(done)}"
         )
     if findings:
-        return step_toward_ready(found, {finding.kind for finding in findings}, lane, product.database, generation)
+        return step_toward_ready(
+            found, {finding.kind for finding in findings}, lane, product.database, generation, product.database_limit
+        )
     return DataSetUse(
         found.data_set,
         found.networks[0].name,
@@ -536,6 +544,7 @@ def finish_committed(move: Move) -> Step[MoveResult] | CannotPutBack:
             serving.container,
             enabled=True,
             port=lane.route.file.port if isinstance(lane.route.file, WrittenRoute) else move.product.port,
+            events=isinstance(lane.route.file, WrittenRoute) and lane.route.file.events,
         )
     return finish(move, serving)
 
@@ -626,7 +635,15 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
         if copy is None or len(copy.databases) != 1:
             return Stop("The candidate database could not be identified to save its write position.")
         write_database = copy.databases[0].container
-    return Switch(move.lane.web_address, candidate.container, move.generation, move.attempt, move.product.port, write_database)
+    return Switch(
+        move.lane.web_address,
+        candidate.container,
+        move.generation,
+        move.attempt,
+        move.product.port,
+        write_database,
+        events=bool(move.product.odoo and candidate.size_mark),
+    )
 
 
 def too_late_to_cancel(web_address: str) -> str:

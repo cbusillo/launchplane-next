@@ -296,7 +296,16 @@ class Worker:
         look = self.reading_back(request, attempt) if again else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
         return Witness(
-            tell, hold, asked, refuse_cancel, request.generation, attempt, look=look, write=written, wait_for_read=wait_for_read
+            tell,
+            hold,
+            asked,
+            refuse_cancel,
+            request.generation,
+            attempt,
+            look=look,
+            write=written,
+            wait_for_read=wait_for_read,
+            retrying=again,
         )
 
     # One round of any request: the call, then for a move the gate's word on its ending, then the record. A move's ending

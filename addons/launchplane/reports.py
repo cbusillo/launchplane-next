@@ -15,6 +15,7 @@ class Product(models.Model):
     name = fields.Char(compute="_compute_name", inverse="_inverse_name", store=True, required=True, copy=True)
     label = fields.Char(string="Display label")
     description = Description()
+    sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
     client_id = fields.Many2one(
@@ -38,6 +39,13 @@ class Product(models.Model):
     def _compute_display_name(self) -> None:
         for product in self:
             product.display_name = product.label or product.name
+
+    @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_sizing_lines(self) -> None:
+        from .sizing_status import sizing_lines
+
+        for product in self:
+            product.sizing_lines = sizing_lines(self.env, product) if product.id else ""
 
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:

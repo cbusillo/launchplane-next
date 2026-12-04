@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBuild
+from launchplane.sizing import Limit
 from launchplane.test_settings import TestEndpoint
 
 
@@ -119,6 +120,7 @@ class AwaitRoute:
     # Whether the proxy must also have the route enabled, so that visitors are sent there.
     enabled: bool = False
     port: int = DEFAULT_HTTP_PORT
+    events: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,6 +204,7 @@ class CreateDatabase:
     volume: str
     image: str
     address: str | None = None
+    limit: Limit | None = None
 
 
 @dataclass(frozen=True)
@@ -267,6 +270,7 @@ class EditRoute:
     # Once taken: the gate found the routes file already as asked, so this sending changed nothing.
     already: bool = field(default=False, compare=False)
     port: int = DEFAULT_HTTP_PORT
+    events: bool = False
 
 
 # The rename of a release, asked of the gate for the candidate of one attempt. `Switched` is what it is once taken:
@@ -279,6 +283,7 @@ class Switch:
     attempt: int
     port: int = DEFAULT_HTTP_PORT
     write_database: str | None = None
+    events: bool = False
 
 
 @dataclass(frozen=True)

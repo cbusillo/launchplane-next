@@ -43,6 +43,7 @@ from launchplane.judge import (
 from launchplane.product import Product, ProductError
 from launchplane.proxy import POLL_SECONDS, CheckFailed, ProxyError
 from launchplane.record import Kept, RecordError, Request, Stands
+from launchplane.sizing import Limit
 from launchplane.steps import (
     Action,
     Cancel,
@@ -69,6 +70,7 @@ type Lane = tuple[str, str]
 
 
 class InstanceHost(Protocol):
+    def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None: ...
     def prepare_build(self, target: LaneBuild) -> None: ...
     def read(self, lane: Lane | None = None) -> OnHost: ...
     def read_for_move(self, lane: Lane) -> OnHost: ...
@@ -102,6 +104,7 @@ class InstanceHost(Protocol):
         image: str,
         *,
         address: str | None = None,
+        limit: Limit | None = None,
     ) -> None: ...
     def start_database(self, container: str) -> None: ...
     def await_database(self, container: str) -> None: ...
@@ -130,13 +133,21 @@ class Proxy(Protocol):
     def start(self) -> None: ...
     def read(self) -> ProxySeen: ...
     def await_route(
-        self, web_address: str, container: str | None, *, enabled: bool = False, port: int = DEFAULT_HTTP_PORT
+        self, web_address: str, container: str | None, *, enabled: bool = False, port: int = DEFAULT_HTTP_PORT, events: bool = False
     ) -> None: ...
     def edit(
-        self, web_address: str, generation: str, attempt: int, read: str, container: str | None, port: int = DEFAULT_HTTP_PORT
+        self,
+        web_address: str,
+        generation: str,
+        attempt: int,
+        read: str,
+        container: str | None,
+        port: int = DEFAULT_HTTP_PORT,
+        *,
+        events: bool = False,
     ) -> str: ...
     def switch(
-        self, web_address: str, generation: str, attempt: int, candidate: str, port: int = DEFAULT_HTTP_PORT
+        self, web_address: str, generation: str, attempt: int, candidate: str, port: int = DEFAULT_HTTP_PORT, *, events: bool = False
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
@@ -254,12 +265,19 @@ TAKE: dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]] = {
     steps.ConnectTestingSignIn: lambda host, _proxy, step, _by: host.connect_testing_sign_in(step.container, step.endpoints),
     steps.StartProxy: lambda _host, proxy, _step, _by: proxy.start(),
     steps.AwaitRoute: lambda _host, proxy, step, _by: proxy.await_route(
-        step.web_address, step.container, enabled=step.enabled, port=step.port
+        step.web_address, step.container, enabled=step.enabled, port=step.port, **({"events": True} if step.events else {})
     ),
     steps.CreateDataSetNetwork: lambda host, _proxy, step, _by: host.create_data_set_network(*astuple(step)),
     steps.CreateDataSetVolume: lambda host, _proxy, step, _by: host.create_data_set_volume(*astuple(step)),
     steps.CreateDatabase: lambda host, _proxy, step, _by: host.create_database(
-        *astuple(step)[:-1], **({"address": step.address} if step.address else {})
+        step.product,
+        step.lane,
+        step.data_set,
+        step.network,
+        step.volume,
+        step.image,
+        **({"address": step.address} if step.address else {}),
+        **({"limit": step.limit} if step.limit else {}),
     ),
     steps.StartDatabase: lambda host, _proxy, step, _by: host.start_database(step.container),
     steps.AwaitDatabase: observing()(lambda host, _proxy, step, _by: host.await_database(step.container)),
@@ -541,6 +559,7 @@ class Lanes:
         product = self.operation_product(target.product, generation)
         if backup is not None and target.settings_revision != product.settings_revision:
             raise Stopped("The accepted release settings no longer match the requested settings.")
+        self.check_deployment_room(target.product, target.lane, product, witness, build=target.build, protected=backup is not None)
         of = (
             target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),
             product,
@@ -578,6 +597,28 @@ class Lanes:
             partial(self.take_release, target, backup[1] if backup else None, writes),
             witness,
         )
+
+    def check_deployment_room(
+        self, product: str, lane: str, description: Product, by: Witness, *, build: str | None = None, protected: bool = False
+    ) -> None:
+        if description.sizing is None or by.retrying or by.cancel_asked():
+            return
+        found = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
+        active = found.active
+        clone = bool(description.update or protected)
+        app, database = description.sizing.parts(database=description.database is not None)
+        if active and build is not None:
+            same_build = active.build == build
+            if (
+                same_build
+                and active.settings_revision == description.settings_revision
+                and active.size_mark == description.sizing.mark
+            ):
+                return
+            if active.data_set and (not clone or (same_build and not protected)):
+                database = None
+        demand = app if database is None else Limit(app.cpu_millis + database.cpu_millis, app.memory + database.memory)
+        self.host.deployment_room(demand, by, first=found.route.file is None and found.route.loaded is None)
 
     def take_release(
         self,
@@ -772,7 +813,14 @@ class Lanes:
                 return steps.StartRefused(action.container, str(error))
             return action
         if isinstance(action, steps.Switch):
-            answer = self.proxy.switch(action.web_address, action.generation, action.attempt, action.container, action.port)
+            answer = self.proxy.switch(
+                action.web_address,
+                action.generation,
+                action.attempt,
+                action.container,
+                action.port,
+                **({"events": True} if action.events else {}),
+            )
             return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
         if isinstance(action, steps.Discard):
             return self.discard(action, witness)
@@ -798,7 +846,15 @@ class Lanes:
             raise Waiting(f"{error} The lane is behind the back soon page, so this is tried again until it is back.") from error
 
     def edit_route(self, action: steps.EditRoute, witness: Witness) -> Event:
-        edit = self.proxy.edit(action.web_address, witness.generation, witness.attempt, action.read, action.to, action.port)
+        edit = self.proxy.edit(
+            action.web_address,
+            witness.generation,
+            witness.attempt,
+            action.read,
+            action.to,
+            action.port,
+            **({"events": True} if action.events else {}),
+        )
         if edit == LOST:
             return steps.Refused(action.web_address, "The gate left the route: it was not the one read.")
         return replace(action, already=edit == ALREADY)

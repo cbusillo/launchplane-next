@@ -225,7 +225,13 @@ def finish_release_rollback(move: Move) -> Decided:
     lane, route = move.lane, move.lane.route
     if not is_loaded_as_written(route):
         port = route.file.port if isinstance(route.file, WrittenRoute) else move.product.port
-        return steps.AwaitRoute(lane.web_address, route.written, enabled=True, port=port)
+        return steps.AwaitRoute(
+            lane.web_address,
+            route.written,
+            enabled=True,
+            port=port,
+            events=isinstance(route.file, WrittenRoute) and route.file.events,
+        )
     if not route.in_maintenance:
         original = lane.active
         if original is None or original.generation == move.generation:

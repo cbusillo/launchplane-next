@@ -5,8 +5,9 @@ from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 
-from launchplane.instance import DEFAULT_HTTP_PORT, Run
+from launchplane.instance import DEFAULT_HTTP_PORT, Run, events_port_for
 from launchplane.odoo import Odoo
+from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size
 from launchplane.steps import Check, Stop
 from launchplane.test_settings import SCHEDULED_JOBS
 from launchplane.workflow import Publisher
@@ -32,9 +33,19 @@ class Product(BaseModel, extra="forbid", frozen=True):
     database: Database | None = None
     background_service: BackgroundService | None = None
     odoo: Odoo | None = None
+    sizing: Size | None = Field(default=None, exclude_if=lambda size: size is None)
     testing_settings: dict[str, object] = Field(default_factory=dict, exclude=True)
 
+    def with_lane_size(self, settings: dict[str, object]) -> Product:
+        data = settings.get(SIZE_SETTING)
+        try:
+            sized = self.model_copy(update={"sizing": Size.model_validate(data) if data is not None else None})
+            return sized.check_size()
+        except ValueError as error:
+            raise ProductError(f"Invalid lane sizing. {error}") from error
+
     def with_testing_settings(self, settings: dict[str, object]) -> Product:
+        settings = {key: value for key, value in settings.items() if key != SIZE_SETTING}
         if not settings:
             return self
         if self.odoo is None:
@@ -47,9 +58,12 @@ class Product(BaseModel, extra="forbid", frozen=True):
             background = BackgroundService(command=["/odoo/odoo-bin", "--no-http", "--max-cron-threads=1"])
         return self.model_copy(update={"testing_settings": settings, "background_service": background})
 
+    def lane_settings(self) -> dict[str, object]:
+        return self.testing_settings | ({SIZE_SETTING: self.sizing.model_dump()} if self.sizing else {})
+
     @property
     def settings_revision(self) -> str:
-        facts = self.model_dump(mode="json", exclude={"publisher"})
+        facts = self.model_dump(mode="json", exclude={"publisher", SIZE_SETTING})
         return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
 
     @model_validator(mode="after")
@@ -58,7 +72,18 @@ class Product(BaseModel, extra="forbid", frozen=True):
             raise ValueError("Declare the Odoo publisher once, in odoo.")
         if self.odoo is not None and self.database is None:
             raise ValueError("Declare the database image for the Odoo product.")
+        return self.check_size()
+
+    def check_size(self) -> Self:
+        if self.odoo and self.sizing:
+            app, _ = self.sizing.parts(database=True)
+            if app.memory < (ODOO_BASE_MIB + 2 * ODOO_WORKER_MIB) * MIB:
+                raise ValueError("Increase the memory budget to leave room for Odoo's master, workers and database.")
         return self
+
+    @property
+    def database_limit(self) -> Limit | None:
+        return self.sizing.parts(database=True)[1] if self.sizing and self.database else None
 
     def named_build(self, name: str, image: str | None, run: int | None = None) -> str | tuple[Publisher, int] | Stop:
         source = self.publisher
@@ -73,16 +98,27 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     @property
     def run(self) -> Run:
+        app = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
+        mark = self.sizing.mark if self.sizing else None
         if self.odoo is None:
-            return Run()
+            return Run(limit=app, size_mark=mark)
         run = self.odoo.run
         cron = bool(self.testing_settings.get(SCHEDULED_JOBS))
+        database = self.database_limit
+        arguments = (
+            (*OdooSize.within(app, database).arguments(), f"--gevent-port={events_port_for(self.port)}")
+            if app is not None and database is not None
+            else ()
+        )
         return replace(
             run,
+            command=run.command + arguments,
             environment={**run.environment, "ODOO_HTTP_PORT": str(self.port)},
             testing_jobs=cron,
             testing_endpoints=self.odoo.testing.endpoints if cron else (),
             sign_in_endpoints=self.odoo.testing.sign_in_endpoints(self.testing_settings),
+            limit=app,
+            size_mark=mark,
         )
 
     def check(self, container: str) -> Check:

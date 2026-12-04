@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from launchplane.docker_answers import ContainerHostError
 from launchplane.secret_boundary import JsonValue
 
-type Operation = Literal["inventory", "backup_health", "history", "admission_masks", "cancel", "give_up"]
+type Operation = Literal["inventory", "backup_health", "history", "admission_masks", "cancel", "give_up", "sizing"]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
 DATABASE_ATTEMPTS = 3
 
@@ -75,7 +75,7 @@ def is_reader() -> bool:
 def call_operation(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue], *, seconds: float) -> Reply:
     settings = cast(Mapping[str, JsonValue], cast(object, env.context))  # pyright: ignore[reportUnknownMemberType]
     context = {key: settings[key] for key in ("lang", "tz", "allowed_company_ids") if key in settings}
-    bearer, session_id = authentication() if operation in ("admission_masks", "cancel", "give_up") else ("", "")
+    bearer, session_id = authentication() if operation in ("admission_masks", "cancel", "give_up", "sizing") else ("", "")
     call = Call(operation=operation, user=env.uid, context=context, arguments=arguments, bearer=bearer, session_id=session_id)
     try:
         with closing(SocketConnection(seconds)) as connection:
@@ -192,6 +192,13 @@ def perform_for_actor(env: api.Environment, call: Call) -> Reply:
         return Reply(status=200, body=history_masks_for(env, call.arguments))
     if not authenticated(env, call):
         return Reply(status=401, body={"error": "The operation needs the caller's Launchplane authentication."})
+    if call.operation == "sizing":
+        from .sizing_status import read_sizing
+
+        number = call.arguments["product"]
+        if type(number) is not int:
+            raise ValueError("The operation needs a product number.")
+        return Reply(status=200, body=read_sizing(env, number))
     if call.operation == "admission_masks":
         if not can_operate(env):
             return Reply(status=403, body={"error": "An operator is required to check an admission."})
