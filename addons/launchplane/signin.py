@@ -1,18 +1,56 @@
 import json
+import os
 from base64 import urlsafe_b64encode
+from collections.abc import MutableMapping
 from functools import lru_cache
 from hashlib import sha256
 from hmac import compare_digest
-from typing import Any, cast
+from typing import Any, Protocol, cast
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 import jwt
 from jwt import PyJWKClient, PyJWTError
-from odoo import api, fields, models
+from odoo import api, fields, http, models
+from odoo.addons.authentik_sso.controllers.oauth_login import AuthentikOAuthLogin
 from odoo.exceptions import AccessDenied
+from odoo.http import request
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
 
 from .contact_references import remove_unused_contact
+from .controllers import IncomingHTTP
 from .people import production_id
+
+HOME = "/odoo/launchplane-home"
+
+
+class SignInRequest(Protocol):
+    httprequest: IncomingHTTP
+    params: MutableMapping[str, object]
+
+
+def local_destination(target: object) -> str:
+    if not isinstance(target, str) or not target.startswith("/") or "#" in target:
+        return HOME
+    path = unquote(target.partition("?")[0])
+    if path.startswith("//") or "\\" in path or any(ord(char) < 32 or ord(char) == 127 for char in target + path):
+        return HOME
+    return HOME if target == "/" else target
+
+
+class ProductionLogin(AuthentikOAuthLogin):
+    @http.route()
+    def authentik_login(self, **kwargs: object) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]
+        if os.getenv("PLATFORM_INSTANCE") == "prod":
+            current = cast(SignInRequest, cast(object, request))
+            if original := current.httprequest.headers.get("X-Launchplane-Return-Path"):
+                destination = local_destination(original)
+                if destination.partition("?")[0] == "/web/login":
+                    redirect = parse_qs(urlsplit(destination).query).get("redirect", ["/web"])[0]
+                    destination = local_destination(redirect)
+                query = urlencode({"redirect": destination}, safe="/")
+                return http.Response(status=303, headers={"Location": f"/authentik/login?{query}"})
+            current.params["redirect"] = local_destination(current.params.get("redirect"))
+        return super().authentik_login(**kwargs)
 
 
 @lru_cache(maxsize=4)

@@ -4,6 +4,8 @@ from ast import literal_eval
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from os import getenv
+from pathlib import Path
 from typing import Any, cast
 
 from odoo import api, fields, models
@@ -11,6 +13,7 @@ from odoo.exceptions import AccessError, MissingError
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
+from launchplane.backup import CONTROL_FRESHNESS, read_control_backup_status
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
@@ -30,6 +33,8 @@ from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 _logger = logging.getLogger(__name__)
 
 type LaneKey = tuple[int, str]
+
+CONTROL_STATUS = Path("/run/launchplane-control-backup/status.json")
 
 
 @dataclass(frozen=True)
@@ -138,6 +143,26 @@ def lane_card(name: str, check: LaneCheck | None, surface: Surface, serving: Mov
     }
 
 
+def control_backup_age() -> str:
+    status = read_control_backup_status(CONTROL_STATUS)
+    if status is None:
+        return "Backup overdue · No off-host copy yet"
+    parts: list[str] = []
+    if not status.captured_at or datetime.now(UTC) - status.captured_at > CONTROL_FRESHNESS:
+        parts.append("Backup overdue")
+    if status.deferred:
+        parts.append("Backup deferred for upgrade")
+    elif not status.intact:
+        parts.append("Backup check failed")
+    if status.guid and status.captured_at:
+        parts.append(f"Data from {human_age(status.captured_at)}")
+        if verified_at := status.last_verified_at:
+            parts.append(f"Verified {human_age(verified_at)}")
+    else:
+        parts.append("No off-host copy yet")
+    return " · ".join(parts)
+
+
 def product_row(
     product: Product,
     observed: Observed,
@@ -172,6 +197,8 @@ def product_row(
     testing, production = cards.pop("testing"), cards.pop("production")
     host = product["host_id"]
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
+    control_backup = product.name == CONTROL_PRODUCT and getenv("LAUNCHPLANE_CONTROL_BACKUP") == "1"
+    product_backup = data.backup_age or ("Backup unread" if data.status == "Backup unread" else "")
     return {
         "id": product_id,
         "name": product.display_name,
@@ -181,7 +208,8 @@ def product_row(
         "production": production,
         "previews": list(cards.values()),
         "preview": {"label": "Stuck", "reason": "Host check unavailable"} if previews_unread else {"label": "", "reason": ""},
-        "backup": data.backup_age or ("Backup unread" if data.status == "Backup unread" else ""),
+        "backup_label": "Off-host backup" if control_backup else "Last verified backup",
+        "backup": control_backup_age() if control_backup else product_backup,
         "last": {
             "id": last_production.id,
             "name": last_production.display_name,

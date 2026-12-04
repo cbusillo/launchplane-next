@@ -401,7 +401,10 @@ class Storage:
         owned = [
             each for each in self.backups(product) if each.facts.registration == registration and each.facts.lane == "production"
         ]
-        for snapshot in expired(owned, now, restored):
+        self.prune_snapshots(owned, now, restored)
+
+    def prune_snapshots(self, snapshots: list[Snapshot], now: datetime, restored: Set[str] = frozenset()) -> None:
+        for snapshot in expired(snapshots, now, restored):
             self.run("zfs", "destroy", "-d", snapshot.name)
 
     def restore(self, snapshot: Snapshot, lane: str, data_set: str, generation: str) -> None:

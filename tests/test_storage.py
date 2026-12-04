@@ -3,10 +3,12 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from socket import socketpair
 from unittest.mock import Mock
 
 import pytest
 from docker.errors import APIError
+from requests import Response
 
 from launchplane import zfs_clone
 from launchplane.backup import BackupFacts, Snapshot, expired
@@ -14,10 +16,30 @@ from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused, ReplicaDamaged
 from launchplane.instance import DataSet
 from launchplane.odoo import SCRUB_FILES
+from launchplane.replication import exec_socket, stop_streams
 from launchplane.steps import CloneDataSet
 from launchplane.storage import DATA, HELPER_IMAGE, Storage
 from launchplane.zfs_clone import BIRTH, OWNER
 from tests.pretend_host import GENERATION
+
+
+def test_backup_transfer_can_send_and_stop_through_the_docker_unix_stream() -> None:
+    local, peer = socketpair()
+    with local, peer:
+        peer.settimeout(1)
+        wrapper = local.makefile("rwb", buffering=0)
+        response = Response()
+        underlying = Mock()
+        underlying.close.side_effect = wrapper.close
+        response.raw = underlying
+        vars(wrapper)["_response"] = response
+        with exec_socket(wrapper) as stream:
+            stream.sendall(b"backup")
+            assert peer.recv(6) == b"backup"
+            stop_streams(stream)
+            assert peer.recv(1) == b""
+        underlying.close.assert_called_once()
+        assert wrapper.closed
 
 
 class Scratch:
