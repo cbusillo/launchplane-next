@@ -72,13 +72,16 @@ class TestHome(TransactionCase):
         ):
             path = Path(folder) / "control.json"
             for publication, expected in (
-                (status, ("", "3 min ago")),
-                (status.model_copy(update={"max_age_seconds": 120}), ("Backup overdue", "3 min ago")),
-                (status.model_copy(update={"valid_until": now}), ("Backup unread", "")),
+                (status, ("", "3 min ago", status.valid_until.isoformat())),
+                (
+                    status.model_copy(update={"max_age_seconds": 120}),
+                    ("Backup overdue", "3 min ago", status.valid_until.isoformat()),
+                ),
+                (status.model_copy(update={"valid_until": now}), ("Backup unread", "", None)),
             ):
                 path.write_text(publication.model_dump_json())
                 row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
-                self.assertEqual((row["backup_status"], row["backup"]), expected)
+                self.assertEqual((row["backup_status"], row["backup"], row.get("backup_valid_until")), expected)
 
     def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
         product = self._product(PRODUCT)

@@ -264,13 +264,17 @@ def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None)
     }
 
 
-def describe_backup(binding: str) -> tuple[str, str]:
+def describe_backup(binding: str) -> dict[str, str]:
     at = datetime.now(UTC)
     status = read_status(binding, at)
     if status is None:
-        return "Backup unread", ""
+        return {"backup_status": "Backup unread", "backup": ""}
     age = human_age(status.newest_at.astimezone(UTC)) if status.newest_at is not None else ""
-    return ("" if status.is_current(at) else "Backup overdue"), age
+    return {
+        "backup_status": "" if status.is_current(at) else "Backup overdue",
+        "backup": age,
+        "backup_valid_until": status.valid_until.isoformat(),
+    }
 
 
 def product_row(
@@ -310,10 +314,10 @@ def product_row(
     if not host and not registered and not checks and (address := product["public_address"]):
         production = public_card(production, Target(address, description.health_path), public)
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
-    backup_status, backup_age = (
+    backup = (
         describe_backup(product.backup_binding or "")
         if product.backup_binding or product.name == CONTROL_PRODUCT
-        else (data.status, data.backup_age)
+        else {"backup_status": data.status, "backup": data.backup_age}
     )
     return {
         "id": product_id,
@@ -324,8 +328,7 @@ def product_row(
         "production": production,
         "previews": list(cards.values()),
         "preview": {"label": "Stuck", "reason": "Host check unavailable"} if previews_unread else {"label": "", "reason": ""},
-        "backup_status": backup_status,
-        "backup": backup_age,
+        **backup,
         "last": {
             "id": last_production.id,
             "name": last_production.display_name,

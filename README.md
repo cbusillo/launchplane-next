@@ -50,7 +50,7 @@ Repeat the same command from the same checkout to finish an interrupted install.
 
 Set **Host backup binding** on the product form to the name of the host's status file without `.json`. The host's monitor sends its observation to an infrastructure-owned local writer, which atomically replaces the file in `deploy/odoo/private/host-backups/`. Launchplane mounts that directory read-only. The file contains `checked_at`, `valid_until` and `newest_at` as timezone-aware timestamps, plus the host's `max_age_seconds` as a positive integer. Set `newest_at` to null when the host found no complete replica. Set the expiry from the monitor's cadence.
 
-Home reads the file again on refresh. An absent, expired or unreadable publication shows **Backup unread**. A readable publication with an overdue or missing copy shows **Backup overdue**. The host owns off-host backups. Keep the installed control database and filestore mounts and the local archive used by offline upgrade recovery.
+Home reads the file again on refresh. An absent, expired or unreadable publication shows **Backup unread**, including when the publication expires while Home is open. A readable publication with an overdue or missing copy shows **Backup overdue**. The host owns off-host backups. Keep the installed control database and filestore mounts and the local archive used by offline upgrade recovery.
 
 ## Release production Launchplane
 
