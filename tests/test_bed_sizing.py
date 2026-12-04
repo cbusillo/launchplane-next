@@ -6,10 +6,22 @@ from uuid import uuid4
 import pytest
 
 from launchplane.sizing import MIB, Size
-from tests.bed import ask, ask_and_wait, describe_bed_product, move_lane, needs_test_bed, odoo_shell, on_scratch, retire
-from tests.bed_odoo import data_set_of, pull_builds, serve_recorded_git_host, stop_recorded_git_host
+from tests.bed import (
+    ask,
+    ask_and_wait,
+    describe_bed_product,
+    move_lane,
+    needs_test_bed,
+    odoo_shell,
+    on_control,
+    on_scratch,
+    request_ended,
+    retire,
+    stopped_executor,
+)
+from tests.bed_odoo import data_set_of, publisher_directory, pull_builds, serve_recorded_git_host, stop_recorded_git_host
 from tests.odoo_product import first_start_product
-from tests.recorded_git_host import RUN
+from tests.recorded_git_host import RUN, build_of
 from tests.website_builds import WEBSITE_A
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
@@ -64,8 +76,8 @@ def site() -> Iterator[str]:
             assert status == 200, result
 
 
-def save_size(product: str, size: Size) -> None:
-    status, result = ask(f"/lanes/{product}/{LANE}/settings", {"sizing": size.model_dump()})
+def save_size(product: str, size: Size | None) -> None:
+    status, result = ask(f"/lanes/{product}/{LANE}/settings", {"sizing": size.model_dump() if size else None})
     assert status == 200, result
 
 
@@ -103,14 +115,46 @@ def test_a_saved_size_becomes_enforced_and_an_oversize_redeploy_leaves_the_site_
     serving = str(switched["container_receiving_visitors"])
     record_property("website_limits", limits_read_from_guest(serving))
     save_size(site, Size(cpu_millis=1_000_000, memory_mib=256))
-    status, refused = move_lane(site, LANE, WEBSITE_A)
-    assert status != 200 and "Deployment needs" in str(refused), refused
+    with stopped_executor():
+        status, queued = ask(f"/lanes/{site}/{LANE}/move", {"build": WEBSITE_A})
+        assert status == 202, queued
+        odoo_shell(
+            "from odoo.addons.launchplane.store import RequestStore\n"
+            "from launchplane.record import Gate\n"
+            "from odoo.addons.launchplane.boundary import process_secrets\n"
+            f"assert RequestStore(env.registry, Gate(process_secrets)).take_up({int(queued['id'])})\n",
+            executor=False,
+        )
+    refused = request_ended(queued["id"])
+    assert refused["stands"] == "failed" and "Deployment needs" in str(refused["error"]), refused
     record_property("refusal", str(refused))
     _, inventory = ask("/running")
     assert any(row.get("container") == serving for row in inventory["instances"])
     after_refusal = sample_product(site, "/")
     assert after_refusal > 0
     record_property("response_after_refusal_seconds", after_refusal)
+
+
+def publish_without_websocket_worker(product: str) -> tuple[int, str]:
+    image = f"{product}-websocket-failure"
+    tag = f"{image}:proof"
+    wrapper = (
+        "#!/bin/sh",
+        'case "${1:-}" in --workers=*) set -- "$@" --gevent-workers=0;; esac',
+        'exec /odoo/odoo-original "$@"',
+    )
+    dockerfile = (
+        f"FROM {build_of(RUN)}\nUSER root\n"
+        f"RUN mv /odoo/odoo-bin /odoo/odoo-original && printf '%s\\n' {shlex.join(wrapper)} "
+        "> /odoo/odoo-bin && chmod 755 /odoo/odoo-bin\n"
+    )
+    on_scratch(shlex.join(["docker", "build", "-q", "--network", "none", "-t", tag, "-"]), given=dockerfile)
+    digest = on_scratch(shlex.join(["docker", "image", "inspect", "--format", "{{.Id}}", tag])).strip()
+    run = 1
+    file = shlex.quote(f"{publisher_directory()}/builds.json")
+    on_control(f"cat > {file}", given=json.dumps({run: f"{image}@{digest}"}))
+    serve_recorded_git_host()
+    return run, image
 
 
 def sample_product(product: str, path: str) -> float:
@@ -174,6 +218,23 @@ def test_a_sized_odoo_and_its_neighbor_serve_under_measured_load(
         assert int(connections) == expected.connections
         assert int(buffers) == expected.memory // (4 * MIB) * MIB
         record_property("database_load", json.dumps({"max_connections": connections, "shared_buffers": buffers, "in_use": used}))
+        run, image = publish_without_websocket_worker(site)
+        changed = description.model_dump(mode="json")
+        changed["odoo"]["image"] = image
+        describe_bed_product(site, changed)
+        status, failed = ask_and_wait(f"/lanes/{site}/{LANE}/move", {"run": run}, timeout=150)
+        assert status == 422 and failed["outcome"] == "check failed" and "/websocket/health" in failed["error"], failed
+        assert failed["container_receiving_visitors"] == web
+        assert sample_product(site, "/websocket/health") > 0
+        record_property("websocket_refusal", failed["error"])
+        save_size(site, None)
+        describe_bed_product(site, description.model_dump(mode="json"))
+        status, cleared = ask_and_wait(f"/lanes/{site}/{LANE}/move", {"run": RUN})
+        assert status == 200 and cleared["container_receiving_visitors"] != web, cleared
+        mixed = sizing_line(site)
+        assert "Web Uncapped" in mixed and f"PostgreSQL {expected.label}" in mixed, mixed
+        record_property("reused_database_sizing", mixed)
     finally:
         retire(neighbor, LANE)
         stop_recorded_git_host()
+        on_control(f"rm -f {shlex.quote(f'{publisher_directory()}/builds.json')}")

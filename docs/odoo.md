@@ -10,7 +10,7 @@ Administrators can save a lane size through the lane settings endpoint. Send `{"
 
 An explicit sizing default in the product description is copied when a new testing or preview lane is registered for a move. Existing lanes without a recorded size stay uncapped. A production size takes effect through the next accepted release that changes the build. A database that a move reuses keeps its existing limits.
 
-The product page shows the serving size and any size saved for the next deploy. It shows **Not enforced** when the host or kernel limits cannot be verified.
+The product page shows which running parts are capped. A reused database and an uncapped background service are shown with their own limits when those differ from the saved size. A production size stays pending until an accepted release changes the build and the host confirms the limits. The page shows **Not enforced** when the host or kernel limits cannot be verified.
 
 ```json
 {

@@ -13,6 +13,7 @@ from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, 
 from launchplane.judge import Condition
 from launchplane.plan import Move, lane_data_set
 from launchplane.product import Database, Product
+from launchplane.proxy import CheckFailed
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import Witness
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
@@ -99,6 +100,33 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     else:
         assert [check.switching for check in verified] == [False, True]
         assert result.outcome == Outcome.SWITCHED and result.data_set != initial.data_set
+
+
+def test_a_production_candidate_with_a_failed_websocket_check_never_gets_the_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, TK_UPDATING)
+    production = BUILD_A.model_copy(update={"lane": "production"})
+    original = lanes.move(production, EARLIER, 1)
+    old = original.container_receiving_visitors
+    assert old
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK_UPDATING.settings_revision})
+    sized = TK_UPDATING.with_lane_size({"sizing": {"cpu_millis": 2000, "memory_mib": 4096}})
+
+    def chosen(_name: str) -> Product:
+        return sized
+
+    lanes.read_product = chosen
+    candidate = production.model_copy(update={"build": BUILD_B.build, "settings_revision": sized.settings_revision})
+
+    def fail_websocket(container: str, _port: int) -> None:
+        assert container != old and f"check {container}/web/login" in proxy.host.actions
+        raise CheckFailed("The candidate did not answer /websocket/health.")
+
+    monkeypatch.setattr(proxy, "check_websocket", fail_websocket)
+    result = lanes.move_with_backup(candidate, GENERATION, 1, first(), backup=(11, lambda _: None), original=TK_UPDATING)
+    assert result.outcome == Outcome.CHECK_FAILED and "/websocket/health" in (result.error or "")
+    assert proxy.loaded_to(original.web_address) == old
+    assert proxy.gate.verdict(original.web_address, GENERATION).verdict is not Verdict.COMMITTED
 
 
 def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_check_fails(

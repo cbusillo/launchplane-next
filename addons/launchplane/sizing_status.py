@@ -12,7 +12,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import InstanceState, LaneReading, Unread
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate
-from launchplane.sizing import SIZE_SETTING, Size
+from launchplane.sizing import SIZE_SETTING, Limit, Size
 
 from .backup_work import ProductionStorage
 from .boundary import process_secrets
@@ -79,29 +79,64 @@ def lane_line(host: ContainerHost, proxy: TraefikProxy, product: Product, lane: 
         )
         .lane(name, lane)
     )
-    if isinstance(observed.route.file, Unread) or (observed.route.names and observed.active is None):
-        return f"{lane} · Not enforced"
-    stamp = observed.active.size_mark if observed.active else None
-    applied = Size.from_mark(stamp)
-    current = applied_label(host, observed, applied)
-    if pending != applied:
-        return f"{lane} · {current} · Next deploy {pending.label if pending else 'Uncapped'}"
-    return f"{lane} · {current}"
+    parts = lane_parts(observed)
+    return sizing_label(observed, parts, host.observed_sizing(parts) if parts else {}, pending)
 
 
-def applied_label(host: ContainerHost, lane: LaneReading, size: Size | None) -> str:
+def lane_parts(lane: LaneReading) -> dict[str, str]:
+    return {
+        part.container: name
+        for name, parts in (
+            ("Web", [part for part in lane.instances if not part.is_update]),
+            ("PostgreSQL", [db for pair in lane.data_sets for db in pair.databases]),
+            ("Background service", lane.background_services),
+        )
+        for part in parts
+        if part.state != InstanceState.STOPPED
+    }
+
+
+def serving_limits(lane: LaneReading, limits: dict[str, Limit | None]) -> tuple[Limit | None, ...]:
     active = lane.active
     if active is None:
-        return "No running instance"
-    if active.state != InstanceState.RUNNING:
-        return "Not enforced"
-    if size is None:
-        return "Uncapped"
-    data = lane.data_set(active.data_set)
-    app, database = size.parts(database=active.data_set is not None)
-    names = [(active.container, app)]
-    if database is not None:
-        if data is None or len(data.databases) != 1:
-            return f"{size.label} · Not enforced"
-        names.append((data.databases[0].container, database))
-    return size.label if host.enforces_sizing(names) else f"{size.label} · Not enforced"
+        return ()
+    web = limits.get(active.container)
+    if active.data_set is None:
+        return (web,)
+    pair = lane.data_set(active.data_set)
+    database = limits.get(pair.databases[0].container) if pair and len(pair.databases) == 1 else None
+    return web, database
+
+
+def expected_limits(size: Size, actual: tuple[Limit | None, ...]) -> tuple[Limit, ...]:
+    app, database = size.parts(database=len(actual) == 2)
+    return (app, database) if database is not None else (app,)
+
+
+def sizing_label(lane: LaneReading, parts: dict[str, str], limits: dict[str, Limit | None], saved: Size | None) -> str:
+    actual = serving_limits(lane, limits)
+    active = lane.active
+    applied = Size.from_mark(active.size_mark) if active else None
+    uncapped = Limit(0, 0)
+    if applied and len(limits) == len(actual) and actual == expected_limits(applied, actual):
+        status = applied.label
+    elif limits and all(value == uncapped for value in limits.values()) and None not in actual:
+        status = "Uncapped"
+    elif parts:
+        status = " | ".join(
+            f"{role} {limit.label if (limit := limits[name]) is not None else 'Not enforced'}" for name, role in parts.items()
+        )
+    else:
+        status = "No running instance"
+    if actual and None in actual and active and active.data_set and len(limits) < len(actual):
+        status += " | PostgreSQL Not enforced"
+    if isinstance(lane.route.file, Unread) or (lane.route.names and active is None):
+        status += " | Serving container unverified"
+    pending = (
+        actual != expected_limits(saved, actual)
+        if saved
+        else applied is not None or any(value is not None and value != uncapped for value in actual)
+    )
+    when = "Pending until an accepted release changes the build ·" if lane.lane == "production" else "Next deploy"
+    suffix = f" · {when} {saved.label if saved else 'Uncapped'}" if pending else ""
+    return f"{lane.lane} · {status}{suffix}"

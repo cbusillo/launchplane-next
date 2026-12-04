@@ -8,6 +8,7 @@ from launchplane.instance import LaneRoute
 from launchplane.steps import Action, Command, Event, Sent, Verb
 
 type Tell = Callable[[str, str | None], None]
+CAPACITY_CHECK = "check deployment capacity for "
 
 
 # What the gate answered a change of the route, or Docker a command. Only `changed` is a change the sender made.
@@ -41,7 +42,7 @@ class Witness:
     purpose: str = ""
     unmade: bool = False
     wait_for_read: Callable[[], None] | None = None
-    retrying: bool = False
+    capacity_checks: frozenset[str] = frozenset()
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

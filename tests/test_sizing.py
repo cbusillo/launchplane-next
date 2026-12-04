@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.docker_sizing import ConfiguredLimit, UsageSample, enforced_limit
+from launchplane.docker_sizing import ConfiguredLimit, UsageSample, observed_limit
 from launchplane.instance import LaneBuild
 from launchplane.product import Product
 from launchplane.sizing import MIB, ODOO_BASE_MIB, Limit, OdooSize, Size
@@ -61,17 +61,18 @@ def test_web_and_new_database_ask_docker_for_their_own_share() -> None:
 
 def test_docker_configuration_is_not_proof_of_the_kernel_limits() -> None:
     caps = ConfiguredLimit.model_validate({"NanoCpus": 750_000_000, "Memory": 2048, "MemorySwap": 2048})
-    assert enforced_limit(caps, "2048\n0\n75000 100000")
-    assert not enforced_limit(caps, "max\n0\n75000 100000")
-    assert not enforced_limit(caps, "2048\n2048\n75000 100000")
-    assert not enforced_limit(caps, "2048\n0\nmax 100000")
+    assert observed_limit(caps, "2048\n0\n75000 100000") == Limit(750, 2048)
+    assert observed_limit(caps, "max\n0\n75000 100000") is None
+    assert observed_limit(caps, "2048\n2048\n75000 100000") is None
+    assert observed_limit(caps, "2048\n0\nmax 100000") is None
+    assert observed_limit(ConfiguredLimit(), "max\nmax\nmax 100000") == Limit(0, 0)
 
 
 def test_a_host_without_swap_control_cannot_report_enforced() -> None:
     host = ContainerHost(RecordingDocker().as_client(), "sizing-test")
     info = {"NCPU": 4, "MemTotal": 4096 * MIB, "MemoryLimit": True, "SwapLimit": False}
     with patch.object(host, "system_information", return_value=info):
-        assert not host.enforces_sizing([("web", Limit(500, 256 * MIB))])
+        assert host.observed_sizing(["web"]) == {"web": None}
 
 
 def test_uncapped_usage_includes_cpu_and_memory_headroom() -> None:

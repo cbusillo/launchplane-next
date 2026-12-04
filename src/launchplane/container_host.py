@@ -77,7 +77,7 @@ from launchplane.docker_answers import (
     sent,
     tar_of,
 )
-from launchplane.docker_sizing import HostCapacity, charged_for, configured_limit, enforced_limit
+from launchplane.docker_sizing import HostCapacity, charged_for, configured_limit, observed_limit
 from launchplane.host_images import HostImages
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
@@ -383,18 +383,20 @@ class ContainerHost:
                 observed = list(readers.map(use, containers))
         return room_after_reserve(host.cpu_count * MILLICPU, host.memory), observed
 
-    def enforces_sizing(self, names: list[tuple[str, Limit]]) -> bool:
+    def observed_sizing(self, names: Collection[str]) -> dict[str, Limit | None]:
         with attempting("Checking container sizing", self.address):
             host = HostCapacity.model_validate(self.system_information())
-            return host.memory_limit and host.swap_limit and all(self.enforces_limit(name, limit) for name, limit in names)
+        if not (host.memory_limit and host.swap_limit):
+            return dict.fromkeys(names)
+        return {name: self.observe_limit(name) for name in names}
 
-    def enforces_limit(self, name: str, desired: Limit) -> bool:
-        caps = configured_limit(self.client.containers.get(name))
-        if (caps.nano_cpus, caps.memory) != (desired.nano_cpus, desired.memory):
-            return False
+    def observe_limit(self, name: str) -> Limit | None:
         root = "/sys/fs/cgroup"
-        answer = self.command_result_in(name, ["cat", f"{root}/memory.max", f"{root}/memory.swap.max", f"{root}/cpu.max"])
-        return answer.succeeded and enforced_limit(caps, answer.output)
+        with suppress(ContainerHostError, ValidationError), attempting("Reading container sizing", self.address):
+            caps = configured_limit(self.client.containers.get(name))
+            answer = self.command_result_in(name, ["cat", f"{root}/memory.max", f"{root}/memory.swap.max", f"{root}/cpu.max"])
+            return observed_limit(caps, answer.output) if answer.succeeded else None
+        return None
 
     # One pass over one lane, or over every lane: each container is listed once and described, and that list says what
     # each one holds.

@@ -192,7 +192,7 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
     if instance.state == InstanceState.STOPPED and start not in done:
         return start
     if not is_checked(instance, product, done):
-        return product.check(instance.container)
+        return product.check(instance.container, sized=bool(instance.size_mark))
     problems = problems_switching_to(judged, instance)
     if problems:
         return Stop(

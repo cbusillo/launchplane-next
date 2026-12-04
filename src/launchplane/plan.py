@@ -169,7 +169,7 @@ def data_set_change(lane: LaneReading, switching_to: RunningInstance) -> list[st
 
 # Whether a check passed in this call, the host cannot show, so it is asked of what the call has done.
 def is_checked(instance: RunningInstance, product: Product, done: tuple[Event, ...]) -> bool:
-    return product.check(instance.container) in done and instance.state == InstanceState.RUNNING
+    return product.check(instance.container, sized=bool(instance.size_mark)) in done and instance.state == InstanceState.RUNNING
 
 
 def problems_switching_to(judged: Judgement, instance: RunningInstance, replacement: str | None = None) -> list[str]:
@@ -622,7 +622,7 @@ def resolve_first_start(
 
 def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
     if not is_checked(candidate, move.product, move.done):
-        return move.product.check(candidate.container)
+        return move.product.check(candidate.container, sized=bool(candidate.size_mark))
     problems = problems_switching_to(move.judged, candidate, move.replacement_data_set)
     if problems:
         return Stop(

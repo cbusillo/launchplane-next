@@ -59,7 +59,7 @@ from launchplane.steps import (
     Stop,
     TooLate,
 )
-from launchplane.telling import NOBODY, OF_A_PART, TO_PUT_BACK, Said, Witness, named, observed_for_deletion, told
+from launchplane.telling import CAPACITY_CHECK, NOBODY, OF_A_PART, TO_PUT_BACK, Said, Witness, named, observed_for_deletion, told
 from launchplane.test_settings import TestEndpoint
 
 MOST_STEPS = 50
@@ -160,6 +160,7 @@ class Proxy(Protocol):
         *,
         updated_copy: bool = False,
     ) -> None: ...
+    def check_websocket(self, container: str, port: int) -> None: ...
     def why_web_address_fails(
         self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/"
     ) -> PageFailure | None: ...
@@ -601,24 +602,27 @@ class Lanes:
     def check_deployment_room(
         self, product: str, lane: str, description: Product, by: Witness, *, build: str | None = None, protected: bool = False
     ) -> None:
-        if description.sizing is None or by.retrying or by.cancel_asked():
+        size = description.sizing
+        if size is None or by.cancel_asked():
+            return
+        checked = f"{CAPACITY_CHECK}{size.label} ({size.mark})"
+        if checked in by.capacity_checks:
             return
         found = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
+        if by.generation and found.route.installed_by.partition(" ")[0] == by.generation:
+            return
         active = found.active
         clone = bool(description.update or protected)
-        app, database = description.sizing.parts(database=description.database is not None)
+        app, database = size.parts(database=description.database is not None)
         if active and build is not None:
             same_build = active.build == build
-            if (
-                same_build
-                and active.settings_revision == description.settings_revision
-                and active.size_mark == description.sizing.mark
-            ):
+            if same_build and active.settings_revision == description.settings_revision and active.size_mark == size.mark:
                 return
             if active.data_set and (not clone or (same_build and not protected)):
                 database = None
         demand = app if database is None else Limit(app.cpu_millis + database.cpu_millis, app.memory + database.memory)
         self.host.deployment_room(demand, by, first=found.route.file is None and found.route.loaded is None)
+        by.tell(checked, None)
 
     def take_release(
         self,
@@ -890,6 +894,8 @@ class Lanes:
             self.proxy.check_instance(
                 check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
             )
+            if check.events:
+                self.proxy.check_websocket(check.container, check.port)
             if check.first_process and (restarts := self.host.restarts(check.container)):
                 raise CheckFailed(NOT_THE_FIRST.format(container=check.container, restarts=restarts))
         except CheckFailed as error:

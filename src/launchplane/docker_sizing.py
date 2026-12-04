@@ -65,16 +65,19 @@ def charged_for(host: HostCapacity, container: Container) -> tuple[Limit, bool]:
     return Limit(caps.cpu or sample.cpu_millis, memory or sample.memory), True
 
 
-def enforced_limit(caps: ConfiguredLimit, answer: str) -> bool:
+def observed_limit(caps: ConfiguredLimit, answer: str) -> Limit | None:
     fields = answer.split()
-    if len(fields) != 4 or not all(value.isascii() and value.isdecimal() for value in fields):
-        return False
-    memory, swap, quota, period = map(int, fields)
-    return (
-        memory == caps.memory > 0
-        and swap == 0
-        and caps.swap == caps.memory
-        and quota > 0
-        and period > 0
-        and quota * 10**9 == caps.nano_cpus * period
-    )
+    if len(fields) != 4 or not all(value == "max" or (value.isascii() and value.isdecimal()) for value in fields):
+        return None
+    memory, _swap, quota, period = (0 if value == "max" else int(value) for value in fields)
+    if period <= 0 or memory != caps.memory or (fields[0] == "max") != (caps.memory == 0):
+        return None
+    if (fields[2] == "max") != (caps.cpu == 0) or (quota == 0 and fields[2] != "max"):
+        return None
+    if caps.nano_cpus and quota * 10**9 != caps.nano_cpus * period:
+        return None
+    if caps.cpu_quota > 0 and quota * (caps.cpu_period or 100_000) != caps.cpu_quota * period:
+        return None
+    if caps.memory and (caps.swap != caps.memory or fields[1] != "0"):
+        return None
+    return Limit(caps.cpu, memory)

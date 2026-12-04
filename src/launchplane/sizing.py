@@ -34,8 +34,7 @@ class Size(BaseModel, extra="forbid", frozen=True):
 
     @property
     def label(self) -> str:
-        memory = f"{self.memory_mib / 1024:g} GiB" if self.memory_mib >= 1024 else f"{self.memory_mib} MiB"
-        return f"{self.cpu_millis / MILLICPU:g} CPU · {memory}"
+        return Limit(self.cpu_millis, self.memory_mib * MIB).label
 
     def parts(self, *, database: bool) -> tuple[Limit, Limit | None]:
         total = Limit(self.cpu_millis, self.memory_mib * MIB)
@@ -49,6 +48,15 @@ class Size(BaseModel, extra="forbid", frozen=True):
 class Limit:
     cpu_millis: int
     memory: int
+
+    @property
+    def label(self) -> str:
+        if not (self.cpu_millis or self.memory):
+            return "Uncapped"
+        cpu = f"{self.cpu_millis / MILLICPU:g} CPU" if self.cpu_millis else "CPU uncapped"
+        mib = self.memory / MIB
+        memory = f"{mib / 1024:g} GiB" if mib >= 1024 else f"{mib:g} MiB" if mib else "Memory uncapped"
+        return f"{cpu} · {memory}"
 
     @property
     def nano_cpus(self) -> int:

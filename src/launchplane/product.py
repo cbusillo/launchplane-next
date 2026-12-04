@@ -121,8 +121,14 @@ class Product(BaseModel, extra="forbid", frozen=True):
             size_mark=mark,
         )
 
-    def check(self, container: str) -> Check:
-        return Check(container, self.health_path, () if self.odoo is None else self.odoo.check, port=self.port)
+    def check(self, container: str, *, sized: bool = False) -> Check:
+        return Check(
+            container,
+            self.health_path,
+            () if self.odoo is None else self.odoo.check,
+            port=self.port,
+            events=sized and self.odoo is not None,
+        )
 
     # A product whose releases change its data says how. With no command, a release is made on the data its lane has.
     @property

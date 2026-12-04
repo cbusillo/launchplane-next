@@ -152,6 +152,7 @@ class PretendHost:
             networks=(LANE_NETWORK,) if use is None else (LANE_NETWORK, use.network),
             data_set=None if use is None else use.data_set,
             generation=generation,
+            size_mark=target.run.size_mark,
             mounts=() if files is None or path is None else (Mount(source=files, path=path),),
         )
 
@@ -693,6 +694,10 @@ class PretendProxy:
             raise CheckFailed("Connection refused")
         if command and container in self.failing_its_kind:
             raise CheckFailed("The check of its kind failed")
+
+    def check_websocket(self, container: str, port: int) -> None:
+        assert port == self.ports[container]
+        self.host.record(f"check {container}/websocket/health")
 
     def why_web_address_fails(self, web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
         self.asked.append((web_address, health_path))

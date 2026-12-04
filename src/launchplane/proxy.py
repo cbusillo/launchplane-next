@@ -618,7 +618,7 @@ wget -q -O - -T "$1" "$2" | awk '
 
         return candidate_page
 
-    def await_steady_http(self, container: str, health_path: str, port: int) -> None:
+    def await_steady_http(self, container: str, health_path: str, port: int, *, page: bool = True) -> None:
         started = self.clock()
         answering_since: float | None = None
         while True:
@@ -634,7 +634,8 @@ wget -q -O - -T "$1" "$2" | awk '
             elif answering_since is None:
                 answering_since = now
             elif now - answering_since >= self.steady_seconds:
-                self.check_page(container, port, health_path)
+                if page:
+                    self.check_page(container, port, health_path)
                 return
             self.sleep(POLL_SECONDS)
 
@@ -660,3 +661,6 @@ wget -q -O - -T "$1" "$2" | awk '
             ran = self.host.run_in(container, list(command))
         if not ran.succeeded:
             raise CheckFailed(f"{container} answers the proxy, and the check of its kind, run in it, failed: {ran.output}")
+
+    def check_websocket(self, container: str, port: int) -> None:
+        self.await_steady_http(container, "/websocket/health", events_port_for(port), page=False)

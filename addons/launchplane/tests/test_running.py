@@ -12,28 +12,90 @@ from launchplane.act import Status
 from launchplane.instance import (
     Conflicting,
     DataSet,
+    DataSetDatabase,
     HostNetwork,
     InstanceState,
+    LaneReading,
+    LaneRoute,
     LoadedRoute,
     Mount,
     OnHost,
     ProxySeen,
     Reading,
     RouteStatus,
+    RunningBackgroundService,
     RunningInstance,
     web_address_of,
 )
 from launchplane.judge import judge, web_addresses_judged
 from launchplane.product import Product
 from launchplane.running import running_answer
+from launchplane.sizing import Limit, Size
 
 from .. import inventory
 from ..people import visible_products
 from ..provenance import recorded_volume
+from ..sizing_status import lane_parts, sizing_label
 from ..status import select_products
 
 
 class TestRunning(TransactionCase):
+    def test_production_sizing_stays_pending_and_reports_uncapped_background_service(self) -> None:
+        old = Size(cpu_millis=2000, memory_mib=4096)
+        saved = Size(cpu_millis=3000, memory_mib=4096)
+        state = InstanceState.RUNNING
+        lane = LaneReading(
+            "fixture",
+            "production",
+            LaneRoute(LoadedRoute("web", RouteStatus.ENABLED), None),
+            instances=(
+                RunningInstance(
+                    product="fixture",
+                    lane="production",
+                    build="same",
+                    container="web",
+                    state=state,
+                    networks=(),
+                    data_set="copy",
+                    size_mark=old.mark,
+                ),
+            ),
+            background_services=(
+                RunningBackgroundService(
+                    product="fixture",
+                    lane="production",
+                    build="same",
+                    container="jobs",
+                    state=state,
+                    networks=(),
+                    instance="web",
+                    running_for_seconds=1,
+                ),
+            ),
+            data_sets=(
+                DataSet(
+                    product="fixture",
+                    lane="production",
+                    data_set="copy",
+                    networks=(),
+                    volumes=(),
+                    databases=(DataSetDatabase(container="db", state=state, networks=()),),
+                ),
+            ),
+        )
+        parts = lane_parts(lane)
+        web, db = old.parts(database=True)
+        serving = {"web": web, "db": db, "jobs": Limit(0, 0)}
+        status = sizing_label(lane, parts, serving, saved)
+        self.assertIn(f"Web {web.label}", status)
+        self.assertIn("Background service Uncapped", status)
+        self.assertIn(f"Pending until an accepted release changes the build · {saved.label}", status)
+        self.assertNotIn("Next deploy", status)
+        web, db = saved.parts(database=True)
+        updated = {"web": web, "db": db, "jobs": Limit(0, 0)}
+        self.assertNotIn("Pending", sizing_label(lane, parts, updated, saved))
+        self.assertIn("Pending", sizing_label(lane, parts, updated | {"db": None}, saved))
+
     def test_admin_lists_follow_each_read_and_allow_no_writes(self) -> None:
         admin = self.env.ref("base.user_admin")
         for action, collection, field in (
