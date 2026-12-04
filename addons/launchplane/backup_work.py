@@ -185,7 +185,7 @@ def send_backup(
         sender = BackupHost(host.client, host.address, from_storage)
         receiver = BackupHost(target.client, target.address, to_storage)
         source_base = matching_source_base(from_storage, captured, possible_base) if possible_base else None
-        if possible_base and source_base and from_storage.can_send_incremental(source_base, captured):
+        if possible_base and source_base:
             base = ReplicaBase(source_base, possible_base)
             name = possible_base.name.partition("@")[0].rsplit("/", 1)[-1]
         else:
@@ -202,10 +202,8 @@ def matching_source_base(storage: Storage, captured: Snapshot, replica: Snapshot
     try:
         adjacent = storage.read_backup(name)
     except ContainerHostRefused:
-        adjacent = None
-    if adjacent is not None and replica.matches(adjacent):
-        return adjacent
-    return next((entry for entry in storage.backups(captured.facts.product) if replica.matches(entry)), None)
+        return None
+    return adjacent if replica.matches(adjacent) else None
 
 
 def prune_backups(source: Storage, target: Storage, facts: BackupFacts, restored: Set[str]) -> None:

@@ -1,9 +1,10 @@
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from odoo import api, fields, models
 from odoo.orm.utils import SUPERUSER_ID
@@ -13,10 +14,13 @@ from requests import Response
 
 from launchplane.act import Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
+from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import LaneBuild
 from launchplane.record import Gate
+from launchplane.storage import Storage
 
 from .. import release_reviews
+from ..backup_work import matching_source_base
 from ..backups import InvitationBackup, receipt
 from ..boundary import process_secrets
 from ..controllers import current
@@ -148,6 +152,14 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(answer.status_code, 409)
         self.assertIn("tested backup is too old", answer.json()["error"])
         observe.assert_not_called()
+
+    def test_a_clone_origin_cannot_extend_an_existing_replica(self) -> None:
+        origin = replace(self.proof.snapshot, received=False)
+        newer = replace(origin, name="new-production-clone@next-release")
+        storage = Mock(spec=Storage)
+        storage.read_backup.side_effect = ContainerHostRefused("The original snapshot is on a different filesystem.")
+        storage.backups.return_value = [origin]
+        self.assertIsNone(matching_source_base(storage, newer, self.proof.snapshot))
 
     def test_decision_socket_requires_credentials(self) -> None:
         actor = self.client.ids[0]

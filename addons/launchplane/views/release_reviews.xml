@@ -16,7 +16,7 @@
 
     <template id="release_review_page" name="Release review">
         <t t-call="portal.frontend_layout">
-            <main class="container py-4">
+            <div class="container py-4">
                 <h1>Release review</h1>
                 <p t-if="error" role="alert" class="alert alert-warning" t-out="error"/>
                 <p t-if="not reviews and not error">No releases awaiting review.</p>
@@ -53,7 +53,7 @@
                         </details>
                     </t>
                 </section>
-            </main>
+            </div>
         </t>
     </template>
 </odoo>

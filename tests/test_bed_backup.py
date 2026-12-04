@@ -184,9 +184,13 @@ print(f"attachment {{attachment.id}}")
             for replica in {{entry.name.split("@")[0] for entry in captures if entry.received}}:
                 storage.run("zfs", "destroy", replica)
 if product and not {start!r}:
-    env["launchplane.request"].search([("product_id", "=", product.id)]).unlink()
-    env["launchplane.backup"].search([("product_id", "=", product.id)]).unlink()
-    env["launchplane.lane.registration"].search([("product_id", "=", product.id)]).unlink()
+    domain = [("product_id", "=", product.id)]
+    requests = env["launchplane.request"].search(domain)
+    requests.filtered("release_review_id").write({{"release_review_id": False}})
+    env["launchplane.release.review"].search(domain).unlink()
+    requests.unlink()
+    env["launchplane.backup"].search(domain).unlink()
+    env["launchplane.lane.registration"].search(domain).unlink()
     product.unlink()
 env.cr.commit()
 """
