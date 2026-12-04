@@ -54,10 +54,28 @@ repository=${LAUNCHPLANE_RELEASE_REPOSITORY:-cbusillo/launchplane-next}
 git_url=${LAUNCHPLANE_RELEASE_GIT:-https://github.com/$repository.git}
 registry=${LAUNCHPLANE_RELEASE_IMAGE:-ghcr.io/$repository}
 source="$state/release.git"
+main_ref=refs/heads/main
+passed_ref=refs/heads/bed-suite-passed
+
+release_refs() {
+    git ls-remote --refs "$git_url" "$main_ref" "$passed_ref"
+}
+
+ref_revision() {
+    awk -v ref="$1" '$2 == ref {print $1}' <<<"$2"
+}
+
+is_on_main() {
+    [[ $2 =~ ^[0-9a-f]{40}$ ]] && git -C "$source" merge-base --is-ancestor "$1" "$2" 2>/dev/null
+}
+
 export GIT_TERMINAL_PROMPT=0
+refs=$(release_refs)
+revision=$(ref_revision "$passed_ref" "$refs")
+[[ $revision =~ ^[0-9a-f]{40}$ ]] || exit 0
 if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
-git -C "$source" fetch --no-tags "$git_url" '+refs/heads/main:refs/heads/main'
-revision=$(git -C "$source" rev-parse refs/heads/main)
+git -C "$source" fetch --no-tags "$git_url" "+$main_ref:$main_ref"
+is_on_main "$revision" "$(git -C "$source" rev-parse "$main_ref")" || exit 0
 web=$(docker compose ps -q odoo)
 current=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$web")
 if [[ $revision == "$current" ]]; then exit 0; fi
@@ -70,10 +88,7 @@ if [[ -f $state/preflight-refused ]]; then
         if (( available < minimum )); then exit 0; fi
     fi
 fi
-if ! git -C "$source" merge-base --is-ancestor "$current" "$revision"; then
-    echo "Production main $revision does not descend from serving revision $current." >&2
-    exit 1
-fi
+git -C "$source" merge-base --is-ancestor "$current" "$revision" 2>/dev/null || exit 0
 
 lock_result=0
 flock -n -E 75 "$state/upgrade.lock" true || lock_result=$?
@@ -106,8 +121,9 @@ fi
 
 git -C "$source" archive "$revision" deploy/odoo src/launchplane/git_host.py | tar -x -C "$stage"
 mv "$stage/src/launchplane/git_host.py" "$stage/deploy/odoo/production/git-host.py"
-latest=$(git ls-remote --exit-code "$git_url" refs/heads/main)
-if [[ ${latest%%$'\t'*} != "$revision" ]]; then exit 0; fi
+refs=$(release_refs)
+if [[ $(ref_revision "$passed_ref" "$refs") != "$revision" ]]; then exit 0; fi
+is_on_main "$revision" "$(ref_revision "$main_ref" "$refs")" || exit 0
 rm -f "$state/minimum-free"
 result=0
 LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" --release "$candidate" "$revision" "$run" "$stage/deploy/odoo" "$current" || result=$?

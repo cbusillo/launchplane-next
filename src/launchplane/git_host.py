@@ -140,7 +140,7 @@ def main_build(client: GitHub[Any], source: Publisher, commit: str) -> Productio
         or not run.head_repository
         or run.head_repository.full_name != source.repository
     ):
-        raise NotABuild(f"Run {run.id} is not a push build of the current main tip.")
+        raise NotABuild(f"Run {run.id} is not a push build of the selected main commit.")
     if run.status != "completed" or run.conclusion != "success":
         return None
     attempt = run.run_attempt

@@ -22,6 +22,7 @@ def answer(change: str) -> dict[str, int | str]:
 def publish(change: str, *, event: str = "push", stale: bool = False) -> None:
     candidate = answer(change)
     revision = str(candidate["revision"])
+    main = str(candidate.get("main", revision))
     candidate["event"] = event
     if stale:
         candidate["revision"] = serving()[0]
@@ -29,7 +30,8 @@ def publish(change: str, *, event: str = "push", stale: bool = False) -> None:
     response = shlex.quote(json.dumps(candidate))
     on_control(
         f"printf '%s' {response} > {FIXTURE}/answer.new && mv {FIXTURE}/answer.new {FIXTURE}/current.json && "
-        f"git -C {FIXTURE}/source.git update-ref refs/heads/main {revision} && "
+        f"printf 'update refs/heads/main %s\nupdate refs/heads/bed-suite-passed %s\n' {main} {revision} "
+        f"| git -C {FIXTURE}/source.git update-ref --stdin && "
         f"touch -d '5 minutes ago' {DEPLOY}/offline-backups/public-lookup"
     )
 
@@ -79,7 +81,7 @@ env.cr.commit()
 """
     )
     for refusal in ("pull_request", "stale"):
-        check = f"journalctl -u {UNIT} --grep='is not a push build of the current main tip' -o cat | wc -l"
+        check = f"journalctl -u {UNIT} --grep='is not a push build of the selected main commit' -o cat | wc -l"
         previous_refusals = int(on_control(check))
         publish("good", event="pull_request" if refusal == "pull_request" else "push", stale=refusal == "stale")
 

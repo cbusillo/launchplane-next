@@ -106,7 +106,7 @@ def test_production_reads_the_published_digest_for_the_exact_attempt_without_a_k
 def test_production_refuses_a_run_outside_the_current_main_push(change: dict[str, object], public_actions: PublicActions) -> None:
     run, _, queries, client = public_actions
     run.update(change)
-    with pytest.raises(NotABuild, match="current main tip"):
+    with pytest.raises(NotABuild, match="selected main commit"):
         main_build(client, PUBLISHER, TIP)
     assert queries == [RUN_PATH]
 
