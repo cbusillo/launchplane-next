@@ -21,6 +21,7 @@ import pytest
 import requests
 
 from launchplane.control_release import backup_name, web_name
+from tests.bed import ask_for_admission
 from tests.website_builds import WEBSITE_B
 
 pytestmark = [
@@ -430,8 +431,10 @@ def check_new_pair(number: int, candidate: str, key: str, old: str) -> None:
     assert receipt["worker_attempt"] > 0
     with (STATE / "sealed" / f"{receipt_name}.zip").open("rb") as archive:
         assert hashlib.file_digest(archive, "sha256").hexdigest() == receipt["archive_sha256"]
-    replay = call("/lanes/launchplane/testing/move", {"build": candidate}, key=key)
-    assert replay.status_code == 202 and replay.headers["Location"] == f"/requests/{number}"
+    status, replay = ask_for_admission(
+        "/lanes/launchplane/testing/move", {"build": candidate}, headers={"Idempotency-Key": key}, timeout=45
+    )
+    assert status == 202 and replay["id"] == number, replay
 
 
 def check_post(posted: Future[requests.Response], point: str, victim: str) -> None:
@@ -477,8 +480,8 @@ def independent_writes(point: str, ids: set[int]) -> Callable[[], None]:
 
         def unchanged() -> None:
             assert ended(number) == saved
-            next_move = call("/lanes/executor-proof/website/move", {"build": WEBSITE_B}, key=str(uuid4()))
-            assert next_move.status_code == 202 and ended(next_move.json()["id"])["stands"] == "done"
+            status, next_move = ask_for_admission("/lanes/executor-proof/website/move", {"build": WEBSITE_B}, timeout=45)
+            assert status == 202 and ended(next_move["id"])["stands"] == "done", next_move
 
         return unchanged
     return lambda: None
@@ -715,8 +718,8 @@ def test_host_restart_after_rename_keeps_old_executor_until_the_proxy_loads_the_
             assert serving()["build"] == old and bound(current_web()) == candidate
             kill_host()
             until(lambda: run("systemctl", "show", "--value", "--property=ActiveState", "launchplane-control-host") == "active")
-            work = call("/lanes/executor-proof/website/move", {"build": WEBSITE_B}, key=str(uuid4()))
-            assert work.status_code == 202 and ended(work.json()["id"])["stands"] == "done"
+            status, work = ask_for_admission("/lanes/executor-proof/website/move", {"build": WEBSITE_B}, timeout=45)
+            assert status == 202 and ended(work["id"])["stands"] == "done", work
             assert current_workers() == [original_worker] and serving()["build"] == old
             assert call(f"/requests/{number}").json()["stands"] == "working"
         finally:

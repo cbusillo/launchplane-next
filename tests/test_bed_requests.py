@@ -12,6 +12,7 @@ from tests.bed import (
     LAUNCHPLANE_URL,
     TEST_WEBSITE,
     ask,
+    ask_for_admission,
     clear_executor_restarts,
     executor_container,
     hold,
@@ -87,22 +88,13 @@ def test_database_outage_refuses_a_move_and_preserves_the_serving_build() -> Non
         return True
 
     wait_for(restored_inventory, seconds=30)
-    admission: dict[str, Any] = {}
-
-    def move_is_admitted() -> bool:
-        nonlocal admission
-        response_status, admission = ask(path, body, headers=replay)
-        if response_status == 503:
-            return False
-        assert response_status == 202, admission
-        return True
-
-    wait_for(move_is_admitted, seconds=30)
+    status, admission = ask_for_admission(path, body, headers=replay, timeout=30)
+    assert status == 202, admission
     number = admission["id"]
     moved = request_ended(number)
     assert (moved["stands"], moved["answer"]["outcome"]) == ("done", "switched"), moved
-    wait_for(move_is_admitted, seconds=30)
-    assert admission["id"] == number
+    status, admission = ask_for_admission(path, body, headers=replay, timeout=30)
+    assert status == 202 and admission["id"] == number, admission
 
 
 @pytest.mark.usefixtures("lane_on_a")

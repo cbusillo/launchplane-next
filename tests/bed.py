@@ -69,16 +69,28 @@ def ask(
         return error.code, json.loads(error.read())
 
 
+def ask_for_admission(
+    path: str, body: dict[str, Any], *, timeout: float, headers: dict[str, str] | None = None
+) -> tuple[int, dict[str, Any]]:
+    key = {"Idempotency-Key": str(uuid4())} | (headers or {})
+    deadline = time.monotonic() + timeout
+    remaining = timeout
+    while True:
+        status, admitted = ask(path, body, timeout=min(60, remaining), headers=key)
+        remaining = deadline - time.monotonic()
+        if status != 503 or remaining <= 0:
+            return status, admitted
+        time.sleep(min(0.1, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return status, admitted
+
+
 # A call that changes a lane is kept as a request. The tests wait for it to end, and so read the answer it ended with.
 def ask_and_wait(
     path: str, body: dict[str, Any], timeout: float = 120, headers: dict[str, str] | None = None
 ) -> tuple[int, dict[str, Any]]:
-    key = {"Idempotency-Key": str(uuid4())} | (headers or {})
-    deadline = time.monotonic() + timeout
-    status, admitted = ask(path, body, headers=key)
-    while status == 503 and time.monotonic() < deadline:
-        time.sleep(0.1)
-        status, admitted = ask(path, body, headers=key)
+    status, admitted = ask_for_admission(path, body, timeout=timeout, headers=headers)
     if status != 202:
         return status, admitted
     result = request_ended(admitted["id"], seconds=timeout)
@@ -369,6 +381,7 @@ class RequestLoop:
     outage_since: float | None = None
     longest_outage: float = 0
     last_answer_at: float = 0
+    last_sample_started_at: float = 0
 
     def run(self) -> None:
         while self.running:
@@ -384,6 +397,7 @@ class RequestLoop:
                 self.failures.append(f"{datetime.now(UTC):%H:%M:%S.%f} {error!r}")
                 if self.outage_since is None:
                     self.outage_since = started
+            self.last_sample_started_at = started
             time.sleep(PAUSE_THAT_KEEPS_CLIENT_PORTS_FREE)
         if self.outage_since is not None:
             self.longest_outage = max(self.longest_outage, time.monotonic() - self.outage_since)
@@ -397,11 +411,12 @@ def request_loop(request_once: Callable[[], str]) -> Generator[RequestLoop]:
     loop = RequestLoop(request_once)
     thread = threading.Thread(target=loop.run)
     thread.start()
-    time.sleep(1)
     try:
+        wait_for(lambda: loop.last_sample_started_at > 0, seconds=30)
         yield loop
+        finished = time.monotonic()
+        wait_for(lambda: loop.last_sample_started_at >= finished, seconds=30)
     finally:
-        time.sleep(1)
         loop.running = False
         thread.join()
 

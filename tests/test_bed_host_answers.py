@@ -1,7 +1,6 @@
 import json
 import os
 import shlex
-import time
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -41,7 +40,6 @@ BUILD_A, BUILD_B = "launchplane-test-ledger:a", "launchplane-test-ledger:b"
 WATCHED = "after.host.await_background_service"
 BACK_SOON_UP, LANE_READ = "after.proxy.edit", f"fail.host.read?only={PRODUCT}"
 IMPOSTOR, ANOTHER_VOLUME = "test-bed-answers-impostor", "test-bed-answers-another-volume"
-LONGER_THAN_A_REQUEST_IS_LEFT_BEFORE_IT_IS_TAKEN_UP_AGAIN = 12
 
 
 def of_lane(parts: list[dict[str, Any]], product: str = PRODUCT, lane: str = LANE) -> list[dict[str, Any]]:
@@ -121,8 +119,8 @@ def test_a_repair_whose_login_read_is_refused_keeps_its_background_service_writi
         wait_for(left_working_over_the_login_read, seconds=30)
         [repaired] = of_lane(read_running()["background_services"])
         started, beats = container_id(repaired["container"]), beats_written(database["container"])
-        time.sleep(LONGER_THAN_A_REQUEST_IS_LEFT_BEFORE_IT_IS_TAKEN_UP_AGAIN)
-        kept, shown = read_between_attempts(asked["id"]), judged()
+        wait_for(lambda: beats_written(database["container"]) > beats + 20, seconds=60)
+        kept, shown = read_after_retry(asked["id"]), judged()
         assert (kept["stands"], {each["ended"] for each in kept["attempts"]}) == ("working", {"unfinished"}), kept
         assert (container_id(repaired["container"]), repaired["generation"]) == (started, asked["generation"])
         assert started.endswith("true") and beats_written(database["container"]) > beats + 20
@@ -166,15 +164,15 @@ def test_a_start_on_a_database_with_another_volume_ends_failed_with_its_data_kep
         on_scratch(f"docker rm --force {IMPOSTOR}; docker volume rm {ANOTHER_VOLUME}")
 
 
-# A request left working is taken up again every few seconds, and an attempt open while it is read has not ended yet.
-def read_between_attempts(request: int) -> dict[str, Any]:
+def read_after_retry(request: int) -> dict[str, Any]:
     read: list[dict[str, Any]] = []
 
-    def no_attempt_is_open() -> bool:
+    def retry_finished() -> bool:
         read[:] = [ask(f"/requests/{request}")[1]]
-        return None not in {each["ended"] for each in read[0]["attempts"]}
+        attempts = read[0]["attempts"]
+        return len(attempts) > 1 and all(each["ended"] is not None for each in attempts)
 
-    wait_for(no_attempt_is_open, seconds=30)
+    wait_for(retry_finished, seconds=60)
     return read[0]
 
 
@@ -200,8 +198,7 @@ def test_beginning_maintenance_whose_first_read_behind_back_soon_fails_stays_wor
             return "host.read" in (now["error"] or "")
 
         wait_for(left_working_over_the_read, seconds=30)
-        time.sleep(LONGER_THAN_A_REQUEST_IS_LEFT_BEFORE_IT_IS_TAKEN_UP_AGAIN)
-        kept = read_between_attempts(asked["id"])
+        kept = read_after_retry(asked["id"])
         assert (kept["stands"], {each["ended"] for each in kept["attempts"]}) == ("working", {"unfinished"}), kept
         assert (len(kept["attempts"]) > 1, "running" in states_of_the_lane(), judged()["work"]) == (
             True,

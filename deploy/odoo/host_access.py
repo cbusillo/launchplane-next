@@ -349,6 +349,7 @@ def prove_roles(address: str, root: Path, credential: Path) -> None:
             expected,
             role,
             why=f"The Odoo {role} could not connect with the replacement credential.",
+            seconds=APPLY_SECONDS,
         )
 
 
