@@ -1,8 +1,6 @@
 import json
 import shlex
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
-from statistics import quantiles
 from uuid import uuid4
 
 import pytest
@@ -16,6 +14,41 @@ from tests.website_builds import WEBSITE_A
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 LANE = "testing"
+GUEST_LOAD = """\
+import json
+import socket
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from statistics import quantiles
+from time import monotonic
+from urllib.request import ProxyHandler, Request, build_opener
+
+odoo, neighbor = sys.argv[1:]
+deadline = monotonic() + 12
+
+def drive(target):
+    product, path = target
+    opener = build_opener(ProxyHandler({}))
+    times = []
+    while monotonic() < deadline:
+        started = monotonic()
+        request = Request("http://127.0.0.1" + path, headers={"Host": product + ".test"})
+        with opener.open(request, timeout=15) as response:
+            assert response.status == 200, response.status
+            response.read()
+        times.append(monotonic() - started)
+    return times
+
+with ThreadPoolExecutor(max_workers=8) as clients:
+    calls = list(clients.map(drive, [(odoo, "/web/login"), (neighbor, "/")] * 4))
+
+result = {"guest": socket.gethostname()}
+for index, label in enumerate(("odoo", "neighbor")):
+    times = [time for batch in calls[index::2] for time in batch]
+    result[label + "_requests"] = len(times)
+    result[label + "_p95_seconds"] = quantiles(times, n=20)[18]
+print(json.dumps(result))
+"""
 
 
 @pytest.fixture
@@ -45,7 +78,18 @@ def sizing_line(product: str) -> str:
     ).strip()
 
 
-def test_a_saved_size_becomes_enforced_and_an_oversize_redeploy_leaves_the_site_up(site: str) -> None:
+def limits_read_from_guest(container: str) -> str:
+    inspect = shlex.join(
+        ["docker", "inspect", "--format", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}", container]
+    )
+    files = [f"/sys/fs/cgroup/{name}" for name in ("cpu.max", "memory.max", "memory.swap.max")]
+    kernel = shlex.join(["docker", "exec", container, "cat", *files])
+    return on_scratch(f"{inspect} && {kernel}").strip()
+
+
+def test_a_saved_size_becomes_enforced_and_an_oversize_redeploy_leaves_the_site_up(
+    site: str, record_property: Callable[[str, str | float], None]
+) -> None:
     describe_bed_product(site, {})
     first, running = move_lane(site, LANE, WEBSITE_A)
     assert first == 200, running
@@ -56,12 +100,17 @@ def test_a_saved_size_becomes_enforced_and_an_oversize_redeploy_leaves_the_site_
     assert status == 200, switched
     assert switched["container_receiving_visitors"] != running["container_receiving_visitors"]
     assert sizing_line(site).endswith(f"{LANE} · {size.label}")
+    serving = str(switched["container_receiving_visitors"])
+    record_property("website_limits", limits_read_from_guest(serving))
     save_size(site, Size(cpu_millis=1_000_000, memory_mib=256))
     status, refused = move_lane(site, LANE, WEBSITE_A)
     assert status != 200 and "Deployment needs" in str(refused), refused
+    record_property("refusal", str(refused))
     _, inventory = ask("/running")
-    assert any(row.get("container") == switched["container_receiving_visitors"] for row in inventory["instances"])
-    assert sample_product(site, "/") > 0
+    assert any(row.get("container") == serving for row in inventory["instances"])
+    after_refusal = sample_product(site, "/")
+    assert after_refusal > 0
+    record_property("response_after_refusal_seconds", after_refusal)
 
 
 def sample_product(product: str, path: str) -> float:
@@ -93,7 +142,8 @@ def test_a_sized_odoo_and_its_neighbor_serve_under_measured_load(
     serve_recorded_git_host()
     neighbor = f"{site}-neighbor"
     try:
-        describe_bed_product(neighbor, {})
+        neighbor_size = Size(cpu_millis=500, memory_mib=256)
+        describe_bed_product(neighbor, {"sizing": neighbor_size.model_dump()})
         status, website = move_lane(neighbor, LANE, WEBSITE_A)
         assert status == 200, website
         size = Size(cpu_millis=2000, memory_mib=4096)
@@ -105,19 +155,14 @@ def test_a_sized_odoo_and_its_neighbor_serve_under_measured_load(
         assert sample_product(site, "/websocket/health") > 0
         web = release["container_receiving_visitors"]
         db = f"{site}-{LANE}-database-{data_set_of(site, LANE)}"
-        with ThreadPoolExecutor(max_workers=8) as clients:
-            paired = [
-                (clients.submit(sample_product, site, "/web/login"), clients.submit(sample_product, neighbor, "/"))
-                for _ in range(16)
-            ]
-            for index, label in enumerate(("odoo", "neighbor")):
-                times = [pair[index].result() for pair in paired]
-                record_property(f"{label}_p95_seconds", quantiles(times, n=20)[18])
+        command = shlex.join(["python3", "-", f"{LANE}.{site}", f"{LANE}.{neighbor}"])
+        record_property("guest_load", on_scratch(command, given=GUEST_LOAD).strip())
         for container in (web, db):
             totals = on_scratch(
                 shlex.join(["docker", "exec", container, "cat", "/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/cpu.stat"])
             )
             record_property(f"{container}_peak", totals.strip())
+            record_property(f"{container}_limits", limits_read_from_guest(container))
         sql = (
             "SELECT current_setting('max_connections'), pg_size_bytes(current_setting('shared_buffers')), "
             "count(*) FROM pg_stat_activity"
