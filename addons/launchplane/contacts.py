@@ -3,6 +3,7 @@ from typing import cast
 from lxml import etree
 from lxml.etree import _Element as Element  # pyright: ignore[reportPrivateUsage]
 from odoo import api, fields, models
+from odoo.exceptions import UserError
 
 CONTACT_ID_GROUPS = "launchplane.group_staff,launchplane.group_director,base.group_system"
 
@@ -45,3 +46,36 @@ class ExternalId(models.Model):
             github_contact = row["res_model"] == "res.partner" and row["system_id"]["code"] == "github"
             # noinspection PyUnresolvedReferences
             row["launchplane_profile_url"] = row.get_url("profile") if github_contact else False  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+
+class ContactMerge(models.TransientModel):
+    _inherit = "base.partner.merge.automatic.wizard"
+
+    def _update_values(self, src_partners: models.BaseModel, dst_partner: models.BaseModel) -> None:
+        src_partners.check_access("read")
+        # noinspection PyUnresolvedReferences
+        super()._update_values(src_partners, dst_partner)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        self._move_external_ids(src_partners, dst_partner)
+        destination = dst_partner.sudo()
+        current = destination["launchplane_private_notes"]
+        notes = "\n\n".join(
+            note for contact in (destination | src_partners.sudo()) if (note := contact["launchplane_private_notes"])
+        )
+        if notes and notes != current:
+            destination.write({"launchplane_private_notes": notes})
+
+    def _move_external_ids(self, sources: models.BaseModel, destination: models.BaseModel) -> None:
+        external_ids = self.env["external.id"].sudo().with_context(active_test=False)  # pyright: ignore[reportUnknownMemberType]
+        entries = external_ids.search([("res_model", "=", "res.partner"), ("res_id", "in", (sources | destination).ids)])
+        moving = entries.filtered_domain([("res_id", "in", sources.ids)])
+        if not moving:
+            return
+        if len({(entry["system_id"], entry["resource"]) for entry in entries}) != len(entries):
+            raise UserError(
+                self.env._(  # pyright: ignore[reportUnknownMemberType]
+                    "These contacts have multiple IDs for the same external system and resource. "
+                    "Give the IDs different resources in External IDs, then merge again."
+                )
+            )
+        moving.write({"res_id": destination.id})
+        destination.invalidate_recordset(["external_ids", "external_ids_count"])
