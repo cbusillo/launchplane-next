@@ -43,7 +43,13 @@ mode=${1:?Supply the candidate image ID or --restore}
 lock=-x
 if [[ $mode == --guard ]]; then lock=-s; fi
 exec 9>offline-backups/upgrade.lock
-if ! flock "$lock" -w "${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-0}" 9; then
+lock_result=0
+flock -E 75 "$lock" -w "${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-0}" 9 || lock_result=$?
+if (( lock_result )); then
+    if [[ $mode == --release && $lock_result == 75 ]]; then
+        echo 'Waiting for the control-data lock. This release will retry.'
+        exit 75
+    fi
     if read_upgrade; then refuse_upgrade; fi
     echo "Another control data operation is running. Retry after it finishes." >&2
     exit 1
@@ -393,11 +399,11 @@ open_production_door() {
     rm -f "$release_status/closed"
     docker compose up -d --wait --wait-timeout 50 door
     origin=$(sed -n 's/^LAUNCHPLANE_PUBLIC_ORIGIN=//p' .env)
-    if ! grep -q 'launchplane_destination' production/door.conf; then
+    if ! grep -Eq 'launchplane_destination|launchplane_navigation' production/door.conf; then
         sign_in=/
         destination=/authentik/login
     fi
-    response=$(public_answer "$origin$sign_in") || response=000
+    response=$(public_answer -H 'Accept: text/html' "$origin$sign_in") || response=000
     if [[ $response != "303 $origin$destination" ]]; then
         echo "The public door did not offer the expected sign-in redirect. HTTP ${response%% *}." >&2
         return 1

@@ -98,9 +98,13 @@ mv "$stage/src/launchplane/git_host.py" "$stage/deploy/odoo/production/git-host.
 latest=$(git ls-remote --exit-code "$git_url" refs/heads/main)
 if [[ ${latest%%$'\t'*} != "$revision" ]]; then exit 0; fi
 rm -f "$state/minimum-free"
-if ! LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" --release "$candidate" "$revision" "$run" "$stage/deploy/odoo" "$current"; then
+result=0
+LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" --release "$candidate" "$revision" "$run" "$stage/deploy/odoo" "$current" || result=$?
+if (( result )); then
     if [[ -f $state/pending || -f $state/activating ]]; then
         recover
+    elif (( result == 75 )); then
+        exit 0
     else
         minimum=0
         if [[ -f $state/minimum-free ]]; then minimum=$(<"$state/minimum-free"); fi

@@ -57,7 +57,7 @@ def door() -> Iterator[requests.Session]:
 
 
 def check_door(session: requests.Session, change: str) -> None:
-    front = session.get(URL, allow_redirects=False, timeout=10)
+    front = session.get(URL, headers={"Accept": "text/html"}, allow_redirects=False, timeout=10)
     destination = "/authentik/login?redirect=/odoo/launchplane-home" if change else "/authentik/login"
     assert front.status_code == 303 and front.headers["Location"] == destination
     if change:
@@ -146,3 +146,24 @@ def test_final_release_keeps_the_attachment_and_recent_backups() -> None:
     assert len(archive_count) == 3
     assert not on_control(f"find {DEPLOY}/offline-backups -name control.zip.partial").strip()
     assert release_result("good")
+
+
+def test_release_retries_the_same_revision_after_the_backup_releases_its_lock() -> None:
+    candidate = "lock-held"
+    before = serving()
+    start = on_control("date +%s").strip()
+    on_control(
+        f"systemd-run --unit=step43-backup-lock --working-directory={DEPLOY} {DEPLOY}/upgrade-offline --guard "
+        f"/bin/sh -c 'touch {FIXTURE}/backup-locked; exec sleep 90'"
+    )
+    try:
+        wait_for(lambda: bool(on_control(f"test ! -e {FIXTURE}/backup-locked || echo locked")), 20)
+        publish(candidate)
+        wait_for(lambda: "Waiting for the control-data lock." in on_control(f"journalctl -u {UNIT} --since=@{start} -o cat"), 60)
+        assert serving() == before
+        on_control(f"test ! -e {DEPLOY}/offline-backups/preflight-refused")
+        assert not release_result(candidate)
+    finally:
+        on_control(f"systemctl stop step43-backup-lock; rm -f {FIXTURE}/backup-locked")
+    wait_for(lambda: "production released" in release_result(candidate), 240)
+    assert serving() == [str(answer(candidate)["revision"])] * 2
