@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+checkout=$PWD
+installed=/opt/launchplane-odoo/deploy/odoo
+state=$installed/offline-backups
+runner=$state/runner
+if ! grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' "$installed/.env" || [[ -e $installed/self-state ]]; then
+    echo 'Install production Launchplane before enabling its release timer.' >&2
+    exit 1
+fi
+reader=${LAUNCHPLANE_RELEASE_READER:-/etc/launchplane/production-publisher}
+if [[ ! -s $reader/private-key.pem ]]; then
+    echo 'Install the Actions-read publisher reader before enabling the release timer.' >&2
+    exit 1
+fi
+mkdir -p "$state"
+exec 8>"$state/release.lock"
+flock -x 8
+cd "$installed"
+revision=$(sed -n 's/^LAUNCHPLANE_PRODUCTION_REVISION=//p' .env)
+[[ $revision =~ ^[0-9a-f]{40}$ ]]
+export DOCKER_HOST=unix:///var/run/docker.sock GIT_TERMINAL_PROMPT=0
+unset DOCKER_CONTEXT
+serving=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$(docker compose ps -q odoo)")
+if [[ $serving != "$revision" ]]; then
+    echo 'Production must be serving its recorded revision before enabling the timer.' >&2
+    exit 1
+fi
+source=$state/release.git
+if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
+git -C "$source" fetch --no-tags "${LAUNCHPLANE_RELEASE_GIT:-https://github.com/cbusillo/launchplane-next.git}" "$revision"
+previous=$(mktemp -d "$state/enable-XXXXXXXX")
+trap 'rm -rf -- "$previous"' EXIT
+git -C "$source" archive "$revision" deploy/odoo | tar -xf - -C "$previous" --strip-components=2
+./upgrade-offline --guard bash -euc "$(cat <<'INSTALL'
+    install -d "$2"
+    install -m 0755 "$1/deploy/odoo/upgrade-offline" "$2/"
+    install -m 0644 "$1"/deploy/odoo/production/{quiet.yaml,host_files.py} "$2/"
+    install -m 0644 "$1/src/launchplane/git_host.py" "$2/git-host.py"
+    rm -rf "$2/previous"
+    mv "$3" "$2/previous"
+    printf '%s\n' "$4" > "$2/serving-revision"
+    install -m 0755 "$1/deploy/odoo/production/release" ../../production-release
+    install -m 0644 "$1"/deploy/odoo/production/launchplane-production-release.{service,timer} /etc/systemd/system/
+INSTALL
+)" bash "$checkout" "$runner" "$previous" "$revision"
+systemctl daemon-reload
+systemctl enable --now launchplane-production-release.timer

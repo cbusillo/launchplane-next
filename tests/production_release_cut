@@ -1,0 +1,72 @@
+#!/bin/bash
+set -euo pipefail
+command=${0##*/}
+state=/opt/launchplane-odoo/deploy/odoo/offline-backups
+fixture=/opt/step43
+phase=$(cat "$fixture/cut" 2>/dev/null || true)
+real=/usr/bin/$command
+
+cut() {
+    rm "$fixture/cut"
+    printf '%s\n' "$phase" > "$fixture/cut-hit"
+    systemctl kill --kill-whom=all --signal=KILL launchplane-production-release.service
+    exit 99
+}
+
+write_fixture() {
+    cd /opt/launchplane-odoo/deploy/odoo
+    /usr/bin/docker compose exec -T db sh -ec '
+        export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+        exec psql -v ON_ERROR_STOP=1 -q -U postgres -d launchplane_odoo -c "$1"
+    ' sh \
+        "UPDATE ir_config_parameter SET value='$1' WHERE key='step43.release-proof';"
+}
+
+case "$phase:$command" in
+    public-000:curl|public-502:curl|public-403:curl)
+        if [[ -f $state/activating && $* == *https://*/web ]]; then
+            printf '%s ' "${phase#public-}"
+            if [[ $phase == public-000 ]]; then exit 7; fi
+            exit 0
+        fi
+        ;;
+    pulled:docker)
+        if [[ $* == '--config '*" pull "* ]]; then
+            "$real" "$@"
+            cut
+        fi
+        ;;
+    pending:docker)
+        if [[ -f $state/pending && ${1:-} == update ]]; then cut; fi
+        ;;
+    backup:docker)
+        if [[ -f $state/pending && $* == 'compose run '*" dump launchplane_odoo -" ]]; then
+            "$real" "$@"
+            cut
+        fi
+        ;;
+    migration:docker)
+        if [[ -f $state/pending && $* == 'compose run '*" -u launchplane,"* ]]; then
+            "$real" "$@"
+            write_fixture 'changed-by-migration'
+            cut
+        fi
+        ;;
+    private:curl)
+        if [[ -f $state/pending && $* == *'http://127.0.0.1:8701/web/health?'* ]]; then
+            "$real" "$@"
+            cut
+        fi
+        ;;
+    activating:docker)
+        if [[ -f $state/activating && $* == 'compose up -d --wait db' ]]; then cut; fi
+        ;;
+    reopened:curl)
+        if [[ -f $state/activating && $* == *'/web/dataset/call_kw' ]]; then
+            "$real" "$@"
+            write_fixture 'written-after-opening'
+            cut
+        fi
+        ;;
+esac
+exec "$real" "$@"

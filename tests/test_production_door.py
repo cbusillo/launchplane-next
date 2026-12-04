@@ -3,7 +3,7 @@ import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote_plus, urlencode, urlsplit
 
 import pytest
 import requests
@@ -11,6 +11,8 @@ import requests
 from launchplane.control_release import PRODUCT
 
 URL = os.environ.get("LAUNCHPLANE_PROOF_URL", "")
+HOME = "/odoo/launchplane-home"
+NAVIGATION = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
 pytestmark = pytest.mark.skipif(not URL, reason="needs the assigned HTTPS control guest and test identity provider")
 
 
@@ -35,16 +37,26 @@ def test_anonymous_requests_cannot_reach_odoo(browser: requests.Session) -> None
         ]
     )
     for method, path in routes:
-        if method == "GET" and path in ("/", "/authentik/login", "/auth_oauth/signin"):
+        if method == "GET" and path in ("/authentik/login", "/auth_oauth/signin"):
             continue
-        result = browser.request(method, URL + path, allow_redirects=False, timeout=10)
-        assert result.status_code in (401, 403, 404, 405), (method, path, result.status_code)
+        for headers in ({}, NAVIGATION) if method == "GET" else ({},):
+            result = browser.request(method, URL + path, headers=headers, allow_redirects=False, timeout=10)
+            if result.status_code == 303:
+                assert method == "GET" and (headers or path == "/web/login")
+                assert result.headers["Location"].startswith("/authentik/login?redirect=/")
+                continue
+            assert result.status_code in (401, 403, 404, 405), (method, path, result.status_code)
     assert browser.get(URL + "/running", headers={"Authorization": "Bearer invalid"}, timeout=10).status_code == 401
 
 
-def sign_in(browser: requests.Session, identity: str) -> requests.Response:
-    entry = browser.get(URL + "/", allow_redirects=False, timeout=10)
-    assert entry.status_code == 303 and entry.headers["Location"] == "/authentik/login"
+def sign_in(
+    browser: requests.Session, identity: str, page: str = "/", destination: str = HOME, *, html_accept: bool = False
+) -> requests.Response:
+    headers = {"Accept": "text/html"} if html_accept else NAVIGATION
+    entry = browser.get(URL + page, headers=headers, allow_redirects=False, timeout=10)
+    assert entry.status_code == 303 and entry.headers["Location"] == "/authentik/login?" + urlencode(
+        {"redirect": destination}, safe="/"
+    )
     start = browser.get(
         URL + entry.headers["Location"],
         headers={"X-Forwarded-Proto": "http", "X-Forwarded-Host": "invalid.example"},
@@ -54,12 +66,73 @@ def sign_in(browser: requests.Session, identity: str) -> requests.Response:
     assert start.status_code == 303
     begin = start.headers["Location"]
     expected_callback = URL + "/auth_oauth/signin"
-    assert parse_qs(urlsplit(begin).query)["redirect_uri"] == [expected_callback]
+    values = parse_qs(urlsplit(begin).query)
+    assert values["redirect_uri"] == [expected_callback]
+    assert unquote_plus(json.loads(values["state"][0])["r"]) == URL + destination
     provider = browser.get(begin + "&identity=" + identity, allow_redirects=False, timeout=10)
     callback = urlsplit(provider.headers["Location"])
     assert callback._replace(fragment="").geturl() == expected_callback
     assert "<script>" in browser.get(expected_callback, timeout=10).text
     return browser.get(expected_callback + "?" + callback.fragment, allow_redirects=False, timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("page", "destination"),
+    [
+        ("/web", "/web"),
+        ("/odoo", "/odoo"),
+        ("/odoo/launchplane-products", "/odoo/launchplane-products"),
+        ("/my/account", "/my/account"),
+        ("/new/ticket?move_request=17&source=issue%2Bform", "/new/ticket?move_request=17&source=issue%2Bform"),
+        ("/web/login", "/web"),
+        ("/web/login?redirect=/odoo/launchplane-products", "/odoo/launchplane-products"),
+    ],
+)
+def test_signed_out_page_returns_after_sign_in(browser: requests.Session, page: str, destination: str) -> None:
+    response = sign_in(browser, "director", page, destination)
+    assert response.status_code == 303
+    assert urlsplit(response.headers["Location"])._replace(scheme="", netloc="").geturl() == destination
+
+
+def test_html_accept_opens_sign_in_without_fetch_headers(browser: requests.Session) -> None:
+    page = "/new/ticket?move_request=17"
+    response = sign_in(browser, "director", page, page, html_accept=True)
+    assert response.status_code == 303 and response.headers["Location"].endswith(page)
+
+
+@pytest.mark.parametrize(
+    ("path", "headers"),
+    [
+        ("/new/ticket?move_request=17", {"Accept": "text/html", "X-Requested-With": "XMLHttpRequest"}),
+        ("/new/ticket?move_request=17", {"Accept": "text/html,application/problem+json"}),
+        ("/new/ticket?move_request=17", {"Accept": "text/html", "Content-Type": "application/json"}),
+        ("/new/ticket?move_request=17", {"Accept": "text/html", "Sec-Fetch-Mode": "cors"}),
+        ("/web/dataset/call_kw", NAVIGATION),
+        ("/json/2/res.users/search_read", NAVIGATION),
+        ("/websocket", NAVIGATION),
+        ("/web/static/img/favicon.ico", NAVIGATION),
+        ("/web/content/17", NAVIGATION),
+        ("/mail/attachment/render_text/17", NAVIGATION),
+    ],
+)
+def test_data_requests_get_a_bare_refusal(browser: requests.Session, path: str, headers: dict[str, str]) -> None:
+    result = browser.get(URL + path, headers=headers, allow_redirects=False, timeout=10)
+    assert result.status_code in (401, 403) and "Location" not in result.headers
+
+
+@pytest.mark.parametrize(
+    "target", ["https://outside.invalid/", "//outside.invalid/", "%2f%2foutside.invalid", "/%255coutside.invalid"]
+)
+def test_direct_sign_in_refuses_external_return_targets(browser: requests.Session, target: str) -> None:
+    response = browser.get(f"{URL}/authentik/login?redirect={target}", allow_redirects=False, timeout=10)
+    state = parse_qs(urlsplit(response.headers["Location"]).query)["state"][0]
+    assert unquote_plus(json.loads(state)["r"]) == URL + HOME
+
+
+def check_home_requires_sign_in(browser: requests.Session) -> None:
+    home = browser.get(URL + HOME, headers=NAVIGATION, allow_redirects=False, timeout=10)
+    assert home.status_code == 303 and home.headers["Location"] == "/authentik/login?redirect=" + HOME
+    assert browser.get(URL + "/running", timeout=10).status_code == 401
 
 
 def test_refused_sign_in_ends_at_a_static_page(browser: requests.Session) -> None:
@@ -68,19 +141,20 @@ def test_refused_sign_in_ends_at_a_static_page(browser: requests.Session) -> Non
     page = browser.get(URL + refusal.headers["Location"], timeout=10)
     assert page.status_code == 403 and "<h1>Sign-in refused</h1>" in page.text and not page.history
     assert page.headers["Content-Type"].partition(";")[0] == "text/html"
-    assert browser.get(URL + "/odoo/launchplane-home", timeout=10).status_code == 401
+    assert '<a href="/authentik/login">Sign in</a>' in page.text
+    check_home_requires_sign_in(browser)
 
 
 def test_door_refuses_the_bed_app_token_pair(browser: requests.Session) -> None:
     refusal = sign_in(browser, "launchplane-beds")
     assert refusal.status_code == 303 and refusal.headers["Location"].startswith("/web/login?oauth_error=")
-    assert browser.get(URL + "/odoo/launchplane-home", timeout=10).status_code == 401
+    check_home_requires_sign_in(browser)
 
 
 def test_director_sees_one_product_and_can_sign_out(browser: requests.Session) -> None:
     result = sign_in(browser, "director")
-    assert result.status_code == 303 and result.headers["Location"].endswith("/odoo/launchplane-home")
-    home = browser.get(URL + "/odoo/launchplane-home", timeout=10)
+    assert result.status_code == 303 and result.headers["Location"].endswith(HOME)
+    home = browser.get(URL + HOME, timeout=10)
     assert home.status_code == 200
     rpc = browser.post(
         URL + "/web/dataset/call_kw/launchplane.product/home_dashboard",
@@ -133,8 +207,9 @@ def test_director_sees_one_product_and_can_sign_out(browser: requests.Session) -
     csrf = re.search(r"""csrf_token\s*:\s*['"]([^'"]+)['"]""", home.text)
     assert csrf
     logout = browser.post(URL + "/web/session/logout", data={"csrf_token": csrf[1]}, allow_redirects=False, timeout=10)
-    assert logout.status_code == 303 and logout.headers["Location"] == "/web/login"
+    assert logout.status_code == 303 and urlsplit(logout.headers["Location"]).path == "/web/login"
     page = browser.get(URL + logout.headers["Location"], timeout=10)
     assert page.status_code == 403 and "<h1>Signed out</h1>" in page.text and not page.history
     assert page.headers["Content-Type"].partition(";")[0] == "text/html"
-    assert browser.get(URL + "/odoo/launchplane-home", timeout=10).status_code == 401
+    assert '<a href="/authentik/login">Sign in</a>' in page.text
+    check_home_requires_sign_in(browser)

@@ -47,6 +47,20 @@ def test_a_publishing_run_is_the_image_its_manifest_names_by_digest(builds_from:
     assert verify_run(builds, PUBLISHER, LATER_RUN) == build_of(LATER_RUN) != build_of(RUN)
 
 
+@pytest.mark.parametrize("change", [{"event": "pull_request"}, {"head_branch": "preview"}, {"head_sha": "0" * 40}])
+def test_production_refuses_a_run_outside_the_current_main_push(
+    change: dict[str, object], builds_from: Callable[[Runs], GitHub[Any]]
+) -> None:
+    tip = answers()[RUN]["run"]["head_sha"]
+    with pytest.raises(NotABuild, match="current main tip"):
+        verify_run(builds_from(with_run(change)), PUBLISHER, RUN, main=tip)
+
+
+def test_production_accepts_the_current_main_push(builds_from: Callable[[Runs], GitHub[Any]]) -> None:
+    runs = answers()
+    assert verify_run(builds_from(runs), PUBLISHER, RUN, main=runs[RUN]["run"]["head_sha"]) == build_of(RUN)
+
+
 def with_run(change: dict[str, object]) -> Runs:
     runs = answers()
     runs[RUN]["run"] |= change

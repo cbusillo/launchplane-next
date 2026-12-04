@@ -1,18 +1,17 @@
-#!/bin/sh
-set -eu
-cd "$(dirname "$0")"
-settings=sign-in.json
-production=0
-if [ "${1:-}" = --production ]; then
-    settings=private/production-sign-in.json
-    production=1
-elif [ -f .env ] && grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env; then
-    echo 'Run the production installer to configure sign-in on this guest.' >&2
-    exit 1
-fi
-exec ./upgrade-offline --guard docker compose run --rm -T -e "PRODUCTION_SIGN_IN=$production" \
-    -v "$PWD/$settings:/run/sign-in.json:ro" odoo \
-    odoo shell -c /etc/odoo.conf --no-http <<'PY'
+#!/bin/bash
+configure_sign_in() {
+    local settings=sign-in.json production=0
+    if [[ ${1:-} == --production ]]; then
+        settings=private/production-sign-in.json
+        production=1
+        shift
+    elif [[ -f .env ]] && grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env; then
+        echo 'Run the production installer to configure sign-in on this guest.' >&2
+        return 1
+    fi
+    "$@" docker compose run --rm -T -e "PRODUCTION_SIGN_IN=$production" \
+        -v "$PWD/$settings:/run/sign-in.json:ro" odoo \
+        odoo shell -c /etc/odoo.conf --no-http --max-cron-threads=0 <<'PY'
 import json
 import os
 from pathlib import Path
@@ -79,3 +78,14 @@ if production:
         product.label = label
 env.cr.commit()
 PY
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    set -eu
+    cd "$(dirname "$0")"
+    if [[ ${1:-} == --production ]]; then
+        configure_sign_in --production ./upgrade-offline --guard
+    else
+        configure_sign_in ./upgrade-offline --guard
+    fi
+fi

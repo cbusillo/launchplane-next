@@ -1,0 +1,116 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/deploy/odoo"
+umask 077
+state=$PWD/offline-backups
+runner=$state/runner
+mkdir -p "$state"
+exec 8>"$state/release.lock"
+flock -n 8 || exit 0
+find "$state" -mindepth 1 -maxdepth 1 -type d -name 'stage-????????' -exec rm -rf -- {} +
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT
+test -f .env && grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env
+test ! -e self-state
+
+recover() {
+    local phase work image
+    for phase in activating pending; do
+        if [[ ! -f $state/$phase ]]; then continue; fi
+        work=$(cat "$state/$phase")
+        [[ $work =~ ^upgrade-[[:alnum:]]{8}$ ]] && test -f "$state/$work/production-release" || return 1
+        image=--restore
+        if [[ $phase == activating ]]; then image=$(cat "$state/$work/serving-image"); fi
+        LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" "$image"
+        return
+    done
+}
+
+install_units() {
+    if [[ ! -f production/git-host.py ]]; then return; fi
+    local unit target changed=false
+    for unit in production/launchplane-production-release.{service,timer}; do
+        target=/etc/systemd/system/${unit##*/}
+        if ! cmp -s "$unit" "$target"; then
+            install -m 0644 "$unit" "$target"
+            changed=true
+        fi
+    done
+    local executable=$PWD/../../production-release
+    for unit in upgrade-offline production/{quiet.yaml,host_files.py,git-host.py}; do
+        if ! cmp -s "$unit" "$runner/${unit##*/}"; then cp -p "$unit" "$runner/${unit##*/}"; fi
+    done
+    if ! cmp -s production/release "$executable"; then
+        install -m 0755 production/release "$executable.new"
+        mv "$executable.new" "$executable"
+    fi
+    if "$changed"; then systemctl daemon-reload; fi
+}
+
+if [[ -f $state/activating || -f $state/pending ]]; then recover; install_units; exit; fi
+install_units
+
+repository=${LAUNCHPLANE_RELEASE_REPOSITORY:-cbusillo/launchplane-next}
+git_url=${LAUNCHPLANE_RELEASE_GIT:-https://github.com/$repository.git}
+registry=${LAUNCHPLANE_RELEASE_IMAGE:-ghcr.io/$repository}
+source="$state/release.git"
+export GIT_TERMINAL_PROMPT=0
+if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
+git -C "$source" fetch --no-tags "$git_url" '+refs/heads/main:refs/heads/main'
+revision=$(git -C "$source" rev-parse refs/heads/main)
+web=$(docker compose ps -q odoo)
+current=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$web")
+if [[ $revision == "$current" ]]; then exit 0; fi
+if [[ -f $state/rejected-production ]] && [[ $(<"$state/rejected-production") == "$revision" ]]; then exit 0; fi
+if [[ -f $state/preflight-refused ]]; then
+    read -r refused serving minimum < "$state/preflight-refused"
+    if [[ $refused == "$revision" && $serving == "$current" ]]; then
+        if [[ $minimum == 0 ]]; then exit 0; fi
+        available=$(df -PB1 "$state" | awk 'NR == 2 {print $4}')
+        if (( available < minimum )); then exit 0; fi
+    fi
+fi
+if ! git -C "$source" merge-base --is-ancestor "$current" "$revision"; then
+    echo "Production main $revision does not descend from serving revision $current." >&2
+    exit 1
+fi
+
+image=$(docker inspect --format '{{.Image}}' "$web")
+reader=${LAUNCHPLANE_RELEASE_READER:-/etc/launchplane/production-publisher}
+answer=$(docker run --rm --pull never --user 0 --entrypoint /venv/bin/python \
+    -v "$reader:/run/launchplane/reader:ro" \
+    -v "$runner/git-host.py:/opt/project/src/launchplane/git_host.py:ro" \
+    -e LAUNCHPLANE_GIT_HOST "$image" -m launchplane.git_host "$repository" "$registry" "$revision")
+if [[ -z $answer ]]; then exit 0; fi
+read -r run artifact <<< "$answer"
+[[ $run =~ ^[0-9]+$ && $artifact == "$registry@"* && ${artifact#*@} =~ ^sha256:[0-9a-f]{64}$ ]]
+stage=$(mktemp -d "$state/stage-XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+docker --config "$stage" pull "$artifact"
+candidate=$(docker inspect --format '{{.Id}}' "$artifact")
+if [[ $(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$candidate") != "$revision" ]]; then
+    echo "The published image does not identify the verified main revision." >&2
+    exit 1
+fi
+
+git -C "$source" archive "$revision" deploy/odoo src/launchplane/git_host.py | tar -x -C "$stage"
+mv "$stage/src/launchplane/git_host.py" "$stage/deploy/odoo/production/git-host.py"
+latest=$(git ls-remote --exit-code "$git_url" refs/heads/main)
+if [[ ${latest%%$'\t'*} != "$revision" ]]; then exit 0; fi
+rm -f "$state/minimum-free"
+result=0
+LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" --release "$candidate" "$revision" "$run" "$stage/deploy/odoo" "$current" || result=$?
+if (( result )); then
+    if [[ -f $state/pending || -f $state/activating ]]; then
+        recover
+    elif (( result == 75 )); then
+        exit 0
+    else
+        minimum=0
+        if [[ -f $state/minimum-free ]]; then minimum=$(<"$state/minimum-free"); fi
+        printf '%s %s %s\n' "$revision" "$current" "$minimum" > "$state/preflight-refused"
+    fi
+    exit 1
+fi
+rm -f "$state/preflight-refused"
+install_units
