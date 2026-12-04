@@ -54,7 +54,10 @@ if production:
     if administrator == factory or not administrator.active:
         raise SystemExit("Production sign-in needs a named, active administrator.")
     administrator.write({
-        "group_ids": [Command.link(env.ref("base.group_system").id)],
+        "group_ids": [
+            Command.link(env.ref("base.group_system").id),
+            Command.link(env.ref("launchplane.group_director").id),
+        ],
         "action_id": env.ref("launchplane.action_home").id,
     })
     if factory.active:

@@ -27,7 +27,7 @@
         margin-bottom: 1.5rem;
     }
 
-    .lp_home_tile, .lp_home_products {
+    .lp_home_tile, .lp_home_question_total, .lp_home_products {
         background: $o-view-background-color;
         border: 1px solid $o-border-color;
         border-radius: .65rem;
@@ -49,10 +49,31 @@
 
     .lp_home_grid {
         display: grid;
-        grid-template-columns: 1.3fr 1fr 1fr 1.75fr .85fr;
+        grid-template-columns: 1.3fr 1fr 1fr 1.75fr;
         gap: 1rem;
         padding: .95rem 1.2rem;
     }
+
+    .lp_home_with_questions .lp_home_grid { grid-template-columns: 1.3fr 1fr 1fr 1.75fr .85fr; }
+
+    .lp_home_question_total, .lp_home_question_detail {
+        display: flex;
+        align-items: baseline;
+        gap: .75rem;
+
+        .btn-link { text-decoration: underline; }
+    }
+
+    .lp_home_question_total {
+        width: fit-content;
+        margin: 0 0 .75rem auto;
+        padding: .5rem .8rem;
+
+        h2 { font-size: .86rem; margin: 0; }
+    }
+
+    .lp_home_question_count .btn-link { text-decoration: underline; }
+    .lp_home_question_detail { grid-column: 1 / -1; }
 
     .lp_home_columns, .lp_home_calm, .lp_home_mobile_label {
         color: $o-main-color-muted;
@@ -114,7 +135,7 @@
     }
 
     @media (max-width: 767px) {
-        .lp_home_tiles, .lp_home_grid {
+        .lp_home_tiles, .lp_home_grid, .lp_home_with_questions .lp_home_grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
             gap: .65rem;
         }

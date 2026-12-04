@@ -106,7 +106,11 @@
         <field name="arch" type="xml">
             <form string="Answer">
                 <group>
-                    <field name="question_id" readonly="1"/>
+                    <field name="question_number" string="Number"/>
+                    <field name="question_id" readonly="1" options="{'no_open': True}"/>
+                    <field name="product_id" invisible="not product_id" options="{'no_open': True}"/>
+                    <field name="step" invisible="not step"/>
+                    <field name="recommendation"/>
                     <field name="current_id" readonly="1" invisible="not current_id"/>
                     <field name="proposal_id" invisible="1"/>
                     <field name="answer" widget="text" invisible="proposal_id" required="not proposal_id"/>

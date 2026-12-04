@@ -1,13 +1,16 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 
-from odoo import fields
+from odoo import fields, models
 from odoo.exceptions import AccessError
 from odoo.tests import TransactionCase
+from psycopg2 import ProgrammingError
+from werkzeug.datastructures import Headers
 
 from launchplane.backup import ControlBackupStatus
 from launchplane.control_release import PRODUCT
@@ -16,7 +19,7 @@ from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
-from .. import home, inventory
+from .. import decisions, home, inventory
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..reports import Product
 from ..requests import MoveRequest, records
@@ -102,6 +105,69 @@ class TestHome(TransactionCase):
         )
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.HomeProduct).with_user(client).home_dashboard()
+
+    def _director(self) -> models.BaseModel:
+        admin = self.env.ref("base.user_admin")
+        admin.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
+        return admin
+
+    def test_home_counts_open_questions_by_product_and_includes_steps_until_answered(self) -> None:
+        director = self._director()
+        product = self._product("with-questions")
+        calm = self._product("without-questions")
+        questions = records(self.env, decisions.Question).with_user(director)
+        values = {"subject": "Choose the launch date", "recommendation": "Friday", "product_id": product.id}
+        first = questions.create(values)
+        agent = self.env["res.users"].create(
+            {"name": "Agent", "login": "home-agent", "group_ids": [fields.Command.set(self.env.ref("launchplane.group_agent").ids)]}
+        )
+        second = questions.with_user(agent).create(values).with_user(director)
+        step = questions.create({"subject": "Set a date", "recommendation": "Monday", "step": "45"})
+        decision_records = records(self.env, decisions.Decision).with_user(director)
+        records(self.env, decisions.Decision).with_user(agent).create(
+            {"question_id": second.id, "reading": "Friday morning", "ambiguous": True}
+        )
+        request = SimpleNamespace(session=SimpleNamespace(uid=director.id), httprequest=SimpleNamespace(headers=Headers()))
+        # noinspection PyUnresolvedReferences
+        with patch.object(decisions, "http", SimpleNamespace(request=request)):
+            counts = self._dashboard()["questions"]
+            self.assertEqual(counts["total"], 3)
+            self.assertEqual(counts["by_product"], {product.id: {"count": 2, "first": first.id}})
+            self.assertCountEqual(questions.search(counts["action"]["domain"]).ids, [first.id, second.id, step.id])
+            self.assertNotIn(calm.id, counts["by_product"])
+            result = first.action_answer("Friday at noon.")
+            group = self._dashboard()["questions"]["by_product"][product.id]
+            self.assertEqual(group, {"count": 1, "first": second.id})
+            first.action_change_answer("Friday at two.", result["res_id"])
+            self.assertEqual(decision_records.browse(result["res_id"])["status"], "replaced")
+            self.assertEqual(self._dashboard()["questions"]["total"], 2)
+            second.action_answer("Friday morning.")
+            step.action_answer("Monday.")
+            self.assertEqual(self._dashboard()["questions"]["total"], 0)
+
+    def test_home_question_read_failure_keeps_products_and_an_unknown_count(self) -> None:
+        director = self._director()
+        product = self._product("with-unread-questions")
+        request = SimpleNamespace(session=SimpleNamespace(uid=director.id), httprequest=SimpleNamespace(headers=Headers()))
+        # noinspection PyUnresolvedReferences
+        with (
+            patch.object(decisions, "http", SimpleNamespace(request=request)),
+            patch.object(decisions.Question, "_read_group", side_effect=ProgrammingError("fixture read failed")),
+        ):
+            dashboard = self._dashboard()
+        self.assertIn(product.id, {row["id"] for row in dashboard["rows"]})
+        self.assertIsNone(dashboard["questions"]["total"])
+        self.assertIsNone(dashboard["questions"]["action"])
+
+    def test_home_question_data_requires_director_session_even_for_an_admin(self) -> None:
+        admin = self.env.ref("base.user_admin")
+        request = SimpleNamespace(session=SimpleNamespace(uid=admin.id), httprequest=SimpleNamespace(headers=Headers()))
+        # noinspection PyUnresolvedReferences
+        with patch.object(decisions, "http", SimpleNamespace(request=request)):
+            self.assertIsNone(self._dashboard()["questions"])
+            self._director()
+            request.httprequest.headers["Authorization"] = "Bearer fixture"
+            self.assertIsNone(self._dashboard()["questions"])
 
     def test_bad_day_keeps_failed_move_down_site_and_check_age_distinct(self) -> None:
         now = datetime.now(UTC)
