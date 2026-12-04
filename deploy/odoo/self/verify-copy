@@ -138,7 +138,7 @@ docker run --pull never -d --label "$owner=$generation" --name "$worker" --netwo
 $LAUNCHPLANE_REHEARSAL_HOSTS
 HOSTS
         export LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS="$certs"
-        exec odoo lane_worker -c /etc/odoo.conf
+        exec odoo lane_worker --rehearsal -c /etc/odoo.conf
     ' >/dev/null
 i=0
 while test "$i" -lt 40; do

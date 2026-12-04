@@ -43,6 +43,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Publish the production image
+        id: publish
+        shell: bash
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_USER: ${{ github.actor }}
@@ -50,15 +52,17 @@ jobs:
         run: |
           repository="ghcr.io/$GITHUB_REPOSITORY"
           export LAUNCHPLANE_ODOO_IMAGE="$repository:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          docker compose -f deploy/odoo/compose.yaml build --build-arg "LAUNCHPLANE_REVISION=$GITHUB_SHA" odoo
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
-          docker push "$LAUNCHPLANE_ODOO_IMAGE"
-          digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$LAUNCHPLANE_ODOO_IMAGE" |
-            awk -F@ -v repository="$repository" '$1 == repository { print $2 }')
+          metadata="$RUNNER_TEMP/production-image.json"
+          docker compose -f deploy/odoo/compose.yaml build --print \
+            --build-arg "LAUNCHPLANE_REVISION=$GITHUB_SHA" \
+            --build-arg "LAUNCHPLANE_RUN_ID=$GITHUB_RUN_ID" \
+            --build-arg "LAUNCHPLANE_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" odoo |
+            docker buildx bake --file - --set odoo.output=type=registry --metadata-file "$metadata" odoo
+          digest=$(jq -er '.odoo["containerimage.digest"]' "$metadata")
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-          jq -n --arg commit "$GITHUB_SHA" --arg repo "$repository" --arg digest "$digest" \
-            '{source_commit: $commit, image: {repository: $repo, digest: $digest}}' > artifact-manifest.json
-      - uses: actions/upload-artifact@v7
-        with:
-          name: artifact-manifest-${{ github.run_attempt }}
-          path: artifact-manifest.json
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Production image ${{ steps.publish.outputs.digest }}
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: '[[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]'

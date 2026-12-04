@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
 
-from launchplane.git_host import GitHostError, NotABuild, reader, verify_run
+from launchplane.git_host import GitHostError, NotABuild, ProductionBuild, main_build, reader, verify_run
 from launchplane.product import Product
 from launchplane.steps import Stop
 from launchplane.workflow import Publisher
@@ -47,18 +47,97 @@ def test_a_publishing_run_is_the_image_its_manifest_names_by_digest(builds_from:
     assert verify_run(builds, PUBLISHER, LATER_RUN) == build_of(LATER_RUN) != build_of(RUN)
 
 
+TIP = str(answers()[RUN]["run"]["head_sha"])
+ATTEMPT = 2
+RUN_PATH = f"/repos/{REPOSITORY}/actions/workflows/{WORKFLOW.rsplit('/', 1)[-1]}/runs"
+JOB_PATH = f"/repos/{REPOSITORY}/actions/runs/{RUN}/attempts/{ATTEMPT}/jobs"
+PRODUCTION_STEP = {
+    "number": 4,
+    "name": "Production image " + build_of(RUN).split("@")[1],
+    "status": "completed",
+    "conclusion": "success",
+}
+type PublicActions = tuple[dict[str, Any], dict[str, Any], list[str], GitHub[Any]]
+
+
+@pytest.fixture
+def public_actions() -> Iterator[PublicActions]:
+    run = answers()[RUN]["run"] | {"run_attempt": ATTEMPT}
+    job: dict[str, Any] = (
+        {
+            "id": 14,
+            "node_id": "job",
+            "run_id": RUN,
+            "run_attempt": ATTEMPT,
+            "head_branch": "main",
+            "head_sha": TIP,
+            "name": "publish-production",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [dict(PRODUCTION_STEP)],
+        }
+        | dict.fromkeys(("html_url", "runner_id", "runner_name", "runner_group_id", "runner_group_name", "workflow_name"))
+        | dict.fromkeys(("created_at", "started_at", "completed_at"), "2026-11-01T10:00:00Z")
+        | dict.fromkeys(("run_url", "url", "check_run_url"), "https://api.github.com/")
+        | {"labels": []}
+    )
+    queries: list[str] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "GET" and "Authorization" not in request.headers
+        queries.append(request.url.path)
+        if request.url.path == RUN_PATH:
+            assert request.url.params["head_sha"] == TIP
+            return httpx2.Response(200, json={"total_count": 1, "workflow_runs": [run]})
+        assert request.url.path == JOB_PATH
+        return httpx2.Response(200, json={"total_count": 1, "jobs": [job]})
+
+    with GitHub(transport=httpx2.MockTransport(respond), http_cache=False) as client:
+        yield run, job, queries, client
+
+
+def test_production_reads_the_published_digest_for_the_exact_attempt_without_a_key(public_actions: PublicActions) -> None:
+    _, _, queries, client = public_actions
+    assert main_build(client, PUBLISHER, TIP) == ProductionBuild(RUN, ATTEMPT, build_of(RUN))
+    assert queries == [RUN_PATH, JOB_PATH]
+
+
 @pytest.mark.parametrize("change", [{"event": "pull_request"}, {"head_branch": "preview"}, {"head_sha": "0" * 40}])
-def test_production_refuses_a_run_outside_the_current_main_push(
-    change: dict[str, object], builds_from: Callable[[Runs], GitHub[Any]]
-) -> None:
-    tip = answers()[RUN]["run"]["head_sha"]
-    with pytest.raises(NotABuild, match="current main tip"):
-        verify_run(builds_from(with_run(change)), PUBLISHER, RUN, main=tip)
+def test_production_refuses_a_run_outside_the_current_main_push(change: dict[str, object], public_actions: PublicActions) -> None:
+    run, _, queries, client = public_actions
+    run.update(change)
+    with pytest.raises(NotABuild, match="selected main commit"):
+        main_build(client, PUBLISHER, TIP)
+    assert queries == [RUN_PATH]
 
 
-def test_production_accepts_the_current_main_push(builds_from: Callable[[Runs], GitHub[Any]]) -> None:
-    runs = answers()
-    assert verify_run(builds_from(runs), PUBLISHER, RUN, main=runs[RUN]["run"]["head_sha"]) == build_of(RUN)
+def test_no_image_lookup_for_an_unsuccessful_run(public_actions: PublicActions) -> None:
+    run, _, queries, client = public_actions
+    run["conclusion"] = "failure"
+    assert main_build(client, PUBLISHER, TIP) is None
+    assert queries == [RUN_PATH]
+
+
+def test_an_older_publish_without_a_public_digest_does_not_select_an_image(public_actions: PublicActions) -> None:
+    _, job, _, client = public_actions
+    job["steps"] = [PRODUCTION_STEP | {"name": "Run actions/upload-artifact@v7"}]
+    assert main_build(client, PUBLISHER, TIP) is None
+
+
+@pytest.mark.parametrize("change", [{"run_attempt": 1}, {"head_sha": "0" * 40}, {"conclusion": "failure"}])
+def test_production_refuses_a_job_outside_the_successful_attempt(change: dict[str, object], public_actions: PublicActions) -> None:
+    _, job, _, client = public_actions
+    job.update(change)
+    with pytest.raises(NotABuild, match="successful production publishing job"):
+        main_build(client, PUBLISHER, TIP)
+
+
+@pytest.mark.parametrize("steps", [[PRODUCTION_STEP, PRODUCTION_STEP], [PRODUCTION_STEP | {"name": "Production image latest"}]])
+def test_production_refuses_ambiguous_or_invalid_digests(steps: list[dict[str, object]], public_actions: PublicActions) -> None:
+    _, job, _, client = public_actions
+    job["steps"] = steps
+    with pytest.raises(NotABuild, match="one production image digest"):
+        main_build(client, PUBLISHER, TIP)
 
 
 def with_run(change: dict[str, object]) -> Runs:

@@ -1,0 +1,120 @@
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+RELEASE = Path(__file__).resolve().parents[1] / "deploy/odoo/production/release"
+PASSED = "refs/heads/bed-suite-passed"
+
+
+def git(folder: Path, *arguments: str) -> str:
+    command = ["git", "-c", "user.name=Proof", "-c", "user.email=proof@example.invalid", "-C", str(folder), *arguments]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()  # noqa: S603
+
+
+def commit(folder: Path, message: str) -> str:
+    git(folder, "commit", "--allow-empty", "-m", message)
+    return git(folder, "rev-parse", "HEAD")
+
+
+def executable(path: Path, code: str) -> None:
+    path.write_text("#!/bin/bash\nset -euo pipefail\n" + code)
+    path.chmod(0o755)
+
+
+def test_only_the_passed_main_commit_reaches_the_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    git(remote, "init", "-b", "main")
+    for file in ("deploy/odoo/production/compose.yaml", "src/launchplane/git_host.py"):
+        path = remote / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        git(remote, "add", file)
+    serving = commit(remote, "Serving")
+    passed = commit(remote, "Passed the bed suite")
+    tip = commit(remote, "New main tip")
+    git(remote, "switch", "--detach", serving)
+    outside = commit(remote, "Outside main")
+    git(remote, "branch", "outside", outside)
+    git(remote, "switch", "main")
+
+    install = tmp_path / "install"
+    runner = install / "deploy/odoo/offline-backups/runner"
+    runner.mkdir(parents=True)
+    (install / "deploy/odoo/.env").write_text(f"LAUNCHPLANE_PRODUCTION_REVISION={serving}\n")
+    release = install / "production-release"
+    shutil.copy2(RELEASE, release)
+    scripts = tmp_path / "bin"
+    scripts.mkdir()
+    visits = tmp_path / "lookups"
+    selected = tmp_path / "selected"
+    image = "sha256:" + "1" * 64
+    monkeypatch.setenv("PATH", f"{scripts}:{os.environ['PATH']}")
+    for key, value in {
+        "LAUNCHPLANE_RELEASE_GIT": str(remote),
+        "LAUNCHPLANE_RELEASE_REPOSITORY": "cbusillo/launchplane-next",
+        "LAUNCHPLANE_RELEASE_IMAGE": "ghcr.io/cbusillo/launchplane-next",
+        "SERVING": serving,
+        "PASSED": passed,
+        "IMAGE": image,
+        "VISITS": str(visits),
+        "SELECTED": str(selected),
+    }.items():
+        monkeypatch.setenv(key, value)
+    executable(scripts / "flock", "")
+    executable(
+        scripts / "docker",
+        """
+case "$1:$*" in
+    compose:*) echo web ;;
+    run:*)
+        printf '%s\n' "${@: -1}" >> "$VISITS"
+        printf '42 3 %s@%s\n' "$LAUNCHPLANE_RELEASE_IMAGE" "$IMAGE"
+        ;;
+    --config:*)
+        if [[ -n ${MOVE_MARKER_AFTER_PULL:-} ]]; then
+            git -C "$LAUNCHPLANE_RELEASE_GIT" update-ref refs/heads/bed-suite-passed "$MOVE_MARKER_AFTER_PULL"
+        fi
+        ;;
+    inspect:*launchplane.run-attempt*) printf '%s 42 3\n' "$PASSED" ;;
+    inspect:*org.opencontainers.image.revision*) printf '%s\n' "$SERVING" ;;
+    inspect:*) printf '%s\n' "$IMAGE" ;;
+    *) exit 1 ;;
+esac
+""",
+    )
+    executable(runner / "upgrade-offline", 'printf "%s\n" "$3" > "$SELECTED"\n')
+
+    subprocess.run([release], check=True)  # noqa: S603
+    assert not visits.exists() and not selected.exists()
+
+    cache = runner.parent / "release.git"
+    cache.mkdir()
+    git(cache, "init", "--bare")
+    git(cache, "fetch", str(remote), "refs/heads/outside:refs/heads/outside")
+    git(remote, "update-ref", PASSED, outside)
+    subprocess.run([release], check=True)  # noqa: S603
+    assert not visits.exists() and not selected.exists()
+    assert not list(runner.parent.glob("*refused"))
+
+    git(remote, "update-ref", PASSED, passed)
+    monkeypatch.setenv("SERVING", tip)
+    subprocess.run([release], check=True)  # noqa: S603
+    assert not visits.exists() and not selected.exists()
+
+    monkeypatch.setenv("SERVING", serving)
+    monkeypatch.setenv("MOVE_MARKER_AFTER_PULL", outside)
+    subprocess.run([release], check=True)  # noqa: S603
+    assert visits.read_text().splitlines() == [passed]
+    assert not selected.exists() and not list(runner.parent.glob("*refused"))
+
+    monkeypatch.delenv("MOVE_MARKER_AFTER_PULL")
+    (runner.parent / "public-lookup").unlink()
+    git(remote, "update-ref", PASSED, passed)
+    subprocess.run([release], check=True)  # noqa: S603
+    assert visits.read_text().splitlines() == [passed, passed]
+    assert selected.read_text().strip() == passed
+    assert git(remote, "rev-parse", "main") == tip

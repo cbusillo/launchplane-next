@@ -34,8 +34,8 @@ class LaneWorker(Command):
     @staticmethod
     def run(args: list[str]) -> None:
         host_operations = "--host-operations" in args
-        if host_operations:
-            args = [option for option in args if option != "--host-operations"]
+        rehearsal = "--rehearsal" in args
+        args = [option for option in args if option not in ("--host-operations", "--rehearsal")]
         config.parse_config(args, setup_logging=True)
         if TYPE_CHECKING:
             from ..executor import restart_window
@@ -62,19 +62,21 @@ class LaneWorker(Command):
                     log.error("The lane worker stopped at its crash limit while handling request %s.", number)
                 return
             load_server_wide_modules()
-            LaneWorker.serve(database)
+            LaneWorker.serve(database, rehearsal=rehearsal)
 
     @staticmethod
-    def serve(database: str) -> None:
+    def serve(database: str, *, rehearsal: bool = False) -> None:
         if TYPE_CHECKING:
             from ..boundary import process_secrets
             from ..executor import running_executor
+            from ..home import run_public_checks
             from ..hosts import discover_hosts
             from ..self_move import BedLanes
             from ..store import RequestStore
         else:
             from odoo.addons.launchplane.boundary import process_secrets
             from odoo.addons.launchplane.executor import running_executor
+            from odoo.addons.launchplane.home import run_public_checks
             from odoo.addons.launchplane.hosts import discover_hosts
             from odoo.addons.launchplane.self_move import BedLanes
             from odoo.addons.launchplane.store import RequestStore
@@ -94,6 +96,9 @@ class LaneWorker(Command):
 
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
+            if not rehearsal:
+                shutdown.callback(stopped.set)
+                Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True).start()
             workers: dict[int | None, list[Thread]] = {}
             unreachable: set[int] = set()
             while not stopped.is_set():
