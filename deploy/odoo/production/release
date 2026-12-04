@@ -75,21 +75,32 @@ if ! git -C "$source" merge-base --is-ancestor "$current" "$revision"; then
     exit 1
 fi
 
+lock_result=0
+flock -n -E 75 "$state/upgrade.lock" true || lock_result=$?
+if (( lock_result == 75 )); then
+    echo 'Waiting for the control-data lock. This release will retry.'
+    exit 0
+fi
+if (( lock_result )); then exit "$lock_result"; fi
+
+lookup=$state/public-lookup
+if [[ -f $lookup ]] && (( $(date +%s) - $(stat -c %Y "$lookup") < 300 )); then exit 0; fi
+touch "$lookup"
+
 image=$(docker inspect --format '{{.Image}}' "$web")
-reader=${LAUNCHPLANE_RELEASE_READER:-/etc/launchplane/production-publisher}
-answer=$(docker run --rm --pull never --user 0 --entrypoint /venv/bin/python \
-    -v "$reader:/run/launchplane/reader:ro" \
+answer=$(docker run --rm --pull never --entrypoint /venv/bin/python \
     -v "$runner/git-host.py:/opt/project/src/launchplane/git_host.py:ro" \
     -e LAUNCHPLANE_GIT_HOST "$image" -m launchplane.git_host "$repository" "$registry" "$revision")
 if [[ -z $answer ]]; then exit 0; fi
-read -r run artifact <<< "$answer"
-[[ $run =~ ^[0-9]+$ && $artifact == "$registry@"* && ${artifact#*@} =~ ^sha256:[0-9a-f]{64}$ ]]
+read -r run attempt artifact <<< "$answer"
+[[ $run =~ ^[0-9]+$ && $attempt =~ ^[1-9][0-9]*$ && $artifact == "$registry@"* && ${artifact#*@} =~ ^sha256:[0-9a-f]{64}$ ]]
 stage=$(mktemp -d "$state/stage-XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 docker --config "$stage" pull "$artifact"
 candidate=$(docker inspect --format '{{.Id}}' "$artifact")
-if [[ $(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$candidate") != "$revision" ]]; then
-    echo "The published image does not identify the verified main revision." >&2
+identity=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}} {{index .Config.Labels "launchplane.run-id"}} {{index .Config.Labels "launchplane.run-attempt"}}' "$candidate")
+if [[ $identity != "$revision $run $attempt" ]]; then
+    echo "The published image labels do not match main $revision, run $run, attempt $attempt." >&2
     exit 1
 fi
 

@@ -10,11 +10,6 @@ if ! grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' "$installed/.env" || [[ -e $ins
     echo 'Install production Launchplane before enabling its release timer.' >&2
     exit 1
 fi
-reader=${LAUNCHPLANE_RELEASE_READER:-/etc/launchplane/production-publisher}
-if [[ ! -s $reader/private-key.pem ]]; then
-    echo 'Install the Actions-read publisher reader before enabling the release timer.' >&2
-    exit 1
-fi
 mkdir -p "$state"
 exec 8>"$state/release.lock"
 flock -x 8
