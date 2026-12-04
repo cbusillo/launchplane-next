@@ -1,0 +1,59 @@
+<odoo>
+    <record id="action_release_reviews" model="ir.actions.act_url">
+        <field name="name">Release review</field>
+        <field name="url">/release-reviews</field>
+        <field name="target">self</field>
+    </record>
+    <menuitem id="menu_release_reviews" parent="menu_launchplane" action="action_release_reviews"
+              groups="group_client,group_director,base.group_system" sequence="3"/>
+    <record id="client_release_menu" model="ir.access">
+        <field name="name">Client release navigation</field>
+        <field name="model_id" ref="base.model_ir_ui_menu"/>
+        <field name="group_id" ref="group_client"/>
+        <field name="operation">r</field>
+        <field name="domain" eval="&quot;[('id', '=', %d)]&quot; % ref('menu_release_reviews')"/>
+    </record>
+
+    <template id="release_review_page" name="Release review">
+        <t t-call="portal.frontend_layout">
+            <main class="container py-4">
+                <h1>Release review</h1>
+                <p t-if="error" role="alert" class="alert alert-warning" t-out="error"/>
+                <p t-if="not reviews and not error">No releases awaiting review.</p>
+                <section t-foreach="reviews" t-as="row" class="border rounded p-3 mb-3">
+                    <h2 class="h4"><span t-field="row.product_id.display_name"/> · Release <t t-out="row.id"/></h2>
+                    <h3 class="h6">What changed</h3>
+                    <div class="text-break mb-3" t-field="row.changes"/>
+                    <p><a t-att-href="testing[row.id]">Open testing</a></p>
+                    <details class="mb-3"><summary>Build details</summary>
+                        <p class="text-break mb-0">Testing · <code t-out="row.build"/></p>
+                        <p class="text-break mb-0">Production at review · <code t-out="row.baseline"/></p>
+                    </details>
+                    <t t-if="row.decision">
+                        <p><span t-field="row.decision"/> by <span t-field="row.decided_by_id.name"/>
+                            · <time t-field="row.decided_at"/></p>
+                        <p t-if="row.reason" t-field="row.reason"/>
+                        <a t-if="requests.get(row.id)" t-attf-href="/odoo/launchplane-requests/#{requests[row.id]}">View release request</a>
+                    </t>
+                    <t t-else="">
+                        <p t-if="refusals.get(row.id)" t-out="refusals[row.id]"/>
+                        <p t-else="">Accept starts the production release for <span t-field="row.product_id.display_name"/>.</p>
+                        <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
+                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                            <button class="btn btn-primary" name="decision" value="accept"
+                                    t-att-disabled="bool(refusals.get(row.id))">Accept and release</button>
+                        </form>
+                        <details class="mt-2"><summary>Reject</summary>
+                            <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
+                                <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                                <label t-attf-for="reason-#{row.id}">Reason</label>
+                                <textarea class="form-control mb-2" name="reason" t-attf-id="reason-#{row.id}" required="required"/>
+                                <button class="btn btn-secondary" name="decision" value="reject">Reject release</button>
+                            </form>
+                        </details>
+                    </t>
+                </section>
+            </main>
+        </t>
+    </template>
+</odoo>

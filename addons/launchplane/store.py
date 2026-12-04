@@ -65,6 +65,7 @@ from .requests import (
     wait_fingerprint,
     with_history,
 )
+from .reviews import ReleaseReview, review_lock
 from .status import lane_owners
 
 
@@ -221,6 +222,7 @@ class RequestStore:
                     ("lane", "=", "production"),
                     ("work", "=", Work.MOVE),
                     ("accepted_backup_id", "!=", False),
+                    ("release_review_id", "!=", False),
                 ],
                 limit=1,
             )
@@ -228,8 +230,20 @@ class RequestStore:
                 return None
             backup: Backup = row["accepted_backup_id"]
             product = row["product_id"]
+            review: ReleaseReview = row["release_review_id"]
             if not product or backup["product_id"] != product:
                 raise Refused("The accepted backup belongs to a different product.")
+            if (
+                review.decision != "accept"
+                or review["product_id"] != product
+                or review["backup_id"] != backup
+                or review.build != row.accepted_build
+                or review.invited_at != row.invited_at
+                or not review["decided_by_id"]
+                or not review.decided_at
+                or review["decided_by_id"] != row["asked_by_id"]
+            ):
+                raise Refused("The production request does not match its Client decision.")
             captured, invited = backup.captured_at, row.invited_at
             if (
                 not isinstance(captured, datetime)
@@ -257,7 +271,47 @@ class RequestStore:
                 snapshot,
                 invited.replace(tzinfo=UTC),
             )
-            return AcceptedRelease(proof, product_description(row["accepted_description"]))
+            return AcceptedRelease(proof, product_description(row["accepted_description"]), str(review.baseline))
+
+    @contextmanager
+    def release_permission(self, generation: str) -> Generator[str | None]:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            product = row["product_id"]
+            review: ReleaseReview = row["release_review_id"]
+            if not product or not review:
+                yield "Production needs a recorded Client decision."
+                return
+            review_lock(product)
+            if product["director_standing"] or product["client_id"] != review["client_id"]:
+                yield "The recorded Client no longer authorizes this release."
+            elif product["releases_held"]:
+                yield "Releases are paused. Waiting for the administrator."
+            else:
+                yield None
+
+    def keep_accepted(self, review: ReleaseReview, proof: InvitationBackup, actor: int) -> MoveRequest:
+        env = review.env
+        product = self.registration(env, proof.product, proof.registration)
+        model = records(env, MoveRequest)
+        lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
+        if not lane:
+            lane = records(env, LaneRegistration).create({"product_id": product.id, "name": "production"})
+        return model.create(
+            self.accepted_values(env, proof, self.description(product))
+            | {
+                "product": proof.product,
+                "product_id": product.id,
+                "lane": "production",
+                "lane_id": lane.id,
+                "host_id": self.host_id,
+                "build": proof.build,
+                "work": Work.MOVE.value,
+                "release_review_id": review.id,
+                "asked_by_id": actor,
+                "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
+            }
+        )
 
     @staticmethod
     def replay(env: api.Environment, digest: str | None, asked: Asked, product: ProductRecord) -> Request | None:

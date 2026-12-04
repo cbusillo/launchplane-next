@@ -32,6 +32,7 @@ class InvitationBackup:
 class AcceptedRelease:
     invitation: InvitationBackup
     description: Product
+    baseline: str
 
 
 @dataclass(frozen=True)

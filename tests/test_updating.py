@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -46,10 +47,10 @@ def serving() -> tuple[Lanes, PretendProxy, str]:
 
 
 @pytest.mark.parametrize("same_build", [True, False])
-@pytest.mark.parametrize("send_stalls", [True, False])
+@pytest.mark.parametrize("interruption", ["send stalls", "held before switch", None])
 def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     same_build: bool,
-    send_stalls: bool,
+    interruption: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     proxy = PretendProxy(PretendHost())
@@ -79,7 +80,7 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
         assert made[-1].backup == action.facts
         assert proxy.loaded_to(initial.web_address) == BACK_SOON
         verified.append(action)
-        if send_stalls:
+        if interruption == "send stalls":
             raise Stopped("The release backup send is pending.")
 
     monkeypatch.setattr(proxy.host, "clone_data_set", capture)
@@ -89,14 +90,24 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
 
     lanes.read_product = description
     writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
-    result = lanes.move_with_backup(requested, GENERATION, 1, first(), backup=(11, verify), writes=writes)
+
+    def forward() -> nullcontext[str | None]:
+        reason = (
+            "Releases are paused." if interruption == "held before switch" and any(check.switching for check in verified) else None
+        )
+        return nullcontext(reason)
+
+    result = lanes.move_with_backup(requested, GENERATION, 1, first(), backup=(11, verify), writes=writes, forward=forward)
     assert verified, result
     assert verified[0].facts.build == target.build
     assert verified[0].facts.data_set == initial.data_set
     assert verified[0].facts.release_build == requested.build
     assert verified[0].facts.release_settings == chosen.settings_revision
-    if send_stalls:
+    if interruption:
         assert result.outcome == Outcome.NOT_UPDATED and result.container_receiving_visitors == old
+        assert proxy.loaded_to(initial.web_address) == old
+        if interruption == "held before switch":
+            assert verified[-1].switching and "paused" in (result.error or "")
     else:
         assert [check.switching for check in verified] == [False, True]
         assert result.outcome == Outcome.SWITCHED and result.data_set != initial.data_set

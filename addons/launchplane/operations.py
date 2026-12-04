@@ -23,7 +23,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from launchplane.docker_answers import ContainerHostError
 from launchplane.secret_boundary import JsonValue
 
-type Operation = Literal["inventory", "backup_health", "history", "admission_masks", "cancel", "give_up", "sizing"]
+type Operation = Literal[
+    "inventory", "backup_health", "history", "admission_masks", "cancel", "give_up", "sizing", "release_decision"
+]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
 DATABASE_ATTEMPTS = 3
 
@@ -75,7 +77,8 @@ def is_reader() -> bool:
 def call_operation(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue], *, seconds: float) -> Reply:
     settings = cast(Mapping[str, JsonValue], cast(object, env.context))  # pyright: ignore[reportUnknownMemberType]
     context = {key: settings[key] for key in ("lang", "tz", "allowed_company_ids") if key in settings}
-    bearer, session_id = authentication() if operation in ("admission_masks", "cancel", "give_up", "sizing") else ("", "")
+    credentialed = ("admission_masks", "cancel", "give_up", "sizing", "release_decision")
+    bearer, session_id = authentication() if operation in credentialed else ("", "")
     call = Call(operation=operation, user=env.uid, context=context, arguments=arguments, bearer=bearer, session_id=session_id)
     try:
         with closing(SocketConnection(seconds)) as connection:
@@ -133,6 +136,12 @@ def authenticated(env: api.Environment, call: Call) -> bool:
 def gate_operation(env: api.Environment, call: Call) -> Reply:
     from .moves import cancel_request, give_up_operation
 
+    if call.operation == "release_decision":
+        from .release_reviews import decide_from_session
+
+        if call.bearer:
+            return Reply(status=403, body={"error": "A signed-in Client session is required."})
+        return decide_from_session(env, call.arguments)
     number = call.arguments["number"]
     if type(number) is not int:
         raise ValueError("The operation needs a request number.")

@@ -24,6 +24,7 @@ from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
 from launchplane.worker import carried_out
 
+from .backups import InvitationBackup
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, json_response
 from .executor import executor_running, executor_stop
@@ -31,6 +32,7 @@ from .hosts import Host, default_host, host_connection, lane_host
 from .people import can_hold_testing, can_operate
 from .reports import Product as ProductRecord
 from .requests import MoveRequest, records, with_history
+from .reviews import ReleaseReview
 from .self_move import BedLanes
 from .store import RequestStore, set_testing_hold
 
@@ -158,6 +160,27 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
+def admit_accepted(store: RequestStore, review: ReleaseReview, proof: InvitationBackup, actor: int) -> MoveRequest:
+    env = review.env
+    requests = records(env, MoveRequest)
+    lanes = [("product", "=", proof.product), ("lane", "in", ["testing", "production"])]
+    if requests.search_count([*lanes, ("stands", "in", ["working", "waiting"])], limit=1):
+        raise Refused("An operation is already waiting or working on testing or production.")
+    for lane, observed in (("testing", review["testing_id"]), ("production", review["baseline_id"])):
+        if requests.search_count(
+            [
+                ("product_id", "=", proof.registration),
+                ("lane", "=", lane),
+                ("work", "in", [Work.MOVE.value, Work.REFRESH.value]),
+                ("stands", "=", "done"),
+                ("id", ">", observed.id),
+            ],
+            limit=1,
+        ):
+            raise Refused("A lane changed while the release was being reviewed. A new review is needed.")
+    return store.keep_accepted(review, proof, actor)
+
+
 def cancel_request(env: api.Environment, number: int, *, forward: bool = False) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
@@ -197,7 +220,7 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
 
 
 def cancellation_permission(env: api.Environment, row: MoveRequest) -> str:
-    if row.lane == "production" and (not env.is_admin() or not row["accepted_backup_id"]):
+    if row.lane == "production" and (not env.is_admin() or not row["release_review_id"] or not row["accepted_backup_id"]):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin() and (row.work != Work.MOVE.value or row.run or is_control(str(row.product), str(row.lane))):
         return "Only the administrator can cancel this operation."

@@ -1,4 +1,18 @@
-from . import backups, client, controllers, decisions, home, hosts, models, moves, report_links, reports, requests, signin
+from . import (
+    backups,
+    client,
+    controllers,
+    decisions,
+    home,
+    hosts,
+    models,
+    moves,
+    release_reviews,
+    report_links,
+    reports,
+    requests,
+    signin,
+)
 from .boundary import install
 
 __all__ = [
@@ -11,6 +25,7 @@ __all__ = [
     "install",
     "models",
     "moves",
+    "release_reviews",
     "report_links",
     "reports",
     "requests",
