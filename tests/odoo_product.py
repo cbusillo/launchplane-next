@@ -46,7 +46,9 @@ TK = Product(
 TK_UPDATING = TK.model_copy(update={"odoo": TK.odoo and TK.odoo.model_copy(update={"update": ["tk_website"]})})
 
 
-def first_start_product(content: bytes = ATTACHMENT_BYTES) -> Product:
+def first_start_product(content: bytes = ATTACHMENT_BYTES, *, modules: tuple[str, ...] | None = None) -> Product:
     description = TK.model_dump(mode="json")
     description["odoo"]["first_start"] = {"attachment": base64.b64encode(content).decode()}
+    if modules is not None:
+        description["odoo"]["modules"] = list(modules)
     return Product.model_validate(description)
