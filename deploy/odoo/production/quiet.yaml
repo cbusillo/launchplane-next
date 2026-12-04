@@ -1,0 +1,5 @@
+services:
+  odoo:
+    network_mode: none
+  worker:
+    network_mode: none

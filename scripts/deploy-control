@@ -309,6 +309,9 @@ if [[ $production == 1 ]]; then
 set -euo pipefail
 exec 8>/run/lock/launchplane-install.lock
 flock -x 8
+mkdir -p /opt/launchplane-odoo/deploy/odoo/offline-backups
+exec 7>/opt/launchplane-odoo/deploy/odoo/offline-backups/release.lock
+flock -x 7
 bash -c "$1" bash "${@:3}"
 bash -c "$2" bash "$4" "${8}"
 BASH

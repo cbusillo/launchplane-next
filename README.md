@@ -118,6 +118,18 @@ Restoring older data over a site that has taken writes requires the Director's d
 - An abandoned partial full receive under `control-*` stays on the receiver until an operator removes it.
 - A receive can verify before a later scrub discovers a disk fault. The verification time records the transfer check. Restore refuses damage that ZFS has reported.
 
+## Release production Launchplane
+
+From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
+
+The timer reads the nightly `bed-suite-passed` branch anonymously to find the main commit that passed the full bed suite. Newer main commits wait for another pass. The candidate must still be on main and descend from the serving revision. The timer polls the public Actions API at most every five minutes. On a verified new build it pulls the image and archives the host files from the same commit. If the control-data lock is held, the timer retries the same commit on a later tick. The release makes a verified local PostgreSQL and filestore backup, updates Odoo and the sign-in setup, and checks the web and worker before opening. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
+
+Open `/launchplane/release-status` on the production address to see when a release needs a person. Read the release result and its backup path in `journalctl -u launchplane-production-release`. If preflight refuses a release, it waits for a new commit, a changed serving build, or sufficient space when space was the reason. After repairing another preflight condition, stop the timer, clear `offline-backups/preflight-refused`, and restart the timer. The guest keeps the three most recent completed release archives. Off-host protection for the control guest comes from its nightly Proxmox backup.
+
+For emergency recovery, stop `launchplane-production-release.timer` and let any active release finish or use its pending upgrade recovery. The recorded production revision is in the installed `deploy/odoo/.env`. The first-install command can be rerun from that revision. The existing Compose stack and `upgrade-offline` remain available on the guest. Restoring earlier Live data requires the Director's decision.
+
+If the signed-out write check closes the door, repair the door with the timer stopped. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
+
 ## Odoo on bed 1
 
 Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.

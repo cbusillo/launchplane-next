@@ -1,11 +1,13 @@
 #!/bin/bash
-set -euo pipefail
-cd "$(dirname "$0")"
+set -Eeuo pipefail
+cd "${LAUNCHPLANE_UPGRADE_DIRECTORY:-$(dirname "$0")}"
 original_umask=$(umask)
 umask 077
 mkdir -p offline-backups
 pending=$PWD/offline-backups/pending
 activating=$PWD/offline-backups/activating
+runner=$PWD/offline-backups/runner
+release_status=$PWD/private/release-status
 
 read_upgrade() {
     marker=$activating
@@ -42,7 +44,13 @@ mode=${1:?Supply the candidate image ID or --restore}
 lock=-x
 if [[ $mode == --guard ]]; then lock=-s; fi
 exec 9>offline-backups/upgrade.lock
-if ! flock "$lock" -w "${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-0}" 9; then
+lock_result=0
+flock -E 75 "$lock" -w "${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-0}" 9 || lock_result=$?
+if (( lock_result )); then
+    if [[ $mode == --release && $lock_result == 75 ]]; then
+        echo 'Waiting for the control-data lock. This release will retry.'
+        exit 75
+    fi
     if read_upgrade; then refuse_upgrade; fi
     echo "Another control data operation is running. Retry after it finishes." >&2
     if [[ $mode == --guard ]]; then exit 75; fi
@@ -51,7 +59,7 @@ fi
 
 recorded=false
 if read_upgrade; then recorded=true; fi
-if [[ $mode == --guard || $mode == --new ]]; then
+if [[ $mode == --guard || $mode == --new || $mode == --release ]]; then
     if "$recorded"; then refuse_upgrade; fi
     shift
 fi
@@ -66,6 +74,32 @@ unset DOCKER_CONTEXT
 requested=${1:?Supply the candidate image ID or --restore}
 one_off=launchplane-offline-upgrade
 new_upgrade=false
+production_release=false
+if [[ $mode == --release ]]; then
+    revision=${2:?Supply the verified production revision}
+    run=${3:?Supply the publisher run}
+    staged=${4:?Supply the archived host files}
+    previous=${5:?Supply the serving production revision}
+    [[ $revision =~ ^[0-9a-f]{40}$ && $run =~ ^[0-9]+$ && -d $staged ]]
+    grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env
+    test ! -e self-state
+    production_release=true
+fi
+
+if "$recorded" && [[ -f $work/production-release ]]; then
+    production_release=true
+    if [[ $requested == --restore && ! -f $activating ]]; then
+        if [[ -f $runner/host_files.py ]]; then
+            python3 "$runner/host_files.py" replace "$work/previous" "$PWD"
+        else
+            python3 "$work/previous/production/host_files.py" replace "$work/previous" "$PWD"
+        fi
+        cp -a "$work/.env" .env.release
+        mv .env.release .env
+        cp -a "$work/production-door.conf" private/production-door.conf
+        cp -a "$work/production-sign-in.json" private/production-sign-in.json
+    fi
+fi
 
 enrolled=false
 if [[ -d self-state/gate/routes ]]; then
@@ -93,7 +127,14 @@ else
     test "$(docker image inspect --format '{{.Id}}' "$candidate")" = "$candidate"
     test -n "$web"
     source_image=$(docker inspect --format '{{.Image}}' "$web")
+    if "$production_release" && [[ $(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$web") != "$previous" ]]; then
+        echo "The serving production revision changed while verifying the release. Retry against the current build." >&2
+        exit 1
+    fi
     work=$(mktemp -d "$PWD/offline-backups/upgrade-XXXXXXXX")
+    if "$production_release"; then
+        trap 'if [[ ! -f $pending && ! -f $activating && ! -f $work/production-result ]]; then rm -rf -- "$work"; fi' EXIT
+    fi
     printf '%s\n' "$source_image" > "$work/source-image"
     printf '%s\n' "$candidate" > "$work/candidate-image"
     new_upgrade=true
@@ -115,10 +156,20 @@ if "$enrolled"; then
     test "$(docker image inspect --format '{{.Id}}' "launchplane-approved:${image#sha256:}")" = "$image"
 fi
 
+quiet() {
+    if "$production_release"; then
+        local overlay=$runner/quiet.yaml
+        if [[ ! -f $overlay ]]; then overlay=production/quiet.yaml; fi
+        COMPOSE_FILE=compose.yaml:production/compose.yaml:"$overlay" "$@"
+    else
+        "$@"
+    fi
+}
+
 run_image() {
     local build=$1
     shift
-    LAUNCHPLANE_ODOO_IMAGE="$build" docker compose run --name "$one_off" --rm --pull never --no-deps -T odoo "$@" </dev/null
+    LAUNCHPLANE_ODOO_IMAGE="$build" quiet docker compose run --name "$one_off" --rm --pull never --no-deps -T odoo "$@" </dev/null
 }
 db_admin() {
     docker compose exec -T db sh -ec 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec psql -XqAt -v ON_ERROR_STOP=1 -U postgres "$@"' psql "$@"
@@ -136,12 +187,12 @@ restore_data() {
     db_admin -d postgres -c 'DROP DATABASE IF EXISTS launchplane_odoo WITH (FORCE)' </dev/null
     db_admin -d postgres -c 'CREATE DATABASE launchplane_odoo OWNER odoo' </dev/null
     { printf 'SET ROLE odoo;\n'; python3 control_archive.py dump "$archive" "$server_version"; } | db_admin -d launchplane_odoo
-    LAUNCHPLANE_ODOO_IMAGE="$source_image" docker compose run --name "$one_off" --rm --pull never --no-deps -T \
+    LAUNCHPLANE_ODOO_IMAGE="$source_image" quiet docker compose run --name "$one_off" --rm --pull never --no-deps -T \
         --volume "$PWD/control_archive.py:/tmp/control_archive.py:ro" --entrypoint /venv/bin/python odoo \
         /tmp/control_archive.py restore-files /volumes/data/filestore/launchplane_odoo < "$archive"
 }
 
-upgrade_data() {
+backup_data() {
     if [[ ! -f $archive ]]; then
         db_admin -d launchplane_odoo -c "SELECT coalesce(json_agg(DISTINCT jsonb_build_array(store_fname, checksum)), '[]') FROM ir_attachment WHERE store_fname IS NOT NULL AND store_fname <> ''" </dev/null > "$expected"
         run_image "$source_image" odoo db -c /etc/odoo.conf dump launchplane_odoo - > "$archive.partial"
@@ -151,6 +202,9 @@ upgrade_data() {
         python3 control_archive.py check "$archive" "$expected"
     fi
     echo "Paired database and filestore backup: $archive"
+}
+
+upgrade_data() {
     touch "$work/migration-started"
     sync -f "$work"
     run_image "$candidate" odoo -c /etc/odoo.conf -d launchplane_odoo \
@@ -182,14 +236,24 @@ remove_one_off() {
     return 1
 }
 
+close_production_door() {
+    local door
+    door=$(docker compose ps -aq door)
+    if [[ -n $door ]]; then
+        docker update --restart no "$door" >/dev/null
+        docker stop "$door" >/dev/null
+    fi
+}
+
 quiesce() {
+    local roles slots containers
+    if "$production_release"; then close_production_door; fi
     if "$enrolled"; then systemctl stop launchplane-control-host; fi
     if systemctl cat launchplane-odoo >/dev/null 2>&1; then
         install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
         systemctl daemon-reload
         systemctl stop launchplane-odoo
     fi
-    local roles slots containers
     roles=$(docker compose ps -aq odoo worker reader)
     slots=$(docker ps -aq --filter label=launchplane.control.role)
     if [[ -n $roles || -n $slots ]]; then
@@ -201,27 +265,115 @@ quiesce() {
 }
 
 check_private_web() {
-    LAUNCHPLANE_ODOO_IMAGE="$image" docker compose run --name "$one_off" --rm --pull never --no-deps -d odoo \
-        odoo -c /etc/odoo.conf --http-interface=127.0.0.1 --max-cron-threads=0
-    docker exec "$one_off" curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 \
-        -fsS http://127.0.0.1:8069/web/health >/dev/null
+    if "$production_release"; then
+        docker compose config --format json | production_files check-ports
+        LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up -d --no-deps --wait --wait-timeout 50 reader
+        LAUNCHPLANE_ODOO_IMAGE="$image" docker compose run --name "$one_off" --rm --pull never --no-deps \
+            --service-ports -e ODOO_MAX_CRON_THREADS=0 -d odoo
+        curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 \
+            -fsS 'http://127.0.0.1:8701/web/health?db_server_status=1' >/dev/null
+        test "$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8701/launchplane/session')" = 401
+    else
+        LAUNCHPLANE_ODOO_IMAGE="$image" docker compose run --name "$one_off" --rm --pull never --no-deps -d odoo \
+            odoo -c /etc/odoo.conf --http-interface=127.0.0.1 --max-cron-threads=0
+        docker exec "$one_off" curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 \
+            -fsS http://127.0.0.1:8069/web/health >/dev/null
+    fi
     docker stop "$one_off" >/dev/null
 }
 
+production_files() {
+    local helper=$runner/host_files.py
+    if [[ ! -f $helper ]]; then helper=production/host_files.py; fi
+    python3 "$helper" "$@"
+}
+
+worker_ready() {
+    [[ -n $1 ]] && docker exec "$1" sh -ec \
+        'test -r /volumes/data/launchplane-worker.lock && ! flock -n -x /volumes/data/launchplane-worker.lock -c true' 2>/dev/null
+}
+
+check_worker() {
+    for _ in {1..40}; do
+        if worker_ready "$1"; then return; fi
+        sleep 1
+    done
+    echo 'The production worker did not start. Check its container log.' >&2
+    return 1
+}
+
+stage_production() {
+    local data files needed available
+    files=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/volumes/data"}}{{.Source}}{{end}}{{end}}' "$web")
+    data=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Source}}{{end}}{{end}}' \
+        "$(docker compose ps -q db)")
+    if [[ ! -d $data || ! -d $files ]]; then
+        echo 'Could not identify both production data mounts for the backup space check.' >&2
+        return 1
+    fi
+    local bytes
+    bytes=$(du -sb -- "$data" "$files" | awk '{size += $1} END {printf "%.0f", size}')
+    needed=$((256 * 1024 * 1024 + 2 * bytes))
+    production_files prune "$PWD/offline-backups"
+    available=$(df -PB1 "$work" | awk 'NR == 2 {print $4}')
+    if (( available < needed )); then
+        printf '%s\n' "$needed" > offline-backups/minimum-free
+        echo "Production release needs $needed free bytes for its paired backup. Found $available." >&2
+        return 1
+    fi
+    mkdir "$work/previous"
+    if [[ -f $runner/serving-revision && $(<"$runner/serving-revision") == "$previous" ]]; then
+        cp -a "$runner/previous/." "$work/previous/"
+    else
+        git -C offline-backups/release.git archive "$previous" deploy/odoo |
+            tar -xf - -C "$work/previous" --strip-components=2
+    fi
+    cp -a "$staged" "$work/next"
+    cp -a .env private/production-door.conf private/production-sign-in.json "$work/"
+    printf '%s %s\n' "$revision" "$run" > "$work/production-release"
+}
+
 if [[ ! -f $activating ]]; then
-    quiesce
     if "$new_upgrade"; then
+        if "$production_release"; then stage_production; fi
         printf '%s\n' "${work##*/}" > "$pending.new"
         mv "$pending.new" "$pending"
         sync -f "$work"
     fi
+    quiesce
     docker compose up -d --wait db
-    ./retire-prototype
+    if ! "$production_release"; then ./retire-prototype; fi
     archive=$work/control.zip
     expected=$work/attachments.json
-    if [[ $requested == --restore || -f $work/restore-started ]]; then restore_data; fi
-    if [[ $requested != --restore ]]; then upgrade_data; fi
+    if [[ $requested == --restore ]]; then
+        rm -f "$archive.partial"
+        if [[ -f $work/migration-started ]]; then restore_data; fi
+    else
+        if [[ -f $work/restore-started ]]; then restore_data; fi
+        backup_data
+        if "$production_release"; then
+            read -r revision run < "$work/production-release"
+            production_files replace "$work/next" "$PWD"
+            python3 production/settings.py "$(<private/production-sign-in.json)" "$revision" "$image"
+            chown --reference="$work/production-sign-in.json" private/production-sign-in.json
+            chmod --reference="$work/production-sign-in.json" private/production-sign-in.json
+        fi
+        upgrade_data
+        if "$production_release"; then
+            trap 'touch "$work/check-failed"; sync -f "$work"' ERR
+            # shellcheck source=deploy/odoo/configure-sign-in
+            source ./configure-sign-in
+            LAUNCHPLANE_ODOO_IMAGE="$image" quiet configure_sign_in --production
+            docker compose run --rm --no-deps --entrypoint nginx door -t -q
+        fi
+    fi
     check_private_web
+    if "$production_release" && [[ $requested != --restore ]]; then
+        LAUNCHPLANE_ODOO_IMAGE="$image" quiet docker compose run --name "$one_off" --rm --pull never --no-deps -d worker
+        check_worker "$one_off"
+        docker stop "$one_off" >/dev/null
+        trap - ERR
+    fi
     if "$enrolled"; then
         for container in "${web/lp-web-/lp-worker-}" "$web"; do
             if docker container inspect "$container" >/dev/null 2>&1; then docker rm "$container"; fi
@@ -231,27 +383,120 @@ if [[ ! -f $activating ]]; then
         docker compose rm -f odoo worker
     fi
     printf '%s\n' "$image" > "$work/serving-image"
+    if "$production_release"; then
+        printf '%s\n' "$requested" > "$work/opening"
+    fi
     sync -f "$work"
     mv "$pending" "$activating"
 fi
 sync -f "$work"
 
+public_answer() {
+    curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code} %{redirect_url}' "$@" || return 1
+}
+
+open_production_door() {
+    local origin path response status sign_in=/web destination='/authentik/login?redirect=/web'
+    if [[ -f $work/door-rejected ]]; then return 1; fi
+    rm -f "$release_status/closed"
+    docker compose up -d --wait --wait-timeout 50 door
+    origin=$(sed -n 's/^LAUNCHPLANE_PUBLIC_ORIGIN=//p' .env)
+    if ! grep -Eq 'launchplane_destination|launchplane_navigation' production/door.conf; then
+        sign_in=/
+        destination=/authentik/login
+    fi
+    response=$(public_answer -H 'Accept: text/html' "$origin$sign_in") || response=000
+    if [[ $response != "303 $origin$destination" ]]; then
+        echo "The public door did not offer the expected sign-in redirect. HTTP ${response%% *}." >&2
+        return 1
+    fi
+    for path in /web/dataset/call_kw /json/2/res.users/create; do
+        response=$(public_answer -H 'Content-Type: application/json' -d '{}' "$origin$path") || response=000
+        status=${response%% *}
+        case "$status" in
+            401) ;;
+            2??|3??)
+                touch "$work/door-rejected"
+                touch "$release_status/closed"
+                sync -f "$work"
+                echo "Production door refused for $path. A signed-out write request returned $status." >&2
+                return 1
+                ;;
+            *)
+                echo "Could not verify signed-out writes at $path. The production door returned $status." >&2
+                return 1
+                ;;
+        esac
+    done
+    response=$(public_answer "$origin/running") || response=000
+    if [[ ${response%% *} != 401 ]]; then
+        echo "The production door could not verify session refusal. HTTP ${response%% *}." >&2
+        if [[ ${response%% *} == 2?? ]]; then
+            touch "$work/door-rejected" "$release_status/closed"
+            sync -f "$work"
+        fi
+        return 1
+    fi
+}
+
+activation_failed() {
+    touch "$release_status/needs-person"
+    if [[ -f $work/door-rejected ]] || ! worker_ready "$(docker compose ps -q worker)"; then
+        touch "$release_status/closed"
+    fi
+    docker compose up -d --no-deps --wait --wait-timeout 15 door >&2 || true
+    echo 'Production release needs a person. See /launchplane/release-status.' >&2
+}
+
 if "$enrolled"; then
     PYTHONPATH=../../src python3 self/host.py --resume-upgrade "$image"
     systemctl start launchplane-control-host
 else
+    if "$production_release"; then
+        install -d -m 0755 "$release_status"
+        if ! worker_ready "$(docker compose ps -q worker)"; then touch "$release_status/closed"; fi
+        trap activation_failed ERR
+    fi
     docker compose up -d --wait db
     LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait reader odoo
     port=$(docker compose port odoo 8069)
     curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
-    LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait worker
+    LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait --wait-timeout 50 worker
     for role in odoo worker; do
         actual=$(docker inspect --format '{{.Image}} {{.State.Status}}' "$(docker compose ps -q "$role")")
         test "$actual" = "$image running"
     done
+    if "$production_release"; then
+        check_worker "$(docker compose ps -q worker)"
+        open_production_door
+        worker_ready "$(docker compose ps -q worker)"
+        rm -f "$release_status/needs-person"
+        trap - ERR
+    fi
+fi
+if "$production_release"; then
+    read -r committed run < "$work/production-release"
+    result=released
+    if [[ $(<"$work/opening") == --restore ]]; then
+        result=interrupted
+        if [[ -f $work/check-failed ]]; then
+            printf '%s\n' "$committed" > offline-backups/rejected-production
+            result=rolled-back
+        fi
+    fi
+    backup=none
+    if [[ -f $work/control.zip ]]; then backup=$work/control.zip; fi
+    printf 'launchplane production %s run=%s revision=%s image=%s backup=%s\n' \
+        "$result" "$run" "$committed" "$image" "$backup" | tee "$work/production-result"
+    sync -f "$work"
 fi
 rm "$activating"
+if "$production_release"; then production_files prune "$PWD/offline-backups"; fi
 if ! "$enrolled" && systemctl -q is-enabled launchplane-odoo; then
+    if "$production_release"; then
+        install -m 0644 launchplane-odoo.service /etc/systemd/system/
+        systemctl daemon-reload
+    fi
     flock -u 9
     systemctl start launchplane-odoo
 fi
