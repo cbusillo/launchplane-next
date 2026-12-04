@@ -217,8 +217,13 @@ def test_a_move_is_refused_while_the_lane_is_in_maintenance_and_retiring_it_stil
 def test_a_part_that_crashes_is_started_again_by_docker(ledger: LaneView) -> None:
     web = ledger.receiving()["container"]
     on_scratch(f"kill -KILL $(docker inspect --format '{{{{.State.Pid}}}}' {web})")
-    wait_for(lambda: visit(web_address_of(LANE), "GET", "/")[0] == 200, seconds=30)
-    assert on_scratch(f"docker inspect --format '{{{{.RestartCount}}}}' {web}").strip() == "1"
+
+    def restarted_and_serving() -> bool:
+        restarts = int(on_scratch(f"docker inspect --format '{{{{.RestartCount}}}}' {web}"))
+        assert restarts <= 1, restarts
+        return restarts == 1 and visit(web_address_of(LANE), "GET", "/")[0] == 200
+
+    wait_for(restarted_and_serving, seconds=60)
 
 
 def stopped(parts: list[dict[str, Any]]) -> bool:

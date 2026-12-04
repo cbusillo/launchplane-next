@@ -2,7 +2,6 @@ import io
 import json
 import os
 import tarfile
-import time
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -318,9 +317,11 @@ env.cr.commit()
 
 
 def test_during_a_release_the_background_service_never_runs_twice_at_once(lane_on_a: LaneView) -> None:
+    database = database_of(lane_on_a.data_sets[0])
+    wait_for(lambda: bool(beats(database)), seconds=30)
     move(BUILD_B)
-    time.sleep(2)
-    runs = beats(database_of(lane_on_a.data_sets[0]))
+    wait_for(lambda: len(set(beats(database))) >= 2, seconds=30)
+    runs = beats(database)
     assert len(runs_in_order(runs)) == len(set(runs)) == 2, runs_in_order(runs)
 
 
@@ -341,7 +342,10 @@ def test_a_quiet_instance_reaches_nothing_outside_until_given_a_way_out(lane_on_
     assert not has_default_route(instance)
     assert {what: reaches(instance, *where) for what, where in attempts.items()} == dict.fromkeys(attempts, False)
     assert {what: reaches(LISTENER, *where) for what, where in attempts.items()} == dict.fromkeys(attempts, True)
-    time.sleep(3)
+    wait_for(
+        lambda: "could not call out" in on_scratch(f"docker logs {background_service['container']} 2>&1"),
+        seconds=30,
+    )
     assert "run=" not in calls_heard()
     on_scratch(f"docker network connect bridge {background_service['container']}")
     wait_for(lambda: "run=" in calls_heard(), seconds=15)

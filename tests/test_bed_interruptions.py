@@ -1,6 +1,5 @@
 import os
 import threading
-import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,7 +34,7 @@ from tests.bed import (
     wait_until_stopped_at,
 )
 from tests.test_bed_data_set import DESCRIPTION, build_pretend_product
-from tests.test_bed_gate import ScratchHost
+from tests.test_bed_gate import ScratchHost, hold_proxy_lock
 from tests.test_bed_odoo_executor import route_monitor
 from tests.website_builds import WEBSITE_A, WEBSITE_B
 
@@ -51,8 +50,6 @@ THE_RENAME = "proxy.switch"
 TURN, TAKE_UP, GATE_ANSWER = "before.record.turn", "before.record.take_up", "after.lanes.abandon"
 UNTOUCHED = "untouched"
 NOTHING = "no lane"
-# Traefik loads a changed routes file within 2 s.
-SECONDS_THE_PROXY_TAKES_TO_LOAD = 4
 
 
 # One lane under test: its three builds, and what a visitor is answered by each.
@@ -513,7 +510,6 @@ def test_a_move_to_the_build_already_active_cancelled_before_its_result_is_saved
 
 
 GATE_HELD = "/tmp/launchplane-gate-held"  # noqa: S108 a file inside the proxy's container
-HOLD_THE_GATE = f"touch {GATE_HELD}; flock {VOLUME_FOLDER} sh -c 'while [ -e {GATE_HELD} ]; do sleep 0.1; done'"
 A, B, C = SITE.builds
 FAILS_ITS_CHECK = "hashicorp/http-echo:1.0"
 
@@ -616,7 +612,7 @@ def switch_in_flight(case: Case) -> Iterator[InFlight]:
     try:
         wait_until_stopped_at("before.proxy.switch", seconds=120)
         [left] = [each["container"] for each in instances_of(SITE) if each["build"] == B]
-        in_proxy(HOLD_THE_GATE, flags="--detach")
+        hold_proxy_lock(GATE_HELD)
         hold(TAKE_UP)
         let_go("before.proxy.switch")
         wait_for(lambda: bool(switch_waiting_for_the_lock(left)), seconds=60)
@@ -834,7 +830,7 @@ def test_a_retire_frozen_before_the_gates_lock_and_let_go_with_its_lane_in_maint
     process = ""
     try:
         wait_until_stopped_at("before.proxy.edit")
-        in_proxy(HOLD_THE_GATE, flags="--detach")
+        hold_proxy_lock(GATE_HELD)
         hold(TAKE_UP)
         let_go("before.proxy.edit")
         wait_for(lambda: bool(edit_waiting_for_the_lock(asked["generation"])), seconds=60)
@@ -850,7 +846,6 @@ def test_a_retire_frozen_before_the_gates_lock_and_let_go_with_its_lane_in_maint
         with request_loop(lambda: answering_or_back_soon(SITE)) as loop:
             in_proxy(f"kill -CONT {process}")
             wait_for(lambda: not edit_waiting_for_the_lock(asked["generation"]), seconds=30)
-            time.sleep(SECONDS_THE_PROXY_TAKES_TO_LOAD)
         assert (routes_file_of(SITE), loop.failures, loop.answers_in_order()) == (in_maintenance, [], [BACK_SOON])
         assert [each["container"] for each in instances_of(SITE)] == [each["container"] for each in serving]
     finally:

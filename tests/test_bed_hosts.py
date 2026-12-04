@@ -21,6 +21,7 @@ from tests.bed import (
     UnexpectedAnswer,
     ask,
     ask_and_wait,
+    ask_for_admission,
     needs_test_bed,
     odoo_shell,
     on_control,
@@ -712,22 +713,27 @@ def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
     before = on_control(started)
     move = f"/lanes/{TEST_WEBSITE}/website/move"
 
-    def admit() -> int:
+    def finish_move() -> int:
         headers = {"Idempotency-Key": uuid4().hex}
-        status, result = ask(move, {"build": WEBSITE_A}, headers=headers)
+        body = {"build": WEBSITE_A}
+        status, result = ask_for_admission(move, body, headers=headers, timeout=30)
         assert status == 202, result
+        request = int(result["id"])
+        assert request_ended(request)["stands"] == "done"
         for _ in range(7):
-            status, replay = ask(move, {"build": WEBSITE_A}, headers=headers)
-            assert status == 202 and replay["id"] == result["id"], replay
-        return int(result["id"])
+            status, replay = ask_for_admission(move, body, headers=headers, timeout=30)
+            assert status == 202 and replay["id"] == request, replay
+        return request
 
-    assert request_ended(admit())["stands"] == "done"
+    previous = finish_move()
     with ExitStack() as restart:
         restart.callback(on_control, f"cd {DEPLOY} && docker compose start db")
         on_control(f"cd {DEPLOY} && docker compose stop db")
         wait_for(lambda: not passes(), 15)
     wait_for(passes, 45)
-    assert request_ended(admit())["stands"] == "done"
+    recovered = finish_move()
+    domain = [("product", "=", TEST_WEBSITE), ("lane", "=", "website"), ("id", ">", previous)]
+    assert json.loads(odoo_shell(f'print(env["launchplane.request"].search({domain!r}).ids)')) == [recovered]
     inventory = json.loads(on_control(reader))
     assert inventory["status"] == 200, inventory["body"]
     assert on_control(started) == before

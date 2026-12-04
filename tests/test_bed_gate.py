@@ -35,6 +35,13 @@ def in_proxy(command: str, flags: str = "") -> str:
     return on_scratch(f"docker exec {flags} {PROXY_NAME} sh -c {shlex.quote(command)}")
 
 
+def hold_proxy_lock(marker: str) -> None:
+    path = shlex.quote(marker)
+    command = f"touch {path}; while [ -e {path} ]; do sleep 0.1; done"
+    in_proxy(f"flock {VOLUME_FOLDER} sh -c {shlex.quote(command)}", flags="--detach")
+    wait_for(lambda: bool(in_proxy(f"test -f {path} && echo held || true").strip()), seconds=60)
+
+
 # The commands go to Docker on the scratch host as they are. A reply can be lost after the command has run, and a command
 # can be run with a held `sync` first on its path.
 @dataclass
@@ -151,8 +158,7 @@ def test_a_rename_whose_reply_alone_is_lost_is_committed_when_asked_again_and_ha
 def test_a_switch_accepted_and_held_before_the_lock_renames_nothing_once_its_candidate_was_discarded_meanwhile(
     proof: Proof,
 ) -> None:
-    lock = VOLUME_FOLDER
-    in_proxy(f"touch {LOCK_HELD}; flock {lock} sh -c 'while [ -e {LOCK_HELD} ]; do sleep 0.1; done'", flags="--detach")
+    hold_proxy_lock(LOCK_HELD)
     # The held switch is another sender's: one Launchplane sends its gate commands one at a time.
     stale_sender = Proof(proof.host, Gate(proof.host, PROXY_NAME, VOLUME_FOLDER), proof.generation, proof.inodes, proof.answers)
     sender = threading.Thread(target=stale_sender.switch_and_keep_the_answer, args=("b",))
