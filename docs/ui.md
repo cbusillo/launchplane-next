@@ -31,6 +31,8 @@ The accepted mockup is revision 4 on the [Launchplane home mockups](https://clau
 9. **Truncate the title, never the age or the reason.** The end of a line is usually the part that matters.
 10. **Every element says what it is for.** If no one can say what a block is for, or which protection it serves, it goes.
 
+For a product registered without a host, set **Public production address** on its product form. Use the final HTTPS address if the site redirects to another host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Refresh Home to pick up the next result.
+
 ## How a screen gets right
 
 - Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.

@@ -257,6 +257,23 @@ def page_identity(body: str) -> tuple[str, tuple[str, ...]]:
     return " ".join(page.text), tuple(page.assets)
 
 
+def product_page_identity(body: str) -> tuple[str, tuple[str, ...]] | None:
+    signature = page_identity(body)
+    return signature if any(signature) and "<title>welcome to nginx!</title>" not in body.casefold() else None
+
+
+def health_status_ok(status: int) -> bool:
+    return 200 <= status < 300
+
+
+def protected_root(status: int, has_health: bool, path: str) -> bool:
+    return has_health and path == "/" and status in (401, 403)
+
+
+def page_redirect(status: int, location: str | None) -> bool:
+    return location is not None and status in (301, 302, 303, 307, 308)
+
+
 async def page_text(response: ClientResponse) -> str:
     try:
         body = await response.content.readexactly(65536)
@@ -269,8 +286,8 @@ async def compare_page(
     page: str, container: str, path: str, read_candidate: Callable[[str], Awaitable[str | None]], identified: bool
 ) -> PageFailure | None:
     responding = container if identified else None
-    signature = page_identity(page)
-    if not any(signature) or "<title>welcome to nginx!</title>" in page.casefold():
+    signature = product_page_identity(page)
+    if signature is None:
         return PageFailure(PageState.WRONG, "The public address returned an empty or stock nginx page.", responding)
     candidate = await read_candidate(path)
     if candidate is None:
@@ -288,7 +305,7 @@ async def routed_health(
     path, _, query = health_path.partition("?")
     url = urlsplit(origin)._replace(path=path, query=query).geturl()
     async with visitor.get(url, headers=headers, allow_redirects=False) as response:
-        if not 200 <= response.status < 300:
+        if not health_status_ok(response.status):
             return PageFailure(PageState.DOWN, f"The configured health check returned HTTP {response.status}.")
         stamp = response.headers.get(INSTANCE_HEADER)
         if stamp is not None and stamp != container:
@@ -367,8 +384,8 @@ async def public_page_failure(
                     return PageFailure(PageState.REDIRECTED, "The public page redirected away from the lane.")
                 url = urlsplit(ingress)._replace(path=target.path, query=target.query).geturl() if ingress else public
                 async with visitor.get(url, headers=headers, allow_redirects=False) as response:
-                    redirect = "Location" in response.headers and response.status in (301, 302, 303, 307, 308)
-                    private_root = health_body is not None and target.path == "/" and response.status in (401, 403)
+                    redirect = page_redirect(response.status, response.headers.get("Location"))
+                    private_root = protected_root(response.status, health_body is not None, target.path)
                     if not redirect and response.status != 200 and not private_root:
                         return PageFailure(PageState.DOWN, f"The public page returned HTTP {response.status}.")
                     stamp = response.headers.get(INSTANCE_HEADER)
