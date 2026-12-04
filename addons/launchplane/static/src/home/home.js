@@ -109,7 +109,7 @@ class Home extends Component {
             const preview = previews.length ? worst(previews) : this.cell(row.preview);
             const state = worst([preview, testing, production]);
             const openQuestions = questions?.by_product[row.id];
-            const questionCount = questions?.total == null ? null : (openQuestions?.count ?? 0);
+            const questionCount = questions?.total === null ? null : (openQuestions?.count ?? 0);
             return { ...row, previews, preview, testing, production, state, questionCount, firstQuestion: openQuestions?.first };
         });
     }
@@ -128,16 +128,17 @@ class Home extends Component {
 
     get groups() {
         const rows = this.rows;
-        if (!this.ui.isSmall) {
+        if (!this.ui.isSmall && !this.state.questions) {
             return [{ name: "", rows }];
         }
         const attention = rows.filter((row) => needsAttention(row.state));
         attention.sort((a, b) => rank(a.state) - rank(b.state));
-        const waiting = rows.filter((row) => !needsAttention(row.state) && row.questionCount > 0);
-        return [
-            { name: "", rows: [...attention, ...waiting] },
-            { name: "Calm", rows: rows.filter((row) => !needsAttention(row.state) && !row.questionCount) },
-        ];
+        const waiting = rows.filter((row) => !needsAttention(row.state) && row.questionCount !== 0);
+        const calm = rows.filter((row) => !needsAttention(row.state) && row.questionCount === 0);
+        const needsLook = [...attention, ...waiting];
+        return this.ui.isSmall
+            ? [{ name: "", rows: needsLook }, { name: "Calm", rows: calm }]
+            : [{ name: "", rows: [...needsLook, ...calm] }];
     }
 
     showQuestions(product = null, question = null) {

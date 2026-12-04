@@ -156,7 +156,10 @@ class Question(models.Model):
         _director_session(self.env)
         self.ensure_one()
         self.check_access("read")
-        return _open(records(self.env, Answer).create({"question_id": self.id, "current_id": self["current_id"].id}), target="new")
+        wizard = records(self.env, Answer).create({"question_id": self.id, "current_id": self["current_id"].id})
+        # noinspection PyProtectedMember
+        title = self.env._("Answer question %s", self.id)  # pyright: ignore[reportUnknownMemberType]
+        return _open(wizard, target="new") | {"name": title}
 
     def action_answer(self, answer: object) -> dict[str, Any]:
         _director_session(self.env)
@@ -325,6 +328,10 @@ class Answer(models.TransientModel):
     _description = "Answer a question"
 
     question_id = fields.Many2one("launchplane.question", required=True, ondelete="restrict")
+    question_number = fields.Integer(related="question_id.id", compute_sudo=False)
+    product_id = fields.Many2one(related="question_id.product_id", compute_sudo=False)
+    step = fields.Char(related="question_id.step", compute_sudo=False)
+    recommendation = fields.Text(related="question_id.recommendation", compute_sudo=False, groups=DIRECTOR)
     current_id = fields.Many2one("launchplane.decision", ondelete="restrict")
     proposal_id = fields.Many2one("launchplane.decision", ondelete="restrict")
     version = fields.Char()
