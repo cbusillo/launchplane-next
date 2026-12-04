@@ -1,0 +1,41 @@
+x-filestore: &filestore
+  type: bind
+  source: /srv/launchplane/data/launchplane-control/filestore
+  target: /volumes/data/filestore
+  bind:
+    create_host_path: false
+services:
+  db:
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        test -s /var/lib/postgresql/data/PG_VERSION || {
+          echo "The mounted control PGDATA has no PG_VERSION." >&2
+          exit 1
+        }
+        exec docker-entrypoint.sh "$@"
+      - postgres
+    volumes:
+      - type: bind
+        source: /srv/launchplane/data/launchplane-control/database
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+  odoo:
+    environment:
+      LAUNCHPLANE_CONTROL_BACKUP: "1"
+    volumes:
+      - *filestore
+      - type: bind
+        source: /opt/launchplane-odoo/deploy/odoo/private/control-backup-status
+        target: /run/launchplane-control-backup
+        read_only: true
+        bind:
+          create_host_path: false
+  worker:
+    volumes:
+      - *filestore
+  reader:
+    volumes:
+      - *filestore

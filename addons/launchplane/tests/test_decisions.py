@@ -111,6 +111,22 @@ class TestDecisions(TransactionCase):
         with self._session(self.director.ids[0]):
             question.action_answer("Authorized answer")
 
+    def test_answer_dialog_carries_the_number_scope_and_recommendation(self) -> None:
+        product = self.env["launchplane.product"].create(
+            {"name": "release-notes", "client_id": self.director["partner_id"].id, "responsible_id": self.director.id}
+        )
+        product_question = self.questions.create(
+            {"subject": "When to publish?", "recommendation": "After the review", "product_id": product.id}
+        )
+        wizards = records(self.env, decisions.Answer).with_user(self.director)
+        with self._session(self.director.ids[0]):
+            for question in (self.question | product_question).with_user(self.director):
+                with self.subTest(question=question.id):
+                    wizard = wizards.browse(question.action_open_answer()["res_id"])
+                    self.assertEqual(wizard["question_number"], question.id)
+                    for field in ("product_id", "step", "recommendation"):
+                        self.assertEqual(wizard[field], question[field])
+
     def test_confirm_keeps_the_exact_selected_code_points_and_private_context(self) -> None:
         prefix = "🚀 Other text: "
         exact = '  excat "word"\nwith an accent é  '

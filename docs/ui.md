@@ -39,6 +39,10 @@ An anonymous access refusal or a redirect to a known sign-in page on the same si
 
 A proxy can return a generic web server page with HTTP 200 while the product is down. The public check rejects the stock nginx page. Other default pages can still read as Healthy.
 
+A sign-in door can return HTTP 401 while the app behind it is down. Home shows Healthy because the door answers.
+
+A short checker outage can fall entirely between the two HTTPS reference probes. A product request that fails during that gap can show Down.
+
 ## How a screen gets right
 
 - Write the three questions the screen must answer at a glance first. For the home screen: is anything broken, does anything need me, what changed since I last looked.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up Launchplane control data nightly
+
+[Timer]
+OnActiveSec=1s
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
