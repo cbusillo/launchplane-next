@@ -59,6 +59,9 @@ class TestReleaseReviews(HttpCase):
             {"name": "release-fixture", "client_id": cls.client["partner_id"].id, "responsible_id": cls.env.uid}
         )
         cls.store = RequestStore(cls.env.registry, Gate(process_secrets))
+        rejection = patch.object(release_reviews, "rejection_store", return_value=cls.store)
+        rejection.start()
+        cast(type[TestCase], cls).addClassCleanup(rejection.stop)
         when = datetime.now(UTC).replace(microsecond=0)
         name, product = str(cls.product.name), cls.product.ids[0]
         facts = BackupFacts(
@@ -106,7 +109,9 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
-            patch.object(release_reviews, "observe", return_value=self.reading) as observe,
+            patch.object(
+                release_reviews, "observe", return_value=replace(self.reading, testing="new move", original="new baseline")
+            ) as observe,
         ):
             first = self._post("accept")
             repeated = self._post("accept")
@@ -143,15 +148,17 @@ class TestReleaseReviews(HttpCase):
         with patch.object(release_reviews, "call_operation", self._socket):
             self.assertEqual(self._post("accept").status_code, 404)
 
-    def test_an_expired_tested_backup_refuses_acceptance_before_host_reads(self) -> None:
-        stale = datetime.now(UTC).replace(tzinfo=None) - FRESHNESS - timedelta(seconds=1)
-        self.backup.write({"captured_at": stale})
+    def test_an_expired_tested_backup_refuses_acceptance(self) -> None:
+        stale = replace(self.proof.snapshot, created=datetime.now(UTC) - FRESHNESS - timedelta(seconds=1))
+        reading = replace(self.reading, proof=replace(self.proof, snapshot=stale))
         self._sign_in(self.client)
-        with patch.object(release_reviews, "call_operation", self._socket), patch.object(release_reviews, "observe") as observe:
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=reading),
+        ):
             answer = self._post("accept")
         self.assertEqual(answer.status_code, 409)
         self.assertIn("tested backup is too old", answer.json()["error"])
-        observe.assert_not_called()
 
     def test_a_clone_origin_cannot_extend_an_existing_replica(self) -> None:
         origin = replace(self.proof.snapshot, received=False)
@@ -168,7 +175,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(perform_for_actor(self.env(user=actor), call).status, 401)
         decide.assert_not_called()
 
-    def test_acceptance_does_not_replace_an_outstanding_release(self) -> None:
+    def test_rejecting_a_second_review_blocks_the_queued_build(self) -> None:
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
@@ -178,15 +185,16 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(accepted.status_code, 202, accepted.text)
             another = release_reviews.prepare_review(self.env, self.product, BUILD, "Another invitation")
             refused = self._post("accept", number=another)
+            self.assertEqual(self._post("reject", number=another, reason="Keep the current build").status_code, 200)
         self.assertEqual(refused.status_code, 409, refused.text)
         row = records(self.env, MoveRequest).browse(accepted.json()["request"])
         self.assertEqual(row.stands, "waiting")
         self.product.write({"releases_held": True})
         with self.store.release_permission(str(row.generation)) as refusal:
-            self.assertIn("paused", refusal or "")
+            self.assertIn("rejected", refusal or "")
         self.product.write({"releases_held": False})
         with self.store.release_permission(str(row.generation)) as refusal:
-            self.assertIsNone(refusal)
+            self.assertIn("rejected", refusal or "")
 
     def test_a_production_request_with_backup_but_without_a_decision_never_moves(self) -> None:
         row = records(self.env, MoveRequest).create(

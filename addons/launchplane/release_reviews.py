@@ -12,7 +12,6 @@ from werkzeug.exceptions import Forbidden, NotFound
 from launchplane.act import Lanes, Scope, Stopped
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import web_address_of
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
@@ -20,7 +19,7 @@ from launchplane.record import CarriesASecret, Gate, RecordError, Refused, Stand
 from launchplane.secret_boundary import JsonValue
 
 from .backup_work import ProductionStorage
-from .backups import Backup, InvitationBackup
+from .backups import InvitationBackup
 from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import default_host_record, lane_host
@@ -103,9 +102,19 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
         model = records(transaction, MoveRequest)
         testing = completed(model, product, "testing", reading.testing)
         baseline = completed(model, product, "production", reading.original)
-        values = reading.store.accepted_values(transaction, proof, reading.store.description(product))
+        description = reading.store.description(product)
+        values = reading.store.accepted_values(transaction, proof, description)
         reading.store.gate.refuse(changes)
         reviews = cast(ReleaseReview, transaction["launchplane.release.review"])
+        source = description.odoo or description.publisher
+        pending = reviews.search([("product_id", "=", product.id), ("build", "=", build)], limit=1)
+        if (
+            pending
+            and not pending.decision
+            and pending.baseline == reading.baseline
+            and pending["client_id"] == product["client_id"]
+        ):
+            return pending.ids[0]
         review = reviews.create(
             {
                 "product_id": product.id,
@@ -114,6 +123,7 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
                 "baseline_id": baseline.id,
                 "backup_id": values["accepted_backup_id"],
                 "build": build,
+                "source": source.repository if source else build.partition("@")[0],
                 "baseline": reading.baseline,
                 "changes": changes,
                 "invited_at": values["invited_at"],
@@ -180,7 +190,25 @@ def decide(env: api.Environment, number: int, decision: str, reason: str) -> Rep
     if accepting:
         reading = observe(env, review["product_id"], str(review.build))
         return save_decision(reading.store, actor, number, decision, reason, reading)
-    return save_decision(RequestStore(env.registry, Gate(process_secrets)), actor, number, decision, reason)
+    return save_decision(rejection_store(env, review), actor, number, decision, reason)
+
+
+def rejection_store(env: api.Environment, review: ReleaseReview) -> RequestStore:
+    product = str(review["product_id"]["name"])
+    target = lane_host(env, product, "testing")
+    if target is None:
+        raise ContainerHostError("The testing host could not check the rejection.")
+    env.cr.rollback()
+    host = target.connect(process_secrets, reading=True)
+    with closing(host.client):
+        store = RequestStore(env.registry, Gate(host))
+        source = ProductionStorage.for_product(store, product)
+        if source is None:
+            raise ContainerHostError("The production host could not check the rejection.")
+        with source.open(host) as production:
+            host.read_secrets()
+            production.read_secrets()
+    return store
 
 
 def save_decision(
@@ -209,14 +237,10 @@ def save_decision(
 def match_review(review: ReleaseReview, reading: ReleaseReading) -> InvitationBackup:
     proof = reading.proof
     product: Product = review["product_id"]
-    backup = reading.store.backup_record(records(review.env, Backup), product.ids[0], proof.snapshot)
     if (
         proof.registration != product.id
         or proof.build != review.build
-        or backup != review["backup_id"]
         or reading.baseline != review.baseline
-        or reading.original != review["baseline_id"].generation
-        or reading.testing != review["testing_id"].generation
         or assignments(review.env, product) != reading.hosts
     ):
         raise Refused("The build or tested backup changed. A new release review is needed.")
@@ -263,8 +287,7 @@ def render_review(*, number: int | None = None, error: str = "", status: int = 2
     shown = [row for row in reviews if (number is not None and row.decision) or row._is_current()]  # pyright: ignore[reportPrivateUsage]
     refusals = {row.id: row._refusal(accepting=True) for row in shown if not row.decision}  # pyright: ignore[reportPrivateUsage]
     requests = {row.id: row._request().id for row in shown if row.decision}  # pyright: ignore[reportPrivateUsage]
-    testing = {row.id: f"http://{web_address_of(row['product_id'].name, 'testing')}" for row in shown}
-    context = {"reviews": shown, "error": error, "requests": requests, "refusals": refusals, "testing": testing}
+    context = {"reviews": shown, "error": error, "requests": requests, "refusals": refusals}
     response = request.render("launchplane.release_review_page", context, status=status)  # pyright: ignore[reportUnknownMemberType]
     response.headers["Cache-Control"] = "no-store"
     return response

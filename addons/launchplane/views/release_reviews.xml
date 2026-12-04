@@ -24,11 +24,8 @@
                     <h2 class="h4"><span t-field="row.product_id.display_name"/> · Release <t t-out="row.id"/></h2>
                     <h3 class="h6">What changed</h3>
                     <div class="text-break mb-3" t-field="row.changes"/>
-                    <p><a t-att-href="testing[row.id]">Open testing</a></p>
-                    <details class="mb-3"><summary>Build details</summary>
-                        <p class="text-break mb-0">Testing · <code t-out="row.build"/></p>
-                        <p class="text-break mb-0">Production at review · <code t-out="row.baseline"/></p>
-                    </details>
+                    <p class="text-break">Reviewed build · <code t-out="row.build"/><br/>
+                        Source · <t t-out="row.source or row.build.partition('@')[0]"/></p>
                     <t t-if="row.decision">
                         <p><span t-field="row.decision"/> by <span t-field="row.decided_by_id.name"/>
                             · <time t-field="row.decided_at"/></p>

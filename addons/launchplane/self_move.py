@@ -40,7 +40,7 @@ from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.plan import Step, own_part_step, too_late_to_cancel
 from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Asked, Interrupted, Request
+from launchplane.record import RELEASE_HELD, Asked, Interrupted, Request
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.steps import (
@@ -345,8 +345,10 @@ class BedLanes(Lanes):
         if build != accepted.baseline:
             raise Stopped("Production changed since the release was reviewed.")
         with self.store.release_permission(generation) as refusal:
-            if refusal:
+            if refusal == RELEASE_HELD:
                 raise RefreshWaiting(refusal, "Control administrator")
+            if refusal:
+                raise Stopped(refusal)
         self.require_tested_release(accepted.invitation)
 
     def require_tested_release(self, proof: InvitationBackup) -> None:

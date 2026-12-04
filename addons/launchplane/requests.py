@@ -115,6 +115,7 @@ class MoveRequest(models.Model):
     displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
     release_review_id = fields.Many2one("launchplane.release.review", readonly=True, ondelete="restrict", copy=False)
+    release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)
     accepted_build = fields.Char(readonly=True)
     invited_at = fields.Datetime(readonly=True)
     accepted_testing_data_set = fields.Char(readonly=True)
@@ -158,7 +159,7 @@ class MoveRequest(models.Model):
     attempt_ids = fields.One2many("launchplane.attempt", "request_id")
 
     _generation = models.Constraint("unique(generation)", "A release generation identifies one request.")
-    _review = models.Constraint("unique(release_review_id)", "A release review can start only one request.")
+    _review = models.Constraint("unique(release_review_id, release_retry)", "A release review can retry once.")
     _place = models.UniqueIndex("(product, lane, stands) WHERE stands = 'working' OR (stands = 'waiting' AND work <> 'refreshing')")
     _refresh_place = models.UniqueIndex("(product, lane) WHERE stands = 'waiting' AND work = 'refreshing'")
 

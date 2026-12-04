@@ -43,7 +43,7 @@ from launchplane.judge import (
 )
 from launchplane.product import Product, ProductError
 from launchplane.proxy import POLL_SECONDS, CheckFailed, ProxyError
-from launchplane.record import Kept, RecordError, Request, Stands
+from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
 from launchplane.sizing import Limit
 from launchplane.steps import (
     Action,
@@ -601,8 +601,10 @@ class Lanes:
             if forward is None or not closing:
                 return take(action, by)
             with forward() as refusal:
-                if refusal:
+                if refusal == RELEASE_HELD:
                     raise RefreshWaiting(refusal, "Control administrator")
+                if refusal:
+                    raise Stopped(refusal)
                 return take(action, by)
 
         return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)

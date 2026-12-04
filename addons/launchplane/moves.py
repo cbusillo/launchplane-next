@@ -166,18 +166,6 @@ def admit_accepted(store: RequestStore, review: ReleaseReview, proof: Invitation
     lanes = [("product", "=", proof.product), ("lane", "in", ["testing", "production"])]
     if requests.search_count([*lanes, ("stands", "in", ["working", "waiting"])], limit=1):
         raise Refused("An operation is already waiting or working on testing or production.")
-    for lane, observed in (("testing", review["testing_id"]), ("production", review["baseline_id"])):
-        if requests.search_count(
-            [
-                ("product_id", "=", proof.registration),
-                ("lane", "=", lane),
-                ("work", "in", [Work.MOVE.value, Work.REFRESH.value]),
-                ("stands", "=", "done"),
-                ("id", ">", observed.id),
-            ],
-            limit=1,
-        ):
-            raise Refused("A lane changed while the release was being reviewed. A new review is needed.")
     return store.keep_accepted(review, proof, actor)
 
 

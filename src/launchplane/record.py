@@ -57,6 +57,9 @@ class Gate:
         return cleaned_value(value, self.secrets.secrets_seen())
 
 
+RELEASE_HELD = "Releases are paused. Waiting for the administrator."
+
+
 class Stands(StrEnum):
     WAITING = "waiting"
     WORKING = "working"
