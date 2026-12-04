@@ -69,7 +69,7 @@ def checked(*args: str, why: str, data: bytes | None = None, seconds: int = CHEC
     try:
         answer = run(*args, data=data, seconds=seconds)
     except subprocess.TimeoutExpired as error:
-        raise RenewalFailed(why) from error
+        raise RenewalFailed(f"{why} The command timed out after {seconds} seconds.") from error
     if answer.returncode:
         raise RenewalFailed(why)
     return answer.stdout
@@ -889,6 +889,7 @@ env.cr.commit()
         shell,
         why="Odoo could not record the administrator's attachment.",
         data=code.encode(),
+        seconds=APPLY_SECONDS,
     )
     atomic(root / "approved", attachment_proof(root, address).encode())
     sys.stdout.buffer.write(answer)

@@ -65,7 +65,10 @@ def visitor_state(products: list[str]) -> str:
 
 
 def attach(*, activate: bool = True) -> int:
-    result = on_control(f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {shlex.quote(ATTACHED)}")
+    try:
+        result = on_control(f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {shlex.quote(ATTACHED)}")
+    except subprocess.CalledProcessError as failure:
+        pytest.fail(failure.stderr.strip() or str(failure), pytrace=False)
     if activate:
         on_control(
             f'if [ "$(stat -c %a {DEPLOY}/tls/hosts/{ATTACHED}/generations)" = 700 ]; then '
@@ -234,6 +237,8 @@ def test_renewal_pulls_the_missing_exchange_image() -> None:
     with ExitStack() as restore:
         on_control("systemctl stop launchplane-host-renewal.timer")
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
+        # Stopping the timer leaves any renewal it already started running.
+        on_control("systemctl start launchplane-host-renewal.service")
         peer(f"docker tag {image} {saved}")
         restore.callback(
             peer, f"docker image inspect {image} >/dev/null 2>&1 || docker tag {saved} {image}; docker image rm {saved}"
