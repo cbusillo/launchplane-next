@@ -9,7 +9,7 @@ from typing import Any
 from odoo import api, models
 from odoo.exceptions import AccessError
 
-from launchplane.backup import FRESHNESS, read_control_backup_status
+from launchplane.backup import CONTROL_FRESHNESS, read_control_backup_status
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
@@ -139,13 +139,21 @@ def lane_card(name: str, check: LaneCheck | None, surface: Surface, serving: Mov
 def control_backup_age() -> str:
     status = read_control_backup_status(CONTROL_STATUS)
     if status is None:
-        return "No backup receipt available"
-    last = f"Received intact {human_age(status.captured_at)}" if status.guid and status.captured_at else "No intact copy recorded"
-    if not status.intact:
-        return f"Backup check failed · {last}" if status.guid else "Backup check failed"
-    if datetime.now(UTC) - status.checked_at > FRESHNESS:
-        return f"Backup check overdue · {last}"
-    return last
+        return "Backup overdue · No off-host copy yet"
+    parts: list[str] = []
+    if not status.captured_at or datetime.now(UTC) - status.captured_at > CONTROL_FRESHNESS:
+        parts.append("Backup overdue")
+    if status.deferred:
+        parts.append("Backup deferred for upgrade")
+    elif not status.intact:
+        parts.append("Backup check failed")
+    if status.guid and status.captured_at:
+        parts.append(f"Data from {human_age(status.captured_at)}")
+        if verified_at := status.last_verified_at:
+            parts.append(f"Verified {human_age(verified_at)}")
+    else:
+        parts.append("No off-host copy yet")
+    return " · ".join(parts)
 
 
 def product_row(

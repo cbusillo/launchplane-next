@@ -3,20 +3,27 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from pydantic import AwareDatetime, BaseModel, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from launchplane.zfs_clone import BACKUP, RESUME_GUID
 
 RETENTION = timedelta(days=30)
 FRESHNESS = timedelta(hours=24)
+CONTROL_FRESHNESS = FRESHNESS + timedelta(hours=2)
 MINIMUM_BACKUPS = 2
 
 
 class ControlBackupStatus(BaseModel, frozen=True):
     guid: str | None = None
     captured_at: AwareDatetime | None = None
-    checked_at: AwareDatetime
+    checked_at: AwareDatetime | None = None
+    verified_at: AwareDatetime | None = None
     intact: bool
+    deferred: bool = False
+
+    @property
+    def last_verified_at(self) -> datetime | None:
+        return self.verified_at or (self.checked_at if self.intact else None)
 
 
 def read_control_backup_status(path: Path) -> ControlBackupStatus | None:
@@ -37,6 +44,7 @@ class BackupFacts(BaseModel, extra="forbid", frozen=True):
     registration: int | None = None
     release_build: str | None = None
     release_settings: str | None = None
+    database_build: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 @dataclass(frozen=True)

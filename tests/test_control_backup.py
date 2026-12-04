@@ -1,4 +1,5 @@
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -6,7 +7,7 @@ import pytest
 from docker.models.containers import Container
 
 from launchplane import control_backup
-from launchplane.backup import BackupFacts, Snapshot
+from launchplane.backup import BackupFacts, ControlBackupStatus, Snapshot
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import new_generation
 from launchplane.replication import ReplicaBase
@@ -44,6 +45,20 @@ def snapshot(root: str, guid: str) -> Snapshot:
         files=True,
     )
     return Snapshot(f"{root}/{control_backup.DATA_SET}@{generation}", guid, datetime.now(UTC).replace(microsecond=0), facts)
+
+
+def test_missing_receipt_retries_a_recent_capture_but_replaces_an_old_one() -> None:
+    storage = Storage("source", lambda *_: "")
+    previous = ControlBackupStatus(intact=False)
+    recent = snapshot("source", "10")
+    old = replace(recent, created=recent.created - timedelta(days=3))
+    fresh = snapshot("source", "20")
+
+    with patch.object(control_backup, "guarded_capture", return_value=fresh) as capture:
+        assert control_backup.snapshot_to_send(storage, recent, previous) == recent
+        capture.assert_not_called()
+        assert control_backup.snapshot_to_send(storage, old, previous) == fresh
+        capture.assert_called_once_with(storage)
 
 
 def test_lost_incremental_base_starts_a_new_full_receive_under_the_same_source_lineage() -> None:

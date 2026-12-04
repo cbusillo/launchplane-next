@@ -12,7 +12,7 @@ from docker import DockerClient
 from docker.errors import DockerException
 from docker.models.containers import Container
 
-from launchplane.backup import BackupFacts, ControlBackupStatus, Snapshot, read_control_backup_status
+from launchplane.backup import FRESHNESS, BackupFacts, ControlBackupStatus, Snapshot, read_control_backup_status
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, command_result
@@ -28,6 +28,11 @@ FILESTORE = f"{ODOO_DATA}/filestore"
 DATABASE = "launchplane_odoo"
 SOCKET = "unix:///var/run/docker.sock"
 STATUS = Path("private/control-backup-status/status.json")
+UPGRADE_BUSY = 75
+
+
+class BackupDeferred(ContainerHostRefused):
+    pass
 
 
 @dataclass(frozen=True)
@@ -83,21 +88,24 @@ def require_database(database: Container, directory: Path) -> None:
         raise ContainerHostRefused("The assigned PGDATA is a different cluster from the running control database.")
 
 
-def require_filestore(client: DockerClient, directory: Path) -> str:
-    build = ""
-    for service in ("odoo", "worker", "reader"):
-        container = running(client, service)
+def require_filestore(containers: tuple[Container, ...], directory: Path) -> None:
+    for container in containers:
         config = ConfigParser(interpolation=None)
         try:
             config.read_string(read(container, "cat", "/etc/odoo.conf"))
         except (DuplicateOptionError, DuplicateSectionError, ParsingError) as error:
-            raise ContainerHostRefused(f"Could not read the running {service} configuration.") from error
+            raise ContainerHostRefused(f"Could not read the running {container.name} configuration.") from error
         if config.get("options", "data_dir", fallback="") != ODOO_DATA or config.get("options", "db_name", fallback="") != DATABASE:
-            raise ContainerHostRefused(f"The running {service} is configured for a different control filestore.")
+            raise ContainerHostRefused(f"The running {container.name} is configured for a different control filestore.")
         require_mount(container, directory, FILESTORE)
-        if service == "odoo":
-            build = str(container.attrs["Image"])
-    return build
+
+
+def image_reference(client: DockerClient, container: Container, repository: str) -> str:
+    image_id = str(container.attrs["Image"])
+    image = client.images.get(image_id)
+    digests: list[str] = image.attrs.get("RepoDigests") or []
+    prefix = f"{repository}@sha256:"
+    return next((digest for digest in digests if digest.removeprefix("docker.io/library/").startswith(prefix)), image_id)
 
 
 def capture(host: BackupHost) -> Snapshot:
@@ -107,21 +115,24 @@ def capture(host: BackupHost) -> Snapshot:
     children = storage.run("zfs", "list", "-H", "-r", "-t", "filesystem,volume", "-o", "name", name).splitlines()
     if children != [name] or not storage.mounted(storage.inventory(), f"{PRODUCT}/production", DATA_SET):
         raise ContainerHostRefused("Control backup needs one mounted ZFS data set without children.")
-    require_database(running(host.client, "db"), directory / "database")
+    database = running(host.client, "db")
+    require_database(database, directory / "database")
     for part in ("database", "database/pg_wal", "filestore"):
         path = directory / part
         if path.is_symlink() or path.stat().st_dev != directory.stat().st_dev:
             raise ContainerHostRefused(f"Control {part} is on a different filesystem from the snapshot.")
-    build = require_filestore(host.client, directory / "filestore")
+    web = running(host.client, "odoo")
+    require_filestore((web, running(host.client, "worker"), running(host.client, "reader")), directory / "filestore")
     return storage.capture(
         BackupFacts(
             product=PRODUCT,
             lane="production",
             data_set=DATA_SET,
             generation=new_generation(),
-            build=build,
+            build=image_reference(host.client, web, "ghcr.io/cbusillo/launchplane-next"),
             settings_revision="",
             files=True,
+            database_build=image_reference(host.client, database, "postgres"),
         )
     )
 
@@ -142,6 +153,8 @@ def guarded_capture(storage: Storage) -> Snapshot:
         check=False,
         text=True,
     )
+    if answer.returncode == UPGRADE_BUSY:
+        raise BackupDeferred(answer.stderr.strip())
     if answer.returncode:
         raise ContainerHostRefused(answer.stderr.strip() or "The control snapshot did not complete.")
     return storage.read_backup(answer.stdout.strip())
@@ -194,22 +207,22 @@ def choose_destination(target: Storage, lineage: str, captured: Snapshot, source
     return Destination(candidate)
 
 
-def write_status(path: Path, snapshot: Snapshot | None, *, intact: bool, previous: ControlBackupStatus | None) -> None:
-    status = ControlBackupStatus(
-        guid=snapshot.guid if snapshot else previous.guid if previous else None,
-        captured_at=snapshot.created if snapshot else previous.captured_at if previous else None,
-        checked_at=datetime.now(UTC),
-        intact=intact,
-    )
+def write_status(path: Path, status: ControlBackupStatus) -> None:
     with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as temp:
         temporary = Path(temp.name)
-        temp.write(status.model_dump_json().encode())
+        temp.write(status.model_dump_json(exclude_none=True).encode())
         temp.flush()
         temporary.chmod(0o644)
         temporary.replace(path)
 
 
-def send(source: BackupHost, target: BackupHost, previous: ControlBackupStatus | None) -> Snapshot:
+def snapshot_to_send(storage: Storage, latest: Snapshot | None, previous: ControlBackupStatus) -> Snapshot:
+    if latest and latest.guid != previous.guid and datetime.now(UTC) - latest.created < FRESHNESS:
+        return latest
+    return guarded_capture(storage)
+
+
+def send(source: BackupHost, target: BackupHost, previous: ControlBackupStatus) -> Snapshot:
     source_info: dict[str, object] = source.client.info()
     target_info: dict[str, object] = target.client.info()
     if not source_info.get("ID") or not target_info.get("ID") or source_info["ID"] == target_info["ID"]:
@@ -219,8 +232,7 @@ def send(source: BackupHost, target: BackupHost, previous: ControlBackupStatus |
     if not lineage.isascii() or not lineage.isdecimal():
         raise ContainerHostRefused("The control data set did not report a ZFS GUID.")
     sources = source_backups(origin)
-    latest = next(iter(sources), None)
-    captured = latest if latest and (previous is None or previous.guid != latest.guid) else guarded_capture(origin)
+    captured = snapshot_to_send(origin, next(iter(sources), None), previous)
     destination = choose_destination(target.storage, lineage, captured, [captured, *sources])
     received = replicate(source, target, captured, destination.name, base=destination.base)
     sys.stdout.write(f"Received control snapshot {received.snapshot.name} intact ({received.bytes_sent} bytes).\n")
@@ -235,12 +247,13 @@ def is_control_replica(target: Storage, copy: Snapshot) -> bool:
     )
 
 
-def restore(target: Storage, name: str, destination: str) -> None:
+def restore(target: Storage, name: str, destination: str) -> BackupFacts:
     copy = target.read_backup(name)
     origin = target.inventory().get(name.partition("@")[0])
     if not is_control_replica(target, copy) or origin is None or origin.mounted != "no":
         raise ContainerHostRefused("The control replica is incomplete or is not an unmounted control backup.")
     target.restore(copy, "testing", destination, copy.facts.generation)
+    return copy.facts
 
 
 def main() -> None:
@@ -264,40 +277,47 @@ def receiver() -> ContainerHost:
 
 
 def send_and_report(source: BackupHost) -> None:
-    previous = read_control_backup_status(STATUS)
+    previous = read_control_backup_status(STATUS) or ControlBackupStatus(intact=False)
+    last_verified = previous.model_copy(update={"verified_at": previous.last_verified_at, "intact": False})
     intact = False
     try:
         connection = receiver()
         with closing(connection.client):
             target = BackupHost(connection.client, connection.address, connection.lane_storage())
             snapshot = send(source, target, previous)
-            write_status(STATUS, snapshot, intact=True, previous=None)
+            write_status(
+                STATUS,
+                ControlBackupStatus(guid=snapshot.guid, captured_at=snapshot.created, verified_at=datetime.now(UTC), intact=True),
+            )
             intact = True
             now = datetime.now(UTC)
             source.storage.prune_snapshots(source_backups(source.storage), now)
             target.storage.prune_snapshots(
                 [copy for copy in target.storage.backups(PRODUCT) if is_control_replica(target.storage, copy)], now
             )
+    except BackupDeferred as error:
+        write_status(STATUS, last_verified.model_copy(update={"deferred": True}))
+        sys.stdout.write(f"Backup deferred for control upgrade. {error}\n")
     except ContainerHostError, DockerException, OSError, KeyError, ValueError:
         if not intact:
-            write_status(STATUS, None, intact=False, previous=previous)
+            write_status(STATUS, last_verified.model_copy(update={"deferred": False}))
         raise
 
 
-def restore_from_config(name: str, destination: str) -> None:
+def restore_from_config(name: str, destination: str) -> BackupFacts:
     if os.getenv("LP_CONTROL_BACKUP_RECEIVER"):
         target = receiver()
         with closing(target.client):
-            restore(target.lane_storage(), name, destination)
-        return
+            return restore(target.lane_storage(), name, destination)
     with closing(DockerClient(base_url=SOCKET, timeout=15)) as client:
-        restore(Storage.on(client, SOCKET, os.environ["LP_CONTROL_BACKUP_TARGET"]), name, destination)
+        return restore(Storage.on(client, SOCKET, os.environ["LP_CONTROL_BACKUP_TARGET"]), name, destination)
 
 
 def run() -> None:
     match sys.argv[1:]:
         case ["restore", name, destination]:
-            restore_from_config(name, destination)
+            facts = restore_from_config(name, destination)
+            sys.stdout.write(f"{facts.database_build or '-'} {facts.build}\n")
         case [] | ["capture"]:
             with closing(DockerClient(base_url=SOCKET, timeout=15)) as client:
                 source = source_host(client)

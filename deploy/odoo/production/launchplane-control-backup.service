@@ -2,8 +2,6 @@
 Description=Send a Launchplane control-data backup off host
 After=docker.service network-online.target
 Requires=docker.service
-ConditionPathExists=!/opt/launchplane-odoo/deploy/odoo/offline-backups/pending
-ConditionPathExists=!/opt/launchplane-odoo/deploy/odoo/offline-backups/activating
 
 [Service]
 Type=oneshot

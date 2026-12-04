@@ -12,12 +12,13 @@ import pytest
 from launchplane.control_backup import STATUS
 from launchplane.instance import new_generation
 from launchplane.storage import DATA
-from tests.bed import CONTROL_SHELL, SCRATCH_SHELL, odoo_compose, odoo_shell, on_control, on_scratch
+from tests.bed import odoo_compose, odoo_directory, odoo_shell, on_control, on_scratch, wait_for
 
 pytestmark = pytest.mark.skipif(os.getenv("LP_CONTROL_BACKUP_BED") != "1", reason="needs an assigned production-shaped backup bed")
 HOST_PYTHON = "/opt/launchplane-odoo/.venv/bin/python"
-HOST_MODULE = f"PYTHONPATH=/opt/launchplane-odoo/src {HOST_PYTHON} -m launchplane.control_backup"
 UNIT = "launchplane-control-backup.service"
+TIMER = "launchplane-control-backup.timer"
+RESTORE_CHECKOUT = "/opt/launchplane-control-restore"
 WORDS = "  Keep café as written.\nUse the exact words.  "
 ATTACHMENT = b"Control backup attachment\x00\xff"
 
@@ -77,14 +78,19 @@ print(json.dumps({{"decision": decision.id, "attachment": attachment.id}}))
     return fixture
 
 
-def nightly_run() -> tuple[str, int]:
-    journal = on_control(f"systemctl start {UNIT} && journalctl -u {UNIT} -n 35 -o cat --no-pager")
+def backup_status() -> dict[str, Any]:
+    status_file = shlex.quote(str(Path(odoo_directory()) / STATUS))
+    status: dict[str, Any] = json.loads(on_control(f"cat {status_file} 2>/dev/null || printf '{{}}'"))
+    return status
+
+
+def received() -> tuple[str, int]:
+    journal = on_control(f"journalctl -u {UNIT} -n 35 -o cat --no-pager")
     matches = re.findall(r"Received control snapshot (\S+) intact \((\d+) bytes\)\.", journal)
     assert matches, journal
     name, bytes_sent = matches[-1]
-    status_file = shlex.quote(str(Path("/opt/launchplane-odoo/deploy/odoo") / STATUS))
-    status = json.loads(on_control(f"cat {status_file}"))
-    assert status["intact"] and status["captured_at"]
+    status = backup_status()
+    assert status["intact"] and status["captured_at"] and status["verified_at"]
     assert on_scratch(shlex.join(["zfs", "get", "-Hp", "-o", "value", "guid", name])).strip() == status["guid"]
     return name, int(bytes_sent)
 
@@ -95,60 +101,61 @@ def running_parts() -> str:
     )
 
 
-def stage_odoo_image(image: str) -> None:
-    inspect = shlex.join(["docker", "image", "inspect", "-f", "{{.Id}}", image])
-    if on_scratch(f"{inspect} 2>/dev/null || true").strip() == image:
-        return
-    with subprocess.Popen([*CONTROL_SHELL, shlex.join(["docker", "image", "save", image])], stdout=subprocess.PIPE) as source:  # noqa: S603
-        assert source.stdout is not None
-        subprocess.run([*SCRATCH_SHELL, "docker image load"], stdin=source.stdout, capture_output=True, check=True)  # noqa: S603
-        assert source.wait() == 0
-    assert on_scratch(inspect).strip() == image
-
-
-def install_matching_images() -> tuple[str, str]:
-    database = on_control(f"{odoo_compose()} ps -q db").strip()
-    web = on_control(f"{odoo_compose()} ps -q odoo").strip()
-    inspect = ["docker", "inspect", "-f", "{{.Image}}"]
-    db_image = on_control(shlex.join([*inspect, database])).strip()
-    odoo_image = on_control(shlex.join([*inspect, web])).strip()
-    digest = on_control(shlex.join(["docker", "image", "inspect", "-f", "{{index .RepoDigests 0}}", db_image])).strip()
-    assert re.fullmatch(r"\S+@sha256:[a-f0-9]{64}", digest)
-    on_scratch(shlex.join(["docker", "pull", digest]))
-    assert on_scratch(shlex.join(["docker", "image", "inspect", "-f", "{{.Id}}", digest])).strip() == db_image
-    stage_odoo_image(odoo_image)
-    return digest, odoo_image
+def first_backup_finished() -> bool:
+    state = on_control(f"systemctl show --property=ActiveState --value {UNIT}").strip()
+    return state == "inactive" and bool(backup_status().get("intact"))
 
 
 def restore(name: str, destination: str) -> str:
-    return on_control(
-        "cd /opt/launchplane-odoo/deploy/odoo && set -a && . /etc/launchplane-control-backup/receiver.env && "
-        f"LP_CONTROL_BACKUP_SOURCE=unavailable {HOST_MODULE} restore {shlex.quote(name)} {shlex.quote(destination)}"
+    root = name.partition("@")[0].rsplit("/", 1)[0]
+    return on_scratch(
+        f"cd {RESTORE_CHECKOUT} && "
+        f"LP_CONTROL_BACKUP_TARGET={shlex.quote(root)} env -u LP_CONTROL_BACKUP_RECEIVER "
+        f"uv run --no-sync python -m launchplane.control_backup restore {shlex.quote(name)} {shlex.quote(destination)}"
     )
 
 
 def test_nightly_control_backup_receives_incrementally_and_restores_the_decision_and_attachment() -> None:
-    digest, image = install_matching_images()
-    fixture = record()
     before = running_parts()
     assert len(before.splitlines()) == 4
-    first, full_bytes = nightly_run()
-    record()
-    second, delta_bytes = nightly_run()
+    assert "No off-host copy yet" in odoo_shell("""
+from odoo.addons.launchplane.home import control_backup_age
+print(control_backup_age())
+""")
+    on_control(f"systemctl enable --now {TIMER}")
+    try:
+        wait_for(first_backup_finished, 120)
+        first, full_bytes = received()
+    finally:
+        on_control(f"systemctl disable --now {TIMER}")
+
+    before_defer = backup_status()
+    on_control(f"cd {shlex.quote(odoo_directory())} && flock -x offline-backups/upgrade.lock systemctl start {UNIT}")
+    deferred = backup_status()
+    assert deferred["deferred"] and not deferred["intact"]
+    assert (deferred["guid"], deferred["verified_at"]) == (before_defer["guid"], before_defer["verified_at"])
+    fixture = record()
+    on_control(f"systemctl start {UNIT}")
+    second, delta_bytes = received()
     assert first != second and first.split("@")[0] == second.split("@")[0]
     assert 0 < delta_bytes < full_bytes
     assert running_parts() == before
-    assert "Received intact" in odoo_shell("""
+    home = odoo_shell("""
 admin = env["ir.config_parameter"].get_int("launchplane.production_admin")
 products = env["launchplane.product"].with_user(admin)
 control = products.search([("name", "=", "launchplane")]).id
 print(next(row["backup"] for row in products.home_dashboard()["rows"] if row["id"] == control))
 """)
+    assert re.search(r"Data from .* · Verified ", home)
 
     proof = f"control-restore-{uuid4().hex[:12]}"
     remote = second.partition("@")[0].rsplit("/", 1)[0]
-    restore(second, proof)
+    digest, image = restore(second, proof).split()
     try:
+        assert re.fullmatch(r"\S+@sha256:[a-f0-9]{64}", digest)
+        assert re.fullmatch(r"ghcr\.io/cbusillo/launchplane-next@sha256:[a-f0-9]{64}", image)
+        for reference in (digest, image):
+            on_scratch(shlex.join(["docker", "pull", reference]))
         args = (str(DATA / proof), digest, image, proof, READ_BACK.format(**fixture))
         output = on_scratch(shlex.join(["bash", "-s", "--", *args]), given=PRIVATE_RESTORE)
         restored = json.loads(output.splitlines()[-1])

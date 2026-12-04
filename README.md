@@ -61,9 +61,62 @@ LP_CONTROL_BACKUP_TARGET=backup/launchplane-control
 LP_CONTROL_BACKUP_CERTIFICATES=/etc/launchplane-control-backup/tls
 ```
 
-The certificate directory holds `ca.pem`, `executor.pem` and `executor-key.pem` for this receiver. Install the host runtime with `uv sync --project /opt/launchplane-odoo --locked --no-dev --no-install-project`. Install and enable the `launchplane-control-backup.timer` with its matching service from `production/`. To run by hand, start `launchplane-control-backup.service`. Read its result with `journalctl -u launchplane-control-backup.service`. Home shows when the last copy was received intact and how old its data is.
+The certificate directory holds `ca.pem`, `executor.pem` and `executor-key.pem` for this receiver. Install the host runtime with `uv sync --project /opt/launchplane-odoo --locked --no-dev`. Use a published Launchplane production image pulled by digest so the backup records a build the receiver can pull. Install the timer and its matching service from `production/`. Run `systemctl daemon-reload` and `systemctl enable --now launchplane-control-backup.timer`. The timer starts the first copy immediately and runs nightly afterward. Keep the site closed to decisions until Home shows the first verification.
 
-To make a private restore, run `python -m launchplane.control_backup restore RECEIVED-SNAPSHOT PRIVATE-DATA-SET` with the host runtime from the receiver or a host configured to reach it. On the receiver itself, set only `LP_CONTROL_BACKUP_TARGET`. The command checks the received snapshot and clones it into the supplied data set. Use the matching PostgreSQL image digest and Odoo build to open the clone with a private socket and no network. Restoring older data over a site that has taken writes requires the Director's decision.
+To run by hand, start `launchplane-control-backup.service`. Read its result with `journalctl -u launchplane-control-backup.service`. Home gives the data age and when the receiver verified the copy. It shows **Backup overdue** after 26 hours, allowing two hours for the nightly run, and reports when an upgrade deferred the run.
+
+#### Restore on the receiver
+
+On the receiver, use a checkout of Launchplane that includes the control backup command. With Docker, OpenZFS and [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, run the following from that checkout. Use the receiver's delegated root and a new destination name.
+
+```sh
+export LP_CONTROL_BACKUP_TARGET=backup/launchplane-control
+sh deploy/build-storage-helper
+uv sync --locked --no-dev
+zfs list -r -t snapshot -s creation -o name "$LP_CONTROL_BACKUP_TARGET"
+
+snapshot='backup/launchplane-control/control-…@…'
+images=$(env -u LP_CONTROL_BACKUP_RECEIVER uv run --no-sync python -m launchplane.control_backup restore "$snapshot" restored-control) || exit
+read -r postgres_image launchplane_image <<EOF
+$images
+EOF
+docker pull -- "$postgres_image"
+docker pull -- "$launchplane_image"
+```
+
+Restore checks the received snapshot, clones it under `/srv/launchplane/data/restored-control`, and reports the PostgreSQL and Launchplane image references recorded at capture. A copy taken before image digests were recorded or from a locally built image needs the matching images supplied separately. Open the clone with a socket shared only by the restore containers. The socket allows local sign-in so the private restore needs no original passwords.
+
+```sh
+clone=/srv/launchplane/data/restored-control
+hba=$(mktemp)
+printf 'local all all trust\n' > "$hba"
+chmod 0644 "$hba"
+docker volume create lp-restore-socket
+docker run --rm -d --name lp-restore-db --network none \
+  -v "$clone/database:/var/lib/postgresql/data" -v "$hba:/tmp/restore-hba.conf:ro" \
+  -v lp-restore-socket:/var/run/postgresql "$postgres_image" \
+  -c listen_addresses= -c hba_file=/tmp/restore-hba.conf
+```
+
+Once `docker exec lp-restore-db pg_isready -U postgres` reports that PostgreSQL accepts connections, open the private Odoo shell.
+
+```sh
+docker run --rm -it --network none --entrypoint odoo \
+  -v lp-restore-socket:/var/run/postgresql -v "$clone/filestore:/volumes/data/filestore:ro" \
+  "$launchplane_image" shell --db_host=/var/run/postgresql --db_user=odoo --data-dir=/volumes/data \
+  --no-http --max-cron-threads=0 -d launchplane_odoo
+docker stop lp-restore-db
+docker volume rm lp-restore-socket
+rm -- "$hba"
+```
+
+Restoring older data over a site that has taken writes requires the Director's decision.
+
+#### Known limits
+
+- An enrolled control host uses its own Compose file list, which misses the control-data mounts. Production uses the regular Compose installation and Step 43 keeps it there. The backup refuses capture if the running roles use different mounts or are missing.
+- An abandoned partial full receive under `control-*` stays on the receiver until an operator removes it.
+- A receive can verify before a later scrub discovers a disk fault. The verification time records the transfer check. Restore refuses damage that ZFS has reported.
 
 ## Odoo on bed 1
 
