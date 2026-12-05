@@ -47,7 +47,8 @@ from launchplane.record import (
 )
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
-from launchplane.steps import Command, Outcome, PutBack, Sent, Stop
+from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
+from launchplane.telling import named
 from launchplane.updating import NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -623,6 +624,23 @@ class RequestStore:
         with self.transaction() as env:
             rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "=", "working")])
             return {(str(row.product), str(row.lane)): Work(row.work) for row in rows}
+
+    def first_start_recorded(self, step: Initialize) -> bool:
+        with self.transaction() as env:
+            requests = records(env, MoveRequest)
+            lane = requests.search([*self.on_host(), ("product", "=", step.target.product), ("lane", "=", step.target.lane)])
+            if records(env, EventRecord).search_count(
+                [("attempt_id.request_id", "in", lane.ids), ("did", "=", named(step)), ("error", "=", False)], limit=1
+            ):
+                return True
+            origin = lane.filtered(lambda row: row.generation == step.found.first_start_generation)
+            for row in lane:
+                data_set = cast(dict[str, JsonValue], row["answer"] or {}).get("data_set")
+                if data_set == step.found.data_set:
+                    return True
+                if not data_set and row.release_verdict == Verdict.COMMITTED and (not origin or row.ids[0] >= origin.ids[0]):
+                    return True
+            return False
 
     def recent_cancels(self) -> list[Request]:
         since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=MINUTES_AN_ENDED_REQUEST_IS_SHOWN)
