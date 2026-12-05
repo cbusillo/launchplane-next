@@ -253,7 +253,7 @@ class TestHome(TransactionCase):
                 home.sweep_public_checks(registry, stop)
                 sample.assert_called_once()
 
-    def test_alert_retries_until_accepted_and_stuck_never_sends(self) -> None:
+    def _send_alert_samples(self, samples: list[tuple[Outcome, int]], post: MagicMock) -> None:
         product = self._product("External site")
         product.public_address = "https://example.com"
         number = product.ids[0]
@@ -261,28 +261,37 @@ class TestHome(TransactionCase):
         registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
         at = datetime.now(UTC).replace(microsecond=0)
         stop = Event()
-        with (
-            patch.dict(os.environ, {"DISCORD_LAUNCHPLANE_WEBHOOK": "test-sender"}),
-            patch.object(self.env.cr, "commit"),
-            patch.object(home, "post_notice", side_effect=[False, True, True]) as post,
-        ):
-            samples = [
-                Outcome.DOWN,
-                Outcome.STUCK,
-                Outcome.DOWN,
-                Outcome.DOWN,
-                Outcome.STUCK,
-                Outcome.DOWN,
-                Outcome.DOWN,
-                Outcome.HEALTHY,
-                Outcome.HEALTHY,
-            ]
-            for index, (outcome, calls) in enumerate(zip(samples, [0, 0, 0, 1, 1, 2, 2, 3, 3], strict=True)):
-                result = {number: Result(outcome, at=at + timedelta(seconds=30 * index))}
-                home.save_public_checks(self.env, home.public_targets(self.env), result)
-                home.send_public_notices(registry, result, stop)
-                self.assertEqual(post.call_count, calls)
-            self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.DOWN, Outcome.HEALTHY])
+        with TemporaryDirectory() as root, patch.object(self.env.cr, "commit"):
+            webhook = Path(root) / "discord-webhook"
+            webhook.write_text("test-sender\n")
+            with patch.object(home, "ALERT_WEBHOOK_FILE", webhook):
+                for index, (outcome, calls) in enumerate(samples):
+                    result = {number: Result(outcome, at=at + timedelta(seconds=30 * index))}
+                    home.save_public_checks(self.env, home.public_targets(self.env), result)
+                    home.send_public_notices(registry, result, stop)
+                    self.assertEqual(post.call_count, calls)
+
+    def test_alert_retries_until_accepted_and_stuck_never_sends(self) -> None:
+        samples = [
+            (Outcome.DOWN, 0),
+            (Outcome.STUCK, 0),
+            (Outcome.DOWN, 0),
+            (Outcome.DOWN, 1),
+            (Outcome.STUCK, 1),
+            (Outcome.DOWN, 2),
+            (Outcome.DOWN, 2),
+            (Outcome.HEALTHY, 3),
+            (Outcome.HEALTHY, 3),
+        ]
+        with patch.object(home, "post_notice", side_effect=[False, True, True]) as post:
+            self._send_alert_samples(samples, post)
+        self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.DOWN, Outcome.HEALTHY])
+
+    def test_recovery_discards_an_undelivered_down_without_sending_recovered(self) -> None:
+        samples = [(Outcome.DOWN, 0), (Outcome.DOWN, 1), (Outcome.HEALTHY, 1), (Outcome.HEALTHY, 1)]
+        with patch.object(home, "post_notice", return_value=False) as post:
+            self._send_alert_samples(samples, post)
+        post.assert_called_once_with("test-sender", "External site", Outcome.DOWN)
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")

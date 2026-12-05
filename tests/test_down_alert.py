@@ -1,6 +1,11 @@
-from http.client import HTTPException
+import json
+import shutil
+import subprocess
+from http.client import HTTPException, HTTPResponse
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
+
+import pytest
 
 from launchplane.down_alert import RELEASE_GRACE, Door, Outcome, Watch, post_notice, read_door, watch_once
 
@@ -26,18 +31,41 @@ def test_release_that_needs_a_person_pages_on_the_first_check() -> None:
     assert watch.confirmed is Outcome.DOWN
 
 
-def test_release_status_only_changes_the_result_of_a_503() -> None:
+def test_release_grace_requires_a_closed_door_and_a_known_release() -> None:
     with patch("launchplane.down_alert.HTTPSConnection") as connection:
-        response = connection.return_value.getresponse.return_value
-        response.status = 503
-        response.read.return_value = b"Release in progress."
+        status = Mock(spec=HTTPResponse, status=503)
+        status.read.return_value = b"Release in progress."
+        root = Mock(spec=HTTPResponse, status=503)
+        connection.return_value.getresponse.side_effect = [status, root] * 2
         assert read_door(ADDRESS) is Door.RELEASE
-        response.read.return_value = b"<!doctype html><h1>Release needs a person</h1>"
-        assert read_door(ADDRESS) is Door.NEEDS_PERSON
-        response.status = 502
+        root.status = 502
         assert read_door(ADDRESS) is Door.FAILED
-        response.status = 303
-        response.getheader.return_value = "/authentik/login?redirect=/odoo"
+
+
+def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) -> None:
+    with (
+        patch("launchplane.down_alert.HTTPSConnection") as connection,
+        patch("launchplane.down_alert.post_notice", return_value=True) as post,
+    ):
+        root = Mock(spec=HTTPResponse, status=303)
+        root.getheader.return_value = "/authentik/login?redirect=/odoo"
+        status = Mock(spec=HTTPResponse, status=200)
+        connection.return_value.getresponse.side_effect = [status, root, status, root]
+        state = tmp_path / "state.json"
+        assert watch_once(ADDRESS, state, WEBHOOK)
+        post.assert_not_called()
+        status.status = 503
+        status.read.return_value = b"<!doctype html><h1>Release needs a person</h1>"
+        assert watch_once(ADDRESS, state, WEBHOOK)
+        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN)
+        assert connection.return_value.request.call_args_list.count(call("GET", "/launchplane/release-status")) == 2
+
+
+def test_release_status_timeout_does_not_make_sign_in_down() -> None:
+    with patch("launchplane.down_alert.HTTPSConnection") as connection:
+        root = Mock(spec=HTTPResponse, status=303)
+        root.getheader.return_value = "/authentik/login?redirect=/odoo"
+        connection.return_value.getresponse.side_effect = [TimeoutError, root]
         assert read_door(ADDRESS) is Door.ANSWERING
 
 
@@ -58,18 +86,18 @@ def test_watcher_retries_a_refused_down_after_restart_and_recovers_once(tmp_path
         assert [call.args[-1] for call in post.call_args_list] == [Outcome.DOWN, Outcome.DOWN, Outcome.HEALTHY]
 
 
-def test_a_confirmed_down_survives_a_recovery_before_discord_accepts_it(tmp_path: Path) -> None:
+def test_recovery_discards_an_undelivered_down_without_sending_recovered(tmp_path: Path) -> None:
     state = tmp_path / "state.json"
     with (
         patch("launchplane.down_alert.read_door", return_value=Door.FAILED) as door,
-        patch("launchplane.down_alert.post_notice", side_effect=[False, True, True]) as post,
+        patch("launchplane.down_alert.post_notice", return_value=False) as post,
     ):
         assert watch_once(ADDRESS, state, WEBHOOK)
         assert not watch_once(ADDRESS, state, WEBHOOK)
         door.return_value = Door.ANSWERING
         assert watch_once(ADDRESS, state, WEBHOOK)
         assert watch_once(ADDRESS, state, WEBHOOK)
-        assert [call.args[-1] for call in post.call_args_list] == [Outcome.DOWN, Outcome.DOWN, Outcome.HEALTHY]
+        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN)
 
 
 def test_sender_returns_failure_for_rate_limits_and_errors_that_contain_the_secret() -> None:
@@ -78,3 +106,29 @@ def test_sender_returns_failure_for_rate_limits_and_errors_that_contain_the_secr
         assert not post_notice(WEBHOOK, "Site", Outcome.DOWN)
         connection.return_value.getresponse.side_effect = HTTPException(WEBHOOK)
         assert not post_notice(WEBHOOK, "Site", Outcome.DOWN)
+
+
+def test_compose_mounts_the_webhook_only_in_the_worker_without_rendering_its_url(tmp_path: Path) -> None:
+    docker = shutil.which("docker")
+    if docker is None:
+        pytest.skip("requires Docker Compose to render the worker deployment")
+    compose = Path(__file__).resolve().parents[1] / "deploy/odoo/compose.yaml"
+    secrets = tmp_path / "private/alerts"
+    secrets.mkdir(parents=True)
+    (secrets / "discord-webhook").write_text(WEBHOOK)
+    (secrets.parent / "alerts.env").write_text(f"DISCORD_LAUNCHPLANE_WEBHOOK={WEBHOOK}\n")
+    rendered = subprocess.run(  # noqa: S603
+        [docker, "compose", "-f", str(compose), "--project-directory", str(tmp_path), "config", "--format", "json"],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout
+    assert WEBHOOK not in rendered
+    services = json.loads(rendered)["services"]
+    mounts = [
+        (name, volume["read_only"])
+        for name, service in services.items()
+        for volume in service.get("volumes", [])
+        if volume.get("source") == str(secrets)
+    ]
+    assert mounts == [("worker", True)]

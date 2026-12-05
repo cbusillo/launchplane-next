@@ -23,10 +23,8 @@ class Outcome(StrEnum):
     STUCK = "Stuck"
 
 
-def confirm_outcome(
-    confirmed: Outcome, notified: Outcome, sample: Outcome, failed_before: bool, *, immediate: bool = False
-) -> Outcome:
-    if confirmed != notified or sample is Outcome.STUCK:
+def confirm_outcome(confirmed: Outcome, sample: Outcome, failed_before: bool, *, immediate: bool = False) -> Outcome:
+    if sample is Outcome.STUCK:
         return confirmed
     if sample is Outcome.DOWN and not (failed_before or immediate):
         return confirmed
@@ -57,19 +55,8 @@ class Door(StrEnum):
     NEEDS_PERSON = "needs-person"
 
 
-def read_door(address: str) -> Door:
-    url = urlsplit(address)
-    connection = HTTPSConnection(url.netloc, timeout=TIMEOUT)
+def read_release_status(connection: HTTPSConnection) -> Door | None:
     try:
-        connection.request("GET", "/", headers={"Accept": "text/html"})
-        response = connection.getresponse()
-        if response.status == 303:
-            redirect = urlsplit(urljoin(address, response.getheader("Location", "")))
-            if (redirect.scheme, redirect.netloc, redirect.path) == ("https", url.netloc, "/authentik/login"):
-                return Door.ANSWERING
-        if response.status != 503:
-            return Door.FAILED
-        connection.close()
         connection.request("GET", "/launchplane/release-status")
         status = connection.getresponse()
         if status.status == 503:
@@ -78,6 +65,28 @@ def read_door(address: str) -> Door:
                 return Door.RELEASE
             if RELEASE_NEEDS_PERSON in page:
                 return Door.NEEDS_PERSON
+        return None
+    except REQUEST_ERRORS:
+        return None
+    finally:
+        connection.close()
+
+
+def read_door(address: str) -> Door:
+    url = urlsplit(address)
+    connection = HTTPSConnection(url.netloc, timeout=TIMEOUT)
+    release = read_release_status(connection)
+    if release is Door.NEEDS_PERSON:
+        return release
+    try:
+        connection.request("GET", "/", headers={"Accept": "text/html"})
+        response = connection.getresponse()
+        if response.status == 303:
+            redirect = urlsplit(urljoin(address, response.getheader("Location", "")))
+            if (redirect.scheme, redirect.netloc, redirect.path) == ("https", url.netloc, "/authentik/login"):
+                return Door.ANSWERING
+        if response.status == 503 and release is Door.RELEASE:
+            return release
         return Door.FAILED
     except REQUEST_ERRORS:
         return Door.FAILED
@@ -99,7 +108,7 @@ class Watch:
         quiet = release_since is not None and now - release_since < RELEASE_GRACE
         sample = Outcome.STUCK if quiet else Outcome.HEALTHY if door is Door.ANSWERING else Outcome.DOWN
         immediate = door in (Door.RELEASE, Door.NEEDS_PERSON)
-        confirmed = confirm_outcome(self.confirmed, self.notified, sample, self.failed, immediate=immediate)
+        confirmed = confirm_outcome(self.confirmed, sample, self.failed, immediate=immediate)
         return replace(self, confirmed=confirmed, failed=sample is Outcome.DOWN, release_since=release_since), sample
 
 
@@ -119,7 +128,7 @@ def watch_once(address: str, state_path: Path, webhook: str) -> bool:
             saved = Watch()
         watch, sample = saved.observe(read_door(address), time())
         save_watch(state_path, watch)
-        if watch.confirmed != watch.notified and sample is not Outcome.STUCK:
+        if watch.confirmed == sample and watch.confirmed != watch.notified:
             if not post_notice(webhook, "Launchplane public address", watch.confirmed):
                 return False
             save_watch(state_path, replace(watch, notified=watch.confirmed))

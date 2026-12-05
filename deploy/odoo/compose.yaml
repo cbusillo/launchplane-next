@@ -73,10 +73,9 @@ services:
       - *socket
       - ./executor-tls:/run/launchplane/executor-tls:ro
       - *host_backups
+      - ./private/alerts:/run/secrets/launchplane-alerts:ro
     env_file:
       - path: ./private/registry.env
-        required: false
-      - path: ./private/alerts.env
         required: false
     command: ["odoo", "lane_worker", "-c", "/etc/odoo.conf"]
   reader:

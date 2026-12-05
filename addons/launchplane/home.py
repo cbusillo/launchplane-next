@@ -5,7 +5,7 @@ from ast import literal_eval
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from os import environ
+from pathlib import Path
 from threading import Event
 from time import monotonic
 from typing import Any, cast
@@ -40,6 +40,7 @@ from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
+ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
 
 
@@ -84,11 +85,10 @@ def same_target(row: PublicCheck | None, target: Target) -> bool:
 
 def alert_values(row: PublicCheck | None, sample: Outcome, gap: bool) -> dict[str, str | bool]:
     confirmed = Outcome(row.confirmed_outcome or Outcome.HEALTHY) if row else Outcome.HEALTHY
-    notified = row.notified_outcome if row else False
     failed_before = bool(row and row.outcome == Outcome.DOWN and not gap)
     return {
-        "confirmed_outcome": confirm_outcome(confirmed, Outcome(notified or Outcome.HEALTHY), sample, failed_before).value,
-        "notified_outcome": notified,
+        "confirmed_outcome": confirm_outcome(confirmed, sample, failed_before).value,
+        "notified_outcome": row.notified_outcome if row else False,
     }
 
 
@@ -129,8 +129,18 @@ def save_public_checks(env: api.Environment, targets: dict[int, Target], results
         model.create(new)
 
 
+def read_alert_webhook() -> str:
+    try:
+        return ALERT_WEBHOOK_FILE.read_text().strip()
+    except FileNotFoundError:
+        return ""
+    except OSError, UnicodeError:
+        _logger.warning("Could not read the public check webhook file.")
+        return ""
+
+
 def send_public_notices(registry: Registry, results: dict[int, Result], stopped: Event) -> None:
-    if not (webhook := environ.get("DISCORD_LAUNCHPLANE_WEBHOOK", "").strip()):
+    if not (webhook := read_alert_webhook()):
         return
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
@@ -145,6 +155,8 @@ def send_public_notices(registry: Registry, results: dict[int, Result], stopped:
                 continue
             name = row["product_id"].name
             outcome = Outcome(row.confirmed_outcome)
+            if outcome != results[number].outcome:
+                continue
             if name == CONTROL_PRODUCT or outcome == (row.notified_outcome or Outcome.HEALTHY):
                 continue
             if post_notice(webhook, name, outcome):
