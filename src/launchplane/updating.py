@@ -1,6 +1,7 @@
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
+from typing import Final
 
 from launchplane import copying, maintenance, plan, steps
 from launchplane.backup import BackupFacts
@@ -10,17 +11,17 @@ from launchplane.judge import Work, is_loaded_as_written, judge
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 
-KEPT = (
+KEPT: Final = (
     "Nothing was switched, and the lane serves from its own data again. What was copied is kept offline, and asking "
     "again makes a new copy."
 )
-NOT_FINISHED = (
+NOT_FINISHED: Final = (
     "An earlier attempt of this request put the lane behind the back soon page and did not finish, so whether its update "
     "ran is not known and its copy is not used."
 )
 # How often one release asks for one old copy to be deleted. One still refused then is left to the next that switches.
-MOST_DELETIONS = 2
-COPIED_FROM = "Kept: the lane's data was copied from it by an earlier release."
+MOST_DELETIONS: Final = 2
+COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 
 

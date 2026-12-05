@@ -4,15 +4,16 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PosixPath, PurePosixPath
+from typing import Final
 from uuid import UUID
 
-PRODUCT = "launchplane"
-LANE = "testing"
-ADDRESS = "control"
-ROOT = PosixPath("/run/launchplane-self")
-HEALTH_PATH = "/launchplane/build"
-DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-ROUTE_FILE = "control.yml"
+PRODUCT: Final = "launchplane"
+LANE: Final = "testing"
+ADDRESS: Final = "control"
+ROOT: Final = PosixPath("/run/launchplane-self")
+HEALTH_PATH: Final = "/launchplane/build"
+DIGEST: Final = re.compile(r"sha256:[0-9a-f]{64}")
+ROUTE_FILE: Final = "control.yml"
 
 
 def is_control(product: str, lane: str) -> bool:

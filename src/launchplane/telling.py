@@ -1,14 +1,14 @@
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Final
 
 from launchplane import steps
 from launchplane.instance import LaneRoute
 from launchplane.steps import Action, Command, Event, Sent, Verb
 
 type Tell = Callable[[str, str | None], None]
-CAPACITY_CHECK = "check deployment capacity for "
+CAPACITY_CHECK: Final = "check deployment capacity for "
 
 
 # What the gate answered a change of the route, or Docker a command. Only `changed` is a change the sender made.
@@ -68,13 +68,13 @@ class Witness:
             self.tell(did, error)
 
 
-NOBODY = Witness()
+NOBODY: Final = Witness()
 
 # Ends the line of a change that puts a lane back. What a cancel put back is told from these lines.
-TO_PUT_BACK = ", to put the lane back"
+TO_PUT_BACK: Final = ", to put the lane back"
 
 
-NAMED: dict[type, Callable[[Any], str]] = {
+NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.StartProxy: lambda _step: "start the proxy",
     steps.AwaitRoute: lambda step: f"wait for the proxy to load the route of {step.web_address}",
     steps.EditRoute: lambda step: f"send {step.web_address} to {step.to}" if step.to else f"remove the route of {step.web_address}",
@@ -112,7 +112,7 @@ NAMED: dict[type, Callable[[Any], str]] = {
 
 # The steps for a part or for logins. Each command and each login has its own line, so the step is told only where no
 # line says why.
-OF_A_PART = (
+OF_A_PART: Final = (
     steps.StartInstance,
     steps.StartBackgroundService,
     steps.Retire,
@@ -123,7 +123,7 @@ OF_A_PART = (
 )
 
 # How the line of a step that only looks or waits begins. Every other line told with no refusal is a change.
-LOOKS = ("wait for ", "check ", "watch ", "read the log ", "mark the release ")
+LOOKS: Final = ("wait for ", "check ", "watch ", "read the log ", "mark the release ")
 
 
 def observed_for_deletion(data_set: str) -> str:

@@ -1,7 +1,7 @@
 import hashlib
 import json
 import shlex
-from typing import Self
+from typing import Final, Self
 
 from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
@@ -12,7 +12,7 @@ from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
 SERVER, USER, FILES_PATH = "/odoo/odoo-bin", "ubuntu", "/volumes/data"
-SCRUB_FILES = """\
+SCRUB_FILES: Final = """\
 import shutil
 import sys
 from pathlib import Path
@@ -30,7 +30,7 @@ for entry in root.iterdir():
 """
 # Odoo reads its settings and its database login from its environment. It looks for its database in the one its login
 # may connect to, answers on the port every instance does, and runs no scheduled job: that is the background service's.
-SETTINGS = {
+SETTINGS: Final = {
     "ODOO_RC": "/dev/null",
     "PGDATABASE_SYSTEM": DATABASE_NAME,
     "ODOO_DATA_DIR": FILES_PATH,
@@ -40,10 +40,10 @@ SETTINGS = {
     "ODOO_MAX_CRON_THREADS": "0",
 }
 # How long an update may take. Its lane shows the back soon page for that long.
-UPDATE_DEADLINE_SECONDS = 600
+UPDATE_DEADLINE_SECONDS: Final = 600
 # Run by Odoo's own shell in the instance, so with the registry Odoo loads for its database: each declared module's
 # state, and the declared attachment read through Odoo from its file.
-CHECK = """\
+CHECK: Final = """\
 import hashlib, json
 want = json.loads({want!r})
 installed = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
@@ -55,7 +55,7 @@ if read != [want["sha256"]]:
                      f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
 """
 
-TESTING_FILES_CHECK = """\
+TESTING_FILES_CHECK: Final = """\
 from pathlib import Path
 
 from odoo.tools import config
@@ -65,7 +65,7 @@ if sessions.is_symlink() or any(path.is_symlink() or not path.is_dir() for path 
     raise SystemExit("The restored files still contain Odoo sessions.")
 """
 
-APPROVED_TEST_JOBS = """\
+APPROVED_TEST_JOBS: Final = """\
 def approved_test_jobs():
     jobs = env["ir.cron"]
     for xml_id in settings["jobs"]:
@@ -76,7 +76,7 @@ def approved_test_jobs():
     return jobs
 """
 
-APPROVED_SIGN_IN = """\
+APPROVED_SIGN_IN: Final = """\
 disabled_sign_in = "https://disabled.invalid/"
 
 def test_sign_in():
@@ -89,7 +89,7 @@ def test_sign_in():
     return provider, {name: value for name, value in declared.items() if name != "xml_id"}
 """
 
-TESTING_CHECK = """\
+TESTING_CHECK: Final = """\
 import re
 
 parameters = env["ir.config_parameter"].sudo()
@@ -139,7 +139,7 @@ for records, name, pattern in anonymization(settings["anonymize"]):
         raise SystemExit("The testing copy still contains data covered by its anonymization rules.")
 """
 
-MODEL_CREDENTIALS = """\
+MODEL_CREDENTIALS: Final = """\
 from odoo.tools import SQL
 
 url_credential = (
@@ -242,7 +242,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
         raise SystemExit(f"A credential-shaped or unclassified value is still stored in {models} on the testing copy.")
 """
 
-ANONYMIZATION = """\
+ANONYMIZATION: Final = """\
 def anonymization(rules):
     for model, fields in rules.items():
         if model not in env:
@@ -255,7 +255,7 @@ def anonymization(rules):
             yield records.search([]), name, replacement
 """
 
-ANONYMIZE = """\
+ANONYMIZE: Final = """\
 for records, name, pattern in anonymization(rules):
     if "{id}" not in pattern:
         records.write({name: pattern or False})
@@ -265,7 +265,7 @@ for records, name, pattern in anonymization(rules):
 env.cr.commit()
 """
 
-SCRUB_CREDENTIALS = """\
+SCRUB_CREDENTIALS: Final = """\
 import re
 import secrets
 from uuid import uuid4
@@ -312,7 +312,7 @@ env["res.users.apikeys"].sudo().search([])._remove()
 env.cr.commit()
 """
 
-APPLY_TEST_SETTINGS = """\
+APPLY_TEST_SETTINGS: Final = """\
 parameters = env["ir.config_parameter"].sudo()
 for key in settings["remove"]:
     parameters.set_str(key, values.get(key) or False)

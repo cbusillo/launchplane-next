@@ -41,7 +41,8 @@ class TestContacts(TransactionCase):
         # noinspection PyUnresolvedReferences
         wizard.action_merge()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
-    def _add_id(self, contact: models.BaseModel, system: str, identifier: str) -> models.BaseModel:
+    @staticmethod
+    def _add_id(contact: models.BaseModel, system: str, identifier: str) -> models.BaseModel:
         return contact.env["external.id"].create(
             {
                 "res_model": "res.partner",

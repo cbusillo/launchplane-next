@@ -84,9 +84,10 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             original = production.lane(name, "production").active
             host.read_secrets()
             source.read_secrets()
-        if original is None or not original.build or original.other_image:
+        original_build = original.build if original is not None else None
+        if original is None or not isinstance(original_build, str) or not original_build or original.other_image:
             raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
-        if original.build == build:
+        if original_build == build:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
         if inviting:
             proof = lanes.invitation_backup(name, build, datetime.now(UTC), defer=True, testing=serving)
@@ -96,7 +97,7 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
                 raise ReviewNotReady(
                     "Testing needs a fresh verified backup restore before accepting this release.", "Testing operator"
                 )
-        return ReleaseReading(store, proof, str(active.generation), original.build, str(original.generation), hosts)
+        return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts)
 
 
 class ReviewNotReady(Refused):
@@ -591,12 +592,12 @@ def project_review_answer(env: api.Environment, number: int, answer: dict[str, J
     return projected
 
 
-def review_status(env: api.Environment, number: int, *, request: bool = False) -> Reply:
+def review_status(env: api.Environment, number: int, *, from_request: bool = False) -> Reply:
     try:
-        review = request_review(env, number) if request else review_for(env, number)
-        if request and review.decision:
+        review = request_review(env, number) if from_request else review_for(env, number)
+        if from_request and review.decision:
             return Reply(status=200, body=decision_state(review))
-        if request and not review["notice_id"]:
+        if from_request and not review["notice_id"]:
             return Reply(
                 status=409,
                 body={"error": "The Client has no readable notification destination.", "next_actor": "Control administrator"},
@@ -604,7 +605,7 @@ def review_status(env: api.Environment, number: int, *, request: bool = False) -
         if wait := review_wait(review):
             return Reply(status=409, body=wait)
         reading = observe(review.env, review["product_id"], str(review.build))
-        if request and review.decision:
+        if from_request and review.decision:
             return Reply(status=200, body=decision_state(review))
         match_review(review, reading)
         return Reply(status=200, body={"next_actor": str(review["client_id"].name)})

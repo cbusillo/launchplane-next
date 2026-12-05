@@ -1,13 +1,14 @@
-from typing import Any, cast
+from typing import Any
 
-from odoo import api, fields, models
+from odoo import fields, models
 from odoo.addons.helpdesk_mgmt_team_portal_scope.controllers.portal import Filing, Tickets
-from odoo.http import request
 from werkzeug.exceptions import BadRequest, NotFound
+
+from .controllers import current
 
 
 def reported_request(identifier: str) -> models.BaseModel:
-    env = cast(api.Environment, request.env)
+    env = current.env
     # noinspection PyProtectedMember
     request_id = Filing._parse_submitted_id(identifier)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
     row = env["launchplane.request"].search([("id", "=", request_id)], limit=1)

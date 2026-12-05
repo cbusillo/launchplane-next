@@ -5,7 +5,7 @@ from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache, partial
 from time import monotonic
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 from launchplane import copying, maintenance, plan, steps, updating
 from launchplane.container_host import PartStopped
@@ -64,10 +64,10 @@ from launchplane.steps import (
 from launchplane.telling import CAPACITY_CHECK, NOBODY, OF_A_PART, TO_PUT_BACK, Said, Witness, named, observed_for_deletion, told
 from launchplane.test_settings import TestEndpoint
 
-MOST_STEPS = 50
-LOG_TAIL_LINES = 20
-INVENTORY_SECONDS = 15
-INVENTORY_RESULT_SECONDS = 1
+MOST_STEPS: Final = 50
+LOG_TAIL_LINES: Final = 20
+INVENTORY_SECONDS: Final = 15
+INVENTORY_RESULT_SECONDS: Final = 1
 type Lane = tuple[str, str]
 
 
@@ -238,8 +238,8 @@ class Scope:
     storage: bool = True
 
 
-ROUTES_ONLY = Scope(parts=False)
-EVERY_LANE = Scope(web_addresses=True)
+ROUTES_ONLY: Final = Scope(parts=False)
+EVERY_LANE: Final = Scope(web_addresses=True)
 
 
 @dataclass(frozen=True)
@@ -252,7 +252,7 @@ class Status:
 
 
 # Only the process that was started is switched to. One Docker started in its place may answer where the first did not.
-NOT_THE_FIRST = (
+NOT_THE_FIRST: Final = (
     "{container} answers and passed its check, but its first process ended and Docker has started it again {restarts} "
     "time(s) since it was started, so what answers is not what was started and it is not switched to."
 )
@@ -271,7 +271,7 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
     return steps.UpdateRefused(action.container, plan.failure_report(why, "\n".join(ran.output.splitlines()[-LOG_TAIL_LINES:])))
 
 
-TAKE: dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]] = {
+TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] = {
     steps.ConnectTestingSignIn: lambda host, _proxy, step, _by: host.connect_testing_sign_in(step.container, step.endpoints),
     steps.StartProxy: lambda _host, proxy, _step, _by: proxy.start(),
     steps.AwaitRoute: lambda _host, proxy, step, _by: proxy.await_route(
@@ -622,7 +622,7 @@ class Lanes:
                 return event
             return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
 
-        result = settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)
+        result: MoveResult = settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)
         if deferred is not None:
             self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result

@@ -90,7 +90,7 @@ def save_public_checks(env: api.Environment, targets: dict[int, Target], results
         row = latest.get(number)
         at = result.at.replace(tzinfo=None)
         previous = row.observed if row else False
-        if previous and previous >= at:
+        if isinstance(previous, datetime) and previous >= at:
             continue
         same = same_target(row, target)
         previous_check = row.checked if row and same else False
@@ -103,7 +103,7 @@ def save_public_checks(env: api.Environment, targets: dict[int, Target], results
             "observed": at,
             "checked": previous_check if result.outcome is Outcome.STUCK else at,
         }
-        gap = bool(previous and at - previous > timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL))
+        gap = isinstance(previous, datetime) and at - previous > timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
         if not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK):
             new.append(values | {"previous_observed": previous if same else False})
         if row:

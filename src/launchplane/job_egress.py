@@ -1,11 +1,12 @@
 import json
+from typing import Final
 
 from launchplane.test_settings import TestEndpoint
 
-TRAEFIK_IMAGE = "traefik:v3.7.18"
-EGRESS_OUTSIDE = "launchplane-job-egress-outside"
-EGRESS_RULES = "/etc/launchplane-jobs.yml"
-EGRESS_STAMP = "launchplane.job-egress"
+TRAEFIK_IMAGE: Final = "traefik:v3.7.18"
+EGRESS_OUTSIDE: Final = "launchplane-job-egress-outside"
+EGRESS_RULES: Final = "/etc/launchplane-jobs.yml"
+EGRESS_STAMP: Final = "launchplane.job-egress"
 
 
 def egress_name(background_service: str) -> str:

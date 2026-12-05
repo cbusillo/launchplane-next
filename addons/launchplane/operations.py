@@ -75,7 +75,7 @@ def is_reader() -> bool:
 
 
 def call_operation(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue], *, seconds: float) -> Reply:
-    settings = cast(Mapping[str, JsonValue], cast(object, env.context))  # pyright: ignore[reportUnknownMemberType]
+    settings = cast(Mapping[str, JsonValue], env.context)  # pyright: ignore[reportUnknownMemberType]
     context = {key: settings[key] for key in ("lang", "tz", "allowed_company_ids") if key in settings}
     credentialed = ("admission_masks", "cancel", "give_up", "sizing", "release_decision", "release_status")
     bearer, session_id = authentication() if operation in credentialed else ("", "")
@@ -149,7 +149,7 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         from .release_reviews import review_status
 
         if call.arguments.get("request") is True:
-            return review_status(env, number, request=True)
+            return review_status(env, number, from_request=True)
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return review_status(env, number)

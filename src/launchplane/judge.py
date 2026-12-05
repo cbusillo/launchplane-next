@@ -2,6 +2,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
+from typing import Final
 
 from pydantic import BaseModel
 
@@ -32,7 +33,7 @@ from launchplane.instance import (
 from launchplane.job_egress import egress_name
 from launchplane.product import Product, ProductError
 
-BACKGROUND_SERVICE_STEADY_SECONDS = 3.0
+BACKGROUND_SERVICE_STEADY_SECONDS: Final = 3.0
 
 
 class Work(StrEnum):
@@ -88,7 +89,7 @@ class Kind(StrEnum):
     LOGIN_UNHELD = "a login no container holds"
 
 
-LOGIN_KINDS = {Kind.LOGINS_UNREAD, Kind.LOGIN_UNHELD}
+LOGIN_KINDS: Final = {Kind.LOGINS_UNREAD, Kind.LOGIN_UNHELD}
 
 
 class Weight(Enum):

@@ -37,7 +37,7 @@ def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> s
     return subprocess.check_output([*shell, command], input=given, text=True).strip()  # noqa: S603
 
 
-def test_url(value: str) -> str:
+def control_url(value: str) -> str:
     url = urlsplit(value)
     if url.scheme not in ("http", "https") or not url.netloc or url.username:
         raise ValueError("Set LAUNCHPLANE_URL to the assigned control bed URL.")
@@ -167,7 +167,7 @@ def deployed_settings(
     prepare_storage(scratch)
     if not public_fixtures:
         prepare_odoo_images(control, scratch, paired)
-    url = test_url(env["LAUNCHPLANE_URL"])
+    url = control_url(env["LAUNCHPLANE_URL"])
     visitor = env.get("LAUNCHPLANE_VISITOR_URL") or urlunsplit(("http", f"{env['LAUNCHPLANE_SCRATCH_ADDRESS']}:80", "", "", ""))
     return (
         {key: env[key] for key in FIXTURE_SETTINGS if key in env}

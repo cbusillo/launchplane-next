@@ -27,9 +27,11 @@ def held(call: Callable[..., Any], before: str = "", after: str = "") -> Callabl
 def main() -> None:
     deploy = Path(__file__).resolve().parents[2] / "deploy" / "odoo"
     spec = importlib.util.spec_from_file_location("control_host", deploy / "self" / "host.py")
-    loader = spec.loader if spec is not None else None
-    if loader is None or spec is None:
+    if spec is None:
         raise ImportError("The installed control-host driver is missing.")
+    loader = spec.loader
+    if loader is None:
+        raise ImportError("The installed control-host driver has no loader.")
     host = importlib.util.module_from_spec(spec)
     loader.exec_module(host)
     ensure = host.ensure_slot

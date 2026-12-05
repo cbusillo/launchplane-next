@@ -494,7 +494,7 @@ def test_an_instance_must_answer_steadily_so_one_answer_between_failures_does_no
 def test_a_cold_page_can_finish_before_the_proxy_sends_another_request(monkeypatch: pytest.MonkeyPatch) -> None:
     host = ProxyHost({})
     now = 0.0
-    cold_requests = 0
+    cold_requests: list[int] = []
     warmed = False
     cold_response_seconds = 6
 
@@ -502,19 +502,19 @@ def test_a_cold_page_can_finish_before_the_proxy_sends_another_request(monkeypat
         nonlocal now
         now += seconds
 
-    def answer(container: str, command: list[str]) -> CommandResult:
-        nonlocal cold_requests, warmed
+    def answer(_container: str, command: list[str]) -> CommandResult:
+        nonlocal warmed
         if "check-page" in command or warmed:
             return CommandResult(0, "")
-        cold_requests += 1
         limit = int(command[command.index("-T") + 1])
+        cold_requests.append(limit)
         advance(min(limit, cold_response_seconds))
         warmed = limit >= cold_response_seconds
         return CommandResult(0, "") if warmed else CommandResult(1, "download timed out")
 
     monkeypatch.setattr(host, "run_in", answer)
     TraefikProxy(host, sleep=advance, clock=lambda: now).check_instance("candidate", "/web/login")
-    assert cold_requests == 1
+    assert len(cold_requests) == 1
 
 
 def test_an_updated_copy_must_pass_its_kind_check_even_when_http_is_steady(monkeypatch: pytest.MonkeyPatch) -> None:

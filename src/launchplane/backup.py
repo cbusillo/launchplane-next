@@ -1,14 +1,15 @@
 from collections.abc import Set
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Final
 
 from pydantic import BaseModel, Field
 
 from launchplane.zfs_clone import BACKUP, RESUME_GUID
 
-RETENTION = timedelta(days=30)
-FRESHNESS = timedelta(hours=24)
-MINIMUM_BACKUPS = 2
+RETENTION: Final = timedelta(days=30)
+FRESHNESS: Final = timedelta(hours=24)
+MINIMUM_BACKUPS: Final = 2
 
 
 class BackupFacts(BaseModel, extra="forbid", frozen=True):

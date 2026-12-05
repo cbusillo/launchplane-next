@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shlex
 import tarfile
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -183,8 +184,8 @@ def run_sql(container: str, statements: str) -> None:
 
 
 def asked_of_server(database_container: str, query: str) -> list[str]:
-    psql = f'psql --username=postgres --dbname=app --tuples-only --no-align --command="{query}"'
-    return on_scratch(f"docker exec {database_container} {psql}").split()
+    command = ["docker", "exec", database_container, "psql", "--username=postgres", "--dbname=app", "--tuples-only", "--no-align"]
+    return on_scratch(shlex.join([*command, "--command", query])).split()
 
 
 def logins_on(data_set: dict[str, Any]) -> list[str]:

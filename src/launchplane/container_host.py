@@ -13,7 +13,7 @@ from functools import partial
 from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Final, Literal
 from uuid import NAMESPACE_OID, uuid5
 
 import docker
@@ -104,20 +104,20 @@ from launchplane.storage import DATA, HELPER_IMAGE, SCRUB_PATH, STORAGE_PATHS, S
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
-DOCKER_API_VERSION = "1.47"
-ADDRESS_CHECKS_AT_ONCE = 4
-DATABASE_CHECKS_AT_ONCE = 6
-ADDRESS_CHECK_RESERVE_SECONDS = 5
-ANSWER_TIMEOUT_SECONDS = 5
-RETIRE_GRACE_SECONDS = 30
-DATABASE_STOP_GRACE_SECONDS = 60
-LOG_TAIL_LINES = 20
-DATABASE_DEADLINE_SECONDS = 60
-BACKGROUND_SERVICE_DEADLINE_MARGIN_SECONDS = 15
-POLL_SECONDS = 0.5
+DOCKER_API_VERSION: Final = "1.47"
+ADDRESS_CHECKS_AT_ONCE: Final = 4
+DATABASE_CHECKS_AT_ONCE: Final = 6
+ADDRESS_CHECK_RESERVE_SECONDS: Final = 5
+ANSWER_TIMEOUT_SECONDS: Final = 5
+RETIRE_GRACE_SECONDS: Final = 30
+DATABASE_STOP_GRACE_SECONDS: Final = 60
+LOG_TAIL_LINES: Final = 20
+DATABASE_DEADLINE_SECONDS: Final = 60
+BACKGROUND_SERVICE_DEADLINE_MARGIN_SECONDS: Final = 15
+POLL_SECONDS: Final = 0.5
 # How long the host waits for what is run once. A command that must end sooner ends itself.
-RUN_ONCE_DEADLINE_SECONDS = 900
-EMPTY_DATABASE = """\
+RUN_ONCE_DEADLINE_SECONDS: Final = 900
+EMPTY_DATABASE: Final = """\
 dump() { pg_dump -U postgres --schema-only --restrict-key=LaunchplaneFirstStart "$@"; }
 query() { psql -XAt -v ON_ERROR_STOP=1 -U postgres -d "$1" -c "$2"; }
 other=$(query postgres "select datname from pg_database where datname not in ('template0','template1','postgres','app')")
@@ -131,11 +131,11 @@ done
 """
 type RestartPolicy = Literal["always", "unless-stopped", "no"]
 # Docker starts a container with this policy again when it crashes, and not one that was stopped through Docker.
-STAYS_STOPPED_WHEN_STOPPED: RestartPolicy = "unless-stopped"
-STOPPED = ("created", "exited", "dead")
-ALWAYS_RUNS: RestartPolicy = "always"
+STAYS_STOPPED_WHEN_STOPPED: Final[RestartPolicy] = "unless-stopped"
+STOPPED: Final = ("created", "exited", "dead")
+ALWAYS_RUNS: Final[RestartPolicy] = "always"
 # Docker never starts a container with this policy again, whatever becomes of it or of the host.
-RUNS_ONCE: RestartPolicy = "no"
+RUNS_ONCE: Final[RestartPolicy] = "no"
 
 type Lane = tuple[str, str]
 
@@ -392,11 +392,13 @@ class ContainerHost:
 
     def observe_limit(self, name: str) -> Limit | None:
         root = "/sys/fs/cgroup"
-        with suppress(ContainerHostError, ValidationError), attempting("Reading container sizing", self.address):
-            caps = configured_limit(self.client.containers.get(name))
-            answer = self.command_result_in(name, ["cat", f"{root}/memory.max", f"{root}/memory.swap.max", f"{root}/cpu.max"])
-            return observed_limit(caps, answer.output) if answer.succeeded else None
-        return None
+        try:
+            with attempting("Reading container sizing", self.address):
+                caps = configured_limit(self.client.containers.get(name))
+                answer = self.command_result_in(name, ["cat", f"{root}/memory.max", f"{root}/memory.swap.max", f"{root}/cpu.max"])
+                return observed_limit(caps, answer.output) if answer.succeeded else None
+        except ContainerHostError, ValidationError:
+            return None
 
     # One pass over one lane, or over every lane: each container is listed once and described, and that list says what
     # each one holds.

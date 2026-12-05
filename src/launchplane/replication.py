@@ -11,7 +11,7 @@ from io import RawIOBase
 from os import dup
 from socket import SHUT_RDWR, socket
 from threading import Event, Timer
-from typing import cast
+from typing import Final, cast
 
 from docker import DockerClient
 from docker.errors import DockerException, NotFound
@@ -25,10 +25,10 @@ from launchplane.docker_answers import ContainerHostError, ContainerHostRefused,
 from launchplane.storage import HELPER_IMAGE, Storage, storage_helper
 from launchplane.zfs_clone import BACKUP, OWNER, RESUME_GUID
 
-TRANSFER_SECONDS = 3600
-RECEIVE_CLOSE_CHECKS = 150
-TRANSFER_LABEL = "launchplane.replication"
-ERROR_LIMIT = 4096
+TRANSFER_SECONDS: Final = 3600
+RECEIVE_CLOSE_CHECKS: Final = 150
+TRANSFER_LABEL: Final = "launchplane.replication"
+ERROR_LIMIT: Final = 4096
 _logger = logging.getLogger(__name__)
 
 

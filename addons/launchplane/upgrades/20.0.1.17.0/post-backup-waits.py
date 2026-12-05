@@ -1,7 +1,7 @@
 from odoo.sql_db import Cursor
 
 
-def migrate(cr: Cursor, version: str) -> None:
+def migrate(cr: Cursor, _version: str) -> None:
     cr.execute(  # pyright: ignore[reportUnknownMemberType]
         """
         UPDATE launchplane_request

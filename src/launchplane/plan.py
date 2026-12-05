@@ -1,6 +1,6 @@
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
@@ -76,9 +76,9 @@ from launchplane.steps import (
 
 type Step[Answer] = Action | Done[Answer] | Stop
 type StepBack = Step[PutBack] | TooLate
-MADE_READY = {Kind.NO_NETWORK, Kind.NO_VOLUME, Kind.NO_FILES, Kind.NO_DATABASE, Kind.STOPPED, Kind.NOT_ACCEPTING}
-LOGINS_UNKNOWN = {Kind.LOGINS_UNREAD, Kind.NOT_ACCEPTING, Kind.NOT_ASKED}
-WATCHED = {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
+MADE_READY: Final = {Kind.NO_NETWORK, Kind.NO_VOLUME, Kind.NO_FILES, Kind.NO_DATABASE, Kind.STOPPED, Kind.NOT_ACCEPTING}
+LOGINS_UNKNOWN: Final = {Kind.LOGINS_UNREAD, Kind.NOT_ACCEPTING, Kind.NOT_ASKED}
+WATCHED: Final = {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
 
 
 def failure_report(why: str, log_tail: str) -> str:
@@ -87,7 +87,7 @@ def failure_report(why: str, log_tail: str) -> str:
     return f"{why}\nIts last log lines:\n{log_tail}"
 
 
-CHANGES: dict[type, Callable[[Any], str | None]] = {
+CHANGES: Final[dict[type, Callable[[Any], str | None]]] = {
     StartProxy: lambda _step: "started the proxy",
     CreateDataSetNetwork: lambda step: f"made the network of the data set {step.data_set}",
     CreateDataSetVolume: lambda step: f"made the {step.volume} of the data set {step.data_set}",

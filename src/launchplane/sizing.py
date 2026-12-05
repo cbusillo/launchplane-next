@@ -1,20 +1,21 @@
 from dataclasses import dataclass
+from typing import Final
 
 from pydantic import BaseModel, Field
 
-MIB = 1024**2
-MILLICPU = 1000
-NANO_PER_MILLI = 10**6
-OS_MEMORY_FLOOR = 512 * MIB
-OS_CPU_FLOOR = 100
-HEADROOM_PERCENT = 15
-LEGACY_HEADROOM_PERCENT = 25
-LEGACY_MEMORY_FLOOR = 32 * MIB
-LEGACY_CPU_FLOOR = 50
-ODOO_BASE_MIB = 128
-ODOO_WORKER_MIB = 256
-SIZE_LABEL = "launchplane.sizing"
-SIZE_SETTING = "sizing"
+MIB: Final = 1024**2
+MILLICPU: Final = 1000
+NANO_PER_MILLI: Final = 10**6
+OS_MEMORY_FLOOR: Final = 512 * MIB
+OS_CPU_FLOOR: Final = 100
+HEADROOM_PERCENT: Final = 15
+LEGACY_HEADROOM_PERCENT: Final = 25
+LEGACY_MEMORY_FLOOR: Final = 32 * MIB
+LEGACY_CPU_FLOOR: Final = 50
+ODOO_BASE_MIB: Final = 128
+ODOO_WORKER_MIB: Final = 256
+SIZE_LABEL: Final = "launchplane.sizing"
+SIZE_SETTING: Final = "sizing"
 
 
 class Size(BaseModel, extra="forbid", frozen=True):

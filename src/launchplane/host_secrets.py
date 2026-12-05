@@ -1,5 +1,6 @@
 import threading
 from collections.abc import Iterable
+from typing import Final
 
 from launchplane.data_set import LOGIN_VARIABLE, variable_value
 from launchplane.docker_answers import (
@@ -11,7 +12,7 @@ from launchplane.docker_answers import (
     described,
 )
 
-SECRET_VARIABLES_LABEL = "launchplane.secret-variables"  # noqa: S105 the name of a label, not a secret
+SECRET_VARIABLES_LABEL: Final = "launchplane.secret-variables"  # noqa: S105 the name of a label, not a secret
 
 
 def environment_of(summary: DockerContainerSummary, found: Listed) -> list[str]:

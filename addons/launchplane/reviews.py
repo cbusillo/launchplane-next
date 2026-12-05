@@ -1,5 +1,3 @@
-from typing import cast
-
 from odoo import api, fields, models
 from odoo.exceptions import AccessError
 
@@ -77,10 +75,10 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
         # noinspection PyProtectedMember
         raise AccessError(env._("Only the product's signed-in Client can decide a release."))  # pyright: ignore[reportUnknownMemberType]
     partner = user["partner_id"].id
-    model = cast(ReleaseReview, env["launchplane.release.review"].sudo())
-    return model.search(
+    scope = fields.Domain(
         [("client_id", "=", partner), ("product_id.client_id", "=", partner), ("product_id.director_standing", "=", False)]
     )
+    return records(env, ReleaseReview).sudo().search(scope)
 
 
 def existing_decision(review: ReleaseReview, actor: int, decision: str, reason: str) -> bool:

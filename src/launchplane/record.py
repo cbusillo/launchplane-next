@@ -3,7 +3,7 @@ from collections.abc import Callable, Collection, Generator
 from contextlib import AbstractContextManager, closing, contextmanager
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, NamedTuple, Protocol
+from typing import Any, Final, NamedTuple, Protocol
 
 import psycopg
 from psycopg.rows import scalar_row
@@ -16,7 +16,7 @@ from launchplane.secret_boundary import JsonValue, KnownSecrets, cleaned_value
 from launchplane.steps import Command, PutBack, Sent
 from launchplane.telling import TO_PUT_BACK
 
-MINUTES_AN_ENDED_REQUEST_IS_SHOWN = 10
+MINUTES_AN_ENDED_REQUEST_IS_SHOWN: Final = 10
 
 # Asked before each action on the host: whether the lane's turn is still held.
 type Held = Callable[[], bool]
@@ -57,7 +57,7 @@ class Gate:
         return cleaned_value(value, self.secrets.secrets_seen())
 
 
-RELEASE_HELD = "Releases are paused. Waiting for the administrator."
+RELEASE_HELD: Final = "Releases are paused. Waiting for the administrator."
 
 
 class Stands(StrEnum):
@@ -69,9 +69,9 @@ class Stands(StrEnum):
     REPLACED = "replaced"
 
 
-ENDED = (Stands.DONE, Stands.FAILED, Stands.CANCELLED, Stands.REPLACED)
+ENDED: Final = (Stands.DONE, Stands.FAILED, Stands.CANCELLED, Stands.REPLACED)
 
-ATTEMPTED = {
+ATTEMPTED: Final = {
     Work.MOVE: "The move of {lane} of {product} to {build}",
     Work.REFRESH: "Refreshing testing data for {product}",
     Work.RETIRE: "Retiring {lane} of {product}",
@@ -300,7 +300,7 @@ def why_not_cancelled(kept: Kept) -> str | None:
     return None
 
 
-GIVEN_UP = "A person gave it up, with its lane read as it was before the request or as the request would leave it."
+GIVEN_UP: Final = "A person gave it up, with its lane read as it was before the request or as the request would leave it."
 
 
 def key_reused(written: Request) -> Refused:

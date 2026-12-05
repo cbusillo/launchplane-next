@@ -5,15 +5,16 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Final
 
-OWNER = "launchplane:lane"
-BIRTH = "launchplane:release"
-BACKUP = "launchplane:backup"
-RESTORED = "launchplane:restored"
-RESUME_GUID = "launchplane:resume-guid"
-TESTING_DATA = "launchplane:testing-data"
-RETIRED = "launchplane:retired"
-KEPT = "launchplane:kept"
+OWNER: Final = "launchplane:lane"
+BIRTH: Final = "launchplane:release"
+BACKUP: Final = "launchplane:backup"
+RESTORED: Final = "launchplane:restored"
+RESUME_GUID: Final = "launchplane:resume-guid"
+TESTING_DATA: Final = "launchplane:testing-data"
+RETIRED: Final = "launchplane:retired"
+KEPT: Final = "launchplane:kept"
 
 
 @dataclass(frozen=True)
