@@ -122,6 +122,7 @@ class MoveRequest(models.Model):
     accepted_description = fields.Json(readonly=True)
     release_original = fields.Char(readonly=True)
     release_write_position = fields.Char(readonly=True)
+    release_switch_sent = fields.Boolean(readonly=True, copy=False)
     release_rollback_verified = fields.Boolean(readonly=True)
     run = fields.Char(string="Publishing run")
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]

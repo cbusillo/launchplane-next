@@ -196,6 +196,38 @@ class TestReleaseReviews(HttpCase):
         with self.store.release_permission(str(row.generation)) as refusal:
             self.assertIn("rejected", refusal or "")
 
+    def test_rejection_is_refused_after_dispatch_even_without_a_host_reply(self) -> None:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            accepted = self._post("accept")
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            another = release_reviews.prepare_review(self.env, self.product, BUILD, "Another invitation")
+            row = records(self.env, MoveRequest).browse(accepted.json()["request"])
+            _, writes = self.store.release_recovery(str(row.generation))
+            writes.save("0/1000")
+            refused = self._post("reject", number=another, reason="Keep the current build")
+        self.assertEqual(refused.status_code, 409)
+        page = self.url_open("/release-reviews").text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertIn(refused.json()["error"], page)  # pyright: ignore[reportUnknownArgumentType]
+        self.assertNotIn("Reject release", page)  # pyright: ignore[reportUnknownArgumentType]
+
+    def test_a_new_build_replaces_the_only_open_invitation(self) -> None:
+        newer = f"fixture@sha256:{'c' * 64}"
+        self.backup.write({"testing_build": newer})
+        reading = replace(self.reading, proof=replace(self.proof, build=newer))
+        with patch.object(release_reviews, "observe", return_value=reading):
+            replacement = release_reviews.prepare_review(self.env, self.product, newer, "Replaces the old invitation")
+        self._sign_in(self.client)
+        page = self.url_open("/release-reviews").text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertIn(f"/release-reviews/{replacement}/decision", page)  # pyright: ignore[reportUnknownArgumentType]
+        self.assertNotIn(f"/release-reviews/{self.number}/decision", page)  # pyright: ignore[reportUnknownArgumentType]
+        with patch.object(release_reviews, "call_operation", self._socket):
+            refused = self._post("accept")
+        self.assertEqual(refused.status_code, 409)
+
     def test_a_production_request_with_backup_but_without_a_decision_never_moves(self) -> None:
         row = records(self.env, MoveRequest).create(
             {"product": self.product.name, "product_id": self.product.id, "lane": "production", "work": "moving", "build": BUILD}

@@ -272,7 +272,9 @@ class RequestStore:
                 snapshot,
                 invited.replace(tzinfo=UTC),
             )
-            return AcceptedRelease(proof, product_description(row["accepted_description"]), str(review.baseline))
+            return AcceptedRelease(
+                proof, product_description(row["accepted_description"]), str(review.baseline), bool(row.release_retry)
+            )
 
     @contextmanager
     def release_permission(self, generation: str) -> Generator[str | None]:
@@ -315,6 +317,12 @@ class RequestStore:
                 "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
             }
         )
+
+    def bind_retry_backup(self, generation: str, proof: InvitationBackup) -> None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation), ("release_retry", "=", True)]).ensure_one()
+            values = self.accepted_values(env, proof, product_description(row["accepted_description"]))
+            row.write({name: values[name] for name in ("accepted_backup_id", "accepted_testing_data_set")})
 
     @staticmethod
     def replay(env: api.Environment, digest: str | None, asked: Asked, product: ProductRecord) -> Request | None:
@@ -363,7 +371,7 @@ class RequestStore:
         def save(position: str) -> None:
             with self.transaction() as transaction:
                 release = records(transaction, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
-                release.release_write_position = position
+                release.write({"release_write_position": position, "release_switch_sent": True})
 
         def verify(position: str) -> None:
             with self.transaction() as transaction:

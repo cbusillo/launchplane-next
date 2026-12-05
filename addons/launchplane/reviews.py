@@ -30,7 +30,7 @@ class ReleaseReview(models.Model):
     decided_at = fields.Datetime()
 
     def _is_current(self) -> bool:
-        return self.ids == self.search([("product_id", "=", self["product_id"].id), ("build", "=", self.build)], limit=1).ids
+        return self.ids == self.search([("product_id", "=", self["product_id"].id)], limit=1).ids
 
     def _was_rejected(self) -> bool:
         return bool(
@@ -41,7 +41,19 @@ class ReleaseReview(models.Model):
 
     def _refusal(self, *, accepting: bool) -> str | None:
         if not self._is_current():
-            return "A newer release review is available."
+            return "A newer invitation replaced this release review."
+        if not accepting and records(self.env, MoveRequest).search_count(
+            [
+                ("product_id", "=", self["product_id"].id),
+                ("release_review_id", "!=", False),
+                ("build", "=", self.build),
+                "|",
+                ("release_switch_sent", "=", True),
+                ("release_verdict", "=", "committed"),
+            ],
+            limit=1,
+        ):
+            return "This release is already switching."
         if accepting and self._was_rejected():
             return RELEASE_REJECTED
         if accepting and self["product_id"]["releases_held"]:

@@ -140,6 +140,28 @@ def test_a_production_candidate_with_a_failed_websocket_check_never_gets_the_rou
     assert proxy.gate.verdict(original.web_address, GENERATION).verdict is not Verdict.COMMITTED
 
 
+def test_a_switch_is_recorded_even_if_the_host_never_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _ = serving()
+    sent: list[str] = []
+
+    def write_position(_database: str) -> str:
+        return "0/1000"
+
+    monkeypatch.setattr(proxy.host, "database_write_position", write_position)
+    writes = ReleaseWriteCheck(sent.append, lambda _: None)
+    action = steps.Switch(WEB_ADDRESS, "candidate", GENERATION, 1, write_database="database")
+
+    def lose_reply(*_args: object, **_kwargs: object) -> steps.Event:
+        assert sent == ["0/1000"]
+        raise ContainerHostError("The connection dropped during the switch.")
+
+    monkeypatch.setattr(lanes, "take_behind_back_soon", lose_reply)
+    refused = lanes.switch_with_write_position(action, first(), writes, forward=lambda: nullcontext("Releases are paused."))
+    assert isinstance(refused, steps.GiveUp) and not sent
+    with pytest.raises(ContainerHostError, match="connection dropped"):
+        lanes.switch_with_write_position(action, first(), writes)
+
+
 def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_check_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

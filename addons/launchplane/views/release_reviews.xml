@@ -40,7 +40,8 @@
                             <button class="btn btn-primary" name="decision" value="accept"
                                     t-att-disabled="bool(refusals.get(row.id))">Accept and release</button>
                         </form>
-                        <details class="mt-2"><summary>Reject</summary>
+                        <p t-if="reject_refusals.get(row.id)" t-out="reject_refusals[row.id]"/>
+                        <details t-else="" class="mt-2"><summary>Reject</summary>
                             <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                                 <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                 <label t-attf-for="reason-#{row.id}">Reason</label>

@@ -678,12 +678,13 @@ class Lanes:
         if writes is None or action.write_database is None:
             return steps.GiveUp("The candidate database could not be identified to save its write position.")
         try:
-            writes.save(self.host.database_write_position(action.write_database))
+            position = self.host.database_write_position(action.write_database)
         except ContainerHostError as error:
             return steps.GiveUp(str(error))
         with forward() if forward else nullcontext() as refusal:
             if refusal:
                 return steps.GiveUp(refusal)
+            writes.save(position)
             return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
 
     def release(

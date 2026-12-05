@@ -5,6 +5,7 @@ import subprocess
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -313,7 +314,7 @@ class BedLanes(Lanes):
                 and not (route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation)
                 and not witness.cancel_asked()
             ):
-                self.require_release_start(accepted, active.build if active else None, witness.generation)
+                proof = self.require_release_start(accepted, active.build if active else None, witness.generation)
             verify_release = partial(self.backups.verify_release, connection, source, self.scratch, self.store)
 
             def verify(action: VerifyReleaseBackup) -> None:
@@ -341,7 +342,7 @@ class BedLanes(Lanes):
             raise RefreshWaiting("Production's proxy is not answering.", "Production operator")
         return route, production.proxy.gate.verdict(address, generation).verdict
 
-    def require_release_start(self, accepted: AcceptedRelease, build: str | None, generation: str) -> None:
+    def require_release_start(self, accepted: AcceptedRelease, build: str | None, generation: str) -> InvitationBackup:
         if build != accepted.baseline:
             raise Stopped("Production changed since the release was reviewed.")
         with self.store.release_permission(generation) as refusal:
@@ -349,13 +350,20 @@ class BedLanes(Lanes):
                 raise RefreshWaiting(refusal, "Control administrator")
             if refusal:
                 raise Stopped(refusal)
-        self.require_tested_release(accepted.invitation)
+        return self.require_tested_release(accepted.invitation, retry_generation=generation if accepted.retry else None)
 
-    def require_tested_release(self, proof: InvitationBackup) -> None:
+    def require_tested_release(self, proof: InvitationBackup, *, retry_generation: str | None = None) -> InvitationBackup:
         testing = self.testing_for_invitation(proof.product, proof.build)
         if serving_data_set(testing) != proof.data_set:
-            raise Stopped("Testing now serves from different data. A new review is needed.")
+            if retry_generation is None:
+                raise Stopped("Testing now serves from different data. A new review is needed.")
+            tested, _ = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC))
+            if tested is None:
+                raise RefreshWaiting("The refreshed testing copy needs a verified backup.", "Testing operator")
+            proof = replace(tested, invited_at=proof.invited_at)
+            self.store.bind_retry_backup(retry_generation, proof)
         self.require_invitation_backup(proof)
+        return proof
 
     def require_invitation_backup(self, proof: InvitationBackup) -> None:
         found = next(

@@ -33,6 +33,7 @@ class AcceptedRelease:
     invitation: InvitationBackup
     description: Product
     baseline: str
+    retry: bool
 
 
 @dataclass(frozen=True)

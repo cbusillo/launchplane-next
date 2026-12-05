@@ -107,10 +107,11 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
         reading.store.gate.refuse(changes)
         reviews = cast(ReleaseReview, transaction["launchplane.release.review"])
         source = description.odoo or description.publisher
-        pending = reviews.search([("product_id", "=", product.id), ("build", "=", build)], limit=1)
+        pending = reviews.search([("product_id", "=", product.id)], limit=1)
         if (
             pending
             and not pending.decision
+            and pending.build == build
             and pending.baseline == reading.baseline
             and pending["client_id"] == product["client_id"]
         ):
@@ -286,8 +287,9 @@ def render_review(*, number: int | None = None, error: str = "", status: int = 2
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
     shown = [row for row in reviews if (number is not None and row.decision) or row._is_current()]  # pyright: ignore[reportPrivateUsage]
     refusals = {row.id: row._refusal(accepting=True) for row in shown if not row.decision}  # pyright: ignore[reportPrivateUsage]
+    reject_refusals = {row.id: row._refusal(accepting=False) for row in shown if not row.decision}  # pyright: ignore[reportPrivateUsage]
     requests = {row.id: row._request().id for row in shown if row.decision}  # pyright: ignore[reportPrivateUsage]
-    context = {"reviews": shown, "error": error, "requests": requests, "refusals": refusals}
+    context = {"reviews": shown, "error": error, "requests": requests, "refusals": refusals, "reject_refusals": reject_refusals}
     response = request.render("launchplane.release_review_page", context, status=status)  # pyright: ignore[reportUnknownMemberType]
     response.headers["Cache-Control"] = "no-store"
     return response
