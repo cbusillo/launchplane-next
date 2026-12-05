@@ -84,7 +84,8 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             original = production.lane(name, "production").active
             host.read_secrets()
             source.read_secrets()
-        if original is None or not (original_build := original.build) or original.other_image:
+        original_build = original.build if original is not None else None
+        if original is None or not isinstance(original_build, str) or not original_build or original.other_image:
             raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
         if original_build == build:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
