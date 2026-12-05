@@ -237,6 +237,7 @@ class Change:
     readiness: MergeReadiness
     candidate: str
     merged: bool
+    default_branch: str
 
 
 @dataclass(frozen=True)
@@ -389,6 +390,7 @@ class MergeHost:
             MERGE_READINESS.get(value["mergeable_state"], MergeReadiness.UNKNOWN),
             value["merge_commit_sha"] or "",
             value["merged"],
+            base["repo"]["default_branch"],
         )
 
     def commit(self, revision: str) -> Commit:
@@ -429,10 +431,10 @@ class MergeHost:
         return None
 
     def landed(self, change: Change) -> Commit | None:
-        if not change.merged or change.target != self.target or not change.candidate:
+        if not change.merged or change.target != change.default_branch or not change.candidate:
             return None
         landed = self.commit(change.candidate)
-        path = f"{self.path}/compare/{landed.revision}...{quote(self.target, safe='')}"
+        path = f"{self.path}/compare/{landed.revision}...{quote(change.target, safe='')}"
         return landed if self.read(path, per_page=1)["status"] in ("ahead", "identical") else None
 
     def includes_base(self, change: Change) -> bool:

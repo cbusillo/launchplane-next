@@ -97,7 +97,7 @@ def test_merge_lookup_finds_the_matching_base_past_a_newer_run_on_the_same_head(
         }
     )
     base, candidate, tree, other = (letter * 40 for letter in "abcd")
-    change = Change(42, "Internal", "main", base, TIP, "open", MergeReadiness.READY, candidate, False)
+    change = Change(42, "Internal", "main", base, TIP, "open", MergeReadiness.READY, candidate, False, "main")
     commit = Commit(candidate, tree, (base, TIP))
     proof = {"commit": candidate, "tree": tree}
 

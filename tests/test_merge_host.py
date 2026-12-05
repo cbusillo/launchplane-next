@@ -37,7 +37,7 @@ BASE = "a" * 40
     ),
 )
 def test_write_rechecks_the_change_target_and_base_before_sending(target: str, default: str, base: str, reason: str) -> None:
-    change = Change(42, "Fixture", "main", BASE, "b" * 40, "open", MergeReadiness.READY, "c" * 40, False)
+    change = Change(42, "Fixture", "main", BASE, "b" * 40, "open", MergeReadiness.READY, "c" * 40, False, "main")
     calls: list[str] = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:

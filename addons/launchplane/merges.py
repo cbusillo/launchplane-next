@@ -1,5 +1,7 @@
+import json
 import re
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 
 from odoo import api, fields, http, models
@@ -27,6 +29,8 @@ from .reports import Product
 from .requests import LaneRegistration, records
 from .store import RequestStore
 
+MERGE_SETTLE_WAIT = timedelta(seconds=30)
+
 
 class MergeReceipt(models.Model):
     _name = "launchplane.merge.receipt"
@@ -42,6 +46,8 @@ class MergeReceipt(models.Model):
     actor_id = fields.Many2one("res.users", required=True, ondelete="restrict")
     finished = fields.Boolean(required=True)
     landed = fields.Char()
+    unmerged_at = fields.Datetime()
+    unmerged_state = fields.Char()
     _one_in_flight = models.UniqueIndex("(repository) WHERE finished IS NOT TRUE")
 
 
@@ -144,8 +150,10 @@ def checked_candidate(host: MergeHost, source: Publisher, change: Change) -> Com
 
 
 def landed_change(host: MergeHost, change: Change, head: str, receipt: MergeReceipt | None = None) -> Commit | Result:
-    if change.target != host.target or (receipt and change.target != receipt.target):
-        return waiting(str(ChangedTarget()), "Change author")
+    if not change.merged:
+        return unknown(f"Merge outcome unknown for Change {change.number}. Read the change again.")
+    if change.target != change.default_branch or (receipt and change.target != receipt.target):
+        return Result("landed_elsewhere", f"Landed on {change.target}, not the default branch.", "Owner", landed=change.candidate)
     landed = host.landed(change)
     if not landed or len(landed.parents) != 2:
         return unknown("Could not verify the merged head on the default branch.")
@@ -161,37 +169,50 @@ def finish(receipt: MergeReceipt, landed: str = "") -> None:
     receipt.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
 
 
+def settle_unmerged(receipt: MergeReceipt, change: Change) -> None:
+    state = json.dumps((change.state, change.target, change.default_branch, change.base, change.head, change.candidate))
+    now = datetime.now(UTC).replace(tzinfo=None)
+    seen = receipt.unmerged_at
+    if not seen or receipt.unmerged_state != state:
+        receipt.write({"unmerged_at": now, "unmerged_state": state})
+    elif now - seen >= MERGE_SETTLE_WAIT:
+        finish(receipt)
+
+
 def attempt(env: api.Environment, host: MergeHost, source: Publisher, number: int, head: str, reason: str) -> Result:
     receipts = records(env, MergeReceipt).sudo()
-    pending = receipts.search([("repository", "=", str(host.fixture.repository_id)), ("finished", "=", False)], limit=1)
+    repository = [("repository", "=", str(host.fixture.repository_id))]
+    pending = receipts.search([*repository, ("finished", "=", False)], limit=1)
     change = host.change(pending.change if pending else number)
     if pending:
         if not change.merged:
-            finish(pending)
+            settle_unmerged(pending, change)
         elif pending.change != number:
             reconcile(host, change, "", pending)
+        if not pending.finished and (not change.merged or pending.change != number):
+            return unknown(f"Merge outcome unknown for Change {pending.change}. Read the change again.")
         if pending.change != number:
-            if not pending.finished:
-                return unknown(f"Launchplane must verify the earlier merge of Change {pending.change} first.")
             change = host.change(number)
             pending = receipts.browse()
     if change.merged:
+        if not pending and change.candidate:
+            pending = receipts.search([*repository, ("change", "=", number), ("landed", "=", change.candidate)], limit=1)
         result = reconcile(host, change, head, pending)
     else:
         result = evaluate_attempt(receipts, host, source, change, head, reason)
     return replace(result, head=result.head or change.head, title=change.title)
 
 
-def reconcile(host: MergeHost, change: Change, head: str, pending: MergeReceipt) -> Result:
-    expected = str(pending.head) if pending else head
-    landed = landed_change(host, change, expected, pending)
+def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt, *, already: bool = True) -> Result:
+    expected = str(receipt.head) if receipt else head
+    landed = landed_change(host, change, expected, receipt)
     if isinstance(landed, Result):
-        if pending and landed.status == HTTPStatus.CONFLICT:
-            finish(pending)
+        if receipt and not receipt.finished and landed.status == HTTPStatus.CONFLICT:
+            finish(receipt, landed.landed)
         return landed
-    if pending:
-        finish(pending, landed.revision)
-    return succeeded(landed, already=True) if not head or head == landed.parents[1] else waiting("Changed head.", "Change author")
+    if receipt and not receipt.finished:
+        finish(receipt, landed.revision)
+    return succeeded(landed, already=already) if not head or head == landed.parents[1] else waiting("Changed head.", "Change author")
 
 
 def evaluate_attempt(receipts: MergeReceipt, host: MergeHost, source: Publisher, change: Change, head: str, reason: str) -> Result:
@@ -226,11 +247,10 @@ def evaluate_attempt(receipts: MergeReceipt, host: MergeHost, source: Publisher,
     except MergeRefused as error:
         finish(receipt)
         return waiting(str(error))
-    observed = landed_change(host, host.change(change.number, target=change.target), head, receipt)
-    if isinstance(observed, Result):
-        return observed
-    finish(receipt, observed.revision)
-    return succeeded(observed, already=False)
+    observed = host.change(change.number)
+    if not observed.merged:
+        settle_unmerged(receipt, observed)
+    return reconcile(host, observed, head, receipt, already=False)
 
 
 def run(env: api.Environment, product: str, number: int, head: str = "", reason: str = "") -> Result:
