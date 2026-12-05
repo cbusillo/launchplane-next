@@ -37,7 +37,9 @@ def post_notice(webhook: str, subject: str, outcome: Outcome, *, link: str) -> b
         url = urlsplit(webhook)
         if url.scheme != "https" or url.netloc not in {"discord.com", "discordapp.com"} or not url.path.startswith("/api/webhooks/"):
             return False
-        content = f"{subject} · {'Down' if outcome is Outcome.DOWN else 'Recovered'}\n{link}"
+        content = f"{subject} · {'Down' if outcome is Outcome.DOWN else 'Recovered'}"
+        if link:
+            content += f"\n{link}"
         payload = dumps({"content": content, "allowed_mentions": {"parse": []}})
         connection = HTTPSConnection(url.netloc, timeout=TIMEOUT)
         try:
@@ -56,19 +58,21 @@ class Door(StrEnum):
     NEEDS_PERSON = "needs-person"
 
 
-def read_release_status(connection: HTTPSConnection) -> Door | None:
+def read_release_status(connection: HTTPSConnection) -> Door:
     try:
         connection.request("GET", "/launchplane/release-status")
         status = connection.getresponse()
+        page = status.read(1024).decode(errors="replace")
+        if status.status == 200 and page == "No release needs attention.":
+            return Door.ANSWERING
         if status.status == 503:
-            page = status.read(1024).decode(errors="replace")
             if page == RELEASE_CLOSED:
                 return Door.RELEASE
             if RELEASE_NEEDS_PERSON in page:
                 return Door.NEEDS_PERSON
-        return None
+        return Door.FAILED
     except REQUEST_ERRORS:
-        return None
+        return Door.FAILED
     finally:
         connection.close()
 
@@ -77,7 +81,7 @@ def read_door(address: str) -> Door:
     url = urlsplit(address)
     connection = HTTPSConnection(url.netloc, timeout=TIMEOUT)
     release = read_release_status(connection)
-    if release is Door.NEEDS_PERSON:
+    if release in (Door.NEEDS_PERSON, Door.FAILED):
         return release
     try:
         connection.request("GET", "/", headers={"Accept": "text/html"})

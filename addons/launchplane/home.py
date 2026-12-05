@@ -145,9 +145,7 @@ def read_alert_webhook() -> str:
 def send_public_notices(registry: Registry, results: dict[int, Result], stopped: Event) -> None:
     if not (webhook := read_alert_webhook()):
         return
-    if not (origin := environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")):
-        _logger.warning("Set LAUNCHPLANE_PUBLIC_ORIGIN to send public check notices with links to their products.")
-        return
+    origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
         due = [number for number, result in results.items() if result.outcome is not Outcome.STUCK]
@@ -165,7 +163,8 @@ def send_public_notices(registry: Registry, results: dict[int, Result], stopped:
                 continue
             if name == CONTROL_PRODUCT or outcome == (row.notified_outcome or Outcome.HEALTHY):
                 continue
-            if post_notice(webhook, name, outcome, link=urljoin(origin, product_form_path(env, number))):
+            link = urljoin(origin, product_form_path(env, number)) if origin else ""
+            if post_notice(webhook, name, outcome, link=link):
                 row.notified_outcome = outcome.value
                 cursor.commit()
             else:

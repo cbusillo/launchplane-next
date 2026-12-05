@@ -253,7 +253,9 @@ class TestHome(TransactionCase):
                 home.sweep_public_checks(registry, stop)
                 sample.assert_called_once()
 
-    def _send_alert_samples(self, samples: list[tuple[Outcome, int]], post: MagicMock) -> Product:
+    def _send_alert_samples(
+        self, samples: list[tuple[Outcome, int]], post: MagicMock, *, origin: str = "https://control.example.invalid"
+    ) -> Product:
         product = self._product("External site")
         product.public_address = "https://example.com"
         number = product.ids[0]
@@ -264,7 +266,7 @@ class TestHome(TransactionCase):
         with (
             TemporaryDirectory() as root,
             patch.object(self.env.cr, "commit"),
-            patch.dict(os.environ, {"LAUNCHPLANE_PUBLIC_ORIGIN": "https://control.example.invalid"}),
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": origin, "LAUNCHPLANE_PUBLIC_ORIGIN": "http://scratch.invalid"}),
         ):
             webhook = Path(root) / "discord-webhook"
             webhook.write_text("test-sender\n")
@@ -294,6 +296,18 @@ class TestHome(TransactionCase):
         action = self.env.ref("launchplane.action_products")
         for notice in post.call_args_list:
             self.assertEqual(notice.kwargs["link"], f"https://control.example.invalid/odoo/{action['path']}/{product.id}")
+
+    def test_default_bed_sends_both_notices_without_scratch_proxy_links(self) -> None:
+        samples = [(Outcome.DOWN, 0), (Outcome.DOWN, 1), (Outcome.HEALTHY, 2)]
+        with patch.object(home, "post_notice", return_value=True) as post:
+            self._send_alert_samples(samples, post, origin="")
+        self.assertEqual(
+            [(notice.args[-1], notice.kwargs["link"]) for notice in post.call_args_list],
+            [
+                (Outcome.DOWN, ""),
+                (Outcome.HEALTHY, ""),
+            ],
+        )
 
     def test_recovery_discards_an_undelivered_down_without_sending_recovered(self) -> None:
         samples = [(Outcome.DOWN, 0), (Outcome.DOWN, 1), (Outcome.HEALTHY, 1), (Outcome.HEALTHY, 1)]

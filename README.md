@@ -78,11 +78,11 @@ If the signed-out write check closes the door, repair the door with the timer st
 
 ### Send Down and recovery alerts
 
-Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-webhook` as plain text. Give the worker user read access to the file and keep it private. The worker mounts the directory read-only. A missing file leaves delivery disabled. Remove the old `private/alerts.env` after moving its URL. Each notice links to the product's form using the deployment's public Launchplane origin. The worker retries a failed Down delivery while fresh checks still show Down. An interruption after Discord accepts a notice can repeat it on the next run.
+Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-webhook` as plain text. Give the worker user read access to the file and keep it private. The worker mounts the directory read-only. A missing file leaves delivery disabled. Remove the old `private/alerts.env` after moving its URL. Notices link to the product's form only when the deployment has a public Launchplane origin. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries a failed Down delivery while fresh checks still show Down. An interruption after Discord accepts a notice can repeat it on the next run.
 
 The infrastructure seat installs the [address check units](deploy/monitoring) on prox-01 and puts `src/launchplane/down_alert.py` at `/usr/local/lib/launchplane/down_alert.py`. This timer uses the existing heartbeat's Discord credential. The prox-main heartbeat still monitors the host. Look for the address check in `journalctl -u launchplane-address-check`. The last observation and delivery state live at `/var/lib/launchplane-address-check/state.json`.
 
-The public address check reads the release status and expects the sign-in redirect. A closed release is quiet for up to ten minutes from the first observation. A release that needs a person alerts immediately, even when sign-in still works. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
+The public address check reads the release status and expects the sign-in redirect. A closed release is quiet for up to ten minutes from the first observation. A release that needs a person alerts immediately, even when sign-in still works. An unreadable release status counts as a failed sample, not a recovery. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
 
 ## Odoo on bed 1
 

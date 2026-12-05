@@ -50,6 +50,7 @@ def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) 
         root = Mock(spec=HTTPResponse, status=303)
         root.getheader.return_value = "/authentik/login?redirect=/odoo"
         status = Mock(spec=HTTPResponse, status=200)
+        status.read.return_value = b"No release needs attention."
         connection.return_value.getresponse.side_effect = [status, root, status, root]
         state = tmp_path / "state.json"
         assert watch_once(ADDRESS, state, WEBHOOK)
@@ -61,12 +62,38 @@ def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) 
         assert connection.return_value.request.call_args_list.count(call("GET", "/launchplane/release-status")) == 2
 
 
-def test_release_status_timeout_does_not_make_sign_in_down() -> None:
-    with patch("launchplane.down_alert.HTTPSConnection") as connection:
+@pytest.mark.parametrize("error", [TimeoutError, HTTPException, 502])
+def test_unreadable_release_status_cannot_recover_a_down_notice(tmp_path: Path, error: type[Exception] | int) -> None:
+    with (
+        patch("launchplane.down_alert.HTTPSConnection") as connection,
+        patch("launchplane.down_alert.post_notice", return_value=True) as post,
+    ):
         root = Mock(spec=HTTPResponse, status=303)
         root.getheader.return_value = "/authentik/login?redirect=/odoo"
-        connection.return_value.getresponse.side_effect = [TimeoutError, root]
-        assert read_door(ADDRESS) is Door.ANSWERING
+        status = Mock(spec=HTTPResponse, status=503)
+        status.read.return_value = b"<h1>Release needs a person</h1>"
+
+        def response() -> HTTPResponse:
+            if connection.return_value.request.call_args.args[1] == "/":
+                return root
+            if isinstance(status.status, type):
+                raise status.status()
+            return status
+
+        connection.return_value.getresponse.side_effect = response
+        state = tmp_path / "state.json"
+        assert watch_once(ADDRESS, state, WEBHOOK)
+        status.status = error
+        assert watch_once(ADDRESS, state, WEBHOOK)
+        assert json.loads(state.read_text())["confirmed"] == Outcome.DOWN
+        assert json.loads(state.read_text())["failed"]
+        status.status = 503
+        assert watch_once(ADDRESS, state, WEBHOOK)
+        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
+        status.status = 200
+        status.read.return_value = b"No release needs attention."
+        assert watch_once(ADDRESS, state, WEBHOOK)
+        assert post.call_args.args[-1] == Outcome.HEALTHY
 
 
 def test_watcher_retries_a_refused_down_after_restart_and_recovers_once(tmp_path: Path) -> None:
@@ -110,6 +137,14 @@ def test_discord_posts_the_product_link_with_the_notice(outcome: Outcome, label:
         assert post_notice(WEBHOOK, "Site", outcome, link=link)
         payload = json.loads(connection.return_value.request.call_args.args[2])
         assert payload["content"] == f"Site · {label}\n{link}"
+
+
+def test_discord_posts_without_a_link_when_no_origin_is_configured() -> None:
+    with patch("launchplane.down_alert.HTTPSConnection") as connection:
+        connection.return_value.getresponse.return_value.status = 204
+        assert post_notice(WEBHOOK, "Site", Outcome.DOWN, link="")
+        payload = json.loads(connection.return_value.request.call_args.args[2])
+        assert payload["content"] == "Site · Down"
 
 
 def test_sender_returns_failure_for_rate_limits_and_errors_that_contain_the_secret() -> None:
