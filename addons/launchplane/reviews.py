@@ -15,6 +15,7 @@ class ReleaseReview(models.Model):
     product_id = fields.Many2one("launchplane.product", required=True, ondelete="restrict", index=True)
     client_id = fields.Many2one("res.partner", required=True, ondelete="restrict")
     asked_by_id = fields.Many2one("res.users", readonly=True, ondelete="restrict")
+    relayed_by_id = fields.Many2one("res.users", readonly=True, ondelete="restrict")
     notice_id = fields.Many2one("mail.message", readonly=True, ondelete="set null")
     testing_id = fields.Many2one("launchplane.request", required=True, ondelete="restrict")
     baseline_id = fields.Many2one("launchplane.request", string="Production request", required=True, ondelete="restrict")
@@ -35,7 +36,13 @@ class ReleaseReview(models.Model):
     def _was_rejected(self) -> bool:
         return bool(
             self.search_count(
-                [("product_id", "=", self["product_id"].id), ("build", "=", self.build), ("decision", "=", "reject")], limit=1
+                [
+                    ("product_id", "=", self["product_id"].id),
+                    ("client_id", "=", self["client_id"].id),
+                    ("build", "=", self.build),
+                    ("decision", "=", "reject"),
+                ],
+                limit=1,
             )
         )
 

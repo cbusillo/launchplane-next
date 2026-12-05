@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Any, Literal, Self, cast
+from typing import Any, ClassVar, Literal, Self, cast
 
 from odoo import api, fields, http, models
 from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link, files_on_unread_messages
@@ -11,7 +13,7 @@ from odoo.exceptions import AccessError, UserError
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
-from launchplane.secret_boundary import JsonValue
+from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 
 from .client import is_client
 from .executor import executor_running, executor_stop
@@ -99,24 +101,64 @@ class LaneRegistration(models.Model):
             lane.change_number = change[1] if change else False
 
 
+class SavedHistory(models.AbstractModel):
+    _name = "launchplane.saved.history"
+    _description = "Masked request history"
+    _diagnostics: ClassVar[tuple[str, ...]] = ()
+
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        return super().create([self._storage_values(vals) for vals in vals_list])
+
+    def write(self, vals: dict[str, Any]) -> Literal[True]:
+        return super().write(self._storage_values(vals))
+
+    def _storage_values(self, vals: dict[str, Any]) -> dict[str, Any]:
+        return {f"saved_{name}" if name in self._diagnostics else name: value for name, value in vals.items()}
+
+    @api.depends(lambda self: cast(SavedHistory, self)._diagnostic_dependencies())  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_diagnostics(self) -> None:
+        from .boundary import HistoryChecks, mask_history
+
+        checks: HistoryChecks = {}
+        for record in self:
+            raw = record.sudo()
+            diagnostics = {name: raw[f"saved_{name}"] for name in self._diagnostics}
+            if not self.env.su and any(diagnostics.values()):
+                diagnostics = mask_history(record._history_request(), diagnostics, checks)
+            for name in self._diagnostics:
+                record[name] = diagnostics.get(name) if diagnostics.get(name) is not None else False
+
+    def _history_request(self) -> MoveRequest:
+        raise NotImplementedError
+
+    def _diagnostic_dependencies(self) -> list[str]:
+        return [f"saved_{name}" for name in self._diagnostics]
+
+
 class MoveRequest(models.Model):
     _name = "launchplane.request"
     _description = "Lane request"
-    _inherit = ("mail.thread", "mail.activity.mixin")
+    _inherit = ("mail.thread", "mail.activity.mixin", "launchplane.saved.history")
     _mail_post_access = "read"
     _rec_name = "generation"
+    _diagnostics: ClassVar[tuple[str, ...]] = ("override_reason", "release_changes", "answer", "error", "cancel_refused")
 
     product = fields.Char(string="Product name", required=True)
     product_id = fields.Many2one("launchplane.product", readonly=True, index=True)
     lane = fields.Char(string="Lane name", required=True)
     build = fields.Char()
     delete_data_set = fields.Char()
-    override_reason = fields.Char(readonly=True)
+    override_reason = fields.Char(compute="_compute_diagnostics")
+    saved_override_reason = fields.Char(groups=".")
     applied_settings = fields.Json(readonly=True)
     displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
-    release_changes = fields.Text(readonly=True, copy=False)
+    release_changes = fields.Text(compute="_compute_diagnostics")
+    saved_release_changes = fields.Text(groups=".", copy=False)
     release_asked_by_id = fields.Many2one("res.users", string="Release requested by", readonly=True, ondelete="restrict", copy=False)
+    release_client_id = fields.Many2one("res.partner", readonly=True, ondelete="restrict", copy=False)
     release_review_id = fields.Many2one("launchplane.release.review", readonly=True, ondelete="restrict", copy=False)
     release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)
     accepted_build = fields.Char(readonly=True)
@@ -155,11 +197,14 @@ class MoveRequest(models.Model):
         tracking=True,
     )
     ended_at = fields.Datetime()
-    answer = fields.Json()
-    error = fields.Text()
+    answer = fields.Json(compute="_compute_diagnostics")
+    saved_answer = fields.Json(groups=".")
+    error = fields.Text(compute="_compute_diagnostics")
+    saved_error = fields.Text(groups=".")
     cancel_asked_at = fields.Datetime()
     cancel_asked_by = fields.Char(string="Cancellation requested by", readonly=True)
-    cancel_refused = fields.Text()
+    cancel_refused = fields.Text(compute="_compute_diagnostics")
+    saved_cancel_refused = fields.Text(groups=".")
     replaced_by_id = fields.Many2one("launchplane.request")
     release_verdict = fields.Char()
     attempt_ids = fields.One2many("launchplane.attempt", "request_id")
@@ -169,6 +214,10 @@ class MoveRequest(models.Model):
     _place = models.UniqueIndex("(product, lane, stands) WHERE stands = 'working' OR (stands = 'waiting' AND work <> 'refreshing')")
     _refresh_place = models.UniqueIndex("(product, lane) WHERE stands = 'waiting' AND work = 'refreshing'")
 
+    def _history_request(self) -> MoveRequest:
+        return self
+
+    @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     @api.depends("stands", "create_date", "waiting_since", "retry_at", "needs_operator", "error", "product", "lane", "waiting_for")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_wait(self) -> None:
         waiting = self.filtered(lambda row: row.stands == "waiting")
@@ -303,23 +352,44 @@ class AttemptRecord(models.Model):
     _name = "launchplane.attempt"
     _description = "Request attempt"
     _rec_name = "request_id"
+    _inherit = "launchplane.saved.history"
+    _diagnostics: ClassVar[tuple[str, ...]] = ("ended",)
 
     request_id = fields.Many2one("launchplane.request", required=True, ondelete="cascade", index=True)
-    ended = fields.Char()
+    ended = fields.Char(compute="_compute_diagnostics")
+    saved_ended = fields.Char(groups=".")
     ended_at = fields.Datetime()
     event_ids = fields.One2many("launchplane.event", "attempt_id")
+
+    def _history_request(self) -> MoveRequest:
+        return self["request_id"]
 
 
 class EventRecord(models.Model):
     _name = "launchplane.event"
     _description = "Host action"
     _rec_name = "did"
+    _inherit = "launchplane.saved.history"
+    _diagnostics: ClassVar[tuple[str, ...]] = ("did", "error", "action", "outcome")
 
     attempt_id = fields.Many2one("launchplane.attempt", required=True, ondelete="cascade", index=True)
-    did = fields.Text(required=True)
-    error = fields.Text()
-    action = fields.Json()
-    outcome = fields.Json()
+    did = fields.Text(compute="_compute_diagnostics")
+    saved_did = fields.Text(required=True, groups=".")
+    error = fields.Text(compute="_compute_diagnostics")
+    saved_error = fields.Text(groups=".")
+    action = fields.Json(compute="_compute_diagnostics")
+    saved_action = fields.Json(groups=".")
+    outcome = fields.Json(compute="_compute_diagnostics")
+    saved_outcome = fields.Json(groups=".")
+
+    def _history_request(self) -> MoveRequest:
+        return self["attempt_id"]["request_id"]
+
+    @api.depends("did")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_display_name(self) -> None:
+        for event in self:
+            event.display_name = event.did or SECRET_REMOVED
 
 
 def readable_ids(targets: models.BaseModel) -> set[int]:
@@ -398,7 +468,7 @@ def with_history(row: MoveRequest, *, links: Mapping[str, set[int]] | None = Non
         lines: EventRecord = attempt["event_ids"]
         for event in lines:
             data = values(event, ("id", "create_date", "did", "error", "action", "outcome"))
-            events.append(data | {"at": data["create_date"], "attempt": number})
+            events.append(data | {"at": data["create_date"], "attempt": number, "did": data["did"] or SECRET_REMOVED})
     return Kept.model_validate(
         as_request(row, links=links).model_dump()
         | {"attempts": attempts, "events": events, "release_verdict": row.release_verdict or None}

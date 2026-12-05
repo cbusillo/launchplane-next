@@ -77,8 +77,9 @@ def is_reader() -> bool:
 def call_operation(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue], *, seconds: float) -> Reply:
     settings = cast(Mapping[str, JsonValue], env.context)  # pyright: ignore[reportUnknownMemberType]
     context = {key: settings[key] for key in ("lang", "tz", "allowed_company_ids") if key in settings}
-    credentialed = ("admission_masks", "cancel", "give_up", "sizing", "release_decision", "release_status")
-    bearer, session_id = authentication() if operation in credentialed else ("", "")
+    bearer, session_id = authentication()
+    if not (bearer or session_id):
+        raise OperationsUnavailable("The operation needs the caller's Launchplane authentication.")
     call = Call(operation=operation, user=env.uid, context=context, arguments=arguments, bearer=bearer, session_id=session_id)
     try:
         with closing(SocketConnection(seconds)) as connection:
@@ -109,6 +110,8 @@ def forward_operation(env: api.Environment, operation: Operation, arguments: dic
 def authentication() -> tuple[str, str]:
     from .controllers import current
 
+    if not http.request:
+        return "", ""
     authorization = current.httprequest.headers.get("Authorization", "").split(maxsplit=1)
     if len(authorization) == 2 and authorization[0].lower() == "bearer":
         return authorization[1], ""
@@ -116,10 +119,14 @@ def authentication() -> tuple[str, str]:
 
 
 def authenticated(env: api.Environment, call: Call) -> bool:
+    if call.user != env.uid:
+        return False
     if call.bearer:
         keys = cast(ApiKeys, cast(object, env["res.users.apikeys"]))
         # noinspection PyProtectedMember
         uid = keys._check_credentials(scope="launchplane", key=call.bearer)  # pyright: ignore[reportPrivateUsage]
+        if uid != env.uid and call.operation == "history":
+            uid = keys._check_credentials(scope="rpc", key=call.bearer)  # pyright: ignore[reportPrivateUsage]
         return uid == env.uid
     if not call.session_id:
         return False
@@ -201,14 +208,14 @@ def perform_for_actor(env: api.Environment, call: Call) -> Reply:
     from .inventory import read_for_actor
     from .people import can_operate
 
+    if not authenticated(env, call):
+        return Reply(status=401, body={"error": "The operation needs the caller's Launchplane authentication."})
     if call.operation == "inventory":
         return Reply(status=200, body=read_for_actor(env, call.arguments["host"]))
     if call.operation == "backup_health":
         return Reply(status=200, body=backup_health_for_actor(env, call.arguments["host"], call.arguments["data_sets"]))
     if call.operation == "history":
         return Reply(status=200, body=history_masks_for(env, call.arguments))
-    if not authenticated(env, call):
-        return Reply(status=401, body={"error": "The operation needs the caller's Launchplane authentication."})
     if call.operation == "sizing":
         from .sizing_status import read_sizing
 
