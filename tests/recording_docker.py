@@ -6,7 +6,7 @@ from typing import Any, cast
 import docker
 from docker.errors import APIError, NotFound
 
-from launchplane.docker_answers import files_in
+from launchplane.docker_answers import files_in, tar_of
 
 STARTED = "2026-11-15T20:00:00Z"
 NOT_READY = 2
@@ -41,6 +41,11 @@ class RecordingContainer:
         self.calls.append(call)
         if command in self.refuses:
             raise APIError(f"409 Conflict: cannot {command} {self.name}")
+
+    def get_archive(self, path: str) -> tuple[list[bytes], dict[str, Any]]:
+        if path not in self.files:
+            raise NotFound(f"Could not find the file {path} in container {self.name}")
+        return [tar_of(path.rsplit("/", 1)[1], self.files[path])], {}
 
     def put_archive(self, folder: str, archive: bytes) -> None:
         for name, (content, _changed_at) in files_in(archive).items():
