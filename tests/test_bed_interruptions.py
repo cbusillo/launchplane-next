@@ -423,6 +423,8 @@ def test_a_kill_with_no_cancel_finishes_the_release_and_the_gate_says_it_is_comm
         [*as_it_began(run)[1], *run.got(lane.builds[1])],
     )
     assert committed_to_the_one_instance_of(lane, run.asked["generation"], lane.builds[1])
+    if not lane.has_data and not pause.renamed and pause.hold != TURN:
+        assert [attempt["ended"] for attempt in run.ended["attempts"]] == ["interrupted", "done"]
 
 
 @pytest.mark.parametrize(("lane", "pause", "interruption"), every(CANCELS, renamed=True))

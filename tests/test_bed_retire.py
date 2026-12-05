@@ -132,20 +132,11 @@ def test_retiring_takes_the_name_away_first_then_the_copies_and_no_other_lane_ch
         wait_for(name_is_gone_and_copy_remains, seconds=30)
         assert held.status is None and held.failure is None
     assert (held.status, held.failure) == (200, None)
-    assert request_ended(request)["stands"] == "done"
-    assert lane_seen(read_running()) == LaneSeen(routed=False, copies=0)
-    assert other_lanes(read_running()) == before
-
-
-@pytest.mark.usefixtures("lane_serving_slow_build")
-def test_a_request_in_flight_when_the_lane_is_retired_gets_its_answer() -> None:
-    with request_in_flight() as held:
-        request = ask_to_retire()
-        wait_for(name_is_gone_and_copy_remains, seconds=30)
+    assert held.body["headers"]["Host"] == NAME
     ended = request_ended(request)
     assert (ended["stands"], ended["answer"]["outcome"]) == ("done", "retired"), ended
-    assert (held.failure, held.status) == (None, 200)
-    assert held.body["headers"]["Host"] == NAME
+    assert lane_seen(read_running()) == LaneSeen(routed=False, copies=0)
+    assert other_lanes(read_running()) == before
 
 
 @pytest.mark.usefixtures("lane_serving_slow_build")

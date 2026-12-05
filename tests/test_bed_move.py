@@ -8,16 +8,13 @@ import pytest
 
 from launchplane.proxy import PROXY_NAME, instance_url, route_file_of, route_text
 from tests.bed import (
-    ask,
     describe_bed_product,
-    kill_launchplane,
     move_lane,
     needs_test_bed,
     odoo_shell,
     on_scratch,
     read_running,
     register_bed_website,
-    request_ended,
     request_loop,
     retire,
     server_answering,
@@ -54,12 +51,6 @@ def lane_name_answer() -> dict[str, Any]:
 
 def serving_builds() -> list[str]:
     return [build for build, copy in lane_copies().items() if copy["receives_visitors_for"] == NAME]
-
-
-# Of this lane: another lane of the product on the same build must not pass for it.
-def copy_of_build_b_is_on_scratch() -> bool:
-    of_the_lane = f"--filter label=launchplane.product={PRODUCT} --filter label=launchplane.lane={LANE}"
-    return bool(on_scratch(f"docker ps --quiet {of_the_lane} --filter label=launchplane.build={BUILD_B}"))
 
 
 def copy_of_build_b_answers_the_proxy() -> bool:
@@ -120,15 +111,6 @@ def test_a_serving_copy_stopped_by_hand_shows_stopped_and_its_name_answers_nothi
 
 
 @pytest.mark.usefixtures("lane_serving_a")
-def test_asking_for_a_finished_move_again_changes_nothing() -> None:
-    move(BUILD_B)
-    before = lane_copies()
-    status, body = move(BUILD_B)
-    assert (status, body["outcome"]) == (200, "unchanged"), body
-    assert lane_copies() == before
-
-
-@pytest.mark.usefixtures("lane_serving_a")
 def test_a_build_that_fails_its_check_switches_nothing_and_leaves_no_copy() -> None:
     with request_loop(VISIT) as loop:
         status, body = move(BUILD_C)
@@ -137,21 +119,6 @@ def test_a_build_that_fails_its_check_switches_nothing_and_leaves_no_copy() -> N
     assert loop.failures == []
     assert loop.answers_in_order() == [ANSWER_A]
     assert list(lane_copies()) == [BUILD_A]
-
-
-@pytest.mark.usefixtures("lane_serving_a")
-def test_a_move_killed_before_the_switch_is_taken_up_again_and_finished_with_nobody_asking() -> None:
-    with request_loop(VISIT) as loop:
-        status, asked = ask(f"/lanes/{PRODUCT}/{LANE}/move", {"build": BUILD_B})
-        assert status == 202, asked
-        wait_for(copy_of_build_b_is_on_scratch, seconds=30)
-        kill_launchplane()
-        request = request_ended(asked["id"])
-    assert (request["stands"], request["answer"]["outcome"]) == ("done", "switched"), request
-    assert [attempt["ended"] for attempt in request["attempts"]] == ["interrupted", "done"]
-    assert loop.failures == []
-    assert loop.answers_in_order() == [ANSWER_A, ANSWER_B]
-    assert list(lane_copies()) == [BUILD_B]
 
 
 @pytest.mark.usefixtures("lane_serving_a")

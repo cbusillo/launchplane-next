@@ -326,6 +326,13 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     page = requests.get(urlunsplit(("http", bed.SCRATCH_ADDRESS, "/", "", "")), headers={"Host": f"testing.{site}.test"}, timeout=10)
     page.raise_for_status()
     assert page.text.strip() == WEBSITE_PAGE
+    before = [copy for copy in bed.read_running()["instances"] if copy["product"] == site and copy["lane"] == LANE]
+    assert len(before) == 1
+    status, admitted = ask(f"/lanes/{site}/{LANE}/move", {"build": WEBSITE_A})
+    assert status == 202, admitted
+    repeated = request_ended(admitted["id"])
+    assert (repeated["stands"], repeated["answer"]["outcome"]) == ("done", "unchanged"), repeated
+    assert [copy for copy in bed.read_running()["instances"] if copy["product"] == site and copy["lane"] == LANE] == before
     print("Website serves its build-specific page.", flush=True)  # noqa: T201
     move = f"/lanes/{odoo}/testing/move"
     headers = {"Idempotency-Key": str(uuid.uuid4())}
@@ -348,7 +355,11 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     )
     status, replay = ask(move, {"run": RUN}, headers=headers)
     assert status == 202 and replay["id"] == admitted["id"], replay
-    _, again = ask_and_wait(move, {"run": RUN}, 240)
+    status, fresh = ask(move, {"run": RUN})
+    assert status == 202, fresh
+    finished_again = request_ended(fresh["id"], seconds=240)
+    assert finished_again["stands"] == "done", finished_again
+    again = finished_again["answer"]
     assert (again["outcome"], again["data_set"], again["container_receiving_visitors"], again["did"]) == (
         "unchanged",
         moved["data_set"],
