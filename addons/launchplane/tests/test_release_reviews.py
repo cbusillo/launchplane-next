@@ -388,6 +388,19 @@ class TestReleaseReviews(HttpCase):
                 lanes.invitation_backup(str(self.product.name), BUILD, datetime.now(UTC))
             self.assertIsNone(admit.call_args.args[0].build)
 
+    def test_invitation_with_expired_production_data_requires_a_fresh_refresh(self) -> None:
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        expired = replace(self.proof.snapshot, created=datetime.now(UTC) - FRESHNESS - timedelta(seconds=1))
+        with (
+            patch.object(lanes, "testing_for_invitation", return_value=Mock()),
+            patch.object(lanes, "tested_proof", return_value=(None, [expired])),
+            patch.object(self.store, "eligible_replica", return_value=expired),
+            cast(TestCase, self).assertRaises(InvitationRefresh) as waiting,
+        ):
+            lanes.invitation_backup(str(self.product.name), BUILD, datetime.now(UTC), defer=True)
+        self.assertEqual((waiting.exception.asked.work, waiting.exception.asked.build), (Work.REFRESH, BUILD))
+
     def test_stale_review_screen_names_the_person_who_acts_next(self) -> None:
         self._sign_in(self.client)
         with (

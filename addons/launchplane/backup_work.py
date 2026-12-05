@@ -193,7 +193,7 @@ def send_backup(
             base = None
             name = f"replica-{captured.facts.registration}-{captured.facts.generation}"
         received = replicate(sender, receiver, captured, name, base=base)
-        prune_backups(from_storage, to_storage, captured.facts, restored)
+        prune_refresh_copies(from_storage, to_storage, captured.facts, restored)
         return received.snapshot
 
 
@@ -206,10 +206,10 @@ def matching_source_base(storage: Storage, captured: Snapshot, replica: Snapshot
     return adjacent if not adjacent.received and replica.matches(adjacent) else None
 
 
-def prune_backups(source: Storage, target: Storage, facts: BackupFacts, restored: Set[str]) -> None:
+def prune_refresh_copies(source: Storage, target: Storage, facts: BackupFacts, restored: Set[str]) -> None:
     now = datetime.now(UTC)
-    source.prune_backups(facts.product, facts.registration, now, restored, refresh_only=True)
-    target.prune_backups(facts.product, facts.registration, now, restored)
+    source.prune_refresh_copies(facts.product, facts.registration, now, restored, received=False)
+    target.prune_refresh_copies(facts.product, facts.registration, now, restored, received=True)
     abandoned_full_receives(source, target, facts.product, facts.registration)
 
 

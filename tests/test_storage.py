@@ -250,6 +250,34 @@ def test_pruning_an_expired_failed_release_keeps_the_protected_recovery_point() 
     run.assert_called_once_with("zfs", "destroy", "-d", "failed")
 
 
+def test_refresh_cleanup_never_selects_native_release_points_or_the_other_host_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime.now(UTC)
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="data",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="one",
+        files=True,
+        registration=12,
+    )
+    source = Snapshot("source", "1", now, facts)
+    target = Snapshot("target", "1", now, facts, received=True, copy_owner="shop/testing")
+    release = Snapshot("release", "2", now, facts.model_copy(update={"release_build": "shop:two"}))
+    foreign = Snapshot("foreign", "3", now, facts.model_copy(update={"registration": 13}), received=True)
+    wrong_owner = Snapshot("foreign-owner", "4", now, facts, received=True, copy_owner="other/testing")
+    storage = Storage("pool/guest", Mock())
+    prune = Mock()
+    monkeypatch.setattr(Storage, "backups", Mock(return_value=[source, target, release, foreign, wrong_owner]))
+    monkeypatch.setattr(Storage, "prune_snapshots", prune)
+    storage.prune_refresh_copies("shop", 12, now, received=False)
+    prune.assert_called_once_with([source], now, frozenset())
+    prune.reset_mock()
+    storage.prune_refresh_copies("shop", 12, now, received=True)
+    prune.assert_called_once_with([target], now, frozenset())
+
+
 def test_restored_odoo_files_keep_attachments_and_remove_copied_login_state(tmp_path: Path) -> None:
     filestore = tmp_path / "filestore"
     filestore.mkdir()

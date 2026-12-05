@@ -332,8 +332,8 @@ def product_row(
             product.backup_binding or "",
             control_backup_subject() if product.name == CONTROL_PRODUCT else observed.production_subjects.get(product_id),
         )
-        if product.backup_binding or product.name == CONTROL_PRODUCT
-        else {"backup_status": data.status, "backup": data.backup_age}
+        if product.backup_binding or product.name == CONTROL_PRODUCT or description.database is not None
+        else {"backup_status": "", "backup": ""}
     )
     return {
         "id": product_id,

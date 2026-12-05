@@ -417,15 +417,17 @@ class Storage:
         if damage is None or snapshot.partition("@")[0] in damage:
             raise ReplicaDamaged("ZFS reports data errors affecting the replica.")
 
-    def prune_backups(
-        self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset(), *, refresh_only: bool = False
+    def prune_refresh_copies(
+        self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset(), *, received: bool
     ) -> None:
         owned = [
             each
             for each in self.backups(product)
             if each.facts.registration == registration
             and each.facts.lane == "production"
-            and (not refresh_only or not each.facts.release_build)
+            and not each.facts.release_build
+            and each.received == received
+            and each.copy_owner in (None, f"{product}/testing")
         ]
         self.prune_snapshots(owned, now, restored)
 
