@@ -22,9 +22,10 @@ from launchplane.host_backup import BackupRefusal, BackupStatus
 from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.record import Asked, Gate, Interrupted, Refused, Stands
+from launchplane.record import Asked, Gate, Held, Interrupted, Refused, Stands
+from launchplane.steps import Switch, Switched
 from launchplane.storage import Storage
-from launchplane.telling import NOBODY
+from launchplane.telling import NOBODY, Witness
 
 from .. import release_reviews, requests
 from ..backup_work import matching_source_base
@@ -38,7 +39,7 @@ from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh
-from ..store import RequestStore, set_testing_hold
+from ..store import RequestStore, set_testing_hold, try_lane_turn
 
 BUILD = f"fixture@sha256:{'a' * 64}"
 BASELINE = f"fixture@sha256:{'b' * 64}"
@@ -104,7 +105,14 @@ class TestReleaseReviews(HttpCase):
             ]
         )
         cls.reading = ReleaseReading(cls.store, cls.proof, str(testing["generation"]), BASELINE, str(baseline["generation"]), (0, 0))
-        with patch.object(release_reviews, "observe", return_value=cls.reading):
+        cls.production_source = cls.production_source.model_copy(update={"generation": cls.reading.original})
+        production = patch.object(release_reviews, "current_production", return_value=cls.production_source)
+        production.start()
+        cast(type[TestCase], cls).addClassCleanup(production.stop)
+        with (
+            patch.object(release_reviews, "observe", return_value=cls.reading),
+            patch.object(release_reviews, "try_lane_turn", return_value=True),
+        ):
             cls.number = release_reviews.prepare_review(cls.env, cls.product, BUILD, "New invoice layout")
 
     def _sign_in(self, user: models.BaseModel) -> None:
@@ -443,6 +451,79 @@ class TestReleaseReviews(HttpCase):
         ):
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), fresh)
         refresh.assert_called_once_with(lanes.scratch, self.store, request, NOBODY, None)
+
+    def test_refresh_switch_rechecks_the_source_while_holding_production_turn(self) -> None:
+        request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "overlap")
+        action = Switch("testing.fixture.test", "candidate", request.generation, 1)
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        source = self.production_source.model_copy(update={"data_set": "new-production"})
+        held = False
+
+        @contextmanager
+        def turn(_product: str, _lane: str) -> Generator[Held]:
+            nonlocal held
+            held = True
+            try:
+                yield lambda: held
+            finally:
+                held = False
+
+        def current(_product: str) -> RunningInstance:
+            self.assertTrue(held)
+            return source
+
+        def switching(_action: Switch, witness: Witness) -> Switched:
+            self.assertTrue(held)
+            witness.hold()
+            return Switched("candidate", True)
+
+        settings: dict[str, object] = {}
+        with (
+            patch.object(self.store, "turn", side_effect=turn),
+            patch.object(self.store, "before_refresh_switch", return_value=nullcontext((False, settings))),
+            patch.object(self.store, "bind_refresh_settings"),
+            patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=Mock(active=Mock(data_set="old-testing"))))),
+            patch.object(lanes, "production_for_testing", side_effect=current),
+            patch.object(lanes, "take") as switch,
+        ):
+            with cast(TestCase, self).assertRaises(RefreshWaiting) as waiting:
+                lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY)
+            switch.assert_not_called()
+            self.assertFalse(held)
+            self.assertIn("Testing needs a fresh copy", str(waiting.exception))
+            source = self.production_source
+            switch.side_effect = switching
+            self.assertEqual(
+                lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY), Switched("candidate", True)
+            )
+            self.assertFalse(held)
+
+    def test_review_publication_rechecks_after_production_changes_and_sends_no_notice(self) -> None:
+        row = self._testing_request(BUILD)
+        newer = self.production_source.model_copy(update={"data_set": "new-production", "generation": "new-release"})
+
+        def production(_env: api.Environment, _reading: ReleaseReading) -> RunningInstance:
+            with self.store.turn(self.proof.product, "production") as held:
+                self.assertIsNone(held)
+            return newer
+
+        with (
+            patch.object(release_reviews, "current_production", side_effect=production) as reading,
+            patch.object(release_reviews, "notify_client") as notice,
+        ):
+            self._finish_testing(row, self.reading)
+        reading.assert_called_once()
+        notice.assert_not_called()
+        self.assertIn("Production changed", row["answer"]["release_review"]["waiting"])
+        self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]).ids, [self.number])
+
+    def test_review_transaction_turn_conflicts_with_worker_production_turn(self) -> None:
+        product = f"{self.proof.product}-overlap"
+        with self.store.turn(product, "production") as held:
+            self.assertIsNotNone(held)
+            self.assertFalse(try_lane_turn(self.env, product, "production"))
+        self.assertTrue(try_lane_turn(self.env, product, "production"))
 
     def test_initial_release_refuses_a_checked_copy_of_displaced_production_data(self) -> None:
         lanes = object.__new__(BedLanes)

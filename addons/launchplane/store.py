@@ -82,6 +82,12 @@ def lock_lane(env: api.Environment, product: str, lane: str) -> None:
     env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
 
 
+def try_lane_turn(env: api.Environment, product: str, lane: str) -> bool:
+    env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
+    result = env.cr.fetchone()  # pyright: ignore[reportUnknownMemberType]
+    return bool(result and result[0])
+
+
 def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -> datetime | None:
     lock_lane(env, str(product["name"]), "testing")
     # noinspection PyProtectedMember

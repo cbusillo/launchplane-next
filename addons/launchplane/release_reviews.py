@@ -13,6 +13,7 @@ from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.backup import FRESHNESS
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
+from launchplane.instance import RunningInstance
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
@@ -32,7 +33,7 @@ from .reports import Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, existing_decision, review_lock
 from .self_move import BedLanes, InvitationRefresh
-from .store import RequestStore, lock_lane, lock_requests
+from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 
 REVIEW_LIMIT = 4000
 
@@ -119,6 +120,16 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
         return review.ids[0]
 
 
+def current_production(env: api.Environment, reading: ReleaseReading) -> RunningInstance:
+    target = lane_host(env, reading.proof.product, "testing")
+    if target is None:
+        raise ReviewNotReady("Testing has no attached host.", "Testing operator")
+    host = target.connect(process_secrets, reading=True)
+    with closing(host.client):
+        lanes = BedLanes(host, TraefikProxy(host), reading.store)
+        return lanes.production_for_testing(reading.proof.product)
+
+
 def publish_review(
     env: api.Environment,
     product: Product,
@@ -129,6 +140,16 @@ def publish_review(
     proof = reading.proof
     if product["director_standing"] or not product["client_id"] or assignments(env, product) != reading.hosts:
         raise Refused("The product is no longer ready for a Client review.")
+    if not try_lane_turn(env, proof.product, "production"):
+        raise ReviewNotReady("Production is being changed. Request the review again when it finishes.", "Release requester")
+    try:
+        current_source = current_production(env, reading)
+    except (RefreshWaiting, ContainerHostError, DockerException, OSError) as error:
+        raise ReviewNotReady(
+            "Could not confirm production for this review. Request the review again.", "Testing operator"
+        ) from error
+    if current_source.generation != reading.original or not proof.snapshot.is_from_production(current_source):
+        raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
     model = records(env, MoveRequest)
     testing = completed(model, product, "testing", reading.testing)
     baseline = completed(model, product, "production", reading.original)
@@ -326,6 +347,8 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
         return {"waiting": opening.reason, "next_actor": opening.actor}
     try:
         review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
+    except ReviewNotReady as error:
+        return {"waiting": str(error), "next_actor": error.actor}
     except (Refused, CarriesASecret) as error:
         return {"waiting": str(error), "next_actor": "Release requester"}
     if review.decision:
