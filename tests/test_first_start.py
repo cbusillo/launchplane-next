@@ -11,7 +11,7 @@ from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResu
 from launchplane.instance import new_generation
 from launchplane.judge import Work
 from launchplane.product import Product
-from launchplane.record import Request, Stands
+from launchplane.record import Event, Kept, Request, Stands
 from launchplane.steps import Initialize, Outcome
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker
@@ -181,8 +181,14 @@ def work_first_start(
         cancel_asked_by=None,
     )
     record = Mock()
-    record.read.return_value = None
+    kept = Kept(**request.model_dump(), attempts=[], events=[])
+    record.read.return_value = kept
     record.end.return_value = True
+
+    def note(attempt: int, did: str, error: str | None) -> None:
+        kept.events.append(Event(id=len(kept.events) + 1, at=SINCE, attempt=attempt, did=did, error=error))
+
+    record.note.side_effect = note
 
     def asked(_request_id: int) -> bool:
         return cancel_asked()
@@ -261,27 +267,36 @@ def test_lost_reply_to_setting_a_pair_aside_cannot_leave_its_initializer_login_e
     assert enabled == {"i_other"}
 
 
-def test_cancelling_the_retry_sets_aside_the_pair_it_resumed(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("retry", [False, True], ids=["first-move", "retry"])
+def test_cancel_before_postgres_reports_the_pair_it_set_aside(retry: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     proxy = Given().proxy()
     lanes = lanes_on(proxy, first_start_product())
-    with monkeypatch.context() as patch:
-        patch.setattr(proxy.host, "create_data_set_volume", Mock(side_effect=ContainerHostRefused("volume refused")))
-        refused = work_first_start(lanes, EARLIER)
-    assert refused.stands is Stands.FAILED and refused.answer is None
-    [original] = lanes.read_status().reading.parts.data_sets
-    pair = original.data_set
+    pair: str | None = None
+    if retry:
+        with monkeypatch.context() as patch:
+            patch.setattr(proxy.host, "create_data_set_volume", Mock(side_effect=ContainerHostRefused("volume refused")))
+            refused = work_first_start(lanes, EARLIER)
+        assert refused.stands is Stands.FAILED and refused.answer is None
+        [original] = lanes.read_status().reading.parts.data_sets
+        pair = original.data_set
 
     def cancel_after_volume() -> bool:
-        [partial] = lanes.read_status().reading.parts.data_sets
+        nonlocal pair
+        pairs = lanes.read_status().reading.parts.data_sets
+        if not pairs:
+            return False
+        [partial] = pairs
         if not partial.volumes:
             return False
-        assert partial.data_set == pair and not partial.initializer
+        assert pair in (None, partial.data_set) and not partial.initializer and not partial.databases
+        pair = partial.data_set
         return True
 
     cancelled = work_first_start(lanes, GENERATION, cancel_asked=cancel_after_volume)
-    assert cancelled.stands is Stands.CANCELLED
+    assert cancelled.stands is Stands.CANCELLED and cancelled.answer
     [kept] = lanes.read_status().reading.parts.data_sets
     assert kept.data_set == pair and kept.set_aside and kept.volumes and not kept.databases
+    assert any(kept.data_set in line and "set aside" in line for line in cancelled.answer["put_back"])
     moved = work_first_start(lanes, new_generation())
     assert moved.stands is Stands.DONE and moved.answer
     assert moved.answer["outcome"] == Outcome.SWITCHED and moved.answer["data_set"] != pair
