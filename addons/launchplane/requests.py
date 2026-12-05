@@ -11,6 +11,7 @@ from odoo.exceptions import AccessError, UserError
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
+from launchplane.secret_boundary import JsonValue
 
 from .client import is_client
 from .executor import executor_running, executor_stop
@@ -38,7 +39,7 @@ def wait_fingerprint(error: str) -> str:
 PREVIEW = re.compile(r"preview-([1-9][0-9]*)")
 EXPECTED_WORK_SECONDS = 60
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
-REQUEST_LINKS = ("product_id", "lane_id", "blocked_by_id", "asked_by_id", "cancel_asked_by_id")
+REQUEST_LINKS = ("product_id", "lane_id", "blocked_by_id", "asked_by_id", "cancel_asked_by_id", "release_asked_by_id")
 
 
 class LaneRegistration(models.Model):
@@ -114,6 +115,8 @@ class MoveRequest(models.Model):
     applied_settings = fields.Json(readonly=True)
     displaced_data_set = fields.Char(readonly=True)
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
+    release_changes = fields.Text(readonly=True, copy=False)
+    release_asked_by_id = fields.Many2one("res.users", string="Release requested by", readonly=True, ondelete="restrict", copy=False)
     release_review_id = fields.Many2one("launchplane.release.review", readonly=True, ondelete="restrict", copy=False)
     release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)
     accepted_build = fields.Char(readonly=True)
@@ -329,13 +332,14 @@ def readable_ids(targets: models.BaseModel) -> set[int]:
 
 
 def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
-    actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"])
+    actors = readable_ids(rows["asked_by_id"] | rows["cancel_asked_by_id"] | rows["release_asked_by_id"])
     return {
         "product_id": readable_ids(rows["product_id"]),
         "lane_id": readable_ids(rows["lane_id"]),
         "blocked_by_id": readable_ids(rows["blocked_by_id"]),
         "asked_by_id": actors,
         "cancel_asked_by_id": actors,
+        "release_asked_by_id": actors,
     }
 
 
@@ -350,6 +354,7 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
             "build",
             "delete_data_set",
             "override_reason",
+            "release_changes",
             "run",
             "generation",
             "stands",
@@ -368,6 +373,11 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
             "create_date",
         ),
     )
+    answer: dict[str, Any] = data["answer"] or {}
+    if isinstance(invitation := answer.get("release_review"), dict):
+        from .release_reviews import live_invitation
+
+        data["answer"] = answer | {"release_review": live_invitation(row, cast(dict[str, JsonValue], invitation))}
     if not data["asked_by"]:
         data["asked_by"] = "Historical operator"
     data["overdue"] = bool(row.overdue)

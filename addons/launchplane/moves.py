@@ -30,7 +30,7 @@ from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, json_response
 from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
-from .people import can_hold_testing, can_operate
+from .people import can_hold_testing, can_operate, has_group
 from .reports import Product as ProductRecord
 from .requests import MoveRequest, records, with_history
 from .reviews import ReleaseReview
@@ -132,6 +132,27 @@ def can_leave_lane(lanes: Lanes, kept: Kept) -> bool:
     return not (BACK_SOON in lane.route.names or judged.left_by(kept.generation) or judged.shown_as(Shown.CONFLICTING, Shown.UNREAD))
 
 
+def release_asker(env: api.Environment, asked: Asked) -> Asked:
+    from .release_reviews import valid_text
+
+    if asked.release_changes is None and asked.release_asked_by_id is None:
+        return asked
+    if (
+        asked.work is not Work.MOVE
+        or asked.lane != "testing"
+        or is_control(asked.product, asked.lane)
+        or not asked.release_changes
+        or not valid_text(asked.release_changes)
+    ):
+        raise ProductError("A release request needs plain-text changes on a product testing move.")
+    actor = asked.release_asked_by_id or env.uid
+    user = env["res.users"].sudo().browse(actor).exists()
+    person = env(user=actor, su=False)
+    if not user or not user["active"] or not has_group(person, "base.group_user") or has_group(person, "launchplane.group_agent"):
+        raise ProductError("Name the active person who asked for the release.")
+    return asked.model_copy(update={"release_asked_by_id": actor})
+
+
 def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
@@ -143,13 +164,17 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
     actor = env.user["id"]
     try:
+        asked = release_asker(env, asked)
         target = lane_host(env, asked.product, asked.lane)
         if target is None:
             raise ProductError("This lane has no attached host.")
-        gate = read_admission_gate(env, asked.product, asked.lane, target)
+        gate = read_admission_gate(env, asked.product, asked.lane, target, release=asked.release_changes is not None)
         env.cr.rollback()
         store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
         admitted = store.admit(asked, actor, key)
+        from .release_reviews import project_review_answer
+
+        admitted = admitted.model_copy(update={"answer": gate.clean(project_review_answer(env, admitted.id, admitted.answer))})
         return located(admitted, admitted.id)
     except Refused as error:
         return error_response(str(error), HTTPStatus.CONFLICT)
@@ -161,18 +186,30 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
+def release_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
+    pending = records(review.env, MoveRequest).search(
+        [
+            ("product", "=", review["product_id"]["name"]),
+            ("lane", "in", ["testing", "production"]),
+            ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
+        ]
+    )
+    if lock and pending:
+        lock_requests(pending)
+    return pending.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
+
+
+def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
+    return pending.filtered(
+        lambda row: (
+            not (row.release_backup_reopened and not row.release_switch_sent and row.build != build and row["release_review_id"])
+        )
+    )[:1]
+
+
 def admit_accepted(store: RequestStore, review: ReleaseReview, proof: InvitationBackup, actor: int) -> MoveRequest:
-    env = review.env
-    requests = records(env, MoveRequest)
-    lanes = [("product", "=", proof.product), ("lane", "in", ["testing", "production"])]
-    active = requests.search([*lanes, ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value])])
-    if active:
-        lock_requests(active)
-    pending = active.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
-    if any(
-        not (row.release_backup_reopened and not row.release_switch_sent and row.build != proof.build and row["release_review_id"])
-        for row in pending
-    ):
+    pending = release_work(review, lock=True)
+    if release_blocker(pending, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
     replacement = store.keep_accepted(review, proof, actor)
     pending.write(
@@ -303,12 +340,35 @@ class Moves(http.Controller):
         return json_response({"hold_since": since.isoformat() if since else None}, HTTPStatus.OK)
 
     @bearer_post("/lanes/<product>/<lane>/move")
-    def move(self, product: str, lane: str, build: str | None = None, run: int | None = None, **other: object) -> http.Response:
+    def move(
+        self,
+        product: str,
+        lane: str,
+        build: str | None = None,
+        run: int | None = None,
+        release_changes: object = None,
+        release_asked_by_id: int | None = None,
+        **other: object,
+    ) -> http.Response:
         literal = isinstance(build, str) and bool(build) and run is None
         published = type(run) is int and run > 0 and build is None
         if other or not (literal or published):
             return error_response("Supply one build or one positive publishing run number.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        return self._admit(Asked(product=product, lane=lane, work=Work.MOVE, build=build, run=run))
+        if (release_changes is not None and not isinstance(release_changes, str)) or (
+            release_asked_by_id is not None and (type(release_asked_by_id) is not int or release_asked_by_id <= 0)
+        ):
+            return error_response("Supply release changes and the human asker's user number.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        return self._admit(
+            Asked(
+                product=product,
+                lane=lane,
+                work=Work.MOVE,
+                build=build,
+                run=run,
+                release_changes=release_changes,
+                release_asked_by_id=release_asked_by_id,
+            )
+        )
 
     @bearer_post("/lanes/<product>/<lane>/copy")
     def copy(self, product: str, lane: str, **body: object) -> http.Response:

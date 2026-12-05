@@ -38,7 +38,7 @@ process_secrets = HostSecrets()
 HISTORY_READ_SECONDS = 2
 HISTORY_FRESH_SECONDS = 15
 HISTORY_RECORDS = 256
-type HistoryKey = tuple[str, int, int | None, str]
+type HistoryKey = tuple[str, int, int | None, str, str]
 type Masks = frozenset[tuple[int, str]]
 type HistoryChecks = dict[HistoryKey, bool]
 MASK_LIST = TypeAdapter(frozenset[tuple[int, str]])
@@ -132,14 +132,14 @@ class MaskedGate(Gate):
         return masked(super().clean(value), self.masks, self.salt)
 
 
-def read_admission_gate(env: api.Environment, product: str, lane: str, target: Host) -> MaskedGate:
+def read_admission_gate(env: api.Environment, product: str, lane: str, target: Host, *, release: bool = False) -> MaskedGate:
     salt = token_hex(32)
     try:
         answer = call_operation(
             env,
             "admission_masks",
-            {"product": product, "lane": lane, "host": target.id, "address": target.address, "salt": salt},
-            seconds=ADMISSION_READ_SECONDS + 1,
+            {"product": product, "lane": lane, "host": target.id, "address": target.address, "salt": salt, "release": release},
+            seconds=ADMISSION_READ_SECONDS * (2 if release else 1) + 1,
         )
         if answer.status == 200:
             return MaskedGate(MASK_LIST.validate_python(answer.body), salt)
@@ -157,7 +157,9 @@ def masks_for_admission(env: api.Environment, arguments: dict[str, JsonValue]) -
     target = lane_host(env, product, lane)
     if target is None or (target.id, target.address) != (arguments["host"], arguments["address"]):
         raise ContainerHostError("The lane's assigned host changed before the check.")
-    return mask_answer(target, arguments["salt"], ADMISSION_READ_SECONDS)
+    return mask_answer(
+        target, arguments["salt"], ADMISSION_READ_SECONDS, release=(env, product) if arguments.get("release") else None
+    )
 
 
 def install() -> None:
@@ -201,7 +203,11 @@ def launchplane_model() -> str | None:
 
 def history_for_request(row: MoveRequest, body: JsonValue, checks: HistoryChecks | None = None) -> JsonValue:
     from .moves import request_host
+    from .release_reviews import project_review_answer
 
+    if isinstance(body, dict) and isinstance(answer := body.get("answer"), dict):
+        body = dict(body)
+        body["answer"] = project_review_answer(row.env, row.ids[0], answer)
     try:
         target = request_host(row)
     except ContainerHostError:
@@ -239,7 +245,7 @@ def keep_wait(row: MoveRequest, body: dict[str, JsonValue], safe: dict[str, Json
 
 
 def checked_history(row: MoveRequest, target: Host, body: JsonValue, checks: HistoryChecks) -> JsonValue:
-    key = (row.env.cr.dbname, row.env.uid, target.id, target.address)
+    key = (row.env.cr.dbname, row.env.uid, target.id, target.address, str(row.product) if row.release_changes else "")
     reading = history_reading(key)
     revision = sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     with reading.lock:
@@ -267,7 +273,7 @@ def refresh_masks(row: MoveRequest, target: Host, salt: str) -> Masks | None:
             row.env,
             "history",
             {"number": row.ids[0], "host": target.id, "address": target.address, "salt": salt},
-            seconds=HISTORY_READ_SECONDS + 0.5,
+            seconds=HISTORY_READ_SECONDS * (2 if row.release_changes else 1) + 0.5,
         )
         return MASK_LIST.validate_python(answer.body) if answer.status == 200 else None
     except OperationsUnavailable, ValidationError:
@@ -288,14 +294,37 @@ def history_masks_for(env: api.Environment, arguments: dict[str, JsonValue]) -> 
     target = request_host(row) if row else None
     if target is None or (target.id, target.address) != (arguments["host"], arguments["address"]):
         raise ContainerHostError("The request's assigned host changed before the check.")
-    return mask_answer(target, arguments["salt"], HISTORY_READ_SECONDS)
+    return mask_answer(
+        target, arguments["salt"], HISTORY_READ_SECONDS, release=(env, str(row.product)) if row.release_changes else None
+    )
 
 
-def mask_answer(target: Host, salt: JsonValue, seconds: int) -> JsonValue:
+def mask_answer(target: Host, salt: JsonValue, seconds: int, *, release: tuple[api.Environment, str] | None = None) -> JsonValue:
     if not isinstance(salt, str) or len(salt) != 64 or len(bytes.fromhex(salt)) != 32:
         raise ValueError("Redaction needs a salt.")
     masks = read_host_masks(target, salt, seconds)
+    if release is not None:
+        masks |= production_masks(*release, target, salt, seconds)
     return [list(mask) for mask in sorted(masks)]
+
+
+def production_masks(env: api.Environment, product: str, target: Host, salt: str, seconds: int) -> Masks:
+    from .backup_work import ProductionStorage
+    from .hosts import lane_host
+    from .store import RequestStore
+
+    host = target.connect(HostSecrets(), reading=True)
+    with closing(host.client):
+        source = ProductionStorage.for_product(RequestStore(env.registry, Gate(host)), product)
+        if source is not None:
+            with source.open(host, maintenance=True) as production:
+                production.client.api.timeout = seconds
+                production.inventory_deadline = monotonic() + seconds
+                return frozenset(fingerprint(secret, salt) for secret in production.read_secrets() if secret)
+    other = lane_host(env, product, "production")
+    if other is not None and other.address != target.address:
+        return read_host_masks(other, salt, seconds)
+    return frozenset()
 
 
 def read_host_masks(target: Host, salt: str, seconds: int) -> Masks:

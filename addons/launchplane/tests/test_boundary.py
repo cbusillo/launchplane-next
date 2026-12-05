@@ -1,14 +1,18 @@
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
-from unittest.mock import patch
+from typing import cast
+from unittest import TestCase
+from unittest.mock import Mock, patch
 
 from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
-from launchplane.record import Gate, Reply
+from launchplane.record import CarriesASecret, Gate, Reply
 from launchplane.secret_boundary import SECRET_REMOVED
 
+from .. import boundary
 from .. import requests as request_model
+from ..backup_work import ProductionStorage
 from ..boundary import process_secrets
 from ..executor import CRASH_LIMIT, CRASH_WINDOW_SECONDS, Crash, CrashWindow
 from ..requests import EXPECTED_WORK_SETTING
@@ -31,6 +35,21 @@ class TestSavedOutcome(TransactionCase):
         with patch.object(store, "open_attempt", return_value=nullcontext(attempt)):
             store.complete(attempt.ids[0], event.ids[0], DetailedReply(made=True, detail=WITNESS))
         self.assertEqual(event["outcome"], {"made": True, "detail": SECRET_REMOVED})
+
+    def test_release_notes_also_check_secrets_on_the_separate_production_host(self) -> None:
+        salt = "11" * 32
+        target, production, source = Mock(), Mock(), Mock()
+        production.read_secrets.return_value = ["invented production-only secret"]
+        source.open.return_value = nullcontext(production)
+        with (
+            patch.object(boundary, "read_host_masks", return_value=frozenset()),
+            patch.object(ProductionStorage, "for_product", return_value=source),
+        ):
+            masks = boundary.mask_answer(target, salt, 15, release=(self.env, "fixture"))
+        gate = boundary.MaskedGate(boundary.MASK_LIST.validate_python(masks), salt)
+        with cast(TestCase, self).assertRaises(CarriesASecret):
+            gate.refuse("invented production-only secret")
+        gate.refuse("ordinary release notes")
 
     def test_crashes_outside_the_window_expire_and_only_a_recurring_request_is_named(self) -> None:
         early = tuple(Crash(float(number), (7, 10 + number)) for number in range(CRASH_LIMIT - 1))

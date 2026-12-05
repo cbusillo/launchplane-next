@@ -66,6 +66,21 @@ class TestPublishing(TransactionCase):
         if kept is not None:
             self.assertEqual((kept.run, kept.build, kept.replaced_by), (self.asked.run, self.image, second.id))
 
+    def test_release_intent_is_part_of_the_testing_request_and_its_idempotency_key(self) -> None:
+        intent = self.asked.model_copy(update={"release_changes": "New layout", "release_asked_by_id": self.env.uid})
+        with patch.object(git_host, "published_build", return_value=self.image):
+            ordinary = self.store.admit(self.asked, self.env.uid, "ordinary")
+            requested = self.store.admit(intent, self.env.uid, "release")
+            replay = self.store.admit(intent, self.env.uid, "release")
+        self.assertNotEqual(requested.id, ordinary.id)
+        self.assertEqual(replay.id, requested.id)
+        self.assertEqual(replay.release_changes, intent.release_changes)
+        self.assertEqual(replay.release_asked_by_id, intent.release_asked_by_id)
+        with self.raises(Refused):
+            self.store.admit(intent.model_copy(update={"release_changes": "Different summary"}), self.env.uid, "release")
+        with self.raises(Refused):
+            self.store.admit(self.asked, self.env.uid, "release")
+
     def test_verification_failure_or_changed_publisher_leaves_the_lane_queue_alone(self) -> None:
         with self.raises(NotABuild):
             self.store.admit(self.asked.model_copy(update={"build": self.image, "run": None}), self.env.user["id"], "literal")
