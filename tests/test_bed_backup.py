@@ -9,7 +9,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from socket import socket
 from typing import Any
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
@@ -28,8 +27,9 @@ from launchplane.replication import BackupHost, Frames, ReplicaBase, replicate, 
 from launchplane.storage import Storage
 from launchplane.test_settings import CREDENTIAL
 from launchplane.zfs_clone import BACKUP
+from tests.backup_fixture import MISSING_PAIR, PORT
 from tests.bed import (
-    CONTROL_SHELL,
+    LAUNCHPLANE_URL,
     SCRATCH_ADDRESS,
     SCRATCH_SHELL,
     UnexpectedAnswer,
@@ -55,7 +55,38 @@ from tests.bed import (
 from tests.test_bed_odoo_executor import armed_for_address, point_reached
 
 REPLICA_ADDRESS = os.getenv("LAUNCHPLANE_REPLICA_ADDRESS")
-pytestmark = pytest.mark.skipif(not REPLICA_ADDRESS, reason="requires two assigned delegated ZFS beds")
+pytestmark = pytest.mark.skipif(not LAUNCHPLANE_URL, reason="requires a test bed")
+
+
+@pytest.fixture(autouse=True, scope="module")
+def require_backup_fixture() -> None:
+    if not all(
+        os.getenv(name)
+        for name in (
+            "LAUNCHPLANE_REPLICA_ADDRESS",
+            "LAUNCHPLANE_REPLICA_STORAGE_DATASET",
+            "LAUNCHPLANE_REPLICA_SCRATCH_SHELL",
+            "LAUNCHPLANE_BACKUP_FIXTURE_DIR",
+            "LAUNCHPLANE_BACKUP_PRIMARY_CA",
+            "LAUNCHPLANE_BACKUP_PEER_CA",
+        )
+    ):
+        pytest.fail(MISSING_PAIR)
+    credentials = Path(os.environ["LAUNCHPLANE_BACKUP_FIXTURE_DIR"])
+    if not all(
+        path.is_file()
+        for path in (
+            credentials / "cert.pem",
+            credentials / "key.pem",
+            Path(os.environ["LAUNCHPLANE_BACKUP_PRIMARY_CA"]),
+            Path(os.environ["LAUNCHPLANE_BACKUP_PEER_CA"]),
+        )
+    ):
+        pytest.fail(MISSING_PAIR)
+    if not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"):
+        pytest.fail("Set up the pinned Odoo image on the assigned backup beds.")
+
+
 REFRESH_SECONDS = 300
 
 REFRESH_FIXTURE = """
@@ -362,36 +393,12 @@ def on_bed(shell: list[str], *command: str) -> bytes:
 
 
 @contextmanager
-def connect(control: list[str], address: str, root: str, path: Path) -> Generator[BackupHost]:
-    path.mkdir(mode=0o700)
-    deploy = shlex.quote(odoo_directory())
-    prepared = (
-        f"cd {deploy} && name=$(sed -n 's/^LAUNCHPLANE_DEFAULT_HOST=//p' .env); "
-        "name=${name:-paired-scratch}; web=tls/hosts/$name/current; "
-        'generation=$(basename "$(readlink -f "$web")"); '
-    )
-    read_address = 'exec cat "tls/hosts/$name/address"'
-    sources = {
-        "ca.pem": '"$web/ca.pem"',
-        "cert.pem": '"$web/executor.pem"',
-        "key.pem": '"executor-tls/$name/$generation/key.pem"',
-    }
-    endpoint = on_bed(control, "sh", "-ec", prepared + read_address).decode().strip()
-    assert urlsplit(endpoint).hostname == address
-    try:
-        for name, remote in sources.items():
-            (path / name).write_bytes(on_bed(control, "sh", "-ec", prepared + f"exec cat {remote}"))
-            (path / name).chmod(0o600)
-        tls = TLSConfig(
-            client_cert=(str(path / "cert.pem"), str(path / "key.pem")),
-            ca_cert=str(path / "ca.pem"),
-            verify=True,
-        )
-        with closing(DockerClient(base_url=endpoint, tls=tls, version="1.47", timeout=5)) as client:
-            yield BackupHost(client, endpoint, Storage.on(client, endpoint, root))
-    finally:
-        for name in sources:
-            (path / name).unlink(missing_ok=True)
+def connect(address: str, root: str, ca: str) -> Generator[BackupHost]:
+    path = Path(os.environ["LAUNCHPLANE_BACKUP_FIXTURE_DIR"])
+    endpoint = f"tcp://{address}:{PORT}"
+    tls = TLSConfig(client_cert=(str(path / "cert.pem"), str(path / "key.pem")), ca_cert=ca, verify=True)
+    with closing(DockerClient(base_url=endpoint, tls=tls, version="1.47", timeout=5)) as client:
+        yield BackupHost(client, endpoint, Storage.on(client, endpoint, root))
 
 
 def cleanup(host: BackupHost, *data_sets: str) -> None:
@@ -400,16 +407,13 @@ def cleanup(host: BackupHost, *data_sets: str) -> None:
             host.storage.run("zfs", "destroy", "-r", dataset)
 
 
-def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_incremental_backup_replays_an_interruption_and_refuses_a_damaged_base(monkeypatch: pytest.MonkeyPatch) -> None:
     with (
-        connect(CONTROL_SHELL, SCRATCH_ADDRESS, os.environ["LAUNCHPLANE_STORAGE_DATASET"], tmp_path / "source") as source,
+        connect(SCRATCH_ADDRESS, os.environ["LAUNCHPLANE_STORAGE_DATASET"], os.environ["LAUNCHPLANE_BACKUP_PRIMARY_CA"]) as source,
         connect(
-            shlex.split(os.environ["LAUNCHPLANE_REPLICA_CONTROL_SHELL"]),
             os.environ["LAUNCHPLANE_REPLICA_ADDRESS"],
             os.environ["LAUNCHPLANE_REPLICA_STORAGE_DATASET"],
-            tmp_path / "replica",
+            os.environ["LAUNCHPLANE_BACKUP_PEER_CA"],
         ) as target,
     ):
         pair = f"backup-proof-{uuid4().hex[:12]}"
@@ -522,7 +526,6 @@ def drop_clone_reply(storage: Storage) -> Callable[..., str]:
     return run
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
 def test_replacing_the_client_registration_cannot_restore_the_former_clients_data() -> None:
     product = f"refresh-proof-{uuid4().hex[:10]}"
     image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
@@ -572,7 +575,6 @@ env.cr.commit()
 """)
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
 def test_verified_backup_and_preview_source_survive_testing_maintenance_and_rebuild() -> None:
     product = f"refresh-proof-{uuid4().hex[:10]}"
     image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
@@ -601,7 +603,6 @@ def test_verified_backup_and_preview_source_survive_testing_maintenance_and_rebu
         on_scratch(f"if docker image inspect {rebuilt} >/dev/null 2>&1; then docker image rm {rebuilt}; fi")
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
 def test_a_stopped_proxy_leaves_backup_unread_and_the_preview_waits_for_refreshed_testing() -> None:
     product = f"refresh-proof-{uuid4().hex[:10]}"
     image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
@@ -665,7 +666,6 @@ with closing(host.client):
     return int(fixture_shell(stopped + preview_request_code(image)).strip())
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
 def test_preview_inherits_serving_refresh_before_the_first_inventory_retry() -> None:
     product = f"refresh-proof-{uuid4().hex[:10]}"
     image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
@@ -845,7 +845,6 @@ requests.create({{"product": product.name, "product_id": product.id, "lane": "te
     return int(fixture_shell(rebuild + preview_request_code(image)).strip())
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires an invented Odoo site on the assigned beds")
 def test_held_refresh_leaves_maintenance_runnable_and_uses_a_verified_replica_on_override() -> None:
     product = f"refresh-proof-{uuid4().hex[:10]}"
     image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
@@ -1318,7 +1317,6 @@ except OSError:
 """
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_BACKUP_ODOO_IMAGE"), reason="requires the assigned Odoo bed image")
 def test_testing_jobs_can_reach_a_declared_endpoint_but_cannot_connect_to_its_direct_address() -> None:
     try:
         output = fixture_shell(EGRESS_PROOF.format(image=os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]))
