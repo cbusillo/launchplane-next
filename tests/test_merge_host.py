@@ -5,7 +5,16 @@ import httpx2
 import pytest
 from githubkit import GitHub
 
-from launchplane.git_host import GitHostError, MergeFixture, MergeHost, MergeRefused, merge_fixture, require_outside_train
+from launchplane.git_host import (
+    Change,
+    GitHostError,
+    MergeFixture,
+    MergeHost,
+    MergeReadiness,
+    MergeRefused,
+    merge_fixture,
+    require_outside_train,
+)
 
 FIXTURE = MergeFixture.model_validate(
     {
@@ -17,6 +26,40 @@ FIXTURE = MergeFixture.model_validate(
 )
 REPOSITORY = f"/repos/{FIXTURE.repository}"
 BASE = "a" * 40
+
+
+@pytest.mark.parametrize(
+    ("target", "default", "base", "reason"),
+    (
+        ("release", "main", BASE, "Changed target"),
+        ("main", "release", BASE, "Changed target"),
+        ("main", "main", "d" * 40, "default branch moved"),
+    ),
+)
+def test_write_rechecks_the_change_target_and_base_before_sending(target: str, default: str, base: str, reason: str) -> None:
+    change = Change(42, "Fixture", "main", BASE, "b" * 40, "open", MergeReadiness.READY, "c" * 40, False)
+    calls: list[str] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request.method)
+        return httpx2.Response(
+            200,
+            json={
+                "number": change.number,
+                "base": {"ref": target, "sha": base, "repo": {"id": FIXTURE.repository_id, "default_branch": default}},
+                "head": {"sha": change.head, "repo": {"id": FIXTURE.repository_id}},
+                "title": change.title,
+                "state": "open",
+                "draft": False,
+                "merged": False,
+                "mergeable_state": "clean",
+                "merge_commit_sha": change.candidate,
+            },
+        )
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client, pytest.raises(MergeRefused, match=reason):
+        MergeHost(client, FIXTURE).merge(change)
+    assert calls == ["GET"]
 
 
 def test_production_refuses_a_configured_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

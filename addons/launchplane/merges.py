@@ -7,6 +7,7 @@ from psycopg2 import OperationalError
 
 from launchplane.git_host import (
     Change,
+    ChangedTarget,
     Commit,
     GitHostError,
     MergeFixture,
@@ -67,6 +68,7 @@ def succeeded(commit: Commit, *, already: bool) -> Result:
     return Result(
         "already_merged" if already else "merged",
         "Already merged" if already else "Merged",
+        head=commit.parents[1],
         landed=commit.revision,
         status=HTTPStatus.OK,
     )
@@ -113,7 +115,7 @@ def internal_website(row: Product, fixture: MergeFixture) -> Publisher:
 
 def ready_change(host: MergeHost, source: Publisher, change: Change) -> Commit | Result:
     if change.target != host.target:
-        return waiting("The change must target the default branch.", "Change author")
+        return waiting(str(ChangedTarget()), "Change author")
     if change.state != "open":
         return waiting("The change must be open, ready and sourced from this repository.", "Change author")
     if change.readiness == MergeReadiness.CONFLICT:
@@ -136,20 +138,21 @@ def checked_candidate(host: MergeHost, source: Publisher, change: Change) -> Com
     candidate = host.commit(change.candidate)
     if candidate.parents != (change.base, change.head):
         return waiting("Waiting for a test merge of the current base and head.", "Git host")
-    proof = host.manifest(source, change)
-    if not proof or (proof.commit, proof.tree) != (candidate.revision, candidate.tree):
+    if not host.manifest(source, change, candidate):
         return waiting("Waiting for a build manifest for this test merge.", "CI")
     return candidate
 
 
 def landed_change(host: MergeHost, change: Change, head: str, receipt: MergeReceipt | None = None) -> Commit | Result:
+    if change.target != host.target or (receipt and change.target != receipt.target):
+        return waiting(str(ChangedTarget()), "Change author")
     landed = host.landed(change)
     if not landed or len(landed.parents) != 2:
         return unknown("Could not verify the merged head on the default branch.")
-    if landed.parents[1] != head:
+    if head and landed.parents[1] != head:
         return waiting("Changed head. The requested head did not land.", "Change author")
-    if receipt and (landed.parents[0], landed.tree, change.target) != (receipt.base, receipt.tree, receipt.target):
-        return unknown("The landed change differs from the recorded attempt.")
+    if receipt and (landed.parents[0], landed.tree) != (receipt.base, receipt.tree):
+        return waiting("The landed change differs from the recorded base or tested tree.")
     return landed
 
 
@@ -161,29 +164,34 @@ def finish(receipt: MergeReceipt, landed: str = "") -> None:
 def attempt(env: api.Environment, host: MergeHost, source: Publisher, number: int, head: str, reason: str) -> Result:
     receipts = records(env, MergeReceipt).sudo()
     pending = receipts.search([("repository", "=", str(host.fixture.repository_id)), ("finished", "=", False)], limit=1)
-    if pending and pending.change != number:
-        if not head or not reconcile(host, host.change(pending.change), str(pending.head), pending).landed:
-            return unknown(f"Launchplane must verify the earlier merge of Change {pending.change} first.")
-        pending = receipts.browse()
-    change = host.change(number)
-    if pending or change.merged:
+    change = host.change(pending.change if pending else number)
+    if pending:
+        if not change.merged:
+            finish(pending)
+        elif pending.change != number:
+            reconcile(host, change, "", pending)
+        if pending.change != number:
+            if not pending.finished:
+                return unknown(f"Launchplane must verify the earlier merge of Change {pending.change} first.")
+            change = host.change(number)
+            pending = receipts.browse()
+    if change.merged:
         result = reconcile(host, change, head, pending)
     else:
         result = evaluate_attempt(receipts, host, source, change, head, reason)
-    reported_head = head if result.landed and head else change.head
-    return replace(result, head=reported_head, title=change.title)
+    return replace(result, head=result.head or change.head, title=change.title)
 
 
 def reconcile(host: MergeHost, change: Change, head: str, pending: MergeReceipt) -> Result:
-    if not change.merged:
-        return unknown("The earlier merge has an unknown outcome. Read the change again when the git host has settled.")
-    expected = str(pending.head) if pending else head or change.head
+    expected = str(pending.head) if pending else head
     landed = landed_change(host, change, expected, pending)
     if isinstance(landed, Result):
+        if pending and landed.status == HTTPStatus.CONFLICT:
+            finish(pending)
         return landed
-    if pending and head:
+    if pending:
         finish(pending, landed.revision)
-    return succeeded(landed, already=True) if not head or head == expected else waiting("Changed head.", "Change author")
+    return succeeded(landed, already=True) if not head or head == landed.parents[1] else waiting("Changed head.", "Change author")
 
 
 def evaluate_attempt(receipts: MergeReceipt, host: MergeHost, source: Publisher, change: Change, head: str, reason: str) -> Result:
@@ -195,10 +203,9 @@ def evaluate_attempt(receipts: MergeReceipt, host: MergeHost, source: Publisher,
     if not head:
         return Result("ready", "Ready", "Administrator", status=HTTPStatus.OK)
     require_outside_train(host.fixture)
-    target = host.target
     host.require_fixture_scope()
-    if host.target != target or host.change(change.number) != change:
-        return waiting("The change or its base moved. Read the current change before merging.", "Change author")
+    if host.target != change.target:
+        return waiting(str(ChangedTarget()), "Change author")
     host.rules(change.base)
     receipt = receipts.create(
         {
@@ -219,7 +226,7 @@ def evaluate_attempt(receipts: MergeReceipt, host: MergeHost, source: Publisher,
     except MergeRefused as error:
         finish(receipt)
         return waiting(str(error))
-    observed = landed_change(host, host.change(change.number), head, receipt)
+    observed = landed_change(host, host.change(change.number, target=change.target), head, receipt)
     if isinstance(observed, Result):
         return observed
     finish(receipt, observed.revision)

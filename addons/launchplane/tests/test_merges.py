@@ -9,7 +9,7 @@ from odoo import fields
 from odoo.tests import TransactionCase
 from psycopg2 import OperationalError
 
-from launchplane.git_host import Change, Commit, MergeFixture, MergeHost, MergeReadiness, MergeRefused, TestMerge
+from launchplane.git_host import Change, ChangedTarget, Commit, MergeFixture, MergeHost, MergeReadiness, MergeRefused, TestMerge
 from launchplane.workflow import Publisher
 
 from .. import merges
@@ -98,7 +98,7 @@ class TestMerges(TransactionCase):
         self.host.merge.assert_not_called()
 
     def test_build_of_a_different_test_merge_waits_even_if_host_is_green(self) -> None:
-        self.host.manifest.return_value = TestMerge(commit=HEAD, tree=TREE)
+        self.host.manifest.return_value = None
         result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
         self.assertEqual(result.status, HTTPStatus.CONFLICT)
         self.assertIn("build manifest for this test merge", result.reason)
@@ -114,18 +114,49 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.head, HEAD)
         self.host.merge.assert_not_called()
 
-    def test_dropped_connection_after_dispatch_keeps_the_receipt_across_lock_reacquisition(self) -> None:
+    def test_open_change_closes_an_interrupted_receipt_and_allows_a_retry(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
-        self.host.merge.side_effect = OperationalError("Connection lost during the merge.")
+        self.host.merge.side_effect = OperationalError("Connection lost before the merge was sent.")
         first = merges.run(admin, FIXTURE.product, 42, HEAD, "Internal documentation")
         self.assertEqual(first.status, HTTPStatus.SERVICE_UNAVAILABLE)
         receipt = self.receipts.search([("repository", "=", str(FIXTURE.repository_id))])
         self.assertEqual(receipt.reason, "Internal documentation")
         self.assertFalse(receipt.finished)
-        self.assertEqual(merges.run(admin, FIXTURE.product, 43, HEAD, "Internal").status, HTTPStatus.SERVICE_UNAVAILABLE)
-        self.host.change.return_value = replace(CHANGE, merged=True)
-        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
-        result = merges.run(admin, FIXTURE.product, 42, HEAD, "Internal documentation")
-        self.assertEqual(result.outcome, "already_merged")
-        self.assertEqual(result.landed, LANDED)
+
+        def observe(number: int, *, target: str = "") -> Change:
+            return replace(CHANGE, number=number, merged=bool(target))
+
+        self.host.change.side_effect = observe
+        self.assertEqual(merges.run(admin, FIXTURE.product, 43).outcome, "ready")
+        self.assertTrue(receipt.finished)
+        self.assertFalse(receipt.landed)
         self.host.merge.assert_called_once_with(CHANGE)
+        self.host.merge.side_effect = None
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        self.assertEqual(merges.run(admin, FIXTURE.product, 42, HEAD, "Internal documentation").outcome, "merged")
+        self.assertEqual(self.host.merge.call_count, 2)
+
+    def test_read_after_a_lost_merge_response_closes_the_receipt_without_another_write(self) -> None:
+        admin = self.env(user=self.admin.ids[0], su=False)
+        self.host.merge.side_effect = OperationalError("Connection lost after the merge was sent.")
+        first = merges.run(admin, FIXTURE.product, 42, HEAD, "Internal documentation")
+        self.assertEqual(first.status, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.host.change.return_value = replace(CHANGE, head=LANDED, merged=True)
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        result = merges.run(admin, FIXTURE.product, 42)
+        self.assertEqual(result.outcome, "already_merged")
+        self.assertEqual(result.head, HEAD)
+        self.assertEqual(result.landed, LANDED)
+        receipt = self.receipts.search([("repository", "=", str(FIXTURE.repository_id))])
+        self.assertTrue(receipt.finished)
+        self.assertEqual(receipt.landed, LANDED)
+        self.assertEqual(merges.run(admin, FIXTURE.product, 42).head, HEAD)
+        self.host.merge.assert_called_once_with(CHANGE)
+
+    def test_target_change_in_readback_returns_conflict(self) -> None:
+        self.host.change.side_effect = [CHANGE, ChangedTarget()]
+        admin = self.env(user=self.admin.ids[0], su=False)
+        result = merges.run(admin, FIXTURE.product, 42, HEAD, "Internal documentation")
+        self.assertEqual(result.status, HTTPStatus.CONFLICT)
+        self.assertIn("Changed target", result.reason)
+        self.host.change.assert_called_with(42, target=CHANGE.target)

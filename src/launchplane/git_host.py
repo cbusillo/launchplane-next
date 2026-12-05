@@ -203,6 +203,11 @@ class MergeRefused(GitHostError):
     pass
 
 
+class ChangedTarget(MergeRefused):
+    def __init__(self) -> None:
+        super().__init__("Changed target. The change must target the current default branch.")
+
+
 class MergeReadiness(StrEnum):
     READY = "ready"
     CONFLICT = "conflict"
@@ -362,11 +367,15 @@ class MergeHost:
         )["repository"]["pullRequest"]
         return value["headRefOid"] == change.head and value["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
 
-    def change(self, number: int) -> Change:
+    def change(self, number: int, *, target: str = "") -> Change:
         value = self.read(f"{self.path}/pulls/{number}")
         base, head = value["base"], value["head"]
         if (value["number"], base["repo"]["id"]) != (number, self.fixture.repository_id):
             raise GitHostError("The git host returned a different change.")
+        if target and (base["ref"] != target or base["repo"]["default_branch"] != target):
+            raise ChangedTarget
+        if not isinstance(value["merged"], bool) or value["state"] not in ("open", "closed"):
+            raise GitHostError("The git host did not confirm the change's merge status.")
         state = "draft" if value["draft"] else value["state"]
         if head["repo"] is None or head["repo"]["id"] != self.fixture.repository_id:
             state = "foreign"
@@ -388,21 +397,36 @@ class MergeHost:
             raise GitHostError("The git host returned a different revision.")
         return Commit(revision, value["tree"]["sha"], tuple(parent["sha"] for parent in value["parents"]))
 
-    def manifest(self, source: Publisher, change: Change) -> TestMerge | None:
+    def manifest(self, source: Publisher, change: Change, candidate: Commit) -> TestMerge | None:
         owner, name = source.repository.split("/", 1)
-        runs = self.client.rest.actions.list_workflow_runs(
-            owner, name, source.workflow.rsplit("/", 1)[-1], event="pull_request", head_sha=change.head, per_page=1
-        ).parsed_data.workflow_runs
-        if not runs or runs[0].conclusion != "success":
-            return None
-        run = runs[0]
-        if run.event != "pull_request" or run.head_sha != change.head:
-            return None
-        try:
-            manifest = verified_manifest(self.client, source, run.id)
-        except NotABuild:
-            return None
-        return manifest.test_merge if manifest.source_commit == change.head else None
+        runs = self.client.rest.paginate(
+            self.client.rest.actions.list_workflow_runs,
+            lambda response: response.parsed_data.workflow_runs,
+            owner,
+            name,
+            source.workflow.rsplit("/", 1)[-1],
+            event="pull_request",
+            head_sha=change.head,
+            status="success",
+            per_page=100,
+        )
+        missing: GitHostError | None = None
+        for run in runs:
+            if (run.event, run.head_sha, run.conclusion) != ("pull_request", change.head, "success"):
+                continue
+            try:
+                manifest = verified_manifest(self.client, source, run.id)
+            except NotABuild:
+                continue
+            except GitHostError as error:
+                missing = error
+                continue
+            proof = manifest.test_merge
+            if proof and (manifest.source_commit, proof.commit, proof.tree) == (change.head, candidate.revision, candidate.tree):
+                return proof
+        if missing:
+            raise missing
+        return None
 
     def landed(self, change: Change) -> Commit | None:
         if not change.merged or change.target != self.target or not change.candidate:
@@ -416,6 +440,13 @@ class MergeHost:
         return self.read(path, per_page=1)["status"] in ("ahead", "identical")
 
     def merge(self, change: Change) -> None:
+        latest = self.change(change.number, target=change.target)
+        if latest.head != change.head:
+            raise MergeRefused("Changed head. Open the current change before merging.")
+        if latest.base != change.base:
+            raise MergeRefused("The default branch moved. Read the current change before merging.")
+        if latest.state != "open" or latest.merged or (latest.readiness, latest.candidate) != (change.readiness, change.candidate):
+            raise MergeRefused("The change's readiness changed. Read the current change before merging.")
         try:
             response = self.client.request(  # pyright: ignore[reportUnknownMemberType]
                 "PUT", f"{self.path}/pulls/{change.number}/merge", json={"sha": change.head, "merge_method": "merge"}
