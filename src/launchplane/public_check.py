@@ -2,7 +2,6 @@ import asyncio
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import StrEnum
 from ipaddress import IPv6Address, ip_address
 from socket import AF_INET, AddressFamily
 from typing import Final
@@ -11,6 +10,7 @@ from urllib.parse import SplitResult, urljoin, urlsplit
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, ThreadedResolver
 from aiohttp.abc import ResolveResult
 
+from launchplane.down_alert import Outcome as Outcome
 from launchplane.proxy import access_refused, health_status_ok, health_url, page_redirect, page_text, product_page_identity
 
 REFERENCE: Final = "https://www.google.com/generate_204"
@@ -22,12 +22,6 @@ DNS_NAME: Final = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.ASCII | re.IGNOR
 SIGN_IN_PATHS: Final = frozenset(
     {"/authentik/login", "/web/login", "/login", "/signin", "/sign-in", "/accounts/login", "/users/sign_in"}
 )
-
-
-class Outcome(StrEnum):
-    HEALTHY = "Healthy"
-    DOWN = "Down"
-    STUCK = "Stuck"
 
 
 @dataclass(frozen=True)

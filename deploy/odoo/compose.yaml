@@ -76,6 +76,8 @@ services:
     env_file:
       - path: ./private/registry.env
         required: false
+      - path: ./private/alerts.env
+        required: false
     command: ["odoo", "lane_worker", "-c", "/etc/odoo.conf"]
   reader:
     <<: *odoo

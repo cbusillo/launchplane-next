@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
-from odoo import fields, models
+from odoo import fields, models, sql_db
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
 from odoo.tests import TransactionCase
@@ -235,6 +236,53 @@ class TestHome(TransactionCase):
         self.assertEqual(check.outcome, Outcome.STUCK)
         self.assertTrue(check.observed)
         self.assertFalse(check.checked)
+
+    def test_two_workers_cannot_sample_the_same_database_at_once(self) -> None:
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = sql_db.db_connect(self.env.cr.dbname).cursor
+        stop = Event()
+        with ThreadPoolExecutor(max_workers=1) as other:
+
+            def overlap(_registry: Registry, _stop: Event) -> None:
+                other.submit(home.sweep_public_checks, registry, stop).result(timeout=10)
+
+            with patch.object(home, "sample_public_checks", side_effect=overlap) as sample:
+                home.sweep_public_checks(registry, stop)
+                sample.assert_called_once()
+            with patch.object(home, "sample_public_checks") as sample:
+                home.sweep_public_checks(registry, stop)
+                sample.assert_called_once()
+
+    def test_alert_retries_until_accepted_and_stuck_never_sends(self) -> None:
+        product = self._product("External site")
+        product.public_address = "https://example.com"
+        number = product.ids[0]
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        at = datetime.now(UTC).replace(microsecond=0)
+        stop = Event()
+        with (
+            patch.dict(os.environ, {"DISCORD_LAUNCHPLANE_WEBHOOK": "test-sender"}),
+            patch.object(self.env.cr, "commit"),
+            patch.object(home, "post_notice", side_effect=[False, True, True]) as post,
+        ):
+            samples = [
+                Outcome.DOWN,
+                Outcome.STUCK,
+                Outcome.DOWN,
+                Outcome.DOWN,
+                Outcome.STUCK,
+                Outcome.DOWN,
+                Outcome.DOWN,
+                Outcome.HEALTHY,
+                Outcome.HEALTHY,
+            ]
+            for index, (outcome, calls) in enumerate(zip(samples, [0, 0, 0, 1, 1, 2, 2, 3, 3], strict=True)):
+                result = {number: Result(outcome, at=at + timedelta(seconds=30 * index))}
+                home.save_public_checks(self.env, home.public_targets(self.env), result)
+                home.send_public_notices(registry, result, stop)
+                self.assertEqual(post.call_count, calls)
+            self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.DOWN, Outcome.HEALTHY])
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")

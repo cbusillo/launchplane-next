@@ -76,6 +76,14 @@ For emergency recovery, stop `launchplane-production-release.timer` and let any 
 
 If the signed-out write check closes the door, repair the door with the timer stopped. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
 
+### Send Down and recovery alerts
+
+Supply the existing `DISCORD_LAUNCHPLANE_WEBHOOK` in the private worker environment file, `deploy/odoo/private/alerts.env`. The check worker retries failed deliveries on subsequent conclusive checks. An interruption after Discord accepts a notice can repeat it on the next run.
+
+The infrastructure seat installs the [address check units](deploy/monitoring) on prox-01 and puts `src/launchplane/down_alert.py` at `/usr/local/lib/launchplane/down_alert.py`. This timer uses the existing heartbeat's Discord credential. The prox-main heartbeat still monitors the host. Look for the address check in `journalctl -u launchplane-address-check`. The last observation and delivery state live at `/var/lib/launchplane-address-check/state.json`.
+
+The public address check expects the sign-in redirect. A closed release is quiet for up to ten minutes from the first observation, and a release that needs a person alerts immediately. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
+
 ## Odoo on bed 1
 
 Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
