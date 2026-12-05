@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest import TestCase
@@ -29,14 +30,17 @@ from launchplane.instance import (
 )
 from launchplane.judge import judge, web_addresses_judged
 from launchplane.product import Product
+from launchplane.record import Gate
 from launchplane.running import running_answer
 from launchplane.sizing import Limit, Size
 
 from .. import inventory
+from ..boundary import process_secrets
 from ..people import visible_products
 from ..provenance import recorded_volume
 from ..sizing_status import lane_parts, sizing_label
 from ..status import select_products
+from ..store import RequestStore
 
 
 class TestRunning(TransactionCase):
@@ -144,6 +148,41 @@ class TestRunning(TransactionCase):
             self.assertEqual(lanes.filtered_domain([("product", "=", "assigned")]).with_user(client)["product"], "assigned")
             with cast(TestCase, self).assertRaises(AccessError):
                 lanes.filtered_domain([("product", "=", "private")]).with_user(client).read(["product"])
+
+    def test_live_parts_of_a_reassigned_product_are_still_selected_for_probes(self) -> None:
+        group = self.env.ref("launchplane.group_client")
+        admin = self.env.ref("base.user_admin")
+        client = self.env["res.users"].create(
+            {"name": "New Client", "login": "reassigned-inventory", "group_ids": [fields.Command.set(group.ids)]}
+        )
+        product = self.env["launchplane.product"].create(
+            {"name": "assigned", "client_id": admin["partner_id"].id, "responsible_id": admin.id}
+        )
+        row = self.env["launchplane.request"].create(
+            {
+                "product": "assigned",
+                "product_id": product.id,
+                "lane": "testing",
+                "work": "moving",
+                "release_client_id": admin["partner_id"].id,
+                "release_changes": "Previous release",
+                "release_asked_by_id": admin.id,
+            }
+        )
+        product["client_id"] = client["partner_id"]
+        new_client = self.env(user=client.ids[0], su=False)
+        store = RequestStore(self.env.registry, Gate(process_secrets), new_client)
+        part = RunningInstance(
+            product="assigned",
+            lane="testing",
+            build="page",
+            container="web",
+            state=InstanceState.RUNNING,
+            networks=(),
+            generation=row["generation"],
+        )
+        with patch.object(store, "transaction", return_value=nullcontext(new_client)):
+            self.assertEqual(inventory.visible_generations(store, OnHost([part], [], [], []), {product.ids[0]}), {row["generation"]})
 
     def test_a_recreated_volume_cannot_inherit_an_earlier_creation_receipt(self) -> None:
         start = datetime(2026, 1, 1, microsecond=500_000, tzinfo=UTC)

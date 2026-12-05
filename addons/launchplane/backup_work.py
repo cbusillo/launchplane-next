@@ -94,13 +94,19 @@ def release_snapshot(lanes: Lanes, source: ContainerHost, store: RequestStore, r
         (
             entry
             for entry in storage.backups(product)
-            if entry.facts.generation == generation and entry.facts.registration == request.product_id
+            if entry.facts.generation == generation
+            and entry.facts.registration == request.product_id
+            and entry.facts.lane == lane
+            and not entry.received
+            and not entry.facts.release_build
         ),
         None,
     )
-    if existing is not None and not reading.route.in_maintenance:
-        return existing
     serving = reading.active if not reading.route.in_maintenance else next(iter(reading.instances), None)
+    if existing is not None and not reading.route.in_maintenance:
+        if serving is None or not existing.is_from_production(serving):
+            raise Stopped("Production changed while this refresh was interrupted. Request a new testing refresh.")
+        return existing
     pair = reading.data_set(serving.data_set) if serving else None
     if serving is None or serving.build is None or pair is None or not source.inspect_data(pair).storage_ready:
         raise RefreshWaiting("Production has no verified paired data set to back up.", "Production operator")
@@ -124,6 +130,8 @@ def release_snapshot(lanes: Lanes, source: ContainerHost, store: RequestStore, r
             raise Stopped(begun.error or "Production did not enter maintenance for the backup.")
         witness.hold()
         source.require_idle_storage(pair.data_set, (*pair.volumes, *pair.files))
+        if existing is not None and not existing.is_from_production(serving):
+            raise Stopped("Production changed while this refresh was interrupted. Request a new testing refresh.")
         return existing or storage.capture(facts)
     finally:
         reopen(lanes, product, generation, maintain)
@@ -189,7 +197,7 @@ def send_backup(
             base = None
             name = f"replica-{captured.facts.registration}-{captured.facts.generation}"
         received = replicate(sender, receiver, captured, name, base=base)
-        prune_backups(from_storage, to_storage, captured.facts, restored)
+        prune_refresh_copies(from_storage, to_storage, captured.facts, restored)
         return received.snapshot
 
 
@@ -199,13 +207,13 @@ def matching_source_base(storage: Storage, captured: Snapshot, replica: Snapshot
         adjacent = storage.read_backup(name)
     except ContainerHostRefused:
         return None
-    return adjacent if replica.matches(adjacent) else None
+    return adjacent if not adjacent.received and replica.matches(adjacent) else None
 
 
-def prune_backups(source: Storage, target: Storage, facts: BackupFacts, restored: Set[str]) -> None:
+def prune_refresh_copies(source: Storage, target: Storage, facts: BackupFacts, restored: Set[str]) -> None:
     now = datetime.now(UTC)
-    source.prune_backups(facts.product, facts.registration, now, restored, refresh_only=True)
-    target.prune_backups(facts.product, facts.registration, now, restored)
+    source.prune_refresh_copies(facts.product, facts.registration, now, restored, received=False)
+    target.prune_refresh_copies(facts.product, facts.registration, now, restored, received=True)
     abandoned_full_receives(source, target, facts.product, facts.registration)
 
 

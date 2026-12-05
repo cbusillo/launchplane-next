@@ -596,7 +596,7 @@ class Lanes:
                 original=original,
                 rollback_verified=writes.verified if writes else False,
             )
-            step = updating.decide(protected, cancel, self.host.inspect_data)
+            step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
                 if not target.published and isinstance(literal := product.named_build(target.product, target.build), Stop):
                     return literal
@@ -626,6 +626,22 @@ class Lanes:
         if deferred is not None:
             self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result
+
+    def first_start_recorded(self, _step: steps.Initialize) -> bool:
+        return False
+
+    def protect_first_start(self, step: updating.Decided, witness: Witness) -> updating.Decided:
+        if isinstance(step, steps.Initialize) and step.unopened and self.first_start_was_used(step, witness):
+            return Stop(f"The data set {step.found.data_set} was initialized or served before. Its database needs the operator.")
+        return step
+
+    def first_start_was_used(self, step: steps.Initialize, witness: Witness) -> bool:
+        generation = step.found.first_start_generation
+        return self.first_start_recorded(step) or (
+            generation is not None
+            and self.gate(witness).verdict(web_address_of(step.target.product, step.target.lane), generation).verdict
+            is Verdict.COMMITTED
+        )
 
     def take_release_close(
         self,

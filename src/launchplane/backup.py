@@ -5,7 +5,8 @@ from typing import Final
 
 from pydantic import BaseModel, Field
 
-from launchplane.zfs_clone import BACKUP, RESUME_GUID
+from launchplane.instance import RunningInstance
+from launchplane.zfs_clone import BACKUP, COPY_OWNER, RESUME_GUID
 
 RETENTION: Final = timedelta(days=30)
 FRESHNESS: Final = timedelta(hours=24)
@@ -33,12 +34,22 @@ class Snapshot:
     created: datetime
     facts: BackupFacts
     received: bool = False
+    copy_owner: str | None = None
 
     def matches(self, received: Snapshot) -> bool:
         return (self.guid, self.created, self.facts) == (received.guid, received.created, received.facts)
 
     def needs_refresh_at(self, invitation: datetime) -> bool:
         return self.created + FRESHNESS < invitation
+
+    def is_from_production(self, source: RunningInstance | BackupFacts) -> bool:
+        facts = self.facts
+        return source.lane == facts.lane == "production" and (
+            facts.product,
+            facts.data_set,
+            facts.build,
+            facts.settings_revision,
+        ) == (source.product, source.data_set, source.build, source.settings_revision)
 
 
 def snapshots_from_zfs(listing: str) -> list[Snapshot]:
@@ -56,7 +67,8 @@ def snapshots_from_zfs(listing: str) -> list[Snapshot]:
             row["guid"],
             datetime.fromtimestamp(int(row["creation"]), UTC),
             BackupFacts.model_validate_json(row[BACKUP]),
-            row["receipt"] == "received" or row.get(RESUME_GUID) == row["guid"],
+            row["receipt"] == "received" or row.get(RESUME_GUID) == row["guid"] or row.get(COPY_OWNER, "-") != "-",
+            row[COPY_OWNER] if row.get(COPY_OWNER, "-") != "-" else None,
         )
         for name, row in snapshots.items()
         if BACKUP in row

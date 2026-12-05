@@ -53,8 +53,8 @@ def prove_volumes(env: api.Environment, reading: Reading, rows: dict[Stamp, Move
     events = records(env, EventRecord).search(
         [
             ("attempt_id.request_id.product_id", "in", list(set(owners.values()))),
-            ("did", "in", [note for volumes in notes.values() for note in volumes.values()]),
-            ("error", "=", False),
+            ("saved_did", "in", [note for volumes in notes.values() for note in volumes.values()]),
+            ("saved_error", "=", False),
         ]
     )
     windows: dict[tuple[int, str, str, str], list[Window]] = defaultdict(list)
@@ -115,10 +115,10 @@ def resolve(env: api.Environment, reading: Reading, products: set[int] | None) -
     domain = fields.Domain("generation", "in", sorted(host_generations(reading)))
     if products is not None:
         domain &= fields.Domain("product_id", "in", sorted(products))
-    found = records(env, MoveRequest).search(domain)
+    found = records(env(su=True), MoveRequest).search(domain)
     rows = {(str(r.product), str(r.lane), str(r.generation)): r for r in found}
     owners: Owners = {stamp: r["product_id"].id for stamp, r in rows.items() if r["product_id"]}
-    reading = prove_volumes(env, reading, rows, owners)
+    reading = prove_volumes(found.env, reading, rows, owners)
     if products is not None:
         reading = select_products(reading, owners)
     descriptions: dict[int, Product | ProductError] = {}

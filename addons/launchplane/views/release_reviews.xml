@@ -23,6 +23,7 @@
                 <section t-foreach="reviews" t-as="row" class="border rounded p-3 mb-3">
                     <h2 class="h4"><span t-field="row.product_id.display_name"/> · Release <t t-out="row.id"/></h2>
                     <p t-if="row.asked_by_id">Requested by <span t-field="row.asked_by_id.name"/></p>
+                    <p t-if="row.relayed_by_id">Relayed by <span t-field="row.relayed_by_id.name"/></p>
                     <h3 class="h6">What changed</h3>
                     <div class="text-break mb-3" t-field="row.changes"/>
                     <p class="text-break">Reviewed build · <code t-out="row.build"/><br/>

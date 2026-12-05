@@ -266,6 +266,7 @@ class Initialize:
     target: LaneBuild
     found: DataSet
     command: tuple[str, ...]
+    unopened: bool = False
 
 
 # The gate makes it only from the routes file as it was `read`. With nothing `to` send visitors to, the route is removed.

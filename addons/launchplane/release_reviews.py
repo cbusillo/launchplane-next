@@ -13,6 +13,7 @@ from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.backup import FRESHNESS
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
+from launchplane.instance import RunningInstance
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
@@ -21,8 +22,9 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from .backup_work import ProductionStorage
-from .backups import InvitationBackup
+from .backups import Backup, InvitationBackup
 from .boundary import process_secrets
+from .client import is_client
 from .controllers import current, json_response
 from .hosts import default_host_record, lane_host
 from .moves import SLUG, admit_accepted, release_blocker, release_work
@@ -32,9 +34,10 @@ from .reports import Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, existing_decision, review_lock
 from .self_move import BedLanes, InvitationRefresh
-from .store import RequestStore, lock_lane, lock_requests
+from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 
 REVIEW_LIMIT = 4000
+CLIENT_CHANGED = "Ask again for a release to the product's current Client."
 
 
 @dataclass(frozen=True)
@@ -90,9 +93,9 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
         if original_build == build:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
         if inviting:
-            proof = lanes.invitation_backup(name, build, datetime.now(UTC), defer=True, testing=serving)
+            proof = lanes.invitation_backup(name, build, datetime.now(UTC), defer=True, testing=serving, production=original)
         else:
-            proof, _ = lanes.tested_proof(serving, registration, build, datetime.now(UTC))
+            proof, _ = lanes.tested_proof(serving, registration, build, datetime.now(UTC), production=original)
             if proof is None:
                 raise ReviewNotReady(
                     "Testing needs a fresh verified backup restore before accepting this release.", "Testing operator"
@@ -119,6 +122,16 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
         return review.ids[0]
 
 
+def current_production(env: api.Environment, reading: ReleaseReading) -> RunningInstance:
+    target = lane_host(env, reading.proof.product, "testing")
+    if target is None:
+        raise ReviewNotReady("Testing has no attached host.", "Testing operator")
+    host = target.connect(process_secrets, reading=True)
+    with closing(host.client):
+        lanes = BedLanes(host, TraefikProxy(host), reading.store)
+        return lanes.production_for_testing(reading.proof.product)
+
+
 def publish_review(
     env: api.Environment,
     product: Product,
@@ -129,12 +142,24 @@ def publish_review(
     proof = reading.proof
     if product["director_standing"] or not product["client_id"] or assignments(env, product) != reading.hosts:
         raise Refused("The product is no longer ready for a Client review.")
+    if not try_lane_turn(env, proof.product, "production"):
+        raise ReviewNotReady("Production is being changed. Request the review again when it finishes.", "Release requester")
+    try:
+        current_source = current_production(env, reading)
+    except (RefreshWaiting, ContainerHostError, DockerException, OSError) as error:
+        raise ReviewNotReady(
+            "Could not confirm production for this review. Request the review again.", "Testing operator"
+        ) from error
+    if current_source.generation != reading.original or not proof.snapshot.is_from_production(current_source):
+        raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
     model = records(env, MoveRequest)
     testing = completed(model, product, "testing", reading.testing)
     baseline = completed(model, product, "production", reading.original)
     description = reading.store.description(product)
     values = reading.store.accepted_values(env, proof, description)
     reading.store.gate.refuse(changes)
+    asker = intent["release_asked_by_id"].id if intent is not None else env.uid
+    relayer = relay_for(intent)
     reviews = records(env, ReleaseReview)
     domain = fields.Domain("product_id", "=", product.id)
     pending = reviews.search(domain, limit=1)
@@ -156,7 +181,10 @@ def publish_review(
         and pending.build == proof.build
         and pending.baseline == reading.baseline
         and pending["client_id"] == product["client_id"]
-        and (intent is None or pending["backup_id"].id == values["accepted_backup_id"])
+        and pending["testing_id"] == testing
+        and pending["baseline_id"] == baseline
+        and pending["backup_id"].id == values["accepted_backup_id"]
+        and (intent is None or (pending["asked_by_id"].id == asker and pending["relayed_by_id"].id == relayer))
     ):
         return pending
     source = description.odoo or description.publisher
@@ -164,7 +192,8 @@ def publish_review(
         {
             "product_id": product.id,
             "client_id": product["client_id"].id,
-            "asked_by_id": intent["release_asked_by_id"].id if intent is not None else env.uid,
+            "asked_by_id": asker,
+            "relayed_by_id": relayer,
             "testing_id": testing.id,
             "baseline_id": baseline.id,
             "backup_id": values["accepted_backup_id"],
@@ -176,6 +205,16 @@ def publish_review(
         }
     )
     return review
+
+
+def relay_for(intent: MoveRequest | None) -> int | bool:
+    if intent and intent["asked_by_id"] != intent["release_asked_by_id"]:
+        return intent["asked_by_id"].id
+    return False
+
+
+def has_current_client(intent: MoveRequest) -> bool:
+    return bool(intent["release_client_id"] and intent["release_client_id"] == intent["product_id"]["client_id"])
 
 
 @dataclass(frozen=True)
@@ -203,7 +242,7 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
             ("stands", "=", Stands.DONE),
             ("build", "=", build),
             ("release_asked_by_id", "!=", False),
-            ("release_changes", "!=", False),
+            ("saved_release_changes", "!=", False),
         ],
         order="id desc",
         limit=1,
@@ -225,6 +264,8 @@ def plan_opening(store: RequestStore, attempt: int, build: str) -> Opening | Non
 def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
     number = intent.ids[0]
     product: Product = intent["product_id"]
+    if not has_current_client(intent):
+        return Opening(number, reason=CLIENT_CHANGED, actor="Release requester")
     if product["director_standing"]:
         return Opening(number, reason="Standing acceptance. No Client review.", actor="Release requester")
     try:
@@ -244,7 +285,7 @@ def reconcile_opening(store: RequestStore) -> None:
     with store.transaction() as env:
         rows = records(env, MoveRequest)
         row = rows.search(
-            [*store.on_host(), ("stands", "=", Stands.DONE), ("release_changes", "!=", False), ("retry_at", "<=", now)],
+            [*store.on_host(), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False), ("retry_at", "<=", now)],
             order="retry_at,id",
             limit=1,
         )
@@ -259,7 +300,7 @@ def reconcile_opening(store: RequestStore) -> None:
             if not row.retry_at or row.retry_at > now:
                 return
             latest = row.search(
-                [("product_id", "=", row["product_id"].id), ("stands", "=", Stands.DONE), ("release_changes", "!=", False)],
+                [("product_id", "=", row["product_id"].id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
                 order="ended_at desc,id desc",
                 limit=1,
             )
@@ -313,6 +354,8 @@ def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
 def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -> dict[str, JsonValue]:
     env = intent.env
     product: Product = intent["product_id"]
+    if not has_current_client(intent):
+        return {"waiting": CLIENT_CHANGED, "next_actor": "Release requester"}
     if product["director_standing"]:
         return {"waiting": "Standing acceptance. No Client review.", "next_actor": "Release requester"}
     if opening.refresh is not None:
@@ -324,8 +367,14 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
         return {"waiting": opening.reason, "next_actor": opening.actor}
     try:
         review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
+    except ReviewNotReady as error:
+        return {"waiting": str(error), "next_actor": error.actor}
     except (Refused, CarriesASecret) as error:
         return {"waiting": str(error), "next_actor": "Release requester"}
+    return opened_review(review, intent)
+
+
+def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonValue]:
     if review.decision:
         return {"review": review.ids[0], "decision": str(review.decision), "next_actor": None}
     if not review["notice_id"]:
@@ -345,11 +394,16 @@ def save_opening(row: MoveRequest, opening: Opening, store: RequestStore) -> Non
     if intent.stands != Stands.DONE or intent["product_id"] != row["product_id"]:
         return
     result = store.gate.clean(opening_result(store, opening, intent))
+    client = intent["release_client_id"]
     intent.retry_at = (
         datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN) if opening.retry else False
     )
     for request_row in row | intent:
-        request_row["answer"] = (request_row["answer"] or {}) | {"release_review": result}
+        if request_row != intent and (
+            not client or (request_row["release_client_id"] and request_row["release_client_id"] != client)
+        ):
+            continue
+        request_row.write({"answer": (request_row["answer"] or {}) | {"release_review": result}, "release_client_id": client.id})
 
 
 def completed(model: MoveRequest, product: Product, lane: str, generation: str) -> MoveRequest:
@@ -372,8 +426,13 @@ def valid_text(text: str) -> bool:
     return bool(text.strip()) and len(text) <= REVIEW_LIMIT and "\0" not in text
 
 
+def visible_request(row: MoveRequest, env: api.Environment) -> MoveRequest:
+    visible = row.with_env(env)
+    return visible if not visible or visible.has_access("read") else visible.browse()
+
+
 def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
-    row = review._request()  # pyright: ignore[reportPrivateUsage]
+    row = visible_request(review._request(), review.env(su=False))  # pyright: ignore[reportPrivateUsage]
     decided = review["decided_at"]
     number = row.ids[0] if row else None
     return Reply(
@@ -459,12 +518,19 @@ def save_decision(
 def match_review(review: ReleaseReview, reading: ReleaseReading) -> InvitationBackup:
     proof = reading.proof
     product: Product = review["product_id"]
-    if reading.baseline != review.baseline:
+    if reading.baseline != review.baseline or review["baseline_id"].generation != reading.original:
         raise ReviewNotReady("Production changed. Request a new release review.", "Release requester")
     if proof.registration != product.id or proof.build != review.build or assignments(review.env, product) != reading.hosts:
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")
     if proof.snapshot.needs_refresh_at(datetime.now(UTC)):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
+    backup: Backup = review["backup_id"]
+    if (
+        review["testing_id"].generation != reading.testing
+        or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
+        or not reading.store.matches_testing(backup, proof)
+    ):
+        raise ReviewNotReady("The checked testing restore changed. Request a new release review.", "Testing operator")
     invited = review["invited_at"]
     if not isinstance(invited, datetime):
         raise Refused("The tested backup's review time could not be confirmed.")
@@ -481,16 +547,19 @@ def refusal_actor(refusal: str) -> str:
     return "Control administrator" if refusal == RELEASE_HELD else "Release requester"
 
 
-def review_wait(review: ReleaseReview) -> dict[str, JsonValue] | None:
+def review_wait(review: ReleaseReview, env: api.Environment) -> dict[str, JsonValue] | None:
     if review["product_id"]["client_id"] != review["client_id"] or review["product_id"]["director_standing"]:
         return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
     blocker = release_blocker(release_work(review), str(review.build))
     if blocker:
+        visible = visible_request(blocker, env)
         return {
-            "error": str(blocker.wait_reason or f"Waiting for request {blocker.id} to finish."),
-            "next_actor": str(blocker.next_actor or "Lane worker"),
+            "error": str(visible.wait_reason or f"Waiting for request {visible.id} to finish.")
+            if visible
+            else "Waiting for earlier lane work to finish.",
+            "next_actor": str(visible.next_actor or "Lane worker"),
         }
     try:
         check_review_age(review)
@@ -501,16 +570,23 @@ def review_wait(review: ReleaseReview) -> dict[str, JsonValue] | None:
 
 def invitation_review(row: MoveRequest, number: int) -> ReleaseReview:
     review = records(row.env(su=True), ReleaseReview).browse(number).exists()
-    if not review or review["product_id"] != row["product_id"]:
+    if not review or review["product_id"] != row["product_id"] or not can_read_invitation(row.env, review):
         raise NotFound("No release review is available for this request.")
     return review
+
+
+def can_read_invitation(env: api.Environment, review: ReleaseReview) -> bool:
+    if env.su or not is_client(env):
+        return True
+    partner = env.user["partner_id"]
+    return review["client_id"] == partner == review["product_id"]["client_id"] and not review["product_id"]["director_standing"]
 
 
 def refresh_wait(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, JsonValue]:
     number = saved.get("refresh")
     if type(number) is not int:
         return saved
-    refresh = records(row.env(su=True), MoveRequest).browse(number).exists()
+    refresh = records(row.env, MoveRequest).search([("id", "=", number)], limit=1)
     if not refresh or refresh["product_id"] != row["product_id"] or refresh.work != Work.REFRESH:
         return {"waiting": "The testing refresh could not be read.", "next_actor": "Testing operator"}
     if refresh.stands in (Stands.WAITING, Stands.WORKING):
@@ -534,14 +610,14 @@ def live_invitation(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, 
     except NotFound:
         return {"waiting": "The release review could not be read.", "next_actor": "Release requester"}
     if review.decision:
-        return decision_state(review)
-    if wait := review_wait(review):
+        return decision_state(review, row.env)
+    if wait := review_wait(review, row.env):
         return {"review": number, "waiting": wait["error"], "next_actor": wait["next_actor"]}
     return {"review": number, "waiting": "Checking the release review.", "next_actor": "Testing operator"}
 
 
-def decision_state(review: ReleaseReview) -> dict[str, JsonValue]:
-    request_row = review._request()  # pyright: ignore[reportPrivateUsage]
+def decision_state(review: ReleaseReview, env: api.Environment) -> dict[str, JsonValue]:
+    request_row = visible_request(review._request(), env)  # pyright: ignore[reportPrivateUsage]
     return {
         "review": review.ids[0],
         "decision": str(review.decision),
@@ -554,7 +630,7 @@ def decision_state(review: ReleaseReview) -> dict[str, JsonValue]:
 
 def request_review(env: api.Environment, number: int) -> ReleaseReview:
     row = records(env, MoveRequest).search([("id", "=", number)], limit=1)
-    answer: dict[str, JsonValue] = row["answer"] or {} if row else {}
+    answer: dict[str, JsonValue] = row.sudo()["saved_answer"] or {} if row else {}
     saved = answer.get("release_review")
     if not isinstance(saved, dict) or type(review := saved.get("review")) is not int:
         raise NotFound("No release review is available for this request.")
@@ -596,17 +672,17 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
     try:
         review = request_review(env, number) if from_request else review_for(env, number)
         if from_request and review.decision:
-            return Reply(status=200, body=decision_state(review))
+            return Reply(status=200, body=decision_state(review, env))
         if from_request and not review["notice_id"]:
             return Reply(
                 status=409,
                 body={"error": "The Client has no readable notification destination.", "next_actor": "Control administrator"},
             )
-        if wait := review_wait(review):
+        if wait := review_wait(review, env):
             return Reply(status=409, body=wait)
         reading = observe(review.env, review["product_id"], str(review.build))
         if from_request and review.decision:
-            return Reply(status=200, body=decision_state(review))
+            return Reply(status=200, body=decision_state(review, env))
         match_review(review, reading)
         return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
     except NotFound as error:
@@ -651,7 +727,7 @@ def browser_session() -> None:
 
 
 def shown_status(review: ReleaseReview) -> dict[str, JsonValue]:
-    if wait := review_wait(review):
+    if wait := review_wait(review, current.env):
         return wait
     try:
         reply = call_operation(current.env, "release_status", {"number": review.ids[0]}, seconds=45)

@@ -28,14 +28,17 @@ from launchplane.data_set import (
     DATA_PATH,
     DATABASE_ADDRESS,
     DATABASE_NAME,
+    FIRST_SET_UP_SCRIPT,
     FIRST_START_COMMITTED,
     READY_COMMAND,
+    SET_UP_COMPLETE,
     SET_UP_PATH,
     SET_UP_SCRIPT,
     THROWAWAY_PASSWORD_VARIABLE,
     login_of,
     psql_command,
     server_environment,
+    variable_value,
 )
 from launchplane.docker_answers import (
     BUILD_LABEL,
@@ -714,18 +717,16 @@ class ContainerHost:
         found, pair = step.found, step.found.data_set
         name = f"initializer-{uuid5(NAMESPACE_OID, pair).hex}"
         with observing(), attempting(f"Resolving the first start of {pair}", self.address):
-            writer = self.find_container(name)
-            if writer is not None:
-                expected = data_set_labels(step.target.product, step.target.lane, pair) | {PART_LABEL: "initializer"}
-                if not expected.items() <= writer.labels.items():
-                    raise ContainerHostError(f"The container named {name} does not belong to this first start.")
-                writer.stop(timeout=RETIRE_GRACE_SECONDS)
+            writer = self.stop_initializer(step, name)
             if not found.databases:
                 if writer is not None:
                     raise ContainerHostError(f"The database of initializer {name} is missing. Its commit cannot be read.")
                 self.set_aside(step)
                 return
             database = found.databases[0].container
+            if step.unopened and writer is None and self.stop_incomplete_database(found.databases[0]):
+                self.set_aside(step)
+                return
             if found.databases[0].state == InstanceState.STOPPED:
                 self.start_database(database)
             self.await_database(database)
@@ -742,6 +743,15 @@ class ContainerHost:
             self.retire_container(name, by)
         if refusal is not None and not committed and not by.cancel_asked():
             raise ContainerHostRefused(f"The first start of {pair} failed. The pair was set aside. {refusal}")
+
+    def stop_initializer(self, step: Initialize, name: str) -> Container | None:
+        writer = self.find_container(name)
+        if writer is not None:
+            expected = data_set_labels(step.target.product, step.target.lane, step.found.data_set) | {PART_LABEL: "initializer"}
+            if not expected.items() <= writer.labels.items():
+                raise ContainerHostError(f"The container named {name} does not belong to this first start.")
+            writer.stop(timeout=RETIRE_GRACE_SECONDS)
+        return writer
 
     def first_start_committed(self, database: str, pair: str, login: str = "") -> bool | None:
         check = psql_command(FIRST_START_COMMITTED, app=DATABASE_NAME, pair=pair, settle=str(bool(login)), login=login)
@@ -935,6 +945,8 @@ class ContainerHost:
     def restore_data_set(self, restore: RestoreDataSet) -> None:
         if restore.snapshot.facts.product != restore.product:
             raise ContainerHostRefused("The backup belongs to a different product.")
+        if restore.snapshot.facts.lane == "production" and (restore.lane != "testing" or not restore.scrub_odoo_files):
+            raise ContainerHostRefused("Production data must enter testing through the private scrub path.")
         self.discard_restores(restore.product, restore.lane, restore.generation, other_than=restore.data_set)
         self.require_idle_storage(restore.data_set, (), stopped_too=True)
         self.prepare_restore_network(restore)
@@ -1058,8 +1070,38 @@ class ContainerHost:
     def start_set_up(self, database: Container) -> None:
         if self.storage is not None:
             self.storage.stop_snapshot(self.client, database.labels[DATA_SET_LABEL])
-        database.put_archive(str(SET_UP_PATH.parent), tar_of(SET_UP_PATH.name, SET_UP_SCRIPT.encode()))  # pyright: ignore[reportUnknownMemberType]
+        script = FIRST_SET_UP_SCRIPT if database.labels[DATA_SET_LABEL].startswith("first-") else SET_UP_SCRIPT
+        database.put_archive(str(SET_UP_PATH.parent), tar_of(SET_UP_PATH.name, script.encode()))  # pyright: ignore[reportUnknownMemberType]
         database.start()
+
+    @staticmethod
+    def container_file(database: Container, path: PurePosixPath) -> bytes | None:
+        try:
+            chunks, _ = database.get_archive(str(path))  # pyright: ignore[reportUnknownMemberType]
+        except NotFound:
+            return None
+        file = files_in(b"".join(chunks)).get(path.name)
+        if file is None:
+            raise ContainerHostError(f"Docker did not return the file {path} from {database.name}.")
+        return file[0]
+
+    def postgres_file(self, database: Container, name: str) -> bytes | None:
+        details = checked(DOCKER_CONTAINER_DETAILS, database.attrs, f"description of {database.name}")
+        directory = variable_value(details.config.environment or [], "PGDATA")
+        if not directory or not PurePosixPath(directory).is_absolute():
+            raise ContainerHostError(f"The database {database.name} does not name its PostgreSQL data directory.")
+        return self.container_file(database, PurePosixPath(directory) / name)
+
+    def stop_incomplete_database(self, found: DataSetDatabase) -> bool:
+        if found.state not in (InstanceState.STOPPED, InstanceState.RESTARTING):
+            return False
+        database = self.client.containers.get(found.container)
+        if database.status not in (*STOPPED, "restarting"):
+            return False
+        if self.postgres_file(database, SET_UP_COMPLETE) is not None:
+            return False
+        database.stop(timeout=DATABASE_STOP_GRACE_SECONDS)
+        return True
 
     def start_part(self, container: str, by: Witness = NOBODY) -> None:
         with attempting(f"Starting {container}", self.address):

@@ -49,6 +49,8 @@ cat > "$PGDATA/pg_hba.conf" <<'RULES'
 {RULES_FILE}
 RULES
 """
+SET_UP_COMPLETE: Final = ".launchplane-set-up"
+FIRST_SET_UP_SCRIPT: Final = f'{SET_UP_SCRIPT}touch "$PGDATA/{SET_UP_COMPLETE}"\nsync -f "$PGDATA"\n'
 
 
 @dataclass(frozen=True)

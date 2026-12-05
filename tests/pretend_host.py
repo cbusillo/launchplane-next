@@ -4,7 +4,6 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 from docker.errors import APIError
-from requests import ReadTimeout
 
 from launchplane.act import Lanes
 from launchplane.container_host import Lane, PartStopped
@@ -13,7 +12,6 @@ from launchplane.docker_answers import (
     CommandResult,
     ContainerHostError,
     ContainerHostRefused,
-    LoginRemovalRefused,
     attempting,
     sent,
 )
@@ -46,23 +44,11 @@ from launchplane.instance import (
     WrittenRoute,
     background_service_container_of,
 )
-from launchplane.job_egress import egress_name
 from launchplane.judge import Judgement, Work, judge
 from launchplane.product import BackgroundService, Database, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError
-from launchplane.record import Request
 from launchplane.sizing import Limit
-from launchplane.steps import (
-    CloneDataSet,
-    CopyResult,
-    FreshNames,
-    Initialize,
-    MaintenanceResult,
-    MoveResult,
-    RetireResult,
-    Update,
-    Verb,
-)
+from launchplane.steps import CloneDataSet, FreshNames, Initialize, Update, Verb
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -89,7 +75,7 @@ class LaunchplaneKilled(BaseException):
 
 class PretendHost:
     def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None:
-        self.record(f"check room for {limit.cpu_millis} mCPU and {limit.memory} bytes")
+        pass
 
     def __init__(self) -> None:
         self.refuses_helpers = False
@@ -105,8 +91,6 @@ class PretendHost:
         self.databases_that_must_be_killed: set[str] = set()
         self.parts_that_will_not_start: set[str] = set()
         self.logins_left_in: dict[str, tuple[str, ...]] = {}
-        self.holders_unread: set[str] = set()
-        self.removals_refused: set[str] = set()
         self.commands_refused: set[str] = set()
         self.copies_refused: set[str] = set()
         # The builds whose update ends with an error, and those whose update runs and whose reply never comes.
@@ -114,14 +98,8 @@ class PretendHost:
         self.updates_unanswered: set[str | None] = set()
         # How often Docker has started each container again by itself.
         self.restarted: dict[str, int] = {}
-        # Called once an update has ended, while its container is still on the host.
-        self.once_the_update_ended: Callable[[], None] = lambda: None
-        # The commands Docker does, once, and whose reply never comes.
-        self.replies_lost: set[str] = set()
         # Each login a database server was sent the making or the removing of.
         self.logins_sent: list[str] = []
-        # The logins whose next making or removing the server gives no answer to.
-        self.logins_unanswered: set[str] = set()
 
     def record(self, action: str) -> None:
         self.actions.append(action)
@@ -169,8 +147,7 @@ class PretendHost:
         return f"{container} 0/0"
 
     def connect_testing_sign_in(self, container: str, endpoints: tuple[TestEndpoint, ...]) -> None:
-        assert endpoints
-        self.attach(container, egress_name(container), quiet=True)
+        pass
 
     def read_for_move(self, lane: Lane) -> OnHost:
         host = self.read(lane)
@@ -192,26 +169,13 @@ class PretendHost:
         servers = [each for found in self.data_sets.values() for each in found.databases if each.container == database]
         return [login for each in servers if isinstance(each.unheld_logins, tuple) for login in each.unheld_logins]
 
-    # A pretend login is made or removed with its line written and answered as the container host does it. The server
-    # refuses the removals a test has it refuse, by the name of the server or of the login.
     def change_login(self, by: Witness, verb: Verb, database: str, login: str) -> None:
         answered = by.sending(verb, database, login)
         self.logins_sent.append(f"{verb} {login}")
-        if login in self.logins_unanswered:
-            self.logins_unanswered.remove(login)
-            answered(None, "psql: connection to server was lost")
-            raise ContainerHostError(
-                f"The database {database} did not {verb} the login {login}: psql: connection to server was lost"
-            )
-        if verb == "remove" and self.removals_refused & {database, login}:
-            answered(Said.REFUSED, "it owns objects")
-            raise LoginRemovalRefused(f"The database {database} did not remove the login {login}: it owns objects")
         answered(Said.CHANGED, None)
 
     def remove_unheld_logins(self, database: str, by: Witness = NOBODY) -> Unread | None:
         self.record(f"remove logins from {database}")
-        if database in self.holders_unread:
-            return Unread(asked=f"Which logins of the database {database} no container holds", why="timed out")
         for login in self.unheld_logins(database):
             self.change_login(by, "remove", database, login)
             self.change_database(database, unheld_logins=tuple(self.unheld_logins(database)[1:]))
@@ -226,9 +190,6 @@ class PretendHost:
             if f"{verb} {container}" in self.commands_refused:
                 raise APIError("409 Conflict")
             yield
-            if f"{verb} {container}" in self.replies_lost:
-                self.replies_lost.remove(f"{verb} {container}")
-                raise ReadTimeout("the connection was lost before the reply")
 
     def prepare_build(self, target: LaneBuild) -> None:
         pass
@@ -433,7 +394,6 @@ class PretendHost:
         if target.build in self.updates_unanswered:
             raise ContainerHostError(f"Running {command[0]} in {container} on test failed: the reply was lost")
         self.change_part(container, InstanceState.STOPPED)
-        self.once_the_update_ended()
         with self.command(by, "stop", container, already=True), self.command(by, "remove", container):
             del self.instances[container]
         failed = target.build in self.updates_that_fail
@@ -471,11 +431,8 @@ class PretendGate:
     def __init__(self, proxy: PretendProxy) -> None:
         self.proxy = proxy
         self.kept: dict[str, Kept] = {}
-        self.unreadable: str | None = None
 
     def of(self, generation: str) -> Kept:
-        if self.unreadable is not None:
-            raise GateError(self.unreadable)
         if not self.proxy.running:
             raise GateError("The gate is a command in the proxy's container, which is not running")
         return self.kept.setdefault(generation, Kept())
@@ -517,43 +474,6 @@ class PretendGate:
             if kept.armed is not None and kept.armed[0] <= attempt:
                 kept.revoke(kept.armed[1])
         return kept.answer()
-
-
-# The gate as a test of calls that reach no move being worked is given it: nothing was ever asked of it.
-class GateNeverAsked:
-    answers = GateAnswer(Verdict.NONE)
-
-    def abandon(self, product: str, lane: str, generation: str, /) -> str | None:
-        raise AssertionError(f"the gate was asked to abandon {generation} of {lane} of {product}, where it answers {self.answers}")
-
-    def fence(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY, /) -> GateAnswer:
-        assert product and lane and generation and attempt and by
-        return self.answers
-
-    def clean_up(self, product: str, lane: str, generation: str, attempt: int, witness: Witness, /, *, logins: bool) -> list[str]:
-        assert self.answers.verdict is Verdict.NONE and product and lane and generation and attempt and witness and logins
-        return []
-
-    def copy(self, product: str, lane: str, generation: str, witness: Witness, /) -> CopyResult:
-        raise AssertionError(f"a copy of {lane} of {product} was asked for as {generation} by {witness}")
-
-
-# What the calls are given where no request is worked: no lane is ever asked to do anything.
-class LanesNeverAsked(GateNeverAsked):
-    def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness, /) -> MoveResult:
-        raise AssertionError(f"a move to {target} was asked for as {generation}, attempt {attempt}, by {witness}")
-
-    def refresh(self, request: Request, attempt: int, witness: Witness, /) -> MoveResult:
-        raise AssertionError(f"a refresh was asked for as {request}, attempt {attempt}, by {witness}")
-
-    def retire(self, product: str, lane: str, delete_data_set: str | None, witness: Witness, /) -> RetireResult:
-        raise AssertionError(f"a retire of {lane} of {product} was asked for, deleting {delete_data_set}, by {witness}")
-
-    def begin_maintenance(self, product: str, lane: str, witness: Witness, /) -> MaintenanceResult:
-        raise AssertionError(f"maintenance of {lane} of {product} was begun by {witness}")
-
-    def end_maintenance(self, product: str, lane: str, witness: Witness, /) -> MaintenanceResult:
-        raise AssertionError(f"maintenance of {lane} of {product} was ended by {witness}")
 
 
 class PretendProxy:

@@ -9,7 +9,7 @@ access_agent_instance,Read visible instance records,launchplane.instance,launchp
 access_client_data_set,Read visible data.set records,launchplane.data.set,launchplane.group_client,r,
 access_staff_data_set,Read visible data.set records,launchplane.data.set,launchplane.group_staff,r,
 access_agent_data_set,Read visible data.set records,launchplane.data.set,launchplane.group_agent,r,
-access_client_request,Read request through product_id,launchplane.request,launchplane.group_client,r,"[('product_id', 'access', 'read')]"
+access_client_request,Read product requests and own invitations,launchplane.request,launchplane.group_client,r,"[('product_id', 'access', 'read'), '|', ('release_client_id', '=', user.partner_id.id), '&', ('release_client_id', '=', False), ('release_asked_by_id', '=', False)]"
 access_staff_request,Read request through product_id,launchplane.request,launchplane.group_staff,r,
 access_agent_request,Agent reads request,launchplane.request,launchplane.group_agent,r,
 access_client_attempt,Read attempt through request_id,launchplane.attempt,launchplane.group_client,r,"[('request_id', 'access', 'read')]"
