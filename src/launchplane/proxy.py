@@ -12,7 +12,7 @@ from html.parser import HTMLParser
 from importlib.resources import files
 from math import ceil
 from pathlib import PurePosixPath
-from typing import Protocol
+from typing import Final, Protocol
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar
@@ -37,17 +37,17 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import TRAEFIK_IMAGE
 
-PROXY_NAME = "launchplane-proxy"
+PROXY_NAME: Final = "launchplane-proxy"
 # The routes the proxy loads and the gate's folder lie beside each other in the one volume: the gate renames within one
 # file system, and a reading of the routes carries nothing the gate keeps.
-VOLUME_FOLDER = PurePosixPath("/etc/traefik/launchplane")
-ROUTES_FOLDER = VOLUME_FOLDER / "routes"
-ENTRY_POINT = "web"
-EVENTS_SUFFIX = "-events"
-PROXY_PORT = 80
+VOLUME_FOLDER: Final = PurePosixPath("/etc/traefik/launchplane")
+ROUTES_FOLDER: Final = VOLUME_FOLDER / "routes"
+ENTRY_POINT: Final = "web"
+EVENTS_SUFFIX: Final = "-events"
+PROXY_PORT: Final = 80
 # Traefik watches no folder that is missing when it starts, and a new volume has none.
-ROUTES_FOLDER_THEN_TRAEFIK = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
-PROXY = HelperContainer(
+ROUTES_FOLDER_THEN_TRAEFIK: Final = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
+PROXY: Final = HelperContainer(
     container=PROXY_NAME,
     image=TRAEFIK_IMAGE,
     command=[
@@ -63,8 +63,8 @@ PROXY = HelperContainer(
     quiet_networks=[LANE_NETWORK],
     outside_network="launchplane-proxy-outside",
 )
-RETRY_AFTER_SECONDS = 60
-BACK_SOON_PAGE = HelperContainer(
+RETRY_AFTER_SECONDS: Final = 60
+BACK_SOON_PAGE: Final = HelperContainer(
     container=BACK_SOON,
     image="caddy:2.11.9-alpine",
     command=[
@@ -79,13 +79,13 @@ BACK_SOON_PAGE = HelperContainer(
     ],
     quiet_networks=[LANE_NETWORK],
 )
-LOADED_ROUTES_URL = "http://127.0.0.1:8080/api/rawdata"
-FROM_ROUTES_FILE = "@file"
-HOST_RULE = re.compile(r"Host\(`(?P<web_address>[^`]+)`\)")
-INSTANCE_URL = re.compile(r"http://(?P<container>[\w.-]+):(?P<port>[1-9][0-9]{0,4})")
-INSTANCE_HEADER = "X-Launchplane-Instance"
-CHECK_REQUEST_SECONDS = 2
-POLL_SECONDS = 0.5
+LOADED_ROUTES_URL: Final = "http://127.0.0.1:8080/api/rawdata"
+FROM_ROUTES_FILE: Final = "@file"
+HOST_RULE: Final = re.compile(r"Host\(`(?P<web_address>[^`]+)`\)")
+INSTANCE_URL: Final = re.compile(r"http://(?P<container>[\w.-]+):(?P<port>[1-9][0-9]{0,4})")
+INSTANCE_HEADER: Final = "X-Launchplane-Instance"
+CHECK_REQUEST_SECONDS: Final = 2
+POLL_SECONDS: Final = 0.5
 
 
 class ProxyError(Exception):
@@ -134,7 +134,7 @@ class LoadedRoutes(Read):
     services: dict[str, TraefikService | dict[str, object]]
 
 
-ROUTE_FILE_SUFFIX = ".yml"
+ROUTE_FILE_SUFFIX: Final = ".yml"
 
 
 def route_file_of(web_address: str) -> PurePosixPath:

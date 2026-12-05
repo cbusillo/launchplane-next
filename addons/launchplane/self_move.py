@@ -340,8 +340,8 @@ class BedLanes(Lanes):
                 subject = storage.name(serving.data_set) if serving and serving.data_set else None
                 try:
                     self.require_host_backup(proof, subject)
-                except HostBackupWaiting as error:
-                    save_wait(error.refusal, reopened=before_close)
+                except HostBackupWaiting as waiting:
+                    save_wait(waiting.refusal, reopened=before_close)
                     raise
 
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)

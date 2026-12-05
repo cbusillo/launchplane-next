@@ -142,7 +142,7 @@ def hosts_of_products(env: api.Environment, products: set[int]) -> HostRecord:
 def default_host_record(env: api.Environment) -> HostRecord:
     model = cast(HostRecord, env["launchplane.host"].sudo())
     if name := os.getenv("LAUNCHPLANE_DEFAULT_HOST"):
-        return model.search([("name", "=", name)], limit=1)
+        return model.search(fields.Domain("name", "=", name), limit=1)
     return model.browse()
 
 

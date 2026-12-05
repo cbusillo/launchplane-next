@@ -581,7 +581,11 @@ def attached() -> list[tuple[str, str]]:
         HOSTS_QUERY,
         why="Could not read attached hosts from control PostgreSQL.",
     )
-    return [tuple(line.decode().split("|", 1)) for line in rows.splitlines()]  # pyright: ignore[reportReturnType]
+    hosts: list[tuple[str, str]] = []
+    for line in rows.splitlines():
+        name, address = line.decode().split("|", 1)
+        hosts.append((name, address))
+    return hosts
 
 
 def renew_attached() -> None:

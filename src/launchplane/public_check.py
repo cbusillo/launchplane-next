@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from ipaddress import IPv6Address, ip_address
 from socket import AF_INET, AddressFamily
+from typing import Final
 from urllib.parse import SplitResult, urljoin, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, ThreadedResolver
@@ -12,13 +13,15 @@ from aiohttp.abc import ResolveResult
 
 from launchplane.proxy import access_refused, health_status_ok, health_url, page_redirect, page_text, product_page_identity
 
-REFERENCE = "https://www.google.com/generate_204"
-CHECK_SECONDS = 5
-SWEEP_SECONDS = 20
-PARALLEL_CHECKS = 8
-MAX_REDIRECTS = 5
-DNS_NAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.ASCII | re.IGNORECASE)
-SIGN_IN_PATHS = frozenset({"/authentik/login", "/web/login", "/login", "/signin", "/sign-in", "/accounts/login", "/users/sign_in"})
+REFERENCE: Final = "https://www.google.com/generate_204"
+CHECK_SECONDS: Final = 5
+SWEEP_SECONDS: Final = 20
+PARALLEL_CHECKS: Final = 8
+MAX_REDIRECTS: Final = 5
+DNS_NAME: Final = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.ASCII | re.IGNORECASE)
+SIGN_IN_PATHS: Final = frozenset(
+    {"/authentik/login", "/web/login", "/login", "/signin", "/sign-in", "/accounts/login", "/users/sign_in"}
+)
 
 
 class Outcome(StrEnum):

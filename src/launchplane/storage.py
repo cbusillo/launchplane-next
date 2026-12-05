@@ -7,6 +7,7 @@ from functools import partial
 from importlib.resources import files
 from pathlib import PurePosixPath
 from time import sleep
+from typing import Final
 
 import docker
 import requests
@@ -22,13 +23,13 @@ from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
 from launchplane.zfs_clone import BACKUP, BIRTH, KEPT, OWNER, RESTORED, RESUME_GUID, RETIRED, TESTING_DATA, Filesystem, Inventory
 
-HELPER_IMAGE = "launchplane-storage:2"
-STORAGE_READER = "launchplane-storage-reader"
-DATA = PurePosixPath("/srv/launchplane/data")
-STORAGE_PATHS = "launchplane.storage-paths"
-SCRUB_PATH = "launchplane.scrub-path"
-SCRUB_WAIT_SECONDS = 300
-BUSY_DESTROY_BACKOFF = (0.1, 0.25, 0.5, 1.0)
+HELPER_IMAGE: Final = "launchplane-storage:2"
+STORAGE_READER: Final = "launchplane-storage-reader"
+DATA: Final = PurePosixPath("/srv/launchplane/data")
+STORAGE_PATHS: Final = "launchplane.storage-paths"
+SCRUB_PATH: Final = "launchplane.scrub-path"
+SCRUB_WAIT_SECONDS: Final = 300
+BUSY_DESTROY_BACKOFF: Final = (0.1, 0.25, 0.5, 1.0)
 
 
 class ScrubStatus(BaseModel):

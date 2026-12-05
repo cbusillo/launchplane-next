@@ -427,10 +427,14 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
 def production_subjects(status: Status, owners: dict[tuple[str, str], int | None], root: str) -> dict[int, str]:
     if not root:
         return {}
-    return {
-        owner: f"{root}/{data_set}"
-        for each in status.lanes
-        if each.lane.lane == "production"
-        and (owner := owners.get((each.lane.product, each.lane.lane))) is not None
-        and isinstance(data_set := serving_data_set(each.lane), str)
-    }
+    subjects: dict[int, str] = {}
+    for each in status.lanes:
+        if each.lane.lane != "production":
+            continue
+        owner = owners.get((each.lane.product, each.lane.lane))
+        if owner is None:
+            continue
+        data_set = serving_data_set(each.lane)
+        if isinstance(data_set, str):
+            subjects[owner] = f"{root}/{data_set}"
+    return subjects

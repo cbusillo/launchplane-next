@@ -4,10 +4,11 @@ import ssl
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Final
 from urllib.parse import urlsplit
 
-RENEW_BEFORE = timedelta(days=10)
-RENEWAL_STALE = timedelta(minutes=3)
+RENEW_BEFORE: Final = timedelta(days=10)
+RENEWAL_STALE: Final = timedelta(minutes=3)
 
 
 @dataclass(frozen=True)

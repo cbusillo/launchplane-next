@@ -1,10 +1,10 @@
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import suppress
 from typing import Any
 
 import pytest
+from psycopg import sql
 
 from tests.bed import (
     ask,
@@ -78,14 +78,15 @@ BACK_SOON = (503, "60", "no-store")
 
 
 def shows_back_soon(web_address: str) -> bool:
-    with suppress(OSError):
+    try:
         return visit(web_address, "GET", "/") == BACK_SOON
-    return False
+    except OSError:
+        return False
 
 
-def ids(database: str, table: str, where: str = "true") -> list[int]:
-    found = asked_of_server(database, f"SELECT id FROM {table} WHERE {where} ORDER BY id")  # noqa: S608 a test's own tables
-    return [int(line) for line in found]
+def ids(database: str, table: str, where: sql.Composable | None = None) -> list[int]:
+    query = sql.SQL("SELECT id FROM {} WHERE {} ORDER BY id").format(sql.Identifier(table), where or sql.SQL("true"))
+    return [int(line) for line in asked_of_server(database, query.as_string())]
 
 
 def scratch_time() -> str:
@@ -175,10 +176,12 @@ def test_a_ledger_lane_in_maintenance_takes_no_write_even_across_a_docker_restar
     assert (status, body["outcome"], body["in_maintenance"]) == (200, "ended", False), body
     assert ids(database, "entries") == entries_before
     assert set(beats_before) <= set(ids(database, "beats"))
-    assert ids(database, "beats", f"at > '{began}' AND at < '{before_the_end}'") == []
+    during = sql.SQL("at > {} AND at < {}").format(sql.Literal(began), sql.Literal(before_the_end))
+    assert ids(database, "beats", during) == []
     write_row("after")
     assert rows_read() == ["before", "after"]
-    wait_for(lambda: bool(ids(database, "beats", f"at > '{before_the_end}'")), seconds=10)
+    after = sql.SQL("at > {}").format(sql.Literal(before_the_end))
+    wait_for(lambda: bool(ids(database, "beats", after)), seconds=10)
     assert verdict_of(PRODUCT, LANE)["in_maintenance"] is False
 
 

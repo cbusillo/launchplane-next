@@ -3,10 +3,10 @@ import logging
 import sys
 from collections.abc import Collection
 from copy import copy
-from typing import Protocol, TextIO, cast, override
+from typing import Final, Protocol, TextIO, cast, override
 
-SECRET_REMOVED = "[a secret Launchplane gave this lane, removed]"  # noqa: S105 what replaces a secret, not one
-JSON = "application/json"
+SECRET_REMOVED: Final = "[a secret Launchplane gave this lane, removed]"  # noqa: S105 what replaces a secret, not one
+JSON: Final = "application/json"
 
 type JsonValue = str | int | float | bool | list[JsonValue] | dict[str, JsonValue] | None
 

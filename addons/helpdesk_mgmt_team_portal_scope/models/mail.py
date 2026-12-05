@@ -1,5 +1,4 @@
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
-from collections.abc import Iterable
 from typing import cast
 
 from odoo import api, fields, http, models
@@ -87,7 +86,7 @@ class Attachment(models.Model):
         )
         return allowed & ~fields.Domain("id", "in", files_on_unread_messages(self, reports))
 
-    def _has_attachments_ownership(self, attachment_tokens: Iterable[str]) -> bool:
+    def _has_attachments_ownership(self, attachment_tokens: list[str | None] | None) -> bool:
         if any(is_report_file(file) and not file.sudo(False).has_access("write") for file in self):
             return False
         # noinspection PyProtectedMember,PyUnresolvedReferences

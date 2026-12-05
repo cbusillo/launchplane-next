@@ -1,7 +1,7 @@
 import json
 import re
 from ipaddress import IPv4Address
-from typing import Annotated
+from typing import Annotated, Final
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, model_validator
@@ -11,10 +11,10 @@ ModelName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)
 FieldName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
 XmlId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+$")]
 SecretName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")]
-HOST_NAME = r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}[a-zA-Z0-9]$"
-SCHEDULED_JOBS = "scheduled_jobs"
-SIGN_IN_PROVIDER = "sign_in_provider"
-CREDENTIAL = (
+HOST_NAME: Final = r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}[a-zA-Z0-9]$"
+SCHEDULED_JOBS: Final = "scheduled_jobs"
+SIGN_IN_PROVIDER: Final = "sign_in_provider"
+CREDENTIAL: Final = (
     r"(^|[._-])(?:key|tokens?|secrets?|pass(?:word|wd|phrase)?|pwd|auth(?:token|key|secret)?|session[._-]?id|"
     r"(?:access|refresh)tokens?|clientsecret|secretkey|privkey|"
     r"cert(?:ificate)?|credentials?|(?:web)?hook[._-]?url|(?:api|private|client|access|consumer|signing|hmac)key)([._-]|$)"

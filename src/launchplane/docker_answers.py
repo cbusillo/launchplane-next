@@ -5,7 +5,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 import docker
 import requests
@@ -30,24 +30,24 @@ from launchplane.sizing import SIZE_LABEL
 from launchplane.steps import Verb
 from launchplane.telling import Said, Witness
 
-PRODUCT_LABEL = "launchplane.product"
-LANE_LABEL = "launchplane.lane"
-BUILD_LABEL = "launchplane.build"
-SETTINGS_LABEL = "launchplane.settings-revision"
-PART_LABEL = "launchplane.part"
-DATA_SET_LABEL = "launchplane.data-set"
-INSTANCE_LABEL = "launchplane.instance"
-GENERATION_LABEL = "launchplane.generation"
-COPY_OF_LABEL = "launchplane.copy-of"
-RELEASE_COPY_LABEL = "launchplane.release-copy"
-GATEWAY_MODE_OPTION = "com.docker.network.bridge.gateway_mode_ipv4"
-QUIET_GATEWAY_MODE = "isolated"
-MOST_READS = 3
+PRODUCT_LABEL: Final = "launchplane.product"
+LANE_LABEL: Final = "launchplane.lane"
+BUILD_LABEL: Final = "launchplane.build"
+SETTINGS_LABEL: Final = "launchplane.settings-revision"
+PART_LABEL: Final = "launchplane.part"
+DATA_SET_LABEL: Final = "launchplane.data-set"
+INSTANCE_LABEL: Final = "launchplane.instance"
+GENERATION_LABEL: Final = "launchplane.generation"
+COPY_OF_LABEL: Final = "launchplane.copy-of"
+RELEASE_COPY_LABEL: Final = "launchplane.release-copy"
+GATEWAY_MODE_OPTION: Final = "com.docker.network.bridge.gateway_mode_ipv4"
+QUIET_GATEWAY_MODE: Final = "isolated"
+MOST_READS: Final = 3
 
 type DockerState = Literal["created", "running", "paused", "restarting", "removing", "exited", "dead"]
 type Part = Literal["web", "update", "background-service", "database", "copier", "initializer"]
 
-INSTANCE_STATE_FOR_DOCKER_STATE: dict[DockerState, InstanceState] = {
+INSTANCE_STATE_FOR_DOCKER_STATE: Final[dict[DockerState, InstanceState]] = {
     "created": InstanceState.STOPPED,
     "running": InstanceState.RUNNING,
     "paused": InstanceState.PAUSED,
@@ -218,12 +218,12 @@ class DockerSystemTime(BaseModel, extra="ignore", frozen=True):
     system_time: AwareDatetime = Field(alias="SystemTime")
 
 
-DOCKER_CONTAINER_DETAILS = TypeAdapter(DockerContainerDetails)
-DOCKER_SYSTEM_TIME = TypeAdapter(DockerSystemTime)
-DOCKER_CONTAINER_LIST = TypeAdapter(list[DockerContainerSummary])
-DOCKER_NETWORK_LIST = TypeAdapter(list[DockerNetworkSummary])
-DOCKER_NETWORK = TypeAdapter(DockerNetworkSummary)
-DOCKER_VOLUME_LIST = TypeAdapter(DockerVolumeList)
+DOCKER_CONTAINER_DETAILS: Final[TypeAdapter[DockerContainerDetails]] = TypeAdapter(DockerContainerDetails)
+DOCKER_SYSTEM_TIME: Final = TypeAdapter(DockerSystemTime)
+DOCKER_CONTAINER_LIST: Final = TypeAdapter(list[DockerContainerSummary])
+DOCKER_NETWORK_LIST: Final = TypeAdapter(list[DockerNetworkSummary])
+DOCKER_NETWORK: Final = TypeAdapter(DockerNetworkSummary)
+DOCKER_VOLUME_LIST: Final = TypeAdapter(DockerVolumeList)
 
 
 def checked[Shape](adapter: TypeAdapter[Shape], answer: object, what: str) -> Shape:

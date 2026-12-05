@@ -127,8 +127,7 @@ class TestReleaseReviews(HttpCase):
     def _finish_testing(self, row: MoveRequest, reading: ReleaseReading | Exception, *, done: bool = True) -> None:
         taken = self.store.take_up(row.ids[0])
         if taken is None:
-            self.fail("The testing request was not taken up.")
-            return
+            raise AssertionError("The testing request was not taken up.")
         with patch.object(release_reviews, "observe") as observe:
             if isinstance(reading, Exception):
                 observe.side_effect = reading
@@ -291,17 +290,16 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(newer, self.reading)
         replay = self.store.admit(intent, self.env.uid, "old-review")
         with patch.object(release_reviews, "observe", side_effect=Stopped("The requested build must pass testing.")):
-            status = release_reviews.review_status(self.env, replay.id, request=True)
+            status = release_reviews.review_status(self.env, replay.id, from_request=True)
             self.assertEqual(status.status, 409)
             self.assertEqual(
-                release_reviews.review_status(self.env(user=self.other.ids[0], su=False), replay.id, request=True).status, 404
+                release_reviews.review_status(self.env(user=self.other.ids[0], su=False), replay.id, from_request=True).status, 404
             )
         with patch.object(release_reviews, "call_operation", return_value=status):
             projected = release_reviews.project_review_answer(self.env, replay.id, replay.answer) or {}
         result = projected["release_review"]
         if not isinstance(result, dict):
-            self.fail("The replay did not report review status.")
-            return
+            raise AssertionError("The replay did not report review status.")
         self.assertIn("must pass testing", str(result["waiting"]))
         self.assertEqual(result["next_actor"], "Testing operator")
 
@@ -318,8 +316,7 @@ class TestReleaseReviews(HttpCase):
         row = self._testing_request(BUILD)
         taken = self.store.take_up(row.ids[0])
         if taken is None:
-            self.fail("The testing request was not taken up.")
-            return
+            raise AssertionError("The testing request was not taken up.")
         self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED)
         row.invalidate_recordset()
         result = row["answer"]["release_review"]
@@ -340,8 +337,7 @@ class TestReleaseReviews(HttpCase):
         row = self._testing_request(BUILD)
         taken = self.store.take_up(row.ids[0])
         if taken is None:
-            self.fail("The testing request was not taken up.")
-            return
+            raise AssertionError("The testing request was not taken up.")
 
         def cancelled(*_args: object, **_kwargs: object) -> ReleaseReading:
             row.write({"cancel_asked_at": datetime.now(UTC).replace(tzinfo=None)})
@@ -423,7 +419,10 @@ class TestReleaseReviews(HttpCase):
         observe.assert_called_once()
         row = records(self.env, MoveRequest).browse(first.json()["request"])
         self.assertEqual((row.build, row["release_review_id"].id, row["asked_by_id"]), (BUILD, self.number, self.client))
-        self.assertEqual(self.store.accepted_release(str(row.generation)).invitation.build, BUILD)  # pyright: ignore[reportOptionalMemberAccess]
+        accepted = self.store.accepted_release(str(row.generation))
+        if accepted is None:
+            raise AssertionError("Acceptance did not produce a release.")
+        self.assertEqual(accepted.invitation.build, BUILD)
 
     def test_wrong_or_missing_production_subject_leaves_the_accepted_release_waiting(self) -> None:
         self._sign_in(self.client)
@@ -436,8 +435,7 @@ class TestReleaseReviews(HttpCase):
         row = records(self.env, MoveRequest).browse(answer.json()["request"])
         accepted = self.store.accepted_release(str(row.generation))
         if accepted is None:
-            self.fail("Acceptance did not produce a release.")
-            return
+            raise AssertionError("Acceptance did not produce a release.")
         self.product.backup_binding = "shared"
         lanes = object.__new__(BedLanes)
         lanes.store = self.store
@@ -502,8 +500,7 @@ class TestReleaseReviews(HttpCase):
             original = records(self.env, MoveRequest).browse(first.json()["request"])
             taken = self.store.take_up(original.ids[0])
             if taken is None:
-                self.fail("The worker did not take the release.")
-                return
+                raise AssertionError("The worker did not take the release.")
             self.store.record_release_backup_wait(taken.attempt, BackupRefusal.UNREAD)
             self.assertEqual(self.store.release_backup_wait(str(original.generation)), (BackupRefusal.UNREAD, False))
             self.backup.write({"testing_build": newer})
@@ -517,8 +514,7 @@ class TestReleaseReviews(HttpCase):
             original.retry_at = False
             resumed = self.store.take_up(original.ids[0])
             if resumed is None:
-                self.fail("The waiting request did not resume.")
-                return
+                raise AssertionError("The waiting request did not resume.")
             with patch.object(requests, "executor_running", return_value=True):
                 self.assertEqual(original.next_actor, "Infrastructure operator")
                 self.store.record_release_backup_wait(resumed.attempt, BackupRefusal.UNREAD, resuming=True)

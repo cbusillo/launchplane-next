@@ -3,11 +3,12 @@ import re
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Final
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
-STATUS_DIRECTORY = Path("/run/launchplane/host-backups")
-BINDING = re.compile(r"[a-z][a-z0-9-]{0,62}")
+STATUS_DIRECTORY: Final = Path("/run/launchplane/host-backups")
+BINDING: Final = re.compile(r"[a-z][a-z0-9-]{0,62}")
 
 
 class BackupRefusal(StrEnum):

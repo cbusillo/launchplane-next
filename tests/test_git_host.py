@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 import httpx2
@@ -57,7 +57,13 @@ PRODUCTION_STEP = {
     "status": "completed",
     "conclusion": "success",
 }
-type PublicActions = tuple[dict[str, Any], dict[str, Any], list[str], GitHub[Any]]
+
+
+class PublicActions(NamedTuple):
+    run: dict[str, Any]
+    job: dict[str, Any]
+    queries: list[str]
+    client: GitHub[Any]
 
 
 @pytest.fixture
@@ -93,7 +99,7 @@ def public_actions() -> Iterator[PublicActions]:
         return httpx2.Response(200, json={"total_count": 1, "jobs": [job]})
 
     with GitHub(transport=httpx2.MockTransport(respond), http_cache=False) as client:
-        yield run, job, queries, client
+        yield PublicActions(run, job, queries, client)
 
 
 def test_production_reads_the_published_digest_for_the_exact_attempt_without_a_key(public_actions: PublicActions) -> None:

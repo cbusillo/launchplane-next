@@ -1,5 +1,5 @@
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Literal, Self, cast
@@ -444,7 +444,7 @@ class RequestAttachment(models.Model):
         requests = fields.Domain("model", "=", "launchplane.request")
         return allowed & ~fields.Domain("id", "in", files_on_unread_messages(self, requests))
 
-    def _has_attachments_ownership(self, attachment_tokens: Iterable[str]) -> bool:
+    def _has_attachments_ownership(self, attachment_tokens: list[str | None] | None) -> bool:
         if any(is_request_file(file) and not file.sudo(False).has_access("write") for file in self):
             return False
         # noinspection PyProtectedMember,PyUnresolvedReferences

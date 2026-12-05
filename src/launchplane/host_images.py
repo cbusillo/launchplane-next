@@ -5,7 +5,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from typing import Final
 
 from docker import DockerClient
 from docker.auth import resolve_repository_name
@@ -15,7 +15,7 @@ from launchplane.docker_answers import ContainerHostError, ContainerHostRefused,
 from launchplane.host_secrets import HostSecrets
 from launchplane.secret_boundary import cleaned
 
-PULL_SECONDS = 180.0
+PULL_SECONDS: Final = 180.0
 
 
 class HostImages:
@@ -31,11 +31,18 @@ class HostImages:
         if self.login["password"]:
             secrets.note([self.login["password"]])
 
+    def has_image(self, image: str) -> bool:
+        with attempting(f"Looking up image {image}", self.address):
+            try:
+                self.client.images.get(image)
+            except ImageNotFound:
+                return False
+        return True
+
     def ensure(self, image: str, *, published: bool = False) -> None:
-        action = f"Fetching image {image} on {self.address}"
-        with attempting(f"Looking up image {image}", self.address), suppress(ImageNotFound):
-            self.client.images.get(image)
+        if self.has_image(image):
             return
+        action = f"Fetching image {image} on {self.address}"
         started = time.monotonic()
         try:
             self.pull(image, published=published)

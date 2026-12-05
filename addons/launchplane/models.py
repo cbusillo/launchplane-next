@@ -96,7 +96,7 @@ def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[
         needs_backup = not health.verified or health.testing_replica_missing or key in overdue
         described: dict[str, Any] = product["description"] or {}
         status = "Backup overdue" if described.get("database") and needs_backup else ""
-        result[key] = DataHealth(key in holds, status, human_age(age) if age else "")
+        result[key] = DataHealth(key in holds, status, human_age(age) if isinstance(age, datetime) else "")
     return result
 
 

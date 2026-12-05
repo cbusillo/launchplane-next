@@ -1,28 +1,29 @@
 import base64
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import Final
 
 # scramp ships no type information, so its import and its one call each carry a narrow silence.
 from scramp import ScramMechanism  # pyright: ignore[reportMissingTypeStubs]
 
-DATABASE_ADDRESS = "database"
-DATABASE_PORT = 5432
-DATABASE_NAME = "app"
-DATA_PATH = "/var/lib/postgresql"
+DATABASE_ADDRESS: Final = "database"
+DATABASE_PORT: Final = 5432
+DATABASE_NAME: Final = "app"
+DATA_PATH: Final = "/var/lib/postgresql"
 # The image runs what is in this folder once, where it finds no data yet.
-SET_UP_PATH = PurePosixPath("/docker-entrypoint-initdb.d/launchplane.sh")
-THROWAWAY_PASSWORD_VARIABLE = "POSTGRES_PASSWORD"  # noqa: S105 the name of the variable, not a password
-LOGIN_VARIABLE = "PGUSER"
-CLIENT_PASSWORD_VARIABLE = "PGPASSWORD"  # noqa: S105 the name of the variable, not a password
-PSQL = "psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 --username=postgres"
+SET_UP_PATH: Final = PurePosixPath("/docker-entrypoint-initdb.d/launchplane.sh")
+THROWAWAY_PASSWORD_VARIABLE: Final = "POSTGRES_PASSWORD"  # noqa: S105 the name of the variable, not a password
+LOGIN_VARIABLE: Final = "PGUSER"
+CLIENT_PASSWORD_VARIABLE: Final = "PGPASSWORD"  # noqa: S105 the name of the variable, not a password
+PSQL: Final = "psql --no-psqlrc --quiet --tuples-only --no-align --set=ON_ERROR_STOP=1 --username=postgres"
 # While the image sets a new server up it listens on no address. Asking over the network instead would write a refused
 # connection into the server's log each time.
-READY_COMMAND = ["sh", "-c", f'test "$({PSQL} --dbname=postgres --command="SHOW listen_addresses")" = "*"']
+READY_COMMAND: Final = ["sh", "-c", f'test "$({PSQL} --dbname=postgres --command="SHOW listen_addresses")" = "*"']
 
 type AccessRule = tuple[str, str, str, str | None, str]
 type RuleRead = tuple[str, list[str], list[str], str | None, str, str | None]
 
-ACCESS_RULES: tuple[AccessRule, ...] = (
+ACCESS_RULES: Final[tuple[AccessRule, ...]] = (
     ("local", "all", "postgres", None, "trust"),
     ("host", "all", "postgres", "all", "reject"),
     ("host", "app", "+app", "all", "scram-sha-256"),
@@ -35,10 +36,10 @@ def as_read(rule: AccessRule) -> RuleRead:
     return kind, [database], [user], address, method, None
 
 
-RULES_AS_READ = [as_read(rule) for rule in ACCESS_RULES]
-RULES_FILE = "\n".join(" ".join(part for part in rule if part is not None) for rule in ACCESS_RULES)
+RULES_AS_READ: Final = [as_read(rule) for rule in ACCESS_RULES]
+RULES_FILE: Final = "\n".join(" ".join(part for part in rule if part is not None) for rule in ACCESS_RULES)
 
-SET_UP_SCRIPT = f"""\
+SET_UP_SCRIPT: Final = f"""\
 {PSQL} --dbname=postgres <<'SQL'
 CREATE ROLE app NOLOGIN;
 CREATE DATABASE app OWNER app;
@@ -57,7 +58,7 @@ class Ask:
     in_one_transaction: bool = False
 
 
-FIRST_START_COMMITTED = Ask(
+FIRST_START_COMMITTED: Final = Ask(
     r"""\set settled true
 \if :settle
 SELECT bool_and(pg_terminate_backend(pid, 5000)) IS NOT FALSE AS settled FROM pg_stat_activity WHERE usename = :'login' \gset
@@ -80,23 +81,23 @@ SELECT CASE WHEN EXISTS (SELECT FROM pg_roles WHERE rolname = :'login' AND rolca
     database="postgres",
 )
 
-READ_RULES = Ask(
+READ_RULES: Final = Ask(
     "SELECT coalesce(json_agg(json_build_array(type, database, user_name, address, auth_method, error) ORDER BY line_number), '[]') "
     "FROM pg_hba_file_rules;",
     database="postgres",
 )
-READ_LOGINS = Ask(
+READ_LOGINS: Final = Ask(
     "SELECT coalesce(json_agg(rolname ORDER BY rolname), '[]') FROM pg_roles JOIN pg_auth_members ON member = pg_roles.oid "
     "WHERE roleid = 'app'::regrole AND NOT rolsuper;"
 )
-MAKE_LOGIN = Ask(
+MAKE_LOGIN: Final = Ask(
     """CREATE ROLE :"login" LOGIN IN ROLE app PASSWORD :'verifier';
 ALTER ROLE :"login" SET role = 'app';""",
     in_one_transaction=True,
 )
 # Each statement stands by itself. A login is closed before its sessions are ended, or the instance connects again in
 # between, and dropping a login ends no session. A login that owns anything cannot be dropped.
-REMOVE_LOGIN = Ask(
+REMOVE_LOGIN: Final = Ask(
     """ALTER ROLE :"login" NOLOGIN;
 SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = :'login';
 REASSIGN OWNED BY :"login" TO app;

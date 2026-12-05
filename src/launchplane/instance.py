@@ -4,18 +4,18 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import Final, Protocol
 
 from pydantic import BaseModel, Field
 
 from launchplane.sizing import Limit
 from launchplane.test_settings import TestEndpoint
 
-LANE_NETWORK = "launchplane-lanes"
-LANE_DOMAIN = "test"
-BACK_SOON = "launchplane-back-soon"
-DEFAULT_HTTP_PORT = 80
-DEFAULT_EVENTS_PORT = 8072
+LANE_NETWORK: Final = "launchplane-lanes"
+LANE_DOMAIN: Final = "test"
+BACK_SOON: Final = "launchplane-back-soon"
+DEFAULT_HTTP_PORT: Final = 80
+DEFAULT_EVENTS_PORT: Final = 8072
 
 
 def events_port_for(http_port: int) -> int:

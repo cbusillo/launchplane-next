@@ -2,7 +2,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Protocol
+from typing import Final, Protocol
 
 from launchplane.docker_answers import CommandResult, ContainerHostError, observing
 from launchplane.instance import Verdict
@@ -22,11 +22,11 @@ from launchplane.instance import Verdict
 # that this holds through a crash is in docs/the-move.md, under "The gate".
 #
 # A file that cannot be looked for is never taken as absent: the command fails, and its sender has no answer.
-GATE_FOLDER_NAME = "gate"
+GATE_FOLDER_NAME: Final = "gate"
 EDITS = DONE, ALREADY, LOST = "done", "already", "lost"
-UNREADABLE = 9
-NOT_A_FILE = 8
-SCRIPT = f"""
+UNREADABLE: Final = 9
+NOT_A_FILE: Final = 8
+SCRIPT: Final = f"""
 set -eu
 folder=$1 base=$1/$2.$3 operation=$4 route=${{8-}}
 # Asking changes nothing: where nothing was ever kept, there is no verdict, and nothing is made to say so.

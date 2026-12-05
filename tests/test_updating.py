@@ -85,7 +85,8 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
             "snapshot missing": Stopped("The release snapshot is missing."),
             "status after clone": HostBackupWaiting(BackupRefusal.UNREAD),
         }
-        if refusal := refusals.get(interruption or ""):
+        refusal = refusals.get(interruption or "")
+        if refusal is not None:
             raise refusal
 
     monkeypatch.setattr(proxy.host, "clone_data_set", capture)
@@ -97,10 +98,10 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
 
     def forward() -> nullcontext[str | None]:
-        reason = (
+        hold = (
             "Releases are paused." if interruption == "held before switch" and any(check.switching for check in verified) else None
         )
-        return nullcontext(reason)
+        return nullcontext(hold)
 
     def check_host_backup() -> None:
         if interruption == "status at switch" and any(check.switching for check in verified):

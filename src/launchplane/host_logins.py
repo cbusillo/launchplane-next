@@ -1,3 +1,5 @@
+from typing import Final
+
 import docker
 import requests
 from docker.errors import DockerException
@@ -39,9 +41,9 @@ from launchplane.instance import DataSetUse, new_password
 from launchplane.steps import Verb
 from launchplane.telling import Said, Witness
 
-RULES_READ = TypeAdapter(list[RuleRead])
-LOGINS_READ = TypeAdapter(list[str])
-PSQL_STATEMENT_REFUSED = 3
+RULES_READ: Final = TypeAdapter(list[RuleRead])
+LOGINS_READ: Final = TypeAdapter(list[str])
+PSQL_STATEMENT_REFUSED: Final = 3
 
 type Filters = dict[str, str | list[str] | bool]
 

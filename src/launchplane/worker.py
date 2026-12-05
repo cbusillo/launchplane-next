@@ -6,7 +6,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import Protocol
+from typing import Final, Protocol
 
 from pydantic import BaseModel
 
@@ -23,14 +23,14 @@ from launchplane.secret_boundary import Secrets, cleaned
 from launchplane.steps import Command, MaintenanceOutcome, MaintenanceResult, MoveResult, Outcome, RetireOutcome, RetireResult, Sent
 from launchplane.telling import CAPACITY_CHECK, LOOKS, NOBODY, Answered, Said, Witness, observed_for_deletion
 
-SECONDS_BETWEEN_LOOKS = 0.5
+SECONDS_BETWEEN_LOOKS: Final = 0.5
 # Lanes worked at once. Each holds one connection for its turn, and all share the one container host.
-MOST_LANES_AT_ONCE = 4
+MOST_LANES_AT_ONCE: Final = 4
 # How long a request that could not be ended is left before it is taken up again.
-SECONDS_BEFORE_TAKING_UP_AGAIN = 5.0
-HOST_UNREAD = (ContainerHostError, ProxyError)
-STOPPED = (*HOST_UNREAD, ProductError, Stopped)
-NOT_A_SUCCESS = {
+SECONDS_BEFORE_TAKING_UP_AGAIN: Final = 5.0
+HOST_UNREAD: Final = (ContainerHostError, ProxyError)
+STOPPED: Final = (*HOST_UNREAD, ProductError, Stopped)
+NOT_A_SUCCESS: Final = {
     Outcome.CHECK_FAILED,
     Outcome.PUBLIC_CHECK_FAILED,
     Outcome.NOT_UPDATED,

@@ -1,3 +1,5 @@
+from typing import Final
+
 from launchplane.instance import BACK_SOON, DataSetUse, InstanceState, LaneReading, RunningInstance
 from launchplane.judge import Judgement, Kind
 from launchplane.plan import (
@@ -39,7 +41,7 @@ from launchplane.steps import (
     TooLate,
 )
 
-STARTED_AGAIN = {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
+STARTED_AGAIN: Final = {Kind.STOPPED, Kind.NOT_RUNNING, Kind.UNSTEADY}
 
 
 # What writes stops before the web part, and the database stops last.
@@ -142,7 +144,7 @@ def stop_again(lane: LaneReading, refused: Refusal, answer: MaintenanceResult, d
     return Done(answer.model_copy(update={"outcome": outcome, "error": refusal_report(refused, log)}))
 
 
-STILL_BACK_SOON = "The web address still shows the back soon page."
+STILL_BACK_SOON: Final = "The web address still shows the back soon page."
 
 
 # Whether this call started a part that reads stopped again, the host cannot show, so it is asked of what the call has done.
