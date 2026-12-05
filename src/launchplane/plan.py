@@ -599,12 +599,40 @@ def prepare_instance(move: Move) -> Action | Stop:
     data_set = move.selected_data_set(fresh)
     if isinstance(data_set, Stop):
         return data_set
+    found = lane.data_set(data_set)
+    if interrupted := interrupted_first_start(move, found, odoo):
+        return interrupted
     use = prepared(move.judged, data_set, fresh, move.product, move.done, move.generation)
     if not (use is None or isinstance(use, DataSetUse)):
         return use
-    return resolve_first_start(lane.data_set(data_set), move.target, selected=True, odoo=odoo) or StartInstance(
+    return resolve_first_start(found, move.target, selected=True, odoo=odoo) or StartInstance(
         move.target, move.fresh.container, use, move.generation
     )
+
+
+def interrupted_first_start(move: Move, found: DataSet | None, odoo: Odoo | None) -> Initialize | None:
+    if not (
+        odoo
+        and odoo.first_start
+        and found
+        and found.first_start_generation
+        and not found.set_aside
+        and not found.initializer
+        and found.commit_seen is None
+        and not move.lane.instances
+        and not move.lane.route.names
+        and len(found.databases) == 1
+    ):
+        return None
+    database = found.databases[0]
+    if database.state != InstanceState.RESTARTING and not (database.state == InstanceState.STOPPED and database.exit_code):
+        return None
+    if any(
+        finding.subject != database.container or finding.kind not in (Kind.STOPPED, Kind.NOT_RUNNING)
+        for finding in move.judged.about_data_set(found)
+    ):
+        return None
+    return Initialize(move.target, found, odoo.initialize(found.data_set), unopened=True)
 
 
 def resolve_first_start(

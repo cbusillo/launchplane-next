@@ -103,17 +103,15 @@ def has_labels(found: RecordingContainer, wanted: object) -> bool:
 @dataclass
 class RecordingContainers:
     by_name: dict[str, RecordingContainer] = field(default_factory=dict[str, RecordingContainer])
-    files_by_volume: dict[str, dict[str, bytes]] = field(default_factory=dict[str, dict[str, bytes]])
 
     def create(self, _image: str, _command: builtins.list[str] | None = None, **options: object) -> RecordingContainer:
         name = cast("str", options["name"])
         given = cast("dict[str, str]", options["environment"])
-        volume = next(iter(cast("dict[str, object]", options["volumes"])), name)
         made = RecordingContainer(
             name,
             dict(cast("dict[str, str]", options["labels"])),
             [f"{key}={value}" for key, value in given.items()],
-            self.files_by_volume.setdefault(volume, {}),
+            {},
         )
         self.by_name[name] = made
         return made
@@ -156,7 +154,6 @@ class RecordingImages:
 class RecordingApi:
     made: RecordingContainers
     system_times: Iterator[str] = field(default_factory=lambda: iter(()))
-    refuses_to_describe: set[str] = field(default_factory=set[str])
 
     def containers(self, **options: object) -> list[dict[str, Any]]:
         return [found.listed for found in self.made.list(filters=options.get("filters"))]
@@ -170,8 +167,6 @@ class RecordingApi:
         return {"Volumes": []}
 
     def inspect_container(self, container: str) -> dict[str, Any]:
-        if container in self.refuses_to_describe:
-            raise APIError(f"No such container: {container}")
         if container in self.made.by_name:
             return self.made.by_name[container].attrs
         state = {"Running": True, "Restarting": False, "Paused": False, "StartedAt": STARTED, "ExitCode": 0}
