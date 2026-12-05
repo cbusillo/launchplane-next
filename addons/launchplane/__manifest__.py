@@ -38,6 +38,7 @@
         "security/decisions/ir.access.csv",
         "views/decisions.xml",
         "views/release_reviews.xml",
+        "views/merges.xml",
         "data/contact_systems.xml",
         "views/contacts.xml",
     ],
