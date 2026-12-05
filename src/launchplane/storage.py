@@ -358,14 +358,6 @@ class Storage:
             )
         return None
 
-    def can_send_incremental(self, base: Snapshot, newer: Snapshot) -> bool:
-        previous = base.name.partition("@")[0]
-        name = newer.name.partition("@")[0]
-        if previous == name:
-            return True
-        current = self.inventory().get(name)
-        return current is not None and current.origin == base.name
-
     def backups_in(self, product: str, inventory: Inventory) -> list[Snapshot]:
         names = [entry.name for entry in inventory.values() if "@" in entry.name and entry.owner.partition("/")[0] == product]
         return [each for each in self.read_backups(*names) if each.facts.product == product] if names else []
@@ -399,15 +391,31 @@ class Storage:
         if damage is None or snapshot.partition("@")[0] in damage:
             raise ReplicaDamaged("ZFS reports data errors affecting the replica.")
 
-    def prune_backups(self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset()) -> None:
+    def prune_backups(
+        self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset(), *, refresh_only: bool = False
+    ) -> None:
         owned = [
-            each for each in self.backups(product) if each.facts.registration == registration and each.facts.lane == "production"
+            each
+            for each in self.backups(product)
+            if each.facts.registration == registration
+            and each.facts.lane == "production"
+            and (not refresh_only or not each.facts.release_build)
         ]
         self.prune_snapshots(owned, now, restored)
 
-    def prune_snapshots(self, snapshots: list[Snapshot], now: datetime, restored: Set[str] = frozenset()) -> None:
+    def prune_snapshots(
+        self,
+        snapshots: list[Snapshot],
+        now: datetime,
+        restored: Set[str] = frozenset(),
+        *,
+        keep_generation: str | None = None,
+        eligible: Set[str] | None = None,
+    ) -> None:
         for snapshot in expired(snapshots, now, restored):
-            self.run("zfs", "destroy", "-d", snapshot.name)
+            generation = snapshot.facts.generation
+            if generation != keep_generation and (eligible is None or generation in eligible):
+                self.run("zfs", "destroy", "-d", snapshot.name)
 
     def restore(self, snapshot: Snapshot, lane: str, data_set: str, generation: str) -> None:
         if not is_generation(generation):

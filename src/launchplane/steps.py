@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from launchplane.backup import BackupFacts, Snapshot
+from launchplane.host_backup import BackupRefusal
 from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBuild
 from launchplane.sizing import Limit
 from launchplane.test_settings import TestEndpoint
@@ -160,6 +161,7 @@ class CloneDataSet:
 @dataclass(frozen=True)
 class VerifyReleaseBackup:
     facts: BackupFacts
+    copy: str
     switching: bool = False
 
 
@@ -193,6 +195,11 @@ class RestoreDataSet:
 @dataclass(frozen=True)
 class GiveUp:
     why: str
+
+
+@dataclass(frozen=True)
+class BackupDeferred(GiveUp):
+    refusal: BackupRefusal
 
 
 @dataclass(frozen=True)

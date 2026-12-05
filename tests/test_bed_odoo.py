@@ -245,9 +245,9 @@ def wait_until_stopped_at(point: str) -> None:
     )
 
 
-def watch_description() -> Product:
+def watch_description(modules: tuple[str, ...] | None = None) -> Product:
     supplied = os.getenv("LAUNCHPLANE_FIRST_START_DESCRIPTION")
-    return Product.model_validate_json(supplied) if supplied else first_start_product()
+    return Product.model_validate_json(supplied) if supplied else first_start_product(modules=modules)
 
 
 def retire_first_start(product: str) -> None:
@@ -260,8 +260,9 @@ def retire_first_start(product: str) -> None:
 
 
 @pytest.fixture
-def odoo() -> Iterator[str]:
+def odoo(request: pytest.FixtureRequest) -> Iterator[str]:
     product = f"step78-{uuid.uuid4().hex[:16]}"
+    modules: tuple[str, ...] | None = getattr(request, "param", None)
     if os.getenv("LAUNCHPLANE_CONTROL_CONTAINER"):
         if not os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
             pytest.fail("Install and enable the first-start test probe on the assigned throwaway before running this watch.")
@@ -269,7 +270,7 @@ def odoo() -> Iterator[str]:
         if recorded:
             serve_recorded_git_host()
         try:
-            describe(product, watch_description())
+            describe(product, watch_description(modules))
             let_go()
             yield product
         finally:
@@ -280,7 +281,7 @@ def odoo() -> Iterator[str]:
         return
     serve_recorded_git_host()
     try:
-        describe(product, first_start_product())
+        describe(product, first_start_product(modules=modules))
         with bed.launchplane_held():
             yield product
     finally:
@@ -325,6 +326,13 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     page = requests.get(urlunsplit(("http", bed.SCRATCH_ADDRESS, "/", "", "")), headers={"Host": f"testing.{site}.test"}, timeout=10)
     page.raise_for_status()
     assert page.text.strip() == WEBSITE_PAGE
+    before = [copy for copy in bed.read_running()["instances"] if copy["product"] == site and copy["lane"] == LANE]
+    assert len(before) == 1
+    status, admitted = ask(f"/lanes/{site}/{LANE}/move", {"build": WEBSITE_A})
+    assert status == 202, admitted
+    repeated = request_ended(admitted["id"])
+    assert (repeated["stands"], repeated["answer"]["outcome"]) == ("done", "unchanged"), repeated
+    assert [copy for copy in bed.read_running()["instances"] if copy["product"] == site and copy["lane"] == LANE] == before
     print("Website serves its build-specific page.", flush=True)  # noqa: T201
     move = f"/lanes/{odoo}/testing/move"
     headers = {"Idempotency-Key": str(uuid.uuid4())}
@@ -347,7 +355,11 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     )
     status, replay = ask(move, {"run": RUN}, headers=headers)
     assert status == 202 and replay["id"] == admitted["id"], replay
-    _, again = ask_and_wait(move, {"run": RUN}, 240)
+    status, fresh = ask(move, {"run": RUN})
+    assert status == 202, fresh
+    finished_again = request_ended(fresh["id"], seconds=240)
+    assert finished_again["stands"] == "done", finished_again
+    again = finished_again["answer"]
     assert (again["outcome"], again["data_set"], again["container_receiving_visitors"], again["did"]) == (
         "unchanged",
         moved["data_set"],
@@ -552,7 +564,9 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
 
 
-@pytest.mark.parametrize("ending", ["cancel", "retire"])
+@pytest.mark.parametrize(
+    ("ending", "odoo"), [pytest.param(ending, ("base",), id=ending) for ending in ("cancel", "retire")], indirect=["odoo"]
+)
 def test_first_start_keeps_the_partial_pair_out_of_later_moves(odoo: str, ending: str) -> None:
     move = f"/lanes/{odoo}/testing/move"
     refusal = "refuse.host.create_data_set_volume" if ending == "cancel" else "refuse.host.create_database"

@@ -226,6 +226,30 @@ def test_a_full_repair_does_not_count_twice_toward_the_last_two_retained_release
     assert expired([oldest, older, latest, repair], now - timedelta(days=40)) == []
 
 
+def test_pruning_an_expired_failed_release_keeps_the_protected_recovery_point() -> None:
+    now = datetime.now(UTC)
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="data",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="one",
+        files=True,
+    )
+    snapshots = [
+        Snapshot(name, str(number), now - timedelta(days=90 - number), facts.model_copy(update={"generation": name}))
+        for number, name in enumerate(("healthy", "failed", "newer", "newest"))
+    ]
+    run = Mock()
+    storage = Storage("tank/storage", run)
+    storage.prune_snapshots(snapshots, now, eligible={"failed", "newer"})
+    run.assert_called_once_with("zfs", "destroy", "-d", "failed")
+    run.reset_mock()
+    storage.prune_snapshots(snapshots, now, keep_generation="healthy")
+    run.assert_called_once_with("zfs", "destroy", "-d", "failed")
+
+
 def test_restored_odoo_files_keep_attachments_and_remove_copied_login_state(tmp_path: Path) -> None:
     filestore = tmp_path / "filestore"
     filestore.mkdir()

@@ -32,6 +32,7 @@ from tests.bed import (
     odoo_pid,
     on_control,
     on_scratch,
+    read_running,
     register_bed_website,
     request_loop,
     server_answering,
@@ -352,12 +353,30 @@ def test_a_lane_still_checking_its_build_does_not_hold_another_lanes_switch() ->
         with armed("before-switch", LEFT):
             left_path = location(move(LEFT, left_build))
             reached("before-switch")
-            right_path = location(move(RIGHT, right_build))
-            assert terminal(right_path)["release_verdict"] == "committed"
+            with armed("before-Switch", RIGHT):
+                right_path = location(move(RIGHT, right_build))
+                reached("before-Switch")
+                assert {
+                    lane["lane"] for lane in read_running()["lanes"] if lane["product"] == PRODUCT and lane["work"] == "moving"
+                } == {LEFT, RIGHT}
+            right_result = terminal(right_path)
+            assert (right_result["stands"], right_result["answer"]["outcome"], right_result["release_verdict"]) == (
+                "done",
+                "switched",
+                "committed",
+            )
             assert call(left_path).json()["stands"] == "working"
             assert (renames(monitor, LEFT), renames(monitor, RIGHT)) == (0, 1)
-        assert terminal(left_path)["release_verdict"] == "committed"
+        left_result = terminal(left_path)
+        assert (left_result["stands"], left_result["answer"]["outcome"], left_result["release_verdict"]) == (
+            "done",
+            "switched",
+            "committed",
+        )
         assert (renames(monitor, LEFT), renames(monitor, RIGHT)) == (1, 1)
+    assert sorted((copy["lane"], copy["build"]) for copy in read_running()["instances"] if copy["product"] == PRODUCT) == sorted(
+        [(LEFT, left_build), (RIGHT, right_build)]
+    )
     assert not left.failures and not right.failures
     assert left.answers_in_order() == [old_left, SERVERS[left_build]]
     assert right.answers_in_order() == [old_right, SERVERS[right_build]]
