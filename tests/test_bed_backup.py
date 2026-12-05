@@ -184,9 +184,13 @@ print(f"attachment {{attachment.id}}")
             for replica in {{entry.name.split("@")[0] for entry in captures if entry.received}}:
                 storage.run("zfs", "destroy", replica)
 if product and not {start!r}:
-    env["launchplane.request"].search([("product_id", "=", product.id)]).unlink()
-    env["launchplane.backup"].search([("product_id", "=", product.id)]).unlink()
-    env["launchplane.lane.registration"].search([("product_id", "=", product.id)]).unlink()
+    domain = [("product_id", "=", product.id)]
+    requests = env["launchplane.request"].search(domain)
+    requests.filtered("release_review_id").write({{"release_review_id": False}})
+    env["launchplane.release.review"].search(domain).unlink()
+    requests.unlink()
+    env["launchplane.backup"].search(domain).unlink()
+    env["launchplane.lane.registration"].search(domain).unlink()
     product.unlink()
 env.cr.commit()
 """
@@ -224,6 +228,29 @@ with closing(host.client):
         raise AssertionError("An old snapshot allowed an invitation.")
 """
 
+ACCEPTED_RELEASE_FIXTURE = """
+def queue_accepted_fixture(env, product, proof, description, store):
+    requests = env["launchplane.request"]
+    def completed(lane):
+        return requests.search(
+            [("product_id", "=", product.id), ("lane", "=", lane), ("stands", "=", "done"),
+             ("work", "in", ["moving", "refreshing"])], order="id desc", limit=1,
+        ).ensure_one()
+    accepted = store.accepted_values(env, proof, description)
+    review = env["launchplane.release.review"].create(dict(
+        product_id=product.id, client_id=product.client_id.id, testing_id=completed("testing").id,
+        baseline_id=completed("production").id, backup_id=accepted["accepted_backup_id"],
+        build=proof.build, baseline=proof.build, changes="Invented same-build release fault fixture",
+        invited_at=accepted["invited_at"],
+    ))
+    actor = env["res.users"].search([("partner_id", "=", product.client_id.id)], limit=1).ensure_one()
+    review._save_decision(actor.id, "accept", "")
+    return requests.create(accepted | dict(
+        product=product.name, product_id=product.id, lane="production", work="moving", build=proof.build,
+        release_review_id=review.id, asked_by_id=actor.id,
+    ))
+"""
+
 QUEUE_RELEASE = """
 import json
 from contextlib import closing
@@ -248,9 +275,7 @@ with closing(host.client):
         odoo = description.odoo.model_copy(update={{"first_start": None, "sha256": "0" * 64}})
         description = description.model_copy(update={{"odoo": odoo}})
     values = {{"product": product.name, "product_id": product.id, "build": build, "work": "moving"}}
-    release = env["launchplane.request"].create(
-        values | {{"lane": "production"}} | store.accepted_values(env, proof, description)
-    )
+    release = queue_accepted_fixture(env, product, proof, description, store)
     preview = None
     if not {fail!r}:
         previous = env["launchplane.request"].search([("product_id", "=", product.id), ("lane", "=", "preview-38")], limit=1)
@@ -298,7 +323,6 @@ host = ContainerHost.from_environment()
 with closing(host.client):
     store = paired_store(host)
     proof = BedLanes(host, TraefikProxy(host), store).invitation_backup(row.name, {image!r}, datetime.now(UTC))
-    accepted = store.accepted_values(env, proof, store.product(row.name))
     storage = host.lane_storage()
     renamed = []
     try:
@@ -309,9 +333,7 @@ with closing(host.client):
         with patch("odoo.addons.launchplane.inventory.visible_products", return_value={{row.id}}):
             lane = env['launchplane.lane'].search([('product_id', '=', row.id), ('lane', '=', 'testing')]).ensure_one()
             assert lane.backup_status == 'Backup overdue' and lane.last_backup
-        request = env['launchplane.request'].create({{
-            'product': row.name, 'product_id': row.id, 'build': {image!r}, 'work': 'moving', 'lane': 'production',
-        }} | accepted)
+        request = queue_accepted_fixture(env, row, proof, store.product(row.name), store)
         env.cr.commit()
         print(json.dumps([request.id, renamed]))
     except BaseException:
@@ -1157,7 +1179,7 @@ def check_approved_background(product: str) -> None:
 
 def queue_release(product: str, image: str, old_guid: str, *, fail: bool = False) -> tuple[int | None, int, str]:
     preview, release, captured = json.loads(
-        fixture_shell(QUEUE_RELEASE.format(product=product, image=image, old_guid=old_guid, fail=fail))
+        fixture_shell(ACCEPTED_RELEASE_FIXTURE + QUEUE_RELEASE.format(product=product, image=image, old_guid=old_guid, fail=fail))
     )
     return preview, release, captured
 
@@ -1188,7 +1210,7 @@ print(any(row["facts"]["generation"] == {result["generation"]!r} for row in rows
 
 
 def check_damaged_replica(product: str, image: str) -> None:
-    request, renamed = json.loads(fixture_shell(DAMAGE_REPLICAS.format(product=product, image=image)))
+    request, renamed = json.loads(fixture_shell(ACCEPTED_RELEASE_FIXTURE + DAMAGE_REPLICAS.format(product=product, image=image)))
     try:
 
         def waiting_for_replica() -> bool:

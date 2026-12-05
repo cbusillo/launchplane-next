@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -46,10 +47,10 @@ def serving() -> tuple[Lanes, PretendProxy, str]:
 
 
 @pytest.mark.parametrize("same_build", [True, False])
-@pytest.mark.parametrize("send_stalls", [True, False])
+@pytest.mark.parametrize("interruption", ["send stalls", "held before switch", None])
 def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     same_build: bool,
-    send_stalls: bool,
+    interruption: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     proxy = PretendProxy(PretendHost())
@@ -79,7 +80,7 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
         assert made[-1].backup == action.facts
         assert proxy.loaded_to(initial.web_address) == BACK_SOON
         verified.append(action)
-        if send_stalls:
+        if interruption == "send stalls":
             raise Stopped("The release backup send is pending.")
 
     monkeypatch.setattr(proxy.host, "clone_data_set", capture)
@@ -89,14 +90,24 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
 
     lanes.read_product = description
     writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
-    result = lanes.move_with_backup(requested, GENERATION, 1, first(), backup=(11, verify), writes=writes)
+
+    def forward() -> nullcontext[str | None]:
+        reason = (
+            "Releases are paused." if interruption == "held before switch" and any(check.switching for check in verified) else None
+        )
+        return nullcontext(reason)
+
+    result = lanes.move_with_backup(requested, GENERATION, 1, first(), backup=(11, verify), writes=writes, forward=forward)
     assert verified, result
     assert verified[0].facts.build == target.build
     assert verified[0].facts.data_set == initial.data_set
     assert verified[0].facts.release_build == requested.build
     assert verified[0].facts.release_settings == chosen.settings_revision
-    if send_stalls:
+    if interruption:
         assert result.outcome == Outcome.NOT_UPDATED and result.container_receiving_visitors == old
+        assert proxy.loaded_to(initial.web_address) == old
+        if interruption == "held before switch":
+            assert verified[-1].switching and "paused" in (result.error or "")
     else:
         assert [check.switching for check in verified] == [False, True]
         assert result.outcome == Outcome.SWITCHED and result.data_set != initial.data_set
@@ -127,6 +138,28 @@ def test_a_production_candidate_with_a_failed_websocket_check_never_gets_the_rou
     assert result.outcome == Outcome.CHECK_FAILED and "/websocket/health" in (result.error or "")
     assert proxy.loaded_to(original.web_address) == old
     assert proxy.gate.verdict(original.web_address, GENERATION).verdict is not Verdict.COMMITTED
+
+
+def test_a_switch_is_recorded_even_if_the_host_never_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _ = serving()
+    sent: list[str] = []
+
+    def write_position(_database: str) -> str:
+        return "0/1000"
+
+    monkeypatch.setattr(proxy.host, "database_write_position", write_position)
+    writes = ReleaseWriteCheck(sent.append, lambda _: None)
+    action = steps.Switch(WEB_ADDRESS, "candidate", GENERATION, 1, write_database="database")
+
+    def lose_reply(*_args: object, **_kwargs: object) -> steps.Event:
+        assert sent == ["0/1000"]
+        raise ContainerHostError("The connection dropped during the switch.")
+
+    monkeypatch.setattr(lanes, "take_behind_back_soon", lose_reply)
+    refused = lanes.switch_with_write_position(action, first(), writes, forward=lambda: nullcontext("Releases are paused."))
+    assert isinstance(refused, steps.GiveUp) and not sent
+    with pytest.raises(ContainerHostError, match="connection dropped"):
+        lanes.switch_with_write_position(action, first(), writes)
 
 
 def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_check_fails(

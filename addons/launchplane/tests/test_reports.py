@@ -82,6 +82,28 @@ class TestReports(HttpCase):
         self.assertFalse(ticket.with_user(client).has_access("read"))
         self.assertEqual(teams.with_user(client).search([]), product["team_id"])
 
+    def test_product_team_cannot_be_reassigned_through_the_form_or_rpc(self) -> None:
+        client, product = self.accounts[0]
+        other, _ = self.accounts[1]
+        team = product["team_id"]
+        original = (team["name"], team["portal_partner_id"], team["user_id"])
+        self._sign_in(client)
+        for name, value in (("name", "New product slug"), ("portal_partner_id", other["partner_id"].id), ("user_id", other.id)):
+            with self.subTest(field=name):
+                denied = self._json(
+                    "/web/dataset/call_kw",
+                    {
+                        "model": "helpdesk.ticket.team",
+                        "method": "web_save",
+                        "args": [team.ids, {name: value}],
+                        "kwargs": {"specification": {}},
+                    },
+                )
+                self.assertIn("error", denied)
+                self.assertIn("error", self._rpc("helpdesk.ticket.team", "write", [team.ids, {name: value}]))
+        team.invalidate_recordset()
+        self.assertEqual((team["name"], team["portal_partner_id"], team["user_id"]), original)
+
     def test_a_client_cannot_read_another_products_backup_metadata_over_rpc(self) -> None:
         when = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
         backups = self.env["launchplane.backup"].create(
@@ -243,7 +265,8 @@ class TestReports(HttpCase):
             self.assertCountEqual(
                 menus["root"]["children"], (launchplane | self.env.ref("helpdesk_mgmt.helpdesk_ticket_main_menu")).ids
             )
-            self.assertEqual(menus[str(launchplane.id)]["children"], self.env.ref("launchplane.menu_decisions").ids)
+            allowed = self.env.ref("launchplane.menu_decisions") | self.env.ref("launchplane.menu_release_reviews")
+            self.assertCountEqual(menus[str(launchplane.id)]["children"], allowed.ids)
         observer = self._make_user("reports.unassigned", "base.group_user")
         self._sign_in(observer)
         team_ids = [product["team_id"].id for _, product in self.accounts]

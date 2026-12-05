@@ -1,5 +1,6 @@
 import time
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache, partial
@@ -42,7 +43,7 @@ from launchplane.judge import (
 )
 from launchplane.product import Product, ProductError
 from launchplane.proxy import POLL_SECONDS, CheckFailed, ProxyError
-from launchplane.record import Kept, RecordError, Request, Stands
+from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
 from launchplane.sizing import Limit
 from launchplane.steps import (
     Action,
@@ -556,6 +557,7 @@ class Lanes:
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
         original: Product | None = None,
         writes: ReleaseWriteCheck | None = None,
+        forward: Callable[[], AbstractContextManager[str | None]] | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         if backup is not None and target.settings_revision != product.settings_revision:
@@ -592,12 +594,20 @@ class Lanes:
             reserved = None
             return step
 
-        return settle(
-            *self.judging(target.product, target.lane, product, Work.MOVE),
-            next_step,
-            partial(self.take_release, target, backup[1] if backup else None, writes),
-            witness,
-        )
+        take = partial(self.take_release, target, backup[1] if backup else None, writes, forward=forward)
+
+        def take_step(action: Action, by: Witness) -> Event:
+            closing = isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None
+            if forward is None or not closing:
+                return take(action, by)
+            with forward() as refusal:
+                if refusal == RELEASE_HELD:
+                    raise RefreshWaiting(refusal, "Control administrator")
+                if refusal:
+                    raise Stopped(refusal)
+                return take(action, by)
+
+        return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)
 
     def check_deployment_room(
         self, product: str, lane: str, description: Product, by: Witness, *, build: str | None = None, protected: bool = False
@@ -631,6 +641,8 @@ class Lanes:
         writes: ReleaseWriteCheck | None,
         action: Action,
         witness: Witness,
+        *,
+        forward: Callable[[], AbstractContextManager[str | None]] | None = None,
     ) -> Event:
         if isinstance(action, steps.VerifyReleaseBackup):
             if verify_backup is None:
@@ -652,17 +664,28 @@ class Lanes:
             writes.verified = True
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
-            return self.switch_with_write_position(action, witness, writes)
+            return self.switch_with_write_position(action, witness, writes, forward=forward)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
 
-    def switch_with_write_position(self, action: steps.Switch, witness: Witness, writes: ReleaseWriteCheck | None) -> Event:
+    def switch_with_write_position(
+        self,
+        action: steps.Switch,
+        witness: Witness,
+        writes: ReleaseWriteCheck | None,
+        *,
+        forward: Callable[[], AbstractContextManager[str | None]] | None = None,
+    ) -> Event:
         if writes is None or action.write_database is None:
             return steps.GiveUp("The candidate database could not be identified to save its write position.")
         try:
-            writes.save(self.host.database_write_position(action.write_database))
+            position = self.host.database_write_position(action.write_database)
         except ContainerHostError as error:
             return steps.GiveUp(str(error))
-        return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
+        with forward() if forward else nullcontext() as refusal:
+            if refusal:
+                return steps.GiveUp(refusal)
+            writes.save(position)
+            return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
 
     def release(
         self,

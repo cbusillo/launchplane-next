@@ -358,14 +358,6 @@ class Storage:
             )
         return None
 
-    def can_send_incremental(self, base: Snapshot, newer: Snapshot) -> bool:
-        previous = base.name.partition("@")[0]
-        name = newer.name.partition("@")[0]
-        if previous == name:
-            return True
-        current = self.inventory().get(name)
-        return current is not None and current.origin == base.name
-
     def backups_in(self, product: str, inventory: Inventory) -> list[Snapshot]:
         names = [entry.name for entry in inventory.values() if "@" in entry.name and entry.owner.partition("/")[0] == product]
         return [each for each in self.read_backups(*names) if each.facts.product == product] if names else []

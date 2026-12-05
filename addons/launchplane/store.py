@@ -26,6 +26,7 @@ from launchplane.record import (
     ENDED,
     GIVEN_UP,
     MINUTES_AN_ENDED_REQUEST_IS_SHOWN,
+    RELEASE_HELD,
     Asked,
     Gate,
     Held,
@@ -44,7 +45,8 @@ from launchplane.record import (
 )
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
-from launchplane.steps import Command, PutBack, Sent, Stop
+from launchplane.steps import Command, Outcome, PutBack, Sent, Stop
+from launchplane.updating import NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
@@ -65,6 +67,7 @@ from .requests import (
     wait_fingerprint,
     with_history,
 )
+from .reviews import RELEASE_REJECTED, ReleaseReview, review_lock
 from .status import lane_owners
 
 
@@ -221,6 +224,7 @@ class RequestStore:
                     ("lane", "=", "production"),
                     ("work", "=", Work.MOVE),
                     ("accepted_backup_id", "!=", False),
+                    ("release_review_id", "!=", False),
                 ],
                 limit=1,
             )
@@ -228,8 +232,19 @@ class RequestStore:
                 return None
             backup: Backup = row["accepted_backup_id"]
             product = row["product_id"]
+            review: ReleaseReview = row["release_review_id"]
             if not product or backup["product_id"] != product:
                 raise Refused("The accepted backup belongs to a different product.")
+            if (
+                review.decision != "accept"
+                or review["product_id"] != product
+                or review.build != row.accepted_build
+                or review.invited_at != row.invited_at
+                or not review["decided_by_id"]
+                or not review.decided_at
+                or review["decided_by_id"] != row["asked_by_id"]
+            ):
+                raise Refused("The production request does not match its Client decision.")
             captured, invited = backup.captured_at, row.invited_at
             if (
                 not isinstance(captured, datetime)
@@ -257,7 +272,57 @@ class RequestStore:
                 snapshot,
                 invited.replace(tzinfo=UTC),
             )
-            return AcceptedRelease(proof, product_description(row["accepted_description"]))
+            return AcceptedRelease(
+                proof, product_description(row["accepted_description"]), str(review.baseline), bool(row.release_retry)
+            )
+
+    @contextmanager
+    def release_permission(self, generation: str) -> Generator[str | None]:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
+            product = row["product_id"]
+            review: ReleaseReview = row["release_review_id"]
+            if not product or not review:
+                yield "Production needs a recorded Client decision."
+                return
+            review_lock(product)
+            if product["director_standing"] or product["client_id"] != review["client_id"]:
+                yield "The recorded Client no longer authorizes this release."
+            elif review._was_rejected():  # pyright: ignore[reportPrivateUsage]
+                yield RELEASE_REJECTED
+            elif product["releases_held"]:
+                yield RELEASE_HELD
+            else:
+                yield None
+
+    def keep_accepted(self, review: ReleaseReview, proof: InvitationBackup, actor: int) -> MoveRequest:
+        env = review.env
+        product = self.registration(env, proof.product, proof.registration)
+        model = records(env, MoveRequest)
+        lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
+        if not lane:
+            lane = records(env, LaneRegistration).create({"product_id": product.id, "name": "production"})
+        return model.create(
+            self.accepted_values(env, proof, self.description(product))
+            | {
+                "product": proof.product,
+                "product_id": product.id,
+                "lane": "production",
+                "lane_id": lane.id,
+                "host_id": self.host_id,
+                "build": proof.build,
+                "work": Work.MOVE.value,
+                "release_review_id": review.id,
+                "asked_by_id": actor,
+                "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
+            }
+        )
+
+    def bind_retry_backup(self, generation: str, proof: InvitationBackup) -> None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation), ("release_retry", "=", True)]).ensure_one()
+            values = self.accepted_values(env, proof, product_description(row["accepted_description"]))
+            row.write({name: values[name] for name in ("accepted_backup_id", "accepted_testing_data_set")})
 
     @staticmethod
     def replay(env: api.Environment, digest: str | None, asked: Asked, product: ProductRecord) -> Request | None:
@@ -306,7 +371,7 @@ class RequestStore:
         def save(position: str) -> None:
             with self.transaction() as transaction:
                 release = records(transaction, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
-                release.release_write_position = position
+                release.write({"release_write_position": position, "release_switch_sent": True})
 
         def verify(position: str) -> None:
             with self.transaction() as transaction:
@@ -791,7 +856,39 @@ class RequestStore:
                     "release_verdict": decided.value if Work(request.work).switches_route and decided else None,
                 }
             )
+            if stands == Stands.FAILED and decided == Verdict.NONE and answer:
+                self.retry_interrupted_release(request, answer)
             return True
+
+    @staticmethod
+    def retry_interrupted_release(request: MoveRequest, answer: dict[str, Any]) -> None:
+        reason = str(answer.get("error") or "")
+        if (
+            not request["release_review_id"]
+            or request["release_retry"]
+            or answer.get("outcome") != Outcome.NOT_UPDATED
+            or not request.release_original
+            or answer.get("container_receiving_visitors") != request.release_original
+            or not reason.startswith((RELEASE_HELD, NOT_FINISHED))
+        ):
+            return
+        lock_lane(request.env, str(request.product), "production")
+        names = (
+            "product",
+            "lane",
+            "work",
+            "build",
+            "asked_by",
+            "accepted_build",
+            "accepted_testing_data_set",
+            "invited_at",
+            "accepted_description",
+        )
+        links = ("product_id", "lane_id", "host_id", "asked_by_id", "accepted_backup_id", "release_review_id")
+        row = request.create(
+            {name: request[name] for name in names} | {name: request[name].id or False for name in links} | {"release_retry": True}
+        )
+        request.replaced_by_id = row
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:
