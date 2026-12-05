@@ -19,6 +19,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import DIGEST, is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
+from launchplane.host_backup import BackupRefusal
 from launchplane.instance import BACK_SOON, LaneBuild, Reading, RunningInstance, Verdict, web_address_of
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
@@ -286,7 +287,9 @@ class RequestStore:
                 yield "Production needs a recorded Client decision."
                 return
             review_lock(product)
-            if product["director_standing"] or product["client_id"] != review["client_id"]:
+            if row.stands == Stands.REPLACED:
+                yield "A newer accepted release replaced this request."
+            elif product["director_standing"] or product["client_id"] != review["client_id"]:
                 yield "The recorded Client no longer authorizes this release."
             elif review._was_rejected():  # pyright: ignore[reportPrivateUsage]
                 yield RELEASE_REJECTED
@@ -357,6 +360,24 @@ class RequestStore:
             settings: dict[str, object] = request["lane_id"]["settings"] or {}
             return settings
         return applied_to_lane(request)
+
+    def release_backup_wait(self, generation: str) -> tuple[BackupRefusal | None, bool]:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+            refusal = BackupRefusal(str(row.release_backup_refusal)) if row.release_backup_refusal else None
+            return refusal, bool(row.release_backup_reopened)
+
+    def record_release_backup_wait(
+        self, attempt: int, refusal: BackupRefusal | None, *, reopened: bool = False, resuming: bool = False
+    ) -> None:
+        with self.open_attempt(attempt) as row:
+            release = row["request_id"]
+            if release.stands != Stands.WORKING:
+                raise Interrupted("This release request has been replaced.")
+            values = {"release_backup_refusal": refusal or False, "release_backup_reopened": reopened}
+            if resuming:
+                values.update(error=False, waiting_for=False, waiting_since=False, wait_error_digest=False, needs_operator=False)
+            release.write(values)
 
     def release_recovery(self, generation: str, original: str | None = None) -> tuple[str | None, ReleaseWriteCheck]:
         with self.transaction() as env:
@@ -615,7 +636,7 @@ class RequestStore:
             row = records(env, AttemptRecord).browse(attempt)
             lock_requests(row["request_id"])
             row.invalidate_recordset()
-            if row.ended:
+            if row.ended or row["request_id"].stands in ENDED:
                 raise Interrupted(f"Attempt {attempt} has ended. Its worker must stop.")
             yield row
 
@@ -873,6 +894,10 @@ class RequestStore:
         ):
             return
         lock_lane(request.env, str(request.product), "production")
+        RequestStore.replace_release(request)
+
+    @staticmethod
+    def replace_release(request: MoveRequest) -> None:
         names = (
             "product",
             "lane",
@@ -889,6 +914,18 @@ class RequestStore:
             {name: request[name] for name in names} | {name: request[name].id or False for name in links} | {"release_retry": True}
         )
         request.replaced_by_id = row
+
+    def ended_release_attempts(self, registration: int) -> set[str]:
+        with self.transaction() as env:
+            rows = records(env, MoveRequest).search(
+                [
+                    ("product_id", "=", registration),
+                    ("release_review_id", "!=", False),
+                    ("release_verdict", "!=", Verdict.COMMITTED.value),
+                    ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value, Stands.REPLACED.value]),
+                ]
+            )
+            return {str(row.generation) for row in rows}
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:

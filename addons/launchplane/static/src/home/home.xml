@@ -122,6 +122,7 @@
                                                     <span class="lp_home_dot" aria-hidden="true"/> <t t-out="row.backup_status"/>
                                                 </span>
                                                 <t t-if="row.backup_status and row.backup"> · </t><t t-out="row.backup"/>
+                                                <t t-if="row.backup_reason"> · <t t-out="row.backup_reason"/></t>
                                                 <t t-if="!row.backup and !row.backup_status">No verified backup recorded</t>
                                             </dd>
                                             <dt>Last production check</dt>

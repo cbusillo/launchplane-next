@@ -2,6 +2,8 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -12,14 +14,16 @@ from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from requests import Response
 
-from launchplane.act import Stopped
+import launchplane.host_backup as host_backup
+from launchplane.act import HostBackupWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostRefused
+from launchplane.host_backup import BackupRefusal, BackupStatus
 from launchplane.instance import LaneBuild
-from launchplane.record import Gate
+from launchplane.record import Gate, Interrupted, Stands
 from launchplane.storage import Storage
 
-from .. import release_reviews
+from .. import release_reviews, requests
 from ..backup_work import matching_source_base
 from ..backups import InvitationBackup, receipt
 from ..boundary import process_secrets
@@ -124,6 +128,96 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual((row.build, row["release_review_id"].id, row["asked_by_id"]), (BUILD, self.number, self.client))
         self.assertEqual(self.store.accepted_release(str(row.generation)).invitation.build, BUILD)  # pyright: ignore[reportOptionalMemberAccess]
 
+    def test_wrong_or_missing_production_subject_leaves_the_accepted_release_waiting(self) -> None:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            answer = self._post("accept")
+        self.assertEqual(answer.status_code, 202, answer.text)
+        row = records(self.env, MoveRequest).browse(answer.json()["request"])
+        accepted = self.store.accepted_release(str(row.generation))
+        if accepted is None:
+            self.fail("Acceptance did not produce a release.")
+            return
+        self.product.backup_binding = "shared"
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        now = datetime.now(UTC)
+        status = BackupStatus(
+            subject="pool/other-production",
+            checked_at=now,
+            valid_until=now + timedelta(minutes=1),
+            newest_at=now,
+            max_age_seconds=600,
+        )
+
+        def check() -> None:
+            lanes.require_host_backup(self.proof, "pool/this-production")
+
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(host_backup, "STATUS_DIRECTORY", Path(folder)),
+            patch.object(lanes, "require_tested_release", return_value=self.proof) as tested,
+        ):
+            for publication in (None, status, status.model_copy(update={"valid_until": now})):
+                if publication is not None:
+                    (Path(folder) / "shared.json").write_text(publication.model_dump_json())
+                with cast(TestCase, self).assertRaises(HostBackupWaiting) as wait:
+                    lanes.require_release_start(accepted, BASELINE, str(row.generation), check)
+                self.assertEqual(wait.exception.actor, "Infrastructure operator")
+            tested.assert_not_called()
+            (Path(folder) / "shared.json").write_text(
+                status.model_copy(update={"subject": "pool/this-production"}).model_dump_json()
+            )
+            self.assertEqual(lanes.require_release_start(accepted, BASELINE, str(row.generation), check), self.proof)
+
+    def test_a_newer_build_can_replace_a_reopened_release_waiting_for_host_backup(self) -> None:
+        self._sign_in(self.client)
+        newer = f"fixture@sha256:{'c' * 64}"
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading) as observe,
+        ):
+            first = self._post("accept")
+            self.assertEqual(first.status_code, 202, first.text)
+            original = records(self.env, MoveRequest).browse(first.json()["request"])
+            taken = self.store.take_up(original.ids[0])
+            if taken is None:
+                self.fail("The worker did not take the release.")
+                return
+            self.store.record_release_backup_wait(taken.attempt, BackupRefusal.UNREAD)
+            self.assertEqual(self.store.release_backup_wait(str(original.generation)), (BackupRefusal.UNREAD, False))
+            self.backup.write({"testing_build": newer})
+            observe.return_value = replace(self.reading, proof=replace(self.proof, build=newer))
+            review = release_reviews.prepare_review(self.env, self.product, newer, "New tested build")
+            self.assertEqual(self._post("accept", number=review).status_code, 409)
+            self.store.record_release_backup_wait(taken.attempt, BackupRefusal.UNREAD, reopened=True)
+            self.store.leave_open(taken.attempt, BackupRefusal.UNREAD.reason, waiting_for="Infrastructure operator")
+            original.retry_at = False
+            resumed = self.store.take_up(original.ids[0])
+            if resumed is None:
+                self.fail("The waiting request did not resume.")
+                return
+            with patch.object(requests, "executor_running", return_value=True):
+                self.assertEqual(original.next_actor, "Infrastructure operator")
+                self.store.record_release_backup_wait(resumed.attempt, BackupRefusal.UNREAD, resuming=True)
+                original.invalidate_recordset()
+                self.assertFalse(original.wait_reason)
+                self.assertFalse(original.next_actor)
+                self.assertEqual(self._post("accept", number=review).status_code, 409)
+            self.store.record_release_backup_wait(resumed.attempt, BackupRefusal.UNREAD, reopened=True)
+            accepted = self._post("accept", number=review)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        original.invalidate_recordset()
+        self.assertEqual(original.stands, "replaced")
+        self.assertEqual(original["replaced_by_id"].id, accepted.json()["request"])
+        with cast(TestCase, self).assertRaises(Interrupted):
+            self.store.end(resumed.attempt, Stands.FAILED, None, "A stale worker stopped.")
+        with self.store.release_permission(str(original.generation)) as refusal:
+            self.assertIn("replaced", refusal or "")
+
     def test_held_release_can_be_rejected_by_its_client_only(self) -> None:
         self.product.write({"releases_held": True})
         self._sign_in(self.other)
@@ -159,6 +253,18 @@ class TestReleaseReviews(HttpCase):
             answer = self._post("accept")
         self.assertEqual(answer.status_code, 409)
         self.assertIn("tested backup is too old", answer.json()["error"])
+
+    def test_waiting_does_not_age_the_tested_backup_beyond_the_invitation(self) -> None:
+        invited = datetime.now(UTC) - FRESHNESS - timedelta(days=1)
+        snapshot = replace(self.proof.snapshot, created=invited - timedelta(hours=1))
+        proof = replace(self.proof, snapshot=snapshot, invited_at=invited)
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        lanes.scratch = Mock()
+        lanes.scratch.lane_storage.return_value.replicas.return_value = [snapshot]  # pyright: ignore[reportFunctionMemberAccess]
+        with patch.object(self.store, "can_use_replica", return_value=True):
+            lanes.require_invitation_backup(proof)
+        self.assertTrue(snapshot.needs_refresh_at(datetime.now(UTC)))
 
     def test_a_clone_origin_cannot_extend_an_existing_replica(self) -> None:
         origin = replace(self.proof.snapshot, received=False)

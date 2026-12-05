@@ -60,6 +60,7 @@ class TestHome(TransactionCase):
         product.backup_binding = "control"
         now = datetime.now(UTC)
         status = BackupStatus(
+            subject="tank/product-production",
             checked_at=now,
             valid_until=now + timedelta(minutes=1),
             newest_at=now - timedelta(minutes=3, seconds=10),
@@ -68,6 +69,7 @@ class TestHome(TransactionCase):
         with (
             TemporaryDirectory() as folder,
             patch.object(host_backup, "STATUS_DIRECTORY", Path(folder)),
+            patch.dict(os.environ, {"LAUNCHPLANE_CONTROL_DATASET": status.subject}),
             patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Bed unreachable")),
         ):
             path = Path(folder) / "control.json"
@@ -82,6 +84,37 @@ class TestHome(TransactionCase):
                 path.write_text(publication.model_dump_json())
                 row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
                 self.assertEqual((row["backup_status"], row["backup"], row.get("backup_valid_until")), expected)
+
+    def test_a_switch_makes_the_previous_production_subject_unread_until_republished(self) -> None:
+        product = self._product("switching")
+        product.backup_binding = "switching"
+        now = datetime.now(UTC)
+        status = BackupStatus(
+            subject="tank/previous",
+            checked_at=now,
+            valid_until=now + timedelta(minutes=1),
+            newest_at=now - timedelta(minutes=1),
+            max_age_seconds=600,
+        )
+        observed = home.Observed(production_subjects={product.ids[0]: status.subject})
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(host_backup, "STATUS_DIRECTORY", Path(folder)),
+            patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Fixture inventory")),
+            patch.object(home, "observe", return_value=observed),
+        ):
+            publication = Path(folder) / "switching.json"
+            publication.write_text(status.model_dump_json())
+            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertEqual(row["backup_status"], "")
+            observed.production_subjects[product.ids[0]] = "tank/next"
+            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertEqual(row["backup_status"], "Backup unread")
+            self.assertEqual(row["backup"], "")
+            self.assertIn("different production data set", row["backup_reason"])
+            publication.write_text(status.model_copy(update={"subject": "tank/next"}).model_dump_json())
+            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertEqual(row["backup_status"], "")
 
     def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
         product = self._product(PRODUCT)

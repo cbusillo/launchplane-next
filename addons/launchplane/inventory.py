@@ -50,6 +50,7 @@ class Snapshot:
     data_sets: dict[tuple[str, str | None, str], int | None]
     testing: dict[int, TestingObservation]
     lane_read_at: dict[tuple[str, str], datetime] = field(default_factory=dict[tuple[str, str], datetime])
+    production_subjects: dict[int, str] = field(default_factory=dict[int, str])
 
 
 class TestingObservation(BaseModel):
@@ -66,6 +67,7 @@ class InventoryAnswer(BaseModel):
     data_sets: list[tuple[tuple[str, str | None, str], int | None]]
     testing: dict[int, TestingObservation]
     lane_read_at: list[tuple[tuple[str, str], datetime]] = []
+    production_subjects: dict[int, str] = {}
 
     def snapshot(self) -> Snapshot:
         return Snapshot(
@@ -76,6 +78,7 @@ class InventoryAnswer(BaseModel):
             dict(self.data_sets),
             self.testing,
             dict(self.lane_read_at),
+            self.production_subjects,
         )
 
     @classmethod
@@ -88,6 +91,7 @@ class InventoryAnswer(BaseModel):
             data_sets=list(snapshot.data_sets.items()),
             testing=snapshot.testing,
             lane_read_at=list(snapshot.lane_read_at.items()),
+            production_subjects=snapshot.production_subjects,
         )
 
 
@@ -278,6 +282,7 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
         data_sets,
         {key: value for answer in answers for key, value in answer.testing.items()},
         {key: at for answer in answers for key, at in answer.lane_read_at.items() if answer.lanes.get(key) is not None},
+        {key: subject for answer in answers for key, subject in answer.production_subjects.items()},
     )
 
 
@@ -415,4 +420,17 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
             if target.id is not None
             else {},
             dict.fromkeys(registrations, status.reading.read_at),
+            production_subjects(status, registrations, target.storage_root) if products is None else {},
         )
+
+
+def production_subjects(status: Status, owners: dict[tuple[str, str], int | None], root: str) -> dict[int, str]:
+    if not root:
+        return {}
+    return {
+        owner: f"{root}/{data_set}"
+        for each in status.lanes
+        if each.lane.lane == "production"
+        and (owner := owners.get((each.lane.product, each.lane.lane))) is not None
+        and isinstance(data_set := serving_data_set(each.lane), str)
+    }

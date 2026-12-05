@@ -18,7 +18,7 @@ from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.host_backup import read_status
+from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
 from launchplane.proxy import public_lane_url
@@ -167,6 +167,7 @@ class Observed:
     checks: dict[LaneKey, LaneCheck] = field(default_factory=dict[LaneKey, LaneCheck])
     failed_hosts: set[str] = field(default_factory=set[str])
     unavailable: bool = False
+    production_subjects: dict[int, str] = field(default_factory=dict[int, str])
 
 
 def observe(snapshot: inventory.Snapshot | None) -> Observed:
@@ -174,7 +175,7 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
         return Observed(unavailable=True)
     body = json.loads(snapshot.body)
     answer = RunningAnswer.model_validate(body)
-    result = Observed(failed_hosts=set(body.get("host_errors", {})))
+    result = Observed(failed_hosts=set(body.get("host_errors", {})), production_subjects=snapshot.production_subjects)
     addresses = {row.web_address: row for row in answer.web_addresses}
     instances = {row.container: row for row in answer.instances}
     for lane in answer.lanes:
@@ -264,11 +265,23 @@ def public_card(card: dict[str, Any], target: Target, check: PublicCheck | None)
     }
 
 
-def describe_backup(binding: str) -> dict[str, str]:
+def describe_backup(binding: str, subject: str | None) -> dict[str, str]:
     at = datetime.now(UTC)
     status = read_status(binding, at)
     if status is None:
-        return {"backup_status": "Backup unread", "backup": ""}
+        return {"backup_status": "Backup unread", "backup": "", "backup_reason": "Current host status is unavailable."}
+    if subject is None:
+        return {
+            "backup_status": "Backup unread",
+            "backup": "",
+            "backup_reason": "Could not identify the serving production data set.",
+        }
+    if status.subject != subject:
+        return {
+            "backup_status": "Backup unread",
+            "backup": "",
+            "backup_reason": "Host status covers a different production data set.",
+        }
     age = human_age(status.newest_at.astimezone(UTC)) if status.newest_at is not None else ""
     return {
         "backup_status": "" if status.is_current(at) else "Backup overdue",
@@ -315,7 +328,10 @@ def product_row(
         production = public_card(production, Target(address, description.health_path), public)
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
     backup = (
-        describe_backup(product.backup_binding or "")
+        describe_backup(
+            product.backup_binding or "",
+            control_backup_subject() if product.name == CONTROL_PRODUCT else observed.production_subjects.get(product_id),
+        )
         if product.backup_binding or product.name == CONTROL_PRODUCT
         else {"backup_status": data.status, "backup": data.backup_age}
     )

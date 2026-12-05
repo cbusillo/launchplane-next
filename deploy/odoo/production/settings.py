@@ -77,7 +77,12 @@ def prepare(settings: Settings, revision: str, image: str) -> None:
     }
     if Path("private/control-data.yaml").is_file():
         variables["LAUNCHPLANE_CONTROL_DATA_COMPOSE"] = "private/control-data.yaml"
-    write_file(Path(".env"), "".join(f"{key}={value}\n" for key, value in variables.items()))
+    current = Path(".env")
+    if current.is_file():
+        for line in current.read_text().splitlines():
+            if line.startswith("LAUNCHPLANE_CONTROL_DATASET="):
+                variables["LAUNCHPLANE_CONTROL_DATASET"] = line.partition("=")[2]
+    write_file(current, "".join(f"{key}={value}\n" for key, value in variables.items()))
 
 
 if __name__ == "__main__":

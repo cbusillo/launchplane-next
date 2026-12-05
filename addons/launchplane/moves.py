@@ -1,6 +1,7 @@
 import re
 from collections.abc import Generator
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from http import HTTPStatus
 from uuid import uuid4
 
@@ -34,7 +35,7 @@ from .reports import Product as ProductRecord
 from .requests import MoveRequest, records, with_history
 from .reviews import ReleaseReview
 from .self_move import BedLanes
-from .store import RequestStore, set_testing_hold
+from .store import RequestStore, lock_requests, set_testing_hold
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 
@@ -164,9 +165,20 @@ def admit_accepted(store: RequestStore, review: ReleaseReview, proof: Invitation
     env = review.env
     requests = records(env, MoveRequest)
     lanes = [("product", "=", proof.product), ("lane", "in", ["testing", "production"])]
-    if requests.search_count([*lanes, ("stands", "in", ["working", "waiting"])], limit=1):
+    active = requests.search([*lanes, ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value])])
+    if active:
+        lock_requests(active)
+    pending = active.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
+    if any(
+        not (row.release_backup_reopened and not row.release_switch_sent and row.build != proof.build and row["release_review_id"])
+        for row in pending
+    ):
         raise Refused("An operation is already waiting or working on testing or production.")
-    return store.keep_accepted(review, proof, actor)
+    replacement = store.keep_accepted(review, proof, actor)
+    pending.write(
+        {"stands": Stands.REPLACED.value, "replaced_by_id": replacement.id, "ended_at": datetime.now(UTC).replace(tzinfo=None)}
+    )
+    return replacement
 
 
 def cancel_request(env: api.Environment, number: int, *, forward: bool = False) -> http.Response:

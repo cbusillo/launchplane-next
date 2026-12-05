@@ -1,5 +1,7 @@
+import os
 import re
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
@@ -8,9 +10,21 @@ STATUS_DIRECTORY = Path("/run/launchplane/host-backups")
 BINDING = re.compile(r"[a-z][a-z0-9-]{0,62}")
 
 
+class BackupRefusal(StrEnum):
+    UNREAD = "unread"
+    OVERDUE = "overdue"
+
+    @property
+    def reason(self) -> str:
+        if self is BackupRefusal.UNREAD:
+            return "Waiting for current host backup status for production."
+        return "The host backup is overdue."
+
+
 class BackupStatus(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    subject: str = Field(min_length=1)
     checked_at: AwareDatetime
     valid_until: AwareDatetime
     newest_at: AwareDatetime | None
@@ -33,3 +47,7 @@ def read_status(binding: str, at: datetime) -> BackupStatus | None:
     except OSError, ValidationError:
         return None
     return status if status.is_readable_at(at) else None
+
+
+def control_backup_subject() -> str | None:
+    return os.getenv("LAUNCHPLANE_CONTROL_DATASET") or None

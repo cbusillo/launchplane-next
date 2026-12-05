@@ -5,7 +5,7 @@ import subprocess
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from socket import socket
 from typing import Any
@@ -20,6 +20,7 @@ from docker.tls import TLSConfig
 
 from launchplane.backup import BackupFacts
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged
+from launchplane.host_backup import BackupStatus
 from launchplane.instance import new_generation
 from launchplane.judge import Kind
 from launchplane.odoo import MODEL_CREDENTIALS
@@ -108,6 +109,7 @@ with closing(target.client), source.open(target) as sender:
             if not product:
                 product = env["launchplane.product"].create({{
                     "name": name, "description": description, "client_id": admin.partner_id.id, "responsible_id": admin.id,
+                    "backup_binding": name,
                 }})
                 env.cr.commit()
             generation = new_generation()
@@ -123,6 +125,7 @@ with closing(target.client), source.open(target) as sender:
             env.cr.commit()
             print(lane, result.data_set)
             if lane == "production":
+                print("backup_subject", host.lane_storage().name(result.data_set))
                 code = '''
 record = env["res.partner"].create({{"name": "Step 38 invented customer", "email": "copied@example.invalid"}})
 from datetime import datetime, timedelta
@@ -302,7 +305,7 @@ with closing(root.client), source.open(root) as host:
         if entry.facts.generation == {generation!r}
     )
     assert snapshot.facts.data_set == {original!r} and snapshot.facts.release_build == {image!r}
-    assert any(snapshot.matches(replica) for replica in root.lane_storage().backups({product!r}))
+    assert not any(snapshot.matches(replica) for replica in root.lane_storage().backups({product!r}))
     if {switched!r}:
         answer = host.run_in({container!r}, ["printenv", "PGHOST"])
         assert answer.succeeded and answer.output.strip() == "replacement-database"
@@ -848,6 +851,7 @@ def test_held_refresh_leaves_maintenance_runnable_and_uses_a_verified_replica_on
     image = os.environ["LAUNCHPLANE_BACKUP_ODOO_IMAGE"]
     base = f"/lanes/{product}/testing"
     private = f"{odoo_directory()}/tls/testing-settings/{product}/testing"
+    publication = f"{odoo_directory()}/private/host-backups/{product}.json"
     on_control(f"install -d -m 0700 -o 1000 -g 1000 {shlex.quote(private)}")
     on_control(
         f"umask 077; cat >{shlex.quote(private + '/invented')}; chown 1000:1000 {shlex.quote(private + '/invented')}",
@@ -921,7 +925,21 @@ env.cr.commit()
         fresh_id, old_guid = json.loads(fixture_shell(INVITATION_REFRESH.format(product=product, image=image)))
         fresh = request_ended(fresh_id, seconds=REFRESH_SECONDS)
         assert fresh["stands"] == "done" and fresh["answer"]["data_set"] != refreshed["answer"]["data_set"], fresh
-        _, failed, captured = release_after_send(product, image, old_guid, original, fail=True)
+        now = datetime.now(UTC)
+        report = BackupStatus(
+            subject=next(line.split()[1] for line in seeded.splitlines() if line.startswith("backup_subject ")),
+            checked_at=now,
+            valid_until=now + timedelta(minutes=10),
+            newest_at=now,
+            max_age_seconds=600,
+        )
+        temporary = publication + ".tmp"
+        on_control(
+            f"cat >{shlex.quote(temporary)} && mv {shlex.quote(temporary)} {shlex.quote(publication)}",
+            given=report.model_dump_json(),
+        )
+        _, failed_id, captured = queue_release(product, image, old_guid, fail=True)
+        failed = request_ended(failed_id, seconds=120)
         assert captured == fresh["generation"]
         print(f"The stale invitation queued request {fresh_id}, which sent the new snapshot used for acceptance.")  # noqa: T201
         assert failed["answer"]["outcome"] == "check failed" and "backup-attachment" in failed["error"], failed
@@ -935,7 +953,8 @@ env.cr.commit()
         )
         check_damaged_replica(product, image)
         print("The unavailable testing replica held the release while health still showed the newer verified backup.")  # noqa: T201
-        preview_id, released, _ = release_after_send(product, image, old_guid, original)
+        preview_id, released_id, _ = queue_release(product, image, old_guid)
+        released = request_ended(released_id, seconds=120)
         assert preview_id is not None
         preview = request_ended(preview_id, seconds=120)
         assert preview["stands"] == "done", preview.get("error")
@@ -956,7 +975,6 @@ env.cr.commit()
             )
         )
         assert released["answer"]["outcome"] == "switched" and released["answer"]["data_set"] != original
-        print_backup_intervals(released["events"])
     finally:
         try:
             for pending in unfinished_requests():
@@ -964,6 +982,7 @@ env.cr.commit()
                     cancel_fixture_request(pending["id"])
             refresh_fixture(product, image, start=False)
         finally:
+            on_control(shlex.join(["rm", "-f", publication, publication + ".tmp"]))
             remove_file = shlex.join(["unlink", private + "/invented"])
             remove_folders = shlex.join(["rmdir", private, private.rsplit("/", 1)[0]])
             on_control(f"{remove_file} && {remove_folders}")
@@ -1184,31 +1203,6 @@ def queue_release(product: str, image: str, old_guid: str, *, fail: bool = False
     return preview, release, captured
 
 
-def release_after_send(
-    product: str, image: str, old_guid: str, original: str, *, fail: bool = False
-) -> tuple[int | None, dict[str, Any], str]:
-    preview, release, captured = queue_release(product, image, old_guid, fail=fail)
-    result = request_ended(release, seconds=120)
-    if "backup is still being sent" not in (result["error"] or ""):
-        return preview, result, captured
-    assert result["answer"]["data_set"] == original and result["answer"]["outcome"] == "not updated", result
-
-    def send_finished() -> bool:
-        return (
-            fixture_shell(f"""
-rows = env["launchplane.backup"].search([("product_id.name", "=", {product!r}), ("replica_problem", "=", False)])
-print(any(row["facts"]["generation"] == {result["generation"]!r} for row in rows))
-""").strip()
-            == "True"
-        )
-
-    wait_for(send_finished, 45)
-    if not fail:
-        return preview, result, captured
-    preview, release, captured = queue_release(product, image, old_guid, fail=fail)
-    return preview, request_ended(release, seconds=120), captured
-
-
 def check_damaged_replica(product: str, image: str) -> None:
     request, renamed = json.loads(fixture_shell(ACCEPTED_RELEASE_FIXTURE + DAMAGE_REPLICAS.format(product=product, image=image)))
     try:
@@ -1223,19 +1217,6 @@ def check_damaged_replica(product: str, image: str) -> None:
             cancel_fixture_request(request)
         finally:
             fixture_shell(REPAIR_REPLICAS.format(renamed=renamed))
-
-
-def print_backup_intervals(events: list[dict[str, str]]) -> None:
-    [captured] = [datetime.fromisoformat(event["at"]) for event in events if event["did"].startswith("copy the data set ")]
-    sent, *rechecks = [
-        datetime.fromisoformat(event["at"]) for event in events if event["did"].startswith("check the off-host backup ")
-    ]
-    print(  # noqa: T201
-        f"Accepted-release send and initial verification took {(sent - captured).total_seconds():.2f} s after the clone.",
-        flush=True,
-    )
-    for checked in rechecks:
-        print(f"Final recheck completed {(checked - captured).total_seconds():.2f} s after the clone.", flush=True)  # noqa: T201
 
 
 def refresh_fixture(product: str, image: str, *, start: bool) -> str:

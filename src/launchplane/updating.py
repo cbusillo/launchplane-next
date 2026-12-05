@@ -145,7 +145,7 @@ def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
         facts = backup_facts(move, copy.copy_of)
         if facts is None:
             return GiveUp("Could not confirm which original data the release must back up.")
-        verify = steps.VerifyReleaseBackup(facts, switching=isinstance(step, steps.Switch))
+        verify = steps.VerifyReleaseBackup(facts, copy.data_set, switching=isinstance(step, steps.Switch))
         if verify not in move.done:
             return verify
     # Stops, waits and HTTP checks do not attach or route data. Read storage as each consumer is about to use it.
@@ -279,7 +279,7 @@ def not_updated(move: Move, why: str) -> Done[MoveResult]:
 def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
     if why := given_up(move):
         return not_updated(move, why)
-    if move.lane.route.installed_by.split(" ")[0] == move.generation:
+    if not move.resume_backup and move.lane.route.installed_by.split(" ")[0] == move.generation:
         return not_updated(move, NOT_FINISHED)
     if (copy := of.copy) is not None:
         verified = of.inspect(copy)

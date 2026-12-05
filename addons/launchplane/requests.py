@@ -122,6 +122,8 @@ class MoveRequest(models.Model):
     accepted_description = fields.Json(readonly=True)
     release_original = fields.Char(readonly=True)
     release_write_position = fields.Char(readonly=True)
+    release_backup_refusal = fields.Char(readonly=True, copy=False)
+    release_backup_reopened = fields.Boolean(readonly=True, copy=False)
     release_switch_sent = fields.Boolean(readonly=True, copy=False)
     release_rollback_verified = fields.Boolean(readonly=True)
     run = fields.Char(string="Publishing run")
