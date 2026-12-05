@@ -391,16 +391,55 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(review["client_id"], self.other["partner_id"])
         self.assertIsNone(review._refusal(accepting=True))  # pyright: ignore[reportPrivateUsage]
 
-    def test_upgrade_keeps_a_waiting_release_intent_able_to_open_its_review(self) -> None:
-        row = self._testing_request(BUILD)
-        row["release_client_id"] = False
+    def _upgrade_release_clients(self) -> None:
         self.env.flush_all()
         migration = Path(__file__).resolve().parents[1] / "upgrades/20.0.1.19.0/post-release-client.py"
         run_path(str(migration))["migrate"](self.env.cr, "")
         self.env.invalidate_all()
+
+    def test_upgrade_keeps_a_waiting_release_intent_able_to_open_its_review(self) -> None:
+        row = self._testing_request(BUILD)
+        row.write({"release_asked_by_id": self.client.id, "release_client_id": False})
+        self._upgrade_release_clients()
         self.assertEqual(row["release_client_id"], self.client["partner_id"])
         self._finish_testing(row, self.reading)
         self.assertTrue(row["answer"]["release_review"]["review"])
+
+    def test_upgrade_drops_a_waiting_release_for_the_previous_client(self) -> None:
+        row = self._testing_request(BUILD)
+        row.write({"release_asked_by_id": self.client.id, "release_client_id": False})
+        self.product["client_id"] = self.other["partner_id"]
+
+        self._upgrade_release_clients()
+
+        self.assertFalse(row["release_client_id"])
+        result = row["answer"]["release_review"]
+        self.assertIn("original Client", result["waiting"])
+        self.assertIn("Ask again", result["waiting"])
+        self.assertEqual(result["next_actor"], "Release requester")
+        with cast(TestCase, self).assertRaises(AccessError):
+            row.with_user(self.other).read(["release_changes", "answer"])
+        self._finish_testing(row, AssertionError("A reassigned release must not open a review."))
+        self.assertEqual(row["answer"]["release_review"]["next_actor"], "Release requester")
+        self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]).ids, [self.number])
+
+    def test_upgrade_keeps_a_completed_release_intent_until_its_refresh_finishes(self) -> None:
+        row = self._testing_request(BUILD)
+        row["release_asked_by_id"] = self.client.id
+        self._finish_testing(
+            row, InvitationRefresh(Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, build=BUILD))
+        )
+        refresh = records(self.env, MoveRequest).browse(row["answer"]["release_review"]["refresh"])
+        row["release_client_id"] = False
+
+        self._upgrade_release_clients()
+
+        self._finish_testing(refresh, self.reading)
+        row.invalidate_recordset()
+        review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
+        self.assertEqual(review["client_id"], self.client["partner_id"])
+        self.assertEqual(review["testing_id"], refresh)
+        self.assertEqual(review["notice_id"]["partner_ids"], self.client["partner_id"])
 
     def test_a_cancel_that_wins_before_completion_does_not_queue_the_invitation_refresh(self) -> None:
         row = self._testing_request(BUILD)
