@@ -18,9 +18,9 @@ import launchplane.host_backup as host_backup
 from launchplane.act import HostBackupWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostRefused
-from launchplane.host_backup import BackupStatus
+from launchplane.host_backup import BackupRefusal, BackupStatus
 from launchplane.instance import LaneBuild
-from launchplane.record import RETRY_RELEASE, Gate
+from launchplane.record import Gate, Interrupted, Stands
 from launchplane.storage import Storage
 
 from .. import release_reviews
@@ -173,11 +173,12 @@ class TestReleaseReviews(HttpCase):
             )
             self.assertEqual(lanes.require_release_start(accepted, BASELINE, str(row.generation), check), self.proof)
 
-    def test_a_deferred_release_retries_only_from_the_same_review(self) -> None:
+    def test_a_newer_build_can_replace_a_reopened_release_waiting_for_host_backup(self) -> None:
         self._sign_in(self.client)
+        newer = f"fixture@sha256:{'c' * 64}"
         with (
             patch.object(release_reviews, "call_operation", self._socket),
-            patch.object(release_reviews, "observe", return_value=self.reading),
+            patch.object(release_reviews, "observe", return_value=self.reading) as observe,
         ):
             first = self._post("accept")
             self.assertEqual(first.status_code, 202, first.text)
@@ -186,17 +187,28 @@ class TestReleaseReviews(HttpCase):
             if taken is None:
                 self.fail("The worker did not take the release.")
                 return
-            self.store.leave_open(taken.attempt, "Waiting for current host backup status.", waiting_for=RETRY_RELEASE)
-            self.assertIsNone(self.store.take_up(original.ids[0]))
-            repeated = self._post("accept")
-            self.assertEqual(repeated.status_code, 202, repeated.text)
-            self.assertEqual(self._post("accept").json()["request"], repeated.json()["request"])
-        replacement = records(self.env, MoveRequest).browse(repeated.json()["request"])
-        self.assertNotEqual(original.generation, replacement.generation)
+            self.store.record_release_backup_wait(taken.attempt, BackupRefusal.UNREAD)
+            self.assertEqual(self.store.release_backup_wait(str(original.generation)), (BackupRefusal.UNREAD, False))
+            self.backup.write({"testing_build": newer})
+            observe.return_value = replace(self.reading, proof=replace(self.proof, build=newer))
+            review = release_reviews.prepare_review(self.env, self.product, newer, "New tested build")
+            self.assertEqual(self._post("accept", number=review).status_code, 409)
+            self.store.record_release_backup_wait(taken.attempt, BackupRefusal.UNREAD, reopened=True)
+            self.store.leave_open(taken.attempt, BackupRefusal.UNREAD.reason, waiting_for="Infrastructure operator")
+            original.retry_at = False
+            resumed = self.store.take_up(original.ids[0])
+            if resumed is None:
+                self.fail("The waiting request did not resume.")
+                return
+            accepted = self._post("accept", number=review)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        original.invalidate_recordset()
         self.assertEqual(original.stands, "replaced")
-        self.assertEqual(replacement["release_review_id"], original["release_review_id"])
-        self.assertEqual(replacement["accepted_backup_id"], original["accepted_backup_id"])
-        self.assertTrue(replacement.release_retry)
+        self.assertEqual(original["replaced_by_id"].id, accepted.json()["request"])
+        with cast(TestCase, self).assertRaises(Interrupted):
+            self.store.end(resumed.attempt, Stands.FAILED, None, "A stale worker stopped.")
+        with self.store.release_permission(str(original.generation)) as refusal:
+            self.assertIn("replaced", refusal or "")
 
     def test_held_release_can_be_rejected_by_its_client_only(self) -> None:
         self.product.write({"releases_held": True})
@@ -233,6 +245,18 @@ class TestReleaseReviews(HttpCase):
             answer = self._post("accept")
         self.assertEqual(answer.status_code, 409)
         self.assertIn("tested backup is too old", answer.json()["error"])
+
+    def test_waiting_does_not_age_the_tested_backup_beyond_the_invitation(self) -> None:
+        invited = datetime.now(UTC) - FRESHNESS - timedelta(days=1)
+        snapshot = replace(self.proof.snapshot, created=invited - timedelta(hours=1))
+        proof = replace(self.proof, snapshot=snapshot, invited_at=invited)
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        lanes.scratch = Mock()
+        lanes.scratch.lane_storage.return_value.replicas.return_value = [snapshot]  # pyright: ignore[reportFunctionMemberAccess]
+        with patch.object(self.store, "can_use_replica", return_value=True):
+            lanes.require_invitation_backup(proof)
+        self.assertTrue(snapshot.needs_refresh_at(datetime.now(UTC)))
 
     def test_a_clone_origin_cannot_extend_an_existing_replica(self) -> None:
         origin = replace(self.proof.snapshot, received=False)

@@ -10,12 +10,12 @@ from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
+from launchplane.host_backup import BackupRefusal
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, Verdict
 from launchplane.judge import Condition
 from launchplane.plan import Move, lane_data_set
 from launchplane.product import Database, Product
 from launchplane.proxy import CheckFailed
-from launchplane.record import RETRY_RELEASE
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import Witness
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
@@ -83,7 +83,7 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
         verified.append(action)
         refusals = {
             "snapshot missing": Stopped("The release snapshot is missing."),
-            "status after clone": HostBackupWaiting("The host status expired.", "Infrastructure operator"),
+            "status after clone": HostBackupWaiting(BackupRefusal.UNREAD),
         }
         if refusal := refusals.get(interruption or ""):
             raise refusal
@@ -104,7 +104,7 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
 
     def check_host_backup() -> None:
         if interruption == "status at switch" and any(check.switching for check in verified):
-            raise HostBackupWaiting("The host status expired.", "Infrastructure operator")
+            raise HostBackupWaiting(BackupRefusal.UNREAD)
 
     def move() -> steps.MoveResult:
         return lanes.move_with_backup(
@@ -119,9 +119,9 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
         )
 
     if interruption in ("status after clone", "status at switch"):
-        with pytest.raises(HostBackupWaiting, match="host status expired") as waiting:
+        with pytest.raises(HostBackupWaiting, match=BackupRefusal.UNREAD.reason) as waiting:
             move()
-        assert waiting.value.actor == RETRY_RELEASE
+        assert waiting.value.recovered and waiting.value.actor == "Infrastructure operator"
         assert proxy.loaded_to(initial.web_address) == old
         assert proxy.gate.verdict(initial.web_address, GENERATION).verdict is Verdict.NONE
         return

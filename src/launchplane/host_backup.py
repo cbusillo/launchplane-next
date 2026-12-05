@@ -1,11 +1,24 @@
 import re
+import subprocess
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 STATUS_DIRECTORY = Path("/run/launchplane/host-backups")
 BINDING = re.compile(r"[a-z][a-z0-9-]{0,62}")
+
+
+class BackupRefusal(StrEnum):
+    UNREAD = "unread"
+    OVERDUE = "overdue"
+
+    @property
+    def reason(self) -> str:
+        if self is BackupRefusal.UNREAD:
+            return "Waiting for current host backup status for production."
+        return "The host backup is overdue."
 
 
 class BackupStatus(BaseModel):
@@ -34,3 +47,17 @@ def read_status(binding: str, at: datetime) -> BackupStatus | None:
     except OSError, ValidationError:
         return None
     return status if status.is_readable_at(at) else None
+
+
+def control_backup_subject() -> str | None:
+    try:
+        mounted = subprocess.run(
+            ("/usr/bin/findmnt", "-n", "--nofsroot", "--target", "/volumes/data", "--output", "FSTYPE,SOURCE"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=2,
+        ).stdout.split()
+    except OSError, subprocess.SubprocessError:
+        return None
+    return mounted[1] if len(mounted) == 2 and mounted[0] == "zfs" else None

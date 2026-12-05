@@ -12,6 +12,7 @@ from launchplane.container_host import PartStopped
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST
 from launchplane.gate import Answer as GateAnswer
+from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
     DEFAULT_HTTP_PORT,
@@ -43,7 +44,7 @@ from launchplane.judge import (
 )
 from launchplane.product import Product, ProductError
 from launchplane.proxy import POLL_SECONDS, CheckFailed, ProxyError
-from launchplane.record import RELEASE_HELD, RETRY_RELEASE, Kept, RecordError, Request, Stands
+from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
 from launchplane.sizing import Limit
 from launchplane.steps import (
     Action,
@@ -202,7 +203,10 @@ class RefreshWaiting(Waiting):
 
 
 class HostBackupWaiting(RefreshWaiting):
-    pass
+    def __init__(self, refusal: BackupRefusal, *, recovered: bool = False) -> None:
+        super().__init__(refusal.reason, "Infrastructure operator")
+        self.refusal = refusal
+        self.recovered = recovered
 
 
 # A cancel won at the gate, and Docker refused to remove a part of its release, which is still there.
@@ -560,6 +564,8 @@ class Lanes:
         recover_first: bool = False,
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
         check_host_backup: Callable[[], None] | None = None,
+        recover_backup: BackupRefusal | None = None,
+        resume_backup: Callable[[], None] | None = None,
         original: Product | None = None,
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
@@ -577,13 +583,15 @@ class Lanes:
         )
 
         reserved: FreshNames | None = None
+        recovery = (steps.BackupDeferred(recover_backup.reason, recover_backup),) if recover_backup is not None else ()
 
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
             nonlocal reserved
-            move = self.release(judged, done, *of, fresh=reserved)
+            move = self.release(judged, (*recovery, *done), *of, fresh=reserved)
             protected = replace(
                 move,
                 recover_first=recover_first,
+                resume_backup=resume_backup is not None,
                 backup_registration=backup[0] if backup else None,
                 original=original,
                 rollback_verified=writes.verified if writes else False,
@@ -602,7 +610,7 @@ class Lanes:
         take = partial(
             self.take_release, target, backup[1] if backup else None, writes, forward=forward, check_host_backup=check_host_backup
         )
-        deferred: steps.BackupDeferred | None = None
+        deferred = next(iter(recovery), None)
 
         def take_step(action: Action, by: Witness) -> Event:
             closing = isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None
@@ -612,14 +620,27 @@ class Lanes:
                 if isinstance(event, steps.BackupDeferred):
                     deferred = event
                 return event
-            with forward() if forward else nullcontext() as refusal:
-                self.require_release_close(refusal, check_host_backup)
-                return take(action, by)
+            return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
 
         result = settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)
         if deferred is not None:
             self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result
+
+    def take_release_close(
+        self,
+        take: Take,
+        action: Action,
+        by: Witness,
+        forward: Callable[[], AbstractContextManager[str | None]] | None,
+        check_host_backup: Callable[[], None] | None,
+        resume_backup: Callable[[], None] | None,
+    ) -> Event:
+        with forward() if forward else nullcontext() as refusal:
+            self.require_release_close(refusal, check_host_backup)
+            if resume_backup is not None:
+                resume_backup()
+            return take(action, by)
 
     @staticmethod
     def require_release_close(refusal: str | None, check_host_backup: Callable[[], None] | None) -> None:
@@ -636,7 +657,7 @@ class Lanes:
         if result.outcome is steps.Outcome.NOT_UPDATED:
             if self.fence(target.product, target.lane, generation, attempt, witness).verdict is not Verdict.NONE:
                 raise Waiting("Could not confirm the release stopped before switching.")
-            raise HostBackupWaiting(deferred.why, RETRY_RELEASE)
+            raise HostBackupWaiting(deferred.refusal, recovered=True)
 
     def check_deployment_room(
         self, product: str, lane: str, description: Product, by: Witness, *, build: str | None = None, protected: bool = False
@@ -680,7 +701,7 @@ class Lanes:
             try:
                 verify_backup(action)
             except HostBackupWaiting as error:
-                return steps.BackupDeferred(str(error))
+                return steps.BackupDeferred(str(error), error.refusal)
             except (ContainerHostError, Stopped) as error:
                 return steps.GiveUp(str(error))
             return action
@@ -721,7 +742,7 @@ class Lanes:
                 if check_host_backup is not None:
                     check_host_backup()
             except HostBackupWaiting as error:
-                return steps.BackupDeferred(str(error))
+                return steps.BackupDeferred(str(error), error.refusal)
             writes.save(position)
             return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
 

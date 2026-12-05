@@ -317,6 +317,7 @@ class Move:
     attempt: int
     gate: GateAnswer
     recover_first: bool = False
+    resume_backup: bool = False
     replacement_data_set: str | None = None
     backup_registration: int | None = None
     original: Product | None = None

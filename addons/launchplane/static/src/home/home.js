@@ -120,6 +120,7 @@ class Home extends Component {
                 state,
                 questionCount,
                 firstQuestion: openQuestions?.first,
+                backup_reason: backupExpired ? "Host status expired." : row.backup_reason,
                 backup_status: backupExpired ? "Backup unread" : row.backup_status,
                 backup: backupExpired ? "" : row.backup,
             };

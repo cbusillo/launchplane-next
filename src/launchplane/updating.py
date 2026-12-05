@@ -279,7 +279,7 @@ def not_updated(move: Move, why: str) -> Done[MoveResult]:
 def open_copy_result(move: Move, of: Copying) -> Done[MoveResult] | Wait | None:
     if why := given_up(move):
         return not_updated(move, why)
-    if move.lane.route.installed_by.split(" ")[0] == move.generation:
+    if not move.resume_backup and move.lane.route.installed_by.split(" ")[0] == move.generation:
         return not_updated(move, NOT_FINISHED)
     if (copy := of.copy) is not None:
         verified = of.inspect(copy)

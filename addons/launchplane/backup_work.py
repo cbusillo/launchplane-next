@@ -16,7 +16,7 @@ from launchplane.act import ROUTES_ONLY, Lanes, NeedsOperator, RefreshWaiting, S
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
-from launchplane.instance import Conflicting, Unread, web_address_of
+from launchplane.instance import Conflicting, LaneReading, Unread, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Held, Interrupted, RecordError, Request
@@ -234,6 +234,33 @@ def verify_release(storage: Storage, action: VerifyReleaseBackup, expected_guid:
     ):
         raise Stopped("The stopped-data snapshot does not match the accepted release.")
     return captured.guid
+
+
+def clear_unpublished_copy(host: ContainerHost, lane: LaneReading, original: str, registration: int, generation: str) -> None:
+    serving = lane.active
+    if not is_loaded_as_written(lane.route) or serving is None or serving.container != original or not serving.data_set:
+        raise NeedsOperator("Confirm the original production instance is serving before clearing the unused release copy.")
+    copies = [pair for pair in lane.data_sets if pair.generation == generation]
+    if any(not pair.release_copy or pair.copy_of != serving.data_set or pair.data_set == serving.data_set for pair in copies):
+        raise NeedsOperator("Could not identify the unused release copy on production.")
+    for pair in copies:
+        host.delete_data_set(pair, automatic=True)
+    storage = host.lane_storage()
+    name = f"{storage.name(serving.data_set)}@{generation}"
+    if origin := storage.inventory().get(name):
+        snapshot = storage.read_backup(name)
+        if (
+            origin.owner != f"{lane.product}/{lane.lane}"
+            or origin.birth != generation
+            or snapshot.facts.registration != registration
+            or snapshot.facts.data_set != serving.data_set
+            or snapshot.facts.product != lane.product
+            or snapshot.facts.lane != lane.lane
+            or not snapshot.facts.release_build
+            or snapshot.received
+        ):
+            raise NeedsOperator("Could not verify the unused release snapshot before clearing it.")
+        storage.run("zfs", "destroy", name)
 
 
 def prune_release(storage: Storage, store: RequestStore, product: str, registration: int, generation: str, *, healthy: bool) -> None:

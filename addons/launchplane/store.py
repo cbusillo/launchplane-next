@@ -19,6 +19,7 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import DIGEST, is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
+from launchplane.host_backup import BackupRefusal
 from launchplane.instance import BACK_SOON, LaneBuild, Reading, RunningInstance, Verdict, web_address_of
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
@@ -27,7 +28,6 @@ from launchplane.record import (
     GIVEN_UP,
     MINUTES_AN_ENDED_REQUEST_IS_SHOWN,
     RELEASE_HELD,
-    RETRY_RELEASE,
     Asked,
     Gate,
     Held,
@@ -287,7 +287,9 @@ class RequestStore:
                 yield "Production needs a recorded Client decision."
                 return
             review_lock(product)
-            if product["director_standing"] or product["client_id"] != review["client_id"]:
+            if row.stands == Stands.REPLACED:
+                yield "A newer accepted release replaced this request."
+            elif product["director_standing"] or product["client_id"] != review["client_id"]:
                 yield "The recorded Client no longer authorizes this release."
             elif review._was_rejected():  # pyright: ignore[reportPrivateUsage]
                 yield RELEASE_REJECTED
@@ -358,6 +360,19 @@ class RequestStore:
             settings: dict[str, object] = request["lane_id"]["settings"] or {}
             return settings
         return applied_to_lane(request)
+
+    def release_backup_wait(self, generation: str) -> tuple[BackupRefusal | None, bool]:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+            refusal = BackupRefusal(str(row.release_backup_refusal)) if row.release_backup_refusal else None
+            return refusal, bool(row.release_backup_reopened)
+
+    def record_release_backup_wait(self, attempt: int, refusal: BackupRefusal | None, *, reopened: bool = False) -> None:
+        with self.open_attempt(attempt) as row:
+            release = row["request_id"]
+            if release.stands != Stands.WORKING:
+                raise Interrupted("This release request has been replaced.")
+            release.write({"release_backup_refusal": refusal or False, "release_backup_reopened": reopened})
 
     def release_recovery(self, generation: str, original: str | None = None) -> tuple[str | None, ReleaseWriteCheck]:
         with self.transaction() as env:
@@ -585,11 +600,7 @@ class RequestStore:
                 or next((row for row in lane if row.work != Work.REFRESH), lane[0])
                 for lane in rows.grouped(lambda r: (r.product, r.lane)).values()
             ]
-            ready = [
-                row
-                for row in heads
-                if (row.waiting_for != RETRY_RELEASE or row.cancel_asked_at) and (not row.retry_at or row.retry_at <= now)
-            ]
+            ready = [row for row in heads if not row.retry_at or row.retry_at <= now]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             return [as_request(row) for row in ready]
 
@@ -604,8 +615,6 @@ class RequestStore:
             lock_requests(row)
             now = datetime.now(UTC).replace(tzinfo=None)
             if row.stands not in ("working", "waiting") or (row.retry_at and row.retry_at > now):
-                return None
-            if row.waiting_for == RETRY_RELEASE and not row.cancel_asked_at:
                 return None
             again = row.stands == "working"
             history: AttemptRecord = row["attempt_ids"]
@@ -622,7 +631,7 @@ class RequestStore:
             row = records(env, AttemptRecord).browse(attempt)
             lock_requests(row["request_id"])
             row.invalidate_recordset()
-            if row.ended:
+            if row.ended or row["request_id"].stands in ENDED:
                 raise Interrupted(f"Attempt {attempt} has ended. Its worker must stop.")
             yield row
 
@@ -642,7 +651,7 @@ class RequestStore:
                     "waiting_since": since,
                     "needs_operator": needs_operator,
                     "waiting_for": waiting_for,
-                    "retry_at": False if waiting_for == RETRY_RELEASE else now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
+                    "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
                 }
             )
 
@@ -883,17 +892,6 @@ class RequestStore:
         RequestStore.replace_release(request)
 
     @staticmethod
-    def retry_deferred_release(request: MoveRequest) -> bool:
-        lock_requests(request)
-        if request.waiting_for != RETRY_RELEASE or request.stands != Stands.WORKING or request.cancel_asked_at:
-            return False
-        if request.release_retry:
-            raise Refused("This review already used its retry. Close the waiting request before opening a new review.")
-        RequestStore.replace_release(request)
-        request.write({"stands": Stands.REPLACED.value, "ended_at": datetime.now(UTC).replace(tzinfo=None)})
-        return True
-
-    @staticmethod
     def replace_release(request: MoveRequest) -> None:
         names = (
             "product",
@@ -919,9 +917,7 @@ class RequestStore:
                     ("product_id", "=", registration),
                     ("release_review_id", "!=", False),
                     ("release_verdict", "!=", Verdict.COMMITTED.value),
-                    "|",
                     ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value, Stands.REPLACED.value]),
-                    ("waiting_for", "=", RETRY_RELEASE),
                 ]
             )
             return {str(row.generation) for row in rows}
