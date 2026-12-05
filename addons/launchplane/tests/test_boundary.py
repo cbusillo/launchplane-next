@@ -1,24 +1,35 @@
+import json
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from typing import cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
+from odoo import api, models
+from odoo.exceptions import AccessError
 from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.record import CarriesASecret, Gate, Reply
 from launchplane.secret_boundary import SECRET_REMOVED
 
-from .. import boundary
+from .. import backups, boundary, inventory, moves
 from .. import requests as request_model
 from ..backup_work import ProductionStorage
 from ..boundary import process_secrets
 from ..executor import CRASH_LIMIT, CRASH_WINDOW_SECONDS, Crash, CrashWindow
+from ..operations import Call, Operation, perform_for_actor
 from ..requests import EXPECTED_WORK_SETTING
 from ..store import RequestStore
 
 WITNESS = "invented-docker-credential-for-redaction-41"
+
+
+def reader_key(env: api.Environment, actor: int, scope: str = "launchplane") -> str:
+    keys = env["res.users.apikeys"].with_user(actor)
+    return cast(str, keys._generate(scope, "reader fixture", datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1)))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
 
 class DetailedReply(Reply):
@@ -26,6 +37,24 @@ class DetailedReply(Reply):
 
 
 class TestSavedOutcome(TransactionCase):
+    def test_reader_checks_its_own_credentials_before_inventory_backup_health_or_history(self) -> None:
+        actor = self.env.ref("base.user_admin").ids[0]
+        reader = self.env(user=actor, su=False)
+        own_key = reader_key(self.env, actor)
+        other_key = reader_key(self.env, self.env.ref("base.user_root").ids[0])
+        with (
+            patch.object(inventory, "read_for_actor", return_value=[]) as running,
+            patch.object(backups, "backup_health_for_actor", return_value=[]) as health,
+            patch.object(boundary, "history_masks_for", return_value=[]) as history,
+        ):
+            for operation, handler in (("inventory", running), ("backup_health", health), ("history", history)):
+                call = Call(operation=cast(Operation, operation), user=actor, context={}, arguments={"host": 1, "data_sets": []})
+                self.assertEqual(perform_for_actor(reader, call).status, 401)
+                self.assertEqual(perform_for_actor(reader, call.model_copy(update={"bearer": other_key})).status, 401)
+                handler.assert_not_called()
+                self.assertEqual(perform_for_actor(reader, call.model_copy(update={"bearer": own_key})).status, 200)
+                handler.assert_called_once()
+
     def test_the_request_store_cleans_a_host_reply_before_saving_it(self) -> None:
         process_secrets.note([WITNESS])
         request = self.env["launchplane.request"].create({"product": "example", "lane": "testing", "work": "moving"})
@@ -84,6 +113,60 @@ class TestSavedOutcome(TransactionCase):
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestAnswerBoundary(HttpCase):
+    def test_native_exports_and_generic_rpc_mask_saved_request_attempt_and_event_diagnostics(self) -> None:
+        witness = "fixture-witness-only-known-to-the-host"
+        row = self.env["launchplane.request"].create(
+            {"product": "export-fixture", "lane": "testing", "work": "moving", "error": witness, "answer": {"detail": witness}}
+        )
+        attempt = self.env["launchplane.attempt"].create({"request_id": row.id, "ended": witness})
+        self.env["launchplane.event"].create(
+            {
+                "attempt_id": attempt.id,
+                "did": witness,
+                "error": witness,
+                "action": {"detail": witness},
+                "outcome": {"detail": witness},
+            }
+        )
+        staff = cast(
+            models.BaseModel, new_test_user(self.env, login="export-staff", groups="launchplane.group_staff,base.group_allow_export")
+        )  # pyright: ignore[reportUnknownArgumentType]
+        self.authenticate("export-staff", "export-staff")  # pyright: ignore[reportUnknownMemberType]
+        headers = {"Authorization": f"Bearer {reader_key(self.env, staff.ids[0], scope='rpc')}"}
+        names = ["error", "answer", "attempt_ids/ended", "attempt_ids/event_ids/display_name", "attempt_ids/event_ids/action"]
+        data = {
+            "model": "launchplane.request",
+            "ids": row.ids,
+            "domain": [],
+            "import_compat": False,
+            "fields": [{"name": name, "label": name} for name in names],
+        }
+
+        def fingerprints(_row: object, _host: object, salt: str) -> boundary.Masks:
+            return frozenset({boundary.fingerprint(witness, salt)})
+
+        with (
+            patch.object(moves, "request_host", return_value=Mock(id=723, address="export-fixture")),
+            patch.object(boundary, "refresh_masks", side_effect=fingerprints),
+        ):
+            for kind in ("csv", "xlsx"):
+                reply = self.url_open(f"/web/export/{kind}", data={"data": json.dumps(data), "csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(reply.status_code, 200, reply.text)
+                if kind == "xlsx":
+                    with ZipFile(BytesIO(reply.content)) as archive:
+                        content = "".join(archive.read(name).decode() for name in archive.namelist() if name.endswith(".xml"))
+                else:
+                    content = reply.text
+                self.assertNotIn(witness, content)
+                self.assertIn(SECRET_REMOVED, content)
+            reply = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                "/json/2/launchplane.request/read", headers=headers, json={"ids": row.ids, "fields": ["error", "answer"]}
+            )
+            self.assertEqual(reply.status_code, 200, reply.text)
+            self.assertEqual(reply.json(), [{"id": row.id, "error": SECRET_REMOVED, "answer": {"detail": SECRET_REMOVED}}])
+        with cast(TestCase, self).assertRaises(AccessError):
+            row.with_user(staff).read(["saved_error"])
+
     def test_an_authorized_request_read_cleans_old_diagnostics_before_sending_them(self) -> None:
         process_secrets.note([WITNESS])
         request = self.env["launchplane.request"].create(

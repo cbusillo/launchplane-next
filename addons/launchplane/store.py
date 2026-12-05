@@ -142,12 +142,14 @@ class RequestStore:
             raise RecordError("Launchplane's record could not be reached while processing a request.") from error
 
     @staticmethod
-    def registration(env: api.Environment, name: str, verified_id: int | None = None) -> ProductRecord:
+    def registration(env: api.Environment, name: str, verified_id: int | None = None, client: int | None = None) -> ProductRecord:
         row = records(env, ProductRecord).search([("name", "=", name)], limit=1)
         if not row:
             raise ProductError("The product has no description in Launchplane.")
         if verified_id is not None and row.id != verified_id:
             raise Refused("The product registration changed during verification. Retry the move.")
+        if client is not None and row["client_id"].id != client:
+            raise Refused("The product's Client changed. Ask for the release again.")
         return row
 
     @staticmethod
@@ -318,6 +320,7 @@ class RequestStore:
                 "build": proof.build,
                 "work": Work.MOVE.value,
                 "release_review_id": review.id,
+                "release_client_id": review["client_id"].id,
                 "asked_by_id": actor,
                 "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
             }
@@ -330,13 +333,15 @@ class RequestStore:
             row.write({name: values[name] for name in ("accepted_backup_id", "accepted_testing_data_set")})
 
     @staticmethod
-    def replay(env: api.Environment, digest: str | None, asked: Asked, product: ProductRecord) -> Request | None:
+    def replay(env: api.Environment, digest: str | None, asked: Asked, product: ProductRecord, by: int) -> Request | None:
         keys = records(env, RequestKey)
         row: MoveRequest = keys.search([("digest", "=", digest)], limit=1)["request_id"]
         if not row:
             return None
         if row["product_id"] != product:
             raise Refused("This key belongs to a different product registration. Use a new key.")
+        if asked.release_changes and (row["release_client_id"] != product["client_id"] or row["asked_by_id"].id != by):
+            raise Refused("This key belongs to an earlier release request. Use a new key.")
         kept = as_request(row)
         if kept.asked().named() != asked.named():
             raise key_reused(kept)
@@ -467,17 +472,18 @@ class RequestStore:
                 raise NeedsOperator(f"The preview at {found.web_address} has a candidate whose image cannot be confirmed.")
             return resolved.reading
 
-    def admit(self, asked: Asked, by: int, key: str) -> Request:
+    def admit(self, asked: Asked, by: int, key: str, *, release_scope: tuple[int, int] | None = None) -> Request:
         self.gate.refuse(*said(asked))
         digest = key_digest(key)
         source: Publisher | None = None
         build = asked.build
-        verified_product_id: int | None = None
+        verified_product_id = release_scope[0] if release_scope else None
+        release_client = release_scope[1] if release_scope else None
         if asked.run is not None:
             with self.transaction() as env:
-                product = self.registration(env, asked.product)
+                product = self.registration(env, asked.product, verified_product_id, release_client)
                 verified_product_id = product["id"]
-                if previous := self.replay(env, digest, asked, product):
+                if previous := self.replay(env, digest, asked, product, by):
                     return previous
                 named = requested_build(asked, self.description(product))
             if not isinstance(named, tuple):
@@ -488,12 +494,13 @@ class RequestStore:
                 build = git_host.published_build(publisher, number)
             except GitHostError:
                 with self.transaction() as env:
-                    if previous := self.replay(env, digest, asked, self.registration(env, asked.product, verified_product_id)):
+                    product = self.registration(env, asked.product, verified_product_id, release_client)
+                    if previous := self.replay(env, digest, asked, product, by):
                         return previous
                 raise
             self.gate.refuse(build)
 
-        return self.keep(asked, by, digest, build, source, verified_product_id)
+        return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client)
 
     def invitation_refresh(self, env: api.Environment, asked: Asked, registration: int) -> dict[str, JsonValue]:
         lock_lane(env, asked.product, "testing")
@@ -533,11 +540,12 @@ class RequestStore:
         verified_product_id: int | None,
         *,
         transaction: api.Environment | None = None,
+        release_client: int | None = None,
     ) -> Request:
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
             env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
-            product = self.registration(env, asked.product, verified_product_id)
-            if previous := self.replay(env, digest, asked, product):
+            product = self.registration(env, asked.product, verified_product_id, release_client)
+            if previous := self.replay(env, digest, asked, product, by):
                 return previous
             description = self.description(product)
             if asked.work is Work.MOVE or (is_control(asked.product, asked.lane) and asked.work is not Work.COPY):
@@ -558,6 +566,7 @@ class RequestStore:
                     r["product_id"] == product
                     and r.stands in ("working", "waiting")
                     and not r.cancel_asked_at
+                    and (not asked.release_changes or (r["release_client_id"] == product["client_id"] and r["asked_by_id"].id == by))
                     and as_request(r).asked() == verified
                 )
             )[:1]
@@ -598,6 +607,7 @@ class RequestStore:
                         "lane_id": registration.id,
                         "host_id": registration["host_id"].id or False,
                         "product_id": product.id,
+                        "release_client_id": product["client_id"].id if asked.release_changes else False,
                         "applied_settings": sizing if asked.lane != "production" and asked.work == Work.MOVE else {},
                     }
                 )
@@ -978,7 +988,7 @@ class RequestStore:
             "invited_at",
             "accepted_description",
         )
-        links = ("product_id", "lane_id", "host_id", "asked_by_id", "accepted_backup_id", "release_review_id")
+        links = ("product_id", "lane_id", "host_id", "asked_by_id", "accepted_backup_id", "release_review_id", "release_client_id")
         row = request.create(
             {name: request[name] for name in names} | {name: request[name].id or False for name in links} | {"release_retry": True}
         )
