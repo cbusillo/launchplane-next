@@ -183,6 +183,39 @@ def read_storage_on(client: docker.DockerClient, address: str, *args: str) -> st
 
 
 @dataclass(frozen=True)
+class RefreshPins:
+    sources: frozenset[tuple[str, BackupFacts]] = frozenset()
+    copies: frozenset[tuple[str, str]] = frozenset()
+    data_sets: frozenset[str] = frozenset()
+    generations: frozenset[str] = frozenset()
+    active: frozenset[str] = frozenset()
+
+    def holds(self, copy: Snapshot) -> bool:
+        if copy.received:
+            return (copy.name, copy.guid) in self.copies
+        return (copy.guid, copy.facts) in self.sources
+
+    def checkpoints(self, inventory: Inventory, product: str) -> set[str]:
+        guids = {guid for _, guid in self.copies}
+        names = {
+            item.name
+            for item in inventory.values()
+            if item.owner == f"{product}/testing"
+            and "@" not in item.name
+            and (item.name.rsplit("/", 1)[-1] in self.data_sets or item.restored in guids)
+        }
+        origins = {name for name, _ in self.copies if name in inventory}
+        for name in tuple(names):
+            while (item := inventory.get(name)) is not None and item.origin in inventory:
+                origins.add(item.origin)
+                name = item.origin.partition("@")[0]
+                if name in names or name not in inventory or inventory[name].owner != f"{product}/testing":
+                    break
+                names.add(name)
+        return names | origins | {name for name in inventory if "@" in name and name.partition("@")[0] in names}
+
+
+@dataclass(frozen=True)
 class Storage:
     root: str
     run: Callable[..., str]
@@ -417,30 +450,113 @@ class Storage:
         if damage is None or snapshot.partition("@")[0] in damage:
             raise ReplicaDamaged("ZFS reports data errors affecting the replica.")
 
+    def owns_refresh_copy(
+        self, copy: Snapshot, inventory: Inventory, product: str, registration: int, pins: RefreshPins, *, received: bool
+    ) -> bool:
+        facts = copy.facts
+        parent, _, generation = copy.name.partition("@")
+        point = inventory.get(copy.name)
+        if (
+            facts.product != product
+            or facts.registration != registration
+            or facts.lane != "production"
+            or copy.is_release_point()
+            or copy.received != received
+            or not copy.guid.isdecimal()
+            or int(copy.guid) == 0
+            or not is_generation(generation)
+            or generation != facts.generation
+            or point is None
+            or point.owner != f"{product}/production"
+            or point.birth != generation
+            or parent != self.name(parent.rsplit("/", 1)[-1])
+        ):
+            return False
+        if not received:
+            return copy.copy_owner is None and parent == self.name(facts.data_set) and generation in pins.generations
+        prefix = self.name(f"replica-{registration}-")
+        return self.is_private_replica(copy, inventory) and (
+            copy.copy_owner == f"{product}/testing"
+            or (parent.startswith(prefix) and parent.removeprefix(prefix) in pins.generations and generation in pins.generations)
+        )
+
     def prune_refresh_copies(
-        self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset(), *, received: bool
+        self,
+        product: str,
+        registration: int,
+        now: datetime,
+        pins: RefreshPins,
+        *,
+        received: bool,
+        discard: str | None,
+        reuse: Callable[[list[Snapshot]], Snapshot | None] | None = None,
     ) -> None:
-        owned = [
-            each
-            for each in self.backups(product)
-            if each.facts.registration == registration
-            and each.facts.lane == "production"
-            and not each.facts.release_build
-            and each.received == received
-            and each.copy_owner in (None, f"{product}/testing")
+        inventory = self.inventory()
+        copies = [
+            copy
+            for copy in self.backups_in(product, inventory)
+            if self.owns_refresh_copy(copy, inventory, product, registration, pins, received=received)
         ]
-        self.prune_snapshots(owned, now, restored)
+        damage: frozenset[str] | None = self.reported_replica_damage() if received and copies else frozenset()
+        if damage is None:
+            return
+        fresh = [
+            copy
+            for copy in copies
+            if copy.facts.generation != discard and not copy.needs_refresh_at(now) and copy.name.partition("@")[0] not in damage
+        ]
+        newest = reuse(fresh) if reuse is not None else next(iter(fresh), None)
+        for copy in copies:
+            if copy != newest and copy.facts.generation not in pins.active and not pins.holds(copy):
+                self.remove_refresh_copy(copy, product, registration, pins)
+        if received:
+            prefix = self.name(f"replica-{registration}-")
+            for name in inventory:
+                if name.startswith(prefix) and name.removeprefix(prefix) in pins.generations - pins.active:
+                    self.remove_empty_staging(name, product)
+
+    def remove_refresh_copy(self, copy: Snapshot, product: str, registration: int, pins: RefreshPins) -> None:
+        inventory = self.inventory()
+        if copy.name not in inventory:
+            return
+        actual = self.read_backup(copy.name)
+        if actual != copy or not self.owns_refresh_copy(actual, inventory, product, registration, pins, received=copy.received):
+            return
+        if copy.name in pins.checkpoints(inventory, product) or any(item.origin == copy.name for item in inventory.values()):
+            return
+        parent = copy.name.partition("@")[0]
+        if copy.received and self.run("zfs", "get", "-H", "-o", "value", "receive_resume_token", parent) != "-":
+            return
+        self.destroy_point(copy.name)
+
+    def remove_empty_staging(self, name: str, product: str) -> None:
+        inventory = self.inventory()
+        item = inventory.get(name)
+        if (
+            item is not None
+            and item.is_private_staging(f"{product}/production")
+            and not any(each.startswith((name + "@", name + "/")) for each in inventory)
+            and self.run("zfs", "get", "-H", "-o", "value", "receive_resume_token", name) == "-"
+            and self.run("zfs", "get", "-H", "-o", "value,source", COPY_OWNER, name) == f"{product}/testing\tlocal"
+        ):
+            self.destroy_point(name)
+
+    def destroy_point(self, name: str) -> None:
+        try:
+            self.run("zfs", "destroy", name)
+        except ContainerHostError:
+            if name in self.inventory():
+                raise
 
     def prune_snapshots(
         self,
         snapshots: list[Snapshot],
         now: datetime,
-        restored: Set[str] = frozenset(),
         *,
         keep_generation: str | None = None,
         eligible: Set[str] | None = None,
     ) -> None:
-        for snapshot in expired(snapshots, now, restored):
+        for snapshot in expired(snapshots, now):
             generation = snapshot.facts.generation
             if generation != keep_generation and (eligible is None or generation in eligible):
                 self.run("zfs", "destroy", "-d", snapshot.name)
@@ -509,11 +625,21 @@ class Storage:
         item = self.inventory().get(self.name(found.data_set))
         return item is not None and item.kept == "yes"
 
-    def remove(self, found: DataSet, *, displaced: bool = False) -> None:
+    def require_unpinned(self, name: str, product: str, inventory: Inventory, pins: RefreshPins) -> None:
+        protected = pins.checkpoints(inventory, product)
+        item = inventory.get(name)
+        if name in protected or (
+            item is not None
+            and item.origin in protected
+            and self.run("zfs", "get", "-H", "-o", "value", "defer_destroy", item.origin) != "off"
+        ):
+            raise ContainerHostRefused(f"A release review still needs the data set {name.rsplit('/', 1)[-1]}.")
+
+    def remove(self, found: DataSet, *, displaced: bool = False, pins: RefreshPins = RefreshPins()) -> None:
         inventory = self.inventory()
         name = self.name(found.data_set)
         if name not in inventory:
-            self.reap_displaced(found.product)
+            self.reap_displaced(found.product, pins)
             return
         owner = f"{found.product}/{found.lane}"
         if found.copy_of is not None and inventory[name].birth != found.generation:
@@ -521,12 +647,13 @@ class Storage:
         if inventory[name].owner != owner:
             raise ContainerHostRefused(f"The storage named {found.data_set} belongs to another lane.")
         if displaced and found.lane == "testing":
-            self.detach_displaced(name, inventory)
+            self.detach_displaced(name, inventory, pins)
         else:
-            self.remove_owned(name, owner, inventory)
-        self.reap_displaced(found.product)
+            self.remove_owned(name, owner, inventory, pins)
+        self.reap_displaced(found.product, pins)
 
-    def remove_owned(self, name: str, owner: str, inventory: Inventory) -> None:
+    def remove_owned(self, name: str, owner: str, inventory: Inventory, pins: RefreshPins) -> None:
+        self.require_unpinned(name, owner.partition("/")[0], inventory, pins)
         for child in inventory.values():
             if child.origin.startswith(name + "@"):
                 if child.owner != owner:
@@ -537,7 +664,7 @@ class Storage:
         for item in inventory.values():
             if item.name.startswith(name + "@") and is_generation(item.birth) and item.name.endswith(f"@{item.birth}"):
                 saved = self.read_backups(item.name)
-                if any(entry.facts.lane == "production" for entry in saved):
+                if any(entry.facts.lane == "production" or entry.is_release_point() for entry in saved):
                     raise ContainerHostRefused(f"{name.rsplit('/', 1)[-1]} still holds a release backup.")
                 self.run("zfs", "destroy", item.name)
         self.destroy_filesystem(name)
@@ -555,22 +682,27 @@ class Storage:
             sleep(seconds)
         self.run("zfs", "destroy", name)
 
-    def detach_displaced(self, name: str, inventory: Inventory) -> None:
-        snapshots = [item.name for item in inventory.values() if item.name.startswith(name + "@")]
-        if snapshots and any(entry.facts.lane == "production" for entry in self.read_backups(*snapshots)):
-            raise ContainerHostRefused(f"{name} still holds a release backup.")
+    def detach_displaced(self, name: str, inventory: Inventory, pins: RefreshPins) -> None:
+        snapshots = self.displaced_snapshots(name, inventory)
         self.run("zfs", "set", "mountpoint=none", f"{RETIRED}=yes", name)
-        for snapshot in snapshots:
-            try:
-                self.run("zfs", "destroy", "-d", snapshot)
-            except ContainerHostRefused:
-                if snapshot in self.inventory():
-                    raise
-        self.trim_displaced_head(name)
+        self.trim_displaced_head(name, inventory, snapshots, pins)
 
-    def trim_displaced_head(self, name: str) -> None:
-        while snapshots := self.run("zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-s", "createtxg", "-o", "name", name):
-            newest = snapshots.splitlines()[-1]
+    def displaced_snapshots(self, name: str, inventory: Inventory) -> list[str]:
+        snapshots = [item for item in inventory if item.startswith(name + "@")]
+        if snapshots and any(
+            entry.facts.lane == "production" or entry.is_release_point() for entry in self.read_backups(*snapshots)
+        ):
+            raise ContainerHostRefused(f"{name} still holds a release backup.")
+        return snapshots
+
+    def trim_displaced_head(self, name: str, inventory: Inventory, snapshots: list[str], pins: RefreshPins) -> None:
+        protected = pins.checkpoints(inventory, inventory[name].owner.partition("/")[0])
+        origins = {item.origin for item in inventory.values()}
+        for snapshot in snapshots:
+            if snapshot not in protected and snapshot not in origins:
+                self.destroy_point(snapshot)
+        while listing := self.run("zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-s", "createtxg", "-o", "name", name):
+            newest = listing.splitlines()[-1]
             try:
                 self.run("zfs", "rollback", newest)
             except ContainerHostRefused:
@@ -579,24 +711,20 @@ class Storage:
             else:
                 return
 
-    def reap_displaced(self, product: str) -> None:
-        while True:
-            inventory = self.inventory()
-            pinned = {name.partition("@")[0] for name in inventory if "@" in name}
-            unused = [
-                item.name
-                for item in inventory.values()
-                if item.owner == f"{product}/testing"
+    def reap_displaced(self, product: str, pins: RefreshPins) -> None:
+        inventory = self.inventory()
+        for item in inventory.values():
+            if (
+                item.owner == f"{product}/testing"
                 and item.retired == "yes"
                 and item.mounted == "no"
+                and item.kept != "yes"
                 and "@" not in item.name
-                and item.name not in pinned
-            ]
-            if not unused:
-                return
-            for name in unused:
-                try:
-                    self.destroy_filesystem(name)
-                except ContainerHostRefused:
-                    if name in self.inventory():
-                        raise
+            ):
+                current = self.inventory()
+                if current.get(item.name) != item or item.name in pins.checkpoints(current, product):
+                    continue
+                self.trim_displaced_head(item.name, current, self.displaced_snapshots(item.name, current), pins)
+                if not any(name.startswith(item.name + "@") for name in self.inventory()):
+                    self.require_unpinned(item.name, product, self.inventory(), pins)
+                    self.destroy_point(item.name)

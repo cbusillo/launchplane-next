@@ -96,8 +96,8 @@ def existing_decision(review: ReleaseReview, actor: int, decision: str, reason: 
     return True
 
 
-def review_lock(product: models.BaseModel) -> None:
-    product["team_id"]._lock_release()  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+def review_lock(product: models.BaseModel, *, nowait: bool = False) -> None:
+    product["team_id"]._lock_release(nowait=nowait)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
     product.env.invalidate_all()
 
 

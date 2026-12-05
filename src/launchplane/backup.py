@@ -1,4 +1,3 @@
-from collections.abc import Set
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
@@ -42,6 +41,9 @@ class Snapshot:
     def needs_refresh_at(self, invitation: datetime) -> bool:
         return self.created + FRESHNESS < invitation
 
+    def is_release_point(self) -> bool:
+        return self.facts.release_build is not None or self.facts.release_settings is not None
+
     def is_from_production(self, source: RunningInstance | BackupFacts) -> bool:
         facts = self.facts
         return source.lane == facts.lane == "production" and (
@@ -76,8 +78,7 @@ def snapshots_from_zfs(listing: str) -> list[Snapshot]:
     return sorted(found, key=lambda each: (each.created, each.name), reverse=True)
 
 
-def expired(snapshots: list[Snapshot], now: datetime, restored: Set[str] = frozenset()) -> list[Snapshot]:
+def expired(snapshots: list[Snapshot], now: datetime) -> list[Snapshot]:
     newest = sorted(snapshots, key=lambda each: (each.created, each.name), reverse=True)
     keep = set(list(dict.fromkeys(each.guid for each in newest))[:MINIMUM_BACKUPS])
-    keep.update(list(dict.fromkeys(each.guid for each in newest if each.guid in restored))[:MINIMUM_BACKUPS])
     return [each for each in newest if each.guid not in keep and each.created < now - RETENTION]

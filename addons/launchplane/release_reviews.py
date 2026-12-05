@@ -13,7 +13,7 @@ from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.backup import FRESHNESS
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import RunningInstance
+from launchplane.instance import LaneReading, RunningInstance
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
@@ -59,7 +59,9 @@ def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
     return int(testing), int(production)
 
 
-def observe(env: api.Environment, product: Product, build: str, *, inviting: bool = False) -> ReleaseReading:
+def observe(
+    env: api.Environment, product: Product, build: str, *, inviting: bool = False, keep_transaction: bool = False
+) -> ReleaseReading:
     name = str(product.name)
     if RequestStore.description(product).database is None:
         raise ReviewNotReady("This product has no data set. Website release reviews are not supported yet.", "Release requester")
@@ -70,7 +72,8 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
         raise Refused("Testing has no attached host.")
     hosts = assignments(env, product)
     registry, registration = env.registry, product.ids[0]
-    env.cr.rollback()
+    if not keep_transaction:
+        env.cr.rollback()
     host = testing.connect(process_secrets)
     with closing(host.client):
         store = RequestStore(registry, Gate(host), host_id=testing.id, default=testing.is_default)
@@ -92,15 +95,20 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
         if original_build == build:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
-        if inviting:
-            proof = lanes.invitation_backup(name, build, datetime.now(UTC), defer=True, testing=serving, production=original)
-        else:
-            proof, _ = lanes.tested_proof(serving, registration, build, datetime.now(UTC), production=original)
-            if proof is None:
-                raise ReviewNotReady(
-                    "Testing needs a fresh verified backup restore before accepting this release.", "Testing operator"
-                )
+        proof = checked_proof(lanes, serving, registration, build, original, inviting=inviting)
         return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts)
+
+
+def checked_proof(
+    lanes: BedLanes, serving: LaneReading, registration: int, build: str, production: RunningInstance, *, inviting: bool
+) -> InvitationBackup:
+    at = datetime.now(UTC)
+    if inviting:
+        return lanes.invitation_backup(serving.product, build, at, defer=True, testing=serving, production=production)
+    proof, _ = lanes.tested_proof(serving, registration, build, at, production=production)
+    if proof is None:
+        raise ReviewNotReady("Testing needs a fresh verified backup restore before accepting this release.", "Testing operator")
+    return proof
 
 
 class ReviewNotReady(Refused):
@@ -114,10 +122,13 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
         raise Refused("Only an administrator can prepare a release review.")
     if not valid_text(changes):
         raise Refused("Describe the changes in plain text.")
-    reading = observe(env, product, build)
-    with reading.store.transaction() as transaction:
-        product = reading.store.registration(transaction, reading.proof.product, reading.proof.registration)
+    store = RequestStore(env.registry, Gate(process_secrets))
+    with store.transaction() as transaction:
+        product = store.registration(transaction, str(product.name), product.ids[0])
         review_lock(product)
+        if not try_lane_turn(transaction, str(product.name), "testing"):
+            raise ReviewNotReady("Testing is changing. Request the review again when its data is ready.", "Release requester")
+        reading = observe(transaction, product, build, keep_transaction=True)
         review = publish_review(transaction, product, reading, changes)
         return review.ids[0]
 

@@ -1,7 +1,7 @@
 import logging
 import re
 import time
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Set
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
@@ -28,6 +28,7 @@ from launchplane.zfs_clone import BACKUP, COPY_OWNER, OWNER, RESUME_GUID
 TRANSFER_SECONDS: Final = 3600
 RECEIVE_CLOSE_CHECKS: Final = 150
 TRANSFER_LABEL: Final = "launchplane.replication"
+TRANSFER_PRODUCT: Final = "launchplane.replication-product"
 ERROR_LIMIT: Final = 4096
 _logger = logging.getLogger(__name__)
 
@@ -43,6 +44,10 @@ class BackupHost:
 class ReplicaBase:
     source: Snapshot
     replica: Snapshot
+
+
+class BackupSpaceRefused(ContainerHostRefused):
+    pass
 
 
 @dataclass(frozen=True)
@@ -170,7 +175,7 @@ def resume_full(target: Storage, destination: str, snapshot: Snapshot) -> str:
     return token
 
 
-def abandoned_full_receives(source: Storage, target: Storage, product: str, registration: int | None) -> None:
+def abandoned_full_receives(source: Storage, target: Storage, product: str, registration: int, abandoned: Set[str]) -> None:
     inventory = target.inventory()
     complete = {name.partition("@")[0] for name in inventory if "@" in name}
     prefix = f"{target.root}/replica-{registration}-"
@@ -178,19 +183,27 @@ def abandoned_full_receives(source: Storage, target: Storage, product: str, regi
         item
         for item in inventory.values()
         if item.name.startswith(prefix)
+        and item.name.removeprefix(prefix) in abandoned
         and "@" not in item.name
         and item.name not in complete
-        and item.owner == f"{product}/production"
-        and item.mounted == "no"
+        and item.is_private_staging(f"{product}/production")
     ]
     if not incomplete:
         return
-    known = {snapshot.guid for snapshot in source.backups(product)}
+    known = {
+        snapshot.guid
+        for snapshot in source.backups(product)
+        if not snapshot.received and snapshot.facts.lane == "production" and snapshot.facts.registration == registration
+    }
     for item in incomplete:
         token = receive_token(target, item.name)
         guid = resume_guid(target, token)
         if guid is not None and guid not in known:
-            target.run("zfs", "receive", "-A", item.name)
+            try:
+                target.run("zfs", "receive", "-A", item.name)
+            except ContainerHostError:
+                if item.name in target.inventory() and receive_token(target, item.name) == token:
+                    raise
 
 
 def completed_replica(target: Storage, name: str, snapshot: Snapshot) -> Snapshot | None:
@@ -231,7 +244,7 @@ def run_in_helper(helper: Container, address: str, *args: str) -> str:
 
 
 @contextmanager
-def prepare_host(host: BackupHost, name: str, label: str) -> Generator[TransferHost]:
+def prepare_host(host: BackupHost, name: str, label: str, product: str) -> Generator[TransferHost]:
     stop_transfer(host, name, label)
     with (
         attempting("Preparing a backup transfer", host.address),
@@ -240,7 +253,7 @@ def prepare_host(host: BackupHost, name: str, label: str) -> Generator[TransferH
             ["sleep", str(TRANSFER_SECONDS)],
             reading=False,
             name=name,
-            labels={TRANSFER_LABEL: label},
+            labels={TRANSFER_LABEL: label, TRANSFER_PRODUCT: product},
             read_only_mount=True,
         ) as helper,
     ):
@@ -258,8 +271,10 @@ def transfer_hosts(
 ) -> Generator[tuple[TransferHost, TransferHost]]:
     label = transfer_label(source, target, snapshot, destination)
     with ThreadPoolExecutor(max_workers=2) as pair, ExitStack() as sending, ExitStack() as receiving:
-        sender = pair.submit(sending.enter_context, prepare_host(source, f"lp-send-{label[:24]}", label))
-        receiver = pair.submit(receiving.enter_context, prepare_host(target, f"lp-receive-{label[:24]}", label))
+        sender = pair.submit(sending.enter_context, prepare_host(source, f"lp-send-{label[:24]}", label, snapshot.facts.product))
+        receiver = pair.submit(
+            receiving.enter_context, prepare_host(target, f"lp-receive-{label[:24]}", label, snapshot.facts.product)
+        )
         wait((sender, receiver))
         try:
             yield sender.result(), receiver.result()
@@ -294,6 +309,7 @@ def transfer(
         if resume
         else ["zfs", "send", "-p", *(["-i", base.source.name] if base else []), snapshot.name]
     )
+    require_transfer_room(source.storage, target.storage, send, destination)
     owner = f"{snapshot.facts.product}/{snapshot.facts.lane}"
     receive = [
         "zfs",
@@ -314,6 +330,19 @@ def transfer(
         return send_stream(source, target, send, receive, seconds)
     except (DockerException, RequestException, OSError) as error:
         raise ContainerHostError(f"Backup transfer to {target.address} did not complete: {error}") from error
+
+
+def require_transfer_room(source: Storage, target: Storage, send: list[str], destination: str) -> None:
+    estimate = source.run(*send[:2], "-nP", *send[2:])
+    sizes = [line.split()[-1] for line in estimate.splitlines() if line.startswith("size\t")]
+    if not sizes:
+        raise ContainerHostRefused("Storage could not estimate how much data the backup send needs.")
+    target_data = destination if destination in target.inventory() else target.root
+    available = target.run("zfs", "get", "-Hp", "-o", "value", "available", target_data)
+    if not sizes[-1].isdecimal() or not available.isdecimal():
+        raise ContainerHostRefused("Storage could not verify the free space for the backup send.")
+    if int(sizes[-1]) > int(available):
+        raise BackupSpaceRefused("Testing storage does not have enough free space to receive this backup.")
 
 
 def verify_source(storage: Storage, snapshot: Snapshot, base: ReplicaBase | None) -> None:

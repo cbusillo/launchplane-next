@@ -6,7 +6,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
@@ -103,7 +103,7 @@ from launchplane.instance import (
 from launchplane.job_egress import EGRESS_OUTSIDE, EGRESS_RULES, EGRESS_STAMP, TRAEFIK_IMAGE, command_for, egress_name, routes_for
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
 from launchplane.steps import CloneDataSet, Initialize, RestoreDataSet, Update
-from launchplane.storage import DATA, HELPER_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_storage_on
+from launchplane.storage import DATA, HELPER_IMAGE, SCRUB_PATH, STORAGE_PATHS, RefreshPins, Storage, read_storage_on
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -303,6 +303,7 @@ class ContainerHost:
         self.secrets = secrets if secrets is not None else HostSecrets()
         self.inventory_deadline: float | None = None
         self.inventory_generations: Callable[[OnHost], set[str]] | None = None
+        self.storage_pins: Callable[[str], AbstractContextManager[RefreshPins]] = lambda _: nullcontext(RefreshPins())
         root = os.environ.get("LAUNCHPLANE_STORAGE_DATASET", "") if storage_root is None else storage_root
         self.storage: Storage | None = None
         if root:
@@ -1133,9 +1134,11 @@ class ContainerHost:
             self.sleep(POLL_SECONDS)
 
     def delete_data_set(self, found: DataSet, *, displaced: bool = False, automatic: bool = False) -> None:
-        with attempting(f"Deleting the data set {found.data_set}", self.address):
+        with attempting(f"Deleting the data set {found.data_set}", self.address), self.storage_pins(found.product) as pins:
             if automatic and self.storage is not None:
                 self.storage.require_not_kept(found)
+            if not displaced and self.storage is not None:
+                self.storage.require_unpinned(self.storage.name(found.data_set), found.product, self.storage.inventory(), pins)
             if found.initializer:
                 self.retire_container(found.initializer)
             for part in found.databases:
@@ -1145,7 +1148,7 @@ class ContainerHost:
                     self.client.networks.get(network.name).remove()
             if self.storage is not None:
                 self.require_idle_storage(found.data_set, (*found.volumes, *found.files), stopped_too=True)
-                self.storage.remove(found, displaced=displaced)
+                self.storage.remove(found, displaced=displaced, pins=pins)
             # Last, since a copy is known as one by its volumes: one Docker refuses to delete whole is still read as a copy.
             for volume in (*found.volumes, *found.files):
                 with suppress(NotFound):

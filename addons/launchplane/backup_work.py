@@ -1,6 +1,6 @@
 import logging
 import os
-from collections.abc import Callable, Generator, Set
+from collections.abc import Callable, Generator
 from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
@@ -18,16 +18,27 @@ from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import Conflicting, LaneReading, Unread, web_address_of
 from launchplane.judge import is_loaded_as_written
+from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Held, Interrupted, RecordError, Request
-from launchplane.replication import BackupHost, ReplicaBase, abandoned_full_receives, replicate
+from launchplane.record import ENDED, Held, Interrupted, RecordError, Refused, Request
+from launchplane.replication import (
+    TRANSFER_LABEL,
+    TRANSFER_PRODUCT,
+    BackupHost,
+    BackupSpaceRefused,
+    ReplicaBase,
+    abandoned_full_receives,
+    replicate,
+)
 from launchplane.steps import MaintenanceOutcome, VerifyReleaseBackup
-from launchplane.storage import Storage
+from launchplane.storage import RefreshPins, Storage
 from launchplane.telling import Witness
 
 from .store import RequestStore
 
 _logger = logging.getLogger(__name__)
+TRANSFER_TURN = "testing-backup"
+SWEEP_ERRORS = (ContainerHostError, DockerException, OSError, ProductError, RecordError, Refused)
 
 
 @dataclass(frozen=True)
@@ -182,8 +193,6 @@ def send_backup(
     target: ContainerHost,
     captured: Snapshot,
     possible_base: Snapshot | None,
-    *,
-    restored: Set[str] = frozenset(),
 ) -> Snapshot:
     with source.open(target) as host:
         from_storage, to_storage = host.lane_storage(), target.lane_storage()
@@ -196,9 +205,7 @@ def send_backup(
         else:
             base = None
             name = f"replica-{captured.facts.registration}-{captured.facts.generation}"
-        received = replicate(sender, receiver, captured, name, base=base)
-        prune_refresh_copies(from_storage, to_storage, captured.facts, restored)
-        return received.snapshot
+        return replicate(sender, receiver, captured, name, base=base).snapshot
 
 
 def matching_source_base(storage: Storage, captured: Snapshot, replica: Snapshot) -> Snapshot | None:
@@ -210,11 +217,57 @@ def matching_source_base(storage: Storage, captured: Snapshot, replica: Snapshot
     return adjacent if not adjacent.received and replica.matches(adjacent) else None
 
 
-def prune_refresh_copies(source: Storage, target: Storage, facts: BackupFacts, restored: Set[str]) -> None:
+def transferring(host: ContainerHost, product: str) -> bool:
+    helpers = host.client.containers.list(filters={"label": TRANSFER_LABEL})
+    return any(helper.labels.get(TRANSFER_PRODUCT) in (None, product) for helper in helpers)
+
+
+def sweep_refresh(
+    target: ContainerHost, store: RequestStore, request: Request, *, discard: bool = False, failed_restore: bool = False
+) -> None:
+    product, registration = request.product, request.product_id
+    if registration is None:
+        return
+    try:
+        with store.turn(product, TRANSFER_TURN) as transfer, store.refresh_pins(product, registration) as pins:
+            if transfer is None or not transfer():
+                return
+            if discard:
+                pins = replace(pins, active=pins.active - {request.generation})
+            sweep_refresh_sides(target, store, request, pins, discard=request.generation if discard or failed_restore else None)
+    except SWEEP_ERRORS as error:
+        _logger.info("Testing backup cleanup for %s will retry after %s.", product, type(error).__name__)
+
+
+def sweep_refresh_sides(
+    target: ContainerHost, store: RequestStore, request: Request, pins: RefreshPins, *, discard: str | None
+) -> None:
+    product, registration = request.product, request.product_id
+    if registration is None:
+        return
     now = datetime.now(UTC)
-    source.prune_refresh_copies(facts.product, facts.registration, now, restored, received=False)
-    target.prune_refresh_copies(facts.product, facts.registration, now, restored, received=True)
-    abandoned_full_receives(source, target, facts.product, facts.registration)
+    try:
+        if not transferring(target, product):
+            target.lane_storage().prune_refresh_copies(
+                product, registration, now, pins, received=True, discard=discard, reuse=partial(store.eligible_replica, registration)
+            )
+    except SWEEP_ERRORS as error:
+        _logger.info("Testing staging cleanup for %s will retry after %s.", product, type(error).__name__)
+    try:
+        source = ProductionStorage.for_product(store, product)
+        with store.turn(product, "production") as production:
+            if source is None or production is None or not production():
+                return
+            with source.open(target) as host:
+                if transferring(host, product):
+                    return
+                storage = host.lane_storage()
+                source_pins = replace(pins, active=pins.active - {discard})
+                storage.prune_refresh_copies(product, registration, now, source_pins, received=False, discard=discard)
+                if not transferring(target, product):
+                    abandoned_full_receives(storage, target.lane_storage(), product, registration, pins.generations - pins.active)
+    except SWEEP_ERRORS as error:
+        _logger.info("Production capture cleanup for %s will retry after %s.", product, type(error).__name__)
 
 
 def verify_release(storage: Storage, action: VerifyReleaseBackup, expected_guid: str | None) -> str:
@@ -302,7 +355,7 @@ def start_send(send: Callable[[], Snapshot]) -> Future[Snapshot]:
 
 class BackupTransfers:
     def __init__(self) -> None:
-        self._jobs: dict[int, Future[Snapshot]] = {}
+        self._jobs: dict[int, tuple[str, Future[Snapshot]]] = {}
         self._lock = Lock()
 
     @staticmethod
@@ -333,16 +386,22 @@ class BackupTransfers:
         if registration is None:
             raise Stopped("The backup request has no product registration.")
         with self._lock:
-            job = self._jobs.get(registration)
-        if job is not None:
+            pending = self._jobs.get(registration)
+        if pending is not None:
+            generation, job = pending
             if not job.done():
                 raise RefreshWaiting("The production backup is still being sent to testing.", "Lane worker")
             with self._lock:
                 self._jobs.pop(registration, None)
-            try:
-                return job.result()
-            except ContainerHostError as error:
-                raise RefreshWaiting("The send did not complete. The same backup will be sent again.", "Storage operator") from error
+            if generation == request.generation:
+                try:
+                    return job.result()
+                except BackupSpaceRefused:
+                    raise
+                except ContainerHostError as error:
+                    raise RefreshWaiting(
+                        "The send did not complete. The same backup will be sent again.", "Storage operator"
+                    ) from error
         source = ProductionStorage.for_product(store, request.product)
         if source is None:
             raise RefreshWaiting("No verified backup is available. Connect the production backup source.", "Storage operator")
@@ -353,10 +412,36 @@ class BackupTransfers:
             maintain = replace(witness, hold=lambda: require_turn(witness, held))
             captured = release_snapshot(lanes, host, store, request, maintain)
         witness.hold()
-        restored = store.restorable_guids(registration)
         with self._lock:
-            self._jobs[registration] = start_send(partial(send_backup, source, target, captured, base, restored=restored))
+            job = start_send(partial(send_for_refresh, source, target, store, request, captured, base))
+            self._jobs[registration] = (request.generation, job)
         raise RefreshWaiting("The production backup is being sent to testing.", "Lane worker")
+
+
+def send_for_refresh(
+    source: ProductionStorage,
+    target: ContainerHost,
+    store: RequestStore,
+    request: Request,
+    captured: Snapshot,
+    base: Snapshot | None,
+) -> Snapshot:
+    try:
+        with store.turn(request.product, TRANSFER_TURN) as held:
+            if held is None:
+                raise ContainerHostRefused("Another backup transfer is using this product's storage.")
+            current = store.read(request.id)
+            if current is None or current.stands in ENDED:
+                raise ContainerHostRefused("The testing refresh was abandoned before its backup could be sent.")
+            return send_backup(source, target, captured, base)
+    finally:
+        try:
+            with store.turn(request.product, "testing") as testing:
+                current = store.read(request.id)
+                if testing is not None and current is not None and current.stands in ENDED:
+                    sweep_refresh(target, store, request, discard=True)
+        except SWEEP_ERRORS as error:
+            _logger.info("Abandoned backup cleanup for %s will retry after %s.", request.product, type(error).__name__)
 
 
 def require_turn(witness: Witness, held: Held | None) -> None:

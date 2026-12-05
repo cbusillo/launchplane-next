@@ -12,13 +12,15 @@ from odoo.sql_db import connection_info_for  # pyright: ignore[reportUnknownVari
 
 # noinspection PyUnresolvedReferences
 from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSource]
+from psycopg2.errors import LockNotAvailable  # pyright: ignore[reportMissingModuleSource]
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
+from pydantic import ValidationError
 
 import launchplane.git_host as git_host
 from launchplane.act import NeedsOperator, ReleaseWriteCheck
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import DIGEST, is_control
-from launchplane.docker_answers import inventory_time_left
+from launchplane.docker_answers import ContainerHostRefused, inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import BACK_SOON, LaneBuild, Reading, RunningInstance, Verdict, web_address_of
@@ -48,6 +50,7 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
+from launchplane.storage import RefreshPins
 from launchplane.telling import named
 from launchplane.updating import NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
@@ -824,11 +827,39 @@ class RequestStore:
             elif not row.restore_failed and snapshot.received and BackupFacts.model_validate(row["facts"]) == snapshot.facts:
                 row.replica_problem = False
 
-    def restorable_guids(self, product: int) -> set[str]:
+    @contextmanager
+    def refresh_pins(self, product: str, registration: int | None = None) -> Generator[RefreshPins]:
         with self.transaction() as env:
-            verified = records(env, Backup).search([("product_id", "=", product), ("replica_problem", "=", False)])
-            restored = verified.filtered(lambda row: bool(row.testing_data_set))
-            return {str(row.guid) for row in restored or verified}
+            row = self.registration(env, product, registration)
+            try:
+                review_lock(row, nowait=True)
+            except LockNotAvailable as error:
+                raise ContainerHostRefused("A release review is changing. Try storage cleanup again later.") from error
+            yield self.read_refresh_pins(env, row["id"])
+
+    @staticmethod
+    def read_refresh_pins(env: api.Environment, registration: int) -> RefreshPins:
+        scope = fields.Domain("product_id", "=", registration)
+        reviews = records(env, ReleaseReview).search(scope)
+        requests = records(env, MoveRequest)
+        accepted = requests.search(scope & fields.Domain("accepted_backup_id", "!=", False))
+        refreshes = requests.search(scope & fields.Domain([("lane", "=", "testing"), ("work", "=", Work.REFRESH)]))
+        receipts: Backup = reviews["backup_id"] | accepted["accepted_backup_id"]
+        try:
+            sources = frozenset((str(row.guid), BackupFacts.model_validate(row["facts"])) for row in receipts)
+        except ValidationError as error:
+            raise ContainerHostRefused("Could not read the backup bindings for this product's release reviews.") from error
+        answers: list[dict[str, JsonValue]] = reviews["testing_id"].mapped("answer")
+        names = {name for answer in answers if answer and isinstance(name := answer.get("data_set"), str)}
+        names.update(str(row.accepted_testing_data_set) for row in accepted if row.accepted_testing_data_set)
+        names.update(str(row.testing_data_set) for row in receipts if row.testing_data_set)
+        return RefreshPins(
+            sources=sources,
+            copies=frozenset((str(row.snapshot), str(row.guid)) for row in receipts),
+            data_sets=frozenset(names - {""}),
+            generations=frozenset(str(row.generation) for row in refreshes),
+            active=frozenset(str(row.generation) for row in refreshes if row.stands not in ENDED),
+        )
 
     def restore_failed(self, product: int, snapshot: Snapshot) -> bool:
         with self.transaction() as env:

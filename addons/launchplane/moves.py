@@ -25,6 +25,7 @@ from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
 from launchplane.worker import carried_out
 
+from .backup_work import sweep_refresh
 from .backups import InvitationBackup
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, json_response
@@ -117,6 +118,8 @@ def give_up_request(store: RequestStore, lanes: Lanes, number: int, kept: Kept |
                 "The lane is part way through the request or its state could not be confirmed.", HTTPStatus.SERVICE_UNAVAILABLE
             )
         if held() and (result := store.give_up(number, last.id, interrupted=crashed)):
+            if isinstance(lanes, BedLanes) and result.work == Work.REFRESH:
+                sweep_refresh(lanes.scratch, store, result, discard=True)
             return answer(result, HTTPStatus.OK)
     return error_response("The request changed while its lane was being read.", HTTPStatus.SERVICE_UNAVAILABLE)
 
@@ -258,6 +261,10 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
             kept = store.read(number)
             if kept is None:
                 raise RecordError(f"Could not confirm the status of request {number}.")
+            if kept.work == Work.REFRESH and kept.stands == Stands.CANCELLED:
+                with store.turn(kept.product, kept.lane) as held:
+                    if held is not None and held():
+                        sweep_refresh(host, store, kept, discard=True)
     except ContainerHostError, DockerException, ProductError, ProxyError, RecordError, OSError:
         return error_response("Could not confirm the cancellation. Read the request and retry.", HTTPStatus.SERVICE_UNAVAILABLE)
     if reason := why_not_cancelled(kept):

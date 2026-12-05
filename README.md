@@ -116,7 +116,7 @@ The invitation gate reads the source of the checked testing data serving the req
 
 If the public check fails after switching, production goes into maintenance. Launchplane reopens the original only when it can still verify the candidate database's write position from the switch. Otherwise the candidate's data stays available for recovery and the request names the control administrator as next actor.
 
-An interrupted full send resumes from private staging. Testing-copy cleanup is separate from production rollback retention, and keeps recent copies that passed a restore check. A name or network clash is reported on the restore request. Confirmed copy damage is reported until a successful verification clears it.
+An interrupted full send resumes from private staging. Before a send, the worker checks that the estimated transfer fits on the testing host. Testing-copy cleanup is separate from production rollback retention. It can reclaim superseded or stale captures and staging, but keeps copies needed by release reviews, accepted retries, previews, or retained testing data. If storage cannot confirm ownership or dependencies, cleanup leaves the copy alone and can try again later. A name or network clash is reported on the restore request. Confirmed copy damage is reported until a successful verification clears it.
 
 ## Release the control site on bed 3
 

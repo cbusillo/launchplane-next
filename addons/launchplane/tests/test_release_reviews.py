@@ -27,11 +27,11 @@ from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Held, Interrupted, Refused, Stands
 from launchplane.steps import Switch, Switched
-from launchplane.storage import Storage
+from launchplane.storage import RefreshPins, Storage
 from launchplane.telling import NOBODY, Witness
 
 from .. import moves, release_relay, release_reviews, requests
-from ..backup_work import matching_source_base
+from ..backup_work import TRANSFER_TURN, ProductionStorage, matching_source_base, sweep_refresh, sweep_refresh_sides
 from ..backups import AcceptedRelease, InvitationBackup, receipt
 from ..boundary import process_secrets
 from ..controllers import current
@@ -123,6 +123,74 @@ class TestReleaseReviews(HttpCase):
     def _sign_in(self, user: models.BaseModel) -> None:
         self.authenticate(user["login"], user["login"])  # pyright: ignore[reportUnknownMemberType]
 
+    def test_decided_replaced_review_and_retry_pin_distinct_storage(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.write({"decision": "accept"})
+        review["testing_id"].write({"answer": {"data_set": "original-checked-testing"}})
+        retry_copy = replace(self.proof.snapshot, name="staging@retry", guid="42")
+        retry = self.env["launchplane.backup"].create(receipt(self.proof.registration, retry_copy))
+        records(self.env, MoveRequest).create(
+            {
+                "product": self.proof.product,
+                "product_id": self.proof.registration,
+                "lane": "production",
+                "work": Work.MOVE,
+                "build": BUILD,
+                "release_review_id": review.id,
+                "release_retry": True,
+                "accepted_backup_id": retry.id,
+                "accepted_testing_data_set": "retry-checked-testing",
+            }
+        )
+        current_copy = replace(self.proof.snapshot, name="staging@current", guid="44")
+        current = self.env["launchplane.backup"].create(receipt(self.proof.registration, current_copy))
+        review.copy({"backup_id": current.id, "decision": False})
+        unrelated_copy = replace(self.proof.snapshot, name="staging@unbound", guid="43")
+        self.env["launchplane.backup"].create(receipt(self.proof.registration, unrelated_copy))
+        ended = self._testing_request(BUILD, refresh=True, stands=Stands.FAILED)
+        active = self._testing_request(BUILD, refresh=True)
+
+        with self.store.refresh_pins(self.proof.product, self.proof.registration) as pins:
+            self.assertTrue(pins.holds(self.proof.snapshot))
+            self.assertTrue(pins.holds(retry_copy))
+            self.assertFalse(pins.holds(unrelated_copy))
+            self.assertTrue({"original-checked-testing", "retry-checked-testing"} <= pins.data_sets)
+            self.assertIn(active.generation, pins.active)
+            self.assertIn(ended.generation, pins.generations - pins.active)
+
+    def test_manual_review_never_reads_proof_during_testing_cleanup(self) -> None:
+        with (
+            self.store.turn(self.proof.product, "testing") as held,
+            patch.object(release_reviews, "observe") as read,
+        ):
+            self.assertIsNotNone(held)
+            with cast(TestCase, self).assertRaisesRegex(Refused, "Testing is changing"):
+                release_reviews.prepare_review(self.env, self.product, BUILD, "New invoice layout")
+            read.assert_not_called()
+
+    def test_active_send_leaves_both_sides_out_of_the_sweep(self) -> None:
+        request = self.store.read(self._testing_request(BUILD, refresh=True).ids[0])
+        if request is None:
+            raise AssertionError("The refresh request is missing.")
+        host = Mock()
+        with self.store.turn(self.proof.product, TRANSFER_TURN) as held:
+            self.assertIsNotNone(held)
+            sweep_refresh(host, self.store, request, discard=True)
+        self.assertFalse(host.mock_calls)
+
+    def test_unread_testing_storage_does_not_stop_capture_cleanup(self) -> None:
+        request = self.store.read(self._testing_request(BUILD, refresh=True).ids[0])
+        if request is None:
+            raise AssertionError("The refresh request is missing.")
+        source, target, settings = Mock(), Mock(), Mock()
+        source.client.containers.list.return_value = []
+        target.client.containers.list.return_value = []
+        target.lane_storage.side_effect = ContainerHostError("Testing is unread.")
+        settings.open.return_value = nullcontext(source)
+        with patch.object(ProductionStorage, "for_product", return_value=settings):
+            sweep_refresh_sides(target, self.store, request, RefreshPins(), discard=request.generation)
+        source.lane_storage.return_value.prune_refresh_copies.assert_called_once()
+
     def _post(self, decision: str, *, reason: str = "", token: bool = True, number: int | None = None) -> Response:
         data = {"decision": decision, "reason": reason}
         if token:
@@ -136,13 +204,16 @@ class TestReleaseReviews(HttpCase):
         call = Call(operation=operation, user=env.uid, context={}, arguments=values, session_id=current.session.sid)
         return perform_for_actor(env, call)
 
-    def _testing_request(self, build: str, *, requested: bool = True, refresh: bool = False) -> MoveRequest:
+    def _testing_request(
+        self, build: str, *, requested: bool = True, refresh: bool = False, stands: Stands = Stands.WAITING
+    ) -> MoveRequest:
         values = {
             "product": self.product.name,
             "product_id": self.product.id,
             "lane": "testing",
             "build": build,
             "work": Work.REFRESH if refresh else Work.MOVE,
+            "stands": stands,
             "release_changes": "New invoice layout" if requested and not refresh else False,
             "release_asked_by_id": self.env.uid if requested and not refresh else False,
             "release_client_id": self.product["client_id"].id if requested and not refresh else False,

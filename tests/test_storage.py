@@ -1,10 +1,12 @@
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from socket import socketpair
 from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 from docker.errors import APIError
@@ -16,9 +18,9 @@ from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused, ReplicaDamaged
 from launchplane.instance import DataSet
 from launchplane.odoo import SCRUB_FILES
-from launchplane.replication import exec_socket, stop_streams, verify_source
+from launchplane.replication import BackupSpaceRefused, exec_socket, require_transfer_room, stop_streams, verify_source
 from launchplane.steps import CloneDataSet, RestoreDataSet
-from launchplane.storage import DATA, HELPER_IMAGE, Storage
+from launchplane.storage import DATA, HELPER_IMAGE, RefreshPins, Storage
 from launchplane.zfs_clone import BACKUP, BIRTH, COPY_OWNER, OWNER, Filesystem
 from tests.pretend_host import GENERATION
 
@@ -222,7 +224,6 @@ def test_a_full_repair_does_not_count_twice_toward_the_last_two_retained_release
     latest = Snapshot("latest", "3", now - timedelta(days=40), facts)
     repair = Snapshot("repair", latest.guid, latest.created, facts, received=True)
     assert expired([oldest, older, latest, repair], now) == [oldest]
-    assert expired([oldest, older, latest, repair], now, {oldest.guid}) == []
     assert expired([oldest, older, latest, repair], now - timedelta(days=40)) == []
 
 
@@ -250,32 +251,131 @@ def test_pruning_an_expired_failed_release_keeps_the_protected_recovery_point() 
     run.assert_called_once_with("zfs", "destroy", "-d", "failed")
 
 
-def test_refresh_cleanup_never_selects_native_release_points_or_the_other_host_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("received", [False, True], ids=["capture", "staging"])
+def test_refresh_sweep_protects_review_active_and_release_points_and_retries_a_lost_reply(
+    monkeypatch: pytest.MonkeyPatch, received: bool
+) -> None:
     now = datetime.now(UTC)
-    facts = BackupFacts(
-        product="shop",
-        lane="production",
-        data_set="data",
-        generation=GENERATION,
-        build="shop:one",
-        settings_revision="one",
-        files=True,
-        registration=12,
-    )
-    source = Snapshot("source", "1", now, facts)
-    target = Snapshot("target", "1", now, facts, received=True, copy_owner="shop/testing")
-    release = Snapshot("release", "2", now, facts.model_copy(update={"release_build": "shop:two"}))
-    foreign = Snapshot("foreign", "3", now, facts.model_copy(update={"registration": 13}), received=True)
-    wrong_owner = Snapshot("foreign-owner", "4", now, facts, received=True, copy_owner="other/testing")
     storage = Storage("pool/guest", Mock())
-    prune = Mock()
-    monkeypatch.setattr(Storage, "backups", Mock(return_value=[source, target, release, foreign, wrong_owner]))
-    monkeypatch.setattr(Storage, "prune_snapshots", prune)
-    storage.prune_refresh_copies("shop", 12, now, received=False)
-    prune.assert_called_once_with([source], now, frozenset())
-    prune.reset_mock()
-    storage.prune_refresh_copies("shop", 12, now, received=True)
-    prune.assert_called_once_with([target], now, frozenset())
+    parent = storage.name(f"replica-12-{GENERATION}" if received else "production")
+    owner = "shop/production"
+    inventory = {parent: Filesystem(parent, "-", "no", "none", owner, "-", canmount="off")}
+    copies: dict[str, Snapshot] = {}
+
+    def add(number: int, **changes: object) -> Snapshot:
+        generation = str(UUID(int=number))
+        name = f"{parent}@{generation}"
+        facts = BackupFacts(
+            product="shop",
+            lane="production",
+            data_set="production",
+            generation=generation,
+            build="shop:one",
+            settings_revision="one",
+            files=True,
+            registration=12,
+        ).model_copy(update=changes)
+        copy = Snapshot(name, str(number), now - timedelta(days=2), facts, received, "shop/testing" if received else None)
+        inventory[name] = Filesystem(name, "-", "-", "-", owner, generation)
+        copies[name] = copy
+        return copy
+
+    old = add(1)
+    reviewed = add(2)
+    active = add(3)
+    release = add(4, release_settings="replacement")
+    foreign = add(5, registration=23)
+    shared_guid = add(6)
+    other_side = replace(shared_guid, received=not received, copy_owner=None if received else "shop/testing")
+    copies[other_side.name] = other_side
+    depended_on = add(7)
+    child = storage.name("kept-test")
+    inventory[child] = Filesystem(child, depended_on.name, "yes", str(DATA / "kept-test"), "shop/testing", "-", kept="yes")
+    pins = RefreshPins(
+        sources=frozenset({(reviewed.guid, reviewed.facts)}),
+        copies=frozenset({(reviewed.name, reviewed.guid)}),
+        generations=frozenset(copy.facts.generation for copy in copies.values()),
+        active=frozenset({active.facts.generation}),
+    )
+
+    def run(*args: str) -> str:
+        if args[1] == "get":
+            return "-"
+        assert args == ("zfs", "destroy", old.name) or args == ("zfs", "destroy", depended_on.name)
+        del inventory[args[-1]]
+        del copies[args[-1]]
+        raise ContainerHostError("Reply lost after ZFS destroyed the snapshot.")
+
+    storage = Storage(storage.root, run)
+    monkeypatch.setattr(Storage, "inventory", Mock(side_effect=inventory.copy))
+
+    def list_backups(_product: str, _inventory: zfs_clone.Inventory) -> list[Snapshot]:
+        return list(copies.values())
+
+    monkeypatch.setattr(Storage, "backups_in", Mock(side_effect=list_backups))
+    monkeypatch.setattr(Storage, "read_backup", Mock(side_effect=copies.__getitem__))
+    monkeypatch.setattr(Storage, "reported_replica_damage", Mock(return_value=frozenset()))
+
+    for _ in range(2):
+        storage.prune_refresh_copies("shop", 12, now, pins, received=received, discard=None)
+    assert old.name not in inventory
+    assert {reviewed.name, active.name, release.name, foreign.name, shared_guid.name, depended_on.name} <= inventory.keys()
+    del inventory[child]
+    storage.prune_refresh_copies("shop", 12, now, pins, received=received, discard=None)
+    assert depended_on.name not in inventory
+
+
+def test_detaching_or_deleting_a_preview_cannot_destroy_a_review_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    root = "pool/guest"
+    testing, preview = f"{root}/testing", f"{root}/preview"
+    point = f"{testing}@{GENERATION}"
+    entries = {
+        testing: Filesystem(testing, "-", "yes", str(DATA / "testing"), "shop/testing", GENERATION, restored="14"),
+        point: Filesystem(point, "-", "-", "-", "shop/testing", GENERATION),
+        preview: Filesystem(preview, point, "yes", str(DATA / "preview"), "shop/pr-7", GENERATION),
+    }
+
+    def run(*args: str) -> str:
+        if args[1] == "set":
+            entries[testing] = replace(entries[testing], retired="yes", mounted="no", path="none")
+        elif args[1] == "list":
+            return point if point in entries else ""
+        elif args[1] == "get":
+            return "on"
+        elif args[1] == "destroy":
+            del entries[args[-1]]
+        else:
+            assert args == ("zfs", "rollback", point)
+        return ""
+
+    storage = Storage(root, run)
+    monkeypatch.setattr(Storage, "inventory", Mock(side_effect=entries.copy))
+    monkeypatch.setattr(Storage, "read_backups", Mock(return_value=[]))
+    pins = RefreshPins(copies=frozenset({(f"{root}/staging@{GENERATION}", "14")}))
+    displaced = DataSet(product="shop", lane="testing", data_set="testing", networks=(), volumes=(), databases=())
+    published_preview = displaced.model_copy(update={"lane": "pr-7", "data_set": "preview"})
+    storage.remove(displaced, displaced=True, pins=pins)
+    assert entries[testing].mounted == "no" and point in entries
+    with pytest.raises(ContainerHostRefused, match="release review"):
+        storage.remove(displaced, pins=pins)
+    with pytest.raises(ContainerHostRefused, match="release review"):
+        storage.remove(published_preview, pins=pins)
+    storage.remove(published_preview)
+    assert not entries
+
+
+@pytest.mark.parametrize("args", [["-p", "tank/data@current"], ["-p", "-i", "tank/data@base", "tank/data@current"], ["-t", "token"]])
+def test_full_incremental_and_resumed_sends_refuse_when_the_stream_does_not_fit(
+    monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    estimate = Mock(return_value="size\t1025")
+    space = Mock(return_value="1024")
+    monkeypatch.setattr(Storage, "inventory", Mock(return_value={}))
+    with pytest.raises(BackupSpaceRefused, match="enough free space"):
+        require_transfer_room(
+            Storage("tank/guest", estimate), Storage("pool/guest", space), ["zfs", "send", *args], "pool/guest/copy"
+        )
+    estimate.assert_called_once_with("zfs", "send", "-nP", *args)
 
 
 def test_restored_odoo_files_keep_attachments_and_remove_copied_login_state(tmp_path: Path) -> None:

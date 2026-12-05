@@ -104,8 +104,9 @@ class Team(models.Model):
 
     launchplane_product_ids = fields.One2many("launchplane.product", "team_id", bypass_search_access=True)
 
-    def _lock_release(self) -> None:
-        self.env.cr.execute("SELECT id FROM helpdesk_ticket_team WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", [self.ids])  # pyright: ignore[reportUnknownMemberType]
+    def _lock_release(self, *, nowait: bool = False) -> None:
+        query = "SELECT id FROM helpdesk_ticket_team WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE"
+        self.env.cr.execute(query + (" NOWAIT" if nowait else ""), [self.ids])  # pyright: ignore[reportUnknownMemberType]
 
     def write(self, vals: dict[str, Any]) -> Literal[True]:
         if {"name", "portal_partner_id", "user_id"} & vals.keys():

@@ -20,6 +20,7 @@ from odoo.tools import config
 from launchplane.act import (
     ROUTES_ONLY,
     Cancelled,
+    CouldNotPutBack,
     HostBackupWaiting,
     Lanes,
     NeedsOperator,
@@ -45,7 +46,7 @@ from launchplane.control_release import (
     route_text,
     web_name,
 )
-from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged
 from launchplane.gate import Answer
 from launchplane.host_backup import BackupRefusal, read_status
 from launchplane.instance import (
@@ -89,7 +90,15 @@ from launchplane.steps import (
 from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Said, Witness
 
-from .backup_work import BackupTransfers, ProductionStorage, clear_unpublished_copy, production_lanes, prune_release, verify_release
+from .backup_work import (
+    BackupTransfers,
+    ProductionStorage,
+    clear_unpublished_copy,
+    production_lanes,
+    prune_release,
+    sweep_refresh,
+    verify_release,
+)
 from .backups import AcceptedRelease, InvitationBackup, tested_backup
 from .requests import PREVIEW
 from .store import RequestStore
@@ -249,6 +258,7 @@ class BedLanes(Lanes):
         super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
         self.store = store
         self.scratch = host
+        host.storage_pins = store.refresh_pins
         self.backups = BackupTransfers()
 
     def first_start_recorded(self, step: Initialize) -> bool:
@@ -626,9 +636,27 @@ class BedLanes(Lanes):
 
     @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
-        product, lane, generation = request.product, request.lane, request.generation
-        if lane != "testing" or is_control(product, lane):
+        if request.lane != "testing" or is_control(request.product, request.lane):
             raise Stopped("Only a product testing lane can refresh from a replica.")
+        try:
+            result = self.refresh_testing(request, attempt, witness)
+        except Waiting:
+            raise
+        except Stopped, Cancelled, CouldNotPutBack, ContainerHostRefused:
+            self.sweep_testing(request, witness, discard=True)
+            raise
+        self.sweep_testing(request, witness, discard=result.outcome is not Outcome.SWITCHED)
+        return result
+
+    def sweep_testing(self, request: Request, witness: Witness, *, discard: bool) -> None:
+        try:
+            witness.hold()
+        except Stopped, Interrupted:
+            return
+        sweep_refresh(self.scratch, self.store, request, discard=discard)
+
+    def refresh_testing(self, request: Request, attempt: int, witness: Witness) -> MoveResult:
+        product, lane, generation = request.product, request.lane, request.generation
         self.backups.recover_source(self.scratch, self.store, request, witness)
         description = self.operation_product(product, generation)
         reading = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
@@ -848,6 +876,8 @@ class BedLanes(Lanes):
             )
         self.scratch.discard_restores(request.product, request.lane, request.generation, only=action.use.data_set)
         if failed:
+            if replica is not None and replica.facts.generation == request.generation:
+                sweep_refresh(self.scratch, self.store, request, failed_restore=True)
             raise RefreshWaiting("The restored copy failed its data check. Trying the next verified backup.", "Lane worker")
 
     @override
