@@ -12,12 +12,12 @@ path = "."
 [repos.devkit]
 name = "odoo-devkit"
 repository = "cbusillo/odoo-devkit"
-ref = "7923e73ee139e37ef00780668d27b93b37489f7e"
+ref = "b7f9106d674f26bdfc58b264a648cc29b478b326"
 
 [repos.shared_addons]
 name = "odoo-shared-addons"
 build_context = "shared"
-modules = ["authentik_sso", "authentik_sso_login", "house_standard", "environment_banner", "test_support"]
+modules = ["authentik_sso", "authentik_sso_login", "house_standard", "environment_banner", "external_ids", "test_support"]
 
 [runtime]
 context = "launchplane-next"
