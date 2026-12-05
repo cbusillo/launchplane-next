@@ -96,6 +96,7 @@ CHANGES: Final[dict[type, Callable[[Any], str | None]]] = {
     EditRoute: lambda step: f"sent {step.web_address} to {step.to}" if step.to else f"removed the route of {step.web_address}",
     StopDatabase: lambda step: f"stopped {step.container}",
     CloneDataSet: lambda step: f"copied the data set {step.source} to {step.destination}",
+    Initialize: lambda step: f"set aside the data set {step.found.data_set}" if not step.found.databases else None,
     GiveUp: lambda step: f"gave the copy up: {step.why}",
     Update: lambda step: f"updated the data of {step.use.data_set}",
     Switched: lambda step: f"wrote the route to {step.container}" if step.won else None,

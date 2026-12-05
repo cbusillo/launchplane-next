@@ -56,7 +56,7 @@ A set-aside pair stays on the host, including when the lane serves from a fresh 
 
 Install the test addon in `tests/odoo_probe` as `launchplane_probe` alongside Launchplane. Set `LAUNCHPLANE_FIRST_START_PROBE=1` in web, worker and the test runner. Mount the control directory `/opt/launchplane-odoo/deploy/odoo/first-start-holds` into both containers and set their `LAUNCHPLANE_HOLDS` to that mount. The ordinary deployment leaves the probe out.
 
-With the bed URL, both bed shells, scratch address, web container name and scoped bed bearer set, run `uv run pytest -vs tests/test_bed_odoo.py -k first_start`. Each case registers a fresh product through the ORM. The description case reads the attachment at the lane address and tries the factory login. The interruption cases kill the worker, restart scratch Docker or cancel the request while the initializer is at its final commit. The retained-data case that retires the lane also needs the addon's retire route.
+With the bed URL, both bed shells, scratch address, web container name and scoped bed bearer set, run `uv run pytest -vs tests/test_bed_odoo.py -k first_start`. Each case registers a fresh product through the ORM. The description case reads the attachment at the lane address and tries the factory login. The interruption cases kill the worker or initializer, cancel at the final commit, and restart PostgreSQL during setup.
 
 The runner accepts an invented Odoo product description as JSON in `LAUNCHPLANE_FIRST_START_DESCRIPTION`. Its configured publisher must answer the fixture run and its image must be available to scratch. This lets the first-start watch run independently of the private-registry cold-fetch watch.
 

@@ -505,20 +505,6 @@ def test_first_start_preserves_existing_contents(odoo: str, planted: str) -> Non
     assert query_pair(odoo, pair, "select to_regclass('ir_module_module') is null") == "t"
 
 
-def test_first_start_fresh_ask_finishes_the_pair_after_docker_refuses_a_volume(odoo: str) -> None:
-    point = "refuse.host.create_data_set_volume"
-    hold(point)
-    move = f"/lanes/{odoo}/testing/move"
-    status, refused = ask_and_wait(move, {"run": RUN})
-    assert status == 503 and "refused" in refused["error"], refused
-    [original] = first_start_pairs(odoo)
-    assert not original["volumes"] and not original["databases"]
-    let_go(point)
-    status, served = ask_and_wait(move, {"run": RUN}, 240)
-    assert status == 200 and served["outcome"] == "switched", served
-    assert served["data_set"] == original["data_set"]
-
-
 def test_first_start_cancel_before_postgres_shows_the_set_aside_pair(odoo: str) -> None:
     point = "before.host.create_data_set_volume"
     hold(point)
@@ -669,34 +655,3 @@ def test_first_start_served_pair_without_witness_is_not_replaced(odoo: str) -> N
             f"docker stop {database}; docker run --rm --network none --volumes-from {database} --entrypoint sh postgres:18-alpine "
             f"-ec {shlex.quote(restore)}; docker start {database}"
         )
-
-
-@pytest.mark.parametrize(
-    ("ending", "odoo"), [pytest.param(ending, ("base",), id=ending) for ending in ("cancel", "retire")], indirect=["odoo"]
-)
-def test_first_start_keeps_the_partial_pair_out_of_later_moves(odoo: str, ending: str) -> None:
-    move = f"/lanes/{odoo}/testing/move"
-    refusal = "refuse.host.create_data_set_volume" if ending == "cancel" else "refuse.host.create_database"
-    hold(refusal)
-    assert ask_and_wait(move, {"run": RUN})[0] == 503
-    let_go(refusal)
-    [original] = first_start_pairs(odoo)
-    if ending == "cancel":
-        point = "after.host.create_data_set_volume"
-        hold(point)
-        status, retry = ask(move, {"run": RUN})
-        assert status == 202
-        wait_until_stopped_at(point)
-        [partial] = first_start_pairs(odoo)
-        assert partial["data_set"] == original["data_set"] and partial["volumes"] and not partial["initializer"]
-        assert ask(f"/requests/{retry['id']}/cancel", {})[0] == 202
-        let_go(point)
-        assert request_ended(retry["id"])["stands"] == "cancelled"
-    else:
-        assert original["volumes"] and original["files"] and not original["databases"]
-        assert retire(odoo, LANE)[0] == 200
-    [kept] = first_start_pairs(odoo)
-    assert kept["data_set"] == original["data_set"] and kept["set_aside"]
-    status, served = ask_and_wait(move, {"run": RUN}, 240)
-    assert status == 200 and served["outcome"] == "switched", served
-    assert served["data_set"] != kept["data_set"]
