@@ -1,0 +1,282 @@
+import re
+from dataclasses import asdict, dataclass, replace
+from http import HTTPStatus
+
+from odoo import api, fields, http, models
+from psycopg2 import OperationalError
+
+from launchplane.git_host import (
+    Change,
+    Commit,
+    GitHostError,
+    MergeFixture,
+    MergeHost,
+    MergeReadiness,
+    MergeRefused,
+    fixture_host,
+    merge_fixture,
+    require_outside_train,
+)
+from launchplane.product import ProductError
+from launchplane.workflow import Publisher
+
+from .controllers import current, json_response
+from .people import has_group
+from .reports import Product
+from .requests import LaneRegistration, records
+from .store import RequestStore
+
+
+class MergeReceipt(models.Model):
+    _name = "launchplane.merge.receipt"
+    _description = "Merge receipt"
+
+    repository = fields.Char(required=True)
+    change = fields.Integer(required=True)
+    target = fields.Char(required=True)
+    head = fields.Char(required=True)
+    base = fields.Char(required=True)
+    tree = fields.Char(required=True)
+    reason = fields.Text(required=True)
+    actor_id = fields.Many2one("res.users", required=True, ondelete="restrict")
+    finished = fields.Boolean(required=True)
+    landed = fields.Char()
+    _one_in_flight = models.UniqueIndex("(repository) WHERE finished IS NOT TRUE")
+
+
+@dataclass(frozen=True)
+class Result:
+    outcome: str
+    reason: str
+    next_actor: str = ""
+    head: str = ""
+    title: str = ""
+    landed: str = ""
+    status: HTTPStatus = HTTPStatus.CONFLICT
+
+
+def waiting(reason: str, actor: str = "Administrator") -> Result:
+    return Result("waiting", reason, actor)
+
+
+def unknown(reason: str) -> Result:
+    return Result("waiting", reason, "Administrator", status=HTTPStatus.SERVICE_UNAVAILABLE)
+
+
+def succeeded(commit: Commit, *, already: bool) -> Result:
+    return Result(
+        "already_merged" if already else "merged",
+        "Already merged" if already else "Merged",
+        landed=commit.revision,
+        status=HTTPStatus.OK,
+    )
+
+
+def admin_session(env: api.Environment) -> bool:
+    return bool(
+        http.request
+        and not env.su
+        and current.session.uid == env.uid
+        and "Authorization" not in current.httprequest.headers
+        and env.is_system()
+        and not has_group(env, "launchplane.group_client")
+    )
+
+
+def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *, lock: bool) -> Publisher:
+    if product != fixture.product:
+        raise MergeRefused("Only the bed fixture can be merged here.")
+    row = RequestStore.registration(env, product)
+    if lock:
+        env.cr.execute("SELECT id FROM launchplane_product WHERE id = %s FOR UPDATE", [row.id])  # pyright: ignore[reportUnknownMemberType]
+        env.invalidate_all()
+    return internal_website(row, fixture)
+
+
+def internal_website(row: Product, fixture: MergeFixture) -> Publisher:
+    production = (
+        records(row.env, LaneRegistration).sudo().search_count([("product_id", "=", row.id), ("name", "=", "production")], limit=1)
+    )
+    if row.public_address or production:
+        raise MergeRefused("Products with production cannot use the bed merge fixture.")
+    description = RequestStore.description(row)
+    source = description.publisher
+    if (
+        not row.director_standing
+        or description.odoo
+        or source is None
+        or source.repository.casefold() != fixture.repository.casefold()
+    ):
+        raise MergeRefused("Only the Director's registered website fixture can be merged here.")
+    return source
+
+
+def ready_change(host: MergeHost, source: Publisher, change: Change) -> Commit | Result:
+    if change.target != host.target:
+        return waiting("The change must target the default branch.", "Change author")
+    if change.state != "open":
+        return waiting("The change must be open, ready and sourced from this repository.", "Change author")
+    if change.readiness == MergeReadiness.CONFLICT:
+        return waiting("The change has conflicts.", "Change author")
+    if change.readiness == MergeReadiness.BEHIND or not host.includes_base(change):
+        return waiting("The change is behind the default branch.", "Change author")
+    host.rules(change.base)
+    if change.readiness == MergeReadiness.REQUIREMENTS:
+        if host.waiting_for_review(change):
+            return waiting("Waiting for required host review.", "Required reviewer")
+        return waiting("Required checks have not passed.", "CI or change author")
+    if change.readiness == MergeReadiness.CHECKS:
+        return waiting("Checks are pending or failing on this head.", "CI or change author")
+    if change.readiness != MergeReadiness.READY or not change.candidate:
+        return waiting("The git host is still checking mergeability.", "Git host")
+    return checked_candidate(host, source, change)
+
+
+def checked_candidate(host: MergeHost, source: Publisher, change: Change) -> Commit | Result:
+    candidate = host.commit(change.candidate)
+    if candidate.parents != (change.base, change.head):
+        return waiting("Waiting for a test merge of the current base and head.", "Git host")
+    proof = host.manifest(source, change)
+    if not proof or (proof.commit, proof.tree) != (candidate.revision, candidate.tree):
+        return waiting("Waiting for a build manifest for this test merge.", "CI")
+    return candidate
+
+
+def landed_change(host: MergeHost, change: Change, head: str, receipt: MergeReceipt | None = None) -> Commit | Result:
+    landed = host.landed(change)
+    if not landed or len(landed.parents) != 2:
+        return unknown("Could not verify the merged head on the default branch.")
+    if landed.parents[1] != head:
+        return waiting("Changed head. The requested head did not land.", "Change author")
+    if receipt and (landed.parents[0], landed.tree, change.target) != (receipt.base, receipt.tree, receipt.target):
+        return unknown("The landed change differs from the recorded attempt.")
+    return landed
+
+
+def finish(receipt: MergeReceipt, landed: str = "") -> None:
+    receipt.write({"finished": True, "landed": landed})
+    receipt.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
+
+
+def attempt(env: api.Environment, host: MergeHost, source: Publisher, number: int, head: str, reason: str) -> Result:
+    receipts = records(env, MergeReceipt).sudo()
+    pending = receipts.search([("repository", "=", str(host.fixture.repository_id)), ("finished", "=", False)], limit=1)
+    if pending and pending.change != number:
+        if not head or not reconcile(host, host.change(pending.change), str(pending.head), pending).landed:
+            return unknown(f"Launchplane must verify the earlier merge of Change {pending.change} first.")
+        pending = receipts.browse()
+    change = host.change(number)
+    if pending or change.merged:
+        result = reconcile(host, change, head, pending)
+    else:
+        result = evaluate_attempt(receipts, host, source, change, head, reason)
+    reported_head = head if result.landed and head else change.head
+    return replace(result, head=reported_head, title=change.title)
+
+
+def reconcile(host: MergeHost, change: Change, head: str, pending: MergeReceipt) -> Result:
+    if not change.merged:
+        return unknown("The earlier merge has an unknown outcome. Read the change again when the git host has settled.")
+    expected = str(pending.head) if pending else head or change.head
+    landed = landed_change(host, change, expected, pending)
+    if isinstance(landed, Result):
+        return landed
+    if pending and head:
+        finish(pending, landed.revision)
+    return succeeded(landed, already=True) if not head or head == expected else waiting("Changed head.", "Change author")
+
+
+def evaluate_attempt(receipts: MergeReceipt, host: MergeHost, source: Publisher, change: Change, head: str, reason: str) -> Result:
+    if head and head != change.head:
+        return waiting("Changed head. Open the current change before merging.", "Change author")
+    checked = ready_change(host, source, change)
+    if isinstance(checked, Result):
+        return checked
+    if not head:
+        return Result("ready", "Ready", "Administrator", status=HTTPStatus.OK)
+    require_outside_train(host.fixture)
+    target = host.target
+    host.require_fixture_scope()
+    if host.target != target or host.change(change.number) != change:
+        return waiting("The change or its base moved. Read the current change before merging.", "Change author")
+    host.rules(change.base)
+    receipt = receipts.create(
+        {
+            "repository": str(host.fixture.repository_id),
+            "change": change.number,
+            "target": change.target,
+            "head": head,
+            "base": change.base,
+            "tree": checked.tree,
+            "reason": reason,
+            "actor_id": receipts.env.uid,
+            "finished": False,
+        }
+    )
+    receipts.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
+    try:
+        host.merge(change)
+    except MergeRefused as error:
+        finish(receipt)
+        return waiting(str(error))
+    observed = landed_change(host, host.change(change.number), head, receipt)
+    if isinstance(observed, Result):
+        return observed
+    finish(receipt, observed.revision)
+    return succeeded(observed, already=False)
+
+
+def run(env: api.Environment, product: str, number: int, head: str = "", reason: str = "") -> Result:
+    if not admin_session(env):
+        return Result("refused", "Only a signed-in administrator can merge a change.", status=HTTPStatus.FORBIDDEN)
+    try:
+        fixture = merge_fixture()
+        fixture_source(env, fixture, product, lock=False)
+        require_outside_train(fixture)
+        with env.registry.cursor() as guard:
+            guard.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", [f"merge/{fixture.repository_id}"])  # pyright: ignore[reportUnknownMemberType]
+            if guard.fetchone() != (True,):
+                return waiting("Another merge is in progress for this repository.", "Launchplane")
+            source = fixture_source(env(cr=guard), fixture, product, lock=True)
+            with env.registry.cursor() as journal, fixture_host(fixture) as host:
+                return attempt(env(cr=journal), host, source, number, head, reason)
+    except MergeRefused as error:
+        return waiting(str(error))
+    except ProductError as error:
+        return waiting(str(error))
+    except GitHostError as error:
+        return unknown(str(error))
+    except OperationalError:
+        return unknown("Could not verify the merge receipt in Launchplane's database.")
+
+
+def show_change(product: str = "", change: int = 0, result: Result | None = None) -> http.Response:
+    return http.request.render("launchplane.merge_change", {"product": product, "change": change, "result": result})  # pyright: ignore[reportUnknownMemberType]
+
+
+class Changes(http.Controller):
+    @http.route("/products/changes", type="http", auth="user", methods=["GET"])
+    def open_change(self, product: str = "", number: str = "", **_other: str) -> http.Response:
+        if not admin_session(current.env):
+            return json_response({"error": "Only a signed-in administrator can open this screen."}, HTTPStatus.FORBIDDEN)
+        if re.fullmatch(r"[a-z][a-z0-9-]{0,62}", product) and re.fullmatch(r"[1-9][0-9]{0,8}", number):
+            return self.detail(product, int(number))
+        return show_change(product)
+
+    @http.route("/products/<product>/changes/<int:change>", type="http", auth="user", methods=["GET"])
+    def detail(self, product: str, change: int) -> http.Response:
+        result = run(current.env, product, change)
+        if result.status == HTTPStatus.FORBIDDEN:
+            return json_response(asdict(result), result.status)
+        return show_change(product, change, result)
+
+    @http.route("/products/<product>/changes/<int:change>/merge", type="http", auth="user", methods=["POST"], csrf=True)
+    def merge(self, product: str, change: int, head: str = "", reason: str = "", screen: str = "", **_other: str) -> http.Response:
+        if not re.fullmatch(r"[0-9a-f]{40}", head) or not 0 < len(reason.strip()) <= 2000 or not 0 < change < 10**9:
+            return json_response(
+                {"error": "Name a change, its exact head and the reason it is internal."}, HTTPStatus.UNPROCESSABLE_ENTITY
+            )
+        result = run(current.env, product, change, head, reason.strip())
+        if screen and result.status != HTTPStatus.FORBIDDEN:
+            return show_change(product, change, result)
+        return json_response(asdict(result), result.status)

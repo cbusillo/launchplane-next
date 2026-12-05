@@ -49,6 +49,7 @@ services:
       - *socket
       - operations:/run/launchplane-operations:ro
       - ./private/reader:/run/launchplane/reader:ro
+      - ./private/merge-fixture:/run/launchplane/merge-fixture:ro
       - &host_backups ./private/host-backups:/run/launchplane/host-backups:ro
     build:
       context: ../..

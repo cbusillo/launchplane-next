@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
 
-from launchplane.git_host import GitHostError, NotABuild, ProductionBuild, main_build, reader, verify_run
+from launchplane.git_host import GitHostError, NotABuild, ProductionBuild, main_build, reader, verified_manifest, verify_run
 from launchplane.product import Product
 from launchplane.steps import Stop
 from launchplane.workflow import Publisher
@@ -45,6 +45,20 @@ def test_a_publishing_run_is_the_image_its_manifest_names_by_digest(builds_from:
     builds = builds_from(answers())
     assert verify_run(builds, PUBLISHER, RUN) == build_of(RUN)
     assert verify_run(builds, PUBLISHER, LATER_RUN) == build_of(LATER_RUN) != build_of(RUN)
+
+
+def test_verified_manifest_reads_test_merge_proof_without_changing_the_published_image(
+    builds_from: Callable[[Runs], GitHub[Any]],
+) -> None:
+    fixtures = answers()
+    proof = {"commit": "a" * 40, "tree": "b" * 40}
+    fixtures[RUN]["manifest"]["test_merge"] = proof
+    with builds_from(fixtures) as client:
+        manifest = verified_manifest(client, PUBLISHER, RUN)
+        assert manifest.test_merge is not None
+        assert manifest.test_merge.model_dump() == proof
+        assert verify_run(client, PUBLISHER, RUN) == build_of(RUN)
+        assert verified_manifest(client, PUBLISHER, LATER_RUN).test_merge is None
 
 
 TIP = str(answers()[RUN]["run"]["head_sha"])

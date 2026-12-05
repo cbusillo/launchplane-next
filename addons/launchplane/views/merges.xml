@@ -1,0 +1,43 @@
+<odoo>
+    <record id="action_merge_change" model="ir.actions.act_url">
+        <field name="name">Merge a change</field>
+        <field name="url">/products/changes</field>
+        <field name="target">self</field>
+    </record>
+    <menuitem id="menu_merge_change" parent="menu_launchplane" action="action_merge_change"
+              groups="base.group_system,-group_client" sequence="5"/>
+    <template id="merge_change" name="Merge a change">
+        <t t-call="portal.portal_layout">
+            <div class="container py-4">
+                <h1 t-if="not change">Merge a change</h1>
+                <h1 t-else="">Change <t t-out="change"/></h1>
+                <form t-if="not change" method="get" action="/products/changes">
+                    <label for="product">Product</label>
+                    <input id="product" name="product" t-att-value="product" required="required"/>
+                    <label for="number">Change</label>
+                    <input id="number" name="number" type="number" min="1" required="required"/>
+                    <button class="btn btn-primary" type="submit">Open change</button>
+                </form>
+                <t t-if="result">
+                    <p t-if="result.title" t-out="result.title"/>
+                    <p><strong t-out="result.reason"/><t t-if="result.next_actor"> · <t t-out="result.next_actor"/></t></p>
+                    <form t-if="result.outcome == 'ready'" method="post"
+                          t-attf-action="/products/#{product}/changes/#{change}/merge">
+                        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                        <input type="hidden" name="head" t-att-value="result.head"/>
+                        <input type="hidden" name="screen" value="1"/>
+                        <label for="reason">Reason this change is internal</label>
+                        <textarea id="reason" name="reason" class="form-control" required="required" maxlength="2000"/>
+                        <button class="btn btn-primary mt-2" type="submit">Merge change</button>
+                    </form>
+                    <details t-if="result.head or result.landed">
+                        <summary>Revisions</summary>
+                        <p t-if="result.head" t-out="result.head"/>
+                        <p t-if="result.landed" t-out="result.landed"/>
+                    </details>
+                    <a t-attf-href="/products/#{product}/changes/#{change}">Refresh change</a>
+                </t>
+            </div>
+        </t>
+    </template>
+</odoo>
