@@ -1,6 +1,6 @@
 from contextlib import closing
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 
 from docker.errors import DockerException
@@ -18,20 +18,21 @@ from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
 from launchplane.record import RELEASE_HELD, Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.secret_boundary import JsonValue
+from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from .backup_work import ProductionStorage
 from .backups import InvitationBackup
 from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import default_host_record, lane_host
-from .moves import SLUG, admit_accepted
+from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group
 from .reports import Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, existing_decision, review_lock
 from .self_move import BedLanes, InvitationRefresh
-from .store import RequestStore, lock_lane
+from .store import RequestStore, lock_lane, lock_requests
 
 REVIEW_LIMIT = 4000
 
@@ -57,6 +58,8 @@ def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
 
 def observe(env: api.Environment, product: Product, build: str, *, inviting: bool = False) -> ReleaseReading:
     name = str(product.name)
+    if RequestStore.description(product).database is None:
+        raise ReviewNotReady("This product has no data set. Website release reviews are not supported yet.", "Release requester")
     if not SLUG.fullmatch(name) or not DIGEST.fullmatch(build.rsplit("@", 1)[-1]):
         raise Refused("The release needs a verified immutable image.")
     testing = lane_host(env, name, "testing")
@@ -79,8 +82,10 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
         with storage.open(host) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
             original = production.lane(name, "production").active
+            host.read_secrets()
+            source.read_secrets()
         if original is None or not original.build or original.other_image:
-            raise Refused("The build serving production could not be confirmed.")
+            raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
         if original.build == build:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
         if inviting:
@@ -179,6 +184,7 @@ class Opening:
     reason: str = ""
     actor: str = ""
     refresh: Asked | None = None
+    retry: bool = False
 
 
 def requested_release(row: MoveRequest, build: str) -> MoveRequest:
@@ -212,21 +218,61 @@ def plan_opening(store: RequestStore, attempt: int, build: str) -> Opening | Non
         intent = requested_release(row, build)
         if not intent:
             return None
-        number = intent.ids[0]
-        product: Product = intent["product_id"]
-        if product["director_standing"]:
-            return Opening(number, reason="Standing acceptance. No Client review.", actor="Release requester")
-        try:
-            reading = observe(env, product, build, inviting=row.work == Work.MOVE)
-            return Opening(number, reading)
-        except InvitationRefresh as error:
-            return Opening(number, refresh=error.asked)
-        except (RefreshWaiting, ReviewNotReady) as error:
-            return Opening(number, reason=str(error), actor=error.actor)
-        except (Refused, Stopped) as error:
-            return Opening(number, reason=str(error), actor="Release requester")
-        except DockerException, ContainerHostError, ProductError, OSError:
-            return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator")
+        return read_opening(intent, build, inviting=row.work == Work.MOVE)
+
+
+def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
+    number = intent.ids[0]
+    product: Product = intent["product_id"]
+    if product["director_standing"]:
+        return Opening(number, reason="Standing acceptance. No Client review.", actor="Release requester")
+    try:
+        return Opening(number, observe(intent.env, product, build, inviting=inviting))
+    except InvitationRefresh as error:
+        return Opening(number, refresh=error.asked)
+    except (RefreshWaiting, ReviewNotReady) as error:
+        return Opening(number, reason=str(error), actor=error.actor, retry=isinstance(error, RefreshWaiting))
+    except (Refused, Stopped, ProductError) as error:
+        return Opening(number, reason=str(error), actor="Release requester")
+    except DockerException, ContainerHostError, OSError:
+        return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
+
+
+def reconcile_opening(store: RequestStore) -> None:
+    now = datetime.now(UTC).replace(tzinfo=None)
+    with store.transaction() as env:
+        rows = records(env, MoveRequest)
+        row = rows.search(
+            [*store.on_host(), ("stands", "=", Stands.DONE), ("release_changes", "!=", False), ("retry_at", "<=", now)],
+            order="retry_at,id",
+            limit=1,
+        )
+        if not row:
+            return
+        number, name = row.ids[0], str(row.product)
+    with store.turn(name, "testing") as held:
+        if not held:
+            return
+        with store.transaction() as env:
+            row = records(env, MoveRequest).browse(number)
+            if not row.retry_at or row.retry_at > now:
+                return
+            latest = row.search(
+                [("product_id", "=", row["product_id"].id), ("stands", "=", Stands.DONE), ("release_changes", "!=", False)],
+                order="ended_at desc,id desc",
+                limit=1,
+            )
+            if latest != row:
+                row.retry_at = False
+                return
+            opening = read_opening(row, str(row.build), inviting=True)
+        with store.transaction() as env:
+            row = records(env, MoveRequest).browse(number)
+            review_lock(row["product_id"])
+            lock_lane(env, name, "testing")
+            lock_requests(row)
+            if row.retry_at and row.retry_at <= now:
+                save_opening(row, opening, store)
 
 
 def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
@@ -299,6 +345,9 @@ def save_opening(row: MoveRequest, opening: Opening, store: RequestStore) -> Non
     if intent.stands != Stands.DONE or intent["product_id"] != row["product_id"]:
         return
     result = store.gate.clean(opening_result(store, opening, intent))
+    intent.retry_at = (
+        datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN) if opening.retry else False
+    )
     for request_row in row | intent:
         request_row["answer"] = (request_row["answer"] or {}) | {"release_review": result}
 
@@ -432,12 +481,48 @@ def refusal_actor(refusal: str) -> str:
     return "Control administrator" if refusal == RELEASE_HELD else "Release requester"
 
 
+def review_wait(review: ReleaseReview) -> dict[str, JsonValue] | None:
+    if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
+        return {"error": refusal, "next_actor": refusal_actor(refusal)}
+    blocker = release_blocker(release_work(review), str(review.build))
+    if blocker:
+        return {
+            "error": str(blocker.wait_reason or f"Waiting for request {blocker.id} to finish."),
+            "next_actor": str(blocker.next_actor or "Lane worker"),
+        }
+    try:
+        check_review_age(review)
+    except ReviewNotReady as error:
+        return {"error": str(error), "next_actor": error.actor}
+    return None
+
+
+def live_invitation(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    number = saved.get("review")
+    if type(number) is not int:
+        return saved
+    review = records(row.env(su=True), ReleaseReview).browse(number).exists()
+    if not review or review["product_id"] != row["product_id"]:
+        return saved
+    if review.decision:
+        request_row = review._request()  # pyright: ignore[reportPrivateUsage]
+        return {
+            "review": number,
+            "decision": str(review.decision),
+            "request": request_row.ids[0] if request_row else None,
+            "waiting": request_row.wait_reason or None,
+            "next_actor": request_row.next_actor or None,
+        }
+    if wait := review_wait(review):
+        return {"review": number, "waiting": wait["error"], "next_actor": wait["next_actor"]}
+    return saved
+
+
 def review_status(env: api.Environment, number: int) -> Reply:
     try:
         review = review_for(env, number)
-        if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
-            return Reply(status=409, body={"error": refusal, "next_actor": refusal_actor(refusal)})
-        check_review_age(review)
+        if wait := review_wait(review):
+            return Reply(status=409, body=wait)
         reading = observe(env, review["product_id"], str(review.build))
         match_review(review, reading)
         return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
@@ -483,12 +568,8 @@ def browser_session() -> None:
 
 
 def shown_status(review: ReleaseReview) -> dict[str, JsonValue]:
-    if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
-        return {"error": refusal, "next_actor": refusal_actor(refusal)}
-    try:
-        check_review_age(review)
-    except ReviewNotReady as error:
-        return {"error": str(error), "next_actor": error.actor}
+    if wait := review_wait(review):
+        return wait
     try:
         reply = call_operation(current.env, "release_status", {"number": review.ids[0]}, seconds=45)
         if isinstance(reply.body, dict):

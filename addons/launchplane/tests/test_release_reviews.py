@@ -1,5 +1,5 @@
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +17,7 @@ from requests import Response
 import launchplane.host_backup as host_backup
 from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
-from launchplane.docker_answers import ContainerHostRefused
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.host_backup import BackupRefusal, BackupStatus
 from launchplane.instance import LaneBuild, Verdict
 from launchplane.judge import Work
@@ -211,6 +211,74 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(current_review["asked_by_id"], self.env.user)
         self.assertFalse(older._is_current())  # pyright: ignore[reportPrivateUsage]
 
+    def test_reconcile_opens_after_host_returns_and_replay_reports_the_decision(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).unlink()
+        asked = Asked(
+            product=str(self.product.name),
+            lane="testing",
+            work=Work.MOVE,
+            build=BUILD,
+            release_changes="New layout",
+            release_asked_by_id=self.env.uid,
+        )
+        admitted = self.store.admit(asked, self.env.uid, "reconcile")
+        row = records(self.env, MoveRequest).browse(admitted.id)
+        self._finish_testing(row, ContainerHostError("Host temporarily gone"))
+        self.assertTrue(row.retry_at)
+        self.assertFalse(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]))
+        row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        with (
+            patch.object(self.store, "turn", return_value=nullcontext(True)),
+            patch.object(release_reviews, "observe", return_value=replace(self.reading, testing=str(row.generation))),
+        ):
+            self.store.next_up()
+        replay = self.store.admit(asked, self.env.uid, "reconcile")
+        result = (replay.answer or {})["release_review"]
+        review = records(self.env, ReleaseReview).browse(result["review"])
+        self.assertTrue(review["notice_id"])
+        row.invalidate_recordset()
+        self.assertFalse(row.retry_at)
+        review._save_decision(self.client.ids[0], "reject", "Keep the old build")  # pyright: ignore[reportPrivateUsage]
+        result = (self.store.admit(asked, self.env.uid, "reconcile").answer or {})["release_review"]
+        self.assertEqual(result["decision"], "reject")
+        self.assertIsNone(result["waiting"])
+
+    def test_newer_completion_replaces_a_refresh_for_an_obsolete_build(self) -> None:
+        older = self._testing_request(BUILD, refresh=True)
+        newer = f"fixture@sha256:{'c' * 64}"
+        row = self._testing_request(newer)
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH)
+        self._finish_testing(row, InvitationRefresh(asked))
+        older.invalidate_recordset()
+        self.assertEqual(older.stands, Stands.REPLACED)
+        self.assertEqual(older["replaced_by_id"], row)
+        pending = records(self.env, MoveRequest).search(
+            [("product_id", "=", self.product.id), ("work", "=", Work.REFRESH), ("stands", "=", Stands.WAITING)]
+        )
+        self.assertEqual(len(pending), 1)
+        self.assertFalse(pending.build)
+
+    def test_waiting_refresh_disables_acceptance_and_names_the_actor(self) -> None:
+        self._testing_request(BUILD, refresh=True)
+        self._sign_in(self.client)
+        with patch.object(requests, "executor_running", return_value=True):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        self.assertIn("Next: Lane worker", page.text)
+        self.assertIn("disabled", page.text)
+        self.assertNotIn("Accept starts the production release", page.text)
+
+    def test_stateless_requested_build_reports_why_no_review_can_open(self) -> None:
+        row = self._testing_request(BUILD)
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            self.fail("The testing request was not taken up.")
+            return
+        self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED)
+        row.invalidate_recordset()
+        result = row["answer"]["release_review"]
+        self.assertIn("no data set", result["waiting"])
+        self.assertEqual(result["next_actor"], "Release requester")
+
     def test_the_notice_goes_to_the_client_at_completion_not_the_previous_client(self) -> None:
         row = self._testing_request(BUILD)
         self.product["client_id"] = self.other["partner_id"]
@@ -375,7 +443,7 @@ class TestReleaseReviews(HttpCase):
             observe.return_value = replace(self.reading, proof=replace(self.proof, build=newer))
             review = release_reviews.prepare_review(self.env, self.product, newer, "New tested build")
             with self.store.release_permission(str(original.generation)) as refusal:
-                self.assertIn("replaced", refusal or "")
+                self.assertIsNone(refusal)
             self.assertEqual(self._post("accept", number=review).status_code, 409)
             self.store.record_release_backup_wait(taken.attempt, BackupRefusal.UNREAD, reopened=True)
             self.store.leave_open(taken.attempt, BackupRefusal.UNREAD.reason, waiting_for="Infrastructure operator")

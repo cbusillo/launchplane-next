@@ -168,7 +168,7 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         target = lane_host(env, asked.product, asked.lane)
         if target is None:
             raise ProductError("This lane has no attached host.")
-        gate = read_admission_gate(env, asked.product, asked.lane, target)
+        gate = read_admission_gate(env, asked.product, asked.lane, target, release=asked.release_changes is not None)
         env.cr.rollback()
         store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
         admitted = store.admit(asked, actor, key)
@@ -183,18 +183,30 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
+def release_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
+    pending = records(review.env, MoveRequest).search(
+        [
+            ("product", "=", review["product_id"]["name"]),
+            ("lane", "in", ["testing", "production"]),
+            ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value]),
+        ]
+    )
+    if lock and pending:
+        lock_requests(pending)
+    return pending.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
+
+
+def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
+    return pending.filtered(
+        lambda row: (
+            not (row.release_backup_reopened and not row.release_switch_sent and row.build != build and row["release_review_id"])
+        )
+    )[:1]
+
+
 def admit_accepted(store: RequestStore, review: ReleaseReview, proof: InvitationBackup, actor: int) -> MoveRequest:
-    env = review.env
-    requests = records(env, MoveRequest)
-    lanes = [("product", "=", proof.product), ("lane", "in", ["testing", "production"])]
-    active = requests.search([*lanes, ("stands", "in", [Stands.WORKING.value, Stands.WAITING.value])])
-    if active:
-        lock_requests(active)
-    pending = active.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
-    if any(
-        not (row.release_backup_reopened and not row.release_switch_sent and row.build != proof.build and row["release_review_id"])
-        for row in pending
-    ):
+    pending = release_work(review, lock=True)
+    if release_blocker(pending, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
     replacement = store.keep_accepted(review, proof, actor)
     pending.write(

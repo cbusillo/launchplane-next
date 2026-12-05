@@ -11,6 +11,7 @@ from odoo.exceptions import AccessError, UserError
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
+from launchplane.secret_boundary import JsonValue
 
 from .client import is_client
 from .executor import executor_running, executor_stop
@@ -372,6 +373,11 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
             "create_date",
         ),
     )
+    answer: dict[str, Any] = data["answer"] or {}
+    if isinstance(invitation := answer.get("release_review"), dict):
+        from .release_reviews import live_invitation
+
+        data["answer"] = answer | {"release_review": live_invitation(row, cast(dict[str, JsonValue], invitation))}
     if not data["asked_by"]:
         data["asked_by"] = "Historical operator"
     data["overdue"] = bool(row.overdue)

@@ -294,8 +294,6 @@ class RequestStore:
                 yield "The recorded Client no longer authorizes this release."
             elif review._was_rejected():  # pyright: ignore[reportPrivateUsage]
                 yield RELEASE_REJECTED
-            elif not review._is_current():  # pyright: ignore[reportPrivateUsage]
-                yield "A newer invitation replaced this release review."
             elif product["releases_held"]:
                 yield RELEASE_HELD
             else:
@@ -638,7 +636,12 @@ class RequestStore:
             ]
             ready = [row for row in heads if not row.retry_at or row.retry_at <= now]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
-            return [as_request(row) for row in ready]
+            result = [as_request(row) for row in ready]
+        if not result:
+            from .release_reviews import reconcile_opening
+
+            reconcile_opening(self)
+        return result
 
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
         # noinspection PyUnnecessaryCast
@@ -917,6 +920,22 @@ class RequestStore:
                 }
             )
             if opening is not None:
+                if request.work == Work.MOVE:
+                    stale = records(request.env, MoveRequest).search(
+                        [
+                            ("product_id", "=", request["product_id"].id),
+                            ("lane", "=", "testing"),
+                            ("work", "=", Work.REFRESH),
+                            ("stands", "=", Stands.WAITING),
+                            ("build", "!=", False),
+                            ("build", "!=", request.build),
+                        ]
+                    )
+                    if stale:
+                        lock_requests(stale)
+                        stale.filtered(lambda other: other.stands == Stands.WAITING).write(
+                            {"stands": Stands.REPLACED.value, "replaced_by_id": request.id, "ended_at": now}
+                        )
                 save_opening(request, opening, self)
             if stands == Stands.FAILED and decided == Verdict.NONE and answer:
                 self.retry_interrupted_release(request, answer)
