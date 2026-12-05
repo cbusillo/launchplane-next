@@ -151,11 +151,14 @@ def test_a_start_on_a_database_with_another_volume_ends_failed_with_its_data_kep
         ready = shlex.join(["docker", "exec", IMPOSTOR, *READY_COMMAND])
         wait_for(lambda: on_scratch(f"({ready}) >/dev/null 2>&1 && echo ready || true").strip() == "ready", seconds=30)
         wait_for(lambda: not_read in json.dumps(judged()), seconds=30)
+        moved, failed = move_lane(PRODUCT, LANE, BUILD_A)
+        assert moved == 503 and f"has {ANOTHER_VOLUME} mounted at /var/lib/postgresql, which it must not have" in failed["error"], (
+            failed
+        )
         verdict = judged()
         assert any(f"has {ANOTHER_VOLUME} mounted" in problem for problem in verdict["problems"])
-        moved, failed = move_lane(PRODUCT, LANE, BUILD_A)
+        assert any(not_read in problem for problem in verdict["problems"])
         retired, answer = retire(PRODUCT, LANE)
-        assert moved == 503 and f"has {ANOTHER_VOLUME} mounted" in failed["error"], failed
         assert f"The clean-up after it is not known to be whole: {not_read}" in failed["error"], failed
         assert (retired, answer["outcome"], [not_read in each for each in answer["logins_not_read"]]) == (200, "unchanged", [True])
         assert (of_lane(read_running()["instances"]), on_scratch(f"docker volume ls --quiet --filter name={volume}").split()) == (

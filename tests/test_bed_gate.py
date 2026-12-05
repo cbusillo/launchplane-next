@@ -133,11 +133,12 @@ def test_a_rename_whose_host_command_is_killed_just_after_it_is_committed_with_n
     proof.host.held_after_the_rename = False
     assert [type(answer) for answer in proof.answers] == [GateError], "the killed command gave its sender no verdict"
     assert (proof.gate.verdict(WEB, proof.generation), proof.evidence()) == (committed("b"), ["armed"])
-    assert (proof.switch("b"), proof.switch("c", attempt=2), proof.renames(), routed_to()) == (
+    assert (proof.switch("b"), proof.switch("c", attempt=2), proof.renames(), routed_to(), proof.evidence()) == (
         committed("b"),
         committed("b"),
         1,
         "b",
+        ["armed"],
     )
 
 
