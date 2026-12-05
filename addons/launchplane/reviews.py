@@ -16,6 +16,8 @@ class ReleaseReview(models.Model):
 
     product_id = fields.Many2one("launchplane.product", required=True, ondelete="restrict", index=True)
     client_id = fields.Many2one("res.partner", required=True, ondelete="restrict")
+    asked_by_id = fields.Many2one("res.users", readonly=True, ondelete="restrict")
+    notice_id = fields.Many2one("mail.message", readonly=True, ondelete="set null")
     testing_id = fields.Many2one("launchplane.request", required=True, ondelete="restrict")
     baseline_id = fields.Many2one("launchplane.request", string="Production request", required=True, ondelete="restrict")
     backup_id = fields.Many2one("launchplane.backup", required=True, ondelete="restrict")

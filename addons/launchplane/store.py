@@ -1,8 +1,9 @@
 import os
 from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from uuid import uuid4
 
 from odoo import api, fields, models
 from odoo.orm.registry import Registry
@@ -293,6 +294,8 @@ class RequestStore:
                 yield "The recorded Client no longer authorizes this release."
             elif review._was_rejected():  # pyright: ignore[reportPrivateUsage]
                 yield RELEASE_REJECTED
+            elif not review._is_current():  # pyright: ignore[reportPrivateUsage]
+                yield "A newer invitation replaced this release review."
             elif product["releases_held"]:
                 yield RELEASE_HELD
             else:
@@ -493,10 +496,38 @@ class RequestStore:
 
         return self.keep(asked, by, digest, build, source, verified_product_id)
 
+    def invitation_refresh(self, env: api.Environment, asked: Asked, registration: int) -> tuple[str, str]:
+        lock_lane(env, asked.product, "testing")
+        lane = records(env, LaneRegistration).search([("product_id", "=", registration), ("name", "=", "testing")], limit=1)
+        if lane.hold_since:
+            return "Staff testing. Clear the hold and request a testing refresh.", "Tester"
+        pending = records(env, MoveRequest).search(
+            [
+                ("product_id", "=", registration),
+                ("lane", "=", "testing"),
+                ("work", "=", Work.REFRESH),
+                ("stands", "in", ["waiting", "working"]),
+            ],
+            limit=1,
+        )
+        if pending:
+            return f"Waiting for testing refresh request {pending.id}.", str(pending.next_actor or "Lane worker")
+        self.gate.refuse(*said(asked))
+        request = self.keep(asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env)
+        return f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.", "Lane worker"
+
     def keep(
-        self, asked: Asked, by: int, digest: str | None, build: str | None, source: Publisher | None, verified_product_id: int | None
+        self,
+        asked: Asked,
+        by: int,
+        digest: str | None,
+        build: str | None,
+        source: Publisher | None,
+        verified_product_id: int | None,
+        *,
+        transaction: api.Environment | None = None,
     ) -> Request:
-        with self.transaction() as env:
+        with nullcontext(transaction) if transaction is not None else self.transaction() as env:
             env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
             product = self.registration(env, asked.product, verified_product_id)
             if previous := self.replay(env, digest, asked, product):
@@ -631,9 +662,13 @@ class RequestStore:
             return Taken(attempt["id"], again)
 
     @contextmanager
-    def open_attempt(self, attempt: int) -> Generator[AttemptRecord]:
+    def open_attempt(self, attempt: int, *, release_lock: bool = False) -> Generator[AttemptRecord]:
         with self.transaction() as env:
             row = records(env, AttemptRecord).browse(attempt)
+            if release_lock:
+                request: MoveRequest = row["request_id"]
+                review_lock(request["product_id"])
+                lock_lane(env, str(request.product), str(request.lane))
             lock_requests(row["request_id"])
             row.invalidate_recordset()
             if row.ended or row["request_id"].stands in ENDED:
@@ -858,7 +893,11 @@ class RequestStore:
     def end(
         self, attempt: int, stands: Stands, answer: dict[str, Any] | None, error: str | None, *, decided: Verdict | None = None
     ) -> bool:
-        with self.open_attempt(attempt) as row:
+        from .release_reviews import plan_opening, save_opening
+
+        build = (answer or {}).get("build")
+        opening = plan_opening(self, attempt, build) if stands == Stands.DONE and isinstance(build, str) else None
+        with self.open_attempt(attempt, release_lock=opening is not None) as row:
             request: MoveRequest = row["request_id"]
             if (
                 Work(request.work).switches_route
@@ -877,6 +916,8 @@ class RequestStore:
                     "release_verdict": decided.value if Work(request.work).switches_route and decided else None,
                 }
             )
+            if opening is not None:
+                save_opening(request, opening, self)
             if stands == Stands.FAILED and decided == Verdict.NONE and answer:
                 self.retry_interrupted_release(request, answer)
             return True

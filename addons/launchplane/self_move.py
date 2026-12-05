@@ -15,7 +15,6 @@ from uuid import uuid4
 
 import requests
 from odoo.modules import db
-from odoo.orm.utils import SUPERUSER_ID
 from odoo.tools import config
 
 from launchplane.act import (
@@ -236,6 +235,12 @@ def move_control(target: LaneBuild, generation: str, attempt: int, witness: Witn
     )
 
 
+class InvitationRefresh(RefreshWaiting):
+    def __init__(self, asked: Asked) -> None:
+        super().__init__("Testing needs a verified backup restore before its invitation.", "Lane worker")
+        self.asked = asked
+
+
 class BedLanes(Lanes):
     stopping: Event | None = None
 
@@ -245,22 +250,29 @@ class BedLanes(Lanes):
         self.scratch = host
         self.backups = BackupTransfers()
 
-    def invitation_backup(self, product: str, build: str, at: datetime) -> InvitationBackup:
+    def invitation_backup(
+        self,
+        product: str,
+        build: str,
+        at: datetime,
+        *,
+        defer: bool = False,
+        testing: LaneReading | None = None,
+    ) -> InvitationBackup:
         registration = self.store.product_registration(product)
-        testing = self.testing_for_invitation(product, build)
+        if testing is None:
+            testing = self.testing_for_invitation(product, build)
         proof, replicas = self.tested_proof(testing, registration, build, at)
         if proof is not None:
             return proof
         newest = self.store.eligible_replica(registration, replicas)
         needs_backup = newest is None or newest.needs_refresh_at(at)
-        request = self.store.admit(
-            Asked(product=product, lane="testing", work=Work.REFRESH, build=build if needs_backup else None),
-            SUPERUSER_ID,
-            uuid4().hex,
-        )
-        raise RefreshWaiting(
-            f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.", "Lane worker"
-        )
+        asked = Asked(product=product, lane="testing", work=Work.REFRESH, build=build if needs_backup else None)
+        if defer:
+            raise InvitationRefresh(asked)
+        with self.store.transaction() as env:
+            reason, actor = self.store.invitation_refresh(env, asked, registration)
+        raise RefreshWaiting(reason, actor)
 
     def testing_for_invitation(self, product: str, build: str) -> LaneReading:
         testing = self.read(Scope(lane=(product, "testing"), web_addresses=True)).lane(product, "testing")

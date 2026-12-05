@@ -24,7 +24,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.secret_boundary import JsonValue
 
 type Operation = Literal[
-    "inventory", "backup_health", "history", "admission_masks", "cancel", "give_up", "sizing", "release_decision"
+    "inventory", "backup_health", "history", "admission_masks", "cancel", "give_up", "sizing", "release_decision", "release_status"
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
 DATABASE_ATTEMPTS = 3
@@ -77,7 +77,7 @@ def is_reader() -> bool:
 def call_operation(env: api.Environment, operation: Operation, arguments: dict[str, JsonValue], *, seconds: float) -> Reply:
     settings = cast(Mapping[str, JsonValue], cast(object, env.context))  # pyright: ignore[reportUnknownMemberType]
     context = {key: settings[key] for key in ("lang", "tz", "allowed_company_ids") if key in settings}
-    credentialed = ("admission_masks", "cancel", "give_up", "sizing", "release_decision")
+    credentialed = ("admission_masks", "cancel", "give_up", "sizing", "release_decision", "release_status")
     bearer, session_id = authentication() if operation in credentialed else ("", "")
     call = Call(operation=operation, user=env.uid, context=context, arguments=arguments, bearer=bearer, session_id=session_id)
     try:
@@ -145,6 +145,12 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
     number = call.arguments["number"]
     if type(number) is not int:
         raise ValueError("The operation needs a request number.")
+    if call.operation == "release_status":
+        from .release_reviews import review_status
+
+        if call.bearer:
+            return Reply(status=403, body={"error": "A signed-in Client session is required."})
+        return review_status(env, number)
     operation = cancel_request if call.operation == "cancel" else give_up_operation
     response = operation(env, number)
     return Reply(

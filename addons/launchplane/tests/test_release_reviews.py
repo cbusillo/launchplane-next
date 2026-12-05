@@ -15,12 +15,14 @@ from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVari
 from requests import Response
 
 import launchplane.host_backup as host_backup
-from launchplane.act import HostBackupWaiting, Stopped
+from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostRefused
 from launchplane.host_backup import BackupRefusal, BackupStatus
-from launchplane.instance import LaneBuild
-from launchplane.record import Gate, Interrupted, Stands
+from launchplane.instance import LaneBuild, Verdict
+from launchplane.judge import Work
+from launchplane.product import ProductError
+from launchplane.record import Asked, Gate, Interrupted, Stands
 from launchplane.storage import Storage
 
 from .. import release_reviews, requests
@@ -28,13 +30,14 @@ from ..backup_work import matching_source_base
 from ..backups import InvitationBackup, receipt
 from ..boundary import process_secrets
 from ..controllers import current
-from ..moves import cancellation_permission
-from ..operations import Call, Reply, perform_for_actor
+from ..moves import cancellation_permission, release_asker
+from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading
 from ..reports import Product
 from ..requests import MoveRequest, records
-from ..self_move import BedLanes
-from ..store import RequestStore
+from ..reviews import ReleaseReview
+from ..self_move import BedLanes, InvitationRefresh
+from ..store import RequestStore, set_testing_hold
 
 BUILD = f"fixture@sha256:{'a' * 64}"
 BASELINE = f"fixture@sha256:{'b' * 64}"
@@ -105,9 +108,188 @@ class TestReleaseReviews(HttpCase):
         )
 
     @staticmethod
-    def _socket(env: api.Environment, _operation: str, values: dict[str, Any], *, seconds: float) -> Reply:
-        call = Call(operation="release_decision", user=env.uid, context={}, arguments=values, session_id=current.session.sid)
+    def _socket(env: api.Environment, operation: Operation, values: dict[str, Any], *, seconds: float) -> Reply:
+        call = Call(operation=operation, user=env.uid, context={}, arguments=values, session_id=current.session.sid)
         return perform_for_actor(env, call)
+
+    def _testing_request(self, build: str, *, requested: bool = True, refresh: bool = False) -> MoveRequest:
+        values = {
+            "product": self.product.name,
+            "product_id": self.product.id,
+            "lane": "testing",
+            "build": build,
+            "work": Work.REFRESH if refresh else Work.MOVE,
+            "release_changes": "New invoice layout" if requested and not refresh else False,
+            "release_asked_by_id": self.env.uid if requested and not refresh else False,
+        }
+        return records(self.env, MoveRequest).create(values)
+
+    def _finish_testing(self, row: MoveRequest, reading: ReleaseReading | Exception, *, done: bool = True) -> None:
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            self.fail("The testing request was not taken up.")
+            return
+        with patch.object(release_reviews, "observe") as observe:
+            if isinstance(reading, Exception):
+                observe.side_effect = reading
+            else:
+                observe.return_value = replace(reading, testing=str(row.generation))
+            self.assertTrue(
+                self.store.end(
+                    taken.attempt,
+                    Stands.DONE if done else Stands.FAILED,
+                    {"build": row.build},
+                    None if done else "The test failed.",
+                    decided=Verdict.COMMITTED if done else Verdict.NONE,
+                )
+            )
+        row.invalidate_recordset()
+
+    def test_only_a_requested_passing_testing_move_opens_one_inbox_notice_without_email(self) -> None:
+        reviews = records(self.env, ReleaseReview)
+        reviews.browse(self.number).unlink()
+        self.client.write({"notification_type": "email"})
+        self.other.write({"notification_type": "email"})
+        mail = self.env["mail.mail"]
+        notifications = self.env["mail.notification"]
+        previous_mail = mail.search([])
+        for requested, done in ((False, True), (True, False)):
+            self._finish_testing(self._testing_request(BUILD, requested=requested), self.reading, done=done)
+            self.assertFalse(reviews.search([("product_id", "=", self.product.id)]))
+        row = self._testing_request(BUILD)
+        row.message_subscribe(partner_ids=self.other["partner_id"].ids)  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+        with patch.object(type(mail), "create", side_effect=AssertionError("Release invitation attempted to create email")):
+            self._finish_testing(row, self.reading)
+        review = reviews.search([("product_id", "=", self.product.id)])
+        self.assertEqual(len(review), 1)
+        self.assertEqual(review["asked_by_id"], self.env.user)
+        self.assertEqual(row["answer"]["release_review"]["review"], review.id)
+        notice = notifications.search(
+            [
+                ("mail_message_id.model", "=", "launchplane.request"),
+                ("mail_message_id.res_id", "=", row.id),
+                ("notification_type", "=", "inbox"),
+            ]
+        )
+        self.assertEqual(notice["res_partner_id"], self.client["partner_id"])
+        self.assertEqual(len(notice), 1)
+        self.assertEqual(review["notice_id"], notice["mail_message_id"])
+        self.assertTrue(notice.with_user(self.client).has_access("read"))
+        self.assertFalse(notice.with_user(self.other).has_access("read"))
+        self.assertEqual(mail.search([]), previous_mail)
+        again = self._testing_request(BUILD)
+        self._finish_testing(again, self.reading)
+        self.assertEqual(again["answer"]["release_review"]["review"], review.id)
+        self.assertEqual(reviews.search([("product_id", "=", self.product.id)]), review)
+        self.assertFalse(
+            notifications.search([("mail_message_id.model", "=", "launchplane.request"), ("mail_message_id.res_id", "=", again.id)])
+        )
+        self.assertEqual(mail.search([]), previous_mail)
+
+    def test_refresh_completion_opens_the_waiting_review_and_newer_ready_build_replaces_it(self) -> None:
+        reviews = records(self.env, ReleaseReview)
+        older = reviews.browse(self.number)
+        newer = f"fixture@sha256:{'c' * 64}"
+        row = self._testing_request(newer)
+        refresh_asked = Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, build=newer)
+        self._finish_testing(row, InvitationRefresh(refresh_asked))
+        self.assertEqual(row["answer"]["release_review"]["next_actor"], "Lane worker")
+        self.assertEqual(reviews.search([("product_id", "=", self.product.id)]), older)
+        self.backup.write({"testing_build": newer})
+        reading = replace(self.reading, proof=replace(self.proof, build=newer))
+        refresh = records(self.env, MoveRequest).search(
+            [("product_id", "=", self.product.id), ("work", "=", Work.REFRESH), ("stands", "=", Stands.WAITING)]
+        )
+        self.assertEqual(len(refresh), 1)
+        self._finish_testing(refresh, reading)
+        current_review = reviews.search([("product_id", "=", self.product.id)], limit=1)
+        self.assertNotEqual(current_review, older)
+        self.assertEqual(current_review.build, newer)
+        self.assertEqual(current_review["testing_id"], refresh)
+        row.invalidate_recordset()
+        self.assertEqual(row["answer"]["release_review"]["review"], current_review.id)
+        self.assertEqual(current_review["asked_by_id"], self.env.user)
+        self.assertFalse(older._is_current())  # pyright: ignore[reportPrivateUsage]
+
+    def test_the_notice_goes_to_the_client_at_completion_not_the_previous_client(self) -> None:
+        row = self._testing_request(BUILD)
+        self.product["client_id"] = self.other["partner_id"]
+        self._finish_testing(row, self.reading)
+        review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
+        self.assertEqual(review["client_id"], self.other["partner_id"])
+        notice = self.env["mail.notification"].search([("mail_message_id", "=", review["notice_id"].id)])
+        self.assertEqual(notice["res_partner_id"], self.other["partner_id"])
+        self.assertFalse(notice.with_user(self.client).has_access("read"))
+
+    def test_a_cancel_that_wins_before_completion_does_not_queue_the_invitation_refresh(self) -> None:
+        row = self._testing_request(BUILD)
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            self.fail("The testing request was not taken up.")
+            return
+
+        def cancelled(*_args: object, **_kwargs: object) -> ReleaseReading:
+            row.write({"cancel_asked_at": datetime.now(UTC).replace(tzinfo=None)})
+            raise InvitationRefresh(Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH, build=BUILD))
+
+        with patch.object(release_reviews, "observe", side_effect=cancelled):
+            self.assertFalse(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.NONE))
+        self.assertFalse(records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("work", "=", Work.REFRESH)]))
+
+    def test_standing_acceptance_skips_observation_and_invitation(self) -> None:
+        self.client.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
+        self.product.write({"director_standing": True})
+        row = self._testing_request(BUILD)
+        self._finish_testing(row, AssertionError("Standing acceptance must not check for an invitation."))
+        self.assertIn("Standing acceptance", row["answer"]["release_review"]["waiting"])
+        self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]).ids, [self.number])
+
+    def test_agent_relay_has_to_name_a_human_asker(self) -> None:
+        agent = cast(models.BaseModel, new_test_user(self.env, login="release-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        request = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="New layout")
+        actor = self.env(user=agent.ids[0], su=False)
+        with cast(TestCase, self).assertRaises(ProductError):
+            release_asker(actor, request)
+        relayed = release_asker(actor, request.model_copy(update={"release_asked_by_id": self.client.ids[0]}))
+        self.assertEqual(relayed.release_asked_by_id, self.client.id)
+        with cast(TestCase, self).assertRaises(ProductError):
+            release_asker(actor, request.model_copy(update={"lane": "preview-1"}))
+
+    def test_invitation_respects_the_hold_and_uses_a_fresh_replica_without_capture(self) -> None:
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        set_testing_hold(self.env, self.product, True)
+        with (
+            patch.object(lanes, "testing_for_invitation", return_value=Mock()),
+            patch.object(lanes, "tested_proof", return_value=(None, [self.proof.snapshot])),
+            patch.object(self.store, "eligible_replica", return_value=self.proof.snapshot),
+            patch.object(self.store, "keep") as admit,
+        ):
+            with cast(TestCase, self).assertRaises(RefreshWaiting) as wait:
+                lanes.invitation_backup(str(self.product.name), BUILD, datetime.now(UTC))
+            self.assertEqual(wait.exception.actor, "Tester")
+            admit.assert_not_called()
+            set_testing_hold(self.env, self.product, False)
+            admit.return_value.id = 1
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.invitation_backup(str(self.product.name), BUILD, datetime.now(UTC))
+            self.assertIsNone(admit.call_args.args[0].build)
+
+    def test_stale_review_screen_names_the_person_who_acts_next(self) -> None:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=replace(self.reading, baseline=BUILD)),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            self.assertIn("Production changed", page.text)
+            self.assertIn("Next: Release requester", page.text)
+            reply = self._post("accept")
+            self.assertEqual(reply.json()["next_actor"], "Release requester")
+        self.backup.write({"captured_at": datetime.now(UTC).replace(tzinfo=None) - FRESHNESS - timedelta(seconds=1)})
+        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        self.assertIn("tested backup is too old", page.text)
+        self.assertIn("Next: Testing operator", page.text)
 
     def test_client_acceptance_binds_one_request_even_after_a_lost_reply(self) -> None:
         self._sign_in(self.client)
@@ -192,6 +374,8 @@ class TestReleaseReviews(HttpCase):
             self.backup.write({"testing_build": newer})
             observe.return_value = replace(self.reading, proof=replace(self.proof, build=newer))
             review = release_reviews.prepare_review(self.env, self.product, newer, "New tested build")
+            with self.store.release_permission(str(original.generation)) as refusal:
+                self.assertIn("replaced", refusal or "")
             self.assertEqual(self._post("accept", number=review).status_code, 409)
             self.store.record_release_backup_wait(taken.attempt, BackupRefusal.UNREAD, reopened=True)
             self.store.leave_open(taken.attempt, BackupRefusal.UNREAD.reason, waiting_for="Infrastructure operator")
