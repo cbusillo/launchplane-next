@@ -76,7 +76,8 @@ LOOKING = (
             build=BUILD_A.build,
             settings_revision="first",
             files=False,
-        )
+        ),
+        "d2",
     ),
 )
 CHANGING = (

@@ -5,7 +5,7 @@ import pytest
 from docker.errors import APIError
 
 from launchplane import steps, updating
-from launchplane.act import Cancelled, Lanes, ReleaseWriteCheck, Stopped, Waiting
+from launchplane.act import Cancelled, HostBackupWaiting, Lanes, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
@@ -15,6 +15,7 @@ from launchplane.judge import Condition
 from launchplane.plan import Move, lane_data_set
 from launchplane.product import Database, Product
 from launchplane.proxy import CheckFailed
+from launchplane.record import RETRY_RELEASE
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import Witness
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
@@ -47,7 +48,7 @@ def serving() -> tuple[Lanes, PretendProxy, str]:
 
 
 @pytest.mark.parametrize("same_build", [True, False])
-@pytest.mark.parametrize("interruption", ["send stalls", "held before switch", None])
+@pytest.mark.parametrize("interruption", ["snapshot missing", "status after clone", "status at switch", "held before switch", None])
 def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     same_build: bool,
     interruption: str | None,
@@ -80,8 +81,12 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
         assert made[-1].backup == action.facts
         assert proxy.loaded_to(initial.web_address) == BACK_SOON
         verified.append(action)
-        if interruption == "send stalls":
-            raise Stopped("The release backup send is pending.")
+        refusals = {
+            "snapshot missing": Stopped("The release snapshot is missing."),
+            "status after clone": HostBackupWaiting("The host status expired.", "Infrastructure operator"),
+        }
+        if refusal := refusals.get(interruption or ""):
+            raise refusal
 
     monkeypatch.setattr(proxy.host, "clone_data_set", capture)
 
@@ -97,20 +102,45 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
         )
         return nullcontext(reason)
 
-    result = lanes.move_with_backup(requested, GENERATION, 1, first(), backup=(11, verify), writes=writes, forward=forward)
+    def check_host_backup() -> None:
+        if interruption == "status at switch" and any(check.switching for check in verified):
+            raise HostBackupWaiting("The host status expired.", "Infrastructure operator")
+
+    def move() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            requested,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, verify),
+            writes=writes,
+            forward=forward,
+            check_host_backup=check_host_backup,
+        )
+
+    if interruption in ("status after clone", "status at switch"):
+        with pytest.raises(HostBackupWaiting, match="host status expired") as waiting:
+            move()
+        assert waiting.value.actor == RETRY_RELEASE
+        assert proxy.loaded_to(initial.web_address) == old
+        assert proxy.gate.verdict(initial.web_address, GENERATION).verdict is Verdict.NONE
+        return
+    result = move()
     assert verified, result
     assert verified[0].facts.build == target.build
     assert verified[0].facts.data_set == initial.data_set
     assert verified[0].facts.release_build == requested.build
     assert verified[0].facts.release_settings == chosen.settings_revision
-    if interruption:
-        assert result.outcome == Outcome.NOT_UPDATED and result.container_receiving_visitors == old
-        assert proxy.loaded_to(initial.web_address) == old
-        if interruption == "held before switch":
-            assert verified[-1].switching and "paused" in (result.error or "")
-    else:
-        assert [check.switching for check in verified] == [False, True]
-        assert result.outcome == Outcome.SWITCHED and result.data_set != initial.data_set
+    expected = {
+        None: (Outcome.SWITCHED, ""),
+        "held before switch": (Outcome.NOT_UPDATED, "paused"),
+        "snapshot missing": (Outcome.NOT_UPDATED, "snapshot is missing"),
+    }
+    outcome, reason = expected[interruption]
+    assert result.outcome == outcome
+    assert reason in (result.error or "")
+    assert (result.data_set == initial.data_set) == bool(reason)
+    assert (proxy.loaded_to(initial.web_address) == old) == bool(reason)
 
 
 def test_a_production_candidate_with_a_failed_websocket_check_never_gets_the_route(monkeypatch: pytest.MonkeyPatch) -> None:

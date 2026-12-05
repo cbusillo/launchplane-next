@@ -160,6 +160,7 @@ class CloneDataSet:
 @dataclass(frozen=True)
 class VerifyReleaseBackup:
     facts: BackupFacts
+    copy: str
     switching: bool = False
 
 
@@ -193,6 +194,11 @@ class RestoreDataSet:
 @dataclass(frozen=True)
 class GiveUp:
     why: str
+
+
+@dataclass(frozen=True)
+class BackupDeferred(GiveUp):
+    pass
 
 
 @dataclass(frozen=True)

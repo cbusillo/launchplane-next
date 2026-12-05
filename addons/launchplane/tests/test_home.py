@@ -60,6 +60,7 @@ class TestHome(TransactionCase):
         product.backup_binding = "control"
         now = datetime.now(UTC)
         status = BackupStatus(
+            subject="tank/product-production",
             checked_at=now,
             valid_until=now + timedelta(minutes=1),
             newest_at=now - timedelta(minutes=3, seconds=10),

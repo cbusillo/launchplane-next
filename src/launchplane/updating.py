@@ -145,7 +145,7 @@ def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
         facts = backup_facts(move, copy.copy_of)
         if facts is None:
             return GiveUp("Could not confirm which original data the release must back up.")
-        verify = steps.VerifyReleaseBackup(facts, switching=isinstance(step, steps.Switch))
+        verify = steps.VerifyReleaseBackup(facts, copy.data_set, switching=isinstance(step, steps.Switch))
         if verify not in move.done:
             return verify
     # Stops, waits and HTTP checks do not attach or route data. Read storage as each consumer is about to use it.

@@ -11,6 +11,7 @@ BINDING = re.compile(r"[a-z][a-z0-9-]{0,62}")
 class BackupStatus(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    subject: str = Field(min_length=1)
     checked_at: AwareDatetime
     valid_until: AwareDatetime
     newest_at: AwareDatetime | None

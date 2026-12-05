@@ -15,7 +15,7 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
-from launchplane.record import CarriesASecret, Gate, RecordError, Refused, Stands
+from launchplane.record import RETRY_RELEASE, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.secret_boundary import JsonValue
 
 from .backup_work import ProductionStorage
@@ -183,7 +183,7 @@ def review_for(env: api.Environment, number: int) -> ReleaseReview:
 def decide(env: api.Environment, number: int, decision: str, reason: str) -> Reply:
     review = review_for(env, number)
     actor = env.uid
-    if existing_decision(review, actor, decision, reason):
+    if existing_decision(review, actor, decision, reason) and review._request().waiting_for != RETRY_RELEASE:  # pyright: ignore[reportPrivateUsage]
         return reply_for(review)
     accepting = decision == "accept"
     if refusal := review._refusal(accepting=accepting):  # pyright: ignore[reportPrivateUsage]
@@ -221,7 +221,9 @@ def save_decision(
         initial = review_for(env(user=actor, su=False), number)
         review_lock(initial["product_id"])
         review = review_for(env(user=actor, su=False), number)
-        if existing_decision(review, actor, decision, reason):
+        decided = existing_decision(review, actor, decision, reason)
+        pending = review._request() if decided else records(env, MoveRequest)  # pyright: ignore[reportPrivateUsage]
+        if decided and pending.waiting_for != RETRY_RELEASE:
             return reply_for(review)
         if refusal := review._refusal(accepting=decision == "accept"):  # pyright: ignore[reportPrivateUsage]
             raise Refused(refusal)
@@ -230,6 +232,8 @@ def save_decision(
             lock_lane(env, reading.proof.product, "testing")
             lock_lane(env, reading.proof.product, "production")
             proof = match_review(review, reading)
+            if decided:
+                return reply_for(review, admitted=store.retry_deferred_release(pending))
             admit_accepted(store, review, proof, actor)
         review._save_decision(actor, decision, reason)  # pyright: ignore[reportPrivateUsage]
         return reply_for(review, admitted=reading is not None)
@@ -288,8 +292,19 @@ def render_review(*, number: int | None = None, error: str = "", status: int = 2
     shown = [row for row in reviews if (number is not None and row.decision) or row._is_current()]  # pyright: ignore[reportPrivateUsage]
     refusals = {row.id: row._refusal(accepting=True) for row in shown if not row.decision}  # pyright: ignore[reportPrivateUsage]
     reject_refusals = {row.id: row._refusal(accepting=False) for row in shown if not row.decision}  # pyright: ignore[reportPrivateUsage]
-    requests = {row.id: row._request().id for row in shown if row.decision}  # pyright: ignore[reportPrivateUsage]
-    context = {"reviews": shown, "error": error, "requests": requests, "refusals": refusals, "reject_refusals": reject_refusals}
+    linked = {row.id: row._request() for row in shown if row.decision}  # pyright: ignore[reportPrivateUsage]
+    context = {
+        "reviews": shown,
+        "error": error,
+        "requests": {number: row.id for number, row in linked.items()},
+        "refusals": refusals,
+        "reject_refusals": reject_refusals,
+        "retries": {
+            number
+            for number, row in linked.items()
+            if row.waiting_for == RETRY_RELEASE and row.stands == Stands.WORKING and not row.release_retry
+        },
+    }
     response = request.render("launchplane.release_review_page", context, status=status)  # pyright: ignore[reportUnknownMemberType]
     response.headers["Cache-Control"] = "no-store"
     return response

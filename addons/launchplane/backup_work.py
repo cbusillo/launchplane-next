@@ -1,14 +1,13 @@
 import logging
 import os
 from collections.abc import Callable, Generator, Set
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from threading import Lock, Thread
-from time import monotonic
 from urllib.parse import urlsplit, urlunsplit
 
 from docker.errors import DockerException
@@ -20,7 +19,7 @@ from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import Conflicting, Unread, web_address_of
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
-from launchplane.record import Held, Interrupted, Request
+from launchplane.record import Held, Interrupted, RecordError, Request
 from launchplane.replication import BackupHost, ReplicaBase, abandoned_full_receives, replicate
 from launchplane.steps import MaintenanceOutcome, VerifyReleaseBackup
 from launchplane.storage import Storage
@@ -28,7 +27,6 @@ from launchplane.telling import Witness
 
 from .store import RequestStore
 
-RELEASE_SEND_SECONDS = 5.0
 _logger = logging.getLogger(__name__)
 
 
@@ -177,7 +175,6 @@ def send_backup(
     captured: Snapshot,
     possible_base: Snapshot | None,
     *,
-    prune: bool = True,
     restored: Set[str] = frozenset(),
 ) -> Snapshot:
     with source.open(target) as host:
@@ -192,8 +189,7 @@ def send_backup(
             base = None
             name = f"replica-{captured.facts.registration}-{captured.facts.generation}"
         received = replicate(sender, receiver, captured, name, base=base)
-        if prune:
-            prune_backups(from_storage, to_storage, captured.facts, restored)
+        prune_backups(from_storage, to_storage, captured.facts, restored)
         return received.snapshot
 
 
@@ -208,18 +204,49 @@ def matching_source_base(storage: Storage, captured: Snapshot, replica: Snapshot
 
 def prune_backups(source: Storage, target: Storage, facts: BackupFacts, restored: Set[str]) -> None:
     now = datetime.now(UTC)
-    for storage in (source, target):
-        storage.prune_backups(facts.product, facts.registration, now, restored)
+    source.prune_backups(facts.product, facts.registration, now, restored, refresh_only=True)
+    target.prune_backups(facts.product, facts.registration, now, restored)
     abandoned_full_receives(source, target, facts.product, facts.registration)
 
 
-def prune_release(source: ProductionStorage, target: ContainerHost, store: RequestStore, facts: BackupFacts) -> None:
+def verify_release(storage: Storage, action: VerifyReleaseBackup, expected_guid: str | None) -> str:
+    facts = action.facts
+    name = f"{storage.name(facts.data_set)}@{facts.generation}"
+    captured = storage.read_backup(name)
+    inventory = storage.inventory()
+    origin = inventory.get(name)
+    clone = inventory.get(storage.name(action.copy))
+    owner = f"{facts.product}/{facts.lane}"
+    if (
+        captured.facts != facts
+        or captured.received
+        or (expected_guid is not None and captured.guid != expected_guid)
+        or not captured.guid.isdecimal()
+        or int(captured.guid) == 0
+        or origin is None
+        or origin.owner != owner
+        or origin.birth != facts.generation
+        or clone is None
+        or clone.origin != name
+        or clone.birth != facts.generation
+        or not storage.mounted(inventory, owner, facts.data_set)
+        or not storage.mounted(inventory, owner, action.copy)
+    ):
+        raise Stopped("The stopped-data snapshot does not match the accepted release.")
+    return captured.guid
+
+
+def prune_release(storage: Storage, store: RequestStore, product: str, registration: int, generation: str, *, healthy: bool) -> None:
     try:
-        with source.open(target) as host:
-            if facts.registration is not None:
-                prune_backups(host.lane_storage(), target.lane_storage(), facts, store.restorable_guids(facts.registration))
-    except ContainerHostError:
-        _logger.warning("Could not prune expired backups for %s. Check the backup hosts' storage.", facts.product)
+        owned = [
+            snapshot
+            for snapshot in storage.backups(product)
+            if snapshot.facts.registration == registration and snapshot.facts.release_build and not snapshot.received
+        ]
+        eligible = None if healthy else store.ended_release_attempts(registration)
+        storage.prune_snapshots(owned, datetime.now(UTC), keep_generation=generation, eligible=eligible)
+    except ContainerHostError, RecordError:
+        _logger.warning("Could not prune expired release snapshots for %s.", product)
 
 
 def start_send(send: Callable[[], Snapshot]) -> Future[Snapshot]:
@@ -240,65 +267,8 @@ def start_send(send: Callable[[], Snapshot]) -> Future[Snapshot]:
 
 class BackupTransfers:
     def __init__(self) -> None:
-        self._pruning = ThreadPoolExecutor(max_workers=1, thread_name_prefix="backup-prune")
         self._jobs: dict[int, Future[Snapshot]] = {}
-        self._release_jobs: dict[str, Future[Snapshot]] = {}
         self._lock = Lock()
-
-    def verify_release(
-        self,
-        connection: ProductionStorage,
-        source: ContainerHost,
-        target: ContainerHost,
-        store: RequestStore,
-        action: VerifyReleaseBackup,
-    ) -> None:
-        facts = action.facts
-        registration = facts.registration
-        if registration is None:
-            raise Stopped("The release backup has no product registration.")
-        storage = source.lane_storage()
-        captured = storage.read_backup(f"{storage.name(facts.data_set)}@{facts.generation}")
-        if captured.facts != facts:
-            raise Stopped("The stopped-data snapshot does not match the accepted release.")
-        copies = target.lane_storage().replicas(facts.product, registration)
-        if any(captured.matches(copy) and store.can_use_replica(registration, copy) for copy in copies):
-            return
-        if action.switching:
-            raise Stopped("The verified release backup is no longer available on the replica host.")
-        base = store.incremental_replica(registration, copies)
-        with self._lock:
-            job = self._release_jobs.get(captured.guid)
-            if job is None or job.done():
-                self._release_jobs = {guid: active for guid, active in self._release_jobs.items() if not active.done()}
-                job = start_send(partial(self.publish_release, connection, target, store, captured, base, registration))
-                job.add_done_callback(partial(self.schedule_release_pruning, connection, target, store))
-                self._release_jobs[captured.guid] = job
-        try:
-            job.result(timeout=RELEASE_SEND_SECONDS)
-        except TimeoutError as error:
-            raise Stopped("The release backup is still being sent. The original will reopen while the send completes.") from error
-
-    def schedule_release_pruning(
-        self, connection: ProductionStorage, target: ContainerHost, store: RequestStore, job: Future[Snapshot]
-    ) -> None:
-        if not job.cancelled() and job.exception() is None:
-            self._pruning.submit(prune_release, connection, target, store, job.result().facts)
-
-    @staticmethod
-    def publish_release(
-        connection: ProductionStorage,
-        target: ContainerHost,
-        store: RequestStore,
-        captured: Snapshot,
-        base: Snapshot | None,
-        registration: int,
-    ) -> Snapshot:
-        started = monotonic()
-        result = send_backup(connection, target, captured, base, prune=False)
-        store.record_replica(registration, result)
-        _logger.info("Release backup %s published in %.2f seconds.", captured.facts.generation, monotonic() - started)
-        return result
 
     @staticmethod
     def recover_source(target: ContainerHost, store: RequestStore, request: Request, witness: Witness) -> None:

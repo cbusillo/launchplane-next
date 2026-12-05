@@ -57,6 +57,7 @@ class Gate:
         return cleaned_value(value, self.secrets.secrets_seen())
 
 
+RETRY_RELEASE = "Client can retry this release"
 RELEASE_HELD = "Releases are paused. Waiting for the administrator."
 
 

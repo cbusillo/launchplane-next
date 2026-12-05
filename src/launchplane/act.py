@@ -43,7 +43,7 @@ from launchplane.judge import (
 )
 from launchplane.product import Product, ProductError
 from launchplane.proxy import POLL_SECONDS, CheckFailed, ProxyError
-from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
+from launchplane.record import RELEASE_HELD, RETRY_RELEASE, Kept, RecordError, Request, Stands
 from launchplane.sizing import Limit
 from launchplane.steps import (
     Action,
@@ -199,6 +199,10 @@ class RefreshWaiting(Waiting):
     def __init__(self, why: str, actor: str) -> None:
         super().__init__(why)
         self.actor = actor
+
+
+class HostBackupWaiting(RefreshWaiting):
+    pass
 
 
 # A cancel won at the gate, and Docker refused to remove a part of its release, which is still there.
@@ -555,6 +559,7 @@ class Lanes:
         *,
         recover_first: bool = False,
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
+        check_host_backup: Callable[[], None] | None = None,
         original: Product | None = None,
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
@@ -594,20 +599,44 @@ class Lanes:
             reserved = None
             return step
 
-        take = partial(self.take_release, target, backup[1] if backup else None, writes, forward=forward)
+        take = partial(
+            self.take_release, target, backup[1] if backup else None, writes, forward=forward, check_host_backup=check_host_backup
+        )
+        deferred: steps.BackupDeferred | None = None
 
         def take_step(action: Action, by: Witness) -> Event:
             closing = isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None
-            if forward is None or not closing:
-                return take(action, by)
-            with forward() as refusal:
-                if refusal == RELEASE_HELD:
-                    raise RefreshWaiting(refusal, "Control administrator")
-                if refusal:
-                    raise Stopped(refusal)
+            nonlocal deferred
+            if not closing:
+                event = take(action, by)
+                if isinstance(event, steps.BackupDeferred):
+                    deferred = event
+                return event
+            with forward() if forward else nullcontext() as refusal:
+                self.require_release_close(refusal, check_host_backup)
                 return take(action, by)
 
-        return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)
+        result = settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)
+        if deferred is not None:
+            self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
+        return result
+
+    @staticmethod
+    def require_release_close(refusal: str | None, check_host_backup: Callable[[], None] | None) -> None:
+        if refusal == RELEASE_HELD:
+            raise RefreshWaiting(refusal, "Control administrator")
+        if refusal:
+            raise Stopped(refusal)
+        if check_host_backup is not None:
+            check_host_backup()
+
+    def wait_after_release_recovery(
+        self, target: LaneBuild, generation: str, attempt: int, witness: Witness, result: MoveResult, deferred: steps.BackupDeferred
+    ) -> None:
+        if result.outcome is steps.Outcome.NOT_UPDATED:
+            if self.fence(target.product, target.lane, generation, attempt, witness).verdict is not Verdict.NONE:
+                raise Waiting("Could not confirm the release stopped before switching.")
+            raise HostBackupWaiting(deferred.why, RETRY_RELEASE)
 
     def check_deployment_room(
         self, product: str, lane: str, description: Product, by: Witness, *, build: str | None = None, protected: bool = False
@@ -643,12 +672,15 @@ class Lanes:
         witness: Witness,
         *,
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
+        check_host_backup: Callable[[], None] | None = None,
     ) -> Event:
         if isinstance(action, steps.VerifyReleaseBackup):
             if verify_backup is None:
-                raise Stopped("No off-host backup verifier was supplied for the accepted release.")
+                raise Stopped("No local release snapshot verifier was supplied for the accepted release.")
             try:
                 verify_backup(action)
+            except HostBackupWaiting as error:
+                return steps.BackupDeferred(str(error))
             except (ContainerHostError, Stopped) as error:
                 return steps.GiveUp(str(error))
             return action
@@ -664,7 +696,7 @@ class Lanes:
             writes.verified = True
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
-            return self.switch_with_write_position(action, witness, writes, forward=forward)
+            return self.switch_with_write_position(action, witness, writes, forward=forward, check_host_backup=check_host_backup)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
 
     def switch_with_write_position(
@@ -674,6 +706,7 @@ class Lanes:
         writes: ReleaseWriteCheck | None,
         *,
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
+        check_host_backup: Callable[[], None] | None = None,
     ) -> Event:
         if writes is None or action.write_database is None:
             return steps.GiveUp("The candidate database could not be identified to save its write position.")
@@ -684,6 +717,11 @@ class Lanes:
         with forward() if forward else nullcontext() as refusal:
             if refusal:
                 return steps.GiveUp(refusal)
+            try:
+                if check_host_backup is not None:
+                    check_host_backup()
+            except HostBackupWaiting as error:
+                return steps.BackupDeferred(str(error))
             writes.save(position)
             return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
 

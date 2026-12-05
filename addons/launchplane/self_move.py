@@ -18,7 +18,18 @@ from odoo.modules import db
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.tools import config
 
-from launchplane.act import ROUTES_ONLY, Cancelled, Lanes, NeedsOperator, RefreshWaiting, Scope, Stopped, Waiting, settle
+from launchplane.act import (
+    ROUTES_ONLY,
+    Cancelled,
+    HostBackupWaiting,
+    Lanes,
+    NeedsOperator,
+    RefreshWaiting,
+    Scope,
+    Stopped,
+    Waiting,
+    settle,
+)
 from launchplane.backup import Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.control_gate import gate
@@ -36,6 +47,7 @@ from launchplane.control_release import (
 )
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
 from launchplane.gate import Answer
+from launchplane.host_backup import read_status
 from launchplane.instance import BACK_SOON, LaneBuild, LaneReading, LaneRoute, Unread, Verdict, WrittenRoute, web_address_of
 from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.plan import Step, own_part_step, too_late_to_cancel
@@ -66,7 +78,7 @@ from launchplane.steps import (
 from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Said, Witness
 
-from .backup_work import BackupTransfers, ProductionStorage, production_lanes
+from .backup_work import BackupTransfers, ProductionStorage, production_lanes, prune_release, verify_release
 from .backups import AcceptedRelease, InvitationBackup, tested_backup
 from .requests import PREVIEW
 from .store import RequestStore
@@ -309,31 +321,63 @@ class BedLanes(Lanes):
                     description = accepted.description.model_copy(update={"sizing": original.sizing})
             elif verdict is not Verdict.COMMITTED and (route.in_maintenance or not witness.cancel_asked()):
                 raise NeedsOperator("The original instance could not be identified for recovery.")
+            storage = source.lane_storage()
+
+            def check_host_backup() -> None:
+                subject = storage.name(serving.data_set) if serving and serving.data_set else None
+                self.require_host_backup(proof, subject)
+
             if (
                 verdict is Verdict.NONE
                 and not (route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation)
                 and not witness.cancel_asked()
             ):
-                proof = self.require_release_start(accepted, active.build if active else None, witness.generation)
-            verify_release = partial(self.backups.verify_release, connection, source, self.scratch, self.store)
+                proof = self.require_release_start(accepted, active.build if active else None, witness.generation, check_host_backup)
+
+            captured_guid: str | None = None
 
             def verify(action: VerifyReleaseBackup) -> None:
-                if action.switching:
-                    self.require_tested_release(proof)
-                else:
-                    self.require_invitation_backup(proof)
-                verify_release(action)
+                nonlocal captured_guid
+                self.verify_release_testing(action, proof, check_host_backup)
+                captured_guid = verify_release(storage, action, captured_guid)
 
-            return production.move_with_backup(
-                target.model_copy(update={"published": True, "settings_revision": description.settings_revision}),
-                witness.generation,
-                witness.attempt,
-                witness,
-                backup=(proof.registration, verify),
-                original=original,
-                writes=writes,
-                forward=partial(self.store.release_permission, witness.generation),
-            )
+            healthy = False
+            try:
+                result = production.move_with_backup(
+                    target.model_copy(update={"published": True, "settings_revision": description.settings_revision}),
+                    witness.generation,
+                    witness.attempt,
+                    witness,
+                    backup=(proof.registration, verify),
+                    check_host_backup=check_host_backup,
+                    original=original,
+                    writes=writes,
+                    forward=partial(self.store.release_permission, witness.generation),
+                )
+                healthy = result.outcome is Outcome.SWITCHED
+                return result
+            finally:
+                witness.hold()
+                prune_release(storage, self.store, target.product, proof.registration, witness.generation, healthy=healthy)
+
+    def verify_release_testing(
+        self, action: VerifyReleaseBackup, proof: InvitationBackup, check_host_backup: Callable[[], None]
+    ) -> None:
+        if action.switching:
+            self.require_tested_release(proof)
+        else:
+            check_host_backup()
+            self.require_invitation_backup(proof)
+
+    def require_host_backup(self, proof: InvitationBackup, subject: str | None) -> None:
+        with self.store.transaction() as env:
+            binding = self.store.registration(env, proof.product, proof.registration).backup_binding
+        at = datetime.now(UTC)
+        status = read_status(binding or "", at)
+        if status is None or not subject or status.subject != subject:
+            raise HostBackupWaiting("Waiting for current host backup status for production.", "Infrastructure operator")
+        if not status.is_current(at):
+            raise HostBackupWaiting("The host backup is overdue.", "Infrastructure operator")
 
     @staticmethod
     def release_route(production: Lanes, address: str, generation: str) -> tuple[LaneRoute, Verdict]:
@@ -342,7 +386,9 @@ class BedLanes(Lanes):
             raise RefreshWaiting("Production's proxy is not answering.", "Production operator")
         return route, production.proxy.gate.verdict(address, generation).verdict
 
-    def require_release_start(self, accepted: AcceptedRelease, build: str | None, generation: str) -> InvitationBackup:
+    def require_release_start(
+        self, accepted: AcceptedRelease, build: str | None, generation: str, check_host_backup: Callable[[], None]
+    ) -> InvitationBackup:
         if build != accepted.baseline:
             raise Stopped("Production changed since the release was reviewed.")
         with self.store.release_permission(generation) as refusal:
@@ -350,6 +396,7 @@ class BedLanes(Lanes):
                 raise RefreshWaiting(refusal, "Control administrator")
             if refusal:
                 raise Stopped(refusal)
+        check_host_backup()
         return self.require_tested_release(accepted.invitation, retry_generation=generation if accepted.retry else None)
 
     def require_tested_release(self, proof: InvitationBackup, *, retry_generation: str | None = None) -> InvitationBackup:
