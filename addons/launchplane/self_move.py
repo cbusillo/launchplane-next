@@ -407,14 +407,12 @@ class BedLanes(Lanes):
         )
         serving = active
         if verdict is Verdict.COMMITTED or route.in_maintenance:
-            serving = next(
-                (
-                    part
-                    for part in lane.instances
-                    if part.container == original and part.generation != witness.generation and not part.is_update
-                ),
-                None,
-            )
+            candidates = [
+                part
+                for part in lane.instances
+                if part.container == original and part.generation != witness.generation and not part.is_update
+            ]
+            serving = candidates[0] if len(candidates) == 1 else None
         if serving is None and verdict is not Verdict.COMMITTED and (route.in_maintenance or not witness.cancel_asked()):
             raise NeedsOperator("The original instance could not be identified for recovery.")
         return serving, writes

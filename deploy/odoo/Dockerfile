@@ -3,8 +3,8 @@ USER root
 WORKDIR /opt/project
 COPY pyproject.toml uv.lock ./
 RUN uv export --frozen --no-dev --no-emit-project --no-hashes --output-file /tmp/versions.txt >/dev/null \
-    && uv pip install --python /venv/bin/python --only-binary :all: -c /tmp/versions.txt \
-       -c /opt/launchplane/base-python-constraints.txt docker aiohttp 'githubkit[auth-app]' 'hishel[httpx2]' pydantic psycopg 'pyjwt[crypto]' scramp \
+    && uv pip install --no-cache --python /venv/bin/python --only-binary :all: -c /tmp/versions.txt \
+       -c /opt/launchplane/base-python-constraints.txt docker aiohttp cryptography 'githubkit[auth-app]' 'hishel[httpx2]' pydantic psycopg 'pyjwt[crypto]' scramp \
     && rm /tmp/versions.txt
 COPY src/launchplane /opt/project/src/launchplane
 COPY addons /opt/project/addons

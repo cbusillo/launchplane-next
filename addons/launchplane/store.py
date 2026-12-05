@@ -135,7 +135,8 @@ class RequestStore:
                 if self.inventory_deadline is not None:
                     remaining = inventory_time_left(self.inventory_deadline, "reading requests")
                     cr.execute("SELECT set_config('statement_timeout', %s, true)", (f"{max(1, int(remaining * 1000))}ms",))  # pyright: ignore[reportUnknownMemberType]
-                yield self.reader(cr=cr) if self.reader is not None else api.Environment(cr, SUPERUSER_ID, {})
+                reader = self.reader
+                yield reader(cr=cr) if reader is not None else api.Environment(cr, SUPERUSER_ID, {})
         except OperationalError as error:
             raise RecordError("Launchplane's record could not be reached while processing a request.") from error
 

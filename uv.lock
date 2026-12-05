@@ -648,6 +648,7 @@ version = "0.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
+    { name = "cryptography" },
     { name = "docker" },
     { name = "githubkit", extra = ["auth-app"] },
     { name = "hishel", extra = ["httpx2"] },
@@ -675,6 +676,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14,<4" },
+    { name = "cryptography", specifier = ">=50" },
     { name = "docker", specifier = ">=7.2,<8" },
     { name = "githubkit", extras = ["auth-app"], specifier = ">=0.17" },
     { name = "hishel", extras = ["httpx2"], specifier = ">=1.4,<2" },

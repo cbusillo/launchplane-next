@@ -64,8 +64,8 @@ def public_url(address: str, *, allow_query: bool = False) -> SplitResult:
 
 def globally_routed(host: str) -> bool:
     address = ip_address(host)
-    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
-        address = address.ipv4_mapped
+    if isinstance(address, IPv6Address) and (mapped := address.ipv4_mapped) is not None:
+        address = mapped
     return address.is_global and not address.is_multicast and not address.is_reserved
 
 

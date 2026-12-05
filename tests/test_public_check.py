@@ -50,7 +50,7 @@ def run_checks(
     with patch.object(ClientSession, "get", side_effect=get) as requested:
         results = asyncio.run(check_products(targets))
     if later_reference is not None:
-        assert reference_reads == 2
+        assert sum(call.args == (REFERENCE,) for call in requested.call_args_list) == 2
         assert requested.call_args_list[-1].args == (REFERENCE,)
     return {number: (result.outcome, result.reason) for number, result in results.items()}
 

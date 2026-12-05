@@ -6,6 +6,18 @@ A product can be maintained without anyone touching Launchplane. That is the tes
 
 Clients file and discuss issues, see their products, and accept their releases. The full interface comes after the product works.
 
+## Inspect the checkout
+
+On a Mac with `uv` and `jq`, run `uv sync --locked` and `./scripts/inspect`.
+The Agent Catalog runs PyCharm on a private copy. It returns 0 for clean, 1 for
+findings, or 2 for UNKNOWN. The first run installs its pinned PyCharm build.
+
+With Docker Buildx available, the catalog runs Launchplane's declared Devkit
+preparation in its private checkout. The [workspace manifest](workspace.toml)
+pins Devkit, and the Compose build and base image identify the Odoo and addon
+sources to attach. Preparation requires an unsandboxed session; a sandboxed
+inspection returns UNKNOWN.
+
 ## Watch Launchplane in Odoo
 
 The isolated lane-lifecycle watch on bed 1 uses control loopback port 8733. From the Studio, run `bash /Volumes/Developer-Artifacts/task-evidence/direction/builder-watch/step-33-correction-proof/watch.sh`. The skeleton deployment uses port 8701 below.

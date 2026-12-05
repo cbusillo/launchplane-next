@@ -18,7 +18,7 @@ def response(container: str | None) -> MagicMock:
     reply = MagicMock(spec=ClientResponse)
     reply.status = 200
     reply.headers = {INSTANCE_HEADER: container} if container else {}
-    reply.content.readexactly = AsyncMock(return_value=b"Product homepage")
+    reply.content = MagicMock(readexactly=AsyncMock(return_value=b"Product homepage"))
     request = MagicMock()
     request.__aenter__.return_value = reply
     return request
