@@ -23,7 +23,7 @@ from launchplane.instance import LaneBuild
 from launchplane.record import Gate, Interrupted, Stands
 from launchplane.storage import Storage
 
-from .. import release_reviews
+from .. import release_reviews, requests
 from ..backup_work import matching_source_base
 from ..backups import InvitationBackup, receipt
 from ..boundary import process_secrets
@@ -200,6 +200,14 @@ class TestReleaseReviews(HttpCase):
             if resumed is None:
                 self.fail("The waiting request did not resume.")
                 return
+            with patch.object(requests, "executor_running", return_value=True):
+                self.assertEqual(original.next_actor, "Infrastructure operator")
+                self.store.record_release_backup_wait(resumed.attempt, BackupRefusal.UNREAD, resuming=True)
+                original.invalidate_recordset()
+                self.assertFalse(original.wait_reason)
+                self.assertFalse(original.next_actor)
+                self.assertEqual(self._post("accept", number=review).status_code, 409)
+            self.store.record_release_backup_wait(resumed.attempt, BackupRefusal.UNREAD, reopened=True)
             accepted = self._post("accept", number=review)
         self.assertEqual(accepted.status_code, 202, accepted.text)
         original.invalidate_recordset()

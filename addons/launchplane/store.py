@@ -367,12 +367,17 @@ class RequestStore:
             refusal = BackupRefusal(str(row.release_backup_refusal)) if row.release_backup_refusal else None
             return refusal, bool(row.release_backup_reopened)
 
-    def record_release_backup_wait(self, attempt: int, refusal: BackupRefusal | None, *, reopened: bool = False) -> None:
+    def record_release_backup_wait(
+        self, attempt: int, refusal: BackupRefusal | None, *, reopened: bool = False, resuming: bool = False
+    ) -> None:
         with self.open_attempt(attempt) as row:
             release = row["request_id"]
             if release.stands != Stands.WORKING:
                 raise Interrupted("This release request has been replaced.")
-            release.write({"release_backup_refusal": refusal or False, "release_backup_reopened": reopened})
+            values = {"release_backup_refusal": refusal or False, "release_backup_reopened": reopened}
+            if resuming:
+                values.update(error=False, waiting_for=False, waiting_since=False, wait_error_digest=False, needs_operator=False)
+            release.write(values)
 
     def release_recovery(self, generation: str, original: str | None = None) -> tuple[str | None, ReleaseWriteCheck]:
         with self.transaction() as env:

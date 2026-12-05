@@ -69,7 +69,7 @@ class TestHome(TransactionCase):
         with (
             TemporaryDirectory() as folder,
             patch.object(host_backup, "STATUS_DIRECTORY", Path(folder)),
-            patch.object(home, "control_backup_subject", return_value=status.subject),
+            patch.dict(os.environ, {"LAUNCHPLANE_CONTROL_DATASET": status.subject}),
             patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Bed unreachable")),
         ):
             path = Path(folder) / "control.json"

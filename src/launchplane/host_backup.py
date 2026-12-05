@@ -1,5 +1,5 @@
+import os
 import re
-import subprocess
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -50,14 +50,4 @@ def read_status(binding: str, at: datetime) -> BackupStatus | None:
 
 
 def control_backup_subject() -> str | None:
-    try:
-        mounted = subprocess.run(
-            ("/usr/bin/findmnt", "-n", "--nofsroot", "--target", "/volumes/data", "--output", "FSTYPE,SOURCE"),
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=2,
-        ).stdout.split()
-    except OSError, subprocess.SubprocessError:
-        return None
-    return mounted[1] if len(mounted) == 2 and mounted[0] == "zfs" else None
+    return os.getenv("LAUNCHPLANE_CONTROL_DATASET") or None

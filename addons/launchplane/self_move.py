@@ -322,7 +322,6 @@ class BedLanes(Lanes):
             storage = source.lane_storage()
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
-            recovering = wait if not reopened else None
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
 
             def check_host_backup(*, before_close: bool = False) -> None:
@@ -333,6 +332,7 @@ class BedLanes(Lanes):
                     save_wait(error.refusal, reopened=before_close)
                     raise
 
+            recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
             if recovering is None and self.release_can_start(route, verdict, witness):
                 proof = self.require_release_start(
                     accepted, serving.build if serving else None, witness.generation, partial(check_host_backup, before_close=True)
@@ -357,7 +357,7 @@ class BedLanes(Lanes):
                     backup=(proof.registration, verify),
                     check_host_backup=check_host_backup,
                     recover_backup=recovering,
-                    resume_backup=partial(save_wait, wait) if reopened else None,
+                    resume_backup=partial(save_wait, wait, resuming=True) if reopened else None,
                     original=original,
                     writes=writes,
                     forward=partial(self.store.release_permission, witness.generation),
@@ -376,6 +376,22 @@ class BedLanes(Lanes):
             finally:
                 witness.hold()
                 prune_release(storage, self.store, target.product, proof.registration, witness.generation, healthy=healthy)
+
+    @staticmethod
+    def interrupted_backup_wait(
+        route: LaneRoute, verdict: Verdict, witness: Witness, check_host_backup: Callable[[], None]
+    ) -> BackupRefusal | None:
+        if (
+            verdict is Verdict.NONE
+            and route.in_maintenance
+            and route.installed_by.partition(" ")[0] == witness.generation
+            and not witness.cancel_asked()
+        ):
+            try:
+                check_host_backup()
+            except HostBackupWaiting as error:
+                return error.refusal
+        return None
 
     @staticmethod
     def release_can_start(route: LaneRoute, verdict: Verdict, witness: Witness) -> bool:
