@@ -704,12 +704,15 @@ class BedLanes(Lanes):
         storage = self.scratch.lane_storage()
         copies = storage.replicas(request.product, request.product_id)
         replica = self.store.eligible_replica(request.product_id, copies)
+        at = datetime.now(UTC)
+        if replica is not None and replica.facts.generation == request.generation:
+            self.require_fresh_refresh_copy(replica, at)
         failed_here = any(
             copy.facts.generation == request.generation and self.store.restore_failed(request.product_id, copy) for copy in copies
         )
         if replica is not None and (
             replica.facts.generation == request.generation
-            or ((request.build is None or failed_here) and not replica.needs_refresh_at(datetime.now(UTC)))
+            or ((request.build is None or failed_here) and not replica.needs_refresh_at(at))
         ):
             return replica
         if failed_here:
@@ -720,13 +723,20 @@ class BedLanes(Lanes):
             replica is None
             and request.build is None
             and (recheck := self.store.replica_to_recheck(request.product_id, copies, request.asked_at))
+            and not recheck.needs_refresh_at(at)
         ):
             return recheck
         base = self.store.incremental_replica(request.product_id, copies)
         replica = self.backups.refresh_backup(self.scratch, self.store, request, witness, base)
         witness.hold()
         self.store.record_replica(request.product_id, replica)
+        self.require_fresh_refresh_copy(replica, datetime.now(UTC))
         return replica
+
+    @staticmethod
+    def require_fresh_refresh_copy(copy: Snapshot, at: datetime) -> None:
+        if copy.needs_refresh_at(at):
+            raise Stopped("This refresh's production copy is more than 24 hours old. Request a new testing refresh.")
 
     @staticmethod
     def check_hold(request: Request, held: bool) -> None:

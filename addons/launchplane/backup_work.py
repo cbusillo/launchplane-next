@@ -94,7 +94,11 @@ def release_snapshot(lanes: Lanes, source: ContainerHost, store: RequestStore, r
         (
             entry
             for entry in storage.backups(product)
-            if entry.facts.generation == generation and entry.facts.registration == request.product_id
+            if entry.facts.generation == generation
+            and entry.facts.registration == request.product_id
+            and entry.facts.lane == lane
+            and not entry.received
+            and not entry.facts.release_build
         ),
         None,
     )
@@ -199,7 +203,7 @@ def matching_source_base(storage: Storage, captured: Snapshot, replica: Snapshot
         adjacent = storage.read_backup(name)
     except ContainerHostRefused:
         return None
-    return adjacent if replica.matches(adjacent) else None
+    return adjacent if not adjacent.received and replica.matches(adjacent) else None
 
 
 def prune_backups(source: Storage, target: Storage, facts: BackupFacts, restored: Set[str]) -> None:

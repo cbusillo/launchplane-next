@@ -24,6 +24,7 @@ from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Interrupted, Refused, Stands
 from launchplane.storage import Storage
+from launchplane.telling import NOBODY
 
 from .. import release_reviews, requests
 from ..backup_work import matching_source_base
@@ -618,6 +619,24 @@ class TestReleaseReviews(HttpCase):
             answer = self._post("accept")
         self.assertEqual(answer.status_code, 409)
         self.assertIn("tested backup is too old", answer.json()["error"])
+
+    def test_interrupted_refresh_does_not_restore_its_expired_copy(self) -> None:
+        request = self.store.admit(Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH), self.env.uid, "expired")
+        stale = replace(
+            self.proof.snapshot,
+            created=datetime.now(UTC) - FRESHNESS - timedelta(seconds=1),
+            facts=self.proof.snapshot.facts.model_copy(update={"generation": request.generation}),
+        )
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        lanes.scratch = Mock()
+        lanes.scratch.lane_storage.return_value.replicas.return_value = [stale]  # pyright: ignore[reportFunctionMemberAccess]
+        with (
+            patch.object(self.store, "eligible_replica", return_value=stale),
+            cast(TestCase, self).assertRaises(Stopped) as stopped,
+        ):
+            lanes.backup_for_refresh(request, NOBODY)
+        self.assertIn("more than 24 hours old", str(stopped.exception))
 
     def test_waiting_does_not_age_the_tested_backup_beyond_the_invitation(self) -> None:
         invited = datetime.now(UTC) - FRESHNESS - timedelta(days=1)

@@ -11,15 +11,15 @@ from docker.errors import APIError
 from requests import Response
 
 from launchplane import zfs_clone
-from launchplane.backup import BackupFacts, Snapshot, expired
+from launchplane.backup import BackupFacts, Snapshot, expired, snapshots_from_zfs
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import DATA_SET_LABEL, ContainerHostError, ContainerHostRefused, ReplicaDamaged
 from launchplane.instance import DataSet
 from launchplane.odoo import SCRUB_FILES
-from launchplane.replication import exec_socket, stop_streams
-from launchplane.steps import CloneDataSet
+from launchplane.replication import exec_socket, stop_streams, verify_source
+from launchplane.steps import CloneDataSet, RestoreDataSet
 from launchplane.storage import DATA, HELPER_IMAGE, Storage
-from launchplane.zfs_clone import BIRTH, OWNER
+from launchplane.zfs_clone import BACKUP, BIRTH, COPY_OWNER, OWNER, Filesystem
 from tests.pretend_host import GENERATION
 
 
@@ -280,6 +280,115 @@ def test_snapshot_age_uses_the_capture_time_at_invitation() -> None:
     assert replica.needs_refresh_at(now + timedelta(hours=25))
 
 
+def test_native_copy_owner_distinguishes_staging_from_a_release_point() -> None:
+    name = f"pool/guest/staged@{GENERATION}"
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="data",
+        generation=GENERATION,
+        build="shop:one",
+        settings_revision="one",
+        files=True,
+        registration=12,
+        release_build="shop:two",
+    )
+    now = int(datetime.now(UTC).timestamp())
+    rows = (
+        ("guid", "42", "-"),
+        ("creation", str(now), "-"),
+        (BACKUP, facts.model_dump_json(), "local"),
+        (COPY_OWNER, "shop/testing", "local"),
+    )
+    [copy] = snapshots_from_zfs("\n".join("\t".join((name, *row)) for row in rows))
+    assert copy.received
+    assert copy.copy_owner == "shop/testing"
+    parent = name.partition("@")[0]
+    assert Storage.is_private_replica(copy, {parent: Filesystem(parent, "-", "no", "none", "shop/production", "-", canmount="off")})
+    storage = Mock(spec=Storage)
+    storage.backup_generation.return_value = GENERATION
+    storage.read_backups.return_value = [copy]
+    with pytest.raises(ContainerHostRefused, match="source no longer has the requested backup snapshot"):
+        verify_source(storage, copy, None)
+
+
+@pytest.mark.parametrize(
+    ("mounted", "path", "owner", "canmount", "copy_owner", "received", "lane"),
+    [
+        ("yes", "none", "shop/production", "off", "shop/testing", True, "testing"),
+        ("no", "/public", "shop/production", "off", "shop/testing", True, "testing"),
+        ("no", "none", "other/production", "off", "shop/testing", True, "testing"),
+        ("no", "none", "shop/production", "on", "shop/testing", True, "testing"),
+        ("no", "none", "shop/production", "off", "other/testing", True, "testing"),
+        ("no", "none", "shop/production", "off", None, False, "testing"),
+        ("no", "none", "shop/production", "off", "shop/testing", True, "preview-1"),
+        ("no", "none", "shop/production", "off", "shop/testing", True, "production"),
+    ],
+)
+def test_raw_production_data_requires_private_staging_and_testing_lane(
+    monkeypatch: pytest.MonkeyPatch,
+    mounted: str,
+    path: str,
+    owner: str,
+    canmount: str,
+    copy_owner: str | None,
+    received: bool,
+    lane: str,
+) -> None:
+    run = Mock()
+    storage = Storage("pool/guest", run)
+    parent = storage.name("staged")
+    snapshot = Snapshot(
+        f"{parent}@{GENERATION}",
+        "42",
+        datetime.now(UTC),
+        BackupFacts(
+            product="shop",
+            lane="production",
+            data_set="data",
+            generation=GENERATION,
+            build="shop:one",
+            settings_revision="one",
+            files=True,
+            registration=12,
+        ),
+        received=received,
+        copy_owner=copy_owner,
+    )
+    monkeypatch.setattr(Storage, "read_backup", Mock(return_value=snapshot))
+    monkeypatch.setattr(
+        Storage, "inventory", Mock(return_value={parent: Filesystem(parent, "-", mounted, path, owner, "-", canmount=canmount)})
+    )
+    with pytest.raises(ContainerHostRefused, match="private staging into testing"):
+        storage.restore(snapshot, lane, "new", GENERATION)
+    run.assert_not_called()
+
+
+def test_a_raw_copy_cannot_enter_the_testing_host_without_the_scrub_path() -> None:
+    client = Mock()
+    host = ContainerHost(client, "scratch")
+    snapshot = Snapshot(
+        f"pool/guest/staged@{GENERATION}",
+        "42",
+        datetime.now(UTC),
+        BackupFacts(
+            product="shop",
+            lane="production",
+            data_set="data",
+            generation=GENERATION,
+            build="shop:one",
+            settings_revision="one",
+            files=True,
+            registration=12,
+        ),
+        received=True,
+        copy_owner="shop/testing",
+    )
+    with pytest.raises(ContainerHostRefused, match="private scrub path"):
+        host.restore_data_set(RestoreDataSet(snapshot, "shop", "testing", "new", GENERATION))
+    assert not client.mock_calls
+
+
 def test_preview_inherits_only_from_the_serving_data_sets_lineage_and_registration() -> None:
     guest = Scratch()
     storage = Storage("pool/guest", guest.run)
@@ -322,6 +431,8 @@ def test_preview_inherits_only_from_the_serving_data_sets_lineage_and_registrati
         for data_set in ("fresh", "rebuilt"):
             assert storage.testing_preview("shop", 12, data_set) == checked
             assert storage.testing_replica(storage.inventory(), "shop", data_set) == replica
+        with pytest.raises(ContainerHostError, match="could not verify the mounted testing data set"):
+            storage.testing_preview("shop", 12, "replica")
         assert storage.testing_preview("shop", 11, "fresh") is None
         guest.rows[f"{root}/fresh"].extend(["42", "yes"])
         del metadata[saved]
