@@ -90,9 +90,9 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
         if original_build == build:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
         if inviting:
-            proof = lanes.invitation_backup(name, build, datetime.now(UTC), defer=True, testing=serving)
+            proof = lanes.invitation_backup(name, build, datetime.now(UTC), defer=True, testing=serving, production=original)
         else:
-            proof, _ = lanes.tested_proof(serving, registration, build, datetime.now(UTC))
+            proof, _ = lanes.tested_proof(serving, registration, build, datetime.now(UTC), production=original)
             if proof is None:
                 raise ReviewNotReady(
                     "Testing needs a fresh verified backup restore before accepting this release.", "Testing operator"
@@ -157,6 +157,7 @@ def publish_review(
         and pending.baseline == reading.baseline
         and pending["client_id"] == product["client_id"]
         and pending["testing_id"] == testing
+        and pending["baseline_id"] == baseline
         and pending["backup_id"].id == values["accepted_backup_id"]
     ):
         return pending
@@ -460,7 +461,7 @@ def save_decision(
 def match_review(review: ReleaseReview, reading: ReleaseReading) -> InvitationBackup:
     proof = reading.proof
     product: Product = review["product_id"]
-    if reading.baseline != review.baseline:
+    if reading.baseline != review.baseline or review["baseline_id"].generation != reading.original:
         raise ReviewNotReady("Production changed. Request a new release review.", "Release requester")
     if proof.registration != product.id or proof.build != review.build or assignments(review.env, product) != reading.hosts:
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")

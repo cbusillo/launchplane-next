@@ -5,6 +5,7 @@ from typing import Final
 
 from pydantic import BaseModel, Field
 
+from launchplane.instance import RunningInstance
 from launchplane.zfs_clone import BACKUP, COPY_OWNER, RESUME_GUID
 
 RETENTION: Final = timedelta(days=30)
@@ -40,6 +41,15 @@ class Snapshot:
 
     def needs_refresh_at(self, invitation: datetime) -> bool:
         return self.created + FRESHNESS < invitation
+
+    def is_from_production(self, source: RunningInstance | BackupFacts) -> bool:
+        facts = self.facts
+        return source.lane == facts.lane == "production" and (
+            facts.product,
+            facts.data_set,
+            facts.build,
+            facts.settings_revision,
+        ) == (source.product, source.data_set, source.build, source.settings_revision)
 
 
 def snapshots_from_zfs(listing: str) -> list[Snapshot]:

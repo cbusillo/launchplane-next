@@ -19,7 +19,7 @@ from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.host_backup import BackupRefusal, BackupStatus
-from launchplane.instance import LaneBuild, Verdict
+from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Interrupted, Refused, Stands
@@ -28,7 +28,7 @@ from launchplane.telling import NOBODY
 
 from .. import release_reviews, requests
 from ..backup_work import matching_source_base
-from ..backups import InvitationBackup, receipt
+from ..backups import AcceptedRelease, InvitationBackup, receipt
 from ..boundary import process_secrets
 from ..controllers import current
 from ..moves import cancellation_permission, release_asker
@@ -84,6 +84,16 @@ class TestReleaseReviews(HttpCase):
         )
         snapshot = Snapshot("production@initial", "initial", when, facts, received=True)
         cls.proof = InvitationBackup(product, name, BUILD, "testing", snapshot, when)
+        cls.production_source = RunningInstance(
+            product=name,
+            lane="production",
+            build=BASELINE,
+            container="production",
+            state=InstanceState.RUNNING,
+            networks=(),
+            data_set=facts.data_set,
+            settings_revision=facts.settings_revision,
+        )
         cls.backup = cls.env["launchplane.backup"].create(
             receipt(product, snapshot) | {"testing_build": BUILD, "testing_data_set": "testing"}
         )
@@ -401,6 +411,52 @@ class TestReleaseReviews(HttpCase):
             lanes.invitation_backup(str(self.product.name), BUILD, datetime.now(UTC), defer=True)
         self.assertEqual((waiting.exception.asked.work, waiting.exception.asked.build), (Work.REFRESH, BUILD))
 
+    def test_recent_copy_from_before_same_build_release_requires_fresh_testing(self) -> None:
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        lanes.scratch = Mock()
+        storage = lanes.scratch.lane_storage.return_value  # pyright: ignore[reportFunctionMemberAccess]
+        storage.replicas.return_value = [self.proof.snapshot]
+        storage.testing_replica.return_value = self.proof.snapshot.name
+        newer = self.production_source.model_copy(update={"data_set": "new-production"})
+        testing = Mock(product=self.proof.product)
+        with (
+            patch("odoo.addons.launchplane.self_move.serving_data_set", return_value=self.proof.data_set),
+            cast(TestCase, self).assertRaises(InvitationRefresh) as waiting,
+        ):
+            lanes.invitation_backup(self.proof.product, BUILD, datetime.now(UTC), defer=True, testing=testing, production=newer)
+        self.assertEqual(waiting.exception.asked.build, BUILD)
+
+    def test_manual_refresh_does_not_reuse_a_recent_copy_of_displaced_production_data(self) -> None:
+        request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-source")
+        newer = self.production_source.model_copy(update={"data_set": "new-production"})
+        fresh = replace(self.proof.snapshot, facts=self.proof.snapshot.facts.model_copy(update={"data_set": "new-production"}))
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        lanes.scratch = Mock()
+        lanes.scratch.lane_storage.return_value.replicas.return_value = [self.proof.snapshot]  # pyright: ignore[reportFunctionMemberAccess]
+        lanes.backups = Mock()
+        with (
+            patch.object(lanes, "production_for_testing", return_value=newer),
+            patch.object(lanes.backups, "refresh_backup", return_value=fresh) as refresh,
+            patch.object(self.store, "record_replica"),
+        ):
+            self.assertEqual(lanes.backup_for_refresh(request, NOBODY), fresh)
+        refresh.assert_called_once_with(lanes.scratch, self.store, request, NOBODY, None)
+
+    def test_initial_release_refuses_a_checked_copy_of_displaced_production_data(self) -> None:
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        accepted = AcceptedRelease(self.proof, self.store.description(self.product), BASELINE, False)
+        newer = self.production_source.model_copy(update={"data_set": "new-production"})
+        with (
+            patch.object(self.store, "release_permission", return_value=nullcontext(None)),
+            patch.object(lanes, "require_tested_release", return_value=self.proof),
+            cast(TestCase, self).assertRaises(Stopped) as stopped,
+        ):
+            lanes.require_release_start(accepted, newer, "request", Mock())
+        self.assertIn("predates the production release", str(stopped.exception))
+
     def test_stale_review_screen_names_the_person_who_acts_next(self) -> None:
         self._sign_in(self.client)
         with (
@@ -525,7 +581,7 @@ class TestReleaseReviews(HttpCase):
                 if publication is not None:
                     (Path(folder) / "shared.json").write_text(publication.model_dump_json())
                 with cast(TestCase, self).assertRaises(HostBackupWaiting) as wait:
-                    lanes.require_release_start(accepted, BASELINE, str(row.generation), check)
+                    lanes.require_release_start(accepted, self.production_source, str(row.generation), check)
                 self.assertEqual(wait.exception.actor, "Infrastructure operator")
             tested.assert_not_called()
             newer = f"fixture@sha256:{'c' * 64}"
@@ -537,8 +593,8 @@ class TestReleaseReviews(HttpCase):
             (Path(folder) / "shared.json").write_text(
                 status.model_copy(update={"subject": "pool/this-production"}).model_dump_json()
             )
-            self.assertEqual(lanes.require_release_start(accepted, BASELINE, str(row.generation), check), self.proof)
-            lanes.verify_release_testing(Mock(switching=True), self.proof, check)
+            self.assertEqual(lanes.require_release_start(accepted, self.production_source, str(row.generation), check), self.proof)
+            lanes.verify_release_testing(Mock(switching=True, facts=self.proof.snapshot.facts), self.proof, check)
             tested.assert_called_with(self.proof)
             testing.assert_not_called()
 
@@ -645,6 +701,7 @@ class TestReleaseReviews(HttpCase):
         lanes.scratch = Mock()
         lanes.scratch.lane_storage.return_value.replicas.return_value = [stale]  # pyright: ignore[reportFunctionMemberAccess]
         with (
+            patch.object(lanes, "production_for_testing", return_value=self.production_source),
             patch.object(self.store, "eligible_replica", return_value=stale),
             cast(TestCase, self).assertRaises(Stopped) as stopped,
         ):

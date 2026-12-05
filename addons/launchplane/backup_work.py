@@ -102,9 +102,11 @@ def release_snapshot(lanes: Lanes, source: ContainerHost, store: RequestStore, r
         ),
         None,
     )
-    if existing is not None and not reading.route.in_maintenance:
-        return existing
     serving = reading.active if not reading.route.in_maintenance else next(iter(reading.instances), None)
+    if existing is not None and not reading.route.in_maintenance:
+        if serving is None or not existing.is_from_production(serving):
+            raise Stopped("Production changed while this refresh was interrupted. Request a new testing refresh.")
+        return existing
     pair = reading.data_set(serving.data_set) if serving else None
     if serving is None or serving.build is None or pair is None or not source.inspect_data(pair).storage_ready:
         raise RefreshWaiting("Production has no verified paired data set to back up.", "Production operator")
@@ -128,6 +130,8 @@ def release_snapshot(lanes: Lanes, source: ContainerHost, store: RequestStore, r
             raise Stopped(begun.error or "Production did not enter maintenance for the backup.")
         witness.hold()
         source.require_idle_storage(pair.data_set, (*pair.volumes, *pair.files))
+        if existing is not None and not existing.is_from_production(serving):
+            raise Stopped("Production changed while this refresh was interrupted. Request a new testing refresh.")
         return existing or storage.capture(facts)
     finally:
         reopen(lanes, product, generation, maintain)
