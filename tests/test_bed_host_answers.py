@@ -151,6 +151,8 @@ def test_a_start_on_a_database_with_another_volume_ends_failed_with_its_data_kep
         ready = shlex.join(["docker", "exec", IMPOSTOR, *READY_COMMAND])
         wait_for(lambda: on_scratch(f"({ready}) >/dev/null 2>&1 && echo ready || true").strip() == "ready", seconds=30)
         wait_for(lambda: not_read in json.dumps(judged()), seconds=30)
+        verdict = judged()
+        assert any(f"has {ANOTHER_VOLUME} mounted" in problem for problem in verdict["problems"])
         moved, failed = move_lane(PRODUCT, LANE, BUILD_A)
         retired, answer = retire(PRODUCT, LANE)
         assert moved == 503 and f"has {ANOTHER_VOLUME} mounted" in failed["error"], failed

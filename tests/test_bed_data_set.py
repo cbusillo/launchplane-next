@@ -669,34 +669,6 @@ def test_a_database_server_removed_by_hand_is_made_again_on_its_data_and_the_ins
     assert rows_read() == ["before the server was removed"]
 
 
-def test_a_database_with_another_volume_mounted_is_refused_and_shown_so(lane_on_a: LaneView) -> None:
-    [data_set] = lane_on_a.data_sets
-    [network] = data_set["networks"]
-    labels = " ".join(
-        f"--label {label}"
-        for label in (
-            f"launchplane.product={PRODUCT}",
-            f"launchplane.lane={LANE}",
-            f"launchplane.data-set={data_set['data_set']}",
-            "launchplane.part=database",
-        )
-    )
-    on_scratch(f"docker rm --force {database_of(data_set)}")
-    on_scratch(
-        f"docker run --detach --name test-bed-impostor {labels} --network {network['name']} --network-alias database "
-        "--env POSTGRES_PASSWORD=impostor --volume test-bed-another-volume:/var/lib/postgresql postgres:18-alpine"
-    )
-    try:
-        status, body = move_lane(PRODUCT, LANE, BUILD_A)
-        [verdict] = [lane for lane in read_running()["lanes"] if (lane["product"], lane["lane"]) == (PRODUCT, LANE)]
-        assert status == 503, body
-        assert "has test-bed-another-volume mounted at /var/lib/postgresql, which it must not have" in body["error"]
-        assert any("has test-bed-another-volume mounted" in problem for problem in verdict["problems"])
-        wait_for(lambda: "The logins of the database test-bed-impostor could not be read" in verdict_now(), seconds=30)
-    finally:
-        on_scratch("docker rm --force test-bed-impostor; docker volume rm test-bed-another-volume")
-
-
 def test_a_running_part_attached_where_it_must_not_be_is_shown_as_wrong_and_a_move_stops_in_the_same_words(
     lane_on_a: LaneView,
 ) -> None:

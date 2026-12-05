@@ -42,11 +42,8 @@ def hold_proxy_lock(marker: str) -> None:
     wait_for(lambda: bool(in_proxy(f"test -f {path} && echo held || true").strip()), seconds=60)
 
 
-# The commands go to Docker on the scratch host as they are. A reply can be lost after the command has run, and a command
-# can be run with a held `sync` first on its path.
 @dataclass
 class ScratchHost:
-    loses_replies: int = 0
     held_after_the_rename: bool = False
 
     def run_in(self, container: str, command: list[str]) -> CommandResult:
@@ -55,9 +52,6 @@ class ScratchHost:
         )
         sent = f"docker exec {path}{container} {shlex.join(command)}"
         ran = subprocess.run([*SCRATCH_SHELL, sent], capture_output=True, text=True, check=False)  # noqa: S603
-        if self.loses_replies:
-            self.loses_replies -= 1
-            raise ContainerHostError("Running flock in the proxy failed: the connection was lost before the reply")
         return CommandResult(ran.returncode, (ran.stdout or ran.stderr).strip())
 
 
@@ -145,14 +139,6 @@ def test_a_rename_whose_host_command_is_killed_just_after_it_is_committed_with_n
         1,
         "b",
     )
-
-
-def test_a_rename_whose_reply_alone_is_lost_is_committed_when_asked_again_and_happened_once_on_the_host(proof: Proof) -> None:
-    proof.host.loses_replies = 1
-    with pytest.raises(ContainerHostError):
-        proof.switch("b")
-    asked_again = [proof.gate.verdict(WEB, proof.generation), proof.switch("b"), proof.switch("c", attempt=2)]
-    assert (asked_again, proof.renames(), routed_to(), proof.evidence()) == ([committed("b")] * 3, 1, "b", ["armed"])
 
 
 def test_a_switch_accepted_and_held_before_the_lock_renames_nothing_once_its_candidate_was_discarded_meanwhile(

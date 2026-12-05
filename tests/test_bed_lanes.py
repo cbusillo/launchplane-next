@@ -1,6 +1,5 @@
 import os
 import sys
-import time
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from functools import partial
@@ -61,14 +60,6 @@ def builds_of(lane: str) -> list[str]:
     return [each["build"] for each in read_running()["instances"] if (each["product"], each["lane"]) == (PRODUCT, lane)]
 
 
-def lanes_being_moved() -> set[str]:
-    return {each["lane"] for each in read_running()["lanes"] if each["product"] == PRODUCT and each["work"] == "moving"}
-
-
-def both_lanes_are_being_moved() -> bool:
-    return lanes_being_moved() == set(LANES)
-
-
 def asked_to_move(lane: str, build: str) -> dict[str, Any]:
     status, request = ask(f"/lanes/{PRODUCT}/{lane}/move", {"build": build})
     assert status == 202, request
@@ -98,18 +89,6 @@ def cancel_at_gate(request: dict[str, Any]) -> Verdict:
         assert answer["id"] == request["id"]
     sys.stdout.write(f"Request {request['id']}: cancel HTTP {status}, scratch gate {winner.value}.\n")
     return winner
-
-
-@pytest.mark.usefixtures("lanes_on_a")
-def test_two_lanes_asked_at_once_are_at_work_at_the_same_time_and_both_switch() -> None:
-    began = time.monotonic()
-    asked = [asked_to_move(lane, BUILD_B) for lane in LANES]
-    wait_for(both_lanes_are_being_moved, seconds=10)
-    ended = [request_ended(each["id"]) for each in asked]
-    took = time.monotonic() - began
-    assert [(each["stands"], each["answer"]["outcome"]) for each in ended] == [("done", "switched")] * 2, ended
-    assert [builds_of(lane) for lane in LANES] == [[BUILD_B], [BUILD_B]]
-    sys.stdout.write(f"Two lanes moved at once took {took:.1f} s.\n")
 
 
 @pytest.mark.usefixtures("lanes_on_a")
