@@ -1,19 +1,25 @@
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from pydantic import ValidationError
 
-from launchplane.act import Cancelled, Stopped
+from launchplane.act import Lanes, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.instance import new_generation
+from launchplane.judge import Work
 from launchplane.product import Product
-from launchplane.steps import Initialize
+from launchplane.record import Request, Stands
+from launchplane.steps import Initialize, Outcome
 from launchplane.telling import NOBODY, Witness
+from launchplane.worker import Worker
 from tests.bed_odoo import ADMIN_PASSWORD
+from tests.given_secrets import GivenSecrets
 from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, TK, first_start_product
-from tests.pretend_host import D1, EARLIER, GENERATION, Given, lanes_on
+from tests.pretend_host import D1, EARLIER, GENERATION, SINCE, Given, lanes_on
+from tests.recorded_git_host import RUN
 from tests.recording_docker import RecordingContainer, RecordingDocker
 from tests.test_container_host import read
 from tests.test_odoo_kind import BUILD_A, D1_WITH_FILES, OLD_WITH_FILES, SERVING
@@ -154,18 +160,56 @@ def test_naming_a_set_aside_pair_for_deletion_keeps_the_serving_route_and_both_p
     assert list(proxy.host.instances) == [OLD_WITH_FILES.container]
 
 
+def work_first_start(
+    lanes: Lanes, generation: str, *, work: Work = Work.MOVE, cancel_asked: Callable[[], bool] = lambda: False
+) -> Request:
+    request = Request(
+        id=1,
+        product=BUILD_A.product,
+        lane=BUILD_A.lane,
+        work=work,
+        build=BUILD_A.build if work is Work.MOVE else None,
+        run=RUN if work is Work.MOVE else None,
+        generation=generation,
+        asked_by="fixture",
+        asked_at=SINCE,
+        stands=Stands.WORKING,
+        ended_at=None,
+        answer=None,
+        error=None,
+        cancel_asked_at=None,
+        cancel_asked_by=None,
+    )
+    record = Mock()
+    record.read.return_value = None
+    record.end.return_value = True
+
+    def asked(_request_id: int) -> bool:
+        return cancel_asked()
+
+    record.cancel_asked.side_effect = asked
+    worker = Worker(record, lanes, GivenSecrets())
+    witness = worker.witness_of(request, 1, lambda: True, again=False)
+    assert worker.ended_or_left_open(request, 1, witness, False)
+    record.end.assert_called_once()
+    _, stands, answer, error = record.end.call_args.args
+    return request.model_copy(update={"stands": stands, "answer": answer, "error": error})
+
+
 def test_fresh_ask_after_volume_refusal_initializes_the_repaired_pair_before_web(monkeypatch: pytest.MonkeyPatch) -> None:
     proxy = Given().proxy()
     lanes = lanes_on(proxy, first_start_product())
     with monkeypatch.context() as patch:
         patch.setattr(proxy.host, "create_data_set_volume", Mock(side_effect=ContainerHostRefused("volume creation refused")))
-        with pytest.raises(ContainerHostRefused, match="volume creation refused"):
-            lanes.move(BUILD_A, EARLIER, 1)
-    [partial] = proxy.host.data_sets
-    result = lanes.move(BUILD_A, GENERATION, 1)
-    assert result.data_set == partial
-    assert proxy.host.actions.index(f"initialize {partial}") < proxy.host.actions.index(
-        f"start {result.container_receiving_visitors}"
+        refused = work_first_start(lanes, EARLIER)
+    assert refused.stands is Stands.FAILED and refused.answer is None and "volume creation refused" in (refused.error or "")
+    [partial] = lanes.read_status().reading.parts.data_sets
+    assert not partial.volumes and not partial.databases
+    result = work_first_start(lanes, GENERATION)
+    assert result.stands is Stands.DONE and result.answer
+    assert result.answer["outcome"] == Outcome.SWITCHED and result.answer["data_set"] == partial.data_set
+    assert proxy.host.actions.index(f"initialize {partial.data_set}") < proxy.host.actions.index(
+        f"start {result.answer['container_receiving_visitors']}"
     )
 
 
@@ -222,14 +266,25 @@ def test_cancelling_the_retry_sets_aside_the_pair_it_resumed(monkeypatch: pytest
     lanes = lanes_on(proxy, first_start_product())
     with monkeypatch.context() as patch:
         patch.setattr(proxy.host, "create_data_set_volume", Mock(side_effect=ContainerHostRefused("volume refused")))
-        with pytest.raises(ContainerHostRefused, match="volume refused"):
-            lanes.move(BUILD_A, EARLIER, 1)
-    [pair] = proxy.host.data_sets
-    with pytest.raises(Cancelled):
-        lanes.move(BUILD_A, GENERATION, 1, Witness(cancel_asked=lambda: bool(proxy.host.data_sets[pair].volumes)))
-    kept = proxy.host.data_sets[pair]
-    assert kept.set_aside and kept.volumes and not kept.databases
-    assert lanes.move(BUILD_A, new_generation(), 1).data_set != pair
+        refused = work_first_start(lanes, EARLIER)
+    assert refused.stands is Stands.FAILED and refused.answer is None
+    [original] = lanes.read_status().reading.parts.data_sets
+    pair = original.data_set
+
+    def cancel_after_volume() -> bool:
+        [partial] = lanes.read_status().reading.parts.data_sets
+        if not partial.volumes:
+            return False
+        assert partial.data_set == pair and not partial.initializer
+        return True
+
+    cancelled = work_first_start(lanes, GENERATION, cancel_asked=cancel_after_volume)
+    assert cancelled.stands is Stands.CANCELLED
+    [kept] = lanes.read_status().reading.parts.data_sets
+    assert kept.data_set == pair and kept.set_aside and kept.volumes and not kept.databases
+    moved = work_first_start(lanes, new_generation())
+    assert moved.stands is Stands.DONE and moved.answer
+    assert moved.answer["outcome"] == Outcome.SWITCHED and moved.answer["data_set"] != pair
 
 
 def test_retire_keeping_partial_volumes_never_initializes_them_on_a_later_move(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -237,17 +292,47 @@ def test_retire_keeping_partial_volumes_never_initializes_them_on_a_later_move(m
     lanes = lanes_on(proxy, first_start_product())
     with monkeypatch.context() as patch:
         patch.setattr(proxy.host, "create_database", Mock(side_effect=ContainerHostRefused("database refused")))
-        with pytest.raises(ContainerHostRefused, match="database refused"):
-            lanes.move(BUILD_A, EARLIER, 1)
-    [original] = proxy.host.data_sets.values()
+        refused = work_first_start(lanes, EARLIER)
+    assert refused.stands is Stands.FAILED and refused.answer is None
+    [original] = lanes.read_status().reading.parts.data_sets
     assert original.volumes and original.files and not original.databases
-    lanes.retire(BUILD_A.product, BUILD_A.lane)
-    moved = lanes.move(BUILD_A, GENERATION, 1)
+    retired = work_first_start(lanes, GENERATION, work=Work.RETIRE)
+    assert retired.stands is Stands.DONE and retired.answer
+    assert retired.answer["kept_data_sets"] == [original.data_set]
+    [kept] = lanes.read_status().reading.parts.data_sets
+    assert kept.data_set == original.data_set and kept.set_aside
+    moved = work_first_start(lanes, new_generation())
     kept = proxy.host.data_sets[original.data_set]
-    assert moved.data_set != original.data_set
+    assert moved.stands is Stands.DONE and moved.answer
+    assert moved.answer["outcome"] == Outcome.SWITCHED and moved.answer["data_set"] != original.data_set
     assert kept.set_aside and not kept.commit_seen
     assert f"initialize {original.data_set}" not in proxy.host.actions
     assert (kept.volumes, kept.files) == (original.volumes, original.files)
+
+
+@pytest.mark.parametrize("files", [False, True], ids=["database-volume", "both-volumes"])
+def test_resolving_a_partial_pair_without_postgres_marks_its_original_volumes_aside(files: bool) -> None:
+    pair = f"first-{GENERATION}-1"
+    labels = data_set_labels(BUILD_A.product, BUILD_A.lane, pair) | {GENERATION_LABEL: GENERATION}
+    volumes = [{"Name": "database-volume", "Labels": labels}]
+    if files:
+        volumes.append({"Name": "files-volume", "Labels": labels | {PART_LABEL: "files"}})
+    [original] = read([], volumes=volumes).data_sets
+    client = MagicMock()
+    host = ContainerHost(client, "bed")
+    host.find_container = Mock(return_value=None)
+
+    def create_marker(name: str, **options: dict[str, str]) -> SimpleNamespace:
+        volumes.append({"Name": name, "Labels": options["labels"]})
+        return SimpleNamespace(attrs={"Labels": options["labels"]})
+
+    client.volumes.create.side_effect = create_marker
+    host.initialize(Initialize(BUILD_A, original, ()), NOBODY)
+    [kept] = read([], volumes=volumes).data_sets
+    assert kept.data_set == original.data_set and kept.set_aside
+    assert (kept.volumes, kept.files) == (original.volumes, original.files)
+    assert not kept.databases and not kept.initializer
+    client.containers.create.assert_not_called()
 
 
 def test_existing_app_without_its_access_rules_sets_aside_the_uncommitted_pair(monkeypatch: pytest.MonkeyPatch) -> None:
