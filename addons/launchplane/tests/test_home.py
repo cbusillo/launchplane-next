@@ -26,6 +26,7 @@ from launchplane.public_check import Outcome, Result
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
 from .. import decisions, home, inventory
+from .. import models as lane_models
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
 from ..reports import Product
@@ -115,6 +116,31 @@ class TestHome(TransactionCase):
             publication.write_text(status.model_copy(update={"subject": "tank/next"}).model_dump_json())
             row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
             self.assertEqual(row["backup_status"], "")
+
+    def test_verified_testing_copy_does_not_prove_the_host_backup(self) -> None:
+        product = self._product("unbound-backup")
+        product["description"] = {"database": {"image": "postgres:16"}}
+        with (
+            patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Fixture inventory")),
+            patch.object(home, "data_health", return_value={product.id: home.DataHealth(False, "", "3 min ago")}),
+        ):
+            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+        self.assertEqual((row["backup_status"], row["backup"]), ("Backup unread", ""))
+
+    def test_testing_copy_status_is_only_shown_for_testing(self) -> None:
+        product = self._product("testing-copy-status")
+        model = records(self.env, lane_models.Lane)
+        with (
+            patch.object(inventory, "read_snapshot", return_value=None),
+            patch.object(
+                lane_models, "data_health", return_value={product.id: home.DataHealth(True, "Backup overdue", "3 min ago")}
+            ),
+        ):
+            testing = model.new({"product_id": product.id, "lane": "testing"})
+            production = model.new({"product_id": product.id, "lane": "production"})
+            self.assertEqual((testing["backup_status"], testing["last_backup"]), ("Backup overdue", "3 min ago"))
+            self.assertFalse(production["backup_status"])
+            self.assertFalse(production["last_backup"])
 
     def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
         product = self._product(PRODUCT)

@@ -47,7 +47,8 @@ from launchplane.record import (
 )
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
-from launchplane.steps import Command, Outcome, PutBack, Sent, Stop
+from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
+from launchplane.telling import named
 from launchplane.updating import NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
@@ -80,6 +81,12 @@ def lock_requests(rows: models.BaseModel) -> None:
 
 def lock_lane(env: api.Environment, product: str, lane: str) -> None:
     env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
+
+
+def try_lane_turn(env: api.Environment, product: str, lane: str) -> bool:
+    env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
+    result = env.cr.fetchone()  # pyright: ignore[reportUnknownMemberType]
+    return bool(result and result[0])
 
 
 def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -> datetime | None:
@@ -217,6 +224,7 @@ class RequestStore:
     def matches_testing(row: Backup, proof: InvitationBackup) -> bool:
         return (
             BackupFacts.model_validate(row["facts"]) == proof.snapshot.facts
+            and row.captured_at == proof.snapshot.created.astimezone(UTC).replace(tzinfo=None)
             and (row.testing_build, row.testing_data_set) == (proof.build, proof.data_set)
             and not proof.snapshot.needs_refresh_at(proof.invited_at)
         )
@@ -245,6 +253,7 @@ class RequestStore:
                 or review["product_id"] != product
                 or review.build != row.accepted_build
                 or review.invited_at != row.invited_at
+                or (not row.release_retry and review["backup_id"] != backup)
                 or not review["decided_by_id"]
                 or not review.decided_at
                 or review["decided_by_id"] != row["asked_by_id"]
@@ -633,6 +642,23 @@ class RequestStore:
         with self.transaction() as env:
             rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "=", "working")])
             return {(str(row.product), str(row.lane)): Work(row.work) for row in rows}
+
+    def first_start_recorded(self, step: Initialize) -> bool:
+        with self.transaction() as env:
+            requests = records(env, MoveRequest)
+            lane = requests.search([*self.on_host(), ("product", "=", step.target.product), ("lane", "=", step.target.lane)])
+            if records(env, EventRecord).search_count(
+                [("attempt_id.request_id", "in", lane.ids), ("did", "=", named(step)), ("error", "=", False)], limit=1
+            ):
+                return True
+            origin = lane.filtered(lambda row: row.generation == step.found.first_start_generation)
+            for row in lane:
+                data_set = cast(dict[str, JsonValue], row["answer"] or {}).get("data_set")
+                if data_set == step.found.data_set:
+                    return True
+                if not data_set and row.release_verdict == Verdict.COMMITTED and (not origin or row.ids[0] >= origin.ids[0]):
+                    return True
+            return False
 
     def recent_cancels(self) -> list[Request]:
         since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=MINUTES_AN_ENDED_REQUEST_IS_SHOWN)

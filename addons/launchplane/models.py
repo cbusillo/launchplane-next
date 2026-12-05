@@ -92,7 +92,7 @@ def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[
         if health is None or (observed is None and product["description"] and product["description"].get("database")):
             result[key] = DataHealth(key in holds, "Backup unread", "")
             continue
-        age = health.verified[0].received_at if health.verified else None
+        age = health.verified[0].captured_at if health.verified else None
         needs_backup = not health.verified or health.testing_replica_missing or key in overdue
         described: dict[str, Any] = product["description"] or {}
         status = "Backup overdue" if described.get("database") and needs_backup else ""
@@ -166,9 +166,10 @@ class Lane(models.Model):
         facts = data_health(self["product_id"], inventory.read_snapshot(self.env))
         for lane in self:
             data = facts.get(lane["product_id"].id, DataHealth(False, "", ""))
-            lane.staff_testing = "Staff testing" if data.held and lane["lane"] == "testing" else False
-            lane.backup_status = data.status or False
-            lane.last_backup = data.backup_age or False
+            testing = lane["lane"] == "testing"
+            lane.staff_testing = "Staff testing" if data.held and testing else False
+            lane.backup_status = (data.status or False) if testing else False
+            lane.last_backup = (data.backup_age or False) if testing else False
 
     def _compute_problems(self) -> None:
         snapshot = read_inventory(self.env)
