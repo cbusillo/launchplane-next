@@ -21,7 +21,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from .backup_work import ProductionStorage
-from .backups import InvitationBackup
+from .backups import Backup, InvitationBackup
 from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import default_host_record, lane_host
@@ -156,7 +156,8 @@ def publish_review(
         and pending.build == proof.build
         and pending.baseline == reading.baseline
         and pending["client_id"] == product["client_id"]
-        and (intent is None or pending["backup_id"].id == values["accepted_backup_id"])
+        and pending["testing_id"] == testing
+        and pending["backup_id"].id == values["accepted_backup_id"]
     ):
         return pending
     source = description.odoo or description.publisher
@@ -465,6 +466,13 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> InvitationBa
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")
     if proof.snapshot.needs_refresh_at(datetime.now(UTC)):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
+    backup: Backup = review["backup_id"]
+    if (
+        review["testing_id"].generation != reading.testing
+        or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
+        or not reading.store.matches_testing(backup, proof)
+    ):
+        raise ReviewNotReady("The checked testing restore changed. Request a new release review.", "Testing operator")
     invited = review["invited_at"]
     if not isinstance(invited, datetime):
         raise Refused("The tested backup's review time could not be confirmed.")

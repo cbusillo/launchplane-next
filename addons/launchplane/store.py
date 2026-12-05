@@ -215,6 +215,7 @@ class RequestStore:
     def matches_testing(row: Backup, proof: InvitationBackup) -> bool:
         return (
             BackupFacts.model_validate(row["facts"]) == proof.snapshot.facts
+            and row.captured_at == proof.snapshot.created.astimezone(UTC).replace(tzinfo=None)
             and (row.testing_build, row.testing_data_set) == (proof.build, proof.data_set)
             and not proof.snapshot.needs_refresh_at(proof.invited_at)
         )
@@ -243,6 +244,7 @@ class RequestStore:
                 or review["product_id"] != product
                 or review.build != row.accepted_build
                 or review.invited_at != row.invited_at
+                or (not row.release_retry and review["backup_id"] != backup)
                 or not review["decided_by_id"]
                 or not review.decided_at
                 or review["decided_by_id"] != row["asked_by_id"]

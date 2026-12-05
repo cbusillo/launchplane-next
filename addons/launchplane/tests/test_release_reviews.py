@@ -22,7 +22,7 @@ from launchplane.host_backup import BackupRefusal, BackupStatus
 from launchplane.instance import LaneBuild, Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.record import Asked, Gate, Interrupted, Stands
+from launchplane.record import Asked, Gate, Interrupted, Refused, Stands
 from launchplane.storage import Storage
 
 from .. import release_reviews, requests
@@ -178,9 +178,10 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(mail.search([]), previous_mail)
         again = self._testing_request(BUILD)
         self._finish_testing(again, self.reading)
-        self.assertEqual(again["answer"]["release_review"]["review"], review.id)
-        self.assertEqual(reviews.search([("product_id", "=", self.product.id)]), review)
-        self.assertFalse(
+        replacement = reviews.browse(again["answer"]["release_review"]["review"])
+        self.assertNotEqual(replacement, review)
+        self.assertEqual(replacement["testing_id"], again)
+        self.assertTrue(
             notifications.search([("mail_message_id.model", "=", "launchplane.request"), ("mail_message_id.res_id", "=", again.id)])
         )
         self.assertEqual(mail.search([]), previous_mail)
@@ -406,9 +407,7 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
-            patch.object(
-                release_reviews, "observe", return_value=replace(self.reading, testing="new move", original="new baseline")
-            ) as observe,
+            patch.object(release_reviews, "observe", return_value=self.reading) as observe,
         ):
             first = self._post("accept")
             repeated = self._post("accept")
@@ -423,6 +422,57 @@ class TestReleaseReviews(HttpCase):
         if accepted is None:
             raise AssertionError("Acceptance did not produce a release.")
         self.assertEqual(accepted.invitation.build, BUILD)
+
+    def test_same_build_from_another_testing_move_needs_a_new_review(self) -> None:
+        newer = self._testing_request(BUILD, requested=False)
+        self._finish_testing(newer, self.reading)
+        reading = replace(self.reading, testing=str(newer.generation))
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=reading),
+        ):
+            refused = self._post("accept")
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertIn("checked testing restore changed", refused.json()["error"])
+            replacement = release_reviews.prepare_review(self.env, self.product, BUILD, "Updated testing restore")
+            repeated = release_reviews.prepare_review(self.env, self.product, BUILD, "Updated testing restore")
+        self.assertNotEqual(replacement, self.number)
+        self.assertEqual(replacement, repeated)
+
+    def test_same_testing_move_with_another_backup_needs_a_new_review(self) -> None:
+        snapshot = replace(self.proof.snapshot, guid="another")
+        self.env["launchplane.backup"].create(
+            receipt(self.product.ids[0], snapshot) | {"testing_build": BUILD, "testing_data_set": "testing"}
+        )
+        reading = replace(self.reading, proof=replace(self.proof, snapshot=snapshot))
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=reading),
+        ):
+            refused = self._post("accept")
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertIn("checked testing restore changed", refused.json()["error"])
+            replacement = release_reviews.prepare_review(self.env, self.product, BUILD, "Updated testing restore")
+        self.assertNotEqual(replacement, self.number)
+
+    def test_initial_release_cannot_substitute_a_different_backup_after_acceptance(self) -> None:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            answer = self._post("accept")
+        self.assertEqual(answer.status_code, 202, answer.text)
+        row = records(self.env, MoveRequest).browse(answer.json()["request"])
+        replacement = self.env["launchplane.backup"].create(
+            receipt(self.product.ids[0], replace(self.proof.snapshot, guid="another"))
+            | {"testing_build": BUILD, "testing_data_set": "testing"}
+        )
+        row.write({"accepted_backup_id": replacement.id})
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.accepted_release(str(row.generation))
 
     def test_wrong_or_missing_production_subject_leaves_the_accepted_release_waiting(self) -> None:
         self._sign_in(self.client)
