@@ -125,6 +125,8 @@ def authenticated(env: api.Environment, call: Call) -> bool:
         keys = cast(ApiKeys, cast(object, env["res.users.apikeys"]))
         # noinspection PyProtectedMember
         uid = keys._check_credentials(scope="launchplane", key=call.bearer)  # pyright: ignore[reportPrivateUsage]
+        if uid != env.uid and call.operation == "history":
+            uid = keys._check_credentials(scope="rpc", key=call.bearer)  # pyright: ignore[reportPrivateUsage]
         return uid == env.uid
     if not call.session_id:
         return False

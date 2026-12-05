@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from runpy import run_path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
 from unittest import TestCase
@@ -15,6 +16,7 @@ from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from requests import Response
 
+import launchplane.git_host as git_host
 import launchplane.host_backup as host_backup
 from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
@@ -26,7 +28,7 @@ from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Interrupted, Stands
 from launchplane.storage import Storage
 
-from .. import moves, release_reviews, requests
+from .. import moves, release_relay, release_reviews, requests
 from ..backup_work import matching_source_base
 from ..backups import InvitationBackup, receipt
 from ..boundary import process_secrets
@@ -379,6 +381,27 @@ class TestReleaseReviews(HttpCase):
         self.assertNotIn("Private rejection note", listing.text)
         self.assertEqual(self.url_open(f"/requests/{row.id}", headers=headers).status_code, 404)  # pyright: ignore[reportUnknownMemberType]
 
+    def test_a_new_client_can_accept_a_build_rejected_by_the_previous_client(self) -> None:
+        previous = records(self.env, ReleaseReview).browse(self.number)
+        previous._save_decision(self.client.ids[0], "reject", "Keep the previous layout")  # pyright: ignore[reportPrivateUsage]
+        self.product["client_id"] = self.other["partner_id"]
+        row = self._testing_request(BUILD)
+        self._finish_testing(row, self.reading)
+        review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
+        self.assertEqual(review["client_id"], self.other["partner_id"])
+        self.assertIsNone(review._refusal(accepting=True))  # pyright: ignore[reportPrivateUsage]
+
+    def test_upgrade_keeps_a_waiting_release_intent_able_to_open_its_review(self) -> None:
+        row = self._testing_request(BUILD)
+        row["release_client_id"] = False
+        self.env.flush_all()
+        migration = Path(__file__).resolve().parents[1] / "upgrades/20.0.1.19.0/post-release-client.py"
+        run_path(str(migration))["migrate"](self.env.cr, "")
+        self.env.invalidate_all()
+        self.assertEqual(row["release_client_id"], self.client["partner_id"])
+        self._finish_testing(row, self.reading)
+        self.assertTrue(row["answer"]["release_review"]["review"])
+
     def test_a_cancel_that_wins_before_completion_does_not_queue_the_invitation_refresh(self) -> None:
         row = self._testing_request(BUILD)
         taken = self.store.take_up(row.ids[0])
@@ -439,6 +462,58 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
         self.assertIn("Relayed by", page.text)
+
+    def test_a_client_permit_admits_a_publishing_run_without_an_administrator(self) -> None:
+        self.product["description"] = {
+            "publisher": {"repository": "owner/site", "workflow": ".github/workflows/build.yml", "image": "ghcr.io/owner/site"}
+        }
+        agent = cast(models.BaseModel, new_test_user(self.env, login="publishing-relay", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, run=123, release_changes="New layout")
+        permit = approve_relay(self.env(user=self.client.ids[0], su=False), asked, agent.ids[0])
+        body = {"run": 123, "release_changes": "New layout", "release_asked_by_id": self.client.id, "release_relay_permit": permit}
+        headers = {"Authorization": f"Bearer {reader_key(self.env, agent.ids[0])}"}
+        with (
+            patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
+            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+            patch.object(git_host, "published_build", return_value=BUILD),
+        ):
+            admitted = self.url_open(f"/lanes/{self.product.name}/testing/move", json=body, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(admitted.status_code, 202, admitted.text)
+        row = records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("run", "=", "123")])
+        self.assertEqual(row["asked_by_id"], agent)
+        self.assertEqual(row.build, BUILD)
+        self._finish_testing(row, self.reading)
+        review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
+        self.assertEqual(review["relayed_by_id"], agent)
+
+    def test_replaying_a_completed_relay_does_not_need_a_current_permit(self) -> None:
+        agent = cast(models.BaseModel, new_test_user(self.env, login="replay-relay", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="New layout")
+        permit = approve_relay(self.env(user=self.client.ids[0], su=False), asked, agent.ids[0])
+        body = {
+            "build": BUILD,
+            "release_changes": "New layout",
+            "release_asked_by_id": self.client.id,
+            "release_relay_permit": permit,
+        }
+        path = f"/lanes/{self.product.name}/testing/move"
+        headers = {"Authorization": f"Bearer {reader_key(self.env, agent.ids[0])}", "Idempotency-Key": "replay-relay"}
+        with (
+            patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
+            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+        ):
+            admitted = self.url_open(path, json=body, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(admitted.status_code, 202, admitted.text)
+        row = records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("asked_by_id", "=", agent.id)])
+        self._finish_testing(row, self.reading)
+        with patch.object(release_relay, "RELAY_VALIDITY", -timedelta(minutes=1)):
+            expired = approve_relay(self.env(user=self.client.ids[0], su=False), asked, agent.ids[0])
+        with patch.object(moves, "read_admission_gate", side_effect=AssertionError("Replay checked admission again")):
+            replay = self.url_open(path, json=body | {"release_relay_permit": expired}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertEqual(replay.headers["Location"], admitted.headers["Location"])
+        self.assertEqual(replay.json()["id"], row.id)
+        self.assertEqual(replay.json()["stands"], Stands.DONE)
 
     def test_invitation_respects_the_hold_and_uses_a_fresh_replica_without_capture(self) -> None:
         lanes = object.__new__(BedLanes)

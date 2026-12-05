@@ -20,5 +20,12 @@ def migrate(cr: Cursor, _version: str) -> None:
           FROM launchplane_release_review review
          WHERE request.release_client_id IS NULL AND request.product_id = review.product_id
            AND request.saved_answer->'release_review'->>'review' = review.id::text;
+
+        UPDATE launchplane_request request SET release_client_id = product.client_id
+          FROM launchplane_product product
+         WHERE request.release_client_id IS NULL AND request.product_id = product.id
+           AND request.lane = 'testing' AND request.work = 'moving'
+           AND request.stands IN ('waiting', 'working')
+           AND request.release_asked_by_id IS NOT NULL AND request.saved_release_changes IS NOT NULL;
         """
     )

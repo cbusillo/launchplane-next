@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import cast
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from zipfile import ZipFile
 
 from odoo import api, models
@@ -15,7 +15,7 @@ from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVari
 from launchplane.record import CarriesASecret, Gate, Reply
 from launchplane.secret_boundary import SECRET_REMOVED
 
-from .. import backups, boundary, inventory, moves
+from .. import backups, boundary, inventory, moves, operations
 from .. import requests as request_model
 from ..backup_work import ProductionStorage
 from ..boundary import process_secrets
@@ -166,6 +166,53 @@ class TestAnswerBoundary(HttpCase):
             self.assertEqual(reply.json(), [{"id": row.id, "error": SECRET_REMOVED, "answer": {"detail": SECRET_REMOVED}}])
         with cast(TestCase, self).assertRaises(AccessError):
             row.with_user(staff).read(["saved_error"])
+
+    def test_generic_rpc_key_reads_fresh_masked_diagnostics_through_reader_authentication(self) -> None:
+        witness = "rpc-fixture-host-only-secret"
+        row = self.env["launchplane.request"].create(
+            {
+                "product": "rpc-fixture",
+                "lane": "testing",
+                "work": "moving",
+                "stands": "failed",
+                "error": f"Check failed: {witness}",
+                "answer": {"detail": f"Saved result: {witness}"},
+            }
+        )
+        staff = cast(models.BaseModel, new_test_user(self.env, login="rpc-reader", groups="launchplane.group_staff"))  # pyright: ignore[reportUnknownArgumentType]
+        key = reader_key(self.env, staff.ids[0], scope="rpc")
+        host = Mock(id=724, address="rpc-fixture")
+        connection = Mock()
+
+        def request(_method: str, _url: str, body: str, _headers: object) -> None:
+            call = Call.model_validate_json(body)
+            actor = self.env(user=call.user, su=False)
+            result = perform_for_actor(actor, call)
+            response = MagicMock(status=200)
+            response.__enter__.return_value = response
+            response.read.return_value = result.model_dump_json().encode()
+            connection.getresponse.return_value = response
+
+        def fingerprints(_host: object, salt: str, _seconds: int) -> boundary.Masks:
+            return frozenset({boundary.fingerprint(witness, salt)})
+
+        connection.request.side_effect = request
+        with (
+            patch.object(moves, "request_host", return_value=host),
+            patch.object(boundary, "read_host_masks", side_effect=fingerprints),
+            patch.object(operations, "SocketConnection", return_value=connection),
+        ):
+            reply = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                "/json/2/launchplane.request/read",
+                headers={"Authorization": f"Bearer {key}"},
+                json={"ids": row.ids, "fields": ["error", "answer"]},
+            )
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(
+            reply.json(),
+            [{"id": row.id, "error": f"Check failed: {SECRET_REMOVED}", "answer": {"detail": f"Saved result: {SECRET_REMOVED}"}}],
+        )
+        connection.request.assert_called()
 
     def test_an_authorized_request_read_cleans_old_diagnostics_before_sending_them(self) -> None:
         process_secrets.note([WITNESS])

@@ -289,7 +289,7 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
 def inventory_hosts(env: api.Environment, products: set[int] | None) -> list[HostRecord]:
     hosts = attached_hosts(env, products)
     if products:
-        legacy = records(env, MoveRequest).search_count(
+        legacy = records(env(su=True), MoveRequest).search_count(
             [
                 ("product_id", "in", sorted(products)),
                 ("host_id", "=", False),
@@ -306,7 +306,7 @@ def inventory_hosts(env: api.Environment, products: set[int] | None) -> list[Hos
 
 def visible_generations(store: RequestStore, parts: OnHost, products: set[int]) -> set[str]:
     with store.transaction() as reader:
-        rows = records(reader, MoveRequest).search(
+        rows = records(reader(su=True), MoveRequest).search(
             [("generation", "in", sorted(part_generations(parts))), ("product_id", "in", sorted(products))]
         )
         return {str(row.generation) for row in rows}

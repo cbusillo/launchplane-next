@@ -36,7 +36,13 @@ class ReleaseReview(models.Model):
     def _was_rejected(self) -> bool:
         return bool(
             self.search_count(
-                [("product_id", "=", self["product_id"].id), ("build", "=", self.build), ("decision", "=", "reject")], limit=1
+                [
+                    ("product_id", "=", self["product_id"].id),
+                    ("client_id", "=", self["client_id"].id),
+                    ("build", "=", self.build),
+                    ("decision", "=", "reject"),
+                ],
+                limit=1,
             )
         )
 

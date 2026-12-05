@@ -19,7 +19,7 @@ from launchplane.instance import BACK_SOON, Unread, Verdict
 from launchplane.judge import Shown, Work, judge
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, why_not_cancelled
+from launchplane.record import Asked, CarriesASecret, Gate, Kept, RecordError, Refused, Stands, key_digest, why_not_cancelled
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
@@ -137,18 +137,43 @@ def names_build(build: str | None, run: int | None) -> bool:
     return (isinstance(build, str) and bool(build) and run is None) or (build is None and type(run) is int and run > 0)
 
 
+def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Response | None:
+    if not asked.release_changes:
+        return None
+    named = asked.model_copy(update={"release_asked_by_id": asked.release_asked_by_id or env.uid})
+    product = RequestStore.registration(env, asked.product).sudo()
+    previous = RequestStore.replay(env(su=True), key_digest(key), named, product, env.uid)
+    if previous is None:
+        return None
+    row = records(env, MoveRequest).browse(previous.id)
+    row.check_access("read")
+    response = json_response(history_for_request(row, previous.model_dump(mode="json")), HTTPStatus.ACCEPTED)
+    response.headers["Location"] = f"/requests/{previous.id}"  # pyright: ignore[reportUnknownMemberType]
+    return response
+
+
 def admit_request(env: api.Environment, asked: Asked, key: str, permit: str = "") -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
-    if not env.is_admin() and (asked.work is not Work.MOVE or is_control(asked.product, asked.lane) or asked.run is not None):
-        return error_response("Only the administrator can operate this lane or admit a publishing run.", HTTPStatus.FORBIDDEN)
+    if not env.is_admin() and (asked.work is not Work.MOVE or is_control(asked.product, asked.lane)):
+        return error_response("Only the administrator can operate this lane.", HTTPStatus.FORBIDDEN)
     if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
         return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if asked.lane == "production" and asked.work is not Work.END_MAINTENANCE:
         return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
+    return admit_allowed_request(env, asked, key, permit)
+
+
+def admit_allowed_request(env: api.Environment, asked: Asked, key: str, permit: str) -> http.Response:
     actor = env.user["id"]
     try:
+        if previous := replay_release(env, asked, key):
+            return previous
         asked, release_scope = release_asker(env, asked, permit)
+        if not env.is_admin() and asked.run is not None and not (release_scope and permit):
+            return error_response(
+                "Only the administrator or an authorized release relay can admit a publishing run.", HTTPStatus.FORBIDDEN
+            )
         target = lane_host(env, asked.product, asked.lane)
         if target is None:
             raise ProductError("This lane has no attached host.")
