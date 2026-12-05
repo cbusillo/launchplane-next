@@ -21,7 +21,19 @@ from launchplane.backup import BackupFacts, Snapshot, expired, snapshots_from_zf
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting, command_by_name
 from launchplane.instance import DataSet, is_generation
 from launchplane.steps import CloneDataSet
-from launchplane.zfs_clone import BACKUP, BIRTH, KEPT, OWNER, RESTORED, RESUME_GUID, RETIRED, TESTING_DATA, Filesystem, Inventory
+from launchplane.zfs_clone import (
+    BACKUP,
+    BIRTH,
+    COPY_OWNER,
+    KEPT,
+    OWNER,
+    RESTORED,
+    RESUME_GUID,
+    RETIRED,
+    TESTING_DATA,
+    Filesystem,
+    Inventory,
+)
 
 HELPER_IMAGE: Final = "launchplane-storage:2"
 STORAGE_READER: Final = "launchplane-storage-reader"
@@ -310,7 +322,9 @@ class Storage:
         return snapshots[0]
 
     def read_backups(self, *args: str) -> list[Snapshot]:
-        output = self.run("zfs", "get", "-Hp", "-o", "name,property,value,source", f"guid,creation,{BACKUP},{RESUME_GUID}", *args)
+        output = self.run(
+            "zfs", "get", "-Hp", "-o", "name,property,value,source", f"guid,creation,{BACKUP},{RESUME_GUID},{COPY_OWNER}", *args
+        )
         try:
             return snapshots_from_zfs(output)
         except (KeyError, ValueError, ValidationError) as error:
@@ -342,7 +356,7 @@ class Storage:
         copies = [
             copy
             for copy in (self.read_backups(*names) if names else [])
-            if copy.facts.product == product and copy.facts.lane == "testing"
+            if copy.facts.product == product and copy.facts.lane == "testing" and not copy.received
         ]
         if not copies and self.is_testing_copy(inventory, data_set):
             raise ContainerHostError(f"Storage could not read the checked snapshot of the refreshed testing data set {data_set}.")
@@ -372,12 +386,23 @@ class Storage:
             if each.received
             and each.facts.lane == "production"
             and each.facts.registration == registration
-            and inventory[each.name.partition("@")[0]].mounted == "no"
+            and self.is_private_replica(each, inventory)
         ]
         if not candidates:
             return []
         damage = self.reported_replica_damage()
         return [] if damage is None else [each for each in candidates if each.name.partition("@")[0] not in damage]
+
+    @staticmethod
+    def is_private_replica(snapshot: Snapshot, inventory: Inventory) -> bool:
+        parent = inventory.get(snapshot.name.partition("@")[0])
+        return (
+            snapshot.received
+            and snapshot.facts.lane == "production"
+            and snapshot.copy_owner in (None, f"{snapshot.facts.product}/testing")
+            and parent is not None
+            and parent.is_private_staging(f"{snapshot.facts.product}/production")
+        )
 
     def reported_replica_damage(self) -> frozenset[str] | None:
         pool = self.root.partition("/")[0]
@@ -392,15 +417,17 @@ class Storage:
         if damage is None or snapshot.partition("@")[0] in damage:
             raise ReplicaDamaged("ZFS reports data errors affecting the replica.")
 
-    def prune_backups(
-        self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset(), *, refresh_only: bool = False
+    def prune_refresh_copies(
+        self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset(), *, received: bool
     ) -> None:
         owned = [
             each
             for each in self.backups(product)
             if each.facts.registration == registration
             and each.facts.lane == "production"
-            and (not refresh_only or not each.facts.release_build)
+            and not each.facts.release_build
+            and each.received == received
+            and each.copy_owner in (None, f"{product}/testing")
         ]
         self.prune_snapshots(owned, now, restored)
 
@@ -421,13 +448,17 @@ class Storage:
     def restore(self, snapshot: Snapshot, lane: str, data_set: str, generation: str) -> None:
         if not is_generation(generation):
             raise ContainerHostRefused("The restore request does not identify a valid generation.")
-        if not snapshot.matches(self.read_backup(snapshot.name)):
+        actual = self.read_backup(snapshot.name)
+        if not snapshot.matches(actual):
             raise ReplicaDamaged("The replica's snapshot metadata did not match the verified backup.")
-        if snapshot.received:
+        inventory = self.inventory()
+        if actual.received or actual.facts.lane == "production":
+            if lane != "testing" or not self.is_private_replica(actual, inventory):
+                raise ContainerHostRefused("Production data can only be restored from private staging into testing.")
             self.require_readable_replica(snapshot.name)
         name, path = self.name(data_set), str(self.directory(data_set))
         owner = f"{snapshot.facts.product}/{lane}"
-        existing = self.inventory().get(name)
+        existing = inventory.get(name)
         if existing is None:
             self.run(
                 "zfs",

@@ -83,6 +83,12 @@ def lock_lane(env: api.Environment, product: str, lane: str) -> None:
     env.cr.execute("SELECT pg_advisory_xact_lock(2, hashtext(%s))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
 
 
+def try_lane_turn(env: api.Environment, product: str, lane: str) -> bool:
+    env.cr.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", [f"{product}/{lane}"])  # pyright: ignore[reportUnknownMemberType]
+    result = env.cr.fetchone()  # pyright: ignore[reportUnknownMemberType]
+    return bool(result and result[0])
+
+
 def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -> datetime | None:
     lock_lane(env, str(product["name"]), "testing")
     # noinspection PyProtectedMember
@@ -216,6 +222,7 @@ class RequestStore:
     def matches_testing(row: Backup, proof: InvitationBackup) -> bool:
         return (
             BackupFacts.model_validate(row["facts"]) == proof.snapshot.facts
+            and row.captured_at == proof.snapshot.created.astimezone(UTC).replace(tzinfo=None)
             and (row.testing_build, row.testing_data_set) == (proof.build, proof.data_set)
             and not proof.snapshot.needs_refresh_at(proof.invited_at)
         )
@@ -244,6 +251,7 @@ class RequestStore:
                 or review["product_id"] != product
                 or review.build != row.accepted_build
                 or review.invited_at != row.invited_at
+                or (not row.release_retry and review["backup_id"] != backup)
                 or not review["decided_by_id"]
                 or not review.decided_at
                 or review["decided_by_id"] != row["asked_by_id"]

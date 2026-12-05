@@ -22,7 +22,7 @@ The accepted mockup is revision 4 on the [Launchplane home mockups](https://clau
    - blue: Deploying
    - gray: waiting on someone (Awaiting approval, Staff testing)
 2. **Labels on the surface, sentences one click down.** A cell says "Stuck" and "PR #796 · Setup incomplete", never an explanation.
-3. **One fixed set of states, each with one meaning:** Healthy, Deploying, Down, Release failed, Stuck, Backup overdue, Backup unread, Awaiting approval, Staff testing, Not live, Paused. Backup unread means Launchplane could not read the backup storage or identify the data set testing serves. Add a state here before using it on a screen.
+3. **One fixed set of states, each with one meaning:** Healthy, Deploying, Down, Release failed, Stuck, Backup overdue, Backup unread, Awaiting approval, Staff testing, Not live, Paused. The production backup on Home is unread when the current host publication cannot be confirmed. Testing-copy status is separate and shown only for testing. Its existing warnings indicate an unavailable or overdue testing copy, not proof of a production backup. Add a state here before using it on a screen.
 4. **Down and Release failed are different.** Down means the site is not answering. Release failed means an update failed and the previous release still serves; say which release is live.
 5. **Never green without a fresh check.** A stale health check shows Stuck with its age.
 6. **No "you", no questions, no narration.** A decision is a one-line fact plus buttons: "Release 15 · No database changes · About 20 sec offline" with **Approve release** and **View changes**.

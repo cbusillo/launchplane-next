@@ -12,6 +12,7 @@ BIRTH: Final = "launchplane:release"
 BACKUP: Final = "launchplane:backup"
 RESTORED: Final = "launchplane:restored"
 RESUME_GUID: Final = "launchplane:resume-guid"
+COPY_OWNER: Final = "launchplane:copy-owner"
 TESTING_DATA: Final = "launchplane:testing-data"
 RETIRED: Final = "launchplane:retired"
 KEPT: Final = "launchplane:kept"
@@ -29,16 +30,20 @@ class Filesystem:
     testing_data: str = "-"
     retired: str = "-"
     kept: str = "-"
+    canmount: str = "-"
 
     def mounted_at(self, owner: str, path: str) -> bool:
         return self.owner == owner and self.mounted == "yes" and self.path == path
+
+    def is_private_staging(self, owner: str) -> bool:
+        return self.owner == owner and self.mounted == "no" and self.path == "none" and self.canmount == "off"
 
 
 type Inventory = dict[str, Filesystem]
 
 
 def inventory(run: Callable[..., str], root: str) -> Inventory:
-    fields = f"name,origin,mounted,mountpoint,{OWNER},{BIRTH},{RESTORED},{TESTING_DATA},{RETIRED},{KEPT}"
+    fields = f"name,origin,mounted,mountpoint,{OWNER},{BIRTH},{RESTORED},{TESTING_DATA},{RETIRED},{KEPT},canmount"
     rows = run("zfs", "list", "-H", "-r", "-t", "filesystem,snapshot", "-o", fields, root)
     try:
         entries = [Filesystem(*row) for row in csv.reader(rows.splitlines(), delimiter="\t")]

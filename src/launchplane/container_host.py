@@ -945,6 +945,8 @@ class ContainerHost:
     def restore_data_set(self, restore: RestoreDataSet) -> None:
         if restore.snapshot.facts.product != restore.product:
             raise ContainerHostRefused("The backup belongs to a different product.")
+        if restore.snapshot.facts.lane == "production" and (restore.lane != "testing" or not restore.scrub_odoo_files):
+            raise ContainerHostRefused("Production data must enter testing through the private scrub path.")
         self.discard_restores(restore.product, restore.lane, restore.generation, other_than=restore.data_set)
         self.require_idle_storage(restore.data_set, (), stopped_too=True)
         self.prepare_restore_network(restore)

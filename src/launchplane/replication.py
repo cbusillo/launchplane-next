@@ -23,7 +23,7 @@ from requests.exceptions import RequestException
 from launchplane.backup import Snapshot
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_result
 from launchplane.storage import HELPER_IMAGE, Storage, storage_helper
-from launchplane.zfs_clone import BACKUP, OWNER, RESUME_GUID
+from launchplane.zfs_clone import BACKUP, COPY_OWNER, OWNER, RESUME_GUID
 
 TRANSFER_SECONDS: Final = 3600
 RECEIVE_CLOSE_CHECKS: Final = 150
@@ -202,7 +202,20 @@ def completed_replica(target: Storage, name: str, snapshot: Snapshot) -> Snapsho
             return None
         target.run("zfs", "set", f"{BACKUP}={snapshot.facts.model_dump_json()}", name)
         copies = target.read_backups(name)
-    return copies[0] if len(copies) == 1 and copies[0].received and snapshot.matches(copies[0]) else None
+    if len(copies) != 1 or not snapshot.matches(copies[0]) or not target.is_private_replica(copies[0], target.inventory()):
+        return None
+    if copies[0].copy_owner is not None:
+        return copies[0]
+    target.run("zfs", "set", f"{COPY_OWNER}={snapshot.facts.product}/testing", name)
+    copies = target.read_backups(name)
+    return (
+        copies[0]
+        if len(copies) == 1
+        and copies[0].copy_owner == f"{snapshot.facts.product}/testing"
+        and snapshot.matches(copies[0])
+        and target.is_private_replica(copies[0], target.inventory())
+        else None
+    )
 
 
 def transfer_label(source: BackupHost, target: BackupHost, snapshot: Snapshot, destination: str) -> str:
@@ -293,6 +306,8 @@ def transfer(
         "mountpoint=none",
         "-o",
         f"{OWNER}={owner}",
+        "-o",
+        f"{COPY_OWNER}={snapshot.facts.product}/testing",
         destination,
     ]
     try:
@@ -304,7 +319,11 @@ def transfer(
 def verify_source(storage: Storage, snapshot: Snapshot, base: ReplicaBase | None) -> None:
     names = (snapshot.name, base.source.name) if base else (snapshot.name,)
     generations = {name: storage.backup_generation(name) for name in names}
-    actual = {each.name: each for each in storage.read_backups(*names) if each.facts.generation == generations.get(each.name)}
+    actual = {
+        each.name: each
+        for each in storage.read_backups(*names)
+        if not each.received and each.facts.generation == generations.get(each.name)
+    }
     if snapshot.name not in actual or not snapshot.matches(actual[snapshot.name]):
         raise ContainerHostRefused("The source no longer has the requested backup snapshot.")
     if base and (base.source.name not in actual or not base.source.matches(actual[base.source.name])):
@@ -342,14 +361,14 @@ def receive_backup(
     verify_replication_source(source.storage, target.storage, snapshot, destination, base)
     name = f"{destination}@{snapshot.facts.generation}"
     inventory = target.storage.inventory()
+    if destination in inventory and not inventory[destination].is_private_staging(f"{snapshot.facts.product}/production"):
+        raise ContainerHostRefused("The backup destination is not private staging.")
     if name in inventory:
-        if inventory[destination].mounted == "no" and (completed := completed_replica(target.storage, name, snapshot)):
+        if completed := completed_replica(target.storage, name, snapshot):
             return ReceivedBackup(completed, 0)
         raise ContainerHostRefused("The replica already has a different snapshot under this name.")
     resume = None
     if destination in inventory and base is None:
-        if inventory[destination].mounted != "no":
-            raise ContainerHostRefused("The interrupted backup destination is not private.")
         resume = resume_full(target.storage, destination, snapshot)
     if destination not in inventory and base is not None:
         raise ContainerHostRefused("The destination does not match the requested incremental or full backup.")
