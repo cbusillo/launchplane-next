@@ -316,10 +316,9 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
         return {"waiting": "Standing acceptance. No Client review.", "next_actor": "Release requester"}
     if opening.refresh is not None:
         try:
-            reason, actor = store.invitation_refresh(env, opening.refresh, product.ids[0])
+            return store.invitation_refresh(env, opening.refresh, product.ids[0])
         except (Refused, CarriesASecret, ProductError) as error:
             return {"waiting": str(error), "next_actor": "Control administrator"}
-        return {"waiting": reason, "next_actor": actor}
     if opening.reading is None:
         return {"waiting": opening.reason, "next_actor": opening.actor}
     try:
@@ -337,7 +336,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
                 "waiting": "The Client has no readable notification destination.",
                 "next_actor": "Control administrator",
             }
-    return {"review": review.ids[0], "waiting": "Awaiting approval", "next_actor": str(review["client_id"].name)}
+    return {"review": review.ids[0]}
 
 
 def save_opening(row: MoveRequest, opening: Opening, store: RequestStore) -> None:
@@ -482,6 +481,8 @@ def refusal_actor(refusal: str) -> str:
 
 
 def review_wait(review: ReleaseReview) -> dict[str, JsonValue] | None:
+    if review["product_id"]["client_id"] != review["client_id"] or review["product_id"]["director_standing"]:
+        return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
     blocker = release_blocker(release_work(review), str(review.build))
@@ -497,33 +498,114 @@ def review_wait(review: ReleaseReview) -> dict[str, JsonValue] | None:
     return None
 
 
+def invitation_review(row: MoveRequest, number: int) -> ReleaseReview:
+    review = records(row.env(su=True), ReleaseReview).browse(number).exists()
+    if not review or review["product_id"] != row["product_id"]:
+        raise NotFound("No release review is available for this request.")
+    return review
+
+
+def refresh_wait(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    number = saved.get("refresh")
+    if type(number) is not int:
+        return saved
+    refresh = records(row.env(su=True), MoveRequest).browse(number).exists()
+    if not refresh or refresh["product_id"] != row["product_id"] or refresh.work != Work.REFRESH:
+        return {"waiting": "The testing refresh could not be read.", "next_actor": "Testing operator"}
+    if refresh.stands in (Stands.WAITING, Stands.WORKING):
+        return saved | {
+            "waiting": str(refresh.wait_reason or f"Waiting for testing refresh {number}."),
+            "next_actor": str(refresh.next_actor or "Lane worker"),
+        }
+    return {
+        "refresh": number,
+        "waiting": f"Testing refresh {number} {refresh.stands}.",
+        "next_actor": "Release requester" if refresh.stands in (Stands.REPLACED, Stands.CANCELLED) else "Testing operator",
+    }
+
+
 def live_invitation(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, JsonValue]:
     number = saved.get("review")
     if type(number) is not int:
-        return saved
-    review = records(row.env(su=True), ReleaseReview).browse(number).exists()
-    if not review or review["product_id"] != row["product_id"]:
-        return saved
+        return refresh_wait(row, saved)
+    try:
+        review = invitation_review(row, number)
+    except NotFound:
+        return {"waiting": "The release review could not be read.", "next_actor": "Release requester"}
     if review.decision:
-        request_row = review._request()  # pyright: ignore[reportPrivateUsage]
-        return {
-            "review": number,
-            "decision": str(review.decision),
-            "request": request_row.ids[0] if request_row else None,
-            "waiting": request_row.wait_reason or None,
-            "next_actor": request_row.next_actor or None,
-        }
+        return decision_state(review)
     if wait := review_wait(review):
         return {"review": number, "waiting": wait["error"], "next_actor": wait["next_actor"]}
-    return saved
+    return {"review": number, "waiting": "Checking the release review.", "next_actor": "Testing operator"}
 
 
-def review_status(env: api.Environment, number: int) -> Reply:
+def decision_state(review: ReleaseReview) -> dict[str, JsonValue]:
+    request_row = review._request()  # pyright: ignore[reportPrivateUsage]
+    return {
+        "review": review.ids[0],
+        "decision": str(review.decision),
+        "request": request_row.ids[0] if request_row else None,
+        "request_state": str(request_row.stands) if request_row else None,
+        "waiting": request_row.wait_reason or None,
+        "next_actor": request_row.next_actor or None,
+    }
+
+
+def request_review(env: api.Environment, number: int) -> ReleaseReview:
+    row = records(env, MoveRequest).search([("id", "=", number)], limit=1)
+    answer: dict[str, JsonValue] = row["answer"] or {} if row else {}
+    saved = answer.get("release_review")
+    if not isinstance(saved, dict) or type(review := saved.get("review")) is not int:
+        raise NotFound("No release review is available for this request.")
+    return invitation_review(row, review)
+
+
+def project_review_answer(env: api.Environment, number: int, answer: dict[str, JsonValue] | None) -> dict[str, JsonValue] | None:
+    if not answer:
+        return answer
+    saved = answer.get("release_review")
+    if (
+        not isinstance(saved, dict)
+        or type(saved.get("review")) is not int
+        or saved.get("decision")
+        or saved.get("waiting") not in (None, "Checking the release review.", "Awaiting approval")
+    ):
+        return answer
     try:
-        review = review_for(env, number)
+        reply = call_operation(env, "release_status", {"number": number, "request": True}, seconds=45)
+        status = reply.body if isinstance(reply.body, dict) else {}
+    except OperationsUnavailable:
+        status = {}
+    projected = dict(answer)
+    if status.get("decision"):
+        projected["release_review"] = status
+    else:
+        waiting = status.get("error") or (
+            "Awaiting approval" if status.get("next_actor") else "Could not confirm the release review."
+        )
+        projected["release_review"] = {
+            "review": saved["review"],
+            "waiting": waiting,
+            "next_actor": status.get("next_actor") or "Testing operator",
+        }
+    return projected
+
+
+def review_status(env: api.Environment, number: int, *, request: bool = False) -> Reply:
+    try:
+        review = request_review(env, number) if request else review_for(env, number)
+        if request and review.decision:
+            return Reply(status=200, body=decision_state(review))
+        if request and not review["notice_id"]:
+            return Reply(
+                status=409,
+                body={"error": "The Client has no readable notification destination.", "next_actor": "Control administrator"},
+            )
         if wait := review_wait(review):
             return Reply(status=409, body=wait)
-        reading = observe(env, review["product_id"], str(review.build))
+        reading = observe(review.env, review["product_id"], str(review.build))
+        if request and review.decision:
+            return Reply(status=200, body=decision_state(review))
         match_review(review, reading)
         return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
     except NotFound as error:

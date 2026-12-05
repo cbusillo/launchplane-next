@@ -203,7 +203,11 @@ def launchplane_model() -> str | None:
 
 def history_for_request(row: MoveRequest, body: JsonValue, checks: HistoryChecks | None = None) -> JsonValue:
     from .moves import request_host
+    from .release_reviews import project_review_answer
 
+    if isinstance(body, dict) and isinstance(answer := body.get("answer"), dict):
+        body = dict(body)
+        body["answer"] = project_review_answer(row.env, row.ids[0], answer)
     try:
         target = request_host(row)
     except ContainerHostError:

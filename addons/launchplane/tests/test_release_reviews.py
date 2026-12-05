@@ -244,7 +244,20 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNone(result["waiting"])
 
     def test_newer_completion_replaces_a_refresh_for_an_obsolete_build(self) -> None:
-        older = self._testing_request(BUILD, refresh=True)
+        intent = Asked(
+            product=str(self.product.name),
+            lane="testing",
+            work=Work.MOVE,
+            build=BUILD,
+            release_changes="Old layout",
+            release_asked_by_id=self.env.uid,
+        )
+        admitted = self.store.admit(intent, self.env.uid, "old-refresh")
+        old_move = records(self.env, MoveRequest).browse(admitted.id)
+        self._finish_testing(
+            old_move, InvitationRefresh(Asked(product=intent.product, lane="testing", work=Work.REFRESH, build=BUILD))
+        )
+        older = records(self.env, MoveRequest).browse(old_move["answer"]["release_review"]["refresh"])
         newer = f"fixture@sha256:{'c' * 64}"
         row = self._testing_request(newer)
         asked = Asked(product=str(self.product.name), lane="testing", work=Work.REFRESH)
@@ -257,6 +270,40 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertEqual(len(pending), 1)
         self.assertFalse(pending.build)
+        replay = self.store.admit(intent, self.env.uid, "old-refresh")
+        result = (replay.answer or {})["release_review"]
+        self.assertIn("replaced", result["waiting"])
+        self.assertEqual(result["next_actor"], "Release requester")
+
+    def test_replay_reads_testing_after_an_unrequested_newer_move(self) -> None:
+        intent = Asked(
+            product=str(self.product.name),
+            lane="testing",
+            work=Work.MOVE,
+            build=BUILD,
+            release_changes="Old layout",
+            release_asked_by_id=self.env.uid,
+        )
+        admitted = self.store.admit(intent, self.env.uid, "old-review")
+        row = records(self.env, MoveRequest).browse(admitted.id)
+        self._finish_testing(row, self.reading)
+        newer = self._testing_request(f"fixture@sha256:{'c' * 64}", requested=False)
+        self._finish_testing(newer, self.reading)
+        replay = self.store.admit(intent, self.env.uid, "old-review")
+        with patch.object(release_reviews, "observe", side_effect=Stopped("The requested build must pass testing.")):
+            status = release_reviews.review_status(self.env, replay.id, request=True)
+            self.assertEqual(status.status, 409)
+            self.assertEqual(
+                release_reviews.review_status(self.env(user=self.other.ids[0], su=False), replay.id, request=True).status, 404
+            )
+        with patch.object(release_reviews, "call_operation", return_value=status):
+            projected = release_reviews.project_review_answer(self.env, replay.id, replay.answer) or {}
+        result = projected["release_review"]
+        if not isinstance(result, dict):
+            self.fail("The replay did not report review status.")
+            return
+        self.assertIn("must pass testing", str(result["waiting"]))
+        self.assertEqual(result["next_actor"], "Testing operator")
 
     def test_waiting_refresh_disables_acceptance_and_names_the_actor(self) -> None:
         self._testing_request(BUILD, refresh=True)
@@ -409,7 +456,8 @@ class TestReleaseReviews(HttpCase):
         with (
             TemporaryDirectory() as folder,
             patch.object(host_backup, "STATUS_DIRECTORY", Path(folder)),
-            patch.object(lanes, "require_tested_release", return_value=self.proof) as tested,
+            patch.object(lanes, "require_invitation_backup") as tested,
+            patch.object(lanes, "testing_for_invitation", side_effect=Stopped("Testing now serves the newer build.")) as testing,
         ):
             for publication in (None, status, status.model_copy(update={"valid_until": now})):
                 if publication is not None:
@@ -418,10 +466,29 @@ class TestReleaseReviews(HttpCase):
                     lanes.require_release_start(accepted, BASELINE, str(row.generation), check)
                 self.assertEqual(wait.exception.actor, "Infrastructure operator")
             tested.assert_not_called()
+            newer = f"fixture@sha256:{'c' * 64}"
+            self.backup.write({"testing_build": newer})
+            with patch.object(
+                release_reviews, "observe", return_value=replace(self.reading, proof=replace(self.proof, build=newer))
+            ):
+                release_reviews.prepare_review(self.env, self.product, newer, "Newer unanswered review")
             (Path(folder) / "shared.json").write_text(
                 status.model_copy(update={"subject": "pool/this-production"}).model_dump_json()
             )
             self.assertEqual(lanes.require_release_start(accepted, BASELINE, str(row.generation), check), self.proof)
+            lanes.verify_release_testing(Mock(switching=True), self.proof, check)
+            tested.assert_called_with(self.proof)
+            testing.assert_not_called()
+
+    def test_accepted_retry_with_unavailable_proof_waits_even_if_testing_has_moved(self) -> None:
+        lanes = object.__new__(BedLanes)
+        with (
+            patch.object(lanes, "require_invitation_backup", side_effect=RefreshWaiting("Proof unavailable.", "Storage operator")),
+            patch.object(lanes, "testing_for_invitation", side_effect=Stopped("A newer build serves testing.")),
+            cast(TestCase, self).assertRaises(RefreshWaiting) as waiting,
+        ):
+            lanes.require_tested_release(self.proof, retry_generation="retry")
+        self.assertEqual(waiting.exception.actor, "Storage operator")
 
     def test_a_newer_build_can_replace_a_reopened_release_waiting_for_host_backup(self) -> None:
         self._sign_in(self.client)

@@ -494,11 +494,11 @@ class RequestStore:
 
         return self.keep(asked, by, digest, build, source, verified_product_id)
 
-    def invitation_refresh(self, env: api.Environment, asked: Asked, registration: int) -> tuple[str, str]:
+    def invitation_refresh(self, env: api.Environment, asked: Asked, registration: int) -> dict[str, JsonValue]:
         lock_lane(env, asked.product, "testing")
         lane = records(env, LaneRegistration).search([("product_id", "=", registration), ("name", "=", "testing")], limit=1)
         if lane.hold_since:
-            return "Staff testing. Clear the hold and request a testing refresh.", "Tester"
+            return {"waiting": "Staff testing. Clear the hold and request a testing refresh.", "next_actor": "Tester"}
         pending = records(env, MoveRequest).search(
             [
                 ("product_id", "=", registration),
@@ -509,10 +509,18 @@ class RequestStore:
             limit=1,
         )
         if pending:
-            return f"Waiting for testing refresh request {pending.id}.", str(pending.next_actor or "Lane worker")
+            return {
+                "refresh": pending.ids[0],
+                "waiting": f"Waiting for testing refresh request {pending.id}.",
+                "next_actor": str(pending.next_actor or "Lane worker"),
+            }
         self.gate.refuse(*said(asked))
         request = self.keep(asked, SUPERUSER_ID, key_digest(uuid4().hex), asked.build, None, registration, transaction=env)
-        return f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.", "Lane worker"
+        return {
+            "refresh": request.id,
+            "waiting": f"Testing needs a verified backup restore before its invitation. Refresh request {request.id}.",
+            "next_actor": "Lane worker",
+        }
 
     def keep(
         self,

@@ -172,6 +172,9 @@ def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response
         env.cr.rollback()
         store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
         admitted = store.admit(asked, actor, key)
+        from .release_reviews import project_review_answer
+
+        admitted = admitted.model_copy(update={"answer": gate.clean(project_review_answer(env, admitted.id, admitted.answer))})
         return located(admitted, admitted.id)
     except Refused as error:
         return error_response(str(error), HTTPStatus.CONFLICT)

@@ -271,8 +271,8 @@ class BedLanes(Lanes):
         if defer:
             raise InvitationRefresh(asked)
         with self.store.transaction() as env:
-            reason, actor = self.store.invitation_refresh(env, asked, registration)
-        raise RefreshWaiting(reason, actor)
+            wait = self.store.invitation_refresh(env, asked, registration)
+        raise RefreshWaiting(str(wait["waiting"]), str(wait["next_actor"]))
 
     def testing_for_invitation(self, product: str, build: str) -> LaneReading:
         testing = self.read(Scope(lane=(product, "testing"), web_addresses=True)).lane(product, "testing")
@@ -471,16 +471,22 @@ class BedLanes(Lanes):
         return self.require_tested_release(accepted.invitation, retry_generation=generation if accepted.retry else None)
 
     def require_tested_release(self, proof: InvitationBackup, *, retry_generation: str | None = None) -> InvitationBackup:
-        testing = self.testing_for_invitation(proof.product, proof.build)
-        if serving_data_set(testing) != proof.data_set:
+        try:
+            self.require_invitation_backup(proof)
+            return proof
+        except RefreshWaiting as waiting:
             if retry_generation is None:
-                raise Stopped("Testing now serves from different data. A new review is needed.")
-            tested, _ = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC))
-            if tested is None:
-                raise RefreshWaiting("The refreshed testing copy needs a verified backup.", "Testing operator")
-            proof = replace(tested, invited_at=proof.invited_at)
-            self.store.bind_retry_backup(retry_generation, proof)
+                raise
+            try:
+                testing = self.testing_for_invitation(proof.product, proof.build)
+            except Stopped:
+                raise waiting from None
+        tested, _ = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC))
+        if tested is None:
+            raise RefreshWaiting("The refreshed testing copy needs a verified backup.", "Testing operator")
+        proof = replace(tested, invited_at=proof.invited_at)
         self.require_invitation_backup(proof)
+        self.store.bind_retry_backup(retry_generation, proof)
         return proof
 
     def require_invitation_backup(self, proof: InvitationBackup) -> None:

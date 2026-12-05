@@ -148,6 +148,8 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
     if call.operation == "release_status":
         from .release_reviews import review_status
 
+        if call.arguments.get("request") is True:
+            return review_status(env, number, request=True)
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return review_status(env, number)
