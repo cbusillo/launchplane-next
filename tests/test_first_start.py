@@ -6,8 +6,9 @@ from pydantic import ValidationError
 
 from launchplane.act import Cancelled, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
+from launchplane.data_set import FIRST_SET_UP_SCRIPT, SET_UP_COMPLETE, SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
-from launchplane.instance import new_generation
+from launchplane.instance import InstanceState, new_generation
 from launchplane.product import Product
 from launchplane.steps import Initialize
 from launchplane.telling import NOBODY, Witness
@@ -181,6 +182,65 @@ def test_a_listening_postgres_that_confirms_app_is_missing_sets_the_pair_aside(m
     host.initialize(step, NOBODY)
     aside.assert_called_once_with(step)
     install.assert_not_called()
+
+
+@pytest.mark.parametrize("setup", ["interrupted", "completed", "legacy"])
+def test_only_a_proven_incomplete_postgres_setup_sets_aside_an_unreadable_pair(setup: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "bed")
+    database = D1.databases[0].model_copy(update={"state": InstanceState.RESTARTING, "accepts_connections": None})
+    directory = "/var/lib/postgresql/18/docker"
+    files = {f"{directory}/PG_VERSION": b"18\n"}
+    files[str(SET_UP_PATH)] = (SET_UP_SCRIPT if setup == "legacy" else FIRST_SET_UP_SCRIPT).encode()
+    if setup == "completed":
+        files[f"{directory}/{SET_UP_COMPLETE}"] = b""
+    server = RecordingContainer(database.container, {}, [f"PGDATA={directory}"], files, status="restarting")
+    docker.containers.by_name[database.container] = server
+    found = D1.model_copy(update={"databases": (database,), "first_start_generation": GENERATION})
+    await_database = Mock(side_effect=ContainerHostError("no connection"))
+    aside = Mock()
+    monkeypatch.setattr(host, "await_database", await_database)
+    monkeypatch.setattr(host, "set_aside", aside)
+    step = Initialize(BUILD_A, found, ("install",))
+    original = files.copy()
+    if setup == "interrupted":
+        host.initialize(step, NOBODY)
+        assert server.status == "exited"
+        aside.assert_called_once_with(step)
+        await_database.assert_not_called()
+    else:
+        with pytest.raises(ContainerHostError, match="no connection"):
+            host.initialize(step, NOBODY)
+        assert server.status == "restarting"
+        aside.assert_not_called()
+    assert server.files == original and not server.removed
+
+
+def test_starting_an_existing_cluster_does_not_claim_that_its_setup_is_incomplete() -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "bed")
+    pair = f"first-{GENERATION}-1"
+    directory = "/var/lib/postgresql/18/docker"
+    server = RecordingContainer(
+        "database",
+        data_set_labels("site", "testing", pair),
+        [f"PGDATA={directory}"],
+        {f"{directory}/PG_VERSION": b"18\n", str(SET_UP_PATH): SET_UP_SCRIPT.encode()},
+        status="exited",
+    )
+    docker.containers.by_name[server.name] = server
+    host.start_database(server.name)
+    assert server.files[str(SET_UP_PATH)] == SET_UP_SCRIPT.encode() and server.status == "running"
+
+
+def test_a_routed_first_start_with_a_restarting_database_is_not_replaced() -> None:
+    database = D1_WITH_FILES.databases[0].model_copy(update={"state": InstanceState.RESTARTING, "accepts_connections": None})
+    found = D1_WITH_FILES.model_copy(update={"databases": (database,), "first_start_generation": EARLIER})
+    proxy = Given((OLD_WITH_FILES,), SERVING, data_sets=(found,)).proxy()
+    with pytest.raises(Stopped, match="is restarting"):
+        lanes_on(proxy, first_start_product()).move(BUILD_A, GENERATION, 1)
+    assert proxy.written and proxy.host.data_sets == {found.data_set: found}
+    assert all("initialize" not in action for action in proxy.host.actions)
 
 
 def test_a_later_move_removes_an_unheld_initializer_login_from_a_set_aside_pair() -> None:

@@ -5,6 +5,7 @@ import shlex
 import subprocess
 import uuid
 from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -562,6 +563,62 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     assert kept["data_set"] == original["data_set"] != ended["answer"]["data_set"]
     assert kept["volumes"] == original["volumes"] and kept["files"] == original["files"]
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
+
+
+def kill_during_initdb(product: str) -> str:
+    select = f"docker ps -q --filter label=launchplane.product={product} --filter label=launchplane.part=database"
+    probe = """\
+for n in $(seq 1500); do
+    if test -s "$PGDATA/PG_VERSION" && p=$(pidof initdb) && kill -STOP "$p"; then
+        pg_isready -q -U postgres && exit 2
+        exit 0
+    fi
+    sleep .01
+done
+exit 1
+"""
+    return (
+        on_scratch(
+            f"""set -eu
+for n in $(seq 3000); do
+    db=$({select})
+    if [ -n "$db" ]; then
+        docker exec "$db" sh -ec {shlex.quote(probe)}
+        docker inspect --format '{{{{.Name}}}}' "$db"
+        docker kill "$db" >/dev/null
+        exit 0
+    fi
+    sleep .02
+done
+exit 1"""
+        )
+        .strip()
+        .removeprefix("/")
+    )
+
+
+@pytest.mark.parametrize("odoo", [("base",)], indirect=True)
+def test_first_start_killed_during_initdb_opens_on_a_fresh_pair(odoo: str) -> None:
+    with ThreadPoolExecutor(max_workers=1) as watcher:
+        killed = watcher.submit(kill_during_initdb, odoo)
+        status, asked = ask(f"/lanes/{odoo}/testing/move", {"run": RUN})
+        assert status == 202, asked
+        database = killed.result(timeout=120)
+    ended = request_ended(asked["id"], seconds=UPDATE_DEADLINE_SECONDS, with_answer=True)
+    assert ended["stands"] == "done", ended
+    pairs = first_start_pairs(odoo)
+    [kept] = [pair for pair in pairs if pair["set_aside"]]
+    [active] = [pair for pair in pairs if not pair["set_aside"]]
+    assert ended["answer"]["data_set"] == active["data_set"] != kept["data_set"]
+    [server] = kept["databases"]
+    assert server["container"] == database and server["state"] == "stopped"
+    assert kept["volumes"] and kept["files"]
+    assert on_scratch(f"docker volume inspect {shlex.join(kept['volumes'] + kept['files'])} >/dev/null; echo kept").strip() == "kept"
+    inventory = bed.read_running()
+    [lane] = [each for each in inventory["lanes"] if each["product"] == odoo]
+    assert lane["condition"] == "good"
+    [address] = [each for each in inventory["web_addresses"] if each["product"] == odoo]
+    assert address["answers"] and address["sends_to_container"] == ended["answer"]["container_receiving_visitors"]
 
 
 @pytest.mark.parametrize(
