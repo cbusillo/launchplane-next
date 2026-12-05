@@ -617,6 +617,7 @@ def interrupted_first_start(move: Move, found: DataSet | None, odoo: Odoo | None
         and found.first_start_generation
         and not found.set_aside
         and not found.initializer
+        and found.commit_seen is None
         and not move.lane.instances
         and not move.lane.route.names
         and len(found.databases) == 1
@@ -630,7 +631,7 @@ def interrupted_first_start(move: Move, found: DataSet | None, odoo: Odoo | None
         for finding in move.judged.about_data_set(found)
     ):
         return None
-    return Initialize(move.target, found, odoo.initialize(found.data_set))
+    return Initialize(move.target, found, odoo.initialize(found.data_set), unopened=True)
 
 
 def resolve_first_start(

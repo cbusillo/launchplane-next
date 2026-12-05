@@ -5,7 +5,6 @@ import shlex
 import subprocess
 import uuid
 from collections.abc import Callable, Generator, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +13,7 @@ from urllib.parse import urlunsplit
 import pytest
 import requests
 
+from launchplane.data_set import SET_UP_COMPLETE, SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.host_images import PULL_SECONDS
 from launchplane.odoo import FILES_PATH, SERVER, UPDATE_DEADLINE_SECONDS, USER
 from launchplane.product import Product
@@ -565,45 +565,60 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
 
 
-def kill_during_initdb(product: str) -> str:
-    select = f"docker ps -q --filter label=launchplane.product={product} --filter label=launchplane.part=database"
-    probe = """\
-for n in $(seq 1500); do
-    if test -s "$PGDATA/PG_VERSION" && p=$(pidof initdb) && kill -STOP "$p"; then
-        pg_isready -q -U postgres && exit 2
-        exit 0
-    fi
-    sleep .01
-done
-exit 1
+def hold_initdb(database: str) -> None:
+    wrapper = """#!/bin/sh
+echo $$ > /tmp/held-initdb
+while [ ! -e /tmp/release-initdb ]; do sleep .02; done
+exec /usr/local/bin/initdb-real "$@"
 """
-    return (
-        on_scratch(
-            f"""set -eu
-for n in $(seq 3000); do
-    db=$({select})
-    if [ -n "$db" ]; then
-        docker exec "$db" sh -ec {shlex.quote(probe)}
-        docker inspect --format '{{{{.Name}}}}' "$db"
-        docker kill "$db" >/dev/null
-        exit 0
-    fi
-    sleep .02
-done
-exit 1"""
-        )
-        .strip()
-        .removeprefix("/")
+    on_scratch(
+        f"""set -eu
+folder=$(mktemp -d)
+trap 'rm -rf "$folder"' EXIT
+docker cp {database}:/usr/local/bin/initdb "$folder/initdb-real"
+docker cp "$folder/initdb-real" {database}:/usr/local/bin/initdb-real
+printf %s {shlex.quote(wrapper)} > "$folder/initdb"
+chmod 755 "$folder/initdb"
+docker cp "$folder/initdb" {database}:/usr/local/bin/initdb"""
     )
 
 
+def kill_during_initdb(database: str, checkpoint: str) -> None:
+    early = checkpoint == "before-version"
+    reached = 'test -d "$PGDATA/global"' if early else 'test -s "$PGDATA/PG_VERSION"'
+    probe = f"""\
+p=$(cat /tmp/held-initdb)
+touch /tmp/release-initdb
+while ! {reached}; do kill -0 "$p"; done
+kill -STOP "$p"
+while ! grep -q '^State:[[:space:]]*T' "/proc/$p/status"; do kill -0 "$p"; done
+if {"test -e" if early else "test ! -s"} "$PGDATA/PG_VERSION"; then kill -CONT "$p"; exit 3; fi
+if pg_isready -q -U postgres; then kill -CONT "$p"; exit 2; fi
+exit 0
+"""
+    wait_for(lambda: on_scratch(f"docker exec {database} test -s /tmp/held-initdb && echo held || true").strip() == "held", 60)
+    if checkpoint == "legacy":
+        old = f"printf %s {shlex.quote(SET_UP_SCRIPT)} > {SET_UP_PATH}"
+        on_scratch(f"docker exec {database} sh -ec {shlex.quote(old)}")
+    on_scratch(f"docker exec {database} timeout 10 sh -ec {shlex.quote(probe)} && docker kill {database}")
+
+
 @pytest.mark.parametrize("odoo", [("base",)], indirect=True)
-def test_first_start_killed_during_initdb_opens_on_a_fresh_pair(odoo: str) -> None:
-    with ThreadPoolExecutor(max_workers=1) as watcher:
-        killed = watcher.submit(kill_during_initdb, odoo)
+@pytest.mark.parametrize("checkpoint", ["before-version", "after-version", "legacy"])
+def test_first_start_killed_during_initdb_opens_on_a_fresh_pair(odoo: str, checkpoint: str) -> None:
+    point = "before.host.start_set_up"
+    hold(point)
+    try:
         status, asked = ask(f"/lanes/{odoo}/testing/move", {"run": RUN})
         assert status == 202, asked
-        database = killed.result(timeout=120)
+        wait_until_stopped_at(point)
+        [original] = first_start_pairs(odoo)
+        [server] = original["databases"]
+        database = server["container"]
+        hold_initdb(database)
+    finally:
+        let_go(point)
+    kill_during_initdb(database, checkpoint)
     ended = request_ended(asked["id"], seconds=UPDATE_DEADLINE_SECONDS, with_answer=True)
     assert ended["stands"] == "done", ended
     pairs = first_start_pairs(odoo)
@@ -612,13 +627,48 @@ def test_first_start_killed_during_initdb_opens_on_a_fresh_pair(odoo: str) -> No
     assert ended["answer"]["data_set"] == active["data_set"] != kept["data_set"]
     [server] = kept["databases"]
     assert server["container"] == database and server["state"] == "stopped"
-    assert kept["volumes"] and kept["files"]
+    assert kept["volumes"] == original["volumes"] and kept["files"] == original["files"]
     assert on_scratch(f"docker volume inspect {shlex.join(kept['volumes'] + kept['files'])} >/dev/null; echo kept").strip() == "kept"
     inventory = bed.read_running()
     [lane] = [each for each in inventory["lanes"] if each["product"] == odoo]
     assert lane["condition"] == "good"
     [address] = [each for each in inventory["web_addresses"] if each["product"] == odoo]
     assert address["answers"] and address["sends_to_container"] == ended["answer"]["container_receiving_visitors"]
+
+
+@pytest.mark.parametrize("odoo", [("base",)], indirect=True)
+def test_first_start_served_pair_without_witness_is_not_replaced(odoo: str) -> None:
+    move = f"/lanes/{odoo}/{LANE}/move"
+    point = "refuse.host.create_data_set_volume"
+    hold(point)
+    try:
+        assert ask_and_wait(move, {"run": RUN})[0] == 503
+        [partial] = first_start_pairs(odoo)
+    finally:
+        let_go(point)
+    status, served = ask_and_wait(move, {"run": RUN}, UPDATE_DEADLINE_SECONDS)
+    assert status == 200 and served["outcome"] == "switched", served
+    [original] = first_start_pairs(odoo)
+    assert original["data_set"] == partial["data_set"]
+    [server] = original["databases"]
+    database = server["container"]
+    hide = f'mv "$PGDATA/{SET_UP_COMPLETE}" "$PGDATA/held-witness"; mv "$PGDATA/postgresql.conf" "$PGDATA/held-config"'
+    restore = f'mv "$PGDATA/held-witness" "$PGDATA/{SET_UP_COMPLETE}"; mv "$PGDATA/held-config" "$PGDATA/postgresql.conf"'
+    on_scratch(f"docker exec {database} sh -ec {shlex.quote(hide)}")
+    try:
+        assert retire(odoo, LANE)[0] == 200
+        on_scratch(f"docker stop {database}; docker start {database}")
+        wait_for(lambda: on_scratch(f"docker inspect --format '{{{{.State.Status}}}}' {database}").strip() == "restarting", 60)
+        status, refused = ask_and_wait(move, {"run": RUN})
+        assert status == 503 and "initialized or served before" in refused["error"], refused
+        [kept] = first_start_pairs(odoo)
+        assert kept["data_set"] == original["data_set"] and not kept["set_aside"]
+        assert kept["volumes"] == original["volumes"] and kept["files"] == original["files"]
+    finally:
+        on_scratch(
+            f"docker stop {database}; docker run --rm --network none --volumes-from {database} --entrypoint sh postgres:18-alpine "
+            f"-ec {shlex.quote(restore)}; docker start {database}"
+        )
 
 
 @pytest.mark.parametrize(

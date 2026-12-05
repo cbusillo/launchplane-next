@@ -724,7 +724,7 @@ class ContainerHost:
                 self.set_aside(step)
                 return
             database = found.databases[0].container
-            if writer is None and self.stop_incomplete_database(found.databases[0]):
+            if step.unopened and writer is None and self.stop_incomplete_database(found.databases[0]):
                 self.set_aside(step)
                 return
             if found.databases[0].state == InstanceState.STOPPED:
@@ -1068,12 +1068,7 @@ class ContainerHost:
     def start_set_up(self, database: Container) -> None:
         if self.storage is not None:
             self.storage.stop_snapshot(self.client, database.labels[DATA_SET_LABEL])
-        script = SET_UP_SCRIPT
-        if database.labels[DATA_SET_LABEL].startswith("first-"):
-            if self.postgres_file(database, "PG_VERSION"):
-                database.start()
-                return
-            script = FIRST_SET_UP_SCRIPT
+        script = FIRST_SET_UP_SCRIPT if database.labels[DATA_SET_LABEL].startswith("first-") else SET_UP_SCRIPT
         database.put_archive(str(SET_UP_PATH.parent), tar_of(SET_UP_PATH.name, script.encode()))  # pyright: ignore[reportUnknownMemberType]
         database.start()
 
@@ -1101,9 +1096,7 @@ class ContainerHost:
         database = self.client.containers.get(found.container)
         if database.status not in (*STOPPED, "restarting"):
             return False
-        if self.container_file(database, SET_UP_PATH) != FIRST_SET_UP_SCRIPT.encode():
-            return False
-        if not self.postgres_file(database, "PG_VERSION") or self.postgres_file(database, SET_UP_COMPLETE) is not None:
+        if self.postgres_file(database, SET_UP_COMPLETE) is not None:
             return False
         database.stop(timeout=DATABASE_STOP_GRACE_SECONDS)
         return True

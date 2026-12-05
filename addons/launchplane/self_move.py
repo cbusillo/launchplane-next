@@ -73,6 +73,7 @@ from launchplane.steps import (
     DeleteDataSet,
     Done,
     FreshNames,
+    Initialize,
     MaintenanceResult,
     MoveResult,
     Outcome,
@@ -249,6 +250,9 @@ class BedLanes(Lanes):
         self.store = store
         self.scratch = host
         self.backups = BackupTransfers()
+
+    def first_start_recorded(self, step: Initialize) -> bool:
+        return self.store.first_start_recorded(step)
 
     def invitation_backup(
         self,
