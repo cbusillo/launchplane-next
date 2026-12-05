@@ -253,7 +253,7 @@ class TestHome(TransactionCase):
                 home.sweep_public_checks(registry, stop)
                 sample.assert_called_once()
 
-    def _send_alert_samples(self, samples: list[tuple[Outcome, int]], post: MagicMock) -> None:
+    def _send_alert_samples(self, samples: list[tuple[Outcome, int]], post: MagicMock) -> Product:
         product = self._product("External site")
         product.public_address = "https://example.com"
         number = product.ids[0]
@@ -261,7 +261,11 @@ class TestHome(TransactionCase):
         registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
         at = datetime.now(UTC).replace(microsecond=0)
         stop = Event()
-        with TemporaryDirectory() as root, patch.object(self.env.cr, "commit"):
+        with (
+            TemporaryDirectory() as root,
+            patch.object(self.env.cr, "commit"),
+            patch.dict(os.environ, {"LAUNCHPLANE_PUBLIC_ORIGIN": "https://control.example.invalid"}),
+        ):
             webhook = Path(root) / "discord-webhook"
             webhook.write_text("test-sender\n")
             with patch.object(home, "ALERT_WEBHOOK_FILE", webhook):
@@ -270,6 +274,7 @@ class TestHome(TransactionCase):
                     home.save_public_checks(self.env, home.public_targets(self.env), result)
                     home.send_public_notices(registry, result, stop)
                     self.assertEqual(post.call_count, calls)
+        return product
 
     def test_alert_retries_until_accepted_and_stuck_never_sends(self) -> None:
         samples = [
@@ -284,14 +289,18 @@ class TestHome(TransactionCase):
             (Outcome.HEALTHY, 3),
         ]
         with patch.object(home, "post_notice", side_effect=[False, True, True]) as post:
-            self._send_alert_samples(samples, post)
+            product = self._send_alert_samples(samples, post)
         self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.DOWN, Outcome.HEALTHY])
+        action = self.env.ref("launchplane.action_products")
+        for notice in post.call_args_list:
+            self.assertEqual(notice.kwargs["link"], f"https://control.example.invalid/odoo/{action['path']}/{product.id}")
 
     def test_recovery_discards_an_undelivered_down_without_sending_recovered(self) -> None:
         samples = [(Outcome.DOWN, 0), (Outcome.DOWN, 1), (Outcome.HEALTHY, 1), (Outcome.HEALTHY, 1)]
         with patch.object(home, "post_notice", return_value=False) as post:
             self._send_alert_samples(samples, post)
-        post.assert_called_once_with("test-sender", "External site", Outcome.DOWN)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args, ("test-sender", "External site", Outcome.DOWN))
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")

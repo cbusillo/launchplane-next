@@ -7,7 +7,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from launchplane.down_alert import RELEASE_GRACE, Door, Outcome, Watch, post_notice, read_door, watch_once
+from launchplane.down_alert import CONTROL_PRODUCT_PAGE, RELEASE_GRACE, Door, Outcome, Watch, post_notice, read_door, watch_once
 
 ADDRESS = "https://example.com"
 WEBHOOK = "https://discord.com/api/webhooks/123/test-token"
@@ -57,7 +57,7 @@ def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) 
         status.status = 503
         status.read.return_value = b"<!doctype html><h1>Release needs a person</h1>"
         assert watch_once(ADDRESS, state, WEBHOOK)
-        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN)
+        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
         assert connection.return_value.request.call_args_list.count(call("GET", "/launchplane/release-status")) == 2
 
 
@@ -83,7 +83,9 @@ def test_watcher_retries_a_refused_down_after_restart_and_recovers_once(tmp_path
         door.return_value = Door.ANSWERING
         assert watch_once(ADDRESS, state, WEBHOOK)
         assert watch_once(ADDRESS, state, WEBHOOK)
-        assert [call.args[-1] for call in post.call_args_list] == [Outcome.DOWN, Outcome.DOWN, Outcome.HEALTHY]
+        assert [(notice.args[-1], notice.kwargs["link"]) for notice in post.call_args_list] == [
+            (outcome, ADDRESS + CONTROL_PRODUCT_PAGE) for outcome in (Outcome.DOWN, Outcome.DOWN, Outcome.HEALTHY)
+        ]
 
 
 def test_recovery_discards_an_undelivered_down_without_sending_recovered(tmp_path: Path) -> None:
@@ -97,15 +99,25 @@ def test_recovery_discards_an_undelivered_down_without_sending_recovered(tmp_pat
         door.return_value = Door.ANSWERING
         assert watch_once(ADDRESS, state, WEBHOOK)
         assert watch_once(ADDRESS, state, WEBHOOK)
-        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN)
+        post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
+
+
+@pytest.mark.parametrize(("outcome", "label"), [(Outcome.DOWN, "Down"), (Outcome.HEALTHY, "Recovered")])
+def test_discord_posts_the_product_link_with_the_notice(outcome: Outcome, label: str) -> None:
+    link = "https://control.example.com/odoo/launchplane-products/23"
+    with patch("launchplane.down_alert.HTTPSConnection") as connection:
+        connection.return_value.getresponse.return_value.status = 204
+        assert post_notice(WEBHOOK, "Site", outcome, link=link)
+        payload = json.loads(connection.return_value.request.call_args.args[2])
+        assert payload["content"] == f"Site · {label}\n{link}"
 
 
 def test_sender_returns_failure_for_rate_limits_and_errors_that_contain_the_secret() -> None:
     with patch("launchplane.down_alert.HTTPSConnection") as connection:
         connection.return_value.getresponse.return_value.status = 429
-        assert not post_notice(WEBHOOK, "Site", Outcome.DOWN)
+        assert not post_notice(WEBHOOK, "Site", Outcome.DOWN, link=ADDRESS)
         connection.return_value.getresponse.side_effect = HTTPException(WEBHOOK)
-        assert not post_notice(WEBHOOK, "Site", Outcome.DOWN)
+        assert not post_notice(WEBHOOK, "Site", Outcome.DOWN, link=ADDRESS)
 
 
 def test_compose_mounts_the_webhook_only_in_the_worker_without_rendering_its_url(tmp_path: Path) -> None:

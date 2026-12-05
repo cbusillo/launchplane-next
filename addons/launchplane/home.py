@@ -5,10 +5,12 @@ from ast import literal_eval
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from os import environ
 from pathlib import Path
 from threading import Event
 from time import monotonic
 from typing import Any, cast
+from urllib.parse import urljoin
 
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, MissingError
@@ -30,6 +32,7 @@ from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAd
 
 from . import inventory
 from .controllers import current as current_request
+from .controllers import product_form_path
 from .decisions import Question, is_director_session
 from .description import product_description
 from .hosts import default_host_record
@@ -142,6 +145,9 @@ def read_alert_webhook() -> str:
 def send_public_notices(registry: Registry, results: dict[int, Result], stopped: Event) -> None:
     if not (webhook := read_alert_webhook()):
         return
+    if not (origin := environ.get("LAUNCHPLANE_PUBLIC_ORIGIN")):
+        _logger.warning("Set LAUNCHPLANE_PUBLIC_ORIGIN to send public check notices with links to their products.")
+        return
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
         due = [number for number, result in results.items() if result.outcome is not Outcome.STUCK]
@@ -159,7 +165,7 @@ def send_public_notices(registry: Registry, results: dict[int, Result], stopped:
                 continue
             if name == CONTROL_PRODUCT or outcome == (row.notified_outcome or Outcome.HEALTHY):
                 continue
-            if post_notice(webhook, name, outcome):
+            if post_notice(webhook, name, outcome, link=urljoin(origin, product_form_path(env, number))):
                 row.notified_outcome = outcome.value
                 cursor.commit()
             else:

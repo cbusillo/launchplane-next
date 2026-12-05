@@ -14,6 +14,7 @@ TIMEOUT = 5
 RELEASE_GRACE = 10 * 60
 RELEASE_CLOSED = "Release in progress."
 RELEASE_NEEDS_PERSON = "<h1>Release needs a person</h1>"
+CONTROL_PRODUCT_PAGE = "/launchplane/control-product"
 REQUEST_ERRORS = (OSError, HTTPException, ValueError)
 
 
@@ -31,12 +32,12 @@ def confirm_outcome(confirmed: Outcome, sample: Outcome, failed_before: bool, *,
     return sample
 
 
-def post_notice(webhook: str, subject: str, outcome: Outcome) -> bool:
+def post_notice(webhook: str, subject: str, outcome: Outcome, *, link: str) -> bool:
     try:
         url = urlsplit(webhook)
         if url.scheme != "https" or url.netloc not in {"discord.com", "discordapp.com"} or not url.path.startswith("/api/webhooks/"):
             return False
-        content = f"{subject} · {'Down' if outcome is Outcome.DOWN else 'Recovered'}"
+        content = f"{subject} · {'Down' if outcome is Outcome.DOWN else 'Recovered'}\n{link}"
         payload = dumps({"content": content, "allowed_mentions": {"parse": []}})
         connection = HTTPSConnection(url.netloc, timeout=TIMEOUT)
         try:
@@ -129,7 +130,7 @@ def watch_once(address: str, state_path: Path, webhook: str) -> bool:
         watch, sample = saved.observe(read_door(address), time())
         save_watch(state_path, watch)
         if watch.confirmed == sample and watch.confirmed != watch.notified:
-            if not post_notice(webhook, "Launchplane public address", watch.confirmed):
+            if not post_notice(webhook, "Launchplane public address", watch.confirmed, link=urljoin(address, CONTROL_PRODUCT_PAGE)):
                 return False
             save_watch(state_path, replace(watch, notified=watch.confirmed))
         return True
