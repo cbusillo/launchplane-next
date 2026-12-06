@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Any
 from unittest import TestCase
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from odoo import fields, models
@@ -9,6 +10,9 @@ from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import errorcodes, errors
 from requests import Response
+
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.down_alert import CONTROL_PRODUCT_PAGE
 
 
 class TestReports(HttpCase):
@@ -52,6 +56,19 @@ class TestReports(HttpCase):
         self._sign_in(self.staff)
         session = self._json("/web/session/get_session_info", {})
         self.assertIs(session["result"]["show_environment_banner"], True)
+
+    def test_control_notice_link_finds_the_form_under_the_viewers_product_access(self) -> None:
+        products = self.env["launchplane.product"]
+        product = products.search([("name", "=", CONTROL_PRODUCT)], limit=1) or products.create(
+            {"name": CONTROL_PRODUCT, "client_id": self.staff["partner_id"].id, "responsible_id": self.staff.id}
+        )
+        self._sign_in(self.accounts[0][0])
+        self.assertEqual(self._open(CONTROL_PRODUCT_PAGE).status_code, 404)
+        self._sign_in(self.staff)
+        landing = self._open(CONTROL_PRODUCT_PAGE)
+        landing.raise_for_status()
+        action = self.env.ref("launchplane.action_products")
+        self.assertEqual(urlsplit(landing.url).path, f"/odoo/{action['path']}/{product.id}")
 
     def _file_report(self, product: models.BaseModel) -> models.BaseModel:
         screenshot = (Path(__file__).parents[1] / "static/description/icon.png").read_bytes()

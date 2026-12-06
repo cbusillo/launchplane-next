@@ -67,6 +67,7 @@ services:
     environment:
       <<: *odoo-environment
       LAUNCHPLANE_EXECUTOR_CREDENTIALS: "1"
+      LAUNCHPLANE_NOTICE_ORIGIN: ${LAUNCHPLANE_NOTICE_ORIGIN:-}
     volumes:
       - *tls
       - *config
@@ -74,6 +75,7 @@ services:
       - *socket
       - ./executor-tls:/run/launchplane/executor-tls:ro
       - *host_backups
+      - ./private/alerts:/run/secrets/launchplane-alerts:ro
     env_file:
       - path: ./private/registry.env
         required: false

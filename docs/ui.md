@@ -35,6 +35,8 @@ For a product registered without a host, set **Public production address** on it
 
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering.
 
+With the worker's Discord sender configured, two consecutive Down results send one notice to the Director. One fresh Healthy result confirms recovery. Stuck and missed checks send nothing. This covers public checks for products registered without a host or lane. Managed lanes use the status on Home.
+
 ## Known limits
 
 A proxy can return a generic web server page with HTTP 200 while the product is down. The public check rejects the stock nginx page. Other default pages can still read as Healthy.
