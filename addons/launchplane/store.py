@@ -487,7 +487,10 @@ class RequestStore:
         if not target["release_review_id"]:
             raise Refused("There is no earlier verified Client-accepted release.")
         if cls.checked_data(previous) != current:
-            raise Refused("This release changed the production data set. The Director must decide how to recover it.")
+            raise Refused(
+                "This release changed the production data set. Rolling it back requires restoring production data. "
+                "The Director must choose between another fix and restoring the backup."
+            )
         cls.checked_data(target)
         accepted = cls.review_binding(target)
         if (
