@@ -105,7 +105,9 @@ fi
 require_control_backup() {
     local subject
     local checker=(--entrypoint /venv/bin/python)
-    subject=$(sed -n 's/^LAUNCHPLANE_CONTROL_DATASET=//p' .env)
+    subject=$(docker compose config --format json | python3 -c \
+        'import json, sys; print(json.load(sys.stdin)["services"]["odoo"]["environment"].get("LAUNCHPLANE_CONTROL_DATASET") or "")') ||
+        return 75
     if [[ -z $subject || ! -d private/host-backups ]]; then
         echo 'Waiting for current host backup status for production.'
         return 75
@@ -388,7 +390,7 @@ if [[ ! -f $activating ]]; then
         fi
         upgrade_data
         if "$production_install"; then
-            trap 'touch "$work/check-failed"; sync -f "$work"' ERR
+            trap 'if (( $? != 75 )); then touch "$work/check-failed"; sync -f "$work"; fi' ERR
             # shellcheck source=deploy/odoo/configure-sign-in
             source ./configure-sign-in
             LAUNCHPLANE_ODOO_IMAGE="$image" quiet configure_sign_in --production

@@ -82,7 +82,7 @@ On the fresh `launchplane` guest, run `sudo ./scripts/deploy-production /path/to
 
 Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Launchplane Home. The HTTPS address only accepts browser sessions for this install.
 
-Repeat the same command from the recorded installed revision to finish an interrupted install. It reuses the recorded local image ID, database and filestore and checks the sign-in configuration again. A missing recorded image or a pending offline upgrade refuses the installer; finish the recorded upgrade or recover the exact recorded image first.
+Repeat the same command with the recorded revision and unchanged settings to finish an interrupted install. It reuses the recorded local image ID, database and filestore and checks the sign-in configuration again. Changed settings are refused; they must go through the verified release path. A missing recorded image or a pending offline upgrade refuses the installer; finish the recorded upgrade or recover the exact recorded image first.
 
 ### Read the host's backup
 

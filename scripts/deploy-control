@@ -132,6 +132,9 @@ if [[ $production == 1 ]]; then
         exit 1
     fi
     (umask 022; tar --exclude=tests --exclude='*/tests' -xf - -C "$stage")
+    if [[ -e $installed/.env ]]; then
+        (cd "$installed"; python3 "$stage/deploy/odoo/production/settings.py" "$sign_in" --check-installed)
+    fi
 else
     if [[ -f $installed/.env ]] && grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' "$installed/.env"; then
         echo 'Use the production installer on this guest.' >&2
@@ -167,7 +170,7 @@ fi
 if [[ $production == 0 ]]; then cp -a "$stage/tests" "$install_root/"; fi
 cd "$installed"
 install -d -m 700 private
-if [[ $production == 1 ]]; then
+if [[ $production == 1 && ! -e .env ]]; then
     python3 production/settings.py "$sign_in" "$revision" "$candidate" "$watch_slot"
 fi
 if ! docker volume inspect "${project}_database" >/dev/null 2>&1; then

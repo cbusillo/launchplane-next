@@ -86,7 +86,25 @@ case "$1:$*" in
 esac
 """,
     )
-    executable(runner / "upgrade-offline", 'if [[ ${BACKUP_WAIT:-} ]]; then exit 75; fi\nprintf "%s\n" "$3" > "$SELECTED"\n')
+    executable(
+        runner / "upgrade-offline",
+        """
+if [[ ${BACKUP_WAIT:-} ]]; then exit 75; fi
+state=$LAUNCHPLANE_UPGRADE_DIRECTORY/offline-backups
+if [[ $1 == --restore ]]; then
+    rm "$state/pending"
+    touch "$state/recovered"
+    exit 0
+fi
+if [[ ${SIGN_IN_INTERRUPTED:-} ]]; then
+    mkdir -p "$state/upgrade-12345678"
+    touch "$state/upgrade-12345678/production-release"
+    echo upgrade-12345678 > "$state/pending"
+    exit 75
+fi
+printf '%s\n' "$3" > "$SELECTED"
+""",
+    )
 
     subprocess.run([release], check=True)  # noqa: S603
     assert not visits.exists() and not selected.exists()
@@ -120,7 +138,14 @@ esac
     assert not selected.exists() and not list(runner.parent.glob("*refused"))
     monkeypatch.delenv("BACKUP_WAIT")
     (runner.parent / "public-lookup").unlink()
+    monkeypatch.setenv("SIGN_IN_INTERRUPTED", "1")
+    interrupted = subprocess.run([release], check=False)  # noqa: S603
+    assert interrupted.returncode == 1
+    assert (runner.parent / "recovered").exists()
+    assert not selected.exists() and not list(runner.parent.glob("*refused"))
+    monkeypatch.delenv("SIGN_IN_INTERRUPTED")
+    (runner.parent / "public-lookup").unlink()
     subprocess.run([release], check=True)  # noqa: S603
-    assert visits.read_text().splitlines() == [passed, passed, passed]
+    assert visits.read_text().splitlines() == [passed, passed, passed, passed]
     assert selected.read_text().strip() == passed
     assert git(remote, "rev-parse", "main") == tip
