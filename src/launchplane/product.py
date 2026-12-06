@@ -85,10 +85,14 @@ class Product(BaseModel, extra="forbid", frozen=True):
     def database_limit(self) -> Limit | None:
         return self.sizing.parts(database=True)[1] if self.sizing and self.database else None
 
-    def named_build(self, name: str, image: str | None, run: int | None = None) -> str | tuple[Publisher, int] | Stop:
-        source = self.publisher
+    @property
+    def publishing_source(self) -> Publisher | None:
         if odoo := self.odoo:
-            source = Publisher(odoo.repository, odoo.workflow, odoo.image)
+            return Publisher(odoo.repository, odoo.workflow, odoo.image)
+        return self.publisher
+
+    def named_build(self, name: str, image: str | None, run: int | None = None) -> str | tuple[Publisher, int] | Stop:
+        source = self.publishing_source
         if source is not None and run is not None and image is None:
             return source, run
         if source is None and image is not None and run is None:

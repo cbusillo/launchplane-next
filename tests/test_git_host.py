@@ -340,3 +340,53 @@ def test_reader_signs_in_and_uses_repository_scoped_read_access(tmp_path: Path, 
     with client:
         assert verify_run(client, PUBLISHER, RUN) == build_of(RUN)
     assert len(installations) == 1
+
+
+def test_publication_rechecks_the_exact_repository_head_attempt_and_change(
+    builds_from: Callable[[Runs], GitHub[Any]],
+) -> None:
+    from launchplane.git_host import PublicationTarget
+
+    fixtures = answers()
+    run = fixtures[RUN]["run"]
+    expected = PublicationTarget(run["repository"]["id"], run["head_sha"], run["head_branch"], None, run["run_attempt"])
+    with builds_from(fixtures) as client:
+        assert verified_manifest(client, PUBLISHER, RUN, expected=expected).digest == fixtures[RUN]["manifest"]["image"]["digest"]
+        for mismatch in (
+            replace(expected, repository_id=1),
+            replace(expected, head="a" * 40),
+            replace(expected, attempt=99),
+            replace(expected, change=1),
+            replace(expected, branch="other"),
+        ):
+            with pytest.raises(NotABuild):
+                verified_manifest(client, PUBLISHER, RUN, expected=mismatch)
+
+
+def test_testing_starts_at_the_current_default_head_not_the_notified_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    from launchplane.git_host import EventSource, Publication
+
+    client = MagicMock()
+    repository = client.rest.repos.get.return_value.parsed_data
+    repository.id, repository.full_name, repository.default_branch = 42, REPOSITORY, "trunk"
+    client.rest.repos.get_branch.return_value.parsed_data.commit.sha = "new"
+    commit = client.rest.repos.get_commit.return_value.parsed_data
+    commit.sha = "new"
+    commit.parents = [MagicMock(sha="older"), MagicMock(sha="side-branch")]
+    source = EventSource(client, PUBLISHER, 42)
+    older = Publication(RUN, 1, build_of(RUN))
+    newer = Publication(LATER_RUN, 1, build_of(LATER_RUN))
+    publications = {"new": newer, "older": older}
+
+    def available(_self: EventSource, head: str, change: int | None) -> Publication | None:
+        assert change is None
+        return publications.get(head)
+
+    monkeypatch.setattr(EventSource, "publication", available)
+    assert source.testing() == newer
+    del publications["new"]
+    assert source.testing() == older
+    client.rest.repos.get_branch.assert_called_with(*REPOSITORY.split("/"), "trunk")
+    client.rest.repos.get_commit.assert_called_once_with(*REPOSITORY.split("/"), "new")

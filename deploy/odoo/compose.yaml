@@ -48,7 +48,8 @@ services:
       - *files
       - *socket
       - operations:/run/launchplane-operations:ro
-      - ./private/reader:/run/launchplane/reader:ro
+      - &reader ./private/reader:/run/launchplane/reader:ro
+      - ./private/events:/run/secrets/launchplane-events:ro
       - ./private/merge-fixture:/run/launchplane/merge-fixture:ro
       - &host_backups ./private/host-backups:/run/launchplane/host-backups:ro
     build:
@@ -76,6 +77,7 @@ services:
       - ./executor-tls:/run/launchplane/executor-tls:ro
       - *host_backups
       - ./private/alerts:/run/secrets/launchplane-alerts:ro
+      - *reader
     env_file:
       - path: ./private/registry.env
         required: false

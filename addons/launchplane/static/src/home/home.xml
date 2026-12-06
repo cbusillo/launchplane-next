@@ -25,6 +25,7 @@
                 <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking status…</p>
                 <p t-elif="this.state.failed" role="status" class="lp_home_muted">Dashboard unavailable</p>
                 <t t-else="">
+                    <p t-if="this.state.oldestWake" class="lp_home_muted">Oldest source event: <t t-out="this.state.oldestWake"/></p>
                     <section class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="this.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
                             <h2 t-out="tile.title"/>

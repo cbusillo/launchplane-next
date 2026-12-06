@@ -14,6 +14,7 @@ from urllib.parse import quote
 import requests
 from githubkit import AppInstallationAuthStrategy, GitHub
 from githubkit.exception import GitHubException, RequestFailed
+from githubkit_schemas.v2026_03_10.models import WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
 from jwt.exceptions import InvalidKeyError
 from pydantic import AliasPath, BaseModel, Field, HttpUrl, ValidationError
 
@@ -41,7 +42,7 @@ class Manifest(BaseModel):
     test_merge: TestMerge | None = None
 
 
-def reader(repository: str) -> GitHub[AppInstallationAuthStrategy]:
+def reader(repository: str, *, events: bool = False) -> GitHub[AppInstallationAuthStrategy]:
     folder = Path(os.environ.get("LAUNCHPLANE_READER_DIRECTORY", "/run/launchplane/reader"))
     try:
         auth = AppInstallationAuthStrategy(
@@ -49,7 +50,7 @@ def reader(repository: str) -> GitHub[AppInstallationAuthStrategy]:
             private_key=(folder / "private-key.pem").read_text(),
             installation_id=int((folder / "installation-id").read_text()),
             repositories=[repository.split("/")[1]],
-            permissions={"actions": "read"},
+            permissions={"actions": "read", "pull_requests": "read", "contents": "read"} if events else {"actions": "read"},
         )
     except OSError, ValueError:
         raise GitHostError("Could not read the reader App identity. Check its mounted ID files and signing key.") from None
@@ -57,11 +58,13 @@ def reader(repository: str) -> GitHub[AppInstallationAuthStrategy]:
 
 
 # A run can pass and publish nothing. One that published has a manifest for its attempt, which names the image by digest.
-def verified_manifest(client: GitHub[Any], source: Publisher, run: int) -> Manifest:
+def verified_manifest(client: GitHub[Any], source: Publisher, run: int, *, expected: PublicationTarget | None = None) -> Manifest:
     repository, workflow, image = source.repository, source.workflow, source.image
     actions, (owner, name) = client.rest.actions, repository.split("/")
     try:
         found = actions.get_workflow_run(owner, name, run).parsed_data
+        if expected is not None and not expected.matches(found):
+            raise NotABuild(f"Run {run} no longer matches the selected publication.")
         attempt = f"artifact-manifest-{found.run_attempt}"
         artifacts = actions.list_workflow_run_artifacts(owner, name, run, name=attempt).parsed_data.artifacts
         manifests = [each for each in artifacts if each.name == attempt]
@@ -176,6 +179,119 @@ def print_production_build() -> None:
         raise SystemExit(f"Could not verify the production build of {commit}: {error}") from None
     if build is not None:
         sys.stdout.write(f"{build.run} {build.attempt} {build.image}\n")
+
+
+@dataclass(frozen=True)
+class PublicationTarget:
+    repository_id: int
+    head: str
+    branch: str
+    change: int | None
+    attempt: int
+
+    def matches(self, run: WorkflowRun) -> bool:
+        if (
+            run.repository.id != self.repository_id
+            or not run.head_repository
+            or run.head_repository.id != self.repository_id
+            or run.head_sha != self.head
+            or run.run_attempt != self.attempt
+            or run.status != "completed"
+            or run.conclusion != "success"
+        ):
+            return False
+        if self.change is None:
+            return run.event == "push" and run.head_branch == self.branch
+        return run.event == "pull_request" and any(
+            change.number == self.change
+            and change.base.repo.id == self.repository_id
+            and change.head.repo.id == self.repository_id
+            and change.head.sha == self.head
+            for change in (run.pull_requests or ())
+        )
+
+
+@dataclass(frozen=True)
+class Publication:
+    run: int
+    attempt: int
+    build: str
+
+
+@dataclass(frozen=True)
+class PreviewChange:
+    number: int
+    head: str
+    same_repository: bool
+
+
+class EventSource:
+    def __init__(self, client: GitHub[Any], source: Publisher, repository_id: int) -> None:
+        self.client = client
+        self.source = source
+        self.repository_id = repository_id
+        self.owner, self.name = source.repository.split("/")
+        repository = client.rest.repos.get(self.owner, self.name).parsed_data
+        if repository.id != repository_id or repository.full_name != source.repository:
+            raise GitHostError("The repository identity changed. Nothing was admitted.")
+        self.branch = repository.default_branch
+
+    def previews(self, registered: set[int]) -> tuple[list[PreviewChange], set[int]]:
+        opened: list[PreviewChange] = []
+        for change in self.client.rest.paginate(
+            self.client.rest.pulls.list, lambda response: response.parsed_data, self.owner, self.name, state="open", per_page=100
+        ):
+            if change.base.repo.id != self.repository_id or change.state != "open":
+                raise GitHostError("The git host did not confirm the open changes.")
+            opened.append(
+                PreviewChange(change.number, change.head.sha, bool(change.head.repo and change.head.repo.id == self.repository_id))
+            )
+        closed: set[int] = set()
+        for number in registered - {change.number for change in opened}:
+            change = self.client.rest.pulls.get(self.owner, self.name, number).parsed_data
+            if change.base.repo.id != self.repository_id or change.number != number or change.state != "closed":
+                raise GitHostError("The preview change's closure could not be confirmed.")
+            closed.add(number)
+        return opened, closed
+
+    def publication(self, head: str, change: int | None) -> Publication | None:
+        runs = self.client.rest.paginate(
+            self.client.rest.actions.list_workflow_runs,
+            lambda response: response.parsed_data.workflow_runs,
+            self.owner,
+            self.name,
+            self.source.workflow.rsplit("/", 1)[-1],
+            head_sha=head,
+            event="push" if change is None else "pull_request",
+            status="success",
+            per_page=100,
+        )
+        for run in sorted(runs, key=lambda row: (row.id, row.run_attempt or 0), reverse=True):
+            if not isinstance(run.run_attempt, int) or run.run_attempt < 1:
+                continue
+            expected = PublicationTarget(self.repository_id, head, self.branch, change, run.run_attempt)
+            if not expected.matches(run):
+                continue
+            try:
+                manifest = verified_manifest(self.client, self.source, run.id, expected=expected)
+            except NotABuild:
+                continue
+            return Publication(run.id, run.run_attempt, f"{self.source.image}@{manifest.digest}")
+        return None
+
+    def testing(self) -> Publication | None:
+        branch = self.client.rest.repos.get_branch(self.owner, self.name, self.branch).parsed_data
+        head = branch.commit.sha
+        for _ in range(100):
+            if publication := self.publication(head, None):
+                return publication
+            commit = self.client.rest.repos.get_commit(self.owner, self.name, head).parsed_data
+            if commit.sha != head:
+                raise GitHostError("The git host returned a different revision.")
+            if not commit.parents:
+                return None
+            head = commit.parents[0].sha
+        raise GitHostError("No verified publication was found in the first 100 default-branch commits.")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import os
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import uuid4
@@ -18,10 +19,21 @@ import launchplane.git_host as git_host
 from launchplane.act import NeedsOperator, ReleaseWriteCheck
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import DIGEST, is_control
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
-from launchplane.instance import BACK_SOON, LaneBuild, Reading, RunningInstance, Verdict, web_address_of
+from launchplane.instance import (
+    BACK_SOON,
+    InstanceState,
+    LaneBuild,
+    LaneReading,
+    Reading,
+    RunningInstance,
+    Unread,
+    Verdict,
+    web_address_of,
+)
 from launchplane.judge import Work
 from launchplane.product import Product, ProductError
 from launchplane.record import (
@@ -58,6 +70,7 @@ from .description import product_description
 from .provenance import resolve
 from .reports import Product as ProductRecord
 from .requests import (
+    PREVIEW,
     AttemptRecord,
     EventRecord,
     LaneRegistration,
@@ -106,6 +119,153 @@ def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher
             raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
         return asked.build
     return description.named_build(asked.product, asked.build, asked.run)
+
+
+EVENT_ACTOR = "Git host"
+PREVIEW_LIMIT = 5
+
+
+class EventUnchanged(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class EventAdmission:
+    publication: git_host.Publication | None
+    read_lane: Callable[[], LaneReading]
+
+
+def event_lane_allowed(asked: Asked) -> bool:
+    preview = bool(PREVIEW.fullmatch(asked.lane))
+    return (
+        asked.product != CONTROL_PRODUCT
+        and (asked.lane == "testing" or preview)
+        and len(asked.lane) <= 31
+        and (asked.work == Work.MOVE or (preview and asked.work == Work.RETIRE))
+        and all(
+            value is None
+            for value in (asked.delete_data_set, asked.override_reason, asked.release_changes, asked.release_asked_by_id)
+        )
+        and asked.build is None
+        and (asked.run is not None and asked.run > 0 if asked.work == Work.MOVE else asked.run is None)
+    )
+
+
+def automatic_request(row: MoveRequest) -> bool:
+    return (
+        not row["asked_by_id"]
+        and row.asked_by == EVENT_ACTOR
+        and not (row["release_asked_by_id"] or row["release_review_id"] or row["saved_release_changes"])
+    )
+
+
+def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, event: bool) -> None:
+    if PREVIEW.fullmatch(asked.lane):
+        lock_lane(env, asked.product, "preview-limit")
+    if event and asked.lane == "testing":
+        review_lock(product)
+    lock_lane(env, asked.product, asked.lane)
+    if event:
+        product.invalidate_recordset()
+
+
+def check_publisher(asked: Asked, description: Product, source: Publisher | None) -> None:
+    if asked.work is Work.MOVE or (is_control(asked.product, asked.lane) and asked.work is not Work.COPY):
+        named = requested_build(asked, description)
+        if isinstance(named, Stop):
+            raise NotABuild(named.reason)
+        if isinstance(named, tuple) and named[0] != source:
+            raise Refused("The publisher changed during verification. Retry the move.")
+
+
+def check_event_lane(env: api.Environment, product: ProductRecord, asked: Asked, active: MoveRequest) -> None:
+    if not event_lane_allowed(asked):
+        raise Refused("Source events can only move testing or numbered previews, or retire a numbered preview.")
+    if asked.lane == "testing":
+        lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "testing")], limit=1)
+        if lane.hold_since:
+            raise Refused("Staff testing. Waiting for the tester.")
+        review = records(env, ReleaseReview).search([("product_id", "=", product.id)], limit=1)
+        if review and not review.decision:
+            raise Refused("Waiting for the Client's release decision.")
+        intent = records(env, MoveRequest).search(
+            [
+                ("product_id", "=", product.id),
+                ("lane", "=", "testing"),
+                ("stands", "=", Stands.DONE),
+                ("saved_release_changes", "!=", False),
+            ],
+            order="id desc",
+            limit=1,
+        )
+        if intent.retry_at:
+            raise Refused("Waiting for the requested release review to open.")
+    if any(not automatic_request(row) for row in active):
+        raise Refused("Waiting for the existing human or release-bound lane request.")
+
+
+def event_key(env: api.Environment, product: ProductRecord, asked: Asked, event: EventAdmission, active: MoveRequest) -> str:
+    check_event_lane(env, product, asked, active)
+    observed = event.read_lane()
+    if isinstance(observed.route.file, Unread):
+        raise Refused("Waiting for the preview or testing route to be read.")
+    requests = records(env, MoveRequest)
+    domain = [("product_id", "=", product.id), ("lane", "=", asked.lane)]
+    last = requests.search(domain, order="id desc", limit=1)
+    retired = requests.search([*domain, ("work", "=", Work.RETIRE.value)], order="id desc", limit=1)
+    lifecycle = retired.ids[0] if retired else 0
+    if asked.work == Work.RETIRE:
+        return retire_event_key(
+            product,
+            asked,
+            observed,
+            active,
+            last,
+            requests.search([*domain, ("work", "=", Work.MOVE.value)], order="id desc", limit=1),
+        )
+    publication = event.publication
+    if publication is None or publication.run != asked.run:
+        raise Refused("A source event move needs its verified publishing attempt.")
+    serving = observed.active
+    if (
+        not active
+        and serving
+        and serving.state == InstanceState.RUNNING
+        and serving.build == publication.build
+        and not serving.other_image
+    ):
+        proof = requests.search([*domain, ("generation", "=", serving.generation)], limit=1)
+        if proof and str(proof.run) == str(publication.run):
+            raise EventUnchanged()
+    if PREVIEW.fullmatch(asked.lane) and not active and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
+        check_preview_limit(env, product, asked.lane)
+    return (
+        key_digest(f"event:{product.id}:{asked.lane}:{lifecycle}:{publication.run}:{publication.attempt}:{publication.build}") or ""
+    )
+
+
+def retire_event_key(
+    product: ProductRecord, asked: Asked, observed: LaneReading, active: MoveRequest, last: MoveRequest, predecessor: MoveRequest
+) -> str:
+    if (
+        not active
+        and not observed.route.names
+        and not observed.instances
+        and not observed.background_services
+        and (not last or last.work == Work.RETIRE)
+    ):
+        raise EventUnchanged()
+    return key_digest(f"event:{product.id}:{asked.lane}:retire:{predecessor.id or 0}") or ""
+
+
+def check_preview_limit(env: api.Environment, product: ProductRecord, lane: str) -> None:
+    registrations = records(env, LaneRegistration).search([("product_id", "=", product.id)])
+    previews = [str(row.name) for row in registrations if PREVIEW.fullmatch(str(row.name)) and row.name != lane]
+    requests = records(env, MoveRequest).search([("product_id", "=", product.id), ("lane", "in", previews)], order="id desc")
+    latest = {name: rows[0] for name, rows in requests.grouped("lane").items()}
+    used = sum(name not in latest or latest[name].work != Work.RETIRE or latest[name].stands != Stands.DONE for name in previews)
+    if used >= PREVIEW_LIMIT:
+        raise Refused("Five previews are already reserved. Waiting for a preview to retire.")
 
 
 class RequestStore:
@@ -550,25 +710,32 @@ class RequestStore:
         *,
         transaction: api.Environment | None = None,
         release_client: int | None = None,
+        event: EventAdmission | None = None,
     ) -> Request:
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
-            env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
+            if event is None:
+                env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
             product = self.registration(env, asked.product, verified_product_id, release_client)
-            if previous := self.replay(env, digest, asked, product, by):
+            if event is None and (previous := self.replay(env, digest, asked, product, by)):
                 return previous
+            lock_admission(env, product, asked, event is not None)
             description = self.description(product)
-            if asked.work is Work.MOVE or (is_control(asked.product, asked.lane) and asked.work is not Work.COPY):
-                named = requested_build(asked, description)
-                if isinstance(named, Stop):
-                    raise NotABuild(named.reason)
-                if isinstance(named, tuple) and named[0] != source:
-                    raise Refused("The publisher changed during verification. Retry the move.")
-            lock_lane(env, asked.product, asked.lane)
+            check_publisher(asked, description, source)
             model = records(env, MoveRequest)
             lane = [("product", "=", asked.product), ("lane", "=", asked.lane)]
             active = model.search([*lane, ("stands", "in", ["working", "waiting"])], order="id")
             lock_requests(active)
-            run = str(asked.run) if asked.run is not None else False
+            if event is not None:
+                if (
+                    source is None
+                    or source != description.publishing_source
+                    or (event.publication and build != event.publication.build)
+                ):
+                    raise Refused("The publisher or verified build changed before event admission.")
+                self.gate.refuse(*said(asked), build)
+                digest = event_key(env, product, asked, event, active)
+                if previous := self.replay(env, digest, asked, product, by):
+                    return previous
             verified = asked.model_copy(update={"build": build})
             matching = active.filtered(
                 lambda r: (
@@ -577,6 +744,11 @@ class RequestStore:
                     and not r.cancel_asked_at
                     and (not asked.release_changes or (r["release_client_id"] == product["client_id"] and r["asked_by_id"].id == by))
                     and as_request(r).asked() == verified
+                    and (
+                        event is None
+                        or r.stands == Stands.WAITING
+                        or not any(other.stands == Stands.WAITING and other.work != asked.work for other in active)
+                    )
                 )
             )[:1]
             if not matching:
@@ -585,44 +757,54 @@ class RequestStore:
                 )
                 waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
                 waiting.flush_recordset(["stands"])
-                lanes = env["launchplane.lane.registration"]
-                registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
-                if not registration:
-                    if not self.matches_host(product["host_id"].id):
-                        raise Refused("The product's host changed during admission. Retry the request.")
-                    registration = lanes.create(
-                        {
-                            "product_id": product.id,
-                            "name": asked.lane,
-                            "host_id": self.host_id or False,
-                            "settings": description.lane_settings()
-                            if asked.work == Work.MOVE and asked.lane != "production"
-                            else {},
-                        }
-                    )
-                elif not self.matches_host(registration["host_id"].id):
-                    raise Refused("The lane's host changed during admission. Retry the request.")
-                elif not registration["host_id"] and self.host_id:
-                    registration.write({"host_id": self.host_id})
-                settings: dict[str, object] = registration["settings"] or {}
-                sizing = {SIZE_SETTING: settings[SIZE_SETTING]} if SIZE_SETTING in settings else {}
-                matching = model.create(
-                    asked.model_dump(mode="json")
-                    | {
-                        "build": build,
-                        "run": run,
-                        "asked_by_id": by,
-                        "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None),
-                        "lane_id": registration.id,
-                        "host_id": registration["host_id"].id or False,
-                        "product_id": product.id,
-                        "release_client_id": product["client_id"].id if asked.release_changes else False,
-                        "applied_settings": sizing if asked.lane != "production" and asked.work == Work.MOVE else {},
-                    }
-                )
+                matching = self.new_request(env, asked, product, description, by, build, event is not None)
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
             records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
             return as_request(matching)
+
+    def new_request(
+        self,
+        env: api.Environment,
+        asked: Asked,
+        product: ProductRecord,
+        description: Product,
+        by: int,
+        build: str | None,
+        event: bool,
+    ) -> MoveRequest:
+        lanes = env["launchplane.lane.registration"]
+        registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
+        if not registration:
+            if not self.matches_host(product["host_id"].id):
+                raise Refused("The product's host changed during admission. Retry the request.")
+            registration = lanes.create(
+                {
+                    "product_id": product.id,
+                    "name": asked.lane,
+                    "host_id": self.host_id or False,
+                    "settings": description.lane_settings() if asked.work == Work.MOVE and asked.lane != "production" else {},
+                }
+            )
+        elif not self.matches_host(registration["host_id"].id):
+            raise Refused("The lane's host changed during admission. Retry the request.")
+        elif not registration["host_id"] and self.host_id:
+            registration.write({"host_id": self.host_id})
+        settings: dict[str, object] = registration["settings"] or {}
+        sizing = {SIZE_SETTING: settings[SIZE_SETTING]} if SIZE_SETTING in settings else {}
+        return records(env, MoveRequest).create(
+            asked.model_dump(mode="json")
+            | {
+                "build": build,
+                "run": str(asked.run) if asked.run is not None else False,
+                "asked_by_id": by if not event else False,
+                "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None) if not event else EVENT_ACTOR,
+                "lane_id": registration.id,
+                "host_id": registration["host_id"].id or False,
+                "product_id": product.id,
+                "release_client_id": product["client_id"].id if asked.release_changes else False,
+                "applied_settings": sizing if asked.lane != "production" and asked.work == Work.MOVE else {},
+            }
+        )
 
     def matches_host(self, assigned: int | bool) -> bool:
         return assigned == (self.host_id or False) or (self.default and assigned is False)

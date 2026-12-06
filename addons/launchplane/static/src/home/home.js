@@ -53,7 +53,7 @@ class Home extends Component {
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            open: {}, questions: null,
+            open: {}, questions: null, oldestWake: "",
         });
         useListener(document, "visibilitychange", () => this.tick());
         const timer = window.setInterval(() => this.tick(), 1000);
@@ -72,6 +72,7 @@ class Home extends Component {
             const data = await this.orm.call("launchplane.product", "home_dashboard");
             this.state.rows = data.rows;
             this.state.questions = data.questions;
+            this.state.oldestWake = data.oldestWake || "";
             this.state.at = Date.parse(data.at);
             this.state.received = performance.now();
             this.tick();

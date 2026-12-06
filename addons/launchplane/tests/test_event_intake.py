@@ -1,0 +1,59 @@
+import hashlib
+import hmac
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from odoo.tests import HttpCase, tagged  # pyright: ignore[reportUnknownVariableType]
+
+from launchplane.event_hint import EVENT_PATH
+
+from .. import event_intake
+from ..reports import Product
+from ..requests import records
+
+
+@tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
+class TestSourceEvents(HttpCase):
+    def test_signed_receiver_keeps_one_wake_and_rejects_unrelated_workflows(self) -> None:
+        admin = self.env.ref("base.user_admin")
+        records(self.env, Product).create(
+            {
+                "name": "event-site",
+                "client_id": admin["partner_id"].id,
+                "responsible_id": admin.id,
+                "description": {
+                    "publisher": {
+                        "repository": "owner/event",
+                        "workflow": ".github/workflows/build.yml",
+                        "image": "ghcr.io/owner/event",
+                    }
+                },
+            }
+        )
+        payload = {
+            "action": "completed",
+            "repository": {"id": 12, "full_name": "owner/event"},
+            "workflow_run": {"path": ".github/workflows/build.yml", "event": "push"},
+        }
+        secret = b"isolated test signing value"
+        wakes = records(self.env, event_intake.SourceWake)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "webhook"
+            path.write_bytes(secret)
+            with patch.object(event_intake, "SECRET", path):
+                body = json.dumps(payload).encode()
+                headers = {"Content-Type": "application/json", "X-GitHub-Event": "workflow_run"}
+                self.assertEqual(self.url_open(EVENT_PATH, data=body, headers=headers).status_code, 401)  # pyright: ignore[reportUnknownMemberType]
+                self.assertFalse(wakes.search([]))
+                for candidate in (payload | {"workflow_run": {"path": "other.yml", "event": "push"}}, payload, payload):
+                    body = json.dumps(candidate).encode()
+                    signature = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
+                    reply = self.url_open(EVENT_PATH, data=body, headers=headers | {"X-Hub-Signature-256": signature})  # pyright: ignore[reportUnknownMemberType]
+                    self.assertEqual(reply.status_code, 202 if candidate == payload else 200)
+                wake = wakes.search([])
+                self.assertEqual(len(wake), 1)
+                self.assertEqual(wake.repository, "owner/event")
+                self.assertIsNotNone(event_intake.oldest_wake(self.env))
+                self.assertEqual(self.url_open("/requests").status_code, 401)  # pyright: ignore[reportUnknownMemberType]

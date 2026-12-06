@@ -142,3 +142,108 @@ class TestPublishing(TransactionCase):
             self.site.write({"description": {"odoo": odoo}})
         self.site.write({"description": {"database": {"image": "postgres"}, "odoo": odoo}})
         self.assertIsNotNone(self.store.product("site").odoo)
+
+    def event_move(self, lane: str, *, run: int | None = None, work: Work = Work.MOVE) -> store.Request:
+        from launchplane.git_host import Publication
+        from launchplane.instance import LaneReading, LaneRoute
+
+        source = Publisher(**self.source)
+        publication = Publication(run or 7, 1, self.image) if work is Work.MOVE else None
+        asked = Asked(product="site", lane=lane, work=work, run=publication.run if publication else None)
+        observed = LaneReading("site", lane, LaneRoute(None, None))
+        return self.store.keep(
+            asked,
+            self.env.uid,
+            None,
+            publication.build if publication else None,
+            source,
+            self.site.ids[0],
+            event=store.EventAdmission(publication, lambda: observed),
+        )
+
+    def test_source_events_cannot_act_on_a_production_or_arbitrary_lane(self) -> None:
+        for lane in ("production", "preview", "preview-0", "anything"):
+            with self.raises(Refused):
+                self.event_move(lane)
+        with self.raises(Refused):
+            self.event_move("testing", work=Work.RETIRE)
+        from launchplane.instance import LaneReading, LaneRoute
+
+        asked = Asked(product="site", lane="preview-1", work=Work.RETIRE, delete_data_set="kept")
+        observed = LaneReading("site", asked.lane, LaneRoute(None, None))
+        with self.raises(Refused):
+            self.store.keep(
+                asked,
+                self.env.uid,
+                None,
+                None,
+                Publisher(**self.source),
+                self.site.ids[0],
+                event=store.EventAdmission(None, lambda: observed),
+            )
+        self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", "site")]), 0)
+
+    def test_source_move_waits_for_the_tester_and_does_not_replace_human_work(self) -> None:
+        store.set_testing_hold(self.env, self.site, True)
+        with self.raises(Refused):
+            self.event_move("testing")
+        store.set_testing_hold(self.env, self.site, False)
+        with patch.object(git_host, "published_build", return_value=self.image):
+            human = self.store.admit(self.asked, self.env.uid, "human")
+        with self.raises(Refused):
+            self.event_move("testing")
+        self.assertEqual(self.store.read(human.id).stands, "waiting")  # pyright: ignore[reportOptionalMemberAccess]
+
+    def test_source_replay_and_retirement_allow_the_same_build_after_reopening(self) -> None:
+        from ..requests import MoveRequest
+
+        first = self.event_move("preview-7")
+        self.assertEqual(self.event_move("preview-7").id, first.id)
+        self.assertEqual(first.asked_by, store.EVENT_ACTOR)
+        self.assertIsNone(first.asked_by_id)
+        retired = self.event_move("preview-7", work=Work.RETIRE)
+        self.assertEqual(self.event_move("preview-7", work=Work.RETIRE).id, retired.id)
+        records(self.env, MoveRequest).browse(retired.id).write({"stands": "done"})
+        reopened = self.event_move("preview-7")
+        self.assertNotEqual(reopened.id, first.id)
+        self.assertEqual(self.event_move("preview-7").id, reopened.id)
+
+    def test_source_preview_limit_counts_waiting_previews_and_releases_retired_slots(self) -> None:
+        from ..requests import MoveRequest
+
+        for number in range(1, store.PREVIEW_LIMIT + 1):
+            self.event_move(f"preview-{number}")
+        with self.raises(Refused):
+            self.event_move("preview-100")
+        retired = self.event_move("preview-1", work=Work.RETIRE)
+        records(self.env, MoveRequest).browse(retired.id).write({"stands": "done"})
+        self.assertEqual(self.event_move("preview-100").lane, "preview-100")
+
+    def test_repository_wake_reconciles_testing_and_all_open_or_registered_previews(self) -> None:
+        from threading import Event
+        from unittest.mock import MagicMock
+
+        from launchplane.git_host import PreviewChange, Publication
+
+        from .. import event_intake
+
+        self.event_move("preview-5")
+        client = MagicMock()
+        git = MagicMock()
+        publication = Publication(9, 1, self.image)
+        git.previews.return_value = ([PreviewChange(7, "head", True), PreviewChange(8, "fork", False)], {5})
+        git.publication.return_value = publication
+        git.testing.return_value = publication
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(event_intake, "reader", return_value=nullcontext(client)),
+            patch.object(event_intake, "EventSource", return_value=git),
+            patch.object(event_intake, "admit_event") as admit,
+        ):
+            reason = event_intake.reconcile(self.env.registry, event_intake.Wake(self.source["repository"], 1, "wake"), Event())
+        self.assertFalse(reason)
+        git.previews.assert_called_once_with({5})
+        self.assertEqual(
+            [(call.args[-2], call.args[-1]) for call in admit.call_args_list],
+            [("preview-5", None), ("preview-7", publication), ("testing", publication)],
+        )

@@ -1,0 +1,231 @@
+import logging
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from http import HTTPStatus
+from pathlib import Path
+from threading import Event
+from typing import cast
+from uuid import uuid4
+
+from docker.errors import DockerException
+from githubkit.exception import GitHubException
+from odoo import api, fields, http, models
+from odoo.orm.registry import Registry
+from odoo.orm.utils import SUPERUSER_ID
+from psycopg2 import OperationalError
+from werkzeug.wrappers import Request
+
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.docker_answers import ContainerHostError
+from launchplane.event_hint import BODY_LIMIT, EVENT_PATH, WakeHint, signed_body, wake_hint
+from launchplane.git_host import EventSource, GitHostError, Publication, reader
+from launchplane.instance import LaneReading, Reading
+from launchplane.judge import Work
+from launchplane.product import ProductError
+from launchplane.proxy import ProxyError, TraefikProxy
+from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused
+from launchplane.workflow import Publisher
+
+from .boundary import process_secrets
+from .controllers import current, json_response
+from .hosts import lane_host
+from .reports import Product
+from .requests import PREVIEW, LaneRegistration, records
+from .store import EventAdmission, EventUnchanged, RequestStore
+
+SECRET = Path("/run/secrets/launchplane-events/webhook")
+WAKE_INTERVAL = 30
+_logger = logging.getLogger(__name__)
+
+
+class SourceWake(models.Model):
+    _name = "launchplane.source.wake"
+    _description = "Pending source-control event"
+
+    repository = fields.Char(required=True)
+    repository_number = fields.Char(required=True)
+    version = fields.Char(required=True)
+    reason = fields.Char()
+    _repository = models.Constraint("unique(repository)", "One wake per repository.")
+
+
+def publisher_for(env: api.Environment, repository: str) -> tuple[Product, Publisher] | None:
+    matches: list[tuple[Product, Publisher]] = []
+    for product in records(env, Product).search([("name", "!=", CONTROL_PRODUCT)]):
+        source = RequestStore.description(product).publishing_source
+        if source and source.repository == repository:
+            matches.append((product, source))
+    return matches[0] if len(matches) == 1 else None
+
+
+def keep_wake(env: api.Environment, hint: WakeHint) -> bool:
+    match = publisher_for(env, hint.repository)
+    if not match or (hint.workflow is not None and match[1].workflow != hint.workflow):
+        return False
+    lock_wake(env, hint.repository)
+    model = records(env, SourceWake)
+    row = model.search([("repository", "=", hint.repository)], limit=1)
+    values = {"repository_number": str(hint.repository_id), "version": uuid4().hex}
+    if row:
+        row.write(values)
+    else:
+        model.create(values | {"repository": hint.repository})
+    return True
+
+
+def lock_wake(env: api.Environment, repository: str) -> None:
+    env.cr.execute("SELECT pg_advisory_xact_lock(3, hashtext(%s))", [repository])  # pyright: ignore[reportUnknownMemberType]
+
+
+class Events(http.Controller):
+    @http.route(EVENT_PATH, type="http", auth="public", methods=["POST"], csrf=False, save_session=False)
+    def receive(self) -> http.Response:
+        try:
+            secret = SECRET.read_bytes().strip()
+        except OSError:
+            secret = b""
+        if not secret:
+            return json_response(
+                {"did": "Nothing accepted", "waiting": "Signing secret", "next_actor": "Control administrator"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+        incoming = cast(Request, current.httprequest)
+        if incoming.content_length is None or incoming.content_length > BODY_LIMIT:
+            return json_response(
+                {"did": "Nothing accepted", "waiting": "Bounded delivery", "next_actor": "Git host"},
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+        raw = incoming.get_data()
+        if not signed_body(raw, incoming.headers.get("X-Hub-Signature-256", ""), secret):
+            return json_response(
+                {"did": "Nothing accepted", "waiting": "Signed delivery", "next_actor": "Git host"}, HTTPStatus.UNAUTHORIZED
+            )
+        try:
+            hint = wake_hint(raw, incoming.headers.get("X-GitHub-Event", ""))
+        except ValueError:
+            return json_response(
+                {"did": "Nothing accepted", "waiting": "Valid delivery", "next_actor": "Git host"}, HTTPStatus.BAD_REQUEST
+            )
+        if hint is None or not keep_wake(current.env(su=True), hint):
+            return json_response({"did": "Ignored", "waiting": None, "next_actor": None})
+        return json_response({"did": "Wake kept", "waiting": "Current source", "next_actor": "Launchplane"}, HTTPStatus.ACCEPTED)
+
+
+@dataclass(frozen=True)
+class Wake:
+    repository: str
+    repository_id: int
+    version: str
+
+
+def pending_wakes(registry: Registry) -> list[Wake]:
+    with registry.cursor() as cr:
+        env = api.Environment(cr, SUPERUSER_ID, {})
+        return [
+            Wake(str(row.repository), int(row.repository_number), str(row.version))
+            for row in records(env, SourceWake).search([], order="create_date, id")
+        ]
+
+
+def oldest_wake(env: api.Environment) -> datetime | None:
+    found = records(env, SourceWake).sudo().search([], order="create_date, id", limit=1)
+    return found["create_date"] if found else None
+
+
+def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
+    with registry.cursor() as cr:
+        env = api.Environment(cr, SUPERUSER_ID, {})
+        lock_wake(env, wake.repository)
+        row = records(env, SourceWake).search([("repository", "=", wake.repository), ("version", "=", wake.version)], limit=1)
+        if row:
+            if reason:
+                row.reason = reason
+            else:
+                row.unlink()
+
+
+def admit_event(
+    registry: Registry, product: str, product_id: int, source: Publisher, lane: str, publication: Publication | None
+) -> None:
+    with registry.cursor() as cr:
+        env = api.Environment(cr, SUPERUSER_ID, {})
+        target = lane_host(env, product, lane)
+    if target is None:
+        raise Refused("Waiting for an attached product host.")
+    host = target.connect(process_secrets)
+    with closing(host.client):
+        host.read_secrets()
+        proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
+        store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
+        asked = Asked(
+            product=product, lane=lane, work=Work.MOVE if publication else Work.RETIRE, run=publication.run if publication else None
+        )
+
+        def read_lane() -> LaneReading:
+            return Reading(datetime.now(UTC), proxy.read(), host.read_for_move((product, lane))).lane(product, lane)
+
+        store.keep(
+            asked,
+            SUPERUSER_ID,
+            None,
+            publication.build if publication else None,
+            source,
+            product_id,
+            event=EventAdmission(publication, read_lane),
+        )
+
+
+def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
+    with registry.cursor() as cr:
+        env = api.Environment(cr, SUPERUSER_ID, {})
+        match = publisher_for(env, wake.repository)
+        if match is None:
+            return ""
+        record, source = match
+        product, product_id = str(record.name), record.ids[0]
+        lanes = records(env, LaneRegistration).search([("product_id", "=", product_id)])
+        registered = {int(number[1]) for lane in lanes if (number := PREVIEW.fullmatch(str(lane.name)))}
+    with reader(source.repository, events=True) as client:
+        git = EventSource(client, source, wake.repository_id)
+        opened, closed = git.previews(registered)
+        waiting: list[str] = []
+
+        def deliver(lane: str, build: Publication | None) -> None:
+            if stopped.is_set():
+                raise Refused("Waiting for the lane worker to restart.")
+            try:
+                admit_event(registry, product, product_id, source, lane, build)
+            except EventUnchanged:
+                return
+            except Refused as error:
+                waiting.append(str(error))
+
+        for number in sorted(closed):
+            deliver(f"preview-{number}", None)
+        for change in sorted(opened, key=lambda row: (row.number not in registered, row.number)):
+            if change.same_repository and (build := git.publication(change.head, change.number)):
+                deliver(f"preview-{change.number}", build)
+        if build := git.testing():
+            deliver("testing", build)
+        return waiting[0] if waiting else ""
+
+
+def run_wakes(registry: Registry, stopped: Event) -> None:
+    while not stopped.is_set():
+        try:
+            for wake in pending_wakes(registry):
+                if stopped.is_set():
+                    return
+                try:
+                    reason = reconcile(registry, wake, stopped)
+                except GitHostError, GitHubException, ProductError, RecordError:
+                    reason = "Waiting for current publishing evidence."
+                except ContainerHostError, DockerException, ProxyError, OSError, CarriesASecret:
+                    reason = "Waiting for a readable product host and admission check."
+                except Refused as error:
+                    reason = str(error)
+                finish_wake(registry, wake, reason)
+        except OperationalError:
+            _logger.warning("Could not read pending source events. The lane worker will retry.")
+        stopped.wait(WAKE_INTERVAL)

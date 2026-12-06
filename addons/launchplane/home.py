@@ -35,6 +35,7 @@ from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
 from .description import product_description
+from .event_intake import oldest_wake
 from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group
@@ -505,4 +506,5 @@ class HomeProduct(models.Model):
             ],
             "at": datetime.now(UTC).isoformat(),
             "questions": _open_questions(self.env, products.ids),
+            "oldestWake": human_age(wake) if (wake := oldest_wake(self.env)) else "",
         }
