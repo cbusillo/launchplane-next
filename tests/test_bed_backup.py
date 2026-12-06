@@ -1212,14 +1212,17 @@ def refresh_under_visits(product: str, base: str, old: str, old_instance: str) -
                 kill_launchplane()
                 let_go(before_scrub)
                 wait_for(lambda: at_stage(stage), seconds=REFRESH_SECONDS)
-                assert testing_instance(product, old) == old_instance
-                assert visits.answers_in_order() == [old_instance], visits.answers_in_order()
+                [restored] = [
+                    pair["data_set"]
+                    for pair in read_product_running(product)["data_sets"]
+                    if pair["lane"] == "testing" and pair["generation"] == generation
+                ]
+                restored_instance = testing_instance(product, restored)
                 on_scratch(f"if zfs list -H -o name {shlex.quote(orphan)} >/dev/null 2>&1; then exit 1; fi")
                 kill_launchplane()
                 wait_for(lambda: at_stage(stage), seconds=180)
                 check_approved_background(product)
-                watch_testing(product, old, old_instance, "Refresh held before recording the checked replica")
-                assert visits.answers_in_order() == [old_instance], visits.answers_in_order()
+                watch_testing(product, restored, restored_instance, "Refresh held before recording the checked replica")
                 print("After the worker kill and before the restore receipt, Lanes showed the approved background service running.")  # noqa: T201
             finally:
                 let_go(before_scrub)
@@ -1227,7 +1230,8 @@ def refresh_under_visits(product: str, base: str, old: str, old_instance: str) -
             result = request_ended(override["id"], seconds=REFRESH_SECONDS)
     assert not visits.failures and len(visits.answers) > 1, visits.failures
     assert result["stands"] == "done", result
-    assert visits.answers_in_order() == [old_instance, result["answer"]["container_receiving_visitors"]], visits.answers_in_order()
+    assert result["answer"]["data_set"] == restored and result["answer"]["container_receiving_visitors"] == restored_instance, result
+    assert visits.answers_in_order() == [old_instance, restored_instance], visits.answers_in_order()
     print(f"Testing served {len(visits.answers)} HTTP requests through the old instance, then the checked instance.")  # noqa: T201
     return result
 

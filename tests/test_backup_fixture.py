@@ -149,8 +149,12 @@ def test_cleanup_reports_a_missing_control_record(missing: str, monkeypatch: pyt
         BackupPair(bed(300), bed(302), Path(directory), False).clean(lambda _: None)
 
 
-def test_cleanup_restores_settings_after_reboot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cleanup_retry_restores_the_peer_after_reboot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    offline: str | None = None
+
     def run(shell: list[str], command: str) -> str:
+        if shell[0] == offline:
+            raise subprocess.CalledProcessError(255, shell)
         guest = tmp_path / shell[0]
         if command.startswith("systemctl stop"):
             return ""
@@ -183,6 +187,12 @@ def test_cleanup_restores_settings_after_reboot(tmp_path: Path, monkeypatch: pyt
                 shutil.rmtree(tmp_path / helper / "run")
                 (tmp_path / helper / "run").mkdir()
         restored: list[Bed] = []
+        cleanup = BackupPair(pair.primary, pair.peer, pair.directory, False)
+        offline = pair.peer.control
+        with pytest.raises(RuntimeError, match=pair.peer.control):
+            cleanup.clean(restored.append)
+        assert restored == [pair.primary]
+        offline = None
         BackupPair(pair.primary, pair.peer, pair.directory, False).clean(restored.append)
         assert restored == list(pair.beds)
         for allocated in pair.beds:

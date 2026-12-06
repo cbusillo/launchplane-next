@@ -233,7 +233,10 @@ printf '\\nLAUNCHPLANE_BACKUP_SOURCE=%s\\nLAUNCHPLANE_BACKUP_SOURCE_DATASET=%s\\
 
     def clean_guest(self, bed: Bed, helper: str, restore: Callable[[Bed], object], *, require_previous: bool) -> None:
         owned = f'test "$(cat {LEASE}/owner 2>/dev/null)" = {shlex.quote(self.owner)}'
-        if on_bed([helper], f"if {owned}; then echo owned; fi") != "owned":
+        state = on_bed([helper], f"if {owned}; then echo owned; elif test ! -e {LEASE} && test ! -L {LEASE}; then echo cleaned; fi")
+        if state == "cleaned":
+            return
+        if state != "owned":
             raise RuntimeError(f"Missing or different backup fixture ownership record at {LEASE}/owner.")
         if helper == bed.scratch:
             on_bed(
