@@ -20,7 +20,7 @@ from launchplane.instance import Conflicting, LaneReading, Unread, web_address_o
 from launchplane.judge import is_loaded_as_written
 from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
-from launchplane.record import ENDED, Held, Interrupted, RecordError, Refused, Request
+from launchplane.record import ENDED, Held, Interrupted, RecordError, Refused, Request, Stands
 from launchplane.replication import (
     TRANSFER_LABEL,
     TRANSFER_PRODUCT,
@@ -29,6 +29,7 @@ from launchplane.replication import (
     ReplicaBase,
     abandoned_full_receives,
     replicate,
+    stop_transfer,
 )
 from launchplane.steps import MaintenanceOutcome, VerifyReleaseBackup
 from launchplane.storage import RefreshPins, Storage
@@ -199,7 +200,11 @@ def send_backup(
         sender = BackupHost(host.client, host.address, from_storage)
         receiver = BackupHost(target.client, target.address, to_storage)
         source_base = matching_source_base(from_storage, captured, possible_base) if possible_base else None
-        if possible_base and source_base:
+        if (
+            possible_base
+            and source_base
+            and to_storage.staging_points(possible_base.name.partition("@")[0])[-1:] == [possible_base.name]
+        ):
             base = ReplicaBase(source_base, possible_base)
             name = possible_base.name.partition("@")[0].rsplit("/", 1)[-1]
         else:
@@ -217,57 +222,81 @@ def matching_source_base(storage: Storage, captured: Snapshot, replica: Snapshot
     return adjacent if not adjacent.received and replica.matches(adjacent) else None
 
 
-def transferring(host: ContainerHost, product: str) -> bool:
+def transferring(host: ContainerHost, product: str, *, cancelled: bool = False) -> bool:
+    if cancelled:
+        fence_cancelled_transfer(host, product)
     helpers = host.client.containers.list(filters={"label": TRANSFER_LABEL})
     return any(helper.labels.get(TRANSFER_PRODUCT) in (None, product) for helper in helpers)
 
 
+def fence_cancelled_transfer(host: ContainerHost, product: str) -> None:
+    helpers = host.client.containers.list(all=True, filters={"label": [TRANSFER_LABEL, f"{TRANSFER_PRODUCT}={product}"]})
+    for helper in helpers:
+        label = helper.labels.get(TRANSFER_LABEL)
+        if (
+            label
+            and helper.labels.get(TRANSFER_PRODUCT) == product
+            and helper.name in (f"lp-send-{label[:24]}", f"lp-receive-{label[:24]}")
+        ):
+            stop_transfer(BackupHost(host.client, host.address, host.lane_storage()), helper.name, label)
+
+
 def sweep_refresh(
     target: ContainerHost, store: RequestStore, request: Request, *, discard: bool = False, failed_restore: bool = False
-) -> None:
+) -> bool:
     product, registration = request.product, request.product_id
     if registration is None:
-        return
+        return True
     try:
         with store.turn(product, TRANSFER_TURN) as transfer, store.refresh_pins(product, registration) as pins:
             if transfer is None or not transfer():
-                return
+                return False
             if discard:
                 pins = replace(pins, active=pins.active - {request.generation})
-            sweep_refresh_sides(target, store, request, pins, discard=request.generation if discard or failed_restore else None)
+            return sweep_refresh_sides(
+                target, store, request, pins, discard=request.generation if discard or failed_restore else None
+            )
     except SWEEP_ERRORS as error:
         _logger.info("Testing backup cleanup for %s will retry after %s.", product, type(error).__name__)
+        return False
 
 
 def sweep_refresh_sides(
     target: ContainerHost, store: RequestStore, request: Request, pins: RefreshPins, *, discard: str | None
-) -> None:
+) -> bool:
     product, registration = request.product, request.product_id
     if registration is None:
-        return
+        return True
     now = datetime.now(UTC)
+    bases: frozenset[tuple[str, BackupFacts]] = frozenset()
+    testing_clean = False
     try:
-        if not transferring(target, product):
-            target.lane_storage().prune_refresh_copies(
+        if not transferring(target, product, cancelled=request.stands == Stands.CANCELLED):
+            bases = target.lane_storage().prune_refresh_copies(
                 product, registration, now, pins, received=True, discard=discard, reuse=partial(store.eligible_replica, registration)
             )
+            testing_clean = True
     except SWEEP_ERRORS as error:
         _logger.info("Testing staging cleanup for %s will retry after %s.", product, type(error).__name__)
     try:
         source = ProductionStorage.for_product(store, product)
         with store.turn(product, "production") as production:
-            if source is None or production is None or not production():
-                return
+            if source is None:
+                return testing_clean
+            if production is None or not production():
+                return False
             with source.open(target) as host:
-                if transferring(host, product):
-                    return
+                if transferring(host, product, cancelled=request.stands == Stands.CANCELLED):
+                    return False
                 storage = host.lane_storage()
-                source_pins = replace(pins, active=pins.active - {discard})
+                source_pins = replace(pins, active=pins.active - {discard}, sources=pins.sources | bases)
                 storage.prune_refresh_copies(product, registration, now, source_pins, received=False, discard=discard)
                 if not transferring(target, product):
                     abandoned_full_receives(storage, target.lane_storage(), product, registration, pins.generations - pins.active)
+                return testing_clean
     except SWEEP_ERRORS as error:
         _logger.info("Production capture cleanup for %s will retry after %s.", product, type(error).__name__)
+        return False
 
 
 def verify_release(storage: Storage, action: VerifyReleaseBackup, expected_guid: str | None) -> str:
@@ -439,7 +468,7 @@ def send_for_refresh(
             with store.turn(request.product, "testing") as testing:
                 current = store.read(request.id)
                 if testing is not None and current is not None and current.stands in ENDED:
-                    sweep_refresh(target, store, request, discard=True)
+                    sweep_refresh(target, store, current, discard=True)
         except SWEEP_ERRORS as error:
             _logger.info("Abandoned backup cleanup for %s will retry after %s.", request.product, type(error).__name__)
 

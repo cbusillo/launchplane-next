@@ -26,9 +26,11 @@ from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verd
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Held, Interrupted, Refused, Stands
+from launchplane.replication import TRANSFER_LABEL, TRANSFER_PRODUCT
 from launchplane.steps import Switch, Switched
-from launchplane.storage import RefreshPins, Storage
+from launchplane.storage import HELPER_IMAGE, RefreshPins, Storage
 from launchplane.telling import NOBODY, Witness
+from launchplane.worker import Worker
 
 from .. import moves, release_relay, release_reviews, requests
 from ..backup_work import TRANSFER_TURN, ProductionStorage, matching_source_base, sweep_refresh, sweep_refresh_sides
@@ -177,6 +179,50 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(held)
             sweep_refresh(host, self.store, request, discard=True)
         self.assertFalse(host.mock_calls)
+
+    def test_cancelled_send_is_swept_by_the_restarted_worker(self) -> None:
+        number = self._testing_request(BUILD, refresh=True).ids[0]
+        taken = self.store.take_up(number)
+        if taken is None:
+            raise AssertionError("The refresh was not taken up.")
+        self.store.leave_open(taken.attempt, "Sending backup.", waiting_for="Lane worker")
+        target, source, settings = Mock(), Mock(), Mock()
+        settings.open.return_value = nullcontext(source)
+        label = "a" * 64
+        for host, direction in ((target, "receive"), (source, "send")):
+            helper = Mock()
+            helper.name = f"lp-{direction}-{label[:24]}"
+            helper.labels = {TRANSFER_LABEL: label, TRANSFER_PRODUCT: self.proof.product}
+            helper.attrs = {"Config": {"Image": HELPER_IMAGE}}
+            host.client.containers.get.return_value = helper
+
+            def visible_helpers(helper: Mock = helper, **_kwargs: object) -> list[Mock]:
+                return [] if helper.remove.called else [helper]
+
+            host.client.containers.list.side_effect = visible_helpers
+            host.lane_storage.return_value.prune_refresh_copies.return_value = frozenset()
+            host.lane_storage.return_value.inventory.return_value = {}
+        with self.store.turn(self.proof.product, TRANSFER_TURN) as held:
+            self.assertIsNotNone(held)
+            cancelled = self.store.cancel(number, self.env.uid)
+            if cancelled is None:
+                raise AssertionError("The refresh was not cancelled.")
+            self.assertEqual(cancelled.stands, Stands.CANCELLED)
+            self.assertFalse(sweep_refresh(target, self.store, cancelled, discard=True))
+        restarted = RequestStore(self.env.registry, Gate(process_secrets))
+        lanes = BedLanes(target, Mock(), restarted)
+        worker = Worker(restarted, lanes, target)
+        with patch.object(ProductionStorage, "for_product", return_value=settings):
+            self.assertIn(number, [request.id for request in restarted.next_up()])
+            self.assertTrue(worker.work_next())
+            self.assertNotIn(number, [request.id for request in restarted.next_up()])
+        for host in (target, source):
+            host.client.containers.get.return_value.remove.assert_called_once_with(force=True)
+            host.lane_storage.return_value.prune_refresh_copies.assert_called_once()
+        final = restarted.read(number)
+        if final is None:
+            raise AssertionError("The cancelled request disappeared.")
+        self.assertEqual(final.stands, Stands.CANCELLED)
 
     def test_unread_testing_storage_does_not_stop_capture_cleanup(self) -> None:
         request = self.store.read(self._testing_request(BUILD, refresh=True).ids[0])
@@ -1059,6 +1105,23 @@ class TestReleaseReviews(HttpCase):
         with patch.object(self.store, "can_use_replica", return_value=True):
             lanes.require_invitation_backup(proof)
         self.assertTrue(snapshot.needs_refresh_at(datetime.now(UTC)))
+
+    def test_cancelled_receive_supplies_the_next_incremental_base_without_a_receipt(self) -> None:
+        request = self.store.read(self._testing_request(BUILD, refresh=True).ids[0])
+        if request is None:
+            raise AssertionError("The next refresh is missing.")
+        old = self.proof.snapshot
+        head = replace(old, name="staging@cancelled", guid="42", facts=old.facts.model_copy(update={"generation": "cancelled"}))
+        host = Mock()
+        host.lane_storage.return_value.replicas.return_value = [head, old]
+        lanes = BedLanes(host, Mock(), self.store)
+        with (
+            patch.object(lanes, "production_for_testing", return_value=self.production_source),
+            patch.object(lanes.backups, "refresh_backup", side_effect=RefreshWaiting("Sending backup.", "Lane worker")) as send,
+            cast(TestCase, self).assertRaises(RefreshWaiting),
+        ):
+            lanes.backup_for_refresh(request, NOBODY)
+        send.assert_called_once_with(lanes.scratch, self.store, request, NOBODY, head)
 
     def test_a_clone_origin_cannot_extend_an_existing_replica(self) -> None:
         origin = replace(self.proof.snapshot, received=False)

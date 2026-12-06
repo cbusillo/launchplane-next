@@ -635,6 +635,10 @@ class BedLanes(Lanes):
             raise Waiting(str(error)) from error
 
     @override
+    def sweep_cancelled(self, request: Request) -> None:
+        self.store.cancelled_refresh_swept(request, clean=sweep_refresh(self.scratch, self.store, request, discard=True))
+
+    @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
         if request.lane != "testing" or is_control(request.product, request.lane):
             raise Stopped("Only a product testing lane can refresh from a replica.")
@@ -790,7 +794,7 @@ class BedLanes(Lanes):
             and not recheck.needs_refresh_at(at)
         ):
             return recheck
-        base = self.store.incremental_replica(request.product_id, copies)
+        base = next(iter(copies), None)
         replica = self.backups.refresh_backup(self.scratch, self.store, request, witness, base)
         witness.hold()
         self.store.record_replica(request.product_id, replica)

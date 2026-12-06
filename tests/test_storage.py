@@ -301,6 +301,8 @@ def test_refresh_sweep_protects_review_active_and_release_points_and_retries_a_l
     def run(*args: str) -> str:
         if args[1] == "get":
             return "-"
+        if args[1] == "list":
+            return "\n".join(name for name in inventory if name.startswith(parent + "@"))
         assert args == ("zfs", "destroy", old.name) or args == ("zfs", "destroy", depended_on.name)
         del inventory[args[-1]]
         del copies[args[-1]]
@@ -321,8 +323,45 @@ def test_refresh_sweep_protects_review_active_and_release_points_and_retries_a_l
     assert old.name not in inventory
     assert {reviewed.name, active.name, release.name, foreign.name, shared_guid.name, depended_on.name} <= inventory.keys()
     del inventory[child]
-    storage.prune_refresh_copies("shop", 12, now, pins, received=received, discard=None)
-    assert depended_on.name not in inventory
+    storage.prune_refresh_copies("shop", 12, now, pins, received=received, discard=depended_on.facts.generation)
+    assert (depended_on.name in inventory) == received
+
+
+def test_cancel_after_incremental_receive_keeps_the_newest_point_and_source_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime.now(UTC)
+    parent = f"pool/guest/replica-12-{GENERATION}"
+    earlier, cancelled = GENERATION, str(UUID(int=2))
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="production",
+        generation=earlier,
+        build="one",
+        settings_revision="one",
+        files=True,
+        registration=12,
+    )
+    old = Snapshot(f"{parent}@{earlier}", "1", now - timedelta(hours=1), facts, True, "shop/testing")
+    head = Snapshot(f"{parent}@{cancelled}", "2", now, facts.model_copy(update={"generation": cancelled}), True, "shop/testing")
+    inventory = {
+        parent: Filesystem(parent, "-", "no", "none", "shop/production", "-", canmount="off"),
+        old.name: Filesystem(old.name, "-", "-", "-", "shop/production", earlier),
+        head.name: Filesystem(head.name, "-", "-", "-", "shop/production", cancelled),
+    }
+
+    def read(*args: str) -> str:
+        return f"{old.name}\n{head.name}" if args[1] == "list" else "-"
+
+    run = Mock(side_effect=read)
+    storage = Storage("pool/guest", run)
+    monkeypatch.setattr(Storage, "inventory", Mock(return_value=inventory))
+    monkeypatch.setattr(Storage, "backups_in", Mock(return_value=[head, old]))
+    monkeypatch.setattr(Storage, "read_backup", Mock(return_value=head))
+    monkeypatch.setattr(Storage, "reported_replica_damage", Mock(return_value=frozenset()))
+    pins = RefreshPins(copies=frozenset({(old.name, old.guid)}), generations=frozenset({earlier, cancelled}))
+    bases = storage.prune_refresh_copies("shop", 12, now, pins, received=True, discard=cancelled)
+    assert bases == {(head.guid, head.facts)}
+    assert not any(call.args[:2] == ("zfs", "destroy") for call in run.call_args_list)
 
 
 def test_detaching_or_deleting_a_preview_cannot_destroy_a_review_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:

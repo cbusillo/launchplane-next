@@ -49,6 +49,7 @@ type Lane = tuple[str, str]
 class Carries(Protocol):
     def move(self, target: LaneBuild, generation: str, attempt: int, witness: Witness, /) -> MoveResult: ...
     def refresh(self, request: Request, attempt: int, witness: Witness, /) -> MoveResult: ...
+    def sweep_cancelled(self, request: Request, /) -> None: ...
     def clean_up(self, product: str, lane: str, generation: str, attempt: int, by: Witness, /, *, logins: bool) -> list[str]: ...
     def fence(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY, /) -> GateAnswer: ...
     def abandon(self, product: str, lane: str, generation: str, /) -> str | None: ...
@@ -240,8 +241,11 @@ class Worker:
             return False
         try:
             with self.record.turn(*lane) as held:
-                if held is None:
+                if held is None or not held():
                     return False
+                if request.stands == Stands.CANCELLED:
+                    self.lanes.sweep_cancelled(request)
+                    return True
                 taken = self.record.take_up(request.id)
                 if taken is not None:
                     witness = self.witness_of(request, taken.attempt, held, again=taken.again)

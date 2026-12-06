@@ -777,6 +777,9 @@ class Lanes:
         verdict = self.gate(by).verdict(web_address_of(to.product, to.lane), generation)
         return plan.Move(judged, to, product, fresh or self.name_fresh(to), done, generation, attempt, verdict)
 
+    def sweep_cancelled(self, request: Request) -> None:
+        raise Stopped("This lane has no testing backup storage to clean.")
+
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
         raise Stopped("No backup storage is configured for testing refresh.")
 

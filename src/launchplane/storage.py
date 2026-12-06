@@ -490,7 +490,7 @@ class Storage:
         received: bool,
         discard: str | None,
         reuse: Callable[[list[Snapshot]], Snapshot | None] | None = None,
-    ) -> None:
+    ) -> frozenset[tuple[str, BackupFacts]]:
         inventory = self.inventory()
         copies = [
             copy
@@ -499,35 +499,50 @@ class Storage:
         ]
         damage: frozenset[str] | None = self.reported_replica_damage() if received and copies else frozenset()
         if damage is None:
-            return
+            return frozenset()
         fresh = [
             copy
             for copy in copies
             if copy.facts.generation != discard and not copy.needs_refresh_at(now) and copy.name.partition("@")[0] not in damage
         ]
         newest = reuse(fresh) if reuse is not None else next(iter(fresh), None)
-        for copy in copies:
-            if copy != newest and copy.facts.generation not in pins.active and not pins.holds(copy):
-                self.remove_refresh_copy(copy, product, registration, pins)
+        bases: set[tuple[str, BackupFacts]] = set()
+        for copy in reversed(copies):
+            if (
+                copy != newest
+                and copy.facts.generation not in pins.active
+                and not pins.holds(copy)
+                and self.remove_refresh_copy(copy, product, registration, pins)
+            ):
+                bases.add((copy.guid, copy.facts))
         if received:
             prefix = self.name(f"replica-{registration}-")
             for name in inventory:
                 if name.startswith(prefix) and name.removeprefix(prefix) in pins.generations - pins.active:
                     self.remove_empty_staging(name, product)
+        return frozenset(bases)
 
-    def remove_refresh_copy(self, copy: Snapshot, product: str, registration: int, pins: RefreshPins) -> None:
+    def staging_points(self, name: str) -> list[str]:
+        return self.run("zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-s", "createtxg", "-o", "name", name).splitlines()
+
+    def remove_refresh_copy(self, copy: Snapshot, product: str, registration: int, pins: RefreshPins) -> bool:
         inventory = self.inventory()
         if copy.name not in inventory:
-            return
+            return False
         actual = self.read_backup(copy.name)
         if actual != copy or not self.owns_refresh_copy(actual, inventory, product, registration, pins, received=copy.received):
-            return
+            return False
         if copy.name in pins.checkpoints(inventory, product) or any(item.origin == copy.name for item in inventory.values()):
-            return
+            return False
         parent = copy.name.partition("@")[0]
         if copy.received and self.run("zfs", "get", "-H", "-o", "value", "receive_resume_token", parent) != "-":
-            return
+            return False
+        if copy.received:
+            points = self.staging_points(parent)
+            if len(points) > 1 and points[-1] == copy.name:
+                return True
         self.destroy_point(copy.name)
+        return False
 
     def remove_empty_staging(self, name: str, product: str) -> None:
         inventory = self.inventory()
@@ -701,8 +716,8 @@ class Storage:
         for snapshot in snapshots:
             if snapshot not in protected and snapshot not in origins:
                 self.destroy_point(snapshot)
-        while listing := self.run("zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-s", "createtxg", "-o", "name", name):
-            newest = listing.splitlines()[-1]
+        while points := self.staging_points(name):
+            newest = points[-1]
             try:
                 self.run("zfs", "rollback", newest)
             except ContainerHostRefused:

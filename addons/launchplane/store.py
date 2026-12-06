@@ -684,12 +684,25 @@ class RequestStore:
             ]
             ready = [row for row in heads if not row.retry_at or row.retry_at <= now]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
-            result = [as_request(row) for row in ready]
+            cancelled = records(env, MoveRequest).search(
+                [*self.on_host(), ("work", "=", Work.REFRESH), ("stands", "=", Stands.CANCELLED), ("retry_at", "<=", now)],
+                order="retry_at, id",
+            )
+            result = [as_request(row) for row in ready] + [as_request(row) for row in cancelled]
         if not result:
             from .release_reviews import reconcile_opening
 
             reconcile_opening(self)
         return result
+
+    def cancelled_refresh_swept(self, request: Request, *, clean: bool) -> None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).browse(request.id)
+            lock_requests(row)
+            if row.stands == Stands.CANCELLED and row.work == Work.REFRESH:
+                row.retry_at = (
+                    False if clean else datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
+                )
 
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
         # noinspection PyUnnecessaryCast
@@ -893,10 +906,6 @@ class RequestStore:
         verified = self.verified_replicas(product, found)
         return verified[0].snapshot if verified else None
 
-    def incremental_replica(self, product: int, found: list[Snapshot]) -> Snapshot | None:
-        newest = next(iter(found), None)
-        return newest if newest is not None and self.can_use_replica(product, newest) else None
-
     def verified_replicas(self, product: int, found: list[Snapshot]) -> list[VerifiedBackup]:
         with self.transaction() as env:
             return verified_backups(records(env, Backup).search([("product_id", "=", product)]), found)
@@ -993,6 +1002,7 @@ class RequestStore:
                     "error": self.gate.clean(error),
                     "ended_at": now,
                     "release_verdict": decided.value if Work(request.work).switches_route and decided else None,
+                    "retry_at": now if stands == Stands.CANCELLED and request.work == Work.REFRESH else False,
                 }
             )
             if opening is not None:
@@ -1079,6 +1089,8 @@ class RequestStore:
                 }
                 if row.stands == "waiting":
                     values.update(stands="cancelled", ended_at=now, answer=PutBack().model_dump())
+                    if row.work == Work.REFRESH and row["attempt_ids"]:
+                        values["retry_at"] = now
                 row.write(values)
             return as_request(row)
 
