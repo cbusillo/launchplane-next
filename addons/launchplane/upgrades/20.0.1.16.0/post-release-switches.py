@@ -12,8 +12,8 @@ def migrate(cr: Cursor, _version: str) -> None:
                SELECT 1
                  FROM launchplane_attempt AS attempt
                  JOIN launchplane_event AS event ON event.attempt_id = attempt.id
-                WHERE attempt.request_id = request.id AND event.did LIKE 'switch %'
-                  AND COALESCE(event.outcome->>'made', 'true') = 'true'
+                WHERE attempt.request_id = request.id AND event.saved_did LIKE 'switch %'
+                  AND COALESCE(event.saved_outcome->>'made', 'true') = 'true'
            )
         """
     )
