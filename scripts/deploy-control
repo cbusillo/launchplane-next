@@ -98,6 +98,12 @@ if [[ $production == 1 ]]; then
             echo 'The production installer needs a fresh guest or its original installed revision.' >&2
             exit 1
         fi
+        tag=$(sed -n 's/^LAUNCHPLANE_ODOO_IMAGE=//p' "$installed/.env")
+        if [[ ! $tag =~ ^sha256:[0-9a-f]{64}$ ]] ||
+            [[ $(docker image inspect --format '{{.Id}}' "$tag") != "$tag" ]]; then
+            echo 'Production recovery needs its recorded image ID available locally.' >&2
+            exit 1
+        fi
     elif docker volume inspect launchplane-odoo_database >/dev/null 2>&1; then
         echo 'The existing control database has no production install settings.' >&2
         exit 1
@@ -130,6 +136,11 @@ if [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainer
     exit 1
 fi
 candidate=$(docker image inspect --format '{{.Id}}' "$tag")
+if [[ $production == 1 && -f $installed/.env ]] &&
+    [[ $candidate != "$(sed -n 's/^LAUNCHPLANE_ODOO_IMAGE=//p' "$installed/.env")" ]]; then
+    echo 'Production recovery cannot change the recorded image.' >&2
+    exit 1
+fi
 docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec \
     'test -r /opt/project/addons/launchplane/__manifest__.py && test -r /opt/project/addons/helpdesk_mgmt_team_portal_scope/__manifest__.py'
 
@@ -219,7 +230,14 @@ export LAUNCHPLANE_UPGRADE_LOCK_WAIT=60
 cd /opt/launchplane-odoo/deploy/odoo
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
-candidate=$(docker image inspect --format '{{.Id}}' "$1")
+if [[ $production == 1 ]]; then
+    recorded=$(sed -n 's/^LAUNCHPLANE_ODOO_IMAGE=//p' .env)
+    [[ $recorded =~ ^sha256:[0-9a-f]{64}$ ]]
+    candidate=$(docker image inspect --format '{{.Id}}' "$recorded")
+    test "$candidate" = "$recorded"
+else
+    candidate=$(docker image inspect --format '{{.Id}}' "$1")
+fi
 if [[ $production == 0 ]]; then
     ./upgrade-offline --guard bash -se <<'BACKUP_CREDENTIALS'
 if [[ -e tls/production ]]; then
@@ -312,6 +330,13 @@ flock -x 8
 mkdir -p /opt/launchplane-odoo/deploy/odoo/offline-backups
 exec 7>/opt/launchplane-odoo/deploy/odoo/offline-backups/release.lock
 flock -x 7
+exec 9>/opt/launchplane-odoo/deploy/odoo/offline-backups/upgrade.lock
+flock -s 9
+if [[ -e /opt/launchplane-odoo/deploy/odoo/offline-backups/pending ||
+    -e /opt/launchplane-odoo/deploy/odoo/offline-backups/activating ]]; then
+    echo 'Finish the recorded control upgrade before repeating the production installer.' >&2
+    exit 1
+fi
 bash -c "$1" bash "${@:3}"
 bash -c "$2" bash "$4" "${8}"
 BASH

@@ -2,10 +2,12 @@ import json
 import os
 import shlex
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import requests
 
+from launchplane.host_backup import BackupStatus
 from tests.bed import odoo_shell, on_control, wait_for
 
 URL = os.getenv("LAUNCHPLANE_RELEASE_WATCH", "")
@@ -13,6 +15,37 @@ pytestmark = pytest.mark.skipif(not URL, reason="needs a production install with
 UNIT = "launchplane-production-release.service"
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 FIXTURE = "/opt/step43"
+PUBLICATION = f"{DEPLOY}/private/host-backups/step64-proof.json"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def control_backup_publication() -> Iterator[None]:
+    on_control(f"test -d {FIXTURE}/source.git && test -f {DEPLOY}/.env && test ! -e {PUBLICATION}")
+    subject = on_control(f"sed -n 's/^LAUNCHPLANE_CONTROL_DATASET=//p' {DEPLOY}/.env").strip()
+    if not subject:
+        subject = "fixture/control"
+        on_control(
+            f"sed -i '/^LAUNCHPLANE_CONTROL_DATASET=/d' {DEPLOY}/.env && "
+            f"printf '\\nLAUNCHPLANE_CONTROL_DATASET=%s\\n' {shlex.quote(subject)} >> {DEPLOY}/.env"
+        )
+    assert subject == "fixture/control", "The production release watch requires an invented control dataset."
+    now = datetime.now(UTC)
+    report = BackupStatus(
+        subject=subject,
+        checked_at=now - timedelta(seconds=10),
+        valid_until=now + timedelta(hours=2),
+        newest_at=now - timedelta(minutes=1),
+        max_age_seconds=7200,
+    )
+    on_control(
+        f"install -d -m 0755 {DEPLOY}/private/host-backups && umask 022 && cat > {PUBLICATION}.new && "
+        f"mv {PUBLICATION}.new {PUBLICATION}",
+        given=report.model_dump_json(),
+    )
+    try:
+        yield
+    finally:
+        on_control(f"rm -f {PUBLICATION}")
 
 
 def answer(change: str) -> dict[str, int | str]:
@@ -155,6 +188,21 @@ def test_release_retries_the_same_revision_after_the_backup_releases_its_lock() 
     candidate = "lock-held"
     before = serving()
     start = on_control("date +%s").strip()
+    on_control(f"mv {PUBLICATION} {PUBLICATION}.held")
+    try:
+        publish(candidate)
+        wait_for(
+            lambda: (
+                "Waiting for current host backup status for production."
+                in on_control(f"journalctl -u {UNIT} --since=@{start} -o cat")
+            ),
+            60,
+        )
+        assert serving() == before
+        assert not release_result(candidate)
+        on_control(f"test ! -e {DEPLOY}/offline-backups/preflight-refused")
+    finally:
+        on_control(f"mv {PUBLICATION}.held {PUBLICATION}")
     on_control(
         f"systemd-run --unit=step43-backup-lock --working-directory={DEPLOY} {DEPLOY}/upgrade-offline --guard "
         f"/bin/sh -c 'touch {FIXTURE}/backup-locked; exec sleep 90'"
