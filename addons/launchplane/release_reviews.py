@@ -173,7 +173,7 @@ def publish_review(
             ],
             limit=1,
         )
-        if decided:
+        if decided and not decided._superseded():  # pyright: ignore[reportPrivateUsage]
             return decided
     if (
         pending

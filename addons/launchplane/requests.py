@@ -41,7 +41,16 @@ def wait_fingerprint(error: str) -> str:
 PREVIEW = re.compile(r"preview-([1-9][0-9]*)")
 EXPECTED_WORK_SECONDS = 60
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
-REQUEST_LINKS = ("product_id", "lane_id", "blocked_by_id", "asked_by_id", "cancel_asked_by_id", "release_asked_by_id")
+REQUEST_LINKS = (
+    "product_id",
+    "lane_id",
+    "blocked_by_id",
+    "asked_by_id",
+    "cancel_asked_by_id",
+    "release_asked_by_id",
+    "rollback_of_id",
+    "rollback_to_id",
+)
 
 
 class LaneRegistration(models.Model):
@@ -160,6 +169,8 @@ class MoveRequest(models.Model):
     release_asked_by_id = fields.Many2one("res.users", string="Release requested by", readonly=True, ondelete="restrict", copy=False)
     release_client_id = fields.Many2one("res.partner", readonly=True, ondelete="restrict", copy=False)
     release_review_id = fields.Many2one("launchplane.release.review", readonly=True, ondelete="restrict", copy=False)
+    rollback_of_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
+    rollback_to_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
     release_retry = fields.Boolean(default=False, required=True, readonly=True, copy=False)
     accepted_build = fields.Char(readonly=True)
     invited_at = fields.Datetime(readonly=True)
@@ -424,6 +435,8 @@ def readable_links(rows: MoveRequest) -> dict[str, set[int]]:
         "product_id": readable_ids(rows["product_id"]),
         "lane_id": readable_ids(rows["lane_id"]),
         "blocked_by_id": readable_ids(rows["blocked_by_id"]),
+        "rollback_of_id": readable_ids(rows["rollback_of_id"]),
+        "rollback_to_id": readable_ids(rows["rollback_to_id"]),
         "asked_by_id": actors,
         "cancel_asked_by_id": actors,
         "release_asked_by_id": actors,

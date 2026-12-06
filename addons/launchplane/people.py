@@ -50,6 +50,10 @@ def is_watch_issuer(issuer: str) -> bool:
     return address.scheme == "https" and address.path == "/application/o/launchplane-beds/"
 
 
+def is_director(env: api.Environment) -> bool:
+    return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
+
+
 def can_operate(env: api.Environment) -> bool:
     return not has_group(env, "launchplane.group_client") and (env.is_admin() or has_group(env, "launchplane.group_agent"))
 
