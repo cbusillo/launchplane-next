@@ -1258,6 +1258,10 @@ class TestReleaseReviews(HttpCase):
             )
         self.assertEqual(answer.status, 409)
         self.assertIn("changed the production data set", str(answer.body))
+        self.assertIn("restoring production data", str(answer.body))
+        self.assertIn("restoring the backup", str(answer.body))
+        self.assertEqual(cast(dict[str, JsonValue], answer.body).get("next_actor"), "Director")
+        self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)]))
         test.assert_not_called()
 
     def test_rollback_waits_for_testing_and_refuses_even_a_directors_bearer_key(self) -> None:
