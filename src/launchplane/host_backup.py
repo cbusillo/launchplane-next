@@ -1,6 +1,6 @@
 import os
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
@@ -52,3 +52,26 @@ def read_status(binding: str, at: datetime) -> BackupStatus | None:
 
 def control_backup_subject() -> str | None:
     return os.getenv("LAUNCHPLANE_CONTROL_DATASET") or None
+
+
+def control_backup_refusal(at: datetime) -> BackupRefusal | None:
+    subject = control_backup_subject()
+    if not subject:
+        return BackupRefusal.UNREAD
+    reports: list[BackupStatus] = []
+    try:
+        for path in STATUS_DIRECTORY.glob("*.json"):
+            status = read_status(path.stem, at)
+            if status and status.subject == subject:
+                reports.append(status)
+    except OSError:
+        return BackupRefusal.UNREAD
+    if len(reports) != 1:
+        return BackupRefusal.UNREAD
+    return None if reports[0].is_current(at) else BackupRefusal.OVERDUE
+
+
+def require_control_backup() -> None:
+    if refusal := control_backup_refusal(datetime.now(UTC)):
+        print(refusal.reason)  # noqa: T201
+        raise SystemExit(75)

@@ -28,7 +28,7 @@ def test_only_the_passed_main_commit_reaches_the_release(tmp_path: Path, monkeyp
     remote = tmp_path / "remote"
     remote.mkdir()
     git(remote, "init", "-b", "main")
-    for file in ("deploy/odoo/production/compose.yaml", "src/launchplane/git_host.py"):
+    for file in ("deploy/odoo/production/compose.yaml", "src/launchplane/git_host.py", "src/launchplane/host_backup.py"):
         path = remote / file
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
@@ -86,7 +86,7 @@ case "$1:$*" in
 esac
 """,
     )
-    executable(runner / "upgrade-offline", 'printf "%s\n" "$3" > "$SELECTED"\n')
+    executable(runner / "upgrade-offline", 'if [[ ${BACKUP_WAIT:-} ]]; then exit 75; fi\nprintf "%s\n" "$3" > "$SELECTED"\n')
 
     subprocess.run([release], check=True)  # noqa: S603
     assert not visits.exists() and not selected.exists()
@@ -114,7 +114,13 @@ esac
     monkeypatch.delenv("MOVE_MARKER_AFTER_PULL")
     (runner.parent / "public-lookup").unlink()
     git(remote, "update-ref", PASSED, passed)
+    monkeypatch.setenv("BACKUP_WAIT", "1")
     subprocess.run([release], check=True)  # noqa: S603
     assert visits.read_text().splitlines() == [passed, passed]
+    assert not selected.exists() and not list(runner.parent.glob("*refused"))
+    monkeypatch.delenv("BACKUP_WAIT")
+    (runner.parent / "public-lookup").unlink()
+    subprocess.run([release], check=True)  # noqa: S603
+    assert visits.read_text().splitlines() == [passed, passed, passed]
     assert selected.read_text().strip() == passed
     assert git(remote, "rev-parse", "main") == tip

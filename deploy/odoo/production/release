@@ -40,6 +40,9 @@ install_units() {
     for unit in upgrade-offline production/{quiet.yaml,host_files.py,git-host.py}; do
         if ! cmp -s "$unit" "$runner/${unit##*/}"; then cp -p "$unit" "$runner/${unit##*/}"; fi
     done
+    if [[ -f production/host-backup.py ]] && ! cmp -s production/host-backup.py "$runner/host-backup.py"; then
+        cp -p production/host-backup.py "$runner/host-backup.py"
+    fi
     if ! cmp -s production/release "$executable"; then
         install -m 0755 production/release "$executable.new"
         mv "$executable.new" "$executable"
@@ -119,8 +122,9 @@ if [[ $identity != "$revision $run $attempt" ]]; then
     exit 1
 fi
 
-git -C "$source" archive "$revision" deploy/odoo src/launchplane/git_host.py | tar -x -C "$stage"
+git -C "$source" archive "$revision" deploy/odoo src/launchplane/{git_host,host_backup}.py | tar -x -C "$stage"
 mv "$stage/src/launchplane/git_host.py" "$stage/deploy/odoo/production/git-host.py"
+mv "$stage/src/launchplane/host_backup.py" "$stage/deploy/odoo/production/host-backup.py"
 refs=$(release_refs)
 if [[ $(ref_revision "$passed_ref" "$refs") != "$revision" ]]; then exit 0; fi
 is_on_main "$revision" "$(ref_revision "$main_ref" "$refs")" || exit 0
