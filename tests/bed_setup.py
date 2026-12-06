@@ -308,7 +308,8 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
     keep_bearer = False
     bearer_file: Path | None = None
     try:
-        prepare_people_site(settings)
+        if "LAUNCHPLANE_BACKUP_FIXTURE_DIR" not in settings:
+            prepare_people_site(settings)
         if command[:1] == ["--"]:
             command = command[1:]
         if command:

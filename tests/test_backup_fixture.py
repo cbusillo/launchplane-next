@@ -217,7 +217,7 @@ def test_restored_attachment_refuses_http_200_from_the_wrong_copy(identity: str,
     def visit(_session: requests.Session, _product: str, _path: str) -> requests.Response:
         return response
 
-    monkeypatch.setattr(test_bed_backup, "testing_instance", serving)
+    monkeypatch.setattr(test_bed_backup, "serving_instance", serving)
     monkeypatch.setattr(test_bed_backup, "visit_testing", visit)
     with pytest.raises(AssertionError):
         test_bed_backup.watch_testing("fixture", "expected-data", "expected-instance", "Restored", attachment="1")

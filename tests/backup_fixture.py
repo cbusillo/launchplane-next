@@ -117,6 +117,7 @@ def leaf(name: str, *, server: bool = False) -> str:
 
 
 def listener_config(bed: Bed) -> str:
+    address = socket.gethostbyname(bed.address)
     return f"""global
     user haproxy
     group docker
@@ -127,7 +128,7 @@ defaults
     timeout client 30m
     timeout server 30m
 listen backup-fixture
-    bind {bed.address}:{PORT} ssl crt {LEASE}/cert.pem ca-file {LEASE}/clients.pem verify required ssl-min-ver TLSv1.2 no-tls-tickets
+    bind {address}:{PORT} ssl crt {LEASE}/cert.pem ca-file {LEASE}/clients.pem verify required ssl-min-ver TLSv1.2 no-tls-tickets
     server docker /run/docker.sock
 """
 

@@ -226,7 +226,9 @@ if product and not {start!r}:
     requests.unlink()
     env["launchplane.backup"].search(domain).unlink()
     env["launchplane.lane.registration"].search(domain).unlink()
+    team = product.team_id
     product.unlink()
+    team.unlink()
 env.cr.commit()
 """
 
@@ -540,7 +542,9 @@ replacement = env["res.partner"].create({{"name": "Replacement Client for {produ
 values = {{"name": before.name, "description": before.description, "responsible_id": before.responsible_id.id,
            "client_id": replacement.id}}
 identity = before.id
+team = before.team_id
 before.unlink()
+team.unlink()
 after = products.create(values)
 assert after.id != identity and after.client_id != former
 env.cr.commit()
@@ -882,7 +886,7 @@ def test_held_refresh_leaves_maintenance_runnable_and_uses_a_verified_replica_on
         assert ask_and_wait(f"{base}/maintenance/begin", {})[0] == 200
         assert ask_and_wait(f"{base}/maintenance/end", {})[0] == 200
         assert waiting_for_tester()
-        old_instance = testing_instance(product, old)
+        old_instance = serving_instance(product, old)
         watch_testing(product, old, old_instance, f"Staff testing and waiting request {held['id']}")
         status, unsafe = ask(f"{base}/refresh", {"override_reason": "The tester finished checking the invented data."})
         assert status == 202, unsafe
@@ -1118,7 +1122,7 @@ def check_displaced_head(root: str, name: str) -> None:
     )
 
 
-def testing_instance(product: str, data_set: str) -> str:
+def serving_instance(product: str, data_set: str) -> str:
     [instance] = [
         part
         for part in read_product_running(product)["instances"]
@@ -1131,7 +1135,7 @@ def watch_testing(product: str, data_set: str, instance: str, what: str, *, atta
     path = f"/web/content/{attachment}" if attachment else "/web/login"
 
     def check() -> None:
-        assert testing_instance(product, data_set) == instance
+        assert serving_instance(product, data_set) == instance
         with requests.Session() as session:
             reply = visit_testing(session, product, path)
             assert reply.status_code == 200 and reply.headers.get(INSTANCE_HEADER) == instance, reply.headers
@@ -1217,7 +1221,7 @@ def refresh_under_visits(product: str, base: str, old: str, old_instance: str) -
                     for pair in read_product_running(product)["data_sets"]
                     if pair["lane"] == "testing" and pair["generation"] == generation
                 ]
-                restored_instance = testing_instance(product, restored)
+                restored_instance = serving_instance(product, restored)
                 on_scratch(f"if zfs list -H -o name {shlex.quote(orphan)} >/dev/null 2>&1; then exit 1; fi")
                 kill_launchplane()
                 wait_for(lambda: at_stage(stage), seconds=180)
