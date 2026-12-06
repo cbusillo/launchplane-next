@@ -74,7 +74,8 @@ class Publication:
             assert admitted["asked_by"] == ended["asked_by"] == actor
             status, replay = bed.ask(self.move, {"run": self.run}, headers=headers)
             assert status == 202 and replay["id"] == ended["id"]
-            assert not ended["release_changes"] and "release_review" not in ended["answer"]
+            assert not ended.get("release_changes") and not replay.get("release_changes")
+            assert "release_review" not in ended["answer"]
         return ended
 
 

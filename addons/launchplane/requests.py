@@ -172,6 +172,7 @@ class MoveRequest(models.Model):
     release_switch_sent = fields.Boolean(readonly=True, copy=False)
     release_rollback_verified = fields.Boolean(readonly=True)
     run = fields.Char(string="Publishing run")
+    agent_move = fields.Boolean(readonly=True, copy=False)
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
     lane_id = fields.Many2one("launchplane.lane.registration", readonly=True, index=True)

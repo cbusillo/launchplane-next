@@ -117,10 +117,16 @@ def protect_routine_move(env: api.Environment, product: ProductRecord) -> None:
     review = records(env, ReleaseReview).search([("product_id", "=", product.id)], limit=1)
     if review and not review.decision:
         raise Refused("A release review awaits a decision. The Client acts next. Nothing was changed.")
-    if records(env, LaneRegistration).search_count(
-        [("product_id", "=", product.id), ("name", "=", "testing"), ("hold_since", "!=", False)], limit=1
-    ):
+    if testing_held(env, product.ids[0]):
         raise Refused("Staff testing is held. The tester acts next. Nothing was changed.")
+
+
+def testing_held(env: api.Environment, product: int) -> bool:
+    return bool(
+        records(env, LaneRegistration).search_count(
+            [("product_id", "=", product), ("name", "=", "testing"), ("hold_since", "!=", False)], limit=1
+        )
+    )
 
 
 def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequest:
@@ -653,6 +659,7 @@ class RequestStore:
                         "build": build,
                         "run": run,
                         "asked_by_id": by,
+                        "agent_move": agent and release_client is None and asked.work is Work.MOVE,
                         "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None),
                         "lane_id": registration.id,
                         "host_id": registration["host_id"].id or False,
@@ -737,11 +744,18 @@ class RequestStore:
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
+            if row.agent_move:
+                lock_lane(env, str(row.product), "testing")
             lock_requests(row)
             now = datetime.now(UTC).replace(tzinfo=None)
             if row.stands not in ("working", "waiting") or (row.retry_at and row.retry_at > now):
                 return None
             again = row.stands == "working"
+            if not again and row.agent_move:
+                if testing_held(env, row["product_id"].id):
+                    self.wait_on_testing_hold(row, now)
+                    return None
+                row.write({"error": False, "waiting_for": False, "waiting_since": False, "wait_error_digest": False})
             history: AttemptRecord = row["attempt_ids"]
             history.filtered(lambda a: not a.ended).write(
                 {"ended": "interrupted", "ended_at": datetime.now(UTC).replace(tzinfo=None)}
@@ -749,6 +763,19 @@ class RequestStore:
             row.write({"stands": "working", "retry_at": False})
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)
+
+    @staticmethod
+    def wait_on_testing_hold(row: MoveRequest, now: datetime) -> None:
+        reason = "Staff testing is held. Clear the hold to continue this move."
+        row.write(
+            {
+                "error": reason,
+                "wait_error_digest": wait_fingerprint(reason),
+                "waiting_since": row.waiting_since or now,
+                "waiting_for": "Tester",
+                "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
+            }
+        )
 
     @contextmanager
     def open_attempt(self, attempt: int, *, release_lock: bool = False) -> Generator[AttemptRecord]:

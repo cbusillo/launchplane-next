@@ -657,6 +657,49 @@ class TestReleaseReviews(HttpCase):
             set_testing_hold(self.env, self.product, False)
             self.assertEqual(self._run_move(headers, run=125).status_code, 202)
 
+    def test_queued_agent_moves_wait_for_a_later_staff_hold_before_starting(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
+            for lane in ("testing", "preview-7"):
+                admitted = self._run_move(headers, lane)
+                self.assertEqual(admitted.status_code, 202, admitted.text)
+                number = admitted.json()["id"]
+                row = records(self.env, MoveRequest).browse(number)
+                set_testing_hold(self.env, self.product, True)
+                self.assertIsNone(self.store.take_up(number))
+                waiting = self.store.read(number)
+                if waiting is None:
+                    raise AssertionError("The queued move disappeared.")
+                self.assertEqual(waiting.stands, Stands.WAITING)
+                self.assertEqual(waiting.next_actor, "Tester")
+                self.assertIn("hold", waiting.wait_reason or "")
+                self.assertFalse(waiting.attempts)
+                row.invalidate_recordset()
+                self.assertTrue(row.retry_at)
+                row.retry_at = False
+                self.assertIsNone(self.store.take_up(number))
+                set_testing_hold(self.env, self.product, False)
+                row.invalidate_recordset()
+                row.retry_at = False
+                taken = self.store.take_up(number)
+                self.assertIsNotNone(taken)
+                resumed = self.store.read(number)
+                if resumed is None:
+                    raise AssertionError("The resumed move disappeared.")
+                self.assertEqual(resumed.stands, Stands.WORKING)
+                self.assertEqual(len(resumed.attempts), 1)
+                self.assertFalse(resumed.error)
+                self.assertNotEqual(resumed.next_actor, "Tester")
+
+    def test_queued_admin_move_is_not_delayed_by_staff_hold(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        with self._routine_publisher():
+            admin = {"Authorization": f"Bearer {reader_key(self.env, self.env.ref('base.user_admin').ids[0])}"}
+            admitted = self._run_move(admin)
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            set_testing_hold(self.env, self.product, True)
+            self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
+
     def test_replaying_a_completed_relay_does_not_need_a_current_permit(self) -> None:
         agent = cast(models.BaseModel, new_test_user(self.env, login="replay-relay", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
         asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="New layout")
