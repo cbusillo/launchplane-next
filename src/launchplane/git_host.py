@@ -57,11 +57,19 @@ def reader(repository: str) -> GitHub[AppInstallationAuthStrategy]:
 
 
 # A run can pass and publish nothing. One that published has a manifest for its attempt, which names the image by digest.
-def verified_manifest(client: GitHub[Any], source: Publisher, run: int) -> Manifest:
+def verified_manifest(client: GitHub[Any], source: Publisher, run: int, *, preview: int | None = None) -> Manifest:
     repository, workflow, image = source.repository, source.workflow, source.image
     actions, (owner, name) = client.rest.actions, repository.split("/")
     try:
         found = actions.get_workflow_run(owner, name, run).parsed_data
+        if preview is not None and not any(
+            pull.number == preview
+            and pull.head.sha == found.head_sha
+            and pull.head.repo.id == found.repository.id
+            and pull.base.repo.id == found.repository.id
+            for pull in found.pull_requests or []
+        ):
+            raise NotABuild(f"Run {run} does not verify the head of preview {preview}. Name a publishing run of that pull request.")
         attempt = f"artifact-manifest-{found.run_attempt}"
         artifacts = actions.list_workflow_run_artifacts(owner, name, run, name=attempt).parsed_data.artifacts
         manifests = [each for each in artifacts if each.name == attempt]
@@ -91,13 +99,13 @@ def verified_manifest(client: GitHub[Any], source: Publisher, run: int) -> Manif
     return manifest
 
 
-def verify_run(client: GitHub[Any], source: Publisher, run: int) -> str:
-    return f"{source.image}@{verified_manifest(client, source, run).digest}"
+def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int | None = None) -> str:
+    return f"{source.image}@{verified_manifest(client, source, run, preview=preview).digest}"
 
 
-def published_build(source: Publisher, run: int) -> str:
+def published_build(source: Publisher, run: int, *, preview: int | None = None) -> str:
     with reader(source.repository) as client:
-        return verify_run(client, source, run)
+        return verify_run(client, source, run, preview=preview)
 
 
 @dataclass(frozen=True)

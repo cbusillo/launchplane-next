@@ -392,6 +392,17 @@ class EventRecord(models.Model):
             event.display_name = event.did or SECRET_REMOVED
 
 
+def release_bound(row: MoveRequest) -> bool:
+    return bool(
+        row.sudo()["saved_release_changes"]
+        or row["release_asked_by_id"]
+        or row["release_review_id"]
+        or row["accepted_backup_id"]
+        or row.release_backup_reopened
+        or (row.work == Work.REFRESH.value and row.build)
+    )
+
+
 def readable_ids(targets: models.BaseModel) -> set[int]:
     if not targets or targets.env.su:
         return set(targets.ids)

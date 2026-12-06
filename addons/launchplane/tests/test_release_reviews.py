@@ -545,6 +545,118 @@ class TestReleaseReviews(HttpCase):
         review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
         self.assertEqual(review["relayed_by_id"], agent)
 
+    @contextmanager
+    def _routine_publisher(self) -> Generator[tuple[models.BaseModel, dict[str, str]]]:
+        self.product["description"] = {
+            "publisher": {"repository": "owner/site", "workflow": ".github/workflows/build.yml", "image": "ghcr.io/owner/site"}
+        }
+        agent = cast(models.BaseModel, new_test_user(self.env, login="routine-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        with (
+            patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
+            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
+            patch.object(git_host, "published_build", return_value=BUILD),
+        ):
+            yield agent, {"Authorization": f"Bearer {reader_key(self.env, agent.ids[0])}"}
+
+    def _run_move(self, headers: dict[str, str], lane: str = "testing", **body: object) -> Response:
+        return self.url_open(  # pyright: ignore[reportUnknownMemberType]
+            f"/lanes/{self.product.name}/{lane}/move", json={"run": 123} | body, headers=headers
+        )
+
+    def test_routine_agent_admits_and_replays_runs_without_release_intent(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        with self._routine_publisher() as (agent, headers):
+            for lane in ("testing", "preview-7"):
+                named = headers | {"Idempotency-Key": f"routine-{lane}"}
+                admitted = self._run_move(named, lane)
+                self.assertEqual(admitted.status_code, 202, admitted.text)
+                row = records(self.env, MoveRequest).browse(admitted.json()["id"])
+                self.assertEqual(row["asked_by_id"], agent)
+                self.assertEqual(row.build, BUILD)
+                self.assertFalse(row.release_changes or row["release_review_id"])
+                self.assertFalse(cancellation_permission(self.env(user=agent.ids[0], su=False), row))
+                stranger = cast(models.BaseModel, new_test_user(self.env, login=f"other-{lane}", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+                self.assertTrue(cancellation_permission(self.env(user=stranger.ids[0], su=False), row))
+                with patch.object(git_host, "published_build", side_effect=AssertionError("Replay verified again")):
+                    replay = self._run_move(named, lane)
+                self.assertEqual(replay.headers["Location"], admitted.headers["Location"])
+            for lane in ("production", "other-lane"):
+                self.assertEqual(self._run_move(headers, lane).status_code, 403)
+            self.assertEqual(self._run_move(headers, release_changes="New layout", release_relay_permit="").status_code, 422)
+            self.assertEqual(records(self.env, ReleaseReview).search_count([("product_id", "=", self.product.id)]), 1)
+
+    def test_agent_preview_number_is_passed_to_the_publisher_and_refusal_writes_nothing(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        with self._routine_publisher() as (_, headers):
+            with patch.object(git_host, "published_build", side_effect=git_host.NotABuild("No matching pull request")) as verify:
+                refused = self._run_move(headers, "preview-37")
+            self.assertEqual(refused.status_code, 422)
+            self.assertEqual(verify.call_args.kwargs, {"preview": 37})
+            self.assertFalse(
+                records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("lane", "=", "preview-37")])
+            )
+
+    def test_routine_agent_cannot_replace_release_work(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        with self._routine_publisher() as (agent, headers):
+            for lane, values in (
+                ("testing", {"release_changes": "Release changes"}),
+                ("testing", {"release_asked_by_id": self.client.id}),
+                ("testing", {"release_review_id": self.number}),
+                ("testing", {"accepted_backup_id": self.backup.id}),
+                ("testing", {"work": Work.REFRESH}),
+                ("production", {"release_backup_reopened": True}),
+            ):
+                row = records(self.env, MoveRequest).create(
+                    {
+                        "product": self.product.name,
+                        "product_id": self.product.id,
+                        "lane": lane,
+                        "work": Work.MOVE,
+                        "build": BASELINE,
+                        "run": "456",
+                        "asked_by_id": agent.id,
+                    }
+                    | values
+                )
+                refused = self._run_move(headers)
+                self.assertEqual(refused.status_code, 409, refused.text)
+                self.assertIn("release requester", refused.json()["error"])
+                self.assertEqual(row.stands, Stands.WAITING)
+                self.assertFalse(row["replaced_by_id"])
+                self.assertTrue(cancellation_permission(self.env(user=agent.ids[0], su=False), row))
+                row.stands = Stands.CANCELLED
+                row.flush_recordset(["stands"])
+
+    def test_an_authorized_relay_does_not_replace_another_waiting_release(self) -> None:
+        with self._routine_publisher() as (agent, headers):
+            pending = self._testing_request(BASELINE)
+            asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, run=123, release_changes="New layout")
+            permit = approve_relay(self.env(user=self.client.ids[0], su=False), asked, agent.ids[0])
+            refused = self._run_move(
+                headers, release_changes=asked.release_changes, release_asked_by_id=self.client.id, release_relay_permit=permit
+            )
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertIn("release requester", refused.json()["error"])
+            self.assertEqual(pending.stands, Stands.WAITING)
+            self.assertFalse(pending["replaced_by_id"])
+
+    def test_routine_agent_respects_current_review_and_staff_hold_without_restricting_admin(self) -> None:
+        with self._routine_publisher() as (_, headers):
+            admin = {"Authorization": f"Bearer {reader_key(self.env, self.env.ref('base.user_admin').ids[0])}"}
+            refused = self._run_move(headers)
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertIn("Client", refused.json()["error"])
+            self.assertEqual(self._run_move(admin).status_code, 202)
+            records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+            set_testing_hold(self.env, self.product, True)
+            refused = self._run_move(headers, "preview-7")
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertIn("tester", refused.json()["error"])
+            self.assertEqual(self._run_move(admin, run=124).status_code, 202)
+            set_testing_hold(self.env, self.product, False)
+            self.assertEqual(self._run_move(headers, run=125).status_code, 202)
+
     def test_replaying_a_completed_relay_does_not_need_a_current_permit(self) -> None:
         agent = cast(models.BaseModel, new_test_user(self.env, login="replay-relay", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
         asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="New layout")
