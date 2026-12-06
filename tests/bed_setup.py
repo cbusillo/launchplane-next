@@ -18,6 +18,7 @@ from tests.watch import issue_bearer, revoke_bearer
 ROOT = Path(__file__).resolve().parents[1]
 PROBES = {"LAUNCHPLANE_EXECUTOR_PROOF": "1", "LAUNCHPLANE_FIRST_START_PROBE": "1", "LAUNCHPLANE_PEOPLE_PROOF": "1"}
 FIXTURE_SETTINGS = (
+    "LAUNCHPLANE_BED_ALLOCATION",
     "LAUNCHPLANE_FIRST_START_DESCRIPTION",
     "LAUNCHPLANE_RECORDED_GIT_HOST_PORT",
     "LAUNCHPLANE_SCRATCH_PORT",
@@ -189,7 +190,9 @@ def prepare_backup_pair(pair: BackupPair, env: dict[str, str], *, public_fixture
         "LAUNCHPLANE_REPLICA_SCRATCH_SHELL": pair.peer.scratch,
         "LAUNCHPLANE_BACKUP_ODOO_IMAGE": image,
         "LAUNCHPLANE_BACKUP_FIXTURE_DIR": str(pair.directory),
-        "LAUNCHPLANE_BACKUP_PEER": shlex.join([pair.peer.url, pair.peer.control, pair.peer.scratch, pair.peer.address]),
+        "LAUNCHPLANE_BACKUP_PEER": shlex.join(
+            [pair.peer.url, pair.peer.control, pair.peer.scratch, pair.peer.address, pair.peer.label]
+        ),
         "LAUNCHPLANE_BACKUP_PRIMARY_CA": str(pair.directory / f"{pair.primary.number}.pem"),
         "LAUNCHPLANE_BACKUP_PEER_CA": str(pair.directory / f"{pair.peer.number}.pem"),
     }
@@ -294,7 +297,7 @@ def main() -> int:
         return status
     finally:
         if pair and not keep:
-            pair.clean(restore)
+            pair.clean(restore, partial=True)
 
 
 def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str], command: list[str]) -> int:

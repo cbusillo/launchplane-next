@@ -4,7 +4,7 @@ import shutil
 import socket
 import subprocess
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import gettempdir
 from urllib.parse import urlsplit
@@ -12,7 +12,8 @@ from urllib.parse import urlsplit
 import requests
 
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
-LEASE = "/run/launchplane-backup-fixture"
+LEASE = "/var/lib/launchplane-backup-fixture"
+ALLOCATION = "/etc/launchplane-bed-allocation"
 PORT = 2397
 MISSING_PAIR = (
     "Two-host backup fixture unavailable. Assign a second delegated-ZFS bed with --backup-peer to run tests/test_bed_backup.py."
@@ -29,6 +30,7 @@ class Bed:
     control: str
     scratch: str
     address: str
+    label: str = ""
 
     @classmethod
     def from_env(cls, env: dict[str, str]) -> Bed:
@@ -37,6 +39,7 @@ class Bed:
             env["LAUNCHPLANE_CONTROL_SHELL"],
             env["LAUNCHPLANE_SCRATCH_SHELL"],
             env["LAUNCHPLANE_SCRATCH_ADDRESS"],
+            env.get("LAUNCHPLANE_BED_ALLOCATION", ""),
         )
 
     @property
@@ -61,10 +64,13 @@ class Bed:
             "LAUNCHPLANE_SCRATCH_SHELL": self.scratch,
             "LAUNCHPLANE_SCRATCH_ADDRESS": self.address,
             "LAUNCHPLANE_STORAGE_DATASET": self.root,
+            "LAUNCHPLANE_BED_ALLOCATION": self.label,
         }
 
     def verify(self, *, control_zfs: bool = True) -> None:
         number = self.number
+        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", self.label):
+            raise ValueError(f"Missing or invalid allocation label for bed {number}. Use a fresh allocated bed row.")
         host = f"lp-tb{number}"
         if self.url != f"http://{host}.shiny:8701" or self.address != f"{host}-host.shiny":
             raise ValueError(f"Addresses do not match bed {number}.")
@@ -74,6 +80,9 @@ class Bed:
         ):
             if Path(helper).name != f"lp-{role}-tb{number}" or len(shlex.split(helper)) != 1:
                 raise ValueError(f"Use the allocated {role} helper for bed {number}.")
+            label = on_bed([helper], f"if test -f {ALLOCATION}; then cat {ALLOCATION}; fi")
+            if label != self.label:
+                raise ValueError(f"{role} {helper} has a missing or different allocation label for bed {number}.")
             command = "hostname -s; hostname -I; zfs list -H -o name -t filesystem 2>/dev/null || true"
             if role == "control":
                 command = f"if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' {DEPLOY}/.env 2>/dev/null; then exit 1; fi; " + command
@@ -90,6 +99,8 @@ class Bed:
 def verify_pair(primary: Bed, peer: Bed) -> None:
     if primary.number == peer.number:
         raise ValueError("Assign two distinct throwaway beds.")
+    if primary.label != peer.label:
+        raise ValueError("The two bed rows have different allocation labels. Use beds from the same allocation.")
     for bed in (primary, peer):
         bed.verify()
 
@@ -127,6 +138,8 @@ class BackupPair:
     peer: Bed
     directory: Path
     discard: bool
+    acquired: set[str] = field(default_factory=set[str], init=False, compare=False)
+    configured: set[str] = field(default_factory=set[str], init=False, compare=False)
 
     @property
     def beds(self) -> tuple[Bed, Bed]:
@@ -146,6 +159,7 @@ class BackupPair:
         for bed in sorted(self.beds, key=lambda item: item.number):
             for helper in (bed.control, bed.scratch):
                 on_bed([helper], f"umask 077; mkdir {LEASE} && printf '%s' {shlex.quote(self.owner)} > {LEASE}/owner")
+                self.acquired.add(helper)
             on_bed(
                 [bed.control],
                 f"if test -d {DEPLOY}; then cd {DEPLOY}; "
@@ -197,6 +211,7 @@ sed -i -E '/^LAUNCHPLANE_BACKUP_SOURCE(_DATASET)?=/d' .env
 printf '\\nLAUNCHPLANE_BACKUP_SOURCE=%s\\nLAUNCHPLANE_BACKUP_SOURCE_DATASET=%s\\n' {other.endpoint} {other.root} >> .env
 """
         on_bed([bed.control], f"cd {DEPLOY} && ./upgrade-offline --guard bash -se", given=command)
+        self.configured.add(bed.control)
 
     def verify_listener(self, bed: Bed) -> None:
         address = f"https://{bed.address}:{PORT}/_ping"
@@ -216,28 +231,34 @@ printf '\\nLAUNCHPLANE_BACKUP_SOURCE=%s\\nLAUNCHPLANE_BACKUP_SOURCE_DATASET=%s\\
                 return
         raise RuntimeError(f"Bed {bed.number} listener accepted a client without a certificate.")
 
-    def clean_guest(self, bed: Bed, helper: str, restore: Callable[[Bed], object]) -> None:
+    def clean_guest(self, bed: Bed, helper: str, restore: Callable[[Bed], object], *, require_previous: bool) -> None:
         owned = f'test "$(cat {LEASE}/owner 2>/dev/null)" = {shlex.quote(self.owner)}'
         if on_bed([helper], f"if {owned}; then echo owned; fi") != "owned":
-            return
+            raise RuntimeError(f"Missing or different backup fixture ownership record at {LEASE}/owner.")
         if helper == bed.scratch:
             on_bed(
                 [helper], f"systemctl stop {self.owner}.service 2>/dev/null || ! systemctl is-active --quiet {self.owner}.service"
             )
-        elif on_bed([helper], f"test ! -f {LEASE}/previous || echo configured"):
-            if not self.discard:
-                on_bed([helper], f"cd {DEPLOY} && ./upgrade-offline --guard cp {LEASE}/previous .env")
-            on_bed([helper], f"cd {DEPLOY} && ./upgrade-offline --guard rm -rf executor-tls/production")
-            if not self.discard:
-                restore(bed)
+        else:
+            saved = on_bed([helper], f"test ! -f {LEASE}/previous || echo configured")
+            if require_previous and not saved:
+                raise RuntimeError(f"Missing saved backup fixture settings at {LEASE}/previous.")
+            if saved:
+                if not self.discard:
+                    on_bed([helper], f"cd {DEPLOY} && ./upgrade-offline --guard cp {LEASE}/previous .env")
+                on_bed([helper], f"cd {DEPLOY} && ./upgrade-offline --guard rm -rf executor-tls/production")
+                if not self.discard:
+                    restore(bed)
         on_bed([helper], f"rm -rf {LEASE}")
 
-    def clean(self, restore: Callable[[Bed], object]) -> None:
+    def clean(self, restore: Callable[[Bed], object], *, partial: bool = False) -> None:
         failures: list[str] = []
         for bed in self.beds:
             for helper in (bed.scratch, bed.control):
+                if partial and helper not in self.acquired:
+                    continue
                 try:
-                    self.clean_guest(bed, helper, restore)
+                    self.clean_guest(bed, helper, restore, require_previous=not partial or helper in self.configured)
                 except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
                     failures.append(f"{helper}: {error}")
         if self.directory.exists():

@@ -23,6 +23,7 @@ from launchplane.host_backup import BackupStatus
 from launchplane.instance import new_generation
 from launchplane.judge import Kind
 from launchplane.odoo import MODEL_CREDENTIALS
+from launchplane.proxy import INSTANCE_HEADER
 from launchplane.replication import BackupHost, Frames, ReplicaBase, replicate, run_in_helper
 from launchplane.storage import Storage
 from launchplane.test_settings import CREDENTIAL
@@ -881,7 +882,8 @@ def test_held_refresh_leaves_maintenance_runnable_and_uses_a_verified_replica_on
         assert ask_and_wait(f"{base}/maintenance/begin", {})[0] == 200
         assert ask_and_wait(f"{base}/maintenance/end", {})[0] == 200
         assert waiting_for_tester()
-        watch_phase(product, f"Staff testing and waiting request {held['id']}")
+        old_instance = testing_instance(product, old)
+        watch_testing(product, old, old_instance, f"Staff testing and waiting request {held['id']}")
         status, unsafe = ask(f"{base}/refresh", {"override_reason": "The tester finished checking the invented data."})
         assert status == 202, unsafe
         refused = request_ended(unsafe["id"], seconds=REFRESH_SECONDS)
@@ -897,16 +899,20 @@ description["odoo"]["testing"]["anonymize"]["x_fixture.integration"] = {{"x_api_
 row.description = description
 env.cr.commit()
 """)
-        refreshed = refresh_under_visits(product, base)
+        refreshed = refresh_under_visits(product, base, old, old_instance)
         assert refreshed["stands"] == "done", refreshed.get("error")
         assert refreshed["answer"]["data_set"] != old
         assert_no_copied_session(SCRATCH_ADDRESS, product, "testing", refreshed["answer"]["data_set"], cookie)
         on_scratch(f"test ! -e {shlex.quote(old_files + '/sessions')}")
         check_odoo_credentials(refreshed["answer"]["container_receiving_visitors"])
         attachment = next(line.split()[1] for line in seeded.splitlines() if line.startswith("attachment "))
-        with requests.Session() as session:
-            restored_file = visit_testing(session, product, f"/web/content/{attachment}")
-            assert restored_file.status_code == 200 and restored_file.content == b"invented backup attachment"
+        watch_testing(
+            product,
+            refreshed["answer"]["data_set"],
+            refreshed["answer"]["container_receiving_visitors"],
+            f"Last verified backup and override request {refreshed['id']}",
+            attachment=attachment,
+        )
         inventory = read_product_running(product)
         assert "invented integration credential" not in str(inventory)
         assert any(each["data_set"] == old for each in inventory["data_sets"])
@@ -944,13 +950,14 @@ env.cr.commit()
         assert failed["answer"]["outcome"] == "check failed" and "backup-attachment" in failed["error"], failed
         assert failed["answer"]["data_set"] == original
         print(f"Release {failed['id']} changed the attachment check and brought the original back.")  # noqa: T201
-        # noinspection HttpUrlsUsage
-        watch_phase(
+        watch_testing(
             product,
-            f"Last verified backup and override request {refreshed['id']}. "
-            f"The invented attachment is at http://testing.{product}.test/web/content/{attachment}",
+            fresh["answer"]["data_set"],
+            fresh["answer"]["container_receiving_visitors"],
+            f"Invitation refresh request {fresh_id}; release {failed_id} rolled back",
+            attachment=attachment,
         )
-        check_damaged_replica(product, image)
+        check_damaged_replica(product, image, fresh["answer"]["data_set"], fresh["answer"]["container_receiving_visitors"])
         print("The unavailable testing replica held the release while health still showed the newer verified backup.")  # noqa: T201
         preview_id, released_id, _ = queue_release(product, image, old_guid)
         released = request_ended(released_id, seconds=120)
@@ -1111,9 +1118,36 @@ def check_displaced_head(root: str, name: str) -> None:
     )
 
 
-def watch_phase(product: str, what: str) -> None:
+def testing_instance(product: str, data_set: str) -> str:
+    [instance] = [
+        part
+        for part in read_product_running(product)["instances"]
+        if part["receives_visitors_for"] == f"testing.{product}.test" and part["data_set"] == data_set
+    ]
+    return instance["container"]
+
+
+def watch_testing(product: str, data_set: str, instance: str, what: str, *, attachment: str | None = None) -> None:
+    path = f"/web/content/{attachment}" if attachment else "/web/login"
+
+    def check() -> None:
+        assert testing_instance(product, data_set) == instance
+        with requests.Session() as session:
+            reply = visit_testing(session, product, path)
+            assert reply.status_code == 200 and reply.headers.get(INSTANCE_HEADER) == instance, reply.headers
+            if attachment:
+                assert reply.content == b"invented backup attachment"
+
+    check()
     if os.getenv("LAUNCHPLANE_BACKUP_BROWSER_WATCH") == "1":
-        input(f"Open {os.environ['LAUNCHPLANE_URL']}/odoo/launchplane-lanes and find {product}. {what}. Press Enter to continue. ")
+        input(
+            f"Open {os.environ['LAUNCHPLANE_URL']}/odoo/launchplane-lanes and find {product}. {what}. "
+            f"Expected testing data set {data_set} serves through {instance}. "
+            f"Reload http://testing.{product}.test{path} with the browser's Network tab open and cache disabled; "
+            f"confirm {INSTANCE_HEADER}: {instance}. Press Enter after it matches. "
+        )
+        check()
+    print(f"{what}: {data_set} answered {path} through {instance}.")  # noqa: T201
 
 
 def job_has_run(database: str) -> bool:
@@ -1130,17 +1164,22 @@ WHERE xml.module = 'base' AND xml.name = 'autovacuum_job' AND xml.model = 'ir.cr
 # noinspection HttpUrlsUsage
 def visit_testing(session: requests.Session, product: str, path: str) -> requests.Response:
     host, port = visitor_address()
-    return session.get(f"http://{host}:{port}{path}", headers={"Host": f"testing.{product}.test"}, timeout=10)
+    return session.get(
+        f"http://{host}:{port}{path}", headers={"Host": f"testing.{product}.test", "Cache-Control": "no-cache"}, timeout=10
+    )
 
 
-def refresh_under_visits(product: str, base: str) -> dict[str, Any]:
+def refresh_under_visits(product: str, base: str, old: str, old_instance: str) -> dict[str, Any]:
     with requests.Session() as session:
 
         def visit() -> str:
             response = visit_testing(session, product, "/web/login")
             if response.status_code != 200:
                 raise UnexpectedAnswer(f"Testing answered {response.status_code} during the refresh.")
-            return response.headers.get("Server", "")
+            identity = response.headers.get(INSTANCE_HEADER)
+            if not identity:
+                raise UnexpectedAnswer("Testing answered without an instance identity during the refresh.")
+            return identity
 
         with request_loop(visit) as visits:
             stage = "before.record.checked_replica"
@@ -1162,6 +1201,8 @@ def refresh_under_visits(product: str, base: str) -> dict[str, Any]:
                     return False
 
                 wait_for(lambda: at_stage(scrub), seconds=REFRESH_SECONDS)
+                watch_testing(product, old, old_instance, "Refresh held before scrubbing the private copy")
+                assert visits.answers_in_order() == [old_instance], visits.answers_in_order()
                 generation = str(override["generation"])
                 [orphan] = [
                     name
@@ -1171,17 +1212,23 @@ def refresh_under_visits(product: str, base: str) -> dict[str, Any]:
                 kill_launchplane()
                 let_go(before_scrub)
                 wait_for(lambda: at_stage(stage), seconds=REFRESH_SECONDS)
+                assert testing_instance(product, old) == old_instance
+                assert visits.answers_in_order() == [old_instance], visits.answers_in_order()
                 on_scratch(f"if zfs list -H -o name {shlex.quote(orphan)} >/dev/null 2>&1; then exit 1; fi")
                 kill_launchplane()
                 wait_for(lambda: at_stage(stage), seconds=180)
                 check_approved_background(product)
+                watch_testing(product, old, old_instance, "Refresh held before recording the checked replica")
+                assert visits.answers_in_order() == [old_instance], visits.answers_in_order()
                 print("After the worker kill and before the restore receipt, Lanes showed the approved background service running.")  # noqa: T201
             finally:
                 let_go(before_scrub)
                 let_go(point)
             result = request_ended(override["id"], seconds=REFRESH_SECONDS)
     assert not visits.failures and len(visits.answers) > 1, visits.failures
-    print(f"Testing served {len(visits.answers)} HTTP requests during refresh without a failed visit.")  # noqa: T201
+    assert result["stands"] == "done", result
+    assert visits.answers_in_order() == [old_instance, result["answer"]["container_receiving_visitors"]], visits.answers_in_order()
+    print(f"Testing served {len(visits.answers)} HTTP requests through the old instance, then the checked instance.")  # noqa: T201
     return result
 
 
@@ -1202,7 +1249,7 @@ def queue_release(product: str, image: str, old_guid: str, *, fail: bool = False
     return preview, release, captured
 
 
-def check_damaged_replica(product: str, image: str) -> None:
+def check_damaged_replica(product: str, image: str, data_set: str, instance: str) -> None:
     request, renamed = json.loads(fixture_shell(ACCEPTED_RELEASE_FIXTURE + DAMAGE_REPLICAS.format(product=product, image=image)))
     try:
 
@@ -1210,7 +1257,7 @@ def check_damaged_replica(product: str, image: str) -> None:
             return ask(f"/requests/{request}")[1].get("wait_reason") == "The invitation's tested backup is no longer verified."
 
         wait_for(waiting_for_replica, 25)
-        watch_phase(product, f"Backup overdue and the release waiting in request {request}")
+        watch_testing(product, data_set, instance, f"Backup overdue and the release waiting in request {request}")
     finally:
         try:
             cancel_fixture_request(request)

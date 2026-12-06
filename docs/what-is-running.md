@@ -133,7 +133,7 @@ eval "$bed_settings"
 trap './scripts/setup-bed-tests --revoke' EXIT
 ```
 
-For the two-host backup tests, allocate both beds with control ZFS (`LP_CONTROL_ZFS=1`). Export the first row's four assignments and pass the complete second row to `./scripts/setup-bed-tests --backup-peer "$peer" -- uv run pytest -p no:cacheprovider -v tests/test_bed_backup.py`. Setup verifies both pairs, pins short-lived leaf certificates on separate scratch listeners, and gives the runner its own credential. Without a verified second bed the backup tests fail at setup, not collection. Manual runs restore the previous configuration on exit or `--revoke`; use `--discard-beds` only when the caller will retire both allocated beds.
+For the two-host backup tests, allocate both beds with control ZFS (`LP_CONTROL_ZFS=1`). Export the first row's four assignments plus its fifth field as `LAUNCHPLANE_BED_ALLOCATION`, and pass the complete five-field second row to `./scripts/setup-bed-tests --backup-peer "$peer" -- uv run pytest -p no:cacheprovider -v tests/test_bed_backup.py`. Setup requires both rows to share one allocation label, reads it from all four guests, and refuses missing or stale labels. It verifies both pairs, pins short-lived leaf certificates on separate scratch listeners, and gives the runner its own credential. Without a verified second bed the backup tests fail at setup, not collection. Manual runs restore the previous configuration on exit or `--revoke`, including after a guest reboot; missing ownership or saved settings are errors. Use fresh allocations for each run; use `--discard-beds` only when the caller will retire both allocated beds.
 
 | Setting | Used for |
 | --- | --- |
