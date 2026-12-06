@@ -32,7 +32,7 @@ from .controllers import current, json_response
 from .hosts import lane_host
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, records
-from .store import EventAdmission, EventUnchanged, RequestStore
+from .store import EventAdmission, EventUnchanged, RequestStore, reopen_preview
 
 SECRET = Path("/run/secrets/launchplane-events/webhook")
 WAKE_INTERVAL = 30
@@ -203,9 +203,14 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
 
         for number in sorted(closed):
             deliver(f"preview-{number}", None)
-        for change in sorted(opened, key=lambda row: (row.number not in registered, row.number)):
-            if change.same_repository and (build := git.publication(change.head, change.number)):
-                deliver(f"preview-{change.number}", build)
+        own_changes = (row for row in opened if row.same_repository)
+        for change in sorted(own_changes, key=lambda row: (row.number not in registered, row.number)):
+            lane = f"preview-{change.number}"
+            with registry.cursor() as cr:
+                env = api.Environment(cr, SUPERUSER_ID, {})
+                reopen_preview(env, product, product_id, source, lane)
+            if build := git.publication(change.head, change.number):
+                deliver(lane, build)
         if build := git.testing():
             deliver("testing", build)
         return waiting[0] if waiting else ""

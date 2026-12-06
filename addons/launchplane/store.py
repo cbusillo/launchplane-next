@@ -204,7 +204,7 @@ def check_event_lane(env: api.Environment, product: ProductRecord, asked: Asked,
         raise Refused("Waiting for the existing human or release-bound lane request.")
 
 
-def event_key(env: api.Environment, product: ProductRecord, asked: Asked, event: EventAdmission, active: MoveRequest) -> str:
+def check_event(env: api.Environment, product: ProductRecord, asked: Asked, event: EventAdmission, active: MoveRequest) -> None:
     check_event_lane(env, product, asked, active)
     observed = event.read_lane()
     if isinstance(observed.route.file, Unread):
@@ -212,17 +212,16 @@ def event_key(env: api.Environment, product: ProductRecord, asked: Asked, event:
     requests = records(env, MoveRequest)
     domain = [("product_id", "=", product.id), ("lane", "=", asked.lane)]
     last = requests.search(domain, order="id desc", limit=1)
-    retired = requests.search([*domain, ("work", "=", Work.RETIRE.value)], order="id desc", limit=1)
-    lifecycle = retired.ids[0] if retired else 0
     if asked.work == Work.RETIRE:
-        return retire_event_key(
-            product,
-            asked,
-            observed,
-            active,
-            last,
-            requests.search([*domain, ("work", "=", Work.MOVE.value)], order="id desc", limit=1),
-        )
+        if (
+            not active
+            and not observed.route.names
+            and not observed.instances
+            and not observed.background_services
+            and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE))
+        ):
+            raise EventUnchanged()
+        return
     publication = event.publication
     if publication is None or publication.run != asked.run:
         raise Refused("A source event move needs its verified publishing attempt.")
@@ -239,23 +238,23 @@ def event_key(env: api.Environment, product: ProductRecord, asked: Asked, event:
             raise EventUnchanged()
     if PREVIEW.fullmatch(asked.lane) and not active and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
         check_preview_limit(env, product, asked.lane)
-    return (
-        key_digest(f"event:{product.id}:{asked.lane}:{lifecycle}:{publication.run}:{publication.attempt}:{publication.build}") or ""
+
+
+def reopen_preview(env: api.Environment, product: str, product_id: int, source: Publisher, lane: str) -> None:
+    if product == CONTROL_PRODUCT or not PREVIEW.fullmatch(lane):
+        raise Refused("Only numbered previews can reopen from source events.")
+    registration = RequestStore.registration(env, product, product_id)
+    lock_lane(env, product, lane)
+    registration.invalidate_recordset()
+    if RequestStore.description(registration).publishing_source != source:
+        raise Refused("The publisher changed before the preview reopened.")
+    queued = records(env, MoveRequest).search(
+        [("product_id", "=", product_id), ("lane", "=", lane), ("work", "=", Work.RETIRE), ("stands", "=", Stands.WAITING)]
     )
-
-
-def retire_event_key(
-    product: ProductRecord, asked: Asked, observed: LaneReading, active: MoveRequest, last: MoveRequest, predecessor: MoveRequest
-) -> str:
-    if (
-        not active
-        and not observed.route.names
-        and not observed.instances
-        and not observed.background_services
-        and (not last or last.work == Work.RETIRE)
-    ):
-        raise EventUnchanged()
-    return key_digest(f"event:{product.id}:{asked.lane}:retire:{predecessor.id or 0}") or ""
+    lock_requests(queued)
+    queued.filtered(lambda row: row.stands == Stands.WAITING and automatic_request(row)).write(
+        {"stands": Stands.CANCELLED, "ended_at": datetime.now(UTC).replace(tzinfo=None), "answer": PutBack().model_dump()}
+    )
 
 
 def check_preview_limit(env: api.Environment, product: ProductRecord, lane: str) -> None:
@@ -726,6 +725,7 @@ class RequestStore:
             active = model.search([*lane, ("stands", "in", ["working", "waiting"])], order="id")
             lock_requests(active)
             if event is not None:
+                active = active.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
                 if (
                     source is None
                     or source != description.publishing_source
@@ -733,9 +733,7 @@ class RequestStore:
                 ):
                     raise Refused("The publisher or verified build changed before event admission.")
                 self.gate.refuse(*said(asked), build)
-                digest = event_key(env, product, asked, event, active)
-                if previous := self.replay(env, digest, asked, product, by):
-                    return previous
+                check_event(env, product, asked, event, active)
             verified = asked.model_copy(update={"build": build})
             matching = active.filtered(
                 lambda r: (
@@ -744,11 +742,7 @@ class RequestStore:
                     and not r.cancel_asked_at
                     and (not asked.release_changes or (r["release_client_id"] == product["client_id"] and r["asked_by_id"].id == by))
                     and as_request(r).asked() == verified
-                    and (
-                        event is None
-                        or r.stands == Stands.WAITING
-                        or not any(other.stands == Stands.WAITING and other.work != asked.work for other in active)
-                    )
+                    and (event is None or r.stands == Stands.WAITING or not any(other.stands == Stands.WAITING for other in active))
                 )
             )[:1]
             if not matching:
@@ -759,7 +753,8 @@ class RequestStore:
                 waiting.flush_recordset(["stands"])
                 matching = self.new_request(env, asked, product, description, by, build, event is not None)
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
-            records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
+            if event is None:
+                records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
             return as_request(matching)
 
     def new_request(

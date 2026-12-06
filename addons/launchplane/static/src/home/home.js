@@ -56,13 +56,42 @@ class Home extends Component {
             open: {}, questions: null, oldestWake: "",
         });
         useListener(document, "visibilitychange", () => this.tick());
-        const timer = window.setInterval(() => this.tick(), 1000);
+        const timer = window.setInterval(() => {
+            this.tick();
+            void this.pollWake();
+        }, 1000);
         onWillDestroy(() => window.clearInterval(timer));
         onMounted(() => this.refresh());
     }
 
     tick() {
         this.state.now = performance.now();
+    }
+
+    async pollWake() {
+        if (this.pollingWake || this.state.loading || this.state.failed) {
+            return;
+        }
+        this.pollingWake = true;
+        const received = this.state.received;
+        try {
+            const wake = await this.orm.call("launchplane.product", "home_wake");
+            if (!this.state.loading && received === this.state.received) {
+                this.state.oldestWake = wake;
+            }
+        } catch {
+            if (!this.state.loading && received === this.state.received) {
+                this.state.oldestWake = null;
+            }
+        } finally {
+            this.pollingWake = false;
+        }
+    }
+
+    get oldestWake() {
+        return this.state.oldestWake === null
+            ? "Status unavailable"
+            : this.state.oldestWake ? humanAge(this.age(this.state.oldestWake)) : "";
     }
 
     async refresh() {
