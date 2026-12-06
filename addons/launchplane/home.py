@@ -5,9 +5,12 @@ from ast import literal_eval
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from os import environ
+from pathlib import Path
 from threading import Event
 from time import monotonic
 from typing import Any, cast
+from urllib.parse import urljoin
 
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, MissingError
@@ -18,6 +21,7 @@ from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.down_alert import confirm_outcome, post_notice
 from launchplane.host_backup import control_backup_subject, read_status
 from launchplane.instance import InstanceState, web_address_of
 from launchplane.judge import Condition, Kind, Standing, Work
@@ -28,6 +32,7 @@ from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer, WebAd
 
 from . import inventory
 from .controllers import current as current_request
+from .controllers import product_form_path
 from .decisions import Question, is_director_session
 from .description import product_description
 from .hosts import default_host_record
@@ -38,6 +43,7 @@ from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
+ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
 
 
@@ -54,6 +60,8 @@ class PublicCheck(models.Model):
     previous_observed = fields.Datetime()
     checked = fields.Datetime()
     latest = fields.Boolean()
+    confirmed_outcome = fields.Char()
+    notified_outcome = fields.Char()
 
     _one_latest = models.UniqueIndex("(product_id) WHERE latest")
 
@@ -76,6 +84,15 @@ def public_targets(env: api.Environment) -> dict[int, Target]:
 
 def same_target(row: PublicCheck | None, target: Target) -> bool:
     return bool(row and row.address == target.address and row.health_path == target.health_path)
+
+
+def alert_values(row: PublicCheck | None, sample: Outcome, gap: bool) -> dict[str, str | bool]:
+    confirmed = Outcome(row.confirmed_outcome or Outcome.HEALTHY) if row else Outcome.HEALTHY
+    failed_before = bool(row and row.outcome == Outcome.DOWN and not gap)
+    return {
+        "confirmed_outcome": confirm_outcome(confirmed, sample, failed_before).value,
+        "notified_outcome": row.notified_outcome if row else False,
+    }
 
 
 def save_public_checks(env: api.Environment, targets: dict[int, Target], results: dict[int, Result]) -> None:
@@ -106,15 +123,55 @@ def save_public_checks(env: api.Environment, targets: dict[int, Target], results
         gap = isinstance(previous, datetime) and at - previous > timedelta(seconds=2 * PUBLIC_CHECK_INTERVAL)
         if not row or not same or row.outcome != result.outcome or (gap and row.outcome != Outcome.STUCK):
             new.append(values | {"previous_observed": previous if same else False})
+        latest_values = values | alert_values(row if same else None, result.outcome, gap)
         if row:
-            row.write(values)
+            row.write(latest_values)
         else:
-            new.append(values | {"latest": True})
+            new.append(latest_values | {"latest": True})
     if new:
         model.create(new)
 
 
-def sweep_public_checks(registry: Registry, stopped: Event) -> None:
+def read_alert_webhook() -> str:
+    try:
+        return ALERT_WEBHOOK_FILE.read_text().strip()
+    except FileNotFoundError:
+        return ""
+    except OSError, UnicodeError:
+        _logger.warning("Could not read the public check webhook file.")
+        return ""
+
+
+def send_public_notices(registry: Registry, results: dict[int, Result], stopped: Event) -> None:
+    if not (webhook := read_alert_webhook()):
+        return
+    origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
+    with registry.cursor() as cursor:
+        env = api.Environment(cursor, SUPERUSER_ID, {})
+        due = [number for number, result in results.items() if result.outcome is not Outcome.STUCK]
+        rows = latest_public_checks(env, due)
+        targets = public_targets(env)
+        for number, row in rows.items():
+            if stopped.is_set():
+                break
+            target = targets.get(number)
+            if target is None or not same_target(row, target) or row.observed != results[number].at.replace(tzinfo=None):
+                continue
+            name = row["product_id"].name
+            outcome = Outcome(row.confirmed_outcome)
+            if outcome != results[number].outcome:
+                continue
+            if name == CONTROL_PRODUCT or outcome == (row.notified_outcome or Outcome.HEALTHY):
+                continue
+            link = urljoin(origin, product_form_path(env, number)) if origin else ""
+            if post_notice(webhook, name, outcome, link=link):
+                row.notified_outcome = outcome.value
+                cursor.commit()
+            else:
+                _logger.warning("Could not deliver the public check notice for product %s. The next check will retry.", number)
+
+
+def sample_public_checks(registry: Registry, stopped: Event) -> None:
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
         targets = public_targets(env)
@@ -134,6 +191,14 @@ def sweep_public_checks(registry: Registry, stopped: Event) -> None:
     if results and not stopped.is_set():
         with registry.cursor() as cursor:
             save_public_checks(api.Environment(cursor, SUPERUSER_ID, {}), targets, results)
+        send_public_notices(registry, results, stopped)
+
+
+def sweep_public_checks(registry: Registry, stopped: Event) -> None:
+    with registry.cursor() as lock:
+        lock.execute("SELECT pg_try_advisory_xact_lock(3, 1)")  # pyright: ignore[reportUnknownMemberType]
+        if lock.fetchone() == (True,):
+            sample_public_checks(registry, stopped)
 
 
 def run_public_checks(registry: Registry, stopped: Event) -> None:

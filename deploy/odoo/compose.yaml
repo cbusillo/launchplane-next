@@ -49,6 +49,7 @@ services:
       - *socket
       - operations:/run/launchplane-operations:ro
       - ./private/reader:/run/launchplane/reader:ro
+      - ./private/merge-fixture:/run/launchplane/merge-fixture:ro
       - &host_backups ./private/host-backups:/run/launchplane/host-backups:ro
     build:
       context: ../..
@@ -66,6 +67,7 @@ services:
     environment:
       <<: *odoo-environment
       LAUNCHPLANE_EXECUTOR_CREDENTIALS: "1"
+      LAUNCHPLANE_NOTICE_ORIGIN: ${LAUNCHPLANE_NOTICE_ORIGIN:-}
     volumes:
       - *tls
       - *config
@@ -73,6 +75,7 @@ services:
       - *socket
       - ./executor-tls:/run/launchplane/executor-tls:ro
       - *host_backups
+      - ./private/alerts:/run/secrets/launchplane-alerts:ro
     env_file:
       - path: ./private/registry.env
         required: false

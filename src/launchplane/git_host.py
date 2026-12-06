@@ -3,14 +3,19 @@ import os
 import re
 import sys
 import zipfile
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from urllib.parse import quote
 
+import requests
 from githubkit import AppInstallationAuthStrategy, GitHub
 from githubkit.exception import GitHubException, RequestFailed
 from jwt.exceptions import InvalidKeyError
-from pydantic import AliasPath, BaseModel, Field, ValidationError
+from pydantic import AliasPath, BaseModel, Field, HttpUrl, ValidationError
 
 from launchplane.workflow import Publisher
 
@@ -24,10 +29,16 @@ class NotABuild(GitHostError):
     pass
 
 
+class TestMerge(BaseModel):
+    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    tree: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class Manifest(BaseModel):
     source_commit: str
     repository: str = Field(validation_alias=AliasPath("image", "repository"))
     digest: str = Field(validation_alias=AliasPath("image", "digest"), pattern=r"^sha256:[0-9a-f]{64}$")
+    test_merge: TestMerge | None = None
 
 
 def reader(repository: str) -> GitHub[AppInstallationAuthStrategy]:
@@ -46,7 +57,7 @@ def reader(repository: str) -> GitHub[AppInstallationAuthStrategy]:
 
 
 # A run can pass and publish nothing. One that published has a manifest for its attempt, which names the image by digest.
-def verify_run(client: GitHub[Any], source: Publisher, run: int) -> str:
+def verified_manifest(client: GitHub[Any], source: Publisher, run: int) -> Manifest:
     repository, workflow, image = source.repository, source.workflow, source.image
     actions, (owner, name) = client.rest.actions, repository.split("/")
     try:
@@ -77,7 +88,11 @@ def verify_run(client: GitHub[Any], source: Publisher, run: int) -> str:
     }
     if wrong := [f"{what} is {said}, not {must}" for what, (said, must) in facts.items() if said != must]:
         raise NotABuild(f"Run {run} is not a build of this product, so it was refused: {'; '.join(wrong)}. Nothing was changed.")
-    return f"{image}@{manifest.digest}"
+    return manifest
+
+
+def verify_run(client: GitHub[Any], source: Publisher, run: int) -> str:
+    return f"{source.image}@{verified_manifest(client, source, run).digest}"
 
 
 def published_build(source: Publisher, run: int) -> str:
@@ -165,3 +180,284 @@ def print_production_build() -> None:
 
 if __name__ == "__main__":
     print_production_build()
+
+
+class MergeFixture(BaseModel):
+    product: str = Field(pattern=r"^[a-z][a-z0-9-]{0,62}$")
+    repository: str = Field(pattern=r"^[\w.-]+/[\w.-]+$")
+    repository_id: int = Field(gt=0)
+    train_policy: HttpUrl
+
+
+class TrainTarget(BaseModel):
+    repository: str
+    repository_id: int | None = Field(default=None, validation_alias=AliasPath("github_token", "github_app", "repository_id"))
+
+
+class TrainPolicy(BaseModel):
+    targets: list[TrainTarget] = Field(validation_alias=AliasPath("record", "policy", "policies"), min_length=1)
+    status: str = Field(validation_alias=AliasPath("record", "status"))
+
+
+class MergeRefused(GitHostError):
+    pass
+
+
+class ChangedTarget(MergeRefused):
+    def __init__(self) -> None:
+        super().__init__("Changed target. The change must target the current default branch.")
+
+
+class MergeReadiness(StrEnum):
+    READY = "ready"
+    CONFLICT = "conflict"
+    BEHIND = "behind"
+    REQUIREMENTS = "requirements"
+    CHECKS = "checks"
+    UNKNOWN = "unknown"
+
+
+MERGE_READINESS = {
+    "clean": MergeReadiness.READY,
+    "dirty": MergeReadiness.CONFLICT,
+    "behind": MergeReadiness.BEHIND,
+    "blocked": MergeReadiness.REQUIREMENTS,
+    "unstable": MergeReadiness.CHECKS,
+}
+
+
+@dataclass(frozen=True)
+class Change:
+    number: int
+    title: str
+    target: str
+    base: str
+    head: str
+    state: str
+    readiness: MergeReadiness
+    candidate: str
+    merged: bool
+    default_branch: str
+
+
+@dataclass(frozen=True)
+class Commit:
+    revision: str
+    tree: str
+    parents: tuple[str, ...]
+
+
+def merge_fixture_directory() -> Path:
+    return Path(os.environ.get("LAUNCHPLANE_MERGE_FIXTURE_DIRECTORY", "/run/launchplane/merge-fixture"))
+
+
+def merge_fixture() -> MergeFixture:
+    if os.environ.get("PLATFORM_INSTANCE") == "prod":
+        raise MergeRefused("Fixture merges are available only on the bed.")
+    try:
+        fixture = MergeFixture.model_validate_json((merge_fixture_directory() / "fixture.json").read_text())
+        url = fixture.train_policy
+        if url.scheme != "https" or url.username or url.password or url.query or url.fragment:
+            raise ValueError
+        if url.path != "/v1/work-graph/merge-train/policy":
+            raise ValueError
+    except OSError, ValueError:
+        raise GitHostError("The bed merge fixture is unavailable.") from None
+    return fixture
+
+
+def require_outside_train(fixture: MergeFixture) -> None:
+    try:
+        token = (merge_fixture_directory() / "train-reader-token").read_text().strip()
+        answer = requests.get(
+            str(fixture.train_policy), headers={"Authorization": f"Bearer {token}"}, timeout=10, allow_redirects=False
+        )
+        if answer.status_code != 200:
+            raise ValueError
+        policy = TrainPolicy.model_validate(answer.json())
+        if policy.status != "active":
+            raise ValueError
+    except OSError, ValueError, requests.RequestException:
+        raise GitHostError("Could not read the complete active policy of the old merge train.") from None
+    if any(
+        target.repository_id == fixture.repository_id or target.repository.casefold() == fixture.repository.casefold()
+        for target in policy.targets
+    ):
+        raise MergeRefused("The old merge train already handles this repository.")
+
+
+@contextmanager
+def fixture_host(fixture: MergeFixture) -> Generator[MergeHost]:
+    try:
+        token = (merge_fixture_directory() / "installation-token").read_text().strip()
+        if not token:
+            raise ValueError
+    except OSError, ValueError:
+        raise GitHostError("The bed's repository-scoped merge credential is unavailable.") from None
+    try:
+        with GitHub(token, timeout=10, http_cache=False, auto_retry=False) as client:
+            host = MergeHost(client, fixture)
+            host.require_fixture_scope()
+            yield host
+    except GitHubException, AttributeError, KeyError, TypeError, ValueError:
+        raise GitHostError("Could not verify the merge with the git host.") from None
+
+
+class MergeHost:
+    def __init__(self, client: GitHub[Any], fixture: MergeFixture) -> None:
+        self.client = client
+        self.fixture = fixture
+        self.path = f"/repos/{fixture.repository}"
+        self.target = ""
+
+    def require_fixture_scope(self) -> None:
+        scope = self.read("/installation/repositories", per_page=2)
+        repository = self.read(self.path)
+        identity = (self.fixture.repository_id, self.fixture.repository.casefold())
+        allowed = [(item["id"], item["full_name"].casefold()) for item in scope["repositories"]]
+        if scope["total_count"] != 1 or allowed != [identity] or (repository["id"], repository["full_name"].casefold()) != identity:
+            raise MergeRefused("The merge credential must be scoped to this fixture repository alone.")
+        if repository["fork"] or not repository["allow_merge_commit"]:
+            raise MergeRefused("The fixture must allow merge commits on its own repository.")
+        self.target = str(repository["default_branch"])
+
+    def read(self, path: str, **params: str | int) -> dict[str, Any]:
+        return self.client.request("GET", path, params=params).json()  # pyright: ignore[reportUnknownMemberType]
+
+    def read_list(self, path: str, **params: str | int) -> list[dict[str, Any]]:
+        response = self.client.request("GET", path, params=params)  # pyright: ignore[reportUnknownMemberType]
+        body = response.json()
+        if not isinstance(body, list) or 'rel="next"' in response.headers.get("link", ""):
+            raise GitHostError("The git host returned incomplete merge evidence.")
+        return cast(list[dict[str, Any]], body)
+
+    def rules(self, base: str) -> None:
+        target = quote(self.target, safe="")
+        branch = self.read(f"{self.path}/branches/{target}")
+        if branch["commit"]["sha"] != base:
+            raise MergeRefused("The default branch moved. Read the current change before merging.")
+        if branch["protected"] is not True or branch["protection"]["enabled"] is not False:
+            raise MergeRefused("A protected default branch with strict up-to-date rules is required.")
+        rules = self.read_list(f"{self.path}/rules/branches/{target}", per_page=100)
+        types = {rule["type"] for rule in rules}
+        if "pull_request" not in types or not any(
+            rule["type"] == "required_status_checks"
+            and rule["parameters"]["strict_required_status_checks_policy"] is True
+            and rule["parameters"]["required_status_checks"]
+            for rule in rules
+        ):
+            raise MergeRefused("A protected default branch with strict up-to-date rules is required.")
+        entries = self.read_list(f"{self.path}/rulesets", includes_parents="true", per_page=100)
+        active = {entry["id"] for entry in entries if entry["enforcement"] == "active"}
+        if not {rule["ruleset_id"] for rule in rules} <= active:
+            raise GitHostError("Could not verify all effective repository rules.")
+        for number in active:
+            detail = self.read(f"{self.path}/rulesets/{number}", includes_parents="true")
+            if detail.get("bypass_actors") != []:
+                raise MergeRefused("The fixture needs a verified empty list of bypass actors.")
+
+    def waiting_for_review(self, change: Change) -> bool:
+        owner, name = self.fixture.repository.split("/", 1)
+        value = self.client.graphql(
+            """query ($owner: String!, $name: String!, $number: Int!) {
+                repository(owner: $owner, name: $name) {
+                    pullRequest(number: $number) { headRefOid reviewDecision }
+                }
+            }""",
+            {"owner": owner, "name": name, "number": change.number},
+        )["repository"]["pullRequest"]
+        return value["headRefOid"] == change.head and value["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
+
+    def change(self, number: int, *, target: str = "") -> Change:
+        value = self.read(f"{self.path}/pulls/{number}")
+        base, head = value["base"], value["head"]
+        if (value["number"], base["repo"]["id"]) != (number, self.fixture.repository_id):
+            raise GitHostError("The git host returned a different change.")
+        if target and (base["ref"] != target or base["repo"]["default_branch"] != target):
+            raise ChangedTarget
+        if not isinstance(value["merged"], bool) or value["state"] not in ("open", "closed"):
+            raise GitHostError("The git host did not confirm the change's merge status.")
+        state = "draft" if value["draft"] else value["state"]
+        if head["repo"] is None or head["repo"]["id"] != self.fixture.repository_id:
+            state = "foreign"
+        return Change(
+            number,
+            value["title"],
+            base["ref"],
+            base["sha"],
+            head["sha"],
+            state,
+            MERGE_READINESS.get(value["mergeable_state"], MergeReadiness.UNKNOWN),
+            value["merge_commit_sha"] or "",
+            value["merged"],
+            base["repo"]["default_branch"],
+        )
+
+    def commit(self, revision: str) -> Commit:
+        value = self.read(f"{self.path}/git/commits/{revision}")
+        if value["sha"] != revision:
+            raise GitHostError("The git host returned a different revision.")
+        return Commit(revision, value["tree"]["sha"], tuple(parent["sha"] for parent in value["parents"]))
+
+    def manifest(self, source: Publisher, change: Change, candidate: Commit) -> TestMerge | None:
+        owner, name = source.repository.split("/", 1)
+        runs = self.client.rest.paginate(
+            self.client.rest.actions.list_workflow_runs,
+            lambda response: response.parsed_data.workflow_runs,
+            owner,
+            name,
+            source.workflow.rsplit("/", 1)[-1],
+            event="pull_request",
+            head_sha=change.head,
+            status="success",
+            per_page=100,
+        )
+        missing: GitHostError | None = None
+        for run in runs:
+            if (run.event, run.head_sha, run.conclusion) != ("pull_request", change.head, "success"):
+                continue
+            try:
+                manifest = verified_manifest(self.client, source, run.id)
+            except NotABuild:
+                continue
+            except GitHostError as error:
+                missing = error
+                continue
+            proof = manifest.test_merge
+            if proof and (manifest.source_commit, proof.commit, proof.tree) == (change.head, candidate.revision, candidate.tree):
+                return proof
+        if missing:
+            raise missing
+        return None
+
+    def landed(self, change: Change) -> Commit | None:
+        if not change.merged or change.target != change.default_branch or not change.candidate:
+            return None
+        landed = self.commit(change.candidate)
+        path = f"{self.path}/compare/{landed.revision}...{quote(change.target, safe='')}"
+        return landed if self.read(path, per_page=1)["status"] in ("ahead", "identical") else None
+
+    def includes_base(self, change: Change) -> bool:
+        path = f"{self.path}/compare/{change.base}...{change.head}"
+        return self.read(path, per_page=1)["status"] in ("ahead", "identical")
+
+    def merge(self, change: Change) -> None:
+        latest = self.change(change.number, target=change.target)
+        if latest.head != change.head:
+            raise MergeRefused("Changed head. Open the current change before merging.")
+        if latest.base != change.base:
+            raise MergeRefused("The default branch moved. Read the current change before merging.")
+        if latest.state != "open" or latest.merged or (latest.readiness, latest.candidate) != (change.readiness, change.candidate):
+            raise MergeRefused("The change's readiness changed. Read the current change before merging.")
+        try:
+            response = self.client.request(  # pyright: ignore[reportUnknownMemberType]
+                "PUT", f"{self.path}/pulls/{change.number}/merge", json={"sha": change.head, "merge_method": "merge"}
+            )
+        except RequestFailed as error:
+            if error.response.status_code == 409:
+                raise MergeRefused("Changed head. Open the current change before merging.") from None
+            if error.response.status_code in (403, 404, 405, 422):
+                raise MergeRefused("The git host refused the merge. Read the current change and its requirements.") from None
+            raise
+        if response.json()["merged"] is False:
+            raise MergeRefused("The git host refused the merge. Read the current change and its requirements.")

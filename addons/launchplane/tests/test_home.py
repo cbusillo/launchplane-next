@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
-from odoo import fields, models
+from odoo import fields, models, sql_db
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
 from odoo.tests import TransactionCase
@@ -235,6 +236,85 @@ class TestHome(TransactionCase):
         self.assertEqual(check.outcome, Outcome.STUCK)
         self.assertTrue(check.observed)
         self.assertFalse(check.checked)
+
+    def test_two_workers_cannot_sample_the_same_database_at_once(self) -> None:
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = sql_db.db_connect(self.env.cr.dbname).cursor
+        stop = Event()
+        with ThreadPoolExecutor(max_workers=1) as other:
+
+            def overlap(_registry: Registry, _stop: Event) -> None:
+                other.submit(home.sweep_public_checks, registry, stop).result(timeout=10)
+
+            with patch.object(home, "sample_public_checks", side_effect=overlap) as sample:
+                home.sweep_public_checks(registry, stop)
+                sample.assert_called_once()
+            with patch.object(home, "sample_public_checks") as sample:
+                home.sweep_public_checks(registry, stop)
+                sample.assert_called_once()
+
+    def _send_alert_samples(
+        self, samples: list[tuple[Outcome, int]], post: MagicMock, *, origin: str = "https://control.example.invalid"
+    ) -> Product:
+        product = self._product("External site")
+        product.public_address = "https://example.com"
+        number = product.ids[0]
+        registry = MagicMock(spec=Registry)
+        registry.cursor.side_effect = lambda: nullcontext(self.env.cr)
+        at = datetime.now(UTC).replace(microsecond=0)
+        stop = Event()
+        with (
+            TemporaryDirectory() as root,
+            patch.object(self.env.cr, "commit"),
+            patch.dict(os.environ, {"LAUNCHPLANE_NOTICE_ORIGIN": origin, "LAUNCHPLANE_PUBLIC_ORIGIN": "http://scratch.invalid"}),
+        ):
+            webhook = Path(root) / "discord-webhook"
+            webhook.write_text("test-sender\n")
+            with patch.object(home, "ALERT_WEBHOOK_FILE", webhook):
+                for index, (outcome, calls) in enumerate(samples):
+                    result = {number: Result(outcome, at=at + timedelta(seconds=30 * index))}
+                    home.save_public_checks(self.env, home.public_targets(self.env), result)
+                    home.send_public_notices(registry, result, stop)
+                    self.assertEqual(post.call_count, calls)
+        return product
+
+    def test_alert_retries_until_accepted_and_stuck_never_sends(self) -> None:
+        samples = [
+            (Outcome.DOWN, 0),
+            (Outcome.STUCK, 0),
+            (Outcome.DOWN, 0),
+            (Outcome.DOWN, 1),
+            (Outcome.STUCK, 1),
+            (Outcome.DOWN, 2),
+            (Outcome.DOWN, 2),
+            (Outcome.HEALTHY, 3),
+            (Outcome.HEALTHY, 3),
+        ]
+        with patch.object(home, "post_notice", side_effect=[False, True, True]) as post:
+            product = self._send_alert_samples(samples, post)
+        self.assertEqual([call.args[-1] for call in post.call_args_list], [Outcome.DOWN, Outcome.DOWN, Outcome.HEALTHY])
+        action = self.env.ref("launchplane.action_products")
+        for notice in post.call_args_list:
+            self.assertEqual(notice.kwargs["link"], f"https://control.example.invalid/odoo/{action['path']}/{product.id}")
+
+    def test_default_bed_sends_both_notices_without_scratch_proxy_links(self) -> None:
+        samples = [(Outcome.DOWN, 0), (Outcome.DOWN, 1), (Outcome.HEALTHY, 2)]
+        with patch.object(home, "post_notice", return_value=True) as post:
+            self._send_alert_samples(samples, post, origin="")
+        self.assertEqual(
+            [(notice.args[-1], notice.kwargs["link"]) for notice in post.call_args_list],
+            [
+                (Outcome.DOWN, ""),
+                (Outcome.HEALTHY, ""),
+            ],
+        )
+
+    def test_recovery_discards_an_undelivered_down_without_sending_recovered(self) -> None:
+        samples = [(Outcome.DOWN, 0), (Outcome.DOWN, 1), (Outcome.HEALTHY, 1), (Outcome.HEALTHY, 1)]
+        with patch.object(home, "post_notice", return_value=False) as post:
+            self._send_alert_samples(samples, post)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args, ("test-sender", "External site", Outcome.DOWN))
 
     def test_a_recovered_check_preserves_the_observation_gap(self) -> None:
         product = self._product("external")

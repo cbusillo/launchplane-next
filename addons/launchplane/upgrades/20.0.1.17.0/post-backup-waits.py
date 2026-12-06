@@ -5,7 +5,7 @@ def migrate(cr: Cursor, _version: str) -> None:
     cr.execute(  # pyright: ignore[reportUnknownMemberType]
         """
         UPDATE launchplane_request
-           SET release_backup_refusal = CASE WHEN error = 'The host backup is overdue.' THEN 'overdue' ELSE 'unread' END,
+           SET release_backup_refusal = CASE WHEN saved_error = 'The host backup is overdue.' THEN 'overdue' ELSE 'unread' END,
                release_backup_reopened = FALSE,
                waiting_for = 'Infrastructure operator',
                retry_at = NULL

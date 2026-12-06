@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the public Launchplane sign-in address
+After=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=launchplane-address-check
+StateDirectoryMode=0700
+LoadCredential=discord-webhook:/etc/prox-main-heartbeat/discord-webhook-url
+ExecStart=/usr/bin/python3 /usr/local/lib/launchplane/down_alert.py https://launchplane-production.shinycomputers.com/ /var/lib/launchplane-address-check/state.json ${CREDENTIALS_DIRECTORY}/discord-webhook
+TimeoutStartSec=25

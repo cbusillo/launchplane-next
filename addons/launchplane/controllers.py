@@ -9,8 +9,10 @@ from typing import Any, Protocol, cast
 
 from odoo import api, http
 from odoo.http import request
-from werkzeug.exceptions import Unauthorized
+from werkzeug.exceptions import NotFound, Unauthorized
 
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.down_alert import CONTROL_PRODUCT_PAGE
 from launchplane.secret_boundary import JsonValue, cleaned_value
 
 from .boundary import HistoryChecks, history_for_request, process_secrets
@@ -56,7 +58,23 @@ bearer_get = partial(_bearer_route, type="http", methods=["GET"], readonly=True)
 bearer_post = partial(_bearer_route, type="json2", methods=["POST"])
 
 
+def product_form_path(env: api.Environment, number: int) -> str:
+    action = env.ref("launchplane.action_products").sudo()
+    return f"/odoo/{action['path']}/{number}"
+
+
 class Launchplane(http.Controller):
+    @http.route(CONTROL_PRODUCT_PAGE, type="http", auth="user", methods=["GET"], readonly=True)
+    def control_product(self) -> http.Response:
+        env = current.env
+        products = env["launchplane.product"]
+        if not products.has_access("read"):
+            raise NotFound()
+        product = products.search([("name", "=", CONTROL_PRODUCT)], limit=1)
+        if not product:
+            raise NotFound()
+        return http.Response(status=303, headers={"Location": product_form_path(env, product.ids[0])})
+
     @http.route("/launchplane/session", type="http", auth="public", methods=["GET"], readonly=True, save_session=False)
     def check_session(self) -> http.Response:
         env = current.env

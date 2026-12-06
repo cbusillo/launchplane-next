@@ -25,8 +25,8 @@ from werkzeug.wrappers import Request
 
 from launchplane.docker_answers import ContainerHostError
 from launchplane.host_secrets import HostSecrets
-from launchplane.record import Gate
-from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, cleaned_body
+from launchplane.record import Gate, Stands
+from launchplane.secret_boundary import SECRET_REMOVED, JsonValue, clean_logs, cleaned_body, cleaned_value
 
 from .operations import OperationsUnavailable, call_operation
 
@@ -44,8 +44,6 @@ type HistoryChecks = dict[HistoryKey, bool]
 MASK_LIST = TypeAdapter(frozenset[tuple[int, str]])
 ADMISSION_READ_SECONDS = 15
 HISTORY_MODELS = {"launchplane.request", "launchplane.attempt", "launchplane.event"}
-MODEL_METADATA_METHODS = {"fields_get", "get_view", "get_views"}
-REQUEST_LINK_METHODS = {"action_file_issue", "action_issues"}
 RPC_DENIALS = {
     "odoo.exceptions.AccessError": "This account cannot access the requested Launchplane record.",
     "odoo.exceptions.AccessDenied": "This account cannot access the requested Launchplane record.",
@@ -69,7 +67,6 @@ HISTORY_STATE = {
     "at",
     "asked_at",
     "cancel_asked_at",
-    "ended",
     "ended_at",
     "expected_by",
     "generation",
@@ -198,26 +195,35 @@ def install_pool_check() -> None:
 def launchplane_model() -> str | None:
     params = cast(dict[str, object], request.params)  # pyright: ignore[reportUnknownMemberType]
     name = (params or {}).get("model")
+    if not name:
+        incoming = cast(Request, request.httprequest)  # pyright: ignore[reportUnknownMemberType]
+        if incoming.path.startswith(("/json/2/", "/web/dataset/call_kw/")):
+            name = incoming.path.rsplit("/", 2)[-2]
     return name if isinstance(name, str) and name.startswith("launchplane.") else None
 
 
 def history_for_request(row: MoveRequest, body: JsonValue, checks: HistoryChecks | None = None) -> JsonValue:
-    from .moves import request_host
     from .release_reviews import project_review_answer
 
     if isinstance(body, dict) and isinstance(answer := body.get("answer"), dict):
         body = dict(body)
         body["answer"] = project_review_answer(row.env, row.ids[0], answer)
+    return mask_history(row, body, checks if checks is not None else {}) if isinstance(body, dict) else safe_history(body)
+
+
+def mask_history(row: MoveRequest, body: dict[str, JsonValue], checks: HistoryChecks) -> dict[str, JsonValue]:
+    from .moves import request_host
+
     try:
         target = request_host(row)
     except ContainerHostError:
         target = None
     if target:
-        answer = checked_history(row, target, body, checks if checks is not None else {})
-        if answer is not None:
-            return answer
-    safe = safe_history(body)
-    return saved_history(row, body, safe) if isinstance(safe, dict) and isinstance(body, dict) else safe
+        answer = checked_history(row, target, body, checks)
+        if isinstance(answer, dict):
+            return cast(dict[str, JsonValue], cleaned_value(answer, process_secrets.secrets_seen()))
+    safe = cast(dict[str, JsonValue], safe_history(body))
+    return cast(dict[str, JsonValue], cleaned_value(saved_history(row, body, safe), process_secrets.secrets_seen()))
 
 
 def saved_history(row: MoveRequest, body: dict[str, JsonValue], safe: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -236,16 +242,22 @@ def saved_history(row: MoveRequest, body: dict[str, JsonValue], safe: dict[str, 
 def keep_wait(row: MoveRequest, body: dict[str, JsonValue], safe: dict[str, JsonValue]) -> None:
     from .requests import wait_fingerprint
 
-    error = row.error
+    error = row.sudo()["saved_error"]
     saved = isinstance(error, str) and row.sudo()["wait_error_digest"] == wait_fingerprint(error)
     if saved and body.get("error") == error:
         safe["error"] = error
-    if (reason := body.get("wait_reason")) and reason == row.wait_reason and (saved or reason != error):
+    if (reason := body.get("wait_reason")) and reason == row.wait_reason and (saved or reason != row.error):
         safe["wait_reason"] = reason
 
 
 def checked_history(row: MoveRequest, target: Host, body: JsonValue, checks: HistoryChecks) -> JsonValue:
-    key = (row.env.cr.dbname, row.env.uid, target.id, target.address, str(row.product) if row.release_changes else "")
+    key = (
+        row.env.cr.dbname,
+        row.env.uid,
+        target.id,
+        target.address,
+        str(row.product) if row.sudo()["saved_release_changes"] else "",
+    )
     reading = history_reading(key)
     revision = sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     with reading.lock:
@@ -273,7 +285,7 @@ def refresh_masks(row: MoveRequest, target: Host, salt: str) -> Masks | None:
             row.env,
             "history",
             {"number": row.ids[0], "host": target.id, "address": target.address, "salt": salt},
-            seconds=HISTORY_READ_SECONDS * (2 if row.release_changes else 1) + 0.5,
+            seconds=HISTORY_READ_SECONDS * (2 if row.sudo()["saved_release_changes"] else 1) + 0.5,
         )
         return MASK_LIST.validate_python(answer.body) if answer.status == 200 else None
     except OperationsUnavailable, ValidationError:
@@ -295,7 +307,10 @@ def history_masks_for(env: api.Environment, arguments: dict[str, JsonValue]) -> 
     if target is None or (target.id, target.address) != (arguments["host"], arguments["address"]):
         raise ContainerHostError("The request's assigned host changed before the check.")
     return mask_answer(
-        target, arguments["salt"], HISTORY_READ_SECONDS, release=(env, str(row.product)) if row.release_changes else None
+        target,
+        arguments["salt"],
+        HISTORY_READ_SECONDS,
+        release=(env, str(row.product)) if row.sudo()["saved_release_changes"] else None,
     )
 
 
@@ -342,7 +357,7 @@ def safe_history(value: JsonValue, name: str = "") -> JsonValue:
     if isinstance(value, list):
         return [safe_history(item, name) for item in value]
     if isinstance(value, str):
-        return value if name in HISTORY_STATE else None
+        return value if name in HISTORY_STATE or (name == "ended" and value in (*Stands, "unfinished")) else None
     if not isinstance(value, dict):
         return value
     answer = {key: None if key in HISTORY_DETAILS else safe_history(item, key) for key, item in value.items()}
@@ -351,17 +366,6 @@ def safe_history(value: JsonValue, name: str = "") -> JsonValue:
     if value.get("next_actor"):
         answer["next_actor"] = "Control administrator"
     return answer
-
-
-def rpc_history(body: JsonValue, env: api.Environment, model: str, method: object) -> JsonValue:
-    if not isinstance(body, dict) or "result" not in body:
-        return safe_rpc_error(body)
-    if isinstance(method, str) and (
-        method in MODEL_METADATA_METHODS or (model == "launchplane.request" and method in REQUEST_LINK_METHODS)
-    ):
-        return body
-    result = body["result"]
-    return body | {"result": rpc_history_rows(result, env, model)}
 
 
 def safe_rpc_error(body: JsonValue) -> JsonValue:
@@ -379,39 +383,14 @@ def safe_rpc_error(body: JsonValue) -> JsonValue:
     return base
 
 
-def rpc_history_rows(result: JsonValue, env: api.Environment, model: str) -> JsonValue:
-    if isinstance(result, dict) and "records" in result:
-        return result | {"records": rpc_history_rows(result["records"], env, model)}
-    if not isinstance(result, list):
-        return safe_history(result)
-    ids = [row["id"] for row in result if isinstance(row, dict) and type(row.get("id")) is int]
-    records = env[model].search([("id", "in", ids)]) if ids else env[model]
-    origins: dict[int, MoveRequest] = {}
-    checks: HistoryChecks = {}
-    for row in records:
-        origin = row if model == "launchplane.request" else row.sudo()
-        if model == "launchplane.event":
-            origin = origin["attempt_id"]
-        if model != "launchplane.request":
-            origin = origin["request_id"]
-        origins[row.ids[0]] = cast("MoveRequest", origin)
-    return [
-        history_for_request(origin, row, checks)
-        if isinstance(row, dict) and isinstance(number := row.get("id"), int) and (origin := origins.get(number))
-        else safe_history(row)
-        for row in result
-    ]
-
-
 def clean_rpc_response(response: http.Response, model: str) -> None:
     media_type = response.headers.get("Content-Type", "")  # pyright: ignore[reportUnknownMemberType]
     if not media_type.startswith("application/json"):
         return
     if model in HISTORY_MODELS:
-        body = json.loads(response.get_data())  # pyright: ignore[reportUnknownMemberType]
-        params = cast(dict[str, object], request.params)  # pyright: ignore[reportUnknownMemberType]
-        body = rpc_history(body, request.env, model, params.get("method")) if request.env is not None else safe_history(body)
-        response.set_data(json.dumps(body).encode())  # pyright: ignore[reportUnknownMemberType]
+        body: JsonValue = json.loads(response.get_data())  # pyright: ignore[reportUnknownMemberType]
+        if isinstance(body, dict) and "error" in body:
+            response.set_data(json.dumps(safe_rpc_error(body)).encode())  # pyright: ignore[reportUnknownMemberType]
     secrets = process_secrets.secrets_seen()
     if secrets:
         response.set_data(cleaned_body(response.get_data(), media_type, secrets))  # pyright: ignore[reportUnknownMemberType]
