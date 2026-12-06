@@ -13,6 +13,7 @@ from . import (
     report_links,
     reports,
     requests,
+    rollback,
     signin,
 )
 from .boundary import install
@@ -33,5 +34,6 @@ __all__ = [
     "report_links",
     "reports",
     "requests",
+    "rollback",
     "signin",
 ]

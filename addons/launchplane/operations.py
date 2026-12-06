@@ -24,7 +24,16 @@ from launchplane.docker_answers import ContainerHostError
 from launchplane.secret_boundary import JsonValue
 
 type Operation = Literal[
-    "inventory", "backup_health", "history", "admission_masks", "cancel", "give_up", "sizing", "release_decision", "release_status"
+    "inventory",
+    "backup_health",
+    "history",
+    "admission_masks",
+    "cancel",
+    "give_up",
+    "sizing",
+    "release_decision",
+    "release_status",
+    "rollback",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
 DATABASE_ATTEMPTS = 3
@@ -149,6 +158,12 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return decide_from_session(env, call.arguments)
+    if call.operation == "rollback":
+        from .rollback import rollback_from_session
+
+        if call.bearer or not call.session_id:
+            return Reply(status=403, body={"error": "A signed-in Director session is required."})
+        return rollback_from_session(env, call.arguments)
     number = call.arguments["number"]
     if type(number) is not int:
         raise ValueError("The operation needs a request number.")
@@ -160,8 +175,11 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return review_status(env, number)
-    operation = cancel_request if call.operation == "cancel" else give_up_operation
-    response = operation(env, number)
+    response = (
+        cancel_request(env, number, director_session=bool(call.session_id and not call.bearer))
+        if call.operation == "cancel"
+        else give_up_operation(env, number)
+    )
     return Reply(
         status=response.status_code,  # pyright: ignore[reportUnknownMemberType]
         body=json.loads(response.get_data()),  # pyright: ignore[reportUnknownMemberType]

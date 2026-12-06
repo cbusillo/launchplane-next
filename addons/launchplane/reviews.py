@@ -46,13 +46,23 @@ class ReleaseReview(models.Model):
             )
         )
 
+    def _superseded(self) -> bool:
+        return bool(
+            records(self.env, MoveRequest).search_count(
+                [("rollback_of_id.release_review_id", "=", self.id), ("stands", "=", "done"), ("release_verdict", "=", "committed")],
+                limit=1,
+            )
+        )
+
     def _refusal(self, *, accepting: bool) -> str | None:
         if not self._is_current():
             return "A newer invitation replaced this release review."
         if not accepting and records(self.env, MoveRequest).search_count(
             [
                 ("product_id", "=", self["product_id"].id),
+                "|",
                 ("release_review_id", "!=", False),
+                ("rollback_to_id", "!=", False),
                 ("build", "=", self.build),
                 "|",
                 ("release_switch_sent", "=", True),
@@ -61,6 +71,8 @@ class ReleaseReview(models.Model):
             limit=1,
         ):
             return "This release is already switching."
+        if accepting and self._superseded():
+            return "This acceptance was superseded by a rollback. Request a new release review."
         if accepting and self._was_rejected():
             return RELEASE_REJECTED
         if accepting and self["product_id"]["releases_held"]:

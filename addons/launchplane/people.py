@@ -31,6 +31,10 @@ def has_group(env: api.Environment, name: str) -> bool:
     return env.user.has_group(name)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
 
+def is_director(env: api.Environment) -> bool:
+    return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
+
+
 def can_operate(env: api.Environment) -> bool:
     return not has_group(env, "launchplane.group_client") and (env.is_admin() or has_group(env, "launchplane.group_agent"))
 
