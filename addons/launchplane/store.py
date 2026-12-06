@@ -878,23 +878,6 @@ class RequestStore:
         with self.transaction() as env:
             return bool(self.backup_record(records(env, Backup), product, snapshot).restore_failed)
 
-    def replica_to_recheck(self, product: int, found: list[Snapshot], asked_at: datetime) -> Snapshot | None:
-        with self.transaction() as env:
-            backups = records(env, Backup)
-            cutoff = asked_at.astimezone(UTC).replace(tzinfo=None)
-            for replica in found:
-                if not replica.received or replica.needs_refresh_at(asked_at):
-                    continue
-                row = self.backup_record(backups, product, replica)
-                if (
-                    row.restore_failed
-                    and row.checked_at
-                    and row.checked_at < cutoff
-                    and BackupFacts.model_validate(row["facts"]) == replica.facts
-                ):
-                    return replica
-        return None
-
     @staticmethod
     def backup_record(backups: Backup, product: int, snapshot: Snapshot) -> Backup:
         return backups.search(

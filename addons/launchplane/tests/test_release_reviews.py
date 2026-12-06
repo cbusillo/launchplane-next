@@ -1123,6 +1123,24 @@ class TestReleaseReviews(HttpCase):
             lanes.backup_for_refresh(request, NOBODY)
         send.assert_called_once_with(lanes.scratch, self.store, request, NOBODY, head)
 
+    def test_a_new_refresh_does_not_pick_a_copy_that_failed_its_restore_check(self) -> None:
+        rejected = self.proof.snapshot
+        self.store.checked_replica(self.proof.registration, rejected, "The data check failed.", restore_failed=True)
+        request = self.store.read(self._testing_request("", refresh=True).ids[0])
+        if request is None:
+            raise AssertionError("The next refresh is missing.")
+        request = request.model_copy(update={"asked_at": datetime.now(UTC) + timedelta(minutes=1)})
+        host = Mock()
+        host.lane_storage.return_value.replicas.return_value = [rejected]
+        lanes = BedLanes(host, Mock(), self.store)
+        with (
+            patch.object(lanes, "production_for_testing", return_value=self.production_source),
+            patch.object(lanes.backups, "refresh_backup", side_effect=RefreshWaiting("Sending backup.", "Lane worker")) as send,
+            cast(TestCase, self).assertRaises(RefreshWaiting),
+        ):
+            lanes.backup_for_refresh(request, NOBODY)
+        send.assert_called_once_with(lanes.scratch, self.store, request, NOBODY, None)
+
     def test_a_clone_origin_cannot_extend_an_existing_replica(self) -> None:
         origin = replace(self.proof.snapshot, received=False)
         newer = replace(origin, name="new-production-clone@next-release")

@@ -972,7 +972,7 @@ env.cr.commit()
         [inherited] = [pair for pair in inventory["data_sets"] if pair["data_set"] == preview["answer"]["data_set"]]
         assert inherited["copy_of"] == fresh["answer"]["data_set"]
         assert_no_copied_session(SCRATCH_ADDRESS, product, "preview-38", inherited["data_set"], cookie)
-        check_displaced_preview(product, base, fresh["answer"]["data_set"], inherited["data_set"], attachment)
+        check_review_bound_preview(product, base, fresh["answer"]["data_set"], inherited["data_set"], attachment)
         assert released["stands"] == "done", released
         fixture_shell(
             CHECK_DESTINATION.format(
@@ -1084,7 +1084,7 @@ env.cr.rollback()
     print("The restored Odoo copy cleared native login credentials and refused raw and embedded URL credentials.")  # noqa: T201
 
 
-def check_displaced_preview(product: str, base: str, displaced: str, preview: str, attachment: str) -> None:
+def check_review_bound_preview(product: str, base: str, displaced: str, preview: str, attachment: str) -> None:
     root = os.environ["LAUNCHPLANE_STORAGE_DATASET"]
     name = f"{root}/{displaced}"
     on_scratch(f"dd if=/dev/urandom of={shlex.quote(bed_files(displaced) + '/displaced-only')} bs=1024 count=1024 status=none")
@@ -1102,9 +1102,10 @@ def check_displaced_preview(product: str, base: str, displaced: str, preview: st
     url = f"http://{address}:{port}/web/content/{attachment}"
     reply = requests.get(url, headers={"Host": f"preview-38.{product}.test"}, timeout=10)
     assert reply.status_code == 200 and reply.content == b"invented backup attachment"
+    guid = on_scratch(f"zfs get -Hp -o value guid {shlex.quote(origin)}").strip()
     assert retire(product, "preview-38", preview)[0] == 200
-    on_scratch(f"if zfs list -H -o name {shlex.quote(name)} >/dev/null 2>&1; then exit 1; fi")
-    print("The preview served on the detached snapshot. Retiring the preview freed its displaced testing storage.")  # noqa: T201
+    assert on_scratch(f"zfs get -Hp -o value guid {shlex.quote(origin)}").strip() == guid
+    print("The detached snapshot served the preview and stayed readable for the release review after preview retirement.")  # noqa: T201
 
 
 def check_displaced_head(root: str, name: str) -> None:

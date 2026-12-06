@@ -787,14 +787,9 @@ class BedLanes(Lanes):
             raise RefreshWaiting(
                 "The new backup failed restore and no other fresh verified replica is available.", "Storage operator"
             )
-        if (
-            replica is None
-            and request.build is None
-            and (recheck := self.store.replica_to_recheck(request.product_id, copies, request.asked_at))
-            and not recheck.needs_refresh_at(at)
-        ):
-            return recheck
         base = next(iter(copies), None)
+        if base is not None and self.store.restore_failed(request.product_id, base):
+            base = None
         replica = self.backups.refresh_backup(self.scratch, self.store, request, witness, base)
         witness.hold()
         self.store.record_replica(request.product_id, replica)
