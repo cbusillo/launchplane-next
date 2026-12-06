@@ -5,20 +5,20 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Sequence
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, mkdtemp
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from launchplane.storage import HELPER_IMAGE
+from tests.backup_fixture import DEPLOY, MISSING_PAIR, BackupPair, Bed, on_bed, verify_pair
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
 
 ROOT = Path(__file__).resolve().parents[1]
-DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 PROBES = {"LAUNCHPLANE_EXECUTOR_PROOF": "1", "LAUNCHPLANE_FIRST_START_PROBE": "1", "LAUNCHPLANE_PEOPLE_PROOF": "1"}
 FIXTURE_SETTINGS = (
+    "LAUNCHPLANE_BED_ALLOCATION",
     "LAUNCHPLANE_FIRST_START_DESCRIPTION",
     "LAUNCHPLANE_RECORDED_GIT_HOST_PORT",
     "LAUNCHPLANE_SCRATCH_PORT",
@@ -31,10 +31,6 @@ FIXTURE_SETTINGS = (
     "LAUNCHPLANE_ENROLLED_ATTACH_PROOF",
     "LAUNCHPLANE_SCRATCH_REBOOT_SHELL",
 )
-
-
-def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> str:
-    return subprocess.check_output([*shell, command], input=given, text=True).strip()  # noqa: S603
 
 
 def control_url(value: str) -> str:
@@ -95,38 +91,6 @@ def prepare_storage(scratch: list[str]) -> None:
     )
 
 
-def replica_settings(control: list[str], scratch: list[str], worker: str, env: dict[str, str]) -> dict[str, str]:
-    def deployed(name: str) -> str:
-        return on_bed(control, shlex.join(["docker", "exec", worker, "printenv", name]))
-
-    source = deployed("LAUNCHPLANE_BACKUP_SOURCE")
-    if not source:
-        return {}
-    address = urlsplit(source).hostname
-    root = deployed("LAUNCHPLANE_BACKUP_SOURCE_DATASET")
-    if address is None or not root:
-        raise ValueError("Set the paired scratch address and delegated filesystem for the backup bed tests.")
-    suffix = address.partition(".")[0].removeprefix("lp-").removesuffix("-host")
-    peer_control = shlex.split(
-        env.get("LAUNCHPLANE_REPLICA_CONTROL_SHELL") or str(Path(control[0]).with_name(f"lp-control-{suffix}"))
-    )
-    peer_scratch = shlex.split(
-        env.get("LAUNCHPLANE_REPLICA_SCRATCH_SHELL") or str(Path(scratch[0]).with_name(f"lp-scratch-{suffix}"))
-    )
-    with (ROOT / "deploy/odoo/Dockerfile").open() as dockerfile:
-        image = next(line.split()[1] for line in dockerfile if line.startswith("FROM "))
-    prepare_storage(peer_scratch)
-    for shell in (scratch, peer_scratch):
-        on_bed(shell, f"docker image inspect {shlex.quote(image)} >/dev/null 2>&1 || docker pull --quiet {shlex.quote(image)}")
-    return {
-        "LAUNCHPLANE_REPLICA_ADDRESS": address,
-        "LAUNCHPLANE_REPLICA_STORAGE_DATASET": root,
-        "LAUNCHPLANE_REPLICA_CONTROL_SHELL": shlex.join(peer_control),
-        "LAUNCHPLANE_REPLICA_SCRATCH_SHELL": shlex.join(peer_scratch),
-        "LAUNCHPLANE_BACKUP_ODOO_IMAGE": image,
-    }
-
-
 def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str) -> str:
     slug = shlex.quote(name)
     verify = f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {slug}"
@@ -142,11 +106,7 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     return on_bed(control, f"cat {root}/address")
 
 
-def deployed_settings(
-    control: list[str], scratch: list[str], env: dict[str, str], *, public_fixtures: bool = False
-) -> dict[str, str]:
-    if not env.get("LAUNCHPLANE_URL") or not env.get("LAUNCHPLANE_SCRATCH_ADDRESS"):
-        raise ValueError("Set the assigned control URL and scratch address before setting up the bed tests.")
+def deploy(env: dict[str, str]) -> dict[str, str]:
     deployed = subprocess.check_output([ROOT / "scripts/deploy-control"], env=env | PROBES, stderr=sys.stderr, text=True)  # noqa: S603
     sys.stderr.write(deployed)
     names = dict(
@@ -154,6 +114,15 @@ def deployed_settings(
         for line in deployed.splitlines()
         if line.startswith(("LAUNCHPLANE_CONTROL_CONTAINER=", "LAUNCHPLANE_WORKER_CONTAINER="))
     )
+    return names
+
+
+def deployed_settings(
+    control: list[str], scratch: list[str], env: dict[str, str], *, public_fixtures: bool = False
+) -> dict[str, str]:
+    if not env.get("LAUNCHPLANE_URL") or not env.get("LAUNCHPLANE_SCRATCH_ADDRESS"):
+        raise ValueError("Set the assigned control URL and scratch address before setting up the bed tests.")
+    names = deploy(env)
     for role in ("LAUNCHPLANE_CONTROL_CONTAINER", "LAUNCHPLANE_WORKER_CONTAINER"):
         command = shlex.join(["docker", "exec", names[role], "printenv", "LAUNCHPLANE_FIRST_START_PROBE"])
         if on_bed(control, command) != "1":
@@ -161,6 +130,8 @@ def deployed_settings(
     worker = names["LAUNCHPLANE_WORKER_CONTAINER"]
     paired = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_DEFAULT_HOST"]))
     docker_address = prepare_paired_host(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"], paired)
+    if urlsplit(docker_address).hostname != env["LAUNCHPLANE_SCRATCH_ADDRESS"]:
+        raise RuntimeError("The existing paired attachment does not point to the assigned scratch host.")
     storage = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_STORAGE_DATASET"]))
     if not storage:
         raise RuntimeError("Set LAUNCHPLANE_STORAGE_DATASET to the scratch bed's delegated filesystem before running the suite.")
@@ -173,7 +144,6 @@ def deployed_settings(
         {key: env[key] for key in FIXTURE_SETTINGS if key in env}
         | names
         | PROBES
-        | replica_settings(control, scratch, worker, env)
         | {
             "LAUNCHPLANE_URL": url,
             "LAUNCHPLANE_ODOO_URL": url,
@@ -196,6 +166,59 @@ def deployed_settings(
     )
 
 
+def prepare_backup_pair(pair: BackupPair, env: dict[str, str], *, public_fixtures: bool) -> dict[str, str]:
+    pair.acquire()
+    image = next(line.split()[1] for line in (ROOT / "deploy/odoo/Dockerfile").read_text().splitlines() if line.startswith("FROM "))
+    deployed: dict[int, dict[str, str]] = {}
+    for bed in pair.beds:
+        settings = deployed_settings([bed.control], [bed.scratch], env | bed.environment(), public_fixtures=public_fixtures)
+        if settings["LAUNCHPLANE_STORAGE_DATASET"] != bed.root:
+            raise RuntimeError(f"Bed {bed.number} is not using its allocated scratch root.")
+        deployed[bed.number] = settings
+        on_bed(
+            [bed.scratch], f"docker image inspect {shlex.quote(image)} >/dev/null 2>&1 || docker pull --quiet {shlex.quote(image)}"
+        )
+    pair.certificates()
+    for bed, other in (pair.beds, pair.beds[::-1]):
+        pair.verify_listener(bed)
+        pair.configure(bed, other, deployed[bed.number]["LAUNCHPLANE_WORKER_CONTAINER"])
+        deployed[bed.number].update(deploy(env | bed.environment()))
+        verify_worker(bed, other, deployed[bed.number])
+    return deployed[pair.primary.number] | {
+        "LAUNCHPLANE_REPLICA_ADDRESS": pair.peer.address,
+        "LAUNCHPLANE_REPLICA_STORAGE_DATASET": pair.peer.root,
+        "LAUNCHPLANE_REPLICA_SCRATCH_SHELL": pair.peer.scratch,
+        "LAUNCHPLANE_BACKUP_ODOO_IMAGE": image,
+        "LAUNCHPLANE_BACKUP_FIXTURE_DIR": str(pair.directory),
+        "LAUNCHPLANE_BACKUP_PEER": shlex.join(
+            [pair.peer.url, pair.peer.control, pair.peer.scratch, pair.peer.address, pair.peer.label]
+        ),
+        "LAUNCHPLANE_BACKUP_PRIMARY_CA": str(pair.directory / f"{pair.primary.number}.pem"),
+        "LAUNCHPLANE_BACKUP_PEER_CA": str(pair.directory / f"{pair.peer.number}.pem"),
+    }
+
+
+def verify_worker(bed: Bed, other: Bed, settings: dict[str, str]) -> None:
+    worker, web = settings["LAUNCHPLANE_WORKER_CONTAINER"], settings["LAUNCHPLANE_CONTROL_CONTAINER"]
+    code = f"""
+import os
+from pathlib import Path
+from launchplane.container_host import ContainerHost
+address = os.environ['LAUNCHPLANE_BACKUP_SOURCE']
+root = os.environ['LAUNCHPLANE_BACKUP_SOURCE_DATASET']
+assert address == {other.endpoint!r} and root == {other.root!r}
+host = ContainerHost.connect(address, Path(os.environ['LAUNCHPLANE_BACKUP_SOURCE_CREDENTIALS']), storage_root=root)
+assert host.client.ping()
+assert root in host.lane_storage().inventory()
+host.client.close()
+"""
+    on_bed([bed.control], shlex.join(["docker", "exec", worker, "python3", "-c", code]))
+    on_bed(
+        [bed.control], shlex.join(["docker", "exec", web, "sh", "-ec", "test ! -r /run/launchplane/executor-tls/production/key.pem"])
+    )
+    sys.stderr.write(f"Bed {bed.number}: worker verified {other.root} via {other.endpoint}\n")
+
+
 def prepare_people_site(environment: dict[str, str]) -> None:
     os.environ.update(environment)
     from tests.bed import move_lane, register_bed_website
@@ -211,6 +234,10 @@ def prepare_people_site(environment: dict[str, str]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Deploy and prepare an assigned bed for Launchplane tests.")
+    parser.add_argument("--backup-peer", help="Second row from the allocated bed file.")
+    parser.add_argument(
+        "--discard-beds", action="store_true", help="Both beds will be retired; do not reactivate their previous configuration."
+    )
     parser.add_argument("--revoke", action="store_true", help="Revoke the bearer named in the exported test settings.")
     parser.add_argument("--public-fixtures", action="store_true", help="Skip prewarming the private TK test images.")
     parser.add_argument(
@@ -220,18 +247,60 @@ def main() -> int:
     env = os.environ.copy()
     control = shlex.split(env.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
     scratch = shlex.split(env.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
+    pair: BackupPair | None = None
+    peer_row = env.get("LAUNCHPLANE_BACKUP_PEER") if args.revoke else args.backup_peer
+    if args.discard_beds and (not peer_row or not args.command or args.revoke):
+        parser.error("--discard-beds requires a paired command run.")
+    if peer_row:
+        primary, peer = Bed.from_env(env), Bed(*shlex.split(peer_row))
+        verify_pair(primary, peer)
+        directory = Path(env["LAUNCHPLANE_BACKUP_FIXTURE_DIR"]) if args.revoke else Path(mkdtemp(prefix="launchplane-backup-"))
+        pair = BackupPair(primary, peer, directory, args.discard_beds)
+    elif not args.revoke:
+        if any(
+            "lp-tb" in value or "lp-control-tb" in value or "lp-scratch-tb" in value
+            for value in (env.get("LAUNCHPLANE_URL", ""), env.get("LAUNCHPLANE_SCRATCH_ADDRESS", ""), *control, *scratch)
+        ):
+            bed = Bed.from_env(env)
+            bed.verify(control_zfs=False)
+            env.update(bed.environment())
+        env = {key: value for key, value in env.items() if not key.startswith(("LAUNCHPLANE_REPLICA_", "LAUNCHPLANE_BACKUP_"))}
+        sys.stderr.write(MISSING_PAIR + "\n")
+
+    def restore(bed: Bed) -> dict[str, str]:
+        return deploy(env | bed.environment())
+
     if args.revoke:
-        revoke_bearer(
-            control,
-            env.get("LAUNCHPLANE_ODOO_DEPLOY", DEPLOY),
-            env["LAUNCHPLANE_CONTROL_CONTAINER"],
-            env["LAUNCHPLANE_TEST_KEY_NAME"],
-        )
-        if path := env.get("LAUNCHPLANE_TEST_BEARER_FILE"):
-            Path(path).unlink(missing_ok=True)
+        try:
+            revoke_bearer(
+                control,
+                env.get("LAUNCHPLANE_ODOO_DEPLOY", DEPLOY),
+                env["LAUNCHPLANE_CONTROL_CONTAINER"],
+                env["LAUNCHPLANE_TEST_KEY_NAME"],
+            )
+        finally:
+            if path := env.get("LAUNCHPLANE_TEST_BEARER_FILE"):
+                Path(path).unlink(missing_ok=True)
+            if pair:
+                pair.clean(restore)
         return 0
 
-    settings = deployed_settings(control, scratch, env, public_fixtures=args.public_fixtures)
+    keep = False
+    try:
+        settings = (
+            prepare_backup_pair(pair, env, public_fixtures=args.public_fixtures)
+            if pair
+            else deployed_settings(control, scratch, env, public_fixtures=args.public_fixtures)
+        )
+        status = run_tests(control, env, settings, args.command)
+        keep = not args.command and status == 0
+        return status
+    finally:
+        if pair and not keep:
+            pair.clean(restore, partial=True)
+
+
+def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str], command: list[str]) -> int:
     web = settings["LAUNCHPLANE_CONTROL_CONTAINER"]
     name = f"launchplane-watch-bed-{uuid4()}"
     settings["LAUNCHPLANE_TEST_KEY_NAME"] = name
@@ -239,10 +308,10 @@ def main() -> int:
     keep_bearer = False
     bearer_file: Path | None = None
     try:
-        prepare_people_site(settings)
-        command: list[str] = args.command
+        if "LAUNCHPLANE_BACKUP_FIXTURE_DIR" not in settings:
+            prepare_people_site(settings)
         if command[:1] == ["--"]:
-            command.pop(0)
+            command = command[1:]
         if command:
             return subprocess.run(command, env=env | settings, check=False).returncode  # noqa: S603
         token = settings.pop("LAUNCHPLANE_TEST_BEARER")

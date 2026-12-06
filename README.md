@@ -76,6 +76,14 @@ For emergency recovery, stop `launchplane-production-release.timer` and let any 
 
 If the signed-out write check closes the door, repair the door with the timer stopped. In the upgrade directory named by `offline-backups/activating`, clear `door-rejected` and use its `serving-image` with `./upgrade-offline`. This repeats the signed-out check on the current data.
 
+### Send Down and recovery alerts
+
+Place the existing Discord webhook URL in `deploy/odoo/private/alerts/discord-webhook` as plain text. Give the worker user read access to the file and keep it private. The worker mounts the directory read-only. A missing file leaves delivery disabled. Remove the old `private/alerts.env` after moving its URL. Notices link to the product's form only when the deployment has a public Launchplane origin. Production uses its configured origin; on a bed, set `LAUNCHPLANE_NOTICE_ORIGIN` to the control site's public origin to include links. Otherwise notices have no link. The worker retries a failed Down delivery while fresh checks still show Down. An interruption after Discord accepts a notice can repeat it on the next run.
+
+The infrastructure seat installs the [address check units](deploy/monitoring) on prox-01 and puts `src/launchplane/down_alert.py` at `/usr/local/lib/launchplane/down_alert.py`. This timer uses the existing heartbeat's Discord credential. The prox-main heartbeat still monitors the host. Look for the address check in `journalctl -u launchplane-address-check`. The last observation and delivery state live at `/var/lib/launchplane-address-check/state.json`.
+
+The public address check reads the release status and expects the sign-in redirect. A closed release is quiet for up to ten minutes from the first observation. A release that needs a person alerts immediately, even when sign-in still works. An unreadable release status counts as a failed sample, not a recovery. prox-01 shares the site's router and ISP. A shared-uplink outage can prevent Discord delivery.
+
 ## Odoo on bed 1
 
 Open [the requests](http://launchplane.shiny:8701/requests) or [the host inventory](http://launchplane.shiny:8701/running). Both answer from the installed Community 20 addon. Each inventory request reads scratch over mutual TLS. If scratch cannot be reached, the call returns 503 with the error. Sign in through Authentik to open [Lanes](http://launchplane.shiny:8701/odoo/launchplane-lanes), [Instances](http://launchplane.shiny:8701/odoo/launchplane-instances), and [Data Sets](http://launchplane.shiny:8701/odoo/launchplane-data-sets). Refresh a list to read the host again.
@@ -104,7 +112,7 @@ Declare product-specific text anonymization under `odoo.testing.anonymize`. For 
 
 If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. List known public metadata whose field name resembles a credential under `odoo.testing.safe_fields`, for example `{"x.integration":["x_public_key_label"]}`. The independent check still checks declared fields for credential-shaped values, checks raw database columns, and reports all blocking models. The copy stays closed until it passes. Scrub removes copied passwords, API keys, OAuth tokens, two-factor secrets, trusted devices, IAP accounts and session files. The filestore stays with the database.
 
-On the two-host test bed, the regular scratch connection points to the testing and copy host. Set `LAUNCHPLANE_BACKUP_SOURCE` and `LAUNCHPLANE_BACKUP_SOURCE_DATASET` to the assigned production fixture host and delegated root. Its existing client certificates live in the control deployment's executor-only `executor-tls/production` directory. `setup-bed-tests` reads the paired scratch and the pinned Odoo image from the deployment and checkout. Lanes and Requests show testing-copy status, holds and reasons for waiting. The production backup on Home reads only the host's published backup status.
+On two allocated throwaway beds, `setup-bed-tests --backup-peer "<second bed row>"` verifies the allocation labels of both beds and prepares both scratch hosts, the pinned Odoo image and the temporary cross-bed mTLS attachments. The existing paired scratch serves testing and copies; the peer serves the invented production site. The executor-only credentials never leave their own controls. Lanes and Requests show testing-copy status, holds and reasons for waiting. The production backup on Home reads only the host's published backup status.
 
 ZFS-reported data errors make the affected replicas unverified. An error that ZFS cannot locate makes the pool's replicas unverified until storage can confirm they are readable.
 

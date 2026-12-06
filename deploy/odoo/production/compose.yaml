@@ -17,6 +17,8 @@ services:
     extends:
       file: *control_data
       service: worker
+    environment:
+      LAUNCHPLANE_NOTICE_ORIGIN: ${LAUNCHPLANE_PUBLIC_ORIGIN:-}
     healthcheck:
       test: ["CMD-SHELL", "test -r /volumes/data/launchplane-worker.lock && ! flock -n -x /volumes/data/launchplane-worker.lock -c true"]
       interval: 2s
