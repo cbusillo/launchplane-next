@@ -24,6 +24,9 @@ from .requests import MoveRequest, as_request, readable_links, records, with_his
 class IncomingHTTP(Protocol):
     headers: Mapping[str, str]
     environ: MutableMapping[str, Any]
+    content_length: int | None
+
+    def get_data(self) -> bytes: ...
 
 
 class ReaderSession(Protocol):

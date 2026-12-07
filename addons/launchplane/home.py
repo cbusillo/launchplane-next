@@ -35,6 +35,7 @@ from .controllers import current as current_request
 from .controllers import product_form_path
 from .decisions import Question, is_director_session
 from .description import product_description
+from .event_intake import oldest_wake
 from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group
@@ -449,12 +450,21 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
 class HomeProduct(models.Model):
     _inherit = "launchplane.product"
 
-    @api.model
-    @api.readonly
-    def home_dashboard(self) -> dict[str, Any]:
+    def _check_home_access(self) -> None:
         if not has_group(self.env, "base.group_system"):
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only administrators can open Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
+
+    @api.model
+    @api.readonly
+    def home_wake(self) -> str:
+        self._check_home_access()
+        return wake.replace(tzinfo=UTC).isoformat() if (wake := oldest_wake(self.env)) else ""
+
+    @api.model
+    @api.readonly
+    def home_dashboard(self) -> dict[str, Any]:
+        self._check_home_access()
         products = records(self.env, Product).search([])
         signed_in = not request or current_request.session.uid == self.env.uid
         public = latest_public_checks(self.env, products.ids) if signed_in else {}
@@ -505,4 +515,5 @@ class HomeProduct(models.Model):
             ],
             "at": datetime.now(UTC).isoformat(),
             "questions": _open_questions(self.env, products.ids),
+            "oldestWake": self.home_wake(),
         }

@@ -228,3 +228,9 @@ The check now begins when the candidate does, so it waits for Odoo to start, whi
 The fixture's release was also asked of `f891a17`, held with the candidate started and the update not yet sent. The candidate's bootstrap ended with `psycopg2.errors.UndefinedColumn: column website.lp_greeting does not exist`, Docker started the container again, and the update, run in a container that then stopped under it, ended with code 137: the request ended `failed`, `not updated`, with the original serving. Left alone, the same release switched there, because the update happened to add the column before the bootstrap read it.
 
 How long an interruption is acceptable is not decided (README, open question 2).
+
+### Source-control events
+
+On an isolated bed, place the test webhook signing secret in `deploy/odoo/private/events/webhook`. The signed POST to `/git-host/events` admits a repository wake, not a deployment. Completed configured publishing workflows and PR open, update, reopen and close events wake the repository. The lane worker re-reads the actual default branch, open changes and registered previews using the reader's repository-scoped Actions, Pull requests and Contents read access. It uses ordinary verified move requests, or retires a closed preview while retaining its data. Home shows the oldest pending wake's age. Another event during processing remains pending.
+
+Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting other registered previews until retired. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.
