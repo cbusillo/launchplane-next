@@ -32,6 +32,20 @@ The watch checks signed-in and anonymous reads, raw JSON cancellation, database 
 
 For a bed using the default `launchplane-odoo` Compose project, omit `--project`.
 
+### Watch a pull request
+
+On the dedicated watch guest, use the trusted driver checkout to run
+`sudo ./scripts/watch-launchplane PR_NUMBER FULL_COMMIT`. Copy the full head
+commit from the open Launchplane pull request. The guest builds that commit
+and checks its own web, worker and sign-in before switching the HTTPS address.
+The watch label shows the selected pull request and full commit on each page.
+The watch holds that build until `sudo ./scripts/watch-launchplane main`.
+Use `sudo ./scripts/watch-launchplane status` to see what the address serves.
+
+The watch guest uses fresh example data for each build. Changes you make
+during a watch are kept for that watch and can be discarded on the next switch.
+If a candidate fails, the previous build stays available.
+
 ## Deploy a checkout to a test bed
 
 From the checkout, run `./scripts/deploy-control` with the assigned `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_SCRATCH_ADDRESS`. It builds the checked-out source on control, initializes a fresh Odoo database or runs the existing offline upgrade, and prints the verified web and executor names. For the checker, `./scripts/setup-bed-tests -- uv run pytest @bed.args` deploys the checkout, sets up the bed tests and revokes their bearer on exit. [Bed settings and test options](docs/what-is-running.md#choosing-the-test-bed)
