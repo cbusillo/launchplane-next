@@ -15,6 +15,7 @@
         "external_ids",
         "launchplane_readonly",
         "web",
+        "web_dark_mode",
     ],
     "application": True,
     "assets": {

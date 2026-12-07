@@ -33,6 +33,7 @@ viewer = env["res.users"].create({
     "name": "Screenshot Fixture",
     "login": "screenshot-fixture",
     "password": fixture_password,
+    "dark_mode_device_dependent": True,
     "group_ids": [Command.set([
         env.ref("base.group_system").id, env.ref("launchplane.group_director").id,
     ])],
