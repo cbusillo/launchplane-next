@@ -3,6 +3,7 @@ import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 
 const MINUTE = 60_000;
+const DASHBOARD_INTERVAL = 30_000;
 const ranks = {
     Down: 0, "Release failed": 1, Stuck: 1, "Backup overdue": 1, "Backup unread": 1,
     Deploying: 2, "Awaiting approval": 3, "Staff testing": 4,
@@ -46,13 +47,22 @@ class Home extends Component {
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
             open: null, questions: null, oldestWake: "", watch: null,
         });
-        useListener(document, "visibilitychange", () => this.tick());
-        const timer = window.setInterval(() => {
-            this.tick();
-            void this.pollWake();
-        }, 1000);
+        useListener(document, "visibilitychange", () => this.update());
+        const timer = window.setInterval(() => this.update(), 1000);
         onWillDestroy(() => window.clearInterval(timer));
         onMounted(() => this.refresh());
+    }
+
+    update() {
+        this.tick();
+        if (document.hidden || this.refreshing) {
+            return;
+        }
+        if (this.state.now - this.lastAttempt >= DASHBOARD_INTERVAL) {
+            void this.refresh();
+        } else {
+            void this.pollWake();
+        }
     }
 
     tick() {
@@ -64,10 +74,16 @@ class Home extends Component {
             return;
         }
         this.pollingWake = true;
+        const received = this.state.received;
         try {
-            this.state.oldestWake = await this.orm.call("launchplane.product", "home_wake");
+            const wake = await this.orm.call("launchplane.product", "home_wake");
+            if (received === this.state.received) {
+                this.state.oldestWake = wake;
+            }
         } catch {
-            this.state.oldestWake = null;
+            if (received === this.state.received) {
+                this.state.oldestWake = null;
+            }
         } finally {
             this.pollingWake = false;
         }
@@ -80,6 +96,11 @@ class Home extends Component {
     }
 
     async refresh() {
+        if (this.refreshing) {
+            return;
+        }
+        this.refreshing = true;
+        this.lastAttempt = performance.now();
         try {
             const data = await this.orm.call("launchplane.product", "home_dashboard");
             this.state.rows = data.rows;
@@ -88,11 +109,13 @@ class Home extends Component {
             this.state.watch = data.watch || null;
             this.state.at = Date.parse(data.at);
             this.state.received = performance.now();
+            this.state.failed = false;
             this.tick();
         } catch {
-            this.state.failed = true;
+            this.state.failed = this.state.loading || this.state.failed;
         } finally {
             this.state.loading = false;
+            this.refreshing = false;
         }
     }
 
@@ -103,6 +126,7 @@ class Home extends Component {
     cell(value, column) {
         const stale = value.observed && this.age(value.observed) >= MINUTE;
         const label = stale ? "Stuck" : value.label;
+        const serving = label === "Release failed" && value.serving ? `${value.serving} still live` : value.serving;
         return {
             ...value,
             column,
@@ -110,7 +134,7 @@ class Home extends Component {
             reason: stale ? `Check ${humanAge(this.age(value.observed))}` : value.reason,
             tone: tones[label],
             chip: rank({ label }) < 9,
-            what: value.what ?? (column === "Preview" ? value.name : value.serving),
+            what: value.what ?? (column === "Preview" ? value.name : serving),
             age: value.age ?? (value.checked ? humanAge(this.age(value.checked)) : ""),
         };
     }
@@ -147,7 +171,7 @@ class Home extends Component {
     get dashboard() {
         const rows = this.rows;
         const pinned = rows.filter((row) => rank(row.production) <= 1);
-        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0);
+        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount !== 0);
         attention.sort((a, b) => rank(a.state) - rank(b.state));
         const production = rows.map((row) => row.production);
         const checked = production.filter((cell) => cell.label && cell.label !== "Not live");

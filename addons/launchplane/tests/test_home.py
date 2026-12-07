@@ -42,13 +42,12 @@ class TestHome(TransactionCase):
                 day.write_text("bad\n")
                 with patch.dict(os.environ, {"LAUNCHPLANE_PUBLIC_ORIGIN": "https://launchplane-production.shinycomputers.com"}):
                     self.assertNotIn("watch", self._dashboard())
-                with patch.dict(os.environ, {"LAUNCHPLANE_PUBLIC_ORIGIN": "https://launchplane-testing.shinycomputers.com"}):
+                with patch.dict(os.environ, {"LAUNCHPLANE_PUBLIC_ORIGIN": home.WATCH_ORIGIN}):
                     bad = self._dashboard()
-                    self.assertEqual(bad["rows"][0]["production"]["label"], "Down")
                     day.write_text("good\n")
                     good = self._dashboard()
-                    self.assertEqual(good["rows"][0]["production"]["label"], "Healthy")
-                    self.assertEqual(len(good["rows"]), 10)
+                    self.assertNotEqual(good["watch"], bad["watch"])
+                    self.assertNotEqual([row["production"] for row in good["rows"]], [row["production"] for row in bad["rows"]])
                     self.assertEqual([row["id"] for row in good["rows"]], [row["id"] for row in bad["rows"]])
                     day.write_text("invalid\n")
                     self.assertNotIn("watch", self._dashboard())

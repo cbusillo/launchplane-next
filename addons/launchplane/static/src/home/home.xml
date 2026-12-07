@@ -29,7 +29,7 @@
     <t t-name="launchplane.HomeReading">
         <span class="lp_home_reading">
             <span t-if="cell.what" class="lp_home_ellipsis" t-out="cell.what"/>
-            <span t-if="cell.reason" t-out="cell.reason"/>
+            <span t-if="cell.reason"><t t-if="cell.what">· </t><t t-out="cell.reason"/></span>
             <span t-if="withAge and cell.age" class="lp_home_muted" t-out="cell.age"/>
         </span>
     </t>
@@ -73,7 +73,7 @@
                 </span>
             </button>
             <div t-att-id="'lp_home_detail_' + group + '_' + row.id" t-att-hidden="this.state.open !== row.id" class="lp_home_detail">
-                <div t-foreach="row.facts || []" t-as="fact" t-key="fact_index" class="lp_home_fact" t-att-data-tone="row.state.tone">
+                <div t-foreach="row.facts || []" t-as="fact" t-key="fact_index" class="lp_home_fact" t-att-data-tone="fact.tone">
                     <span t-out="fact.text"/>
                     <button t-foreach="fact.actions" t-as="action" t-key="action.label" type="button" disabled=""
                             t-att-class="{'lp_home_primary': action.primary}" t-out="action.label"/>
@@ -133,13 +133,13 @@
                         <a t-if="this.state.watch" aria-disabled="true">Helpdesk tickets · <t t-out="row.tickets"/></a>
                         <button t-if="!this.state.watch and row.lanes.some((lane) => lane.observed)"
                                 type="button" class="lp_home_link" t-on-click="() => this.showRecords('launchplane.lane', row.id)">Lanes list</button>
-                        <ul t-if="row.previews.length" class="lp_home_previews">
-                            <li t-foreach="row.previews" t-as="lane" t-key="lane.name">
+                        <ul t-if="!this.state.watch and row.lanes.some((lane) => lane.observed or lane.label or lane.pr)" class="lp_home_previews">
+                            <li t-foreach="[...row.previews, row.testing, row.production].filter((lane) => lane.observed or lane.label or lane.pr)" t-as="lane" t-key="lane.name">
                                 <a t-if="lane.pr" t-att-href="lane.pr" t-out="lane.name"/>
                                 <span t-else="" t-out="lane.name"/>
                                 <t t-if="lane.label"> · <t t-out="lane.label"/></t>
                                 <t t-if="lane.age"> · <t t-out="lane.age"/></t>
-                                <t t-if="lane.url"> · <a t-att-href="lane.url">Open site</a></t>
+                                <t t-if="lane.pr and lane.url"> · <a t-att-href="lane.url">Open site</a></t>
                                 <div t-if="lane.detail" class="lp_home_muted" t-out="lane.detail"/>
                             </li>
                         </ul>

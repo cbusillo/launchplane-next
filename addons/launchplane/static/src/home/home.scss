@@ -64,7 +64,6 @@ body:has(.lp_home) {
     --lp-gray-bg: #eef0f6;
 
     @media (prefers-color-scheme: dark) { @include lp-home-dark; }
-    @if $o-webclient-color-scheme == dark { @include lp-home-dark; }
 
     .mk_apps_sidebar_panel { display: none; }
 
@@ -72,6 +71,7 @@ body:has(.lp_home) {
         --o-navbar-height: 57px;
         height: 57px;
         min-height: 57px;
+        box-shadow: none;
         padding: 0 12px 0 20px;
         border-bottom: 1px solid var(--lp-border);
         background: var(--lp-bar);
@@ -140,6 +140,7 @@ body:has(.lp_home) {
         display: flex;
         flex-direction: column;
         gap: 20px;
+        box-sizing: content-box;
         max-width: 1280px;
         margin: auto;
         padding: 20px 24px;
@@ -266,7 +267,10 @@ body:has(.lp_home) {
         min-height: 18px;
         gap: 6px;
         font-size: 13px;
-        > :not(.lp_home_ellipsis) { flex: 0 1 auto; overflow-wrap: anywhere; }
+        > :not(.lp_home_ellipsis) { flex: none; }
+        @media (max-width: 1099px) {
+            > :not(.lp_home_ellipsis, .lp_home_muted) { flex: 0 1 auto; overflow-wrap: anywhere; }
+        }
         .lp_home_muted { flex: none; white-space: nowrap; }
     }
 
@@ -389,11 +393,14 @@ body:has(.lp_home) {
         .lp_home_identity { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
         .lp_home_identity strong { font: 600 15px "Inter", system-ui, sans-serif; }
         .lp_home_client, .lp_home_mobile_label, .lp_home_mobile_age { display: inline; }
+        .lp_home_question_count:has(.lp_home_muted) { display: block; text-align: start; font-size: 12px; }
         .lp_home_mobile_label { flex: 0 0 72px; color: var(--lp-muted); font-size: 12px; }
         .lp_home_mobile_age { margin-inline-start: auto; color: var(--lp-muted); font-size: 12px; white-space: nowrap; }
-        .lp_home_cell_top { gap: 8px; }
-        .lp_home_status { line-height: 18px; }
-        .lp_home_reading { padding-inline-start: 80px; }
+        .lp_home_reading_stack { gap: 2px; }
+        .lp_home_cell_top { gap: 8px; min-height: 0; }
+        .lp_home_status { line-height: 15px; }
+        .lp_home_chip { padding: 1px 6px; border-radius: 5px; }
+        .lp_home_reading { padding-inline-start: 80px; min-height: 0; line-height: 16px; }
         .lp_home_reading .lp_home_muted { display: none; }
 
         .lp_home_calm {
@@ -407,6 +414,7 @@ body:has(.lp_home) {
             .lp_home_cell { min-width: 0; }
             .lp_home_reading_stack { display: flex; gap: 10px; }
             .lp_home_reading { align-items: center; padding: 0; color: var(--lp-muted); font-size: 12px; }
+            .lp_home_status[data-tone="info"] { color: var(--lp-tone); }
             .lp_home_status[data-tone="healthy"] .lp_home_dot { color: var(--lp-green); }
             .lp_home_status .lp_home_dot { color: var(--lp-tone, var(--lp-idle)); position: absolute; inset-inline-start: 12px; height: 7px; width: 7px; }
             .lp_home_toggle { position: relative; }
@@ -414,13 +422,14 @@ body:has(.lp_home) {
 
         .lp_home_detail:not([hidden]) { padding: 0 12px 12px; gap: 8px; }
         .lp_home_detail_columns { grid-template-columns: 1fr; gap: 8px; }
-        .lp_home_watch .lp_home_detail_columns { display: none; }
-        .lp_home_watch .lp_home_phone_detail { display: grid; gap: 4px; font-size: 12px; }
+        &.lp_home_watch .lp_home_detail_columns { display: none; }
+        &.lp_home_watch .lp_home_phone_detail { display: grid; gap: 4px; font-size: 12px; }
         .lp_home_phone_detail .lp_home_links { flex-direction: row; flex-wrap: wrap; gap: 4px 14px; }
         .lp_home_phone_detail .lp_home_links a { padding: 10px 0; }
         .lp_home_calm .lp_home_detail:not([hidden]) { padding-inline-start: 29px; }
         .lp_home_fact { padding: 10px; gap: 8px; }
         .lp_home_fact span { flex-basis: 100%; }
+        &.lp_home_watch .lp_home_fact button { flex: 1 1 120px; }
     }
 }
 

@@ -28,7 +28,7 @@
             "name": "Cell Mechanic Odoo",
             "kind": "Odoo",
             "client": "Cell Mechanic",
-            "preview": { "label": "Stuck", "what": "PR #796 · Setup incomplete", "age": "Since 4:16 PM" },
+            "preview": { "label": "Stuck", "what": "PR #796", "reason": "Setup incomplete", "age": "Since 4:16 PM" },
             "testing": { "label": "Healthy", "what": "Release 9", "age": "9 hours ago" },
             "production": { "label": "Not live", "what": "Inventory cutover", "age": "" },
             "questionCount": 1,
@@ -38,6 +38,7 @@
             ],
             "facts": [
                 {
+                    "tone": "warning",
                     "text": "PR #796 preview · Setup incomplete · No creation record",
                     "actions": [
                         { "label": "Replace preview", "primary": true },
@@ -64,6 +65,7 @@
             ],
             "facts": [
                 {
+                    "tone": "waiting",
                     "text": "Odoo 20 cutover · Staff testing · 6 days",
                     "actions": [
                         { "label": "Open checklist", "primary": false }
@@ -86,6 +88,7 @@
             ],
             "facts": [
                 {
+                    "tone": "waiting",
                     "text": "Release 15 · No database changes · About 20 sec offline",
                     "actions": [
                         { "label": "Approve release", "primary": true },
@@ -173,13 +176,14 @@
     ],
     "overrides": {
         "cm-site": {
-            "production": { "label": "Down", "what": "Release 22 · 502 on /health", "age": "4 min" },
+            "production": { "label": "Down", "what": "Release 22", "reason": "502 on /health", "age": "4 min" },
             "questionCount": 1,
             "spark": "0.0,2.0 5.5,2.0 11.1,2.0 16.6,2.0 22.2,2.0 27.7,2.0 33.2,2.0 38.8,2.0 44.3,2.0 49.8,2.0 55.4,2.0 60.9,2.0 66.5,10.8 72.0,24.0",
             "sparkLabel": "Down in the last few minutes",
             "uptime": "99.1% · 7 days · down now",
             "facts": [
                 {
+                    "tone": "danger",
                     "text": "Release 22 · 502 on /health · Down 4 min · Release 21 ready",
                     "actions": [
                         { "label": "Roll back to Release 21", "primary": true },
@@ -189,17 +193,19 @@
             ]
         },
         "opw": {
-            "production": { "label": "Stuck", "what": "Health check · 34 min old", "age": "" },
+            "production": { "label": "Stuck", "what": "", "reason": "Health check · 34 min old", "age": "" },
             "questionCount": 1,
             "check": "Last check · 34 min ago",
             "facts": [
                 {
+                    "tone": "warning",
                     "text": "Release 31 · Last check 34 min ago · Checker not answering",
                     "actions": [
                         { "label": "Run check", "primary": true }
                     ]
                 },
                 {
+                    "tone": "waiting",
                     "text": "Odoo 20 cutover · Staff testing · 6 days",
                     "actions": [
                         { "label": "Open checklist", "primary": false }
@@ -213,6 +219,7 @@
             "production": { "label": "Release failed", "what": "Release 14 still live", "age": "2 min ago" },
             "facts": [
                 {
+                    "tone": "warning",
                     "text": "Release 15 · Failed at database migration · Release 14 still live",
                     "actions": [
                         { "label": "Retry release", "primary": true },
@@ -222,11 +229,12 @@
             ]
         },
         "vr": {
-            "production": { "label": "Backup overdue", "what": "Release 12 · Last backup 2 days ago", "age": "" },
+            "production": { "label": "Backup overdue", "what": "Release 12", "reason": "Last backup 2 days ago", "age": "" },
             "questionCount": 1,
             "backup": "Last verified backup · Nov 28",
             "facts": [
                 {
+                    "tone": "warning",
                     "text": "Last verified backup · Nov 28, 3:00 AM · Last two runs failed",
                     "actions": [
                         { "label": "Run backup", "primary": true },
@@ -240,6 +248,7 @@
             "production": { "label": "Deploying", "what": "Release 9 · Step 2 of 4", "age": "1 min" },
             "facts": [
                 {
+                    "tone": "info",
                     "text": "Release 9 · Migrating database · 1 min",
                     "actions": [
                         { "label": "View log", "primary": false }

@@ -44,6 +44,7 @@ from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
+WATCH_ORIGIN = "https://launchplane-testing.shinycomputers.com"
 WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
@@ -449,7 +450,7 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
 
 
 def watch_home() -> dict[str, Any] | None:
-    if environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") != "https://launchplane-testing.shinycomputers.com":
+    if environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") != WATCH_ORIGIN:
         return None
     try:
         day = WATCH_DAY.read_text().strip()
