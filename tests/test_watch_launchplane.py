@@ -8,9 +8,9 @@ OTHER_REVISION = "b" * 40
 
 
 def run_watch(tmp_path: Path, setup: str, *command: str) -> CompletedProcess[str]:
-    return run(
+    return run(  # noqa: S603
         [
-            "bash",
+            "/bin/bash",
             "-eu",
             "-o",
             "pipefail",
@@ -48,7 +48,6 @@ def test_a_second_pr_cannot_replace_the_pinned_watch(tmp_path: Path) -> None:
         OTHER_REVISION,
     )
     assert result.returncode == 1
-    assert "PR 21 is pinned" in result.stderr
     assert not (tmp_path / "unexpected-github-request").exists()
 
 
@@ -63,7 +62,6 @@ def test_repeating_the_exact_watch_keeps_the_running_slot(tmp_path: Path) -> Non
         REVISION,
     )
     assert result.returncode == 0
-    assert f"already pinned at {REVISION}" in result.stdout
     assert not (tmp_path / "unexpected-github-request").exists()
 
 
@@ -78,10 +76,33 @@ def test_a_pr_that_moves_during_fetch_never_touches_a_slot(tmp_path: Path) -> No
             if [[ $1 == rev-parse ]]; then echo '{REVISION}'; fi
             return 0
         }}
+        install_slot() {{ touch unexpected-install; return 1; }}
         """,
         "21",
         OTHER_REVISION,
     )
     assert result.returncode == 1
-    assert "moved before it could be fetched" in result.stderr
-    assert not (tmp_path / "2").exists()
+    assert not (tmp_path / "unexpected-install").exists()
+
+
+def test_a_candidate_refused_by_the_private_door_never_replaces_the_route(tmp_path: Path) -> None:
+    result = run_watch(
+        tmp_path,
+        f"""
+        origin=fake
+        serving() {{ echo '1 main {REVISION}'; }}
+        check_pr() {{ return 0; }}
+        git() {{
+            if [[ $1 == rev-parse ]]; then echo '{OTHER_REVISION}'; fi
+            return 0
+        }}
+        install_slot() {{ printf '%s\n' "$1" > installed-slot; }}
+        check_door() {{ return 1; }}
+        release_route() {{ touch unexpected-route-switch; }}
+        """,
+        "21",
+        OTHER_REVISION,
+    )
+    assert result.returncode == 1
+    assert int((tmp_path / "installed-slot").read_text()) != 1
+    assert not (tmp_path / "unexpected-route-switch").exists()

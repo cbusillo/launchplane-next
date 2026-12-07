@@ -73,8 +73,7 @@ def prepare(settings: Settings, revision: str, image: str, watch_slot: str = "")
         "LAUNCHPLANE_ODOO_IMAGE": image,
         "ODOO_LISTEN_ADDRESS": "127.0.0.1",
     }
-    if watch_slot:
-        nginx = configure_watch(watch_slot, variables, nginx)
+    nginx = configure_watch(watch_slot, variables, nginx) if watch_slot else render_ports(nginx, 0)
     variables["LAUNCHPLANE_DOOR_CONFIG"] = sha256(nginx.encode()).hexdigest()
     write_file(Path("private/production-door.conf"), nginx)
     if Path("private/control-data.yaml").is_file():
@@ -93,16 +92,18 @@ def configure_watch(slot: str, variables: dict[str, str], nginx: str) -> str:
     base = int(slot) * 10000
     variables.update(
         COMPOSE_PROJECT_NAME=f"launchplane-watch-{slot}",
+        LAUNCHPLANE_WORKER_RESTART="unless-stopped",
         LAUNCHPLANE_WATCH_BRIDGE=f"lp-watch-{slot}",
         LAUNCHPLANE_WATCH_WEB_PORT=str(base + 8701),
         LAUNCHPLANE_WATCH_SOCKET_PORT=str(base + 8702),
     )
     variables["COMPOSE_FILE"] += ":production/watch.yaml"
-    return (
-        nginx.replace("listen 8780 ", f"listen 127.0.0.1:{base + 8780} ")
-        .replace("127.0.0.1:8701", f"127.0.0.1:{base + 8701}")
-        .replace("127.0.0.1:8702", f"127.0.0.1:{base + 8702}")
-    )
+    return render_ports(nginx, base)
+
+
+def render_ports(nginx: str, base: int) -> str:
+    listen = f"127.0.0.1:{base + 8780}" if base else "8780"
+    return nginx.replace("@LISTEN@", listen).replace("@WEB@", str(base + 8701)).replace("@SOCKET@", str(base + 8702))
 
 
 if __name__ == "__main__":

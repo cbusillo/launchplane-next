@@ -17,6 +17,10 @@ if [[ ${1:-} == --watch ]]; then
     fi
     watch_slot=$2
     revision=$3
+    if [[ $(hostname -s) != launchplane-watch || $EUID != 0 ]]; then
+        echo 'Install watch builds only on the dedicated watch guest.' >&2
+        exit 2
+    fi
     set -- --production "$4"
 fi
 if [[ ${1:-} == --production ]]; then
@@ -151,13 +155,14 @@ docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec \
     'test -r /opt/project/addons/launchplane/__manifest__.py && test -r /opt/project/addons/helpdesk_mgmt_team_portal_scope/__manifest__.py'
 
 mkdir -p "$install_root"
-cp -a "$stage"/{deploy,addons,src,pyproject.toml,uv.lock} "$install_root/"
+cp -a "$stage"/{addons,src,pyproject.toml,uv.lock} "$install_root/"
+if [[ -n $watch_slot ]]; then
+    git -C "$driver" archive HEAD deploy/odoo | tar -xf - -C "$install_root"
+else
+    cp -a "$stage/deploy" "$install_root/"
+fi
 if [[ $production == 0 ]]; then cp -a "$stage/tests" "$install_root/"; fi
 cd "$installed"
-if [[ -n $watch_slot ]]; then
-    cp -p "$driver"/{compose.yaml,configure-sign-in,odoo.conf,database.sql,upgrade-offline} .
-    cp -a "$driver/production/." production/
-fi
 install -d -m 700 private
 if [[ $production == 1 ]]; then
     python3 production/settings.py "$sign_in" "$revision" "$candidate" "$watch_slot"
@@ -320,7 +325,7 @@ if [[ $production == 1 ]]; then
     fi
     test "$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://$port/launchplane/session")" = 401
     ./upgrade-offline --guard docker compose up -d --wait door
-    printf 'Launchplane is installed at %s. The HTTPS proxy uses guest port 8780.\n' "$origin"
+    printf 'Launchplane is installed at %s. Its door listens on guest port %s.\n' "$origin" "$((port_base + 8780))"
 else
     for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
         install -m 0644 "$unit" /etc/systemd/system/
@@ -329,7 +334,7 @@ else
     systemctl enable launchplane-host-renewal.timer
     systemctl restart launchplane-host-renewal.timer
 fi
-printf 'Odoo is serving on port 8701 from %s.\n' "$candidate"
+printf 'Odoo is serving on %s from %s.\n' "$port" "$candidate"
 web_name=$(docker inspect --format '{{.Name}}' "$web")
 worker_name=$(docker inspect --format '{{.Name}}' "$worker")
 printf 'LAUNCHPLANE_CONTROL_CONTAINER=%s\n' "${web_name#/}"
@@ -349,7 +354,7 @@ bash -c "$1" bash "${@:3}"
 bash -c "$2" bash "$4" "${8}" "${10}"
 BASH
     archive_checkout | on_control "$install_production" "$prepare" "$activate" \
-        "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in" "$watch_slot" "$PWD/deploy/odoo"
+        "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in" "$watch_slot" "$PWD"
     exit 0
 fi
 archive_checkout | on_control "$prepare" "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in"
