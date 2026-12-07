@@ -21,7 +21,7 @@ def requests_left_working(database: str) -> tuple[int, ...]:
         with db_connect(database).cursor() as cr:
             cr.execute(  # pyright: ignore[reportUnknownMemberType]
                 "SELECT DISTINCT a.request_id FROM launchplane_attempt a JOIN launchplane_request r ON r.id = a.request_id "
-                "WHERE a.ended IS NULL AND r.stands = 'working' ORDER BY a.request_id"
+                "WHERE a.saved_ended IS NULL AND r.stands = 'working' ORDER BY a.request_id"
             )
             return tuple(row[0] for row in cr.fetchall())
     except OperationalError, UndefinedTable:
