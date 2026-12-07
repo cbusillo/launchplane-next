@@ -696,12 +696,14 @@ class TestReleaseReviews(HttpCase):
     def test_routine_admission_and_pickup_wait_for_release_opening(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         review.decision = "reject"
+        intent = self._testing_request(BASELINE)
+        intent.stands = Stands.DONE
+        intent.flush_recordset(["stands"])
         with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
             admitted = self._run_move(headers)
             self.assertEqual(admitted.status_code, 202, admitted.text)
             routine = records(self.env, MoveRequest).browse(admitted.json()["id"])
-            intent = self._testing_request(BASELINE)
-            intent.write({"stands": Stands.DONE, "retry_at": datetime.now(UTC).replace(tzinfo=None), "waiting_for": "Tester"})
+            intent.write({"retry_at": datetime.now(UTC).replace(tzinfo=None), "waiting_for": "Tester"})
             refused = self._run_move(headers, run=124)
             self.assertEqual(refused.status_code, 409, refused.text)
             self.assertIn("requested release review", refused.json()["error"])
