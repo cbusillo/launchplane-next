@@ -32,6 +32,32 @@ The watch checks signed-in and anonymous reads, raw JSON cancellation, database 
 
 For a bed using the default `launchplane-odoo` Compose project, omit `--project`.
 
+### Watch a pull request
+
+Use a fresh guest named `launchplane-watch` with Docker Compose, Git, jq and
+NGINX built with the HTTP substitution module. Keep the trusted driver checkout
+on the guest. Write `/etc/launchplane-watch/settings.json` with the same fields
+as the production sign-in example below. Use the watch HTTPS address, the
+NPMplus source IP and the existing `launchplane-beds` app with the exact HTTPS
+callback registered. Send NPMplus to the guest's port 8780 with request and
+error logging disabled. Restrict outbound application traffic on the
+`lp-watch-1` and `lp-watch-2` bridges to Authentik.
+
+On the dedicated watch guest, use the trusted driver checkout to run
+`sudo ./scripts/watch-launchplane PR_NUMBER FULL_COMMIT`. Copy the full head
+commit from the open Launchplane pull request. The guest builds that commit
+and checks its own web, worker and sign-in before switching the HTTPS address.
+The watch label shows the selected pull request and full commit on each page.
+The watch holds that build until `sudo ./scripts/watch-launchplane main`.
+Use `sudo ./scripts/watch-launchplane status` to see what the address serves.
+The label identifies the application image. The `X-Launchplane-Watch-Driver`
+response header identifies the checkout supplying the watch's proxy and
+fixture setup. To watch a deployment or recovery change, use its bed run.
+
+The watch guest uses fresh example data for each build. Changes you make
+during a watch are kept for that watch and can be discarded on the next switch.
+If a candidate fails, the previous build stays available.
+
 ## Deploy a checkout to a test bed
 
 From the checkout, run `./scripts/deploy-control` with the assigned `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_SCRATCH_ADDRESS`. It builds the checked-out source on control, initializes a fresh Odoo database or runs the existing offline upgrade, and prints the verified web and executor names. For the checker, `./scripts/setup-bed-tests -- uv run pytest @bed.args` deploys the checkout, sets up the bed tests and revokes their bearer on exit. [Bed settings and test options](docs/what-is-running.md#choosing-the-test-bed)

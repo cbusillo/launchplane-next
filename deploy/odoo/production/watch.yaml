@@ -1,0 +1,9 @@
+services:
+  odoo:
+    ports: !override
+      - "127.0.0.1:${LAUNCHPLANE_WATCH_WEB_PORT:?}:8069"
+      - "127.0.0.1:${LAUNCHPLANE_WATCH_SOCKET_PORT:?}:8072"
+networks:
+  default:
+    driver_opts:
+      com.docker.network.bridge.name: ${LAUNCHPLANE_WATCH_BRIDGE:?}
