@@ -97,28 +97,51 @@ def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -
     return records(env, LaneRegistration)._set_testing_hold(product["id"], keep)  # pyright: ignore[reportPrivateUsage]
 
 
+def lock_testing_admission(env: api.Environment, product: ProductRecord) -> None:
+    review_lock(product)
+    lock_lane(env, str(product.name), "testing")
+
+
 def lock_admission(env: api.Environment, product: ProductRecord, lane: str, *, agent: bool, routine: bool) -> None:
     if agent:
-        review_lock(product)
-        lock_lane(env, str(product.name), "testing")
+        lock_testing_admission(env, product)
     if not agent or lane != "testing":
         lock_lane(env, str(product.name), lane)
-    if agent and routine:
-        protect_routine_move(env, product)
+    if routine:
+        refuse_routine_move(env, product)
 
 
-def protect_routine_move(env: api.Environment, product: ProductRecord) -> None:
-    active = records(env, MoveRequest).search(
+def refuse_routine_move(env: api.Environment, product: ProductRecord) -> None:
+    if waiting := routine_move_wait(env, product):
+        reason, actor = waiting
+        raise Refused(f"{reason} Next actor: {actor}.")
+
+
+def routine_move_wait(env: api.Environment, product: ProductRecord) -> tuple[str, str] | None:
+    requests = records(env, MoveRequest)
+    active = requests.search(
         [("product_id", "=", product.id), ("lane", "in", ["testing", "production"]), ("stands", "in", ["waiting", "working"])]
     )
     lock_requests(active)
     if active.filtered(lambda row: row.stands in ("waiting", "working") and release_bound(row)):
-        raise Refused("Release work is waiting or working. The release requester acts next. Nothing was changed.")
+        return "Release work is waiting or working.", "Release requester"
+    intent = requests.search(
+        [("product_id", "=", product.id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
+        order="id desc",
+        limit=1,
+    )
+    if intent.retry_at:
+        return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = records(env, ReleaseReview).search([("product_id", "=", product.id)], limit=1)
     if review and not review.decision:
-        raise Refused("A release review awaits a decision. The Client acts next. Nothing was changed.")
+        from .release_reviews import review_wait
+
+        if waiting := review_wait(review, env):
+            return str(waiting["error"]), str(waiting["next_actor"])
+        return "A release review awaits a decision.", "Client"
     if testing_held(env, product.ids[0]):
-        raise Refused("Staff testing is held. The tester acts next. Nothing was changed.")
+        return "Staff testing is held. Clear the hold to continue this move.", "Tester"
+    return None
 
 
 def testing_held(env: api.Environment, product: int) -> bool:
@@ -614,7 +637,8 @@ class RequestStore:
                     raise NotABuild(named.reason)
                 if isinstance(named, tuple) and named[0] != source:
                     raise Refused("The publisher changed during verification. Retry the move.")
-            lock_admission(env, product, asked.lane, agent=agent, routine=release_client is None)
+            routine = agent and release_client is None and asked.run is not None
+            lock_admission(env, product, asked.lane, agent=agent, routine=routine)
             model = records(env, MoveRequest)
             lane = [("product", "=", asked.product), ("lane", "=", asked.lane)]
             active = model.search([*lane, ("stands", "in", ["working", "waiting"])], order="id")
@@ -659,7 +683,7 @@ class RequestStore:
                         "build": build,
                         "run": run,
                         "asked_by_id": by,
-                        "agent_move": agent and release_client is None and asked.work is Work.MOVE,
+                        "agent_move": routine,
                         "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None),
                         "lane_id": registration.id,
                         "host_id": registration["host_id"].id or False,
@@ -744,16 +768,19 @@ class RequestStore:
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
-            if row.agent_move:
-                lock_lane(env, str(row.product), "testing")
+            waiting_for = None
+            if row.agent_move and row.stands == Stands.WAITING:
+                product: ProductRecord = row["product_id"]
+                lock_testing_admission(env, product)
+                waiting_for = routine_move_wait(env, product)
             lock_requests(row)
             now = datetime.now(UTC).replace(tzinfo=None)
             if row.stands not in ("working", "waiting") or (row.retry_at and row.retry_at > now):
                 return None
             again = row.stands == "working"
             if not again and row.agent_move:
-                if testing_held(env, row["product_id"].id):
-                    self.wait_on_testing_hold(row, now)
+                if waiting_for:
+                    self.wait_on_routine_move(row, now, *waiting_for)
                     return None
                 row.write({"error": False, "waiting_for": False, "waiting_since": False, "wait_error_digest": False})
             history: AttemptRecord = row["attempt_ids"]
@@ -765,14 +792,13 @@ class RequestStore:
             return Taken(attempt["id"], again)
 
     @staticmethod
-    def wait_on_testing_hold(row: MoveRequest, now: datetime) -> None:
-        reason = "Staff testing is held. Clear the hold to continue this move."
+    def wait_on_routine_move(row: MoveRequest, now: datetime, reason: str, actor: str) -> None:
         row.write(
             {
                 "error": reason,
                 "wait_error_digest": wait_fingerprint(reason),
                 "waiting_since": row.waiting_since or now,
-                "waiting_for": "Tester",
+                "waiting_for": actor,
                 "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
             }
         )

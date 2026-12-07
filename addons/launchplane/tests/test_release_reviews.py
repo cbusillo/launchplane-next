@@ -621,7 +621,7 @@ class TestReleaseReviews(HttpCase):
                 )
                 refused = self._run_move(headers)
                 self.assertEqual(refused.status_code, 409, refused.text)
-                self.assertIn("release requester", refused.json()["error"])
+                self.assertIn("release requester", refused.json()["error"].lower())
                 self.assertEqual(row.stands, Stands.WAITING)
                 self.assertFalse(row["replaced_by_id"])
                 self.assertTrue(cancellation_permission(self.env(user=agent.ids[0], su=False), row))
@@ -637,7 +637,7 @@ class TestReleaseReviews(HttpCase):
                 headers, release_changes=asked.release_changes, release_asked_by_id=self.client.id, release_relay_permit=permit
             )
             self.assertEqual(refused.status_code, 409, refused.text)
-            self.assertIn("release requester", refused.json()["error"])
+            self.assertIn("release requester", refused.json()["error"].lower())
             self.assertEqual(pending.stands, Stands.WAITING)
             self.assertFalse(pending["replaced_by_id"])
 
@@ -652,7 +652,7 @@ class TestReleaseReviews(HttpCase):
             set_testing_hold(self.env, self.product, True)
             refused = self._run_move(headers, "preview-7")
             self.assertEqual(refused.status_code, 409, refused.text)
-            self.assertIn("tester", refused.json()["error"])
+            self.assertIn("tester", refused.json()["error"].lower())
             self.assertEqual(self._run_move(admin, run=124).status_code, 202)
             set_testing_hold(self.env, self.product, False)
             self.assertEqual(self._run_move(headers, run=125).status_code, 202)
@@ -690,6 +690,32 @@ class TestReleaseReviews(HttpCase):
                 self.assertEqual(len(resumed.attempts), 1)
                 self.assertFalse(resumed.error)
                 self.assertNotEqual(resumed.next_actor, "Tester")
+
+    def test_routine_admission_and_pickup_wait_for_release_opening(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.decision = "reject"
+        with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
+            admitted = self._run_move(headers)
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            routine = records(self.env, MoveRequest).browse(admitted.json()["id"])
+            intent = self._testing_request(BASELINE)
+            intent.write({"stands": Stands.DONE, "retry_at": datetime.now(UTC).replace(tzinfo=None), "waiting_for": "Tester"})
+            refused = self._run_move(headers, run=124)
+            self.assertEqual(refused.status_code, 409, refused.text)
+            self.assertIn("requested release review", refused.json()["error"])
+            self.assertIsNone(self.store.take_up(routine.ids[0]))
+            self.assertFalse(routine["attempt_ids"])
+
+            intent.retry_at = False
+            routine.retry_at = False
+            review.decision = False
+            self.assertIsNone(self.store.take_up(routine.ids[0]))
+            self.assertEqual(routine.stands, Stands.WAITING)
+            self.assertFalse(routine["attempt_ids"])
+
+            routine.retry_at = False
+            review.decision = "reject"
+            self.assertIsNotNone(self.store.take_up(routine.ids[0]))
 
     def test_queued_admin_move_is_not_delayed_by_staff_hold(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
