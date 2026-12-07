@@ -193,16 +193,21 @@ class TestHome(TransactionCase):
             dashboard.home_dashboard()
 
         parameters = self.env["ir.config_parameter"]
-        parameters.set_int("launchplane.watch_viewer", viewer.id)
-        parameters.set_str("launchplane.production_issuer", "https://auth.example.test/application/o/launchplane-production/")
+        parameters.create({"key": "launchplane.watch_viewer", "value": str(viewer.id)})
+        issuer = parameters.create(
+            {
+                "key": "launchplane.production_issuer",
+                "value": "https://auth.example.test/application/o/launchplane-production/",
+            }
+        )
         with cast(TestCase, self).assertRaises(AccessError):
             dashboard.home_dashboard()
-        parameters.set_str("launchplane.production_issuer", "https://auth.example.test/application/o/launchplane-beds/")
+        issuer.write({"value": "https://auth.example.test/application/o/launchplane-beds/"})
         with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
             self.assertIn(product.id, [row["id"] for row in dashboard.home_dashboard()["rows"]])
         with cast(TestCase, self).assertRaises(AccessError):
             product.with_user(viewer).write({"label": "Changed"})
-        viewer.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_staff").id)]})
+        viewer.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_staff").ids[0])]})
         with cast(TestCase, self).assertRaises(AccessError):
             dashboard.home_dashboard()
 

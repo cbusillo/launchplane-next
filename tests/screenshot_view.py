@@ -5,19 +5,19 @@ import secrets
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
 import requests
-from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, Page, ViewportSize, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 ODOO = ROOT / "deploy" / "odoo"
 HOME = "launchplane-home"
 FIXTURE_LOGIN = "screenshot-fixture"
-VIEWPORTS = {
+VIEWPORTS: dict[str, ViewportSize] = {
     "desktop": {"width": 1440, "height": 1000},
     "phone": {"width": 390, "height": 844},
     "dark": {"width": 1440, "height": 1000},
@@ -91,7 +91,7 @@ def compose(command: list[str], *args: str, input_text: str | None = None, captu
 
 
 @contextmanager
-def fixture(directory: Path, password: str) -> Iterator[str]:
+def fixture(directory: Path, password: str) -> Generator[str]:
     config = compose_files(directory)
     command = [
         "docker",
