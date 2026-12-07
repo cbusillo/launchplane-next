@@ -17,7 +17,7 @@ ref = "b7f9106d674f26bdfc58b264a648cc29b478b326"
 [repos.shared_addons]
 name = "odoo-shared-addons"
 build_context = "shared"
-modules = ["authentik_sso", "authentik_sso_login", "house_standard", "environment_banner", "external_ids", "test_support"]
+modules = ["authentik_sso", "authentik_sso_login", "house_standard", "environment_banner", "external_ids", "launchplane_readonly", "test_support"]
 
 [runtime]
 context = "launchplane-next"

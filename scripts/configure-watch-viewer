@@ -1,0 +1,49 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# != 2 || ! $1 =~ ^[12]$ || $(hostname -s) != launchplane-watch || $EUID != 0 ]]; then
+    echo 'Run as root on the watch guest: configure-watch-viewer SLOT VERIFIED_EMAIL' >&2
+    exit 2
+fi
+
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME
+cd "/opt/launchplane-watch/$1/deploy/odoo"
+./upgrade-offline --guard docker compose run --rm --no-deps -T -e "WATCH_VIEWER_LOGIN=$2" odoo \
+    odoo shell -c /etc/odoo.conf --no-http --max-cron-threads=0 --log-level=error <<'PY'
+import os
+from odoo import Command
+from odoo.tools import email_normalize
+
+from odoo.addons.launchplane.people import is_watch_issuer
+
+parameters = env["ir.config_parameter"]
+if not is_watch_issuer(parameters.get_str("launchplane.production_issuer")):
+    raise SystemExit("The watch slot must use the beds Authentik application.")
+login = email_normalize(os.environ["WATCH_VIEWER_LOGIN"])
+if not login:
+    raise SystemExit("Supply the viewer's verified email address.")
+users = env["res.users"].with_context(active_test=False, no_reset_password=True, tracking_disable=True)
+viewer = users.search([("login", "=", login)])
+previous = parameters.get_int("launchplane.watch_viewer")
+group = env.ref("launchplane.group_watch_viewer")
+if viewer and (viewer.id != previous or viewer.all_group_ids != group.all_implied_ids or not viewer.active):
+    raise SystemExit("The requested login is already in use.")
+if previous and not viewer:
+    raise SystemExit("The watch slot already has a viewer.")
+if not viewer:
+    viewer = users.create({
+        "name": "Launchplane Watch Viewer",
+        "login": login,
+        "email": login,
+        "group_ids": [Command.set(group.ids)],
+        "action_id": env.ref("launchplane.action_home").id,
+    })
+parameters.set_int("launchplane.watch_viewer", viewer.id)
+if viewer.share or viewer.all_group_ids != group.all_implied_ids:
+    raise SystemExit("The viewer must have only the read-only watch role.")
+viewer._staff_observer_prepare_webclient()
+viewer.dark_mode_device_dependent = True
+env.cr.commit()
+print(f"Watch viewer user {viewer.id} is ready for Authentik sign-in.")
+PY

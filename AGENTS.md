@@ -52,3 +52,4 @@ Ruff, the type checker and inspection enforce most of the style. These are the r
 32. An error message says what failed and what was being attempted, in words a person can act on.
 33. A test names the break it catches. No test restates the code.
 34. Fix the cause of a warning before silencing it. A silenced warning is narrow and for a confirmed false alarm only.
+35. Attach desktop, phone, and dark-mode screenshots to each step's pull request when it changes a screen. Use the [fixture screenshot command](docs/ui.md#capture-a-screen).
