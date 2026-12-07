@@ -22,8 +22,9 @@ of product (Odoo and plain websites), each through one code path:
    the product's LXC, and verify both. The host owns the regular scheduled
    backups; Launchplane does not run or change them.
 6. **Restore:** refresh testing from the newest verified production backup,
-   scrubbed and checked, and roll production back to its last release
-   snapshot.
+   scrubbed and checked. Going back on production is the earlier build on the
+   data as it is now. Restoring a snapshot or backup onto production loses
+   what was written since, so it is only ever the Director's decision.
 7. **Merge:** land a ready change on the product's default branch.
 8. **Decide:** record a Client's accept or reject of one exact build.
 
