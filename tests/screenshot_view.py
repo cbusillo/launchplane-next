@@ -24,23 +24,23 @@ VIEWPORTS: dict[str, ViewportSize] = {
 }
 
 SEED = """
-import os
 from datetime import datetime
 
 from odoo import Command
+from launchplane.public_check import Outcome
 
 viewer = env["res.users"].create({
     "name": "Screenshot Fixture",
     "login": "screenshot-fixture",
-    "password": os.environ["SCREENSHOT_PASSWORD"],
+    "password": fixture_password,
     "group_ids": [Command.set([
         env.ref("base.group_system").id, env.ref("launchplane.group_director").id,
     ])],
 })
 for slug, label, outcome in (
-    ("example-shop", "Example Shop", "healthy"),
-    ("example-repairs", "Example Repairs", "down"),
-    ("example-catalog", "Example Catalog", "stuck"),
+    ("example-shop", "Example Shop", Outcome.HEALTHY),
+    ("example-repairs", "Example Repairs", Outcome.DOWN),
+    ("example-catalog", "Example Catalog", Outcome.STUCK),
 ):
     address = f"https://{slug}.example.invalid"
     contact = env["res.partner"].create({"name": f"{label} Client"})
@@ -135,8 +135,6 @@ def fixture(directory: Path, password: str) -> Generator[str]:
             "run",
             "--rm",
             "-T",
-            "-e",
-            f"SCREENSHOT_PASSWORD={password}",
             "odoo",
             "odoo",
             "shell",
@@ -144,7 +142,7 @@ def fixture(directory: Path, password: str) -> Generator[str]:
             "/etc/odoo.conf",
             "--no-http",
             "--log-level=error",
-            input_text=SEED,
+            input_text=f"fixture_password = {password!r}\n{SEED}",
         )
         compose(command, "up", "-d", "--wait", "odoo")
         return_address = compose(command, "port", "odoo", "8069", capture=True)
