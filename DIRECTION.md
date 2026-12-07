@@ -18,12 +18,12 @@ of product (Odoo and plain websites), each through one code path:
 2. **Preview:** serve a pull request's build on its own preview lane.
 3. **Deploy:** move a build onto the testing lane.
 4. **Promote:** move an accepted build to production, with rollback.
-5. **Back up:** before every release, take and verify Launchplane's own
-   snapshot of the product's data, and confirm the host's backup is current
-   from the status the host publishes. The host owns backups; Launchplane
-   holds no keys into a host's backup system.
-6. **Restore:** refresh testing from a release snapshot, scrubbed and checked,
-   and roll production back to its last release snapshot.
+5. **Back up:** before every release, take a snapshot and a PBS backup of
+   the product's LXC, and verify both. The host owns the regular scheduled
+   backups; Launchplane does not run or change them.
+6. **Restore:** refresh testing from the newest verified production backup,
+   scrubbed and checked, and roll production back to its last release
+   snapshot.
 7. **Merge:** land a ready change on the product's default branch.
 8. **Decide:** record a Client's accept or reject of one exact build.
 
@@ -64,7 +64,7 @@ a plain website such as SellYourOutboard. Whatever blocks that journey is the ne
 
 - FastAPI, Alembic and the prototype service on port 8700
 - Launchplane running backups inside a guest or shipping data to its own
-  receiver; host backups belong to the host (Q45, Q47, Q48 on
+  receiver; regular host backups belong to the host (Q45, Q47, Q48 on
   cbusillo/direction#194)
 - product repositories calling Launchplane or supplying its build settings
 - reviewer approval as a merge or completion gate
