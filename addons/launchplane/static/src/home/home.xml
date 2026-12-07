@@ -66,10 +66,12 @@
                         <polyline t-att-points="row.spark" fill="none" stroke="currentColor" stroke-width="1.6"/>
                     </svg>
                 </span>
-                <span class="lp_home_question_count">
+                <span class="lp_home_question_count"
+                      t-att-class="{lp_home_question_only: group === 'attention' and !row.lanes.some((lane) => lane.chip)}">
                     <span t-if="row.questionCount" class="lp_home_badge" role="img" t-att-data-tone="row.questionTone"
-                          t-att-aria-label="'Needs you: ' + row.questionCount" t-out="row.questionCount"/>
-                    <span t-elif="row.questionCount === null" class="lp_home_muted">Count unavailable</span>
+                          t-att-aria-label="'Needs you: ' + row.questionCount">
+                        <t t-if="group === 'attention'">Needs you · </t><t t-out="row.questionCount"/>
+                    </span>
                 </span>
             </button>
             <div t-att-id="'lp_home_detail_' + group + '_' + row.id" t-att-hidden="this.state.open !== row.id" class="lp_home_detail">
@@ -170,6 +172,7 @@
                         <span t-if="dashboard.summaryLive" t-out="dashboard.summaryLive"/>
                         <span t-if="dashboard.summarySince" t-out="dashboard.summarySince"/>
                     </section>
+                    <p t-if="this.state.questions?.total === null" role="status" class="lp_home_muted">Question counts unavailable</p>
                     <p t-if="!this.state.rows.length" class="lp_home_muted">No products registered</p>
                     <t t-else="">
                         <section t-if="!this.ui.isSmall" class="lp_home_products lp_home_desktop" aria-label="Products">

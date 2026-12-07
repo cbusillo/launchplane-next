@@ -393,7 +393,7 @@ body:has(.lp_home) {
         .lp_home_identity { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
         .lp_home_identity strong { font: 600 15px "Inter", system-ui, sans-serif; }
         .lp_home_client, .lp_home_mobile_label, .lp_home_mobile_age { display: inline; }
-        .lp_home_question_count:has(.lp_home_muted) { display: block; text-align: start; font-size: 12px; }
+        .lp_home_question_count.lp_home_question_only { display: block; text-align: start; }
         .lp_home_mobile_label { flex: 0 0 72px; color: var(--lp-muted); font-size: 12px; }
         .lp_home_mobile_age { margin-inline-start: auto; color: var(--lp-muted); font-size: 12px; white-space: nowrap; }
         .lp_home_reading_stack { gap: 2px; }

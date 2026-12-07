@@ -27,12 +27,12 @@ fi
 
 cd "$root/$slot/deploy/odoo"
 docker compose exec -T odoo sh -ec '
-    test "$LAUNCHPLANE_PUBLIC_ORIGIN" = "https://launchplane-testing.shinycomputers.com"
+    test "$LAUNCHPLANE_PUBLIC_ORIGIN" = "$3"
     test "$(cat /opt/project/revision)" = "$2"
     test -r /opt/project/addons/launchplane/fixtures/home.json
     day=$(mktemp /volumes/data/.launchplane-home-day.XXXXXX)
     trap '\''rm -f "$day"'\'' EXIT
     printf "%s\n" "$1" > "$day"
     mv -f "$day" /volumes/data/.launchplane-home-day
-' watch-home "$1" "$revision"
+' watch-home "$1" "$revision" "https://$site"
 printf 'PR #%s · %s · %s day. Reload Launchplane Home.\n' "$pr" "$revision" "$1"

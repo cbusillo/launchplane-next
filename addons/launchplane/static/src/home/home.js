@@ -4,19 +4,22 @@ import { useService } from "@web/core/utils/hooks";
 
 const MINUTE = 60_000;
 const DASHBOARD_INTERVAL = 30_000;
-const ranks = {
-    Down: 0, "Release failed": 1, Stuck: 1, "Backup overdue": 1, "Backup unread": 1,
-    Deploying: 2, "Awaiting approval": 3, "Staff testing": 4,
-};
-const tones = {
-    Down: "danger", "Release failed": "warning", Stuck: "warning",
-    "Backup overdue": "warning", "Backup unread": "warning", Deploying: "info",
-    "Awaiting approval": "waiting", "Staff testing": "waiting", "Not live": "idle",
-    Paused: "idle", Healthy: "healthy",
+const statuses = {
+    Down: { rank: 0, tone: "danger" },
+    "Release failed": { rank: 1, tone: "warning" },
+    Stuck: { rank: 1, tone: "warning" },
+    "Backup overdue": { rank: 1, tone: "warning" },
+    "Backup unread": { rank: 1, tone: "warning" },
+    Deploying: { rank: 2, tone: "info" },
+    "Awaiting approval": { rank: 3, tone: "waiting" },
+    "Staff testing": { rank: 4, tone: "waiting" },
+    "Not live": { rank: 5, tone: "idle" },
+    Paused: { rank: 5, tone: "idle" },
+    Healthy: { rank: 6, tone: "healthy" },
 };
 
 function rank(cell) {
-    return ranks[cell.label] ?? 9;
+    return statuses[cell.label]?.rank ?? 7;
 }
 
 function worst(cells) {
@@ -54,13 +57,15 @@ class Home extends Component {
     }
 
     update() {
-        this.tick();
-        if (document.hidden || this.refreshing) {
+        if (document.hidden) {
             return;
         }
-        if (this.state.now - this.lastAttempt >= DASHBOARD_INTERVAL) {
+        if (!this.refreshing && performance.now() - this.lastAttempt >= DASHBOARD_INTERVAL) {
             void this.refresh();
-        } else {
+            return;
+        }
+        this.tick();
+        if (!this.refreshing) {
             void this.pollWake();
         }
     }
@@ -112,7 +117,7 @@ class Home extends Component {
             this.state.failed = false;
             this.tick();
         } catch {
-            this.state.failed = this.state.loading || this.state.failed;
+            this.state.failed = true;
         } finally {
             this.state.loading = false;
             this.refreshing = false;
@@ -132,8 +137,8 @@ class Home extends Component {
             column,
             label,
             reason: stale ? `Check ${humanAge(this.age(value.observed))}` : value.reason,
-            tone: tones[label],
-            chip: rank({ label }) < 9,
+            tone: statuses[label]?.tone,
+            chip: rank({ label }) <= 4,
             what: value.what ?? (column === "Preview" ? value.name : serving),
             age: value.age ?? (value.checked ? humanAge(this.age(value.checked)) : ""),
         };
@@ -171,7 +176,7 @@ class Home extends Component {
     get dashboard() {
         const rows = this.rows;
         const pinned = rows.filter((row) => rank(row.production) <= 1);
-        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount !== 0);
+        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0);
         attention.sort((a, b) => rank(a.state) - rank(b.state));
         const production = rows.map((row) => row.production);
         const checked = production.filter((cell) => cell.label && cell.label !== "Not live");
@@ -181,9 +186,9 @@ class Home extends Component {
         const watching = this.state.watch;
         const healthy = checked.filter((cell) => !["Down", "Stuck"].includes(cell.label)).length;
         const notLive = production.length - checked.length;
-        const productionValue = down ? `${down} Down` :
-            checked.length && checked.every((cell) => cell.label === "Healthy") ? "All healthy" :
-            state?.label || "No production check yet";
+        const allHealthy = checked.length && production.every((cell) => ["Healthy", "Not live"].includes(cell.label));
+        const productionValue = down ? `${down} Down` : allHealthy ? "All healthy" :
+            state?.label === "Healthy" ? `${checked.length} Healthy` : state?.label || "No production check yet";
         const liveValue = watching ? `${healthy} of ${checked.length}` : unavailable;
         const releases = watching?.releases || unavailable;
         const awaiting = rows.filter((row) => row.testing.label === "Awaiting approval").length;
