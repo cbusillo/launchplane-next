@@ -424,13 +424,15 @@ def product_row(
 
 
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
-    if not (is_director_session(env) or is_watch_viewer(env)):
+    viewer = is_watch_viewer(env)
+    if not (is_director_session(env) or viewer):
         return None
     try:
         with env.cr.savepoint(flush=False):
-            action = env.ref("launchplane.action_needs_you").read(
-                ["context", "domain", "name", "path", "res_model", "target", "type", "views"]
-            )[0]
+            action_model = env.ref("launchplane.action_needs_you")
+            if viewer:
+                action_model = action_model.sudo()
+            action = action_model.read(["context", "domain", "name", "path", "res_model", "target", "type", "views"])[0]
             scope = fields.Domain("product_id", "in", products) | fields.Domain("product_id", "=", False)
             domain = fields.Domain(literal_eval(action["domain"])) & scope
             # noinspection PyProtectedMember
