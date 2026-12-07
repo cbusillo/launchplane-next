@@ -708,11 +708,10 @@ class RequestStore:
             source = publisher
             try:
                 preview = PREVIEW.fullmatch(asked.lane) if agent and release_scope is None else None
-                build = (
-                    git_host.published_build(publisher, number, preview=int(preview[1]))
-                    if preview is not None
-                    else git_host.published_build(publisher, number)
-                )
+                if preview is None:
+                    build = git_host.published_build(publisher, number)
+                else:
+                    build = git_host.published_build(publisher, number, preview=int(preview.group(1)))
             except GitHostError:
                 with self.transaction() as env:
                     product = self.registration(env, asked.product, verified_product_id, release_client)
