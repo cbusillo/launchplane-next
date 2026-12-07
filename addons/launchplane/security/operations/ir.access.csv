@@ -36,3 +36,4 @@ access_watch_lanes,Watch reads lanes,launchplane.lane,launchplane.group_watch_vi
 access_watch_registration,Watch reads registered lanes,launchplane.lane.registration,launchplane.group_watch_viewer,r,
 access_watch_requests,Watch reads requests,launchplane.request,launchplane.group_watch_viewer,r,
 access_watch_backups,Watch reads backup evidence,launchplane.backup,launchplane.group_watch_viewer,r,
+access_watch_hosts,Watch reads hosts,launchplane.host,launchplane.group_watch_viewer,r,

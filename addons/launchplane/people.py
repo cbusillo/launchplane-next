@@ -1,4 +1,5 @@
 from typing import Literal, Protocol, cast
+from urllib.parse import urlsplit
 
 from odoo import api, models
 
@@ -8,6 +9,7 @@ from .requests import records
 
 class Configuration(Protocol):
     def get_int(self, key: str) -> int: ...
+    def get_str(self, key: str) -> str: ...
 
 
 def production_id(env: api.Environment, name: Literal["admin", "provider"]) -> int:
@@ -35,7 +37,17 @@ def is_watch_viewer(env: api.Environment) -> bool:
     if not has_group(env, "launchplane.group_watch_viewer"):
         return False
     parameters = cast(Configuration, cast(object, env["ir.config_parameter"].sudo()))
-    return env.uid == parameters.get_int("launchplane.watch_viewer")
+    group = env.ref("launchplane.group_watch_viewer")
+    return (
+        env.uid == parameters.get_int("launchplane.watch_viewer")
+        and is_watch_issuer(parameters.get_str("launchplane.production_issuer"))
+        and env.user["all_group_ids"] == group["all_implied_ids"]
+    )
+
+
+def is_watch_issuer(issuer: str) -> bool:
+    address = urlsplit(issuer)
+    return address.scheme == "https" and address.path == "/application/o/launchplane-beds/"
 
 
 def can_operate(env: api.Environment) -> bool:

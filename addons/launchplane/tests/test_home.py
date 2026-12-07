@@ -192,13 +192,19 @@ class TestHome(TransactionCase):
         with cast(TestCase, self).assertRaises(AccessError):
             dashboard.home_dashboard()
 
-        self.env["ir.config_parameter"].set_int("launchplane.watch_viewer", viewer.id)
+        parameters = self.env["ir.config_parameter"]
+        parameters.set_int("launchplane.watch_viewer", viewer.id)
+        parameters.set_str("launchplane.production_issuer", "https://auth.example.test/application/o/launchplane-production/")
+        with cast(TestCase, self).assertRaises(AccessError):
+            dashboard.home_dashboard()
+        parameters.set_str("launchplane.production_issuer", "https://auth.example.test/application/o/launchplane-beds/")
         with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
             self.assertIn(product.id, [row["id"] for row in dashboard.home_dashboard()["rows"]])
-        self.assertEqual(dashboard.home_wake(), "")
-        self.assertFalse(viewer.has_group("base.group_system"))
         with cast(TestCase, self).assertRaises(AccessError):
             product.with_user(viewer).write({"label": "Changed"})
+        viewer.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_staff").id)]})
+        with cast(TestCase, self).assertRaises(AccessError):
+            dashboard.home_dashboard()
 
     def test_a_move_body_cannot_supply_the_backup_binding(self) -> None:
         answer = Moves().move("control", "testing", build="fixture", backup_binding="another-host")
