@@ -154,11 +154,13 @@ def context_for(browser: Browser, origin: str, variant: str) -> BrowserContext:
     return context
 
 
-def capture_view(page: Page, origin: str, view: str, ready: str, image: Path) -> None:
-    response = page.goto(f"{origin}/odoo/{view}")
+def capture_view(page: Page, origin: str, view: str, ready: str, image: Path, *, dark: bool) -> None:
+    response = page.goto(f"{origin}/odoo/{view}", wait_until="domcontentloaded")
     if not response or not response.ok or page.url.split("?", 1)[0] != f"{origin}/odoo/{view}":
         raise RuntimeError(f"Odoo did not open {view}.")
     page.locator(ready).first.wait_for()
+    if dark:
+        page.locator("link[href*='assets_web_dark']").first.wait_for(state="attached")
     page.evaluate("document.fonts.ready")
     page.screenshot(path=image, animations="disabled")
 
@@ -199,7 +201,7 @@ def capture_fixture(origin: str, view: str, ready: str, output: Path, password: 
                     )
                     if not reply.ok or not reply.json().get("result", {}).get("uid"):
                         raise RuntimeError("The screenshot fixture could not sign in to Odoo.")
-                    capture_view(context.new_page(), origin, view, ready, output / f"{view}-{variant}.png")
+                    capture_view(context.new_page(), origin, view, ready, output / f"{view}-{variant}.png", dark=variant == "dark")
                 finally:
                     context.close()
         finally:
