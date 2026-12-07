@@ -238,6 +238,13 @@ class PreviewChange:
     same_repository: bool
 
 
+@dataclass(frozen=True)
+class PreviewChanges:
+    opened: list[PreviewChange]
+    closed: set[int]
+    unconfirmed: set[int]
+
+
 class EventSource:
     def __init__(self, client: GitHub[Any], source: Publisher, repository_id: int) -> None:
         self.client = client
@@ -249,7 +256,7 @@ class EventSource:
             raise GitHostError("The repository identity changed. Nothing was admitted.")
         self.branch = repository.default_branch
 
-    def previews(self, registered: set[int]) -> tuple[list[PreviewChange], set[int]]:
+    def previews(self, registered: set[int]) -> PreviewChanges:
         opened: list[PreviewChange] = []
         for change in self.client.rest.paginate(
             self.client.rest.pulls.list, lambda response: response.parsed_data, self.owner, self.name, state="open", per_page=100
@@ -260,12 +267,18 @@ class EventSource:
                 PreviewChange(change.number, change.head.sha, bool(change.head.repo and change.head.repo.id == self.repository_id))
             )
         closed: set[int] = set()
+        unconfirmed = set()
         for number in registered - {change.number for change in opened}:
-            change = self.client.rest.pulls.get(self.owner, self.name, number).parsed_data
-            if change.base.repo.id != self.repository_id or change.number != number or change.state != "closed":
-                raise GitHostError("The preview change's closure could not be confirmed.")
-            closed.add(number)
-        return opened, closed
+            try:
+                change = self.client.rest.pulls.get(self.owner, self.name, number).parsed_data
+            except GitHubException, ValidationError:
+                unconfirmed.add(number)
+                continue
+            if change.base.repo.id == self.repository_id and change.number == number and change.state == "closed":
+                closed.add(number)
+            else:
+                unconfirmed.add(number)
+        return PreviewChanges(opened, closed, unconfirmed)
 
     def publication(self, head: str, change: int | None) -> Publication | None:
         runs = self.client.rest.paginate(

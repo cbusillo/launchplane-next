@@ -144,7 +144,7 @@ def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
         row = records(env, SourceWake).search([("repository", "=", wake.repository), ("version", "=", wake.version)], limit=1)
         if row:
             if reason:
-                row.reason = reason
+                row.write({"reason": reason})
             else:
                 row.unlink()
 
@@ -205,8 +205,8 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
         registered = {int(number[1]) for lane in reserved_previews(env, product_id) if (number := PREVIEW.fullmatch(lane))}
     with git_host.reader(source.repository, events=True) as client:
         git = EventSource(client, source, wake.repository_id)
-        opened, closed = git.previews(registered)
-        waiting: list[str] = []
+        previews = git.previews(registered)
+        waiting = [f"Waiting to confirm whether preview-{number} closed." for number in sorted(previews.unconfirmed)]
 
         def deliver(lane: str, build: Publication | None) -> None:
             if stopped.is_set():
@@ -218,9 +218,9 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
             except Refused as error:
                 waiting.append(str(error))
 
-        for number in sorted(closed):
+        for number in sorted(previews.closed):
             deliver(f"preview-{number}", None)
-        own_changes = (row for row in opened if row.same_repository)
+        own_changes = (row for row in previews.opened if row.same_repository)
         for change in sorted(own_changes, key=lambda row: (row.number not in registered, row.number)):
             if build := open_preview_publication(registry, product, product_id, git, change, waiting):
                 deliver(f"preview-{change.number}", build)

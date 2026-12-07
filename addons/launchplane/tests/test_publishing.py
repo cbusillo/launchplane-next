@@ -276,7 +276,7 @@ class TestPublishing(TransactionCase):
         from threading import Event
         from unittest.mock import MagicMock
 
-        from launchplane.git_host import PreviewChange, Publication
+        from launchplane.git_host import PreviewChange, PreviewChanges, Publication
 
         from .. import event_intake
         from ..requests import MoveRequest
@@ -286,7 +286,7 @@ class TestPublishing(TransactionCase):
         retired = self.event_move(first.lane, work=Work.RETIRE)
         git = MagicMock()
         git.source = Publisher(**self.source)
-        git.previews.return_value = ([PreviewChange(7, "head", True)], set())
+        git.previews.return_value = PreviewChanges([PreviewChange(7, "head", True)], set(), set())
         git.publication.return_value = None
         git.testing.return_value = None
         wake = event_intake.Wake(self.source["repository"], 1, "wake")
@@ -330,7 +330,7 @@ class TestPublishing(TransactionCase):
         from threading import Event
         from unittest.mock import MagicMock
 
-        from launchplane.git_host import PreviewChange, Publication
+        from launchplane.git_host import PreviewChange, PreviewChanges, Publication
 
         from .. import event_intake
 
@@ -339,9 +339,10 @@ class TestPublishing(TransactionCase):
         git = MagicMock()
         git.source = Publisher(**self.source)
         publication = Publication(9, 1, self.image)
-        git.previews.return_value = (
+        git.previews.return_value = PreviewChanges(
             [PreviewChange(6, "expired", True), PreviewChange(7, "head", True), PreviewChange(8, "fork", False)],
             {5},
+            set(),
         )
         git.publication.side_effect = [GitHostError("Expired artifact"), publication]
         git.testing.return_value = publication

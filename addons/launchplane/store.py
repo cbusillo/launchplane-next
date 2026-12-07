@@ -795,7 +795,6 @@ class RequestStore:
             )[:1]
             if not matching:
                 waiting = replace_waiting(active, asked.work, agent=agent)
-                waiting = replace_waiting(active, asked.work, agent=agent)
                 matching = self.new_request(env, asked, product, description, by, build, event=event is not None, agent_move=routine)
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
             if event is None:
