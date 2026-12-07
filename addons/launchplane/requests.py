@@ -393,6 +393,10 @@ class EventRecord(models.Model):
             event.display_name = event.did or SECRET_REMOVED
 
 
+def is_routine_lane(lane: str) -> bool:
+    return lane == "testing" or PREVIEW.fullmatch(lane) is not None
+
+
 def release_bound(row: MoveRequest) -> bool:
     return bool(
         row.sudo()["saved_release_changes"]

@@ -26,7 +26,7 @@ from launchplane.proxy import public_lane_url
 from launchplane.public_check import Outcome, Result
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
-from .. import decisions, home, inventory
+from .. import decisions, event_intake, home, inventory
 from .. import models as lane_models
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
@@ -157,6 +157,18 @@ class TestHome(TransactionCase):
         self.assertFalse(row["previews"])
         self.assertIsNone(row["last"])
 
+    def test_home_wake_reads_the_oldest_pending_timestamp_and_clears_when_processed(self) -> None:
+        wakes = records(self.env, event_intake.SourceWake)
+        first = wakes.create({"repository": "fixture/one", "repository_number": "1", "version": "one"})
+        second = wakes.create({"repository": "fixture/two", "repository_number": "2", "version": "two"})
+        first.write({"create_date": second["create_date"] - timedelta(minutes=2)})
+        product = records(self.env, home.HomeProduct).with_user(self.env.ref("base.user_admin"))
+        self.assertEqual(product.home_wake(), first["create_date"].replace(tzinfo=UTC).isoformat())
+        first.unlink()
+        self.assertEqual(product.home_wake(), second["create_date"].replace(tzinfo=UTC).isoformat())
+        second.unlink()
+        self.assertEqual(product.home_wake(), "")
+
     def test_client_cannot_read_the_dashboard_rpc(self) -> None:
         client = self.env["res.users"].create(
             {
@@ -167,6 +179,8 @@ class TestHome(TransactionCase):
         )
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.HomeProduct).with_user(client).home_dashboard()
+        with cast(TestCase, self).assertRaises(AccessError):
+            records(self.env, home.HomeProduct).with_user(client).home_wake()
 
     def test_a_move_body_cannot_supply_the_backup_binding(self) -> None:
         answer = Moves().move("control", "testing", build="fixture", backup_binding="another-host")

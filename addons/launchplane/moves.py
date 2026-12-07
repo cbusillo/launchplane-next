@@ -33,7 +33,7 @@ from .hosts import Host, default_host, host_connection, lane_host
 from .people import can_hold_testing, can_operate
 from .release_relay import approve_relay, release_asker
 from .reports import Product as ProductRecord
-from .requests import PREVIEW, MoveRequest, records, release_bound, with_history
+from .requests import MoveRequest, is_routine_lane, records, release_bound, with_history
 from .reviews import ReleaseReview
 from .self_move import BedLanes
 from .store import RequestStore, lock_requests, set_testing_hold
@@ -171,7 +171,7 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str, permit: 
             return previous
         asked, release_scope = release_asker(env, asked, permit)
         agent = not env.is_admin()
-        if agent and asked.run is not None and release_scope is None and not routine_lane(asked.lane):
+        if agent and asked.run is not None and release_scope is None and not is_routine_lane(asked.lane):
             return error_response("An agent can admit a publishing run only to testing or a numbered preview.", HTTPStatus.FORBIDDEN)
         target = lane_host(env, asked.product, asked.lane)
         if target is None:
@@ -264,17 +264,13 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
     return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
 
 
-def routine_lane(lane: str) -> bool:
-    return lane == "testing" or PREVIEW.fullmatch(lane) is not None
-
-
 def cancellation_permission(env: api.Environment, row: MoveRequest) -> str:
     if row.lane == "production" and (not env.is_admin() or not row["release_review_id"] or not row["accepted_backup_id"]):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():
         if row.work != Work.MOVE.value or is_control(str(row.product), str(row.lane)) or release_bound(row):
             return "Only the administrator can cancel this operation."
-        if row.run and (not routine_lane(str(row.lane)) or row["asked_by_id"].id != env.uid):
+        if row.run and (not is_routine_lane(str(row.lane)) or row["asked_by_id"].id != env.uid):
             return "Only the administrator or the agent that requested this move can cancel it."
     return ""
 

@@ -152,11 +152,11 @@ def refuse_login_read(read: Callable[[HostLogins, str], list[str]]) -> Callable[
 
 def use_recorded_publisher(reader: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(reader)
-    def open_reader(repository: str) -> Any:  # noqa: ANN401
+    def open_reader(repository: str, **kwargs: Any) -> Any:  # noqa: ANN401
         try:
             url = (HOLDS / "publisher" / "url").read_text()
         except FileNotFoundError:
-            return reader(repository)
+            return reader(repository, **kwargs)
         return GitHub(base_url=url, timeout=20, http_cache=False, auto_retry=False)
 
     return open_reader
