@@ -44,6 +44,7 @@ from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
+WATCH_DAY = Path("/volumes/data/.launchplane-home-day")
 ALERT_WEBHOOK_FILE = Path("/run/secrets/launchplane-alerts/discord-webhook")
 _logger = logging.getLogger(__name__)
 
@@ -447,6 +448,24 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
     }
 
 
+def watch_home() -> dict[str, Any] | None:
+    if environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") != "https://launchplane-testing.shinycomputers.com":
+        return None
+    try:
+        day = WATCH_DAY.read_text().strip()
+    except FileNotFoundError:
+        return None
+    if day not in {"good", "bad"}:
+        return None
+    fixture = json.loads(Path(__file__).with_name("fixtures").joinpath("home.json").read_text())
+    overrides: dict[str, dict[str, Any]] = fixture["overrides"] if day == "bad" else {}
+    return {
+        "at": datetime.now(UTC).isoformat(),
+        "watch": fixture[day],
+        "rows": [fixture["defaults"] | row | overrides.get(row["id"], {}) for row in fixture["rows"]],
+    }
+
+
 class HomeProduct(models.Model):
     _inherit = "launchplane.product"
 
@@ -465,6 +484,8 @@ class HomeProduct(models.Model):
     @api.readonly
     def home_dashboard(self) -> dict[str, Any]:
         self._check_home_access()
+        if fixture := watch_home():
+            return fixture
         products = records(self.env, Product).search([])
         signed_in = not request or current_request.session.uid == self.env.uid
         public = latest_public_checks(self.env, products.ids) if signed_in else {}

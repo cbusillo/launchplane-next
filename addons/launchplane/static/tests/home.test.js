@@ -37,14 +37,14 @@ test("an open Home tab shows Backup unread when the host reading expires", async
     });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
-    await click(".lp_home_identity button");
+    await click(".lp_home_desktop .lp_home_toggle");
     await advanceFrame();
-    expect(".lp_home_detail dd:nth-of-type(2)").toHaveText("3 min ago");
+    expect(".lp_home_desktop .lp_home_detail dd:nth-of-type(2)").toHaveText("3 min ago");
 
     clock = 2000;
     await advanceTime(1000);
     await advanceFrame();
-    expect(".lp_home_detail dd:nth-of-type(2)").toHaveText("Backup unread");
+    expect(".lp_home_desktop .lp_home_detail dd:nth-of-type(2)").toHaveText("Backup unread");
     expect(reads).toBe(1);
 });
 

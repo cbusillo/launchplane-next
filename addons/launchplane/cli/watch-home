@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# != 1 || ! ${1:-} =~ ^(good|bad)$ ]]; then
+    echo "Usage: watch-home good|bad" >&2
+    exit 2
+fi
+if [[ $(hostname -s) != launchplane-watch || $EUID != 0 ]]; then
+    echo "Run this command as root on the dedicated Launchplane watch guest." >&2
+    exit 2
+fi
+
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME
+root=/opt/launchplane-watch
+exec 9>"$root/watch.lock"
+flock -n 9 || { echo "A watch switch is running. Try again when it finishes." >&2; exit 1; }
+
+site=launchplane-testing.shinycomputers.com
+header=$(curl -fsS --max-time 5 -H "Host: $site" -H "Accept: text/html" -D - -o /dev/null http://127.0.0.1:8780/ |
+    tr -d '\r' | sed -n 's/^[Xx]-Launchplane-Watch: //p')
+read -r slot pr revision <<< "$header"
+if [[ ! $slot =~ ^[12]$ || ! $pr =~ ^[1-9][0-9]*$ || ! $revision =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Pin the pull request before loading Home's watch data." >&2
+    exit 1
+fi
+
+cd "$root/$slot/deploy/odoo"
+docker compose exec -T odoo sh -ec '
+    test "$LAUNCHPLANE_PUBLIC_ORIGIN" = "https://launchplane-testing.shinycomputers.com"
+    test "$(cat /opt/project/revision)" = "$2"
+    test -r /opt/project/addons/launchplane/fixtures/home.json
+    day=$(mktemp /volumes/data/.launchplane-home-day.XXXXXX)
+    trap '\''rm -f "$day"'\'' EXIT
+    printf "%s\n" "$1" > "$day"
+    mv -f "$day" /volumes/data/.launchplane-home-day
+' watch-home "$1" "$revision"
+printf 'PR #%s · %s · %s day. Reload Launchplane Home.\n' "$pr" "$revision" "$1"

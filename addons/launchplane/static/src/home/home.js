@@ -3,32 +3,23 @@ import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 
 const MINUTE = 60_000;
-const tones = {
-    Down: "danger",
-    Stuck: "warning",
-    "Release failed": "warning",
-    "Backup overdue": "warning",
-    "Backup unread": "warning",
-    Deploying: "info",
-    "Awaiting approval": "muted",
-    "Staff testing": "muted",
-    "Not live": "muted",
-    Paused: "muted",
-    Healthy: "healthy",
-    "": "",
+const ranks = {
+    Down: 0, "Release failed": 1, Stuck: 1, "Backup overdue": 1, "Backup unread": 1,
+    Deploying: 2, "Awaiting approval": 3, "Staff testing": 4,
 };
-const order = Object.keys(tones);
+const tones = {
+    Down: "danger", "Release failed": "warning", Stuck: "warning",
+    "Backup overdue": "warning", "Backup unread": "warning", Deploying: "info",
+    "Awaiting approval": "waiting", "Staff testing": "waiting", "Not live": "idle",
+    Paused: "idle", Healthy: "healthy",
+};
 
 function rank(cell) {
-    return order.indexOf(cell.label);
+    return ranks[cell.label] ?? 9;
 }
 
 function worst(cells) {
     return cells.reduce((first, next) => rank(next) < rank(first) ? next : first);
-}
-
-function needsAttention(cell) {
-    return rank(cell) < order.indexOf("Staff testing");
 }
 
 function humanAge(ms) {
@@ -53,7 +44,7 @@ class Home extends Component {
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            open: {}, questions: null, oldestWake: "",
+            open: null, questions: null, oldestWake: "", watch: null,
         });
         useListener(document, "visibilitychange", () => this.tick());
         const timer = window.setInterval(() => {
@@ -69,20 +60,14 @@ class Home extends Component {
     }
 
     async pollWake() {
-        if (this.pollingWake || this.state.loading || this.state.failed) {
+        if (this.pollingWake || this.state.loading || this.state.failed || this.state.watch) {
             return;
         }
         this.pollingWake = true;
-        const received = this.state.received;
         try {
-            const wake = await this.orm.call("launchplane.product", "home_wake");
-            if (!this.state.loading && received === this.state.received) {
-                this.state.oldestWake = wake;
-            }
+            this.state.oldestWake = await this.orm.call("launchplane.product", "home_wake");
         } catch {
-            if (!this.state.loading && received === this.state.received) {
-                this.state.oldestWake = null;
-            }
+            this.state.oldestWake = null;
         } finally {
             this.pollingWake = false;
         }
@@ -95,19 +80,16 @@ class Home extends Component {
     }
 
     async refresh() {
-        this.state.loading = true;
-        this.state.failed = false;
         try {
             const data = await this.orm.call("launchplane.product", "home_dashboard");
             this.state.rows = data.rows;
             this.state.questions = data.questions;
             this.state.oldestWake = data.oldestWake || "";
+            this.state.watch = data.watch || null;
             this.state.at = Date.parse(data.at);
             this.state.received = performance.now();
             this.tick();
         } catch {
-            this.state.rows = [];
-            this.state.questions = null;
             this.state.failed = true;
         } finally {
             this.state.loading = false;
@@ -118,37 +100,42 @@ class Home extends Component {
         return this.state.at - Date.parse(value) + (this.state.now - this.state.received);
     }
 
-    cell(value) {
-        const age = value.observed ? this.age(value.observed) : 0;
-        const label = value.observed && age >= MINUTE ? "Stuck" : value.label;
+    cell(value, column) {
+        const stale = value.observed && this.age(value.observed) >= MINUTE;
+        const label = stale ? "Stuck" : value.label;
         return {
             ...value,
+            column,
             label,
-            reason: label === "Stuck" && age >= MINUTE ? `Check ${humanAge(age)}` : value.reason,
+            reason: stale ? `Check ${humanAge(this.age(value.observed))}` : value.reason,
             tone: tones[label],
-            age: value.checked ? humanAge(this.age(value.checked)) : "",
+            chip: rank({ label }) < 9,
+            what: value.what ?? (column === "Preview" ? value.name : value.serving),
+            age: value.age ?? (value.checked ? humanAge(this.age(value.checked)) : ""),
         };
     }
 
     get rows() {
         const questions = this.state.questions;
         return this.state.rows.map((row) => {
-            const previews = row.previews.map((lane) => this.cell(lane));
-            const testing = this.cell(row.testing);
-            const production = this.cell(row.production);
-            const preview = previews.length ? worst(previews) : this.cell(row.preview);
-            const state = worst([preview, testing, production]);
+            const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
+            const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
+            const testing = this.cell(row.testing, "Testing");
+            const production = this.cell(row.production, "Production");
+            const lanes = [preview, testing, production];
+            const state = worst(lanes);
             const openQuestions = questions?.by_product[row.id];
-            const questionCount = questions?.total === null ? null : (openQuestions?.count ?? 0);
+            const questionCount = row.questionCount ?? (questions?.total === null ? null : (openQuestions?.count ?? 0));
             const backupExpired = row.backup_valid_until && this.age(row.backup_valid_until) >= 0;
             return {
                 ...row,
                 previews,
-                preview,
                 testing,
                 production,
+                lanes,
                 state,
                 questionCount,
+                questionTone: state.tone === "danger" ? "danger" : state.tone === "warning" ? "warning" : "waiting",
                 firstQuestion: openQuestions?.first,
                 backup_reason: backupExpired ? "Host status expired." : row.backup_reason,
                 backup_status: backupExpired ? "Backup unread" : row.backup_status,
@@ -157,45 +144,54 @@ class Home extends Component {
         });
     }
 
-    get tiles() {
-        const production = this.rows.map((row) => row.production);
-        const state = production.length ? worst(production) : { label: "" };
-        const count = production.filter((cell) => cell.label === state.label).length;
-        return [
-            { title: "Production state", value: state.label ? `${count} ${state.label}` : "No production check yet", tone: state.tone },
-            { title: "Live and healthy", value: "Live status unavailable" },
-            { title: "Releases since last look", value: "No last-view record" },
-            { title: "Releases awaiting approval", value: "Approval count unavailable" },
-        ];
-    }
-
-    get groups() {
+    get dashboard() {
         const rows = this.rows;
-        if (!this.ui.isSmall && !this.state.questions) {
-            return [{ name: "", rows }];
-        }
-        const attention = rows.filter((row) => needsAttention(row.state));
+        const pinned = rows.filter((row) => rank(row.production) <= 1);
+        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0);
         attention.sort((a, b) => rank(a.state) - rank(b.state));
-        const waiting = rows.filter((row) => !needsAttention(row.state) && row.questionCount !== 0);
-        const calm = rows.filter((row) => !needsAttention(row.state) && row.questionCount === 0);
-        const needsLook = [...attention, ...waiting];
-        return this.ui.isSmall
-            ? [{ name: "", rows: needsLook }, { name: "Calm", rows: calm }]
-            : [{ name: "", rows: [...needsLook, ...calm] }];
+        const production = rows.map((row) => row.production);
+        const checked = production.filter((cell) => cell.label && cell.label !== "Not live");
+        const down = checked.filter((cell) => cell.label === "Down").length;
+        const state = checked.length ? worst(checked) : null;
+        const unavailable = "Unavailable";
+        const watching = this.state.watch;
+        const healthy = checked.filter((cell) => !["Down", "Stuck"].includes(cell.label)).length;
+        const notLive = production.length - checked.length;
+        const productionValue = down ? `${down} Down` :
+            checked.length && checked.every((cell) => cell.label === "Healthy") ? "All healthy" :
+            state?.label || "No production check yet";
+        const liveValue = watching ? `${healthy} of ${checked.length}` : unavailable;
+        const releases = watching?.releases || unavailable;
+        const awaiting = rows.filter((row) => row.testing.label === "Awaiting approval").length;
+        return {
+            desktop: [...pinned, ...rows.filter((row) => !pinned.includes(row))],
+            attention,
+            calm: rows.filter((row) => !attention.includes(row)),
+            tiles: [
+                { title: "Production", value: productionValue, tone: state?.tone },
+                { title: "Live and healthy", value: liveValue },
+                { title: watching ? "Since 8:15 AM" : "Releases since last look", value: releases },
+                { title: "Awaiting approval", value: watching ? awaiting : unavailable },
+            ],
+            summaryLive: watching ? `${liveValue} live healthy · ${notLive} not live` : "",
+            summarySince: watching ? `Since 8:15 AM · ${releases}` : "",
+        };
     }
 
-    showQuestions(product = null, question = null) {
-        const action = { ...this.state.questions.action };
-        if (product !== null) {
-            delete action.id;
-            delete action.path;
-            action.domain = [...action.domain, ["product_id", "=", product]];
-        }
-        if (question !== null) {
-            action.views = action.views.filter(([, type]) => type === "form");
-            action.res_id = question;
-        }
-        return this.action.doAction(action);
+    toggle(id) {
+        this.state.open = this.state.open === id ? null : id;
+    }
+
+    showQuestions(product, question = null) {
+        const { id, path, ...action } = this.state.questions.action;
+        return this.action.doAction({
+            ...action,
+            domain: [...action.domain, ["product_id", "=", product]],
+            ...(question === null ? {} : {
+                views: action.views.filter(([, type]) => type === "form"),
+                res_id: question,
+            }),
+        });
     }
 
     showRecords(model, product, id = null) {

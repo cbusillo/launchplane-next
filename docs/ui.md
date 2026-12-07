@@ -52,3 +52,15 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 - Look at it rendered, at desktop and phone width and in dark mode, before calling it done.
 - Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
 - Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
+
+## Watch Home
+
+After pinning a pull request on the dedicated watch guest, run the pinned
+slot's `addons/launchplane/cli/watch-home good` or
+`addons/launchplane/cli/watch-home bad` as root. The watch status header
+shows the slot under `/opt/launchplane-watch`. Reload Home to see the ten
+invented products for that day. Switching builds starts with a fresh slot.
+
+The fixture illustrates decisions and links without starting operations.
+Outside the watch fixture, Home shows the checks Launchplane actually has.
+The week line needs seven-day uptime data.

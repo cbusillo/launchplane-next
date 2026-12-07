@@ -1,0 +1,262 @@
+{
+    "good": {
+        "releases": "3 releases",
+        "activityCount": 3
+    },
+    "bad": {
+        "releases": "3 releases · 1 failed",
+        "activityCount": 6
+    },
+    "rows": [
+        {
+            "id": "cm-site",
+            "name": "Cell Mechanic website",
+            "kind": "Website",
+            "client": "Cell Mechanic",
+            "changed": true,
+            "preview": { "label": "Healthy", "what": "2 PRs open", "age": "" },
+            "testing": { "label": "Healthy", "what": "PR #497 · Repair page copy", "age": "40 min ago" },
+            "production": { "label": "Healthy", "what": "Release 22", "age": "6 days ago" },
+            "tickets": 1,
+            "history": [
+                { "what": "Release 22", "when": "Nov 24" },
+                { "what": "Release 21", "when": "Nov 19" }
+            ]
+        },
+        {
+            "id": "cm-odoo",
+            "name": "Cell Mechanic Odoo",
+            "kind": "Odoo",
+            "client": "Cell Mechanic",
+            "preview": { "label": "Stuck", "what": "PR #796 · Setup incomplete", "age": "Since 4:16 PM" },
+            "testing": { "label": "Healthy", "what": "Release 9", "age": "9 hours ago" },
+            "production": { "label": "Not live", "what": "Inventory cutover", "age": "" },
+            "questionCount": 1,
+            "uptime": "Not live",
+            "history": [
+                { "what": "No releases", "when": "" }
+            ],
+            "facts": [
+                {
+                    "text": "PR #796 preview · Setup incomplete · No creation record",
+                    "actions": [
+                        { "label": "Replace preview", "primary": true },
+                        { "label": "Keep", "primary": false }
+                    ]
+                }
+            ]
+        },
+        {
+            "id": "opw",
+            "name": "OPW Odoo",
+            "kind": "Odoo",
+            "client": "OPW",
+            "preview": { "label": "Healthy", "what": "PR #840 · Shopify API 2026-10", "age": "2 hours ago" },
+            "testing": { "label": "Staff testing", "what": "Odoo 20", "age": "Since Nov 24" },
+            "production": { "label": "Healthy", "what": "Release 31 · Odoo 18", "age": "12 days ago" },
+            "spark": "0.0,2.0 5.5,2.0 11.1,2.0 16.6,2.0 22.2,3.8 27.7,2.0 33.2,2.0 38.8,2.0 44.3,2.0 49.8,2.0 55.4,15.2 60.9,2.0 66.5,2.0 72.0,2.0",
+            "sparkLabel": "One short dip this week",
+            "uptime": "99.94% · 7 days · 1 dip, 6 min",
+            "tickets": 2,
+            "history": [
+                { "what": "Release 31", "when": "Nov 18" },
+                { "what": "Release 30", "when": "Nov 12" }
+            ],
+            "facts": [
+                {
+                    "text": "Odoo 20 cutover · Staff testing · 6 days",
+                    "actions": [
+                        { "label": "Open checklist", "primary": false }
+                    ]
+                }
+            ]
+        },
+        {
+            "id": "tk",
+            "name": "TK website",
+            "kind": "Odoo",
+            "client": "TK",
+            "preview": { "label": "", "what": "", "age": "" },
+            "testing": { "label": "Awaiting approval", "what": "Release 15 · Listing cards", "age": "3 hours ago" },
+            "production": { "label": "Healthy", "what": "Release 14", "age": "4 days ago" },
+            "questionCount": 1,
+            "history": [
+                { "what": "Release 14", "when": "Nov 26" },
+                { "what": "Release 13", "when": "Nov 25" }
+            ],
+            "facts": [
+                {
+                    "text": "Release 15 · No database changes · About 20 sec offline",
+                    "actions": [
+                        { "label": "Approve release", "primary": true },
+                        { "label": "View changes", "primary": false }
+                    ]
+                }
+            ]
+        },
+        {
+            "id": "syo",
+            "name": "Sell Your Outboard",
+            "kind": "Website",
+            "client": "OPW",
+            "changed": true,
+            "preview": { "label": "", "what": "", "age": "" },
+            "testing": { "label": "Healthy", "what": "Release 8", "age": "9 hours ago" },
+            "production": { "label": "Healthy", "what": "Release 8", "age": "9 hours ago" },
+            "history": [
+                { "what": "Release 8", "when": "Today" },
+                { "what": "Release 7", "when": "Nov 21" }
+            ]
+        },
+        {
+            "id": "lp",
+            "name": "Launchplane",
+            "kind": "Odoo",
+            "client": "Director",
+            "changed": true,
+            "preview": { "label": "", "what": "", "age": "" },
+            "testing": { "label": "Healthy", "what": "Release 37", "age": "2 hours ago" },
+            "production": { "label": "Healthy", "what": "Release 37", "age": "2 hours ago" },
+            "history": [
+                { "what": "Release 37", "when": "Today" },
+                { "what": "Release 36", "when": "Today" }
+            ]
+        },
+        {
+            "id": "vr",
+            "name": "VeriReel",
+            "kind": "Website",
+            "client": "Director",
+            "preview": { "label": "", "what": "", "age": "" },
+            "testing": { "label": "Healthy", "what": "Release 12", "age": "3 days ago" },
+            "production": { "label": "Healthy", "what": "Release 12", "age": "3 days ago" },
+            "history": [
+                { "what": "Release 12", "when": "Nov 27" }
+            ]
+        },
+        {
+            "id": "mf",
+            "name": "Mediaforce",
+            "kind": "App",
+            "client": "Director",
+            "preview": { "label": "Healthy", "what": "1 PR open", "age": "" },
+            "testing": { "label": "Healthy", "what": "Release 58", "age": "1 day ago" },
+            "production": { "label": "Healthy", "what": "Release 58", "age": "1 day ago" },
+            "history": [
+                { "what": "Release 58", "when": "Yesterday" }
+            ]
+        },
+        {
+            "id": "cp",
+            "name": "Context Panel",
+            "kind": "App",
+            "client": "Director",
+            "preview": { "label": "", "what": "", "age": "" },
+            "testing": { "label": "Healthy", "what": "Release 40", "age": "2 days ago" },
+            "production": { "label": "Healthy", "what": "Release 40", "age": "2 days ago" },
+            "history": [
+                { "what": "Release 40", "when": "Nov 28" }
+            ]
+        },
+        {
+            "id": "db",
+            "name": "Discord Blue",
+            "kind": "Bot",
+            "client": "Director",
+            "preview": { "label": "", "what": "", "age": "" },
+            "testing": { "label": "Paused", "what": "Release 9", "age": "" },
+            "production": { "label": "Healthy", "what": "Release 9", "age": "11 days ago" },
+            "history": [
+                { "what": "Release 9", "when": "Nov 19" }
+            ]
+        }
+    ],
+    "overrides": {
+        "cm-site": {
+            "production": { "label": "Down", "what": "Release 22 · 502 on /health", "age": "4 min" },
+            "questionCount": 1,
+            "spark": "0.0,2.0 5.5,2.0 11.1,2.0 16.6,2.0 22.2,2.0 27.7,2.0 33.2,2.0 38.8,2.0 44.3,2.0 49.8,2.0 55.4,2.0 60.9,2.0 66.5,10.8 72.0,24.0",
+            "sparkLabel": "Down in the last few minutes",
+            "uptime": "99.1% · 7 days · down now",
+            "facts": [
+                {
+                    "text": "Release 22 · 502 on /health · Down 4 min · Release 21 ready",
+                    "actions": [
+                        { "label": "Roll back to Release 21", "primary": true },
+                        { "label": "Retry check", "primary": false }
+                    ]
+                }
+            ]
+        },
+        "opw": {
+            "production": { "label": "Stuck", "what": "Health check · 34 min old", "age": "" },
+            "questionCount": 1,
+            "check": "Last check · 34 min ago",
+            "facts": [
+                {
+                    "text": "Release 31 · Last check 34 min ago · Checker not answering",
+                    "actions": [
+                        { "label": "Run check", "primary": true }
+                    ]
+                },
+                {
+                    "text": "Odoo 20 cutover · Staff testing · 6 days",
+                    "actions": [
+                        { "label": "Open checklist", "primary": false }
+                    ]
+                }
+            ]
+        },
+        "tk": {
+            "changed": true,
+            "testing": { "label": "Healthy", "what": "Release 15 · Listing cards", "age": "3 hours ago" },
+            "production": { "label": "Release failed", "what": "Release 14 still live", "age": "2 min ago" },
+            "facts": [
+                {
+                    "text": "Release 15 · Failed at database migration · Release 14 still live",
+                    "actions": [
+                        { "label": "Retry release", "primary": true },
+                        { "label": "View log", "primary": false }
+                    ]
+                }
+            ]
+        },
+        "vr": {
+            "production": { "label": "Backup overdue", "what": "Release 12 · Last backup 2 days ago", "age": "" },
+            "questionCount": 1,
+            "backup": "Last verified backup · Nov 28",
+            "facts": [
+                {
+                    "text": "Last verified backup · Nov 28, 3:00 AM · Last two runs failed",
+                    "actions": [
+                        { "label": "Run backup", "primary": true },
+                        { "label": "View log", "primary": false }
+                    ]
+                }
+            ]
+        },
+        "syo": {
+            "testing": { "label": "Healthy", "what": "Release 9", "age": "5 min ago" },
+            "production": { "label": "Deploying", "what": "Release 9 · Step 2 of 4", "age": "1 min" },
+            "facts": [
+                {
+                    "text": "Release 9 · Migrating database · 1 min",
+                    "actions": [
+                        { "label": "View log", "primary": false }
+                    ]
+                }
+            ]
+        }
+    },
+    "defaults": {
+        "spark": "0.0,2.0 5.5,2.0 11.1,2.0 16.6,2.0 22.2,2.0 27.7,2.0 33.2,2.0 38.8,2.0 44.3,2.0 49.8,2.0 55.4,2.0 60.9,2.0 66.5,2.0 72.0,2.0",
+        "sparkLabel": "100% this week",
+        "uptime": "100% · 7 days",
+        "backup": "Backup verified · 3:00 AM",
+        "check": "Last check · 1 min ago",
+        "tickets": 0,
+        "facts": [],
+        "changed": false,
+        "questionCount": 0
+    }
+}
