@@ -58,6 +58,9 @@ env.cr.commit()
 
 
 def compose_files(directory: Path) -> Path:
+    (directory / "tls").mkdir()
+    for name in ("reader", "events", "merge-fixture", "host-backups"):
+        (directory / "private" / name).mkdir(parents=True)
     for name in ("odoo", "postgres"):
         (directory / f"{name}-password").write_text(secrets.token_hex())
     override = directory / "compose.json"
@@ -75,7 +78,9 @@ def compose_files(directory: Path) -> Path:
             }
         )
     )
-    (directory / "ports.yaml").write_text('services:\n  odoo:\n    ports: !override\n      - "127.0.0.1::8069"\n')
+    (directory / "ports.yaml").write_text(
+        'services:\n  odoo:\n    image: !reset null\n    ports: !override\n      - "127.0.0.1::8069"\n'
+    )
     return override
 
 
@@ -110,6 +115,7 @@ def fixture(directory: Path, password: str) -> Generator[str]:
     for name in ("database.sql", "odoo.conf"):
         (directory / name).symlink_to(ODOO / name)
     try:
+        compose(command, "build", "odoo")
         compose(
             command,
             "run",
@@ -144,7 +150,7 @@ def fixture(directory: Path, password: str) -> Generator[str]:
         return_address = compose(command, "port", "odoo", "8069", capture=True)
         yield f"http://{return_address}"
     finally:
-        compose(command, "down", "--volumes", "--remove-orphans")
+        compose(command, "down", "--rmi", "local", "--volumes", "--remove-orphans")
 
 
 def context_for(browser: Browser, origin: str, variant: str) -> BrowserContext:

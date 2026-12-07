@@ -61,4 +61,6 @@ With Docker Compose running, install the headless browser once with `uv run play
 uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 ```
 
-Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command creates a disposable Odoo fixture and saves desktop, phone, and dark-mode PNGs. Attach all three to the pull request when a step changes a screen.
+Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs.
+
+The watch instance uses the beds Authentik application. After installing a watch slot, run `configure-watch-viewer SLOT VERIFIED_EMAIL` on the watch guest with the existing viewer's verified Authentik address. The same account can be configured again after a watch slot is rebuilt.
