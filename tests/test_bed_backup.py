@@ -190,6 +190,10 @@ env["ir.model.fields"].create({{
     "model_id": integration.id, "name": "x_public_key_label", "field_description": "Public key label", "ttype": "char",
 }})
 env[integration.model].create({{"x_api_token": "invented copied token", "x_public_key_label": "Public identifier"}})
+env["mail.guest"].create([
+    {{"name": "Copied chat guest 1", "access_token": "invented guest token 1"}},
+    {{"name": "Copied chat guest 2", "access_token": "invented guest token 2"}},
+])
 env.ref("base.autovacuum_job").nextcall = "2001-01-01 00:00:00"
 env.cr.commit()
 print(f"attachment {{attachment.id}}")
@@ -1065,15 +1069,19 @@ env.cr.execute("SELECT count(*) FROM res_users "
 assert env.cr.fetchone() == (0,)
 
 approved = {"x_fixture.integration": ["x_public_key_label"]}
+guests = env["mail.guest"].search([("name", "=like", "Copied chat guest %")])
+tokens = set(guests.mapped("access_token"))
+assert len(tokens) == 2 and all(tokens) and not tokens & {"invented guest token 1", "invented guest token 2"}
 check_model_credentials(credential, approved, restored=False)
+guests[0].access_token = "invented guest token 1"
 env.cr.execute("ALTER TABLE x_fixture_integration ADD COLUMN opaque_payload text")
 env.cr.execute("UPDATE x_fixture_integration SET opaque_payload = %s", ("invented raw value",))
 env["res.partner"].create({"name": "Invented credential URL", "website": "https://example:fixture@example.invalid/"})
 env.flush_all()
 try:
-    check_model_credentials(credential, approved, restored=False)
+    check_model_credentials(credential, approved)
 except SystemExit as error:
-    assert "x_fixture.integration" in str(error) and "res.partner" in str(error)
+    assert all(model in str(error) for model in ("x_fixture.integration", "res.partner", "mail.guest"))
 else:
     raise AssertionError("The independent check let invented credentials through.")
 env.cr.rollback()

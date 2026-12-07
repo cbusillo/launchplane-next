@@ -222,7 +222,13 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
         named = credential.search(name) and mapped.get(pair) not in ("boolean", "selection")
         unclassified = text and pair not in mapped
         visitor = not restored and pair == ("website_visitor", "access_token")
-        if (table, name, kind) not in nonsecret_columns and pair not in approved and not visitor and (named or unclassified):
+        if pair == ("mail_guest", "access_token"):
+            if restored:
+                database_uuid = env["ir.config_parameter"].sudo().get_str("database.uuid")
+                pattern = rf"^{re.escape(database_uuid or '')}:[0-9a-f]{{32}}$"
+                check = SQL("(%s ~ %s) IS NOT TRUE", column, pattern) if database_uuid else SQL("TRUE")
+                tests.setdefault(table, []).append(check)
+        elif (table, name, kind) not in nonsecret_columns and pair not in approved and not visitor and (named or unclassified):
             nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
             check = SQL(nonempty, column)
             if table == env["ir.actions.server"]._table and name == "webhook_url":
@@ -272,7 +278,8 @@ from uuid import uuid4
 
 parameters = env["ir.config_parameter"].sudo()
 parameters.set_str("database.secret", secrets.token_urlsafe(48))
-parameters.set_str("database.uuid", str(uuid4()))
+database_uuid = str(uuid4())
+parameters.set_str("database.uuid", database_uuid)
 credential = re.compile(pattern, re.I)
 parameters.search([]).filtered(
     lambda row: row.key != "database.secret"
@@ -295,6 +302,8 @@ portal = {env[name]._table for name in env if {"access_url", "access_token"} <= 
 for table in portal:
     if (table, "access_token") in columns:
         env.cr.execute(SQL("UPDATE %s SET access_token = NULL WHERE access_token IS NOT NULL", SQL.identifier(table)))
+if ("mail_guest", "access_token") in columns:
+    env.cr.execute("UPDATE mail_guest SET access_token = %s || ':' || replace(gen_random_uuid()::text, '-', '')", (database_uuid,))
 redactions = {}
 for table, column, kind in stored:
     if kind in ("character varying", "character", "text", "json", "jsonb"):
