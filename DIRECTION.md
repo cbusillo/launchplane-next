@@ -24,8 +24,9 @@ of product (Odoo and plain websites), each through one code path:
 6. **Restore:**
    - Testing gets fresh data from the newest checked production backup,
      then is scrubbed and checked.
-   - After a bad release, production switches back to the earlier version.
-     Nothing written since is lost.
+   - After a bad release, production runs the earlier build again on the
+     data it has now. It never puts old data back. If the earlier build
+     can't run on that data, stop and ask the Director.
    - Production data is never replaced with an old snapshot or backup
      unless the Director decides it.
 7. **Merge:** land a ready change on the product's default branch.
