@@ -52,3 +52,13 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 - Look at it rendered, at desktop and phone width and in dark mode, before calling it done.
 - Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
 - Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
+
+## Capture a screen
+
+With Docker Compose running, install the headless browser once with `uv run playwright install chromium`. Then run:
+
+```sh
+uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
+```
+
+Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command creates a disposable Odoo fixture and saves desktop, phone, and dark-mode PNGs. Attach all three to the pull request when a step changes a screen.

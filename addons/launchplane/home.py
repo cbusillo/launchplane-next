@@ -389,16 +389,17 @@ def product_row(
 
     last_production = latest.get((product_id, "production"))
     testing, production = cards.pop("testing"), cards.pop("production")
-    host = product["host_id"]
-    if not host and not registered and not checks and (address := product["public_address"]):
+    details = product.sudo() if is_watch_viewer(product.env) else product
+    host = details["host_id"]
+    if not host and not registered and not checks and (address := details["public_address"]):
         production = public_card(production, Target(address, description.health_path), public)
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
     backup = (
         describe_backup(
-            product.backup_binding or "",
+            details.backup_binding or "",
             control_backup_subject() if product.name == CONTROL_PRODUCT else observed.production_subjects.get(product_id),
         )
-        if product.backup_binding or product.name == CONTROL_PRODUCT or description.database is not None
+        if details.backup_binding or product.name == CONTROL_PRODUCT or description.database is not None
         else {"backup_status": "", "backup": ""}
     )
     return {
