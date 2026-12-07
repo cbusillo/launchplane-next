@@ -189,16 +189,16 @@ class TestPublishing(TransactionCase):
             )
         self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", "site")]), 0)
 
-    def test_source_move_waits_for_the_tester_and_does_not_replace_human_work(self) -> None:
+    def test_source_move_waits_for_the_tester_and_does_not_replace_an_agents_move(self) -> None:
         store.set_testing_hold(self.env, self.site, True)
         with self.raises(Refused):
             self.event_move("testing")
         store.set_testing_hold(self.env, self.site, False)
         with patch.object(git_host, "published_build", return_value=self.image):
-            human = self.store.admit(self.asked, self.env.uid, "human")
+            agent = self.store.admit(self.asked, self.env.uid, "agent", agent=True)
         with self.raises(Refused):
             self.event_move("testing")
-        self.assertEqual(self.store.read(human.id).stands, "waiting")  # pyright: ignore[reportOptionalMemberAccess]
+        self.assertEqual(self.store.read(agent.id).stands, "waiting")  # pyright: ignore[reportOptionalMemberAccess]
 
     def test_source_replay_and_retirement_allow_the_same_build_after_reopening(self) -> None:
         from ..requests import MoveRequest

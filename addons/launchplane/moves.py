@@ -33,7 +33,7 @@ from .hosts import Host, default_host, host_connection, lane_host
 from .people import can_hold_testing, can_operate
 from .release_relay import approve_relay, release_asker
 from .reports import Product as ProductRecord
-from .requests import MoveRequest, records, with_history
+from .requests import MoveRequest, is_routine_lane, records, release_bound, with_history
 from .reviews import ReleaseReview
 from .self_move import BedLanes
 from .store import RequestStore, lock_requests, set_testing_hold
@@ -170,17 +170,16 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str, permit: 
         if previous := replay_release(env, asked, key):
             return previous
         asked, release_scope = release_asker(env, asked, permit)
-        if not env.is_admin() and asked.run is not None and not (release_scope and permit):
-            return error_response(
-                "Only the administrator or an authorized release relay can admit a publishing run.", HTTPStatus.FORBIDDEN
-            )
+        agent = not env.is_admin()
+        if agent and asked.run is not None and release_scope is None and not is_routine_lane(asked.lane):
+            return error_response("An agent can admit a publishing run only to testing or a numbered preview.", HTTPStatus.FORBIDDEN)
         target = lane_host(env, asked.product, asked.lane)
         if target is None:
             raise ProductError("This lane has no attached host.")
         gate = read_admission_gate(env, asked.product, asked.lane, target, release=asked.release_changes is not None)
         env.cr.rollback()
         store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
-        admitted = store.admit(asked, actor, key, release_scope=release_scope)
+        admitted = store.admit(asked, actor, key, release_scope=release_scope, agent=agent)
         from .release_reviews import project_review_answer
 
         admitted = admitted.model_copy(update={"answer": gate.clean(project_review_answer(env, admitted.id, admitted.answer))})
@@ -268,8 +267,11 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
 def cancellation_permission(env: api.Environment, row: MoveRequest) -> str:
     if row.lane == "production" and (not env.is_admin() or not row["release_review_id"] or not row["accepted_backup_id"]):
         return "Only an administrator can cancel an accepted production release."
-    if not env.is_admin() and (row.work != Work.MOVE.value or row.run or is_control(str(row.product), str(row.lane))):
-        return "Only the administrator can cancel this operation."
+    if not env.is_admin():
+        if row.work != Work.MOVE.value or is_control(str(row.product), str(row.lane)) or release_bound(row):
+            return "Only the administrator can cancel this operation."
+        if row.run and (not is_routine_lane(str(row.lane)) or row["asked_by_id"].id != env.uid):
+            return "Only the administrator or the agent that requested this move can cancel it."
     return ""
 
 

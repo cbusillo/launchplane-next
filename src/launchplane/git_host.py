@@ -57,14 +57,33 @@ def reader(repository: str, *, events: bool = False) -> GitHub[AppInstallationAu
     return GitHub(auth, base_url=os.getenv("LAUNCHPLANE_GIT_HOST"), timeout=20, http_cache=False, auto_retry=False)
 
 
+def matches_preview(run: WorkflowRun, number: int, repository_id: int) -> bool:
+    return any(
+        change.number == number
+        and change.base.repo.id == repository_id
+        and change.head.repo.id == repository_id
+        and change.head.sha == run.head_sha
+        for change in (run.pull_requests or ())
+    )
+
+
 # A run can pass and publish nothing. One that published has a manifest for its attempt, which names the image by digest.
-def verified_manifest(client: GitHub[Any], source: Publisher, run: int, *, expected: PublicationTarget | None = None) -> Manifest:
+def verified_manifest(
+    client: GitHub[Any],
+    source: Publisher,
+    run: int,
+    *,
+    expected: PublicationTarget | None = None,
+    preview: int | None = None,
+) -> Manifest:
     repository, workflow, image = source.repository, source.workflow, source.image
     actions, (owner, name) = client.rest.actions, repository.split("/")
     try:
         found = actions.get_workflow_run(owner, name, run).parsed_data
         if expected is not None and not expected.matches(found):
             raise NotABuild(f"Run {run} no longer matches the selected publication.")
+        if preview is not None and not matches_preview(found, preview, found.repository.id):
+            raise NotABuild(f"Run {run} does not verify the head of preview {preview}. Name a publishing run of that pull request.")
         attempt = f"artifact-manifest-{found.run_attempt}"
         artifacts = actions.list_workflow_run_artifacts(owner, name, run, name=attempt).parsed_data.artifacts
         manifests = [each for each in artifacts if each.name == attempt]
@@ -94,13 +113,13 @@ def verified_manifest(client: GitHub[Any], source: Publisher, run: int, *, expec
     return manifest
 
 
-def verify_run(client: GitHub[Any], source: Publisher, run: int) -> str:
-    return f"{source.image}@{verified_manifest(client, source, run).digest}"
+def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int | None = None) -> str:
+    return f"{source.image}@{verified_manifest(client, source, run, preview=preview).digest}"
 
 
-def published_build(source: Publisher, run: int) -> str:
+def published_build(source: Publisher, run: int, *, preview: int | None = None) -> str:
     with reader(source.repository) as client:
-        return verify_run(client, source, run)
+        return verify_run(client, source, run, preview=preview)
 
 
 @dataclass(frozen=True)
@@ -202,13 +221,7 @@ class PublicationTarget:
             return False
         if self.change is None:
             return run.event == "push" and run.head_branch == self.branch
-        return run.event == "pull_request" and any(
-            change.number == self.change
-            and change.base.repo.id == self.repository_id
-            and change.head.repo.id == self.repository_id
-            and change.head.sha == self.head
-            for change in (run.pull_requests or ())
-        )
+        return run.event == "pull_request" and matches_preview(run, self.change, self.repository_id)
 
 
 @dataclass(frozen=True)

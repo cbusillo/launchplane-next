@@ -172,6 +172,7 @@ class MoveRequest(models.Model):
     release_switch_sent = fields.Boolean(readonly=True, copy=False)
     release_rollback_verified = fields.Boolean(readonly=True)
     run = fields.Char(string="Publishing run")
+    agent_move = fields.Boolean(readonly=True, copy=False)
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)
     lane_id = fields.Many2one("launchplane.lane.registration", readonly=True, index=True)
@@ -390,6 +391,21 @@ class EventRecord(models.Model):
     def _compute_display_name(self) -> None:
         for event in self:
             event.display_name = event.did or SECRET_REMOVED
+
+
+def is_routine_lane(lane: str) -> bool:
+    return lane == "testing" or PREVIEW.fullmatch(lane) is not None
+
+
+def release_bound(row: MoveRequest) -> bool:
+    return bool(
+        row.sudo()["saved_release_changes"]
+        or row["release_asked_by_id"]
+        or row["release_review_id"]
+        or row["accepted_backup_id"]
+        or row.release_backup_reopened
+        or (row.work == Work.REFRESH.value and row.build)
+    )
 
 
 def readable_ids(targets: models.BaseModel) -> set[int]:

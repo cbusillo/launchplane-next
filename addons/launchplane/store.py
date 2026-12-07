@@ -78,8 +78,10 @@ from .requests import (
     RequestKey,
     applied_to_lane,
     as_request,
+    is_routine_lane,
     readable_links,
     records,
+    release_bound,
     wait_fingerprint,
     with_history,
 )
@@ -106,6 +108,37 @@ def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -
     lock_lane(env, str(product["name"]), "testing")
     # noinspection PyProtectedMember
     return records(env, LaneRegistration)._set_testing_hold(product["id"], keep)  # pyright: ignore[reportPrivateUsage]
+
+
+def protect_routine_move(env: api.Environment, product: ProductRecord) -> None:
+    active = records(env, MoveRequest).search(
+        [("product_id", "=", product.id), ("lane", "in", ["testing", "production"]), ("stands", "in", ["waiting", "working"])]
+    )
+    lock_requests(active)
+    if active.filtered(lambda row: row.stands in ("waiting", "working") and release_bound(row)):
+        raise Refused("Release work is waiting or working. The release requester acts next. Nothing was changed.")
+    review = records(env, ReleaseReview).search([("product_id", "=", product.id)], limit=1)
+    if review and not review.decision:
+        raise Refused("A release review awaits a decision. The Client acts next. Nothing was changed.")
+    if testing_held(env, product.ids[0]):
+        raise Refused("Staff testing is held. The tester acts next. Nothing was changed.")
+
+
+def testing_held(env: api.Environment, product: int) -> bool:
+    return bool(
+        records(env, LaneRegistration).search_count(
+            [("product_id", "=", product), ("name", "=", "testing"), ("hold_since", "!=", False)], limit=1
+        )
+    )
+
+
+def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequest:
+    waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
+    if agent and waiting.filtered(release_bound):
+        raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
+    waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
+    waiting.flush_recordset(["stands"])
+    return waiting
 
 
 def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher, int] | Stop:
@@ -139,7 +172,7 @@ def event_lane_allowed(asked: Asked) -> bool:
     preview = bool(PREVIEW.fullmatch(asked.lane))
     return (
         asked.product != CONTROL_PRODUCT
-        and (asked.lane == "testing" or preview)
+        and is_routine_lane(asked.lane)
         and len(asked.lane) <= 31
         and (asked.work == Work.MOVE or (preview and asked.work == Work.RETIRE))
         and all(
@@ -152,21 +185,17 @@ def event_lane_allowed(asked: Asked) -> bool:
 
 
 def automatic_request(row: MoveRequest) -> bool:
-    return (
-        not row["asked_by_id"]
-        and row.asked_by == EVENT_ACTOR
-        and not (row["release_asked_by_id"] or row["release_review_id"] or row["saved_release_changes"])
-    )
+    return not row["asked_by_id"] and row.asked_by == EVENT_ACTOR and not release_bound(row)
 
 
-def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, event: bool) -> None:
+def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *, protect_testing: bool) -> None:
+    if protect_testing:
+        review_lock(product)
+        lock_lane(env, asked.product, "testing")
     if PREVIEW.fullmatch(asked.lane):
         lock_lane(env, asked.product, "preview-limit")
-    if event and asked.lane == "testing":
-        review_lock(product)
-    lock_lane(env, asked.product, asked.lane)
-    if event:
-        product.invalidate_recordset()
+    if not protect_testing or asked.lane != "testing":
+        lock_lane(env, asked.product, asked.lane)
 
 
 def check_publisher(asked: Asked, description: Product, source: Publisher | None) -> None:
@@ -182,12 +211,6 @@ def check_event_lane(env: api.Environment, product: ProductRecord, asked: Asked,
     if not event_lane_allowed(asked):
         raise Refused("Source events can only move testing or numbered previews, or retire a numbered preview.")
     if asked.lane == "testing":
-        lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "testing")], limit=1)
-        if lane.hold_since:
-            raise Refused("Staff testing. Waiting for the tester.")
-        review = records(env, ReleaseReview).search([("product_id", "=", product.id)], limit=1)
-        if review and not review.decision:
-            raise Refused("Waiting for the Client's release decision.")
         intent = records(env, MoveRequest).search(
             [
                 ("product_id", "=", product.id),
@@ -640,7 +663,9 @@ class RequestStore:
                 raise NeedsOperator(f"The preview at {found.web_address} has a candidate whose image cannot be confirmed.")
             return resolved.reading
 
-    def admit(self, asked: Asked, by: int, key: str, *, release_scope: tuple[int, int] | None = None) -> Request:
+    def admit(
+        self, asked: Asked, by: int, key: str, *, release_scope: tuple[int, int] | None = None, agent: bool = False
+    ) -> Request:
         self.gate.refuse(*said(asked))
         digest = key_digest(key)
         source: Publisher | None = None
@@ -659,7 +684,12 @@ class RequestStore:
             publisher, number = named
             source = publisher
             try:
-                build = git_host.published_build(publisher, number)
+                preview = PREVIEW.fullmatch(asked.lane) if agent and release_scope is None else None
+                build = (
+                    git_host.published_build(publisher, number, preview=int(preview[1]))
+                    if preview
+                    else git_host.published_build(publisher, number)
+                )
             except GitHostError:
                 with self.transaction() as env:
                     product = self.registration(env, asked.product, verified_product_id, release_client)
@@ -668,7 +698,7 @@ class RequestStore:
                 raise
             self.gate.refuse(build)
 
-        return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client)
+        return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
 
     def invitation_refresh(self, env: api.Environment, asked: Asked, registration: int) -> dict[str, JsonValue]:
         lock_lane(env, asked.product, "testing")
@@ -709,6 +739,7 @@ class RequestStore:
         *,
         transaction: api.Environment | None = None,
         release_client: int | None = None,
+        agent: bool = False,
         event: EventAdmission | None = None,
     ) -> Request:
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
@@ -717,9 +748,14 @@ class RequestStore:
             product = self.registration(env, asked.product, verified_product_id, release_client)
             if event is None and (previous := self.replay(env, digest, asked, product, by)):
                 return previous
-            lock_admission(env, product, asked, event is not None)
+            protect_testing = agent or (event is not None and asked.lane == "testing")
+            lock_admission(env, product, asked, protect_testing=protect_testing)
+            if event is not None:
+                product.invalidate_recordset()
             description = self.description(product)
             check_publisher(asked, description, source)
+            if protect_testing and release_client is None:
+                protect_routine_move(env, product)
             model = records(env, MoveRequest)
             lane = [("product", "=", asked.product), ("lane", "=", asked.lane)]
             active = model.search([*lane, ("stands", "in", ["working", "waiting"])], order="id")
@@ -746,12 +782,17 @@ class RequestStore:
                 )
             )[:1]
             if not matching:
-                waiting = active.filtered(
-                    lambda r: r.stands == "waiting" and (r.work == Work.REFRESH) == (asked.work == Work.REFRESH)
+                waiting = replace_waiting(active, asked.work, agent=agent)
+                matching = self.new_request(
+                    env,
+                    asked,
+                    product,
+                    description,
+                    by,
+                    build,
+                    event=event is not None,
+                    agent_move=agent and release_client is None and asked.work == Work.MOVE,
                 )
-                waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
-                waiting.flush_recordset(["stands"])
-                matching = self.new_request(env, asked, product, description, by, build, event is not None)
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
             if event is None:
                 records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
@@ -765,7 +806,9 @@ class RequestStore:
         description: Product,
         by: int,
         build: str | None,
+        *,
         event: bool,
+        agent_move: bool,
     ) -> MoveRequest:
         lanes = env["launchplane.lane.registration"]
         registration = lanes.search([("product_id", "=", product.id), ("name", "=", asked.lane)], limit=1)
@@ -792,6 +835,7 @@ class RequestStore:
                 "build": build,
                 "run": str(asked.run) if asked.run is not None else False,
                 "asked_by_id": by if not event else False,
+                "agent_move": agent_move,
                 "asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None) if not event else EVENT_ACTOR,
                 "lane_id": registration.id,
                 "host_id": registration["host_id"].id or False,
@@ -873,11 +917,18 @@ class RequestStore:
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).browse(request)
+            if row.agent_move:
+                lock_lane(env, str(row.product), "testing")
             lock_requests(row)
             now = datetime.now(UTC).replace(tzinfo=None)
             if row.stands not in ("working", "waiting") or (row.retry_at and row.retry_at > now):
                 return None
             again = row.stands == "working"
+            if not again and row.agent_move:
+                if testing_held(env, row["product_id"].id):
+                    self.wait_on_testing_hold(row, now)
+                    return None
+                row.write({"error": False, "waiting_for": False, "waiting_since": False, "wait_error_digest": False})
             history: AttemptRecord = row["attempt_ids"]
             history.filtered(lambda a: not a.ended).write(
                 {"ended": "interrupted", "ended_at": datetime.now(UTC).replace(tzinfo=None)}
@@ -885,6 +936,19 @@ class RequestStore:
             row.write({"stands": "working", "retry_at": False})
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)
+
+    @staticmethod
+    def wait_on_testing_hold(row: MoveRequest, now: datetime) -> None:
+        reason = "Staff testing is held. Clear the hold to continue this move."
+        row.write(
+            {
+                "error": reason,
+                "wait_error_digest": wait_fingerprint(reason),
+                "waiting_since": row.waiting_since or now,
+                "waiting_for": "Tester",
+                "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
+            }
+        )
 
     @contextmanager
     def open_attempt(self, attempt: int, *, release_lock: bool = False) -> Generator[AttemptRecord]:
