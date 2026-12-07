@@ -547,13 +547,12 @@ def refusal_actor(refusal: str) -> str:
     return "Control administrator" if refusal == RELEASE_HELD else "Release requester"
 
 
-def review_wait(review: ReleaseReview, env: api.Environment) -> dict[str, JsonValue] | None:
+def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_work: bool = True) -> dict[str, JsonValue] | None:
     if review["product_id"]["client_id"] != review["client_id"] or review["product_id"]["director_standing"]:
         return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
-    blocker = release_blocker(release_work(review), str(review.build))
-    if blocker:
+    if include_lane_work and (blocker := release_blocker(release_work(review), str(review.build))):
         visible = visible_request(blocker, env)
         return {
             "error": str(visible.wait_reason or f"Waiting for request {visible.id} to finish.")

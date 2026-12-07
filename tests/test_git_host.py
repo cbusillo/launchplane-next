@@ -61,6 +61,46 @@ def test_a_publishing_run_is_the_image_its_manifest_names_by_digest(builds_from:
     assert verify_run(builds, PUBLISHER, LATER_RUN) == build_of(LATER_RUN) != build_of(RUN)
 
 
+@pytest.mark.parametrize(
+    "change, head, repository, allowed",
+    [
+        (7, answers()[RUN]["run"]["head_sha"], answers()[RUN]["run"]["repository"]["id"], True),
+        (8, answers()[RUN]["run"]["head_sha"], answers()[RUN]["run"]["repository"]["id"], False),
+        (7, "0" * 40, answers()[RUN]["run"]["repository"]["id"], False),
+        (7, answers()[RUN]["run"]["head_sha"], 0, False),
+    ],
+)
+def test_a_preview_requires_the_run_to_prove_its_pull_request(
+    change: int, head: str, repository: int, allowed: bool, builds_from: Callable[[Runs], GitHub[Any]]
+) -> None:
+    runs = answers()
+    run = runs[RUN]["run"]
+    run["pull_requests"] = [
+        {
+            "id": 123,
+            "number": change,
+            "url": "https://api.github.com/repos/owner/repo/pulls/7",
+            "head": {"ref": "change", "sha": head, "repo": {"id": repository, "name": "repo", "url": run["repository"]["url"]}},
+            "base": {
+                "ref": "main",
+                "sha": "a" * 40,
+                "repo": {"id": run["repository"]["id"], "name": "repo", "url": run["repository"]["url"]},
+            },
+        }
+    ]
+    with builds_from(runs) as client:
+        if allowed:
+            assert verify_run(client, PUBLISHER, RUN, preview=7) == build_of(RUN)
+        else:
+            with pytest.raises(NotABuild, match="does not verify the head"):
+                verify_run(client, PUBLISHER, RUN, preview=7)
+
+
+def test_a_run_without_a_pull_request_cannot_admit_a_preview(builds_from: Callable[[Runs], GitHub[Any]]) -> None:
+    with pytest.raises(NotABuild, match="does not verify the head"):
+        verify_run(builds_from(answers()), PUBLISHER, RUN, preview=7)
+
+
 def test_verified_manifest_reads_test_merge_proof_without_changing_the_published_image(
     builds_from: Callable[[Runs], GitHub[Any]],
 ) -> None:

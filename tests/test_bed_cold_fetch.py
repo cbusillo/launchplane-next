@@ -6,6 +6,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 import requests
@@ -59,15 +60,23 @@ class Publication:
         finally:
             connection.close()
 
-    def move_by_run(self, image: str) -> dict[str, Any]:
-        status, admitted = bed.ask(self.move, {"run": self.run})
+    def move_by_run(self, image: str, *, actor: str | None = None) -> dict[str, Any]:
+        headers = {"Idempotency-Key": uuid4().hex}
+        status, admitted = bed.ask(self.move, {"run": self.run}, headers=headers)
         assert status == 202 and admitted["build"] == image
         public = requests.get(f"{bed.LAUNCHPLANE_URL}/requests", timeout=10)
         assert public.status_code == 401 and public.json() == {"error": "Sign in to see requests."}
         status, queue = bed.ask("/requests")
         assert status == 200
         assert admitted["id"] in {row["id"] for row in queue["unfinished"] + queue["ended"]}
-        return bed.request_ended(admitted["id"], seconds=600)
+        ended = bed.request_ended(admitted["id"], seconds=600)
+        if actor:
+            assert admitted["asked_by"] == ended["asked_by"] == actor
+            status, replay = bed.ask(self.move, {"run": self.run}, headers=headers)
+            assert status == 202 and replay["id"] == ended["id"]
+            assert not ended.get("release_changes") and not replay.get("release_changes")
+            assert "release_review" not in ended["answer"]
+        return ended
 
 
 SITE = Publication("cold-site", "cbusillo/sellyouroutboard", 44324709893, "676d047f66176709c72b5105c4d821123be7a114")
@@ -114,8 +123,8 @@ def check_denial(image: str, previous: str) -> None:
     )
 
 
-def check_delivery(publication: Publication, image: str) -> dict[str, Any]:
-    result = publication.move_by_run(image)
+def check_delivery(publication: Publication, image: str, *, actor: str | None = None) -> dict[str, Any]:
+    result = publication.move_by_run(image, actor=actor)
     ref = shlex.quote(image)
     received = json.loads(bed.on_scratch(f"docker image inspect --format '{{{{json .RepoDigests}}}}' {ref}"))
     assert image in received
@@ -157,12 +166,20 @@ def website_delivery(request: pytest.FixtureRequest) -> tuple[str, dict[str, Any
     return image, check_delivery(SITE, image)
 
 
-def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]]) -> None:
+def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
     check_website(*website_delivery)
     odoo = ODOO.published_image()
     describe(ODOO.product, first_start_product())
+    prefix = f"cold-agent-{uuid4().hex[:8]}"
+    setup = "from odoo.addons.launchplane.tests.people import prepare, remove"
     try:
-        result = check_delivery(ODOO, odoo)
+        agent = json.loads(bed.odoo_shell(f"{setup}\nimport json\nprint(json.dumps(prepare(env, {prefix!r})['agent']))"))
+        with monkeypatch.context() as identity:
+            identity.setenv("LAUNCHPLANE_TEST_BEARER", agent["key"])
+            result = check_delivery(ODOO, odoo, actor=agent["login"])
+            for lane, expected in (("production", 403), ("preview-999", 422)):
+                status, refused = bed.ask(f"/lanes/{ODOO.product}/{lane}/move", {"run": ODOO.run})
+                assert status == expected, refused
         container = serving_container(result, odoo)
         assert b"csrf_token" in ODOO.visit("/web/login")
         attachment = visit_attachment(ODOO.product, container, odoo, ATTACHMENT)
@@ -170,7 +187,10 @@ def test_cold_published_build(website_delivery: tuple[str, dict[str, Any]]) -> N
         with pytest.raises(SystemExit, match="Access Denied"):
             SignedIn(ODOO.product, "testing")
     finally:
-        retire_with_its_data(ODOO.product, "testing")
+        try:
+            retire_with_its_data(ODOO.product, "testing")
+        finally:
+            bed.odoo_shell(f"{setup}\nremove(env, {prefix!r})")
     print(f"Outside Odoo login: HTTP 200. Odoo served {attachment!r}; factory login refused.")  # noqa: T201
 
 
