@@ -14,6 +14,8 @@ from urllib.parse import quote
 import requests
 from githubkit import AppInstallationAuthStrategy, GitHub
 from githubkit.exception import GitHubException, RequestFailed
+
+# noinspection PyPackageRequirements
 from githubkit_schemas.v2026_03_10.models import WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
 from jwt.exceptions import InvalidKeyError
 from pydantic import AliasPath, BaseModel, Field, HttpUrl, ValidationError
@@ -50,6 +52,7 @@ def reader(repository: str, *, events: bool = False) -> GitHub[AppInstallationAu
             private_key=(folder / "private-key.pem").read_text(),
             installation_id=int((folder / "installation-id").read_text()),
             repositories=[repository.split("/")[1]],
+            # noinspection PyTypeChecker
             permissions={"actions": "read", "pull_requests": "read", "contents": "read"} if events else {"actions": "read"},
         )
     except OSError, ValueError:
@@ -258,8 +261,9 @@ class EventSource:
 
     def previews(self, registered: set[int]) -> PreviewChanges:
         opened: list[PreviewChange] = []
+        # noinspection PyTypeChecker
         for change in self.client.rest.paginate(
-            self.client.rest.pulls.list, lambda response: response.parsed_data, self.owner, self.name, state="open", per_page=100
+            self.client.rest.pulls.list, None, self.owner, self.name, state="open", per_page=100
         ):
             if change.base.repo.id != self.repository_id or change.state != "open":
                 raise GitHostError("The git host did not confirm the open changes.")
@@ -267,7 +271,7 @@ class EventSource:
                 PreviewChange(change.number, change.head.sha, bool(change.head.repo and change.head.repo.id == self.repository_id))
             )
         closed: set[int] = set()
-        unconfirmed = set()
+        unconfirmed: set[int] = set()
         for number in registered - {change.number for change in opened}:
             try:
                 change = self.client.rest.pulls.get(self.owner, self.name, number).parsed_data
@@ -281,6 +285,7 @@ class EventSource:
         return PreviewChanges(opened, closed, unconfirmed)
 
     def publication(self, head: str, change: int | None) -> Publication | None:
+        # noinspection PyTypeChecker
         runs = self.client.rest.paginate(
             self.client.rest.actions.list_workflow_runs,
             lambda response: response.parsed_data.workflow_runs,

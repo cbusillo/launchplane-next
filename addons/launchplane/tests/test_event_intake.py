@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import secrets
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,7 +39,7 @@ class TestSourceEvents(HttpCase):
             "repository": {"id": 12, "full_name": "owner/event"},
             "workflow_run": {"path": ".github/workflows/build.yml", "event": "push"},
         }
-        secret = b"isolated test signing value"
+        secret = secrets.token_bytes(32)
         wakes = records(self.env, event_intake.SourceWake)
         with TemporaryDirectory() as folder:
             path = Path(folder) / "webhook"
@@ -61,8 +62,9 @@ class TestSourceEvents(HttpCase):
                     [first] = event_intake.pending_wakes(self.env.registry)
                     event_intake.finish_wake(self.env.registry, first, "Waiting for source")
                     self.assertFalse(event_intake.pending_wakes(self.env.registry))
-                    replay = self.url_open(EVENT_PATH, data=body, headers=headers | {"X-Hub-Signature-256": signature})  # pyright: ignore[reportUnknownMemberType]
-                    self.assertEqual(replay.status_code, 202)
+                replay = self.url_open(EVENT_PATH, data=body, headers=headers | {"X-Hub-Signature-256": signature})  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(replay.status_code, 202)
+                with patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)):
                     [second] = event_intake.pending_wakes(self.env.registry)
                     event_intake.finish_wake(self.env.registry, first, "")
                     self.assertEqual(event_intake.pending_wakes(self.env.registry), [second])

@@ -235,10 +235,10 @@ def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *
 
 def check_publisher(asked: Asked, description: Product, source: Publisher | None) -> None:
     if asked.work is Work.MOVE or (is_control(asked.product, asked.lane) and asked.work is not Work.COPY):
-        named = requested_build(asked, description)
-        if isinstance(named, Stop):
-            raise NotABuild(named.reason)
-        if isinstance(named, tuple) and named[0] != source:
+        build_request = requested_build(asked, description)
+        if isinstance(build_request, Stop):
+            raise NotABuild(build_request.reason)
+        if isinstance(build_request, tuple) and build_request[0] != source:
             raise Refused("The publisher changed during verification. Retry the move.")
 
 
@@ -251,7 +251,7 @@ def check_event(env: api.Environment, product: ProductRecord, asked: Asked, even
     if isinstance(observed.route.file, Unread):
         raise Refused("Waiting for the preview or testing route to be read.")
     requests = records(env, MoveRequest)
-    domain = [("product_id", "=", product.id), ("lane", "=", asked.lane)]
+    domain = fields.Domain([("product_id", "=", product.ids[0]), ("lane", "=", asked.lane)])
     last = requests.search(domain, order="id desc", limit=1)
     if asked.work == Work.RETIRE:
         if (
@@ -274,7 +274,7 @@ def check_event(env: api.Environment, product: ProductRecord, asked: Asked, even
         and serving.build == publication.build
         and not serving.other_image
     ):
-        proof = requests.search([*domain, ("generation", "=", serving.generation)], limit=1)
+        proof = requests.search(domain & fields.Domain("generation", "=", serving.generation), limit=1)
         if proof and str(proof.run) == str(publication.run):
             raise EventUnchanged()
     if PREVIEW.fullmatch(asked.lane) and not active and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):

@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from threading import Event
-from typing import cast
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -15,7 +14,6 @@ from odoo.exceptions import ValidationError
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
-from werkzeug.wrappers import Request
 
 import launchplane.git_host as git_host
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -87,13 +85,13 @@ class Events(http.Controller):
         try:
             secret = SECRET.read_bytes().strip()
         except OSError:
-            secret = b""
+            secret = None
         if not secret:
             return json_response(
                 {"did": "Nothing accepted", "waiting": "Signing secret", "next_actor": "Control administrator"},
                 HTTPStatus.SERVICE_UNAVAILABLE,
             )
-        incoming = cast(Request, current.httprequest)
+        incoming = current.httprequest
         if incoming.content_length is None or incoming.content_length > BODY_LIMIT:
             return json_response(
                 {"did": "Nothing accepted", "waiting": "Bounded delivery", "next_actor": "Git host"},
@@ -208,11 +206,11 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
         previews = git.previews(registered)
         waiting = [f"Waiting to confirm whether preview-{number} closed." for number in sorted(previews.unconfirmed)]
 
-        def deliver(lane: str, build: Publication | None) -> None:
+        def deliver(lane: str, publication: Publication | None) -> None:
             if stopped.is_set():
                 raise Refused("Waiting for the lane worker to restart.")
             try:
-                admit_event(registry, product, product_id, source, lane, build)
+                admit_event(registry, product, product_id, source, lane, publication)
             except EventUnchanged:
                 return
             except Refused as error:

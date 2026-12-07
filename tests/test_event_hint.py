@@ -1,13 +1,14 @@
 import hashlib
 import hmac
 import json
+import secrets
 
 from launchplane.event_hint import BODY_LIMIT, WakeHint, signed_body, wake_hint
 
 
 def test_only_the_signed_original_body_is_accepted() -> None:
     body = b'{"action":"closed"}'
-    secret = b"fixture"
+    secret = secrets.token_bytes(32)
     signature = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
     assert signed_body(body, signature, secret)
     assert not signed_body(body + b" ", signature, secret)

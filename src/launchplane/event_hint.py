@@ -1,11 +1,12 @@
 import hashlib
 import hmac
 from dataclasses import dataclass
+from typing import Final
 
 from pydantic import BaseModel, Field, ValidationError
 
-BODY_LIMIT = 256 * 1024
-EVENT_PATH = "/git-host/events"
+BODY_LIMIT: Final = 256 * 1024
+EVENT_PATH: Final = "/git-host/events"
 
 
 class EventRepository(BaseModel):

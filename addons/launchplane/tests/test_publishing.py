@@ -158,7 +158,7 @@ class TestPublishing(TransactionCase):
         source = Publisher(**self.source)
         publication = Publication(run or 7, 1, build or self.image) if work is Work.MOVE else None
         asked = Asked(product="site", lane=lane, work=work, run=publication.run if publication else None)
-        observed = observed or LaneReading("site", lane, LaneRoute(None, None))
+        reading = observed or LaneReading("site", lane, LaneRoute(None, None))
         return self.store.keep(
             asked,
             self.env.uid,
@@ -166,7 +166,7 @@ class TestPublishing(TransactionCase):
             publication.build if publication else None,
             source,
             self.site.ids[0],
-            event=store.EventAdmission(publication, lambda: observed),
+            event=store.EventAdmission(publication, lambda: reading),
         )
 
     def test_source_events_cannot_act_on_a_production_or_arbitrary_lane(self) -> None:
@@ -198,7 +198,7 @@ class TestPublishing(TransactionCase):
             agent = self.store.admit(self.asked, self.env.uid, "agent", agent=True)
         with self.raises(Refused):
             self.event_move("testing")
-        self.assertEqual(self.store.read(agent.id).stands, "waiting")  # pyright: ignore[reportOptionalMemberAccess]
+        self.assertEqual(records(self.env, store.MoveRequest).browse(agent.id).stands, "waiting")
 
     def test_a_source_testing_move_waits_if_staff_hold_testing_after_admission(self) -> None:
         request = self.event_move("testing")
@@ -311,7 +311,7 @@ class TestPublishing(TransactionCase):
         asked = Asked(product="site", lane="preview-7", work=Work.RETIRE)
         retired = self.store.admit(asked, self.env.uid, "human-retire")
         store.reopen_preview(self.env, asked.product, self.site.ids[0], Publisher(**self.source), asked.lane)
-        self.assertEqual(self.store.read(retired.id).stands, "waiting")  # pyright: ignore[reportOptionalMemberAccess]
+        self.assertEqual(records(self.env, store.MoveRequest).browse(retired.id).stands, "waiting")
         with self.raises(Refused):
             self.event_move(asked.lane)
 
