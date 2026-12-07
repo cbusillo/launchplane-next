@@ -139,12 +139,12 @@ def routine_move_wait(env: api.Environment, product: ProductRecord) -> tuple[str
         if waiting := review_wait(review, env):
             return str(waiting["error"]), str(waiting["next_actor"])
         return "A release review awaits a decision.", "Client"
-    if testing_held(env, product.ids[0]):
+    if is_testing_held(env, product.ids[0]):
         return "Staff testing is held. Clear the hold to continue this move.", "Tester"
     return None
 
 
-def testing_held(env: api.Environment, product: int) -> bool:
+def is_testing_held(env: api.Environment, product: int) -> bool:
     return bool(
         records(env, LaneRegistration).search_count(
             [("product_id", "=", product), ("name", "=", "testing"), ("hold_since", "!=", False)], limit=1
@@ -571,7 +571,7 @@ class RequestStore:
                 preview = PREVIEW.fullmatch(asked.lane) if agent and release_scope is None else None
                 build = (
                     git_host.published_build(publisher, number, preview=int(preview[1]))
-                    if preview
+                    if preview is not None
                     else git_host.published_build(publisher, number)
                 )
             except GitHostError:
