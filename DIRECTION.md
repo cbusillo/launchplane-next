@@ -19,12 +19,12 @@ of product (Odoo and plain websites), each through one code path:
 3. **Deploy:** move a build onto the testing lane.
 4. **Promote:** move an accepted build to production, with rollback.
 5. **Back up:** before every release, take a snapshot and a PBS backup of
-   the product's LXC, and verify both. The host owns the regular scheduled
-   backups; Launchplane does not run or change them.
-6. **Restore:** refresh testing from the newest verified production backup,
-   scrubbed and checked. Going back on production is the earlier build on the
-   data as it is now. Restoring a snapshot or backup onto production loses
-   what was written since, so it is only ever the Director's decision.
+   the product's LXC, and check both. The host runs the regular scheduled
+   backups; Launchplane leaves them alone.
+6. **Restore:** give testing fresh data from the newest checked production
+   backup, scrubbed and checked. To go back on production, run the earlier
+   build on today's data. Putting an old snapshot or backup onto production
+   erases everything written since, so only the Director decides that.
 7. **Merge:** land a ready change on the product's default branch.
 8. **Decide:** record a Client's accept or reject of one exact build.
 
