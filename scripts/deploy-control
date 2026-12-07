@@ -3,12 +3,26 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 production=0
+watch_slot=
 sign_in=
 scratch=
 storage=
 probe=0
 revision=$(git rev-parse HEAD)
 paths=(deploy/odoo addons src pyproject.toml uv.lock)
+if [[ ${1:-} == --watch ]]; then
+    if [[ $# != 4 || ! $2 =~ ^[12]$ || ! $3 =~ ^[0-9a-f]{40}$ || ! -s $4 ]]; then
+        echo 'Supply a watch slot, the exact build commit and a sign-in settings file.' >&2
+        exit 2
+    fi
+    watch_slot=$2
+    revision=$3
+    if [[ $(hostname -s) != launchplane-watch || $EUID != 0 ]]; then
+        echo 'Install watch builds only on the dedicated watch guest.' >&2
+        exit 2
+    fi
+    set -- --production "$4"
+fi
 if [[ ${1:-} == --production ]]; then
     if [[ $# != 2 || ! -s $2 ]]; then
         echo 'Supply the production sign-in settings file.' >&2
@@ -22,6 +36,7 @@ if [[ ${1:-} == --production ]]; then
     sign_in=$(< "$2")
     tag=launchplane-control:$revision
     read -r -a control <<< "${LAUNCHPLANE_CONTROL_SHELL:-bash -c}"
+    if [[ -n $watch_slot ]]; then control=(bash -c); fi
 else
     read -r -a control <<< "${LAUNCHPLANE_CONTROL_SHELL:-lp-control}"
     read -r -a scratch_shell <<< "${LAUNCHPLANE_SCRATCH_SHELL:-lp-scratch}"
@@ -83,12 +98,18 @@ archive_checkout() {
 IFS= read -r -d '' prepare <<'BASH' || true
 set -euo pipefail
 revision=$1 tag=$2 scratch=$3 storage=$4 probe=$5 production=$6 sign_in=$7
+watch_slot=${8:-} driver=${9:-}
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 umask 077
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 install_root=/opt/launchplane-odoo
+project=launchplane-odoo
+if [[ -n $watch_slot ]]; then
+    install_root=/opt/launchplane-watch/$watch_slot
+    project=launchplane-watch-$watch_slot
+fi
 installed=$install_root/deploy/odoo
 target=bed
 if [[ $production == 1 ]]; then
@@ -98,7 +119,7 @@ if [[ $production == 1 ]]; then
             echo 'The production installer needs a fresh guest or its original installed revision.' >&2
             exit 1
         fi
-    elif docker volume inspect launchplane-odoo_database >/dev/null 2>&1; then
+    elif docker volume inspect "${project}_database" >/dev/null 2>&1; then
         echo 'The existing control database has no production install settings.' >&2
         exit 1
     fi
@@ -134,14 +155,19 @@ docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec \
     'test -r /opt/project/addons/launchplane/__manifest__.py && test -r /opt/project/addons/helpdesk_mgmt_team_portal_scope/__manifest__.py'
 
 mkdir -p "$install_root"
-cp -a "$stage"/{deploy,addons,src,pyproject.toml,uv.lock} "$install_root/"
+cp -a "$stage"/{addons,src,pyproject.toml,uv.lock} "$install_root/"
+if [[ -n $watch_slot ]]; then
+    git -C "$driver" archive HEAD deploy/odoo | tar -xf - -C "$install_root"
+else
+    cp -a "$stage/deploy" "$install_root/"
+fi
 if [[ $production == 0 ]]; then cp -a "$stage/tests" "$install_root/"; fi
 cd "$installed"
 install -d -m 700 private
 if [[ $production == 1 ]]; then
-    python3 production/settings.py "$sign_in" "$revision" "$candidate"
+    python3 production/settings.py "$sign_in" "$revision" "$candidate" "$watch_slot"
 fi
-if ! docker volume inspect launchplane-odoo_database >/dev/null 2>&1; then
+if ! docker volume inspect "${project}_database" >/dev/null 2>&1; then
     for password in odoo-password postgres-password; do
         if [[ ! -s private/$password ]]; then openssl rand -hex 32 > "private/$password"; fi
     done
@@ -215,8 +241,11 @@ BASH
 IFS= read -r -d '' activate <<'BASH' || true
 set -euo pipefail
 production=$2
+watch_slot=${3:-}
 export LAUNCHPLANE_UPGRADE_LOCK_WAIT=60
-cd /opt/launchplane-odoo/deploy/odoo
+install_root=/opt/launchplane-odoo
+if [[ -n $watch_slot ]]; then install_root=/opt/launchplane-watch/$watch_slot; fi
+cd "$install_root/deploy/odoo"
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
 candidate=$(docker image inspect --format '{{.Id}}' "$1")
@@ -271,9 +300,11 @@ INITIALIZE
     web=$(docker compose ps -q odoo)
     worker=$(docker compose ps -q worker)
     port=$(docker compose port odoo 8069)
-    install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
-    systemctl daemon-reload
-    systemctl enable launchplane-odoo.service
+    if [[ -z $watch_slot ]]; then
+        install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
+        systemctl daemon-reload
+        systemctl enable launchplane-odoo.service
+    fi
 fi
 port=${port/#0.0.0.0:/127.0.0.1:}
 curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
@@ -281,15 +312,20 @@ for container in "$web" "$worker"; do
     test "$(docker inspect --format '{{.Image}} {{.State.Status}}' "$container")" = "$candidate running"
 done
 if [[ $production == 1 ]]; then
-    test "$port" = "127.0.0.1:8701"
-    test "$(docker compose port odoo 8072)" = "127.0.0.1:8702"
+    port_base=$((${watch_slot:-0} * 10000))
+    test "$port" = "127.0.0.1:$((port_base + 8701))"
+    test "$(docker compose port odoo 8072)" = "127.0.0.1:$((port_base + 8702))"
     origin=$(sed -n 's/^LAUNCHPLANE_PUBLIC_ORIGIN=//p' .env)
     test "$(docker exec "$web" printenv LAUNCHPLANE_PUBLIC_ORIGIN)" = "$origin"
     test -z "$(docker exec "$web" printenv LAUNCHPLANE_DEFAULT_HOST)"
-    ./configure-sign-in --production
-    test "$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8701/launchplane/session')" = 401
+    if [[ -n $watch_slot ]]; then
+        ./configure-sign-in --watch
+    else
+        ./configure-sign-in --production
+    fi
+    test "$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://$port/launchplane/session")" = 401
     ./upgrade-offline --guard docker compose up -d --wait door
-    printf 'Launchplane is installed at %s. The HTTPS proxy uses guest port 8780.\n' "$origin"
+    printf 'Launchplane is installed at %s. Its door listens on guest port %s.\n' "$origin" "$((port_base + 8780))"
 else
     for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
         install -m 0644 "$unit" /etc/systemd/system/
@@ -298,7 +334,7 @@ else
     systemctl enable launchplane-host-renewal.timer
     systemctl restart launchplane-host-renewal.timer
 fi
-printf 'Odoo is serving on port 8701 from %s.\n' "$candidate"
+printf 'Odoo is serving on %s from %s.\n' "$port" "$candidate"
 web_name=$(docker inspect --format '{{.Name}}' "$web")
 worker_name=$(docker inspect --format '{{.Name}}' "$worker")
 printf 'LAUNCHPLANE_CONTROL_CONTAINER=%s\n' "${web_name#/}"
@@ -309,14 +345,16 @@ if [[ $production == 1 ]]; then
 set -euo pipefail
 exec 8>/run/lock/launchplane-install.lock
 flock -x 8
-mkdir -p /opt/launchplane-odoo/deploy/odoo/offline-backups
-exec 7>/opt/launchplane-odoo/deploy/odoo/offline-backups/release.lock
+install_root=/opt/launchplane-odoo
+if [[ -n ${10} ]]; then install_root=/opt/launchplane-watch/${10}; fi
+mkdir -p "$install_root/deploy/odoo/offline-backups"
+exec 7>"$install_root/deploy/odoo/offline-backups/release.lock"
 flock -x 7
 bash -c "$1" bash "${@:3}"
-bash -c "$2" bash "$4" "${8}"
+bash -c "$2" bash "$4" "${8}" "${10}"
 BASH
     archive_checkout | on_control "$install_production" "$prepare" "$activate" \
-        "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in"
+        "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in" "$watch_slot" "$PWD"
     exit 0
 fi
 archive_checkout | on_control "$prepare" "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in"
