@@ -17,7 +17,7 @@ from launchplane.secret_boundary import JsonValue, cleaned_value
 
 from .boundary import HistoryChecks, history_for_request, process_secrets
 from .inventory import InventoryUnavailable, read_running
-from .people import has_group, production_id
+from .people import has_group, is_watch_viewer, production_id
 from .requests import MoveRequest, as_request, readable_links, records, with_history
 
 
@@ -83,10 +83,8 @@ class Launchplane(http.Controller):
         env = current.env
         status = HTTPStatus.UNAUTHORIZED
         if current.session.uid and current.session.uid == env.uid:
-            administrator = production_id(env, "admin")
-            status = (
-                HTTPStatus.NO_CONTENT if env.uid == administrator and has_group(env, "base.group_system") else HTTPStatus.FORBIDDEN
-            )
+            administrator = env.uid == production_id(env, "admin") and has_group(env, "base.group_system")
+            status = HTTPStatus.NO_CONTENT if administrator or is_watch_viewer(env) else HTTPStatus.FORBIDDEN
         return http.Response(status=status, headers=[("Cache-Control", "no-store")])
 
     @http.route("/launchplane/build", type="http", auth="public", methods=["GET"], readonly=True, save_session=False)

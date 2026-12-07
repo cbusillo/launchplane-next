@@ -13,6 +13,7 @@ COPY --from=shared /authentik_sso_login /opt/extra_addons/authentik_sso_login
 COPY --from=shared /house_standard /opt/extra_addons/house_standard
 COPY --from=shared /environment_banner /opt/extra_addons/environment_banner
 COPY --from=shared /external_ids /opt/extra_addons/external_ids
+COPY --from=shared /launchplane_readonly /opt/extra_addons/launchplane_readonly
 ENV PYTHONPATH=/opt/project/src:/opt/extra_addons
 ARG LAUNCHPLANE_REVISION=development
 ARG LAUNCHPLANE_RUN_ID

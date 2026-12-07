@@ -182,6 +182,24 @@ class TestHome(TransactionCase):
         with cast(TestCase, self).assertRaises(AccessError):
             records(self.env, home.HomeProduct).with_user(client).home_wake()
 
+    def test_only_configured_watch_viewer_can_read_home_without_business_write_access(self) -> None:
+        product = self._product("watch-fixture")
+        group = self.env.ref("launchplane.group_watch_viewer")
+        viewer = self.env["res.users"].create(
+            {"name": "Viewer", "login": "home-viewer", "group_ids": [fields.Command.set(group.ids)]}
+        )
+        dashboard = records(self.env, home.HomeProduct).with_user(viewer)
+        with cast(TestCase, self).assertRaises(AccessError):
+            dashboard.home_dashboard()
+
+        self.env["ir.config_parameter"].set_int("launchplane.watch_viewer", viewer.id)
+        with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("No configured host")):
+            self.assertIn(product.id, [row["id"] for row in dashboard.home_dashboard()["rows"]])
+        self.assertEqual(dashboard.home_wake(), "")
+        self.assertFalse(viewer.has_group("base.group_system"))
+        with cast(TestCase, self).assertRaises(AccessError):
+            product.with_user(viewer).write({"label": "Changed"})
+
     def test_a_move_body_cannot_supply_the_backup_binding(self) -> None:
         answer = Moves().move("control", "testing", build="fixture", backup_binding="another-host")
         self.assertEqual(answer.status_code, 422)

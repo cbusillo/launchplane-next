@@ -38,7 +38,7 @@ from .description import product_description
 from .event_intake import oldest_wake
 from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
-from .people import has_group
+from .people import has_group, is_watch_viewer
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
@@ -423,7 +423,7 @@ def product_row(
 
 
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
-    if not is_director_session(env):
+    if not (is_director_session(env) or is_watch_viewer(env)):
         return None
     try:
         with env.cr.savepoint(flush=False):
@@ -451,7 +451,7 @@ class HomeProduct(models.Model):
     _inherit = "launchplane.product"
 
     def _check_home_access(self) -> None:
-        if not has_group(self.env, "base.group_system"):
+        if not (has_group(self.env, "base.group_system") or is_watch_viewer(self.env)):
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only administrators can open Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
 

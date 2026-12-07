@@ -10,3 +10,4 @@ agent_decisions,Agent reads their proposals,launchplane.decision,launchplane.gro
 agent_edit_proposal,Agent updates their proposal,launchplane.decision,launchplane.group_agent,u,"[('create_uid', '=', user.id), ('state', '=', 'proposed')]"
 client_questions,Client reads questions on their products,launchplane.question,launchplane.group_client,r,"[('product_id.client_id', '=', user.partner_id.id)]"
 client_decisions,Client reads decisions on their products,launchplane.decision,launchplane.group_client,r,"[('question_id.product_id.client_id', '=', user.partner_id.id), ('state', '=', 'decided')]"
+watch_questions,Watch reads questions,launchplane.question,launchplane.group_watch_viewer,r,

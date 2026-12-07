@@ -31,6 +31,13 @@ def has_group(env: api.Environment, name: str) -> bool:
     return env.user.has_group(name)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
 
 
+def is_watch_viewer(env: api.Environment) -> bool:
+    if not has_group(env, "launchplane.group_watch_viewer"):
+        return False
+    parameters = cast(Configuration, cast(object, env["ir.config_parameter"].sudo()))
+    return env.uid == parameters.get_int("launchplane.watch_viewer")
+
+
 def can_operate(env: api.Environment) -> bool:
     return not has_group(env, "launchplane.group_client") and (env.is_admin() or has_group(env, "launchplane.group_agent"))
 
