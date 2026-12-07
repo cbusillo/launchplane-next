@@ -127,8 +127,10 @@ def routine_move_wait(env: api.Environment, product: ProductRecord) -> tuple[str
         [("product_id", "=", product.id), ("lane", "in", ["testing", "production"]), ("stands", "in", ["waiting", "working"])]
     )
     lock_requests(active)
-    if active.filtered(lambda row: row.stands in ("waiting", "working") and release_bound(row)):
-        return "Release work is waiting or working.", "Release requester"
+    blocker = active.filtered(lambda row: row.stands in ("waiting", "working") and release_bound(row))[:1]
+    if blocker:
+        actor = "Lane worker" if blocker.stands == Stands.WORKING else "Release requester"
+        return "Release work is waiting or working.", str(blocker.waiting_for or actor)
     intent = requests.search(
         [("product_id", "=", product.id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
         order="id desc",
@@ -140,7 +142,7 @@ def routine_move_wait(env: api.Environment, product: ProductRecord) -> tuple[str
     if review and not review.decision:
         from .release_reviews import review_wait
 
-        if waiting := review_wait(review, env):
+        if waiting := review_wait(review, env, include_lane_work=False):
             return str(waiting["error"]), str(waiting["next_actor"])
         return "A release review awaits a decision.", "Client"
     if is_testing_held(env, product.ids[0]):
@@ -163,6 +165,16 @@ def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequ
     waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
     waiting.flush_recordset(["stands"])
     return waiting
+
+
+def next_on_lane(lane: MoveRequest) -> MoveRequest:
+    working = next((row for row in lane if row.stands == Stands.WORKING), None)
+    if working:
+        return working
+    move = next((row for row in lane if row.work != Work.REFRESH), lane[0])
+    if move.agent_move:
+        return next((row for row in lane if row.work == Work.REFRESH), move)
+    return move
 
 
 def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher, int] | Stop:
@@ -898,11 +910,7 @@ class RequestStore:
         with self.transaction() as env:
             rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["working", "waiting"])], order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
-            heads = [
-                next((row for row in lane if row.stands == "working"), None)
-                or next((row for row in lane if row.work != Work.REFRESH), lane[0])
-                for lane in rows.grouped(lambda r: (r.product, r.lane)).values()
-            ]
+            heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
             ready = [row for row in heads if not row.retry_at or row.retry_at <= now]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
             result = [as_request(row) for row in ready]
