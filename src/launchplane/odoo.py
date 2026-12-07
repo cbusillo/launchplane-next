@@ -222,12 +222,14 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
         named = credential.search(name) and mapped.get(pair) not in ("boolean", "selection")
         unclassified = text and pair not in mapped
         visitor = not restored and pair == ("website_visitor", "access_token")
-        if pair == ("mail_guest", "access_token"):
-            if restored:
-                database_uuid = env["ir.config_parameter"].sudo().get_str("database.uuid")
-                pattern = rf"^{re.escape(database_uuid or '')}:[0-9a-f]{{32}}$"
-                check = SQL("(%s ~ %s) IS NOT TRUE", column, pattern) if database_uuid else SQL("TRUE")
-                tests.setdefault(table, []).append(check)
+        if pair == ("mail_guest", "access_token") and (restored or pair not in approved):
+            database_uuid = env["ir.config_parameter"].sudo().get_str("database.uuid")
+            patterns = [rf"{re.escape(database_uuid)}:[0-9a-f]{{32}}"] if database_uuid else []
+            if not restored:
+                patterns.append(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+            pattern = "^(" + "|".join(patterns) + ")$"
+            check = SQL("(%s ~ %s) IS NOT TRUE", column, pattern) if patterns else SQL("TRUE")
+            tests.setdefault(table, []).append(check)
         elif (table, name, kind) not in nonsecret_columns and pair not in approved and not visitor and (named or unclassified):
             nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
             check = SQL(nonempty, column)

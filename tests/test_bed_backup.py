@@ -1072,7 +1072,10 @@ approved = {"x_fixture.integration": ["x_public_key_label"]}
 guests = env["mail.guest"].search([("name", "=like", "Copied chat guest %")])
 tokens = set(guests.mapped("access_token"))
 assert len(tokens) == 2 and all(tokens) and not tokens & {"invented guest token 1", "invented guest token 2"}
+testing_guest = env["mail.guest"].create({"name": "Testing guest"})
+testing_guest.flush_recordset(["access_token"])
 check_model_credentials(credential, approved, restored=False)
+testing_guest.unlink()
 guests[0].access_token = "invented guest token 1"
 env.cr.execute("ALTER TABLE x_fixture_integration ADD COLUMN opaque_payload text")
 env.cr.execute("UPDATE x_fixture_integration SET opaque_payload = %s", ("invented raw value",))
