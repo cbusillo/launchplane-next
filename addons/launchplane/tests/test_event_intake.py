@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -56,4 +57,13 @@ class TestSourceEvents(HttpCase):
                 self.assertEqual(len(wake), 1)
                 self.assertEqual(wake.repository, "owner/event")
                 self.assertIsNotNone(event_intake.oldest_wake(self.env))
+                with patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)):
+                    [first] = event_intake.pending_wakes(self.env.registry)
+                    event_intake.finish_wake(self.env.registry, first, "Waiting for source")
+                    self.assertFalse(event_intake.pending_wakes(self.env.registry))
+                    replay = self.url_open(EVENT_PATH, data=body, headers=headers | {"X-Hub-Signature-256": signature})  # pyright: ignore[reportUnknownMemberType]
+                    self.assertEqual(replay.status_code, 202)
+                    [second] = event_intake.pending_wakes(self.env.registry)
+                    event_intake.finish_wake(self.env.registry, first, "")
+                    self.assertEqual(event_intake.pending_wakes(self.env.registry), [second])
                 self.assertEqual(self.url_open("/requests").status_code, 401)  # pyright: ignore[reportUnknownMemberType]

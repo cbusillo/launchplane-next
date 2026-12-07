@@ -1,7 +1,7 @@
 import logging
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from threading import Event
@@ -11,15 +11,17 @@ from uuid import uuid4
 from docker.errors import DockerException
 from githubkit.exception import GitHubException
 from odoo import api, fields, http, models
+from odoo.exceptions import ValidationError
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
-from psycopg2 import OperationalError
+from psycopg2 import IntegrityError, OperationalError
 from werkzeug.wrappers import Request
 
+from launchplane import git_host
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import BODY_LIMIT, EVENT_PATH, WakeHint, signed_body, wake_hint
-from launchplane.git_host import EventSource, GitHostError, Publication, reader
+from launchplane.git_host import EventSource, GitHostError, PreviewChange, Publication
 from launchplane.instance import LaneReading, Reading
 from launchplane.judge import Work
 from launchplane.product import ProductError
@@ -31,11 +33,12 @@ from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import lane_host
 from .reports import Product
-from .requests import PREVIEW, LaneRegistration, records
-from .store import EventAdmission, EventUnchanged, RequestStore, reopen_preview
+from .requests import PREVIEW, records
+from .store import EventAdmission, EventUnchanged, RequestStore, reopen_preview, reserved_previews
 
 SECRET = Path("/run/secrets/launchplane-events/webhook")
 WAKE_INTERVAL = 30
+WAKE_RETRY = timedelta(minutes=5)
 _logger = logging.getLogger(__name__)
 
 
@@ -66,7 +69,7 @@ def keep_wake(env: api.Environment, hint: WakeHint) -> bool:
     lock_wake(env, hint.repository)
     model = records(env, SourceWake)
     row = model.search([("repository", "=", hint.repository)], limit=1)
-    values = {"repository_number": str(hint.repository_id), "version": uuid4().hex}
+    values = {"repository_number": str(hint.repository_id), "version": uuid4().hex, "reason": False}
     if row:
         row.write(values)
     else:
@@ -122,10 +125,11 @@ class Wake:
 def pending_wakes(registry: Registry) -> list[Wake]:
     with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
-        return [
-            Wake(str(row.repository), int(row.repository_number), str(row.version))
-            for row in records(env, SourceWake).search([], order="create_date, id")
-        ]
+        retry_before = datetime.now(UTC).replace(tzinfo=None) - WAKE_RETRY
+        due = records(env, SourceWake).search(
+            ["|", ("reason", "=", False), ("write_date", "<=", retry_before)], order="create_date, id"
+        )
+        return [Wake(str(row.repository), int(row.repository_number), str(row.version)) for row in due]
 
 
 def oldest_wake(env: api.Environment) -> datetime | None:
@@ -176,6 +180,20 @@ def admit_event(
         )
 
 
+def open_preview_publication(
+    registry: Registry, product: str, product_id: int, git: EventSource, change: PreviewChange, waiting: list[str]
+) -> Publication | None:
+    lane = f"preview-{change.number}"
+    try:
+        with registry.cursor() as cr:
+            env = api.Environment(cr, SUPERUSER_ID, {})
+            reopen_preview(env, product, product_id, git.source, lane)
+        return git.publication(change.head, change.number)
+    except GitHostError, GitHubException, Refused, ValueError:
+        waiting.append(f"Waiting for current publishing evidence for {lane}.")
+        return None
+
+
 def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
     with registry.cursor() as cr:
         env = api.Environment(cr, SUPERUSER_ID, {})
@@ -184,9 +202,8 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
             return ""
         record, source = match
         product, product_id = str(record.name), record.ids[0]
-        lanes = records(env, LaneRegistration).search([("product_id", "=", product_id)])
-        registered = {int(number[1]) for lane in lanes if (number := PREVIEW.fullmatch(str(lane.name)))}
-    with reader(source.repository, events=True) as client:
+        registered = {int(number[1]) for lane in reserved_previews(env, product_id) if (number := PREVIEW.fullmatch(lane))}
+    with git_host.reader(source.repository, events=True) as client:
         git = EventSource(client, source, wake.repository_id)
         opened, closed = git.previews(registered)
         waiting: list[str] = []
@@ -205,12 +222,8 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
             deliver(f"preview-{number}", None)
         own_changes = (row for row in opened if row.same_repository)
         for change in sorted(own_changes, key=lambda row: (row.number not in registered, row.number)):
-            lane = f"preview-{change.number}"
-            with registry.cursor() as cr:
-                env = api.Environment(cr, SUPERUSER_ID, {})
-                reopen_preview(env, product, product_id, source, lane)
-            if build := git.publication(change.head, change.number):
-                deliver(lane, build)
+            if build := open_preview_publication(registry, product, product_id, git, change, waiting):
+                deliver(f"preview-{change.number}", build)
         if build := git.testing():
             deliver("testing", build)
         return waiting[0] if waiting else ""
@@ -230,6 +243,9 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
                     reason = "Waiting for a readable product host and admission check."
                 except Refused as error:
                     reason = str(error)
+                except (ValueError, ValidationError, IntegrityError) as error:
+                    _logger.error("Source event processing failed (%s). The lane worker will continue.", type(error).__name__)
+                    reason = "Waiting for the source event to be checked."
                 finish_wake(registry, wake, reason)
         except OperationalError:
             _logger.warning("Could not read pending source events. The lane worker will retry.")

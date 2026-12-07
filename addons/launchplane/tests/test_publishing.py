@@ -200,6 +200,17 @@ class TestPublishing(TransactionCase):
             self.event_move("testing")
         self.assertEqual(self.store.read(agent.id).stands, "waiting")  # pyright: ignore[reportOptionalMemberAccess]
 
+    def test_a_source_testing_move_waits_if_staff_hold_testing_after_admission(self) -> None:
+        request = self.event_move("testing")
+        store.set_testing_hold(self.env, self.site, True)
+        self.assertIsNone(self.store.take_up(request.id))
+        waiting = records(self.env, store.MoveRequest).browse(request.id)
+        self.assertEqual(waiting.waiting_for, "Tester")
+        self.assertFalse(waiting["attempt_ids"])
+        store.set_testing_hold(self.env, self.site, False)
+        waiting.retry_at = False
+        self.assertIsNotNone(self.store.take_up(request.id))
+
     def test_source_replay_and_retirement_allow_the_same_build_after_reopening(self) -> None:
         from ..requests import MoveRequest
 
@@ -274,13 +285,14 @@ class TestPublishing(TransactionCase):
         records(self.env, MoveRequest).browse(first.id).write({"stands": "working"})
         retired = self.event_move(first.lane, work=Work.RETIRE)
         git = MagicMock()
+        git.source = Publisher(**self.source)
         git.previews.return_value = ([PreviewChange(7, "head", True)], set())
         git.publication.return_value = None
         git.testing.return_value = None
         wake = event_intake.Wake(self.source["repository"], 1, "wake")
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
-            patch.object(event_intake, "reader", return_value=nullcontext(MagicMock())),
+            patch.object(git_host, "reader", return_value=nullcontext(MagicMock())),
             patch.object(event_intake, "EventSource", return_value=git),
             patch.object(event_intake, "admit_event") as admit,
         ):
@@ -325,18 +337,22 @@ class TestPublishing(TransactionCase):
         self.event_move("preview-5")
         client = MagicMock()
         git = MagicMock()
+        git.source = Publisher(**self.source)
         publication = Publication(9, 1, self.image)
-        git.previews.return_value = ([PreviewChange(7, "head", True), PreviewChange(8, "fork", False)], {5})
-        git.publication.return_value = publication
+        git.previews.return_value = (
+            [PreviewChange(6, "expired", True), PreviewChange(7, "head", True), PreviewChange(8, "fork", False)],
+            {5},
+        )
+        git.publication.side_effect = [GitHostError("Expired artifact"), publication]
         git.testing.return_value = publication
         with (
             patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
-            patch.object(event_intake, "reader", return_value=nullcontext(client)),
+            patch.object(git_host, "reader", return_value=nullcontext(client)),
             patch.object(event_intake, "EventSource", return_value=git),
             patch.object(event_intake, "admit_event") as admit,
         ):
             reason = event_intake.reconcile(self.env.registry, event_intake.Wake(self.source["repository"], 1, "wake"), Event())
-        self.assertFalse(reason)
+        self.assertIn("preview-6", reason)
         git.previews.assert_called_once_with({5})
         self.assertEqual(
             [(call.args[-2], call.args[-1]) for call in admit.call_args_list],
