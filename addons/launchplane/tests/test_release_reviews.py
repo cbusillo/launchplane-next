@@ -713,8 +713,12 @@ class TestReleaseReviews(HttpCase):
             review.decision = False
             self.assertIsNone(self.store.take_up(routine.ids[0]))
             self.assertEqual(routine.stands, Stands.WAITING)
+            self.assertEqual(routine.waiting_for, "Client")
             self.assertFalse(routine["attempt_ids"])
 
+            refresh = self._testing_request(BASELINE, refresh=True)
+            self.assertEqual([row.id for row in self.store.next_up()], refresh.ids)
+            refresh.stands = Stands.CANCELLED
             routine.retry_at = False
             review.decision = "reject"
             self.assertIsNotNone(self.store.take_up(routine.ids[0]))
