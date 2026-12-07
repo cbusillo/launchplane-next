@@ -550,6 +550,7 @@ class TestReleaseReviews(HttpCase):
         self.product["description"] = {
             "publisher": {"repository": "owner/site", "workflow": ".github/workflows/build.yml", "image": "ghcr.io/owner/site"}
         }
+        # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="routine-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
         with (
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
@@ -575,6 +576,7 @@ class TestReleaseReviews(HttpCase):
                 self.assertEqual(row.build, BUILD)
                 self.assertFalse(row.release_changes or row["release_review_id"])
                 self.assertFalse(cancellation_permission(self.env(user=agent.ids[0], su=False), row))
+                # noinspection PyUnnecessaryCast
                 stranger = cast(models.BaseModel, new_test_user(self.env, login=f"other-{lane}", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
                 self.assertTrue(cancellation_permission(self.env(user=stranger.ids[0], su=False), row))
                 with patch.object(git_host, "published_build", side_effect=AssertionError("Replay verified again")):
