@@ -33,11 +33,11 @@ viewer = env["res.users"].create({
     "name": "Screenshot Fixture",
     "login": "screenshot-fixture",
     "password": fixture_password,
-    "dark_mode_device_dependent": True,
     "group_ids": [Command.set([
         env.ref("base.group_system").id, env.ref("launchplane.group_director").id,
     ])],
 })
+env["res.users.settings"]._find_or_create_for_user(viewer).dark_mode_device_dependent = True
 for slug, label, outcome in (
     ("example-shop", "Example Shop", Outcome.HEALTHY),
     ("example-repairs", "Example Repairs", Outcome.DOWN),
