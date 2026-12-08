@@ -37,14 +37,14 @@ test("an open Home tab shows Backup unread when the host reading expires", async
     });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
-    await click(".lp_home_identity button");
+    await click(".lp_home_desktop .lp_home_toggle");
     await advanceFrame();
-    expect(".lp_home_detail dd:nth-of-type(2)").toHaveText("3 min ago");
+    expect(".lp_home_desktop .lp_home_detail dd:nth-of-type(2)").toHaveText("3 min ago");
 
     clock = 2000;
     await advanceTime(1000);
     await advanceFrame();
-    expect(".lp_home_detail dd:nth-of-type(2)").toHaveText("Backup unread");
+    expect(".lp_home_desktop .lp_home_detail dd:nth-of-type(2)").toHaveText("Backup unread");
     expect(reads).toBe(1);
 });
 
@@ -79,4 +79,35 @@ test("an open Home tab follows new, aging and processed source wakes", async () 
     await advanceTime(1000);
     await advanceFrame();
     expect(".lp_home_wake").toHaveCount(0);
+});
+
+test("Home keeps reading fresh checks after removing the Refresh button", async () => {
+    const at = Date.parse("2026-12-04T18:00:00Z");
+    let elapsed = 0;
+    let state = "Healthy";
+    patch(performance, { now: () => elapsed });
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_dashboard", () => {
+        const observed = new Date(at + elapsed).toISOString();
+        return {
+            at: observed,
+            rows: [{
+                id: 1,
+                name: "Fixture",
+                previews: [],
+                preview: { label: "" },
+                testing: { label: "" },
+                production: { label: state, observed },
+            }],
+        };
+    });
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+    expect('.lp_home_product[data-state="Healthy"]').toHaveCount(1);
+
+    state = "Down";
+    elapsed = 60_000;
+    await advanceTime(elapsed);
+    await advanceFrame();
+    expect('.lp_home_product[data-state="Down"]').toHaveCount(1);
 });

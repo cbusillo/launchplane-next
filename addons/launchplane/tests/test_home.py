@@ -35,6 +35,23 @@ from ..requests import MoveRequest, records
 
 
 class TestHome(TransactionCase):
+    def test_watch_fixtures_show_both_days_without_overriding_production_home(self) -> None:
+        with TemporaryDirectory() as temporary:
+            day = Path(temporary) / "day"
+            with patch.object(home, "WATCH_DAY", day):
+                day.write_text("bad\n")
+                with patch.dict(os.environ, {"LAUNCHPLANE_PUBLIC_ORIGIN": "https://launchplane-production.shinycomputers.com"}):
+                    self.assertNotIn("watch", self._dashboard())
+                with patch.dict(os.environ, {"LAUNCHPLANE_PUBLIC_ORIGIN": home.WATCH_ORIGIN}):
+                    bad = self._dashboard()
+                    day.write_text("good\n")
+                    good = self._dashboard()
+                    self.assertNotEqual(good["watch"], bad["watch"])
+                    self.assertNotEqual([row["production"] for row in good["rows"]], [row["production"] for row in bad["rows"]])
+                    self.assertEqual([row["id"] for row in good["rows"]], [row["id"] for row in bad["rows"]])
+                    day.write_text("invalid\n")
+                    self.assertNotIn("watch", self._dashboard())
+
     def _product(self, name: str) -> Product:
         admin = self.env.ref("base.user_admin")
         return records(self.env, Product).create({"name": name, "client_id": admin["partner_id"].id, "responsible_id": admin.id})

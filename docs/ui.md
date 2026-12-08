@@ -31,7 +31,7 @@ The accepted mockup is revision 4 on the [Launchplane home mockups](https://clau
 9. **Truncate the title, never the age or the reason.** The end of a line is usually the part that matters.
 10. **Every element says what it is for.** If no one can say what a block is for, or which protection it serves, it goes.
 
-For a product registered without a host, set **Public production address** on its product form. Use the final HTTPS address if the site redirects to another host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Refresh Home to pick up the next result.
+For a product registered without a host, set **Public production address** on its product form. Use the final HTTPS address if the site redirects to another host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 30 seconds.
 
 An anonymous access refusal or a redirect to a known sign-in page on the same site counts as answering.
 
@@ -52,6 +52,22 @@ A short checker outage can fall entirely between the two HTTPS reference probes.
 - Look at it rendered, at desktop and phone width and in dark mode, before calling it done.
 - Keep what the Director likes unless a review shows it is actually broken. A review can say what is wrong; it cannot say what he likes.
 - Native Odoo views first (list, form, chatter, activities). Custom components only where the native view cannot meet these rules.
+
+## Watch Home
+
+After pinning a pull request on the dedicated watch guest, run the pinned
+slot's `addons/launchplane/cli/watch-home good` or
+`addons/launchplane/cli/watch-home bad` as root. The watch status header
+shows the slot under `/opt/launchplane-watch`. Reload Home to see the ten
+invented products for that day. Switching builds starts with a fresh slot.
+
+The ages, activity and ticket totals, release summaries, seven-day uptime,
+and illustrated action buttons in the watch fixture come from revision 4.
+The illustrated buttons and links have no effect. The ordinary dashboard shows
+recorded questions, recent release results, backups and current lane health.
+Its live count, release totals and week lines need their own observations
+before they can be shown. Home follows the operating system's light or dark
+appearance.
 
 ## Capture a screen
 
