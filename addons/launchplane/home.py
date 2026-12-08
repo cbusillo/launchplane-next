@@ -483,27 +483,28 @@ def _since(last_look: str | bool | None, env: api.Environment) -> datetime | Non
         saved = env.user.sudo()["launchplane_home_seen_at"]
         return saved if isinstance(saved, datetime) else None
     try:
-        if isinstance(last_look, str):
-            return datetime.fromisoformat(last_look).astimezone(UTC).replace(tzinfo=None)
+        return datetime.fromisoformat(str(last_look)).astimezone(UTC).replace(tzinfo=None)
     except ValueError:
-        last_look = None
-    # noinspection PyProtectedMember,PyUnresolvedReferences
-    raise ValidationError(env._("Home could not read the time of the previous look."))  # pyright: ignore[reportUnknownMemberType]
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        raise ValidationError(env._("Home could not read the time of the previous look.")) from None  # pyright: ignore[reportUnknownMemberType]
 
 
 def _changes_since(env: api.Environment, products: list[int], since: datetime | None) -> tuple[dict[str, Any] | None, set[int]]:
     if since is None:
         return None, set()
+    domain = fields.Domain.AND(  # pyright: ignore[reportUnknownMemberType]
+        [
+            fields.Domain("product_id", "in", products),
+            fields.Domain("work", "=", Work.MOVE.value),
+            fields.Domain("stands", "in", [Stands.DONE.value, Stands.FAILED.value]),
+            fields.Domain("ended_at", ">=", since),
+            fields.Domain("attempt_ids", "!=", False),
+        ]
+    )
     moves = cast(
         list[tuple[int, str, str, int]],
         records(env, MoveRequest).read_group(  # pyright: ignore[reportUnknownMemberType]
-            [
-                ("product_id", "in", products),
-                ("work", "=", Work.MOVE.value),
-                ("stands", "in", [Stands.DONE.value, Stands.FAILED.value]),
-                ("ended_at", ">=", since),
-                ("attempt_ids", "!=", False),
-            ],
+            domain,
             groupby=["product_id", "lane", "stands"],
             aggregates=["__count"],
         ),
@@ -622,7 +623,7 @@ class HomeProduct(models.Model):
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only a signed-in administrator can record a look at Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
         user = self.env.user.sudo()
-        now = fields.Datetime.now()
+        now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
         previous = user["launchplane_home_seen_at"]
         if not previous or previous < now:
             user.write({"launchplane_home_seen_at": now})

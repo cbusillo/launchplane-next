@@ -87,7 +87,7 @@ class TestHome(TransactionCase):
         )
         home_model = records(self.env, home.HomeProduct)
         dashboard = home_model.with_user(admin)
-        previous = fields.Datetime.now() - timedelta(hours=1)
+        previous = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(hours=1)
         self._move(product, ended_at=previous + timedelta(minutes=20))
         self._move(product, stands="failed", ended_at=previous + timedelta(minutes=35))
         self._move(untouched, ended_at=previous - timedelta(minutes=1))
