@@ -1,4 +1,5 @@
 import base64
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
@@ -104,7 +105,7 @@ class GuestBackup:
                 method,
                 f"{self.origin}/api2/json{path}",
                 params=fields if method == "GET" else None,
-                data=fields if method == "POST" else None,
+                data=fields if method in ("POST", "PUT") else None,
                 allow_redirects=False,
                 timeout=REQUEST_TIMEOUT,
             )
@@ -126,6 +127,31 @@ class GuestBackup:
         config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
         if config.get("hostname") != hostname:
             raise GuestBackupError("The bound LXC reports a different hostname.")
+
+    def restore_stopped(self, archive: str, *, destination: int, hostname: str, pool: str, storage: str, network: str) -> str:
+        if destination == self.vmid or not re.fullmatch(r"lp[0-9]*-[a-z0-9-]+", hostname):
+            raise GuestBackupError("Restore requires a new, explicitly named disposable guest.")
+        if "link_down=1" not in network.split(","):
+            raise GuestBackupError("The restore requires a link-down network while Proxmox reads the archived configuration.")
+        if not any(
+            entry.volid == archive and entry.verification is not None and entry.verification.state == "ok"
+            for entry in self.archives()
+        ):
+            raise GuestBackupError("The restore did not identify a checked backup of the bound LXC.")
+        task = self.ask(
+            "POST",
+            f"{self.node}/lxc",
+            vmid=destination,
+            hostname=hostname,
+            pool=pool,
+            ostemplate=archive,
+            restore=1,
+            storage=storage,
+            start=0,
+            onboot=0,
+            net0=network,
+        )
+        return self.require_task(task)
 
     def bind_data_volume(self, mounted: str) -> None:
         config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))

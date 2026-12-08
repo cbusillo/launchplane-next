@@ -69,3 +69,22 @@ def test_storage_binding_rejects_another_guests_root_even_with_the_same_hostname
     volumes = {"hostname": "fixture", "rootfs": "bed:other-root,size=2G"}
     with patch.object(guest, "ask", return_value=volumes), pytest.raises(GuestBackupError):
         guest.bind_data_volume("pool/data/fixture-root[/srv/launchplane/data]")
+
+
+def test_restore_cannot_overwrite_the_lxc_it_captured(guest: GuestBackup) -> None:
+    with patch.object(guest, "ask") as ask, pytest.raises(GuestBackupError):
+        guest.restore_stopped(
+            "unused", destination=guest.vmid, hostname="lp-fixture", pool="fixture", storage="bed", network="link_down=1"
+        )
+    ask.assert_not_called()
+
+
+def test_restore_refuses_an_archive_for_another_guest(guest: GuestBackup) -> None:
+    other_id = guest.vmid + 1
+    archive = f"{guest.storage}:backup/ct/{other_id}/fixture"
+    row = {"vmid": other_id, "volid": archive, "ctime": 1700000000, "size": 1024, "verification": {"state": "ok"}}
+    with patch.object(guest, "ask", return_value=[row]) as ask, pytest.raises(GuestBackupError):
+        guest.restore_stopped(
+            archive, destination=other_id + 1, hostname="lp-fixture", pool="fixture", storage="bed", network="link_down=1"
+        )
+    assert all(call.args[0] == "GET" for call in ask.call_args_list)
