@@ -1,0 +1,145 @@
+$lp-light: (
+    page: #f6f7f9,
+    bar: #fff,
+    card: #fff,
+    border: #d6dae0,
+    divider: #eceef1,
+    text: #1f2937,
+    strong: #111827,
+    muted: #4b5563,
+    link: #1d4ed8,
+    brand: #1d4ed8,
+    nav-on: #eef2ff,
+    nav-text: #1e3a8a,
+    green: #15803d,
+    idle: #64748b,
+    down-row: #fef6f6,
+    red: #991b1b,
+    red-bg: #fde8e8,
+    red-line: #f5b5b5,
+    amber: #854d0e,
+    amber-bg: #fef3c7,
+    blue: #1e40af,
+    blue-bg: #e0edff,
+    gray: #374151,
+    gray-bg: #eef0f6,
+);
+
+$lp-dark: (
+    page: #0f1419,
+    bar: #131a21,
+    card: #151c23,
+    border: #334155,
+    divider: #1f2a36,
+    text: #d1d5db,
+    strong: #f9fafb,
+    muted: #a3acb9,
+    link: #93c5fd,
+    brand: #2563eb,
+    nav-on: #1e293b,
+    nav-text: #dbeafe,
+    green: #4ade80,
+    idle: #94a3b8,
+    down-row: #2a1313,
+    red: #fca5a5,
+    red-bg: #3f1212,
+    red-line: #7f1d1d,
+    amber: #fcd34d,
+    amber-bg: #2e2108,
+    blue: #93c5fd,
+    blue-bg: #0f1d33,
+    gray: #c7d2fe,
+    gray-bg: #1e2533,
+);
+
+$lp-body-font: "Inter", system-ui, sans-serif;
+$lp-heading-font: "Space Grotesk", system-ui, sans-serif;
+$lp-control-radius: 6px;
+$lp-card-radius: 12px;
+$lp-detail-radius: 10px;
+$lp-action-height: 32px;
+$lp-action-tap-height: 44px;
+$lp-primary-outline: 1.5px;
+$lp-secondary-outline: 1px;
+
+$o-webclient-color-scheme: bright !default;
+$lp-palette: $lp-light;
+
+@if $o-webclient-color-scheme == dark {
+    $lp-palette: $lp-dark;
+}
+
+@function lp-color($name) {
+    @return map-get($lp-palette, $name);
+}
+
+@mixin lp-colors($palette) {
+    @each $name, $value in $palette {
+        --lp-#{$name}: #{$value};
+    }
+}
+
+$o-font-family-sans-serif: o-add-unicode-support-font($lp-body-font);
+$o-headings-font-family: o-add-unicode-support-font($lp-heading-font);
+$o-main-text-color: lp-color(text);
+$o-main-headings-color: lp-color(strong);
+$o-main-color-muted: lp-color(muted);
+$o-main-link-color: lp-color(link);
+$o-brand-primary: lp-color(brand);
+$o-action: lp-color(link);
+$o-component-active-color: lp-color(nav-text);
+$o-component-active-bg: lp-color(nav-on);
+$o-border-color: lp-color(border);
+$o-view-background-color: lp-color(card);
+$o-webclient-background-color: lp-color(page);
+$o-navbar-background: lp-color(bar);
+$o-navbar-entry-color: lp-color(muted);
+$o-navbar-entry-color--hover: lp-color(nav-text);
+$o-navbar-entry-bg--hover: lp-color(nav-on);
+$o-navbar-brand-color: lp-color(strong);
+$o-border-radius: $lp-control-radius;
+$o-border-radius-lg: $lp-control-radius;
+$o-border-radius-xl: $lp-card-radius;
+$modal-content-border-radius: $lp-card-radius;
+
+@mixin lp-action {
+    --lp-action-color: var(--lp-muted);
+    --lp-action-border: var(--lp-idle);
+    --lp-action-outline: #{$lp-secondary-outline};
+    min-height: $lp-action-height;
+    padding: 0 14px;
+    border: $lp-secondary-outline solid var(--lp-action-border);
+    box-shadow: inset 0 0 0 calc(var(--lp-action-outline) - #{$lp-secondary-outline}) var(--lp-action-border);
+    border-radius: $lp-control-radius;
+    background: transparent;
+    color: var(--lp-action-color);
+    font-size: 13px;
+    font-weight: 600;
+
+    &:hover, &:active {
+        background: var(--lp-nav-on);
+        color: var(--lp-action-color);
+    }
+
+    &:focus-visible {
+        outline: 2px solid var(--lp-link);
+        outline-offset: 2px;
+    }
+
+    @media (max-width: 767px) {
+        position: relative;
+        margin-block: ($lp-action-tap-height - $lp-action-height) * .5;
+
+        &::before {
+            position: absolute;
+            inset: (($lp-action-height - $lp-action-tap-height) * .5 - $lp-secondary-outline) 0;
+            content: "";
+        }
+    }
+}
+
+@mixin lp-primary-action {
+    --lp-action-color: var(--lp-link);
+    --lp-action-border: var(--lp-link);
+    --lp-action-outline: #{$lp-primary-outline};
+}
