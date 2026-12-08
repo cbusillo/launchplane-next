@@ -38,7 +38,7 @@ from .description import product_description
 from .event_intake import oldest_wake
 from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
-from .people import has_group
+from .people import has_group, is_watch_viewer
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
@@ -391,16 +391,17 @@ def product_row(
 
     last_production = latest.get((product_id, "production"))
     testing, production = cards.pop("testing"), cards.pop("production")
-    host = product["host_id"]
-    if not host and not registered and not checks and (address := product["public_address"]):
+    details = product.sudo() if is_watch_viewer(product.env) else product
+    host = details["host_id"]
+    if not host and not registered and not checks and (address := details["public_address"]):
         production = public_card(production, Target(address, description.health_path), public)
     previews_unread = not cards and host and (observed.unavailable or host.name in observed.failed_hosts)
     backup = (
         describe_backup(
-            product.backup_binding or "",
+            details.backup_binding or "",
             control_backup_subject() if product.name == CONTROL_PRODUCT else observed.production_subjects.get(product_id),
         )
-        if product.backup_binding or product.name == CONTROL_PRODUCT or description.database is not None
+        if details.backup_binding or product.name == CONTROL_PRODUCT or description.database is not None
         else {"backup_status": "", "backup": ""}
     )
     return {
@@ -425,13 +426,15 @@ def product_row(
 
 
 def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any] | None:
-    if not is_director_session(env):
+    viewer = is_watch_viewer(env)
+    if not (is_director_session(env) or viewer):
         return None
     try:
         with env.cr.savepoint(flush=False):
-            action = env.ref("launchplane.action_needs_you").read(
-                ["context", "domain", "name", "path", "res_model", "target", "type", "views"]
-            )[0]
+            action_model = env.ref("launchplane.action_needs_you")
+            if viewer:
+                action_model = action_model.sudo()
+            action = action_model.read(["context", "domain", "name", "path", "res_model", "target", "type", "views"])[0]
             scope = fields.Domain("product_id", "in", products) | fields.Domain("product_id", "=", False)
             domain = fields.Domain(literal_eval(action["domain"])) & scope
             # noinspection PyProtectedMember
@@ -471,7 +474,7 @@ class HomeProduct(models.Model):
     _inherit = "launchplane.product"
 
     def _check_home_access(self) -> None:
-        if not has_group(self.env, "base.group_system"):
+        if not (has_group(self.env, "base.group_system") or is_watch_viewer(self.env)):
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only administrators can open Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
 

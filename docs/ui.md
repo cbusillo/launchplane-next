@@ -68,3 +68,15 @@ recorded questions, recent release results, backups and current lane health.
 Its live count, release totals and week lines need their own observations
 before they can be shown. Home follows the operating system's light or dark
 appearance.
+
+## Capture a screen
+
+With Docker Compose running, install the headless browser once with `uv run playwright install chromium`. Then run:
+
+```sh
+uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
+```
+
+Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs.
+
+The watch instance uses the beds Authentik application. After installing a watch slot, run `configure-watch-viewer SLOT VERIFIED_EMAIL` on the watch guest with the existing viewer's verified Authentik address. The same account can be configured again after a watch slot is rebuilt.

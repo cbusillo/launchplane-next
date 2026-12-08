@@ -58,6 +58,7 @@ services:
       target: ${LAUNCHPLANE_BUILD_TARGET:-bed}
       additional_contexts:
         shared: https://github.com/cbusillo/odoo-shared-addons.git#d07d6add72bcaa6514a2f7bf47513a8050f0f94b
+        oca_web: https://github.com/OCA/web.git#2486b3af84d34e4944f7dc3b8a3453ca2ecd0291
     command: ["/bin/sh", "-ec", 'exec odoo -c /etc/odoo.conf --workers="$$((2 * $$(nproc) + 1))" $${ODOO_HTTP_LOGGER:+--log-handler="$$ODOO_HTTP_LOGGER"}']
     ports:
       - "${ODOO_LISTEN_ADDRESS:-127.0.0.1}:8701:8069"

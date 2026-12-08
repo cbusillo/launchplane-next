@@ -32,3 +32,8 @@ access_admin_backups,Administrator reads backup evidence,launchplane.backup,base
 access_staff_backups,Staff reads backup evidence,launchplane.backup,launchplane.group_staff,r,
 access_client_backups,Client reads product backup evidence,launchplane.backup,launchplane.group_client,r,"[('product_id', 'access', 'read')]"
 access_agent_backups,Agent reads backup evidence,launchplane.backup,launchplane.group_agent,r,
+access_watch_lanes,Watch reads lanes,launchplane.lane,launchplane.group_watch_viewer,r,
+access_watch_registration,Watch reads registered lanes,launchplane.lane.registration,launchplane.group_watch_viewer,r,
+access_watch_requests,Watch reads requests,launchplane.request,launchplane.group_watch_viewer,r,
+access_watch_backups,Watch reads backup evidence,launchplane.backup,launchplane.group_watch_viewer,r,
+access_watch_hosts,Watch reads hosts,launchplane.host,launchplane.group_watch_viewer,r,

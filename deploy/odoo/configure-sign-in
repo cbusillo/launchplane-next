@@ -1,7 +1,8 @@
 #!/bin/bash
 configure_sign_in() {
-    local settings=sign-in.json production=0
-    if [[ ${1:-} == --production ]]; then
+    local settings=sign-in.json production=0 watch=0
+    if [[ ${1:-} == --watch ]]; then watch=1; fi
+    if [[ ${1:-} == --production || $watch == 1 ]]; then
         settings=private/production-sign-in.json
         production=1
         shift
@@ -9,7 +10,7 @@ configure_sign_in() {
         echo 'Run the production installer to configure sign-in on this guest.' >&2
         return 1
     fi
-    "$@" docker compose run --rm -T -e "PRODUCTION_SIGN_IN=$production" \
+    "$@" docker compose run --rm -T -e "PRODUCTION_SIGN_IN=$production" -e "LAUNCHPLANE_WATCH=$watch" \
         -v "$PWD/$settings:/run/sign-in.json:ro" odoo \
         odoo shell -c /etc/odoo.conf --no-http --max-cron-threads=0 <<'PY'
 import json
@@ -23,6 +24,7 @@ from launchplane.control_release import PRODUCT
 settings = json.loads(Path("/run/sign-in.json").read_text())
 authentik = settings["authentik"]
 production = os.environ["PRODUCTION_SIGN_IN"] == "1"
+watch = os.environ["LAUNCHPLANE_WATCH"] == "1"
 if production:
     authentik["callback_mode"] = "existing_user"
 env["authentik.sso.config"].apply_from_values(authentik)
@@ -67,6 +69,24 @@ if production:
         raise SystemExit("More than one interactive administrator is configured.")
     parameters.set_int("launchplane.production_admin", administrator.id)
 
+if watch:
+    products = env["launchplane.product"]
+    if not products.search_count([("name", "=", "example-watch-shop")]):
+        partner = env["res.partner"].create({"name": "Avery Example", "email": "avery@example.invalid"})
+        product = products.create({
+            "name": "example-watch-shop", "label": "Example Watch Shop",
+            "client_id": partner.id, "responsible_id": env.ref("base.user_root").id,
+        })
+        question = env["launchplane.question"].create({
+            "subject": "What should the example shop show on its home page?",
+            "recommendation": "Show the sample inventory first.",
+            "product_id": product.id,
+        })
+        env["launchplane.decision"].create({
+            "question_id": question.id,
+            "reading": "Show the sample inventory first.",
+        })
+elif production:
     products = env["launchplane.product"]
     product = products.search([("name", "=", PRODUCT)])
     label = "Launchplane"
@@ -86,8 +106,8 @@ PY
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     set -eu
     cd "$(dirname "$0")"
-    if [[ ${1:-} == --production ]]; then
-        configure_sign_in --production ./upgrade-offline --guard
+    if [[ ${1:-} == --production || ${1:-} == --watch ]]; then
+        configure_sign_in "$1" ./upgrade-offline --guard
     else
         configure_sign_in ./upgrade-offline --guard
     fi
