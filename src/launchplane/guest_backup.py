@@ -156,14 +156,17 @@ class GuestBackup:
     def bind_data_volume(self, mounted: str) -> None:
         config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
         disk = mounted.partition("[")[0].rsplit("/", 1)[-1]
-        volumes = [
-            (key, value.partition(",")[0])
-            for key, value in config.items()
-            if isinstance(value, str)
-            and value.partition(",")[0].partition(":")[2] == disk
-            and disk
-            and (key == "rootfs" or (key.startswith("mp") and "backup=1" in value.split(",")))
-        ]
+        volumes: list[tuple[str, str]] = []
+        for key, value in config.items():
+            if not isinstance(value, str):
+                continue
+            volume, _, options = value.partition(",")
+            if (
+                disk
+                and volume.partition(":")[2] == disk
+                and (key == "rootfs" or (key.startswith("mp") and "backup=1" in options.split(",")))
+            ):
+                volumes.append((key, volume))
         if len(volumes) != 1:
             raise GuestBackupError("The running data is not on a backed-up volume of the bound LXC.")
         self.data_volume = volumes[0]

@@ -93,11 +93,11 @@ def update_outcome_is_unknown(move: Move, copy: DataSet) -> bool:
 
 
 def started_on(move: Move, data_set: str) -> set[str]:
-    return {
-        action.container
-        for action in move.done
-        if isinstance(action, steps.StartInstance) and action.use is not None and action.use.data_set == data_set
-    }
+    started: set[str] = set()
+    for action in move.done:
+        if isinstance(action, steps.StartInstance) and action.use is not None and action.use.data_set == data_set:
+            started.add(action.container)
+    return started
 
 
 def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided:
