@@ -13,6 +13,7 @@ body:has(.o_database_list) {
     .o_database_list {
         --#{$prefix}border-color: var(--lp-border);
         --#{$prefix}secondary-color: var(--lp-muted);
+        --portal-primary-color: var(--lp-link);
         border: 1px solid var(--lp-border) !important;
         border-radius: $lp-card-radius;
         background: var(--lp-card) !important;
@@ -47,7 +48,8 @@ body:has(.o_database_list) {
 
         .btn-primary {
             @include lp-action;
-            @include lp-primary-action;
+            --portal-primary-color: var(--lp-brand);
+            --portal-text-color: #fff;
         }
     }
 }

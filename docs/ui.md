@@ -86,10 +86,11 @@ The watch instance uses the beds Authentik application. After installing a watch
 
 The `launchplane_theme` addon holds the colors, Inter and Space Grotesk, and
 corner sizes. Home and Odoo's native screens use the Odoo appearance setting.
+Lists, forms, and wizards use Odoo's compact layout with rounded surfaces.
 The addon also styles Odoo's own sign-in form. The watch and production sign-in
 flow opens Authentik's hosted page, whose appearance is set in Authentik.
 
 Home's decision buttons use 32 px outlined buttons with 6 px corners. The main
 action has a 1.5 px blue outline and blue text. The second has a 1 px gray
-outline and gray text. On phones the tap area is 44 px tall. The first theme
-watch shows the same rule on native Odoo forms and wizards for Chris to review.
+outline and gray text. On phones the tap area is 44 px tall. The form and wizard
+treatment is provisional while Chris compares the outlined and solid primary actions.

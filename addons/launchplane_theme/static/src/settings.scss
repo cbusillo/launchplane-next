@@ -100,6 +100,7 @@ $o-navbar-brand-color: lp-color(strong);
 $o-border-radius: $lp-control-radius;
 $o-border-radius-lg: $lp-control-radius;
 $o-border-radius-xl: $lp-card-radius;
+$modal-content-border-radius: $lp-card-radius;
 
 @mixin lp-action {
     --lp-action-color: var(--lp-muted);
