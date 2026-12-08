@@ -4,6 +4,7 @@ import { useService } from "@web/core/utils/hooks";
 
 const MINUTE = 60_000;
 const DASHBOARD_INTERVAL = 30_000;
+const LOOK_DELAY = 10_000;
 const statuses = {
     Down: { rank: 0, tone: "danger" },
     "Release failed": { rank: 1, tone: "warning" },
@@ -48,9 +49,13 @@ class Home extends Component {
         this.ui = useService("ui");
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
-            open: null, questions: null, oldestWake: "", watch: null,
+            open: null, questions: null, oldestWake: "", watch: null, look: null,
         });
-        useListener(document, "visibilitychange", () => this.update());
+        useListener(document, "visibilitychange", () => {
+            this.visibleSince = undefined;
+            this.lookSaved = false;
+            this.update();
+        });
         const timer = window.setInterval(() => this.update(), 1000);
         onWillDestroy(() => window.clearInterval(timer));
         onMounted(() => this.refresh());
@@ -60,6 +65,7 @@ class Home extends Component {
         if (document.hidden) {
             return;
         }
+        this.checkLook();
         if (!this.refreshing && performance.now() - this.lastAttempt >= DASHBOARD_INTERVAL) {
             void this.refresh();
             return;
@@ -67,6 +73,26 @@ class Home extends Component {
         this.tick();
         if (!this.refreshing) {
             void this.pollWake();
+        }
+    }
+
+    checkLook() {
+        if (document.hidden || !this.lookAt || this.state.failed || this.recordingLook || this.lookSaved) {
+            return;
+        }
+        const now = performance.now();
+        this.visibleSince ??= now;
+        if (now - this.visibleSince >= LOOK_DELAY) {
+            this.recordingLook = true;
+            this.lookSaved = true;
+            void this.orm.call("launchplane.product", "home_seen", [this.lookAt])
+                .catch(() => {
+                    this.lookSaved = false;
+                    this.visibleSince = undefined;
+                })
+                .finally(() => {
+                    this.recordingLook = false;
+                });
         }
     }
 
@@ -107,7 +133,11 @@ class Home extends Component {
         this.refreshing = true;
         this.lastAttempt = performance.now();
         try {
-            const data = await this.orm.call("launchplane.product", "home_dashboard");
+            const args = this.lookBaseline === undefined ? [] : [this.lookBaseline];
+            const data = await this.orm.call("launchplane.product", "home_dashboard", args);
+            this.lookBaseline ??= data.look?.at || false;
+            this.lookAt = data.lookAt;
+            this.state.look = data.look || null;
             this.state.rows = data.rows;
             this.state.questions = data.questions;
             this.state.oldestWake = data.oldestWake || "";
@@ -118,10 +148,25 @@ class Home extends Component {
             this.tick();
         } catch {
             this.state.failed = true;
+            this.visibleSince = undefined;
         } finally {
             this.state.loading = false;
             this.refreshing = false;
+            this.checkLook();
         }
+    }
+
+    get sinceTitle() {
+        if (this.state.watch) {
+            return "Since 8:15 AM";
+        }
+        if (!this.state.look) {
+            return "Releases since last look";
+        }
+        const date = new Date(this.state.look.at);
+        const today = date.toDateString() === new Date().toDateString();
+        const format = today ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric" };
+        return `Since ${date.toLocaleString(undefined, format)}`;
     }
 
     age(value) {
@@ -150,12 +195,18 @@ class Home extends Component {
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
             const testing = this.cell(row.testing, "Testing");
-            const production = this.cell(row.production, "Production");
+            const backupExpired = row.backup_valid_until && this.age(row.backup_valid_until) >= 0;
+            const backupStatus = backupExpired ? "Backup unread" : row.backup_status;
+            const production = this.cell(
+                row.production.label === "Healthy" && backupStatus
+                    ? { ...row.production, label: backupStatus }
+                    : row.production,
+                "Production"
+            );
             const lanes = [preview, testing, production];
             const state = worst(lanes);
             const openQuestions = questions?.by_product[row.id];
             const questionCount = row.questionCount ?? (questions?.total === null ? null : (openQuestions?.count ?? 0));
-            const backupExpired = row.backup_valid_until && this.age(row.backup_valid_until) >= 0;
             return {
                 ...row,
                 previews,
@@ -167,7 +218,7 @@ class Home extends Component {
                 questionTone: state.tone === "danger" ? "danger" : state.tone === "warning" ? "warning" : "waiting",
                 firstQuestion: openQuestions?.first,
                 backup_reason: backupExpired ? "Host status expired." : row.backup_reason,
-                backup_status: backupExpired ? "Backup unread" : row.backup_status,
+                backup_status: backupStatus,
                 backup: backupExpired ? "" : row.backup,
             };
         });
@@ -184,13 +235,15 @@ class Home extends Component {
         const state = checked.length ? worst(checked) : null;
         const unavailable = "Unavailable";
         const watching = this.state.watch;
-        const healthy = checked.filter((cell) => !["Down", "Stuck"].includes(cell.label)).length;
+        const serving = checked.filter((cell) => !["Down", "Stuck"].includes(cell.label)).length;
         const notLive = production.length - checked.length;
         const allHealthy = checked.length && production.every((cell) => ["Healthy", "Not live"].includes(cell.label));
         const productionValue = down ? `${down} Down` : allHealthy ? "All healthy" :
             state?.label === "Healthy" ? `${checked.length} Healthy` : state?.label || "No production check yet";
-        const liveValue = watching ? `${healthy} of ${checked.length}` : unavailable;
-        const releases = watching?.releases || unavailable;
+        const liveValue = watching ? `${serving} of ${checked.length}` : unavailable;
+        const look = this.state.look;
+        const total = look ? `${look.releases} ${look.releases === 1 ? "release" : "releases"}` : unavailable;
+        const releases = watching?.releases || (look?.failed ? `${total} · ${look.failed} failed` : total);
         const awaiting = rows.filter((row) => row.testing.label === "Awaiting approval").length;
         return {
             desktop: [...pinned, ...rows.filter((row) => !pinned.includes(row))],
@@ -198,12 +251,12 @@ class Home extends Component {
             calm: rows.filter((row) => !attention.includes(row)),
             tiles: [
                 { title: "Production", value: productionValue, tone: state?.tone },
-                { title: "Live and healthy", value: liveValue },
-                { title: watching ? "Since 8:15 AM" : "Releases since last look", value: releases },
+                { title: "Live and serving", value: liveValue },
+                { title: this.sinceTitle, value: releases, className: "lp_home_release_count" },
                 { title: "Awaiting approval", value: watching ? awaiting : unavailable },
             ],
-            summaryLive: watching ? `${liveValue} live healthy · ${notLive} not live` : "",
-            summarySince: watching ? `Since 8:15 AM · ${releases}` : "",
+            summaryLive: watching ? `${liveValue} live and serving · ${notLive} not live` : "",
+            summarySince: watching || look ? `${this.sinceTitle} · ${releases}` : "",
         };
     }
 

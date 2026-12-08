@@ -24,8 +24,8 @@ check_pr() {
 }
 
 render_route() {
-    local slot=$1 selection=$2 revision=$3 port=$4 label="Main · $3"
-    if [[ $selection != main ]]; then label="PR #$selection · $revision"; fi
+    local slot=$1 selection=$2 revision=$3 port=$4 label="Main &middot; $3"
+    if [[ $selection != main ]]; then label="PR #$selection &middot; $revision"; fi
     cat <<NGINX
 map \$http_upgrade \$watch_connection {
     default upgrade;
@@ -51,7 +51,7 @@ server {
         proxy_hide_header X-Launchplane-Watch-Driver;
         add_header X-Launchplane-Watch "$slot $selection $revision" always;
         add_header X-Launchplane-Watch-Driver "$driver_revision" always;
-        sub_filter '</body>' '<aside role="status" style="position:fixed;bottom:.5rem;right:.5rem;z-index:1090;background:#272345;color:white;padding:.4rem .7rem;border-radius:.3rem;font:14px system-ui;max-width:90vw;overflow-wrap:anywhere">Watch · $label</aside></body>';
+        sub_filter '</body>' '<aside role="status" style="position:fixed;bottom:.5rem;right:.5rem;z-index:1090;background:#272345;color:white;padding:.4rem .7rem;border-radius:.3rem;font:14px system-ui;max-width:90vw;overflow-wrap:anywhere">Watch &middot; $label</aside></body>';
         proxy_pass http://127.0.0.1:$port;
     }
 }
