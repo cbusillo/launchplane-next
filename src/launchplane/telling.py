@@ -85,6 +85,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.CreateDataSetVolume: lambda step: f"make the {step.volume} of the data set {step.data_set}",
     steps.CreateDatabase: lambda step: f"make the database server of the data set {step.data_set}",
     steps.CloneDataSet: lambda step: f"copy the data set {step.source} to {step.destination}",
+    steps.OverlayStep: lambda step: f"{step.operation} the overlay for {step.destination}",
     steps.VerifyReleaseBackup: lambda step: f"check the release snapshot of {step.facts.data_set}",
     steps.VerifyRollback: lambda step: f"check for writes on {step.database} since the switch",
     steps.ConnectTestingSignIn: lambda step: f"connect the approved sign-in provider to {step.container}",

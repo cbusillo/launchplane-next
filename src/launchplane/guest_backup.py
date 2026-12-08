@@ -1,17 +1,30 @@
 import base64
-import binascii
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Final
 from urllib.parse import quote, urlsplit
 
 import requests
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter
 
 from launchplane.backup import BackupFacts, Snapshot
 
-HEAVY_TASKS = frozenset({"vzdump", "vzrestore", "vzclone", "move_volume", "qmrestore", "qmclone", "download"})
-RELEASE_NOTES = "Launchplane release "
-REQUEST_TIMEOUT = 15
+HEAVY_TASKS: Final = frozenset(
+    {
+        "vzdump",
+        "vzrestore",
+        "vzclone",
+        "move_volume",
+        "qmrestore",
+        "qmclone",
+        "qmmove",
+        "qmigrate",
+        "vzmigrate",
+        "imgcopy",
+    }
+)
+RELEASE_NOTES: Final = "Launchplane release "
+REQUEST_TIMEOUT: Final = 15
 
 
 class GuestBackupError(RuntimeError):
@@ -30,6 +43,14 @@ class Verification(BaseModel):
     state: str
 
 
+class GuestBinding(BaseModel, extra="forbid", frozen=True):
+    origin: str
+    node: str
+    storage: str
+    vmid: int
+    hostname: str
+
+
 class Archive(BaseModel):
     vmid: int
     volid: str
@@ -43,7 +64,7 @@ class Archive(BaseModel):
             return None
         try:
             facts = BackupFacts.model_validate_json(base64.urlsafe_b64decode(self.notes.removeprefix(RELEASE_NOTES)))
-        except ValidationError, binascii.Error, ValueError:
+        except ValueError:
             return None
         return Snapshot(self.volid, self.volid, datetime.fromtimestamp(self.ctime, UTC), facts)
 
@@ -107,6 +128,11 @@ class GuestBackup:
             default=None,
         )
 
+    def check_guest(self, hostname: str) -> None:
+        config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
+        if config.get("hostname") != hostname:
+            raise GuestBackupError("The bound LXC reports a different hostname.")
+
     def heavy_tasks(self) -> list[GuestTask]:
         data = self.ask("GET", f"{self.node}/tasks", source="active")
         if not isinstance(data, list):
@@ -114,8 +140,16 @@ class GuestBackup:
         tasks = TypeAdapter(list[GuestTask]).validate_python(data)
         return [task for task in tasks if task.type in HEAVY_TASKS]
 
-    def start_backup(self, facts: BackupFacts) -> str:
+    def start_backup(self, facts: BackupFacts) -> str | Snapshot | None:
+        if archive := self.release_archive(facts):
+            return archive
+        if self.heavy_tasks():
+            return None
+        if archive := self.release_archive(facts):
+            return archive
         notes = RELEASE_NOTES + base64.urlsafe_b64encode(facts.model_dump_json().encode()).decode()
+        if len(notes) > 1024:
+            raise GuestBackupError("The release facts do not fit in the PBS archive notes.")
         task_id = self.ask(
             "POST",
             f"{self.node}/vzdump",
@@ -139,31 +173,55 @@ class GuestBackup:
             return None
         if task.exitstatus != "OK":
             raise GuestBackupError("The PBS task did not complete successfully.")
-        return self.release_archive(facts)
+        archive = self.release_archive(facts)
+        if archive is None:
+            raise GuestBackupError("PBS did not list the release archive after the backup completed.")
+        return archive
 
-    def release_archive(self, facts: BackupFacts) -> Snapshot:
-        matches = [
-            snapshot
-            for archive in self.archives()
-            if archive.size > 0 and (snapshot := archive.release()) is not None and snapshot.facts == facts
-        ]
-        if len(matches) != 1:
-            raise GuestBackupError("PBS did not report exactly one archive for the checked release.")
-        return matches[0]
+    def release_archive(self, facts: BackupFacts) -> Snapshot | None:
+        matches: list[Snapshot] = []
+        for archive in self.archives():
+            if archive.size <= 0 or (archive.verification is not None and archive.verification.state != "ok"):
+                continue
+            snapshot = archive.release()
+            if snapshot is not None and snapshot.facts == facts:
+                matches.append(snapshot)
+        if len(matches) > 1:
+            raise GuestBackupError("PBS reported more than one archive for the same release.")
+        if not matches:
+            return None
+        [archive] = matches
+        archived_config = self.ask("GET", f"{self.node}/vzdump/extractconfig", volume=archive.name)
+        if not isinstance(archived_config, str) or not any(line.startswith("rootfs: ") for line in archived_config.splitlines()):
+            raise GuestBackupError("PBS could not read the container configuration from the release archive.")
+        return archive
 
-    def snapshot(self, name: str, facts: BackupFacts) -> str:
+    def snapshot(self, name: str, facts: BackupFacts) -> str | None:
+        snapshots = TypeAdapter(list[dict[str, object]]).validate_python(self.ask("GET", f"{self.guest}/snapshot"))
+        if any(row.get("name") == name for row in snapshots):
+            self.check_snapshot(name, facts)
+            return None
         task_id = self.ask("POST", f"{self.guest}/snapshot", snapname=name, description=facts.model_dump_json())
         return self.require_task(task_id)
 
-    def check_snapshot(self, name: str, facts: BackupFacts) -> None:
+    def check_snapshot(self, name: str, facts: BackupFacts, task_id: str | None = None) -> None:
+        if task_id:
+            task = self.task(task_id)
+            if (task.type, task.id, task.status, task.exitstatus) != ("vzsnapshot", str(self.vmid), "stopped", "OK"):
+                raise GuestBackupError("The container snapshot task has not completed successfully.")
         config = TypeAdapter(dict[str, object])
         current = config.validate_python(self.ask("GET", f"{self.guest}/config"))
         captured = config.validate_python(self.ask("GET", f"{self.guest}/snapshot/{quote(name, safe='')}/config"))
-        if captured.get("description") != facts.model_dump_json():
+        description = captured.get("description")
+        if captured.get("snapstate") or not isinstance(description, str) or description.strip() != facts.model_dump_json():
             raise GuestBackupError("Proxmox did not report the snapshot requested for this release.")
         if not current.get("rootfs"):
             raise GuestBackupError("Proxmox did not report the container's current root filesystem.")
         volumes = {key: value for key, value in current.items() if key == "rootfs" or key.startswith("mp")}
+        if any(
+            not isinstance(value, str) or ":" not in value.partition(",")[0] or value.startswith("/") for value in volumes.values()
+        ):
+            raise GuestBackupError("The container has a mount outside its managed snapshot storage.")
         if any(captured.get(key) != value for key, value in volumes.items()):
             raise GuestBackupError("The snapshot's volumes do not match the container's current volumes.")
 

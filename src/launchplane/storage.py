@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from importlib.resources import files
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from time import sleep
 from typing import Final
 
@@ -19,7 +19,8 @@ from pydantic import BaseModel, NonNegativeInt, ValidationError
 from launchplane import zfs_clone
 from launchplane.backup import BackupFacts, Snapshot, expired, snapshots_from_zfs
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting, command_by_name
-from launchplane.instance import DataSet, is_generation
+from launchplane.instance import DataSet, data_volume_name, is_generation
+from launchplane.overlay_copy import MOUNT_OPTIONS, Overlay
 from launchplane.steps import CloneDataSet
 from launchplane.zfs_clone import (
     BACKUP,
@@ -36,7 +37,9 @@ from launchplane.zfs_clone import (
 )
 
 HELPER_IMAGE: Final = "launchplane-storage:2"
+OVERLAY_IMAGE: Final = "python@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604"
 STORAGE_READER: Final = "launchplane-storage-reader"
+FOLDER_READER: Final = "launchplane-folder-reader"
 DATA: Final = PurePosixPath("/srv/launchplane/data")
 STORAGE_PATHS: Final = "launchplane.storage-paths"
 SCRUB_PATH: Final = "launchplane.scrub-path"
@@ -100,9 +103,14 @@ def run_on(client: docker.DockerClient, address: str, root: str, *args: str) -> 
     reading = args[:2] in (("zfs", "list"), ("zfs", "get"), ("zfs", "holds"), ("zstream", "token"), ("zpool", "status"))
     scrub_directory = args[2] if args[0] == "scrub-files" else None
     command = list(args)
+    overlay = args[0] == "overlay-data"
+    overlay_view = data_volume_name(args[4], args[5] == "files") if overlay and args[1] == "seal" else None
+    reading = reading or (overlay and args[1] in ("owner", "state", "kept"))
     # The source inventory before maintenance must work in the same runtime that will clone it.
     if args[:2] == ("zfs", "list") or args[0] in ("clone-data", "snapshot-data"):
         command = ["python3", "-c", files("launchplane").joinpath("zfs_clone.py").read_text(), *args]
+    elif overlay:
+        command = ["python3", "-c", files("launchplane").joinpath("overlay_copy.py").read_text(), *args[1:]]
     elif scrub_directory:
         command = ["python3", "-c", args[1], "/copy/files"]
     with (
@@ -114,10 +122,12 @@ def run_on(client: docker.DockerClient, address: str, root: str, *args: str) -> 
             scrub_directory=scrub_directory,
             labels={SCRUB_PATH: scrub_directory} if scrub_directory else helper_paths(root, args),
             read_only_mount=args[:2] == ("zfs", "promote"),
+            overlay=overlay,
+            overlay_view=overlay_view,
         ) as helper,
     ):
         helper.start()
-        status = wait_for_storage(helper, scrub=bool(scrub_directory))
+        status = wait_for_storage(helper, scrub=bool(scrub_directory) or overlay)
         output = helper.logs().decode(errors="replace").strip()
         if status:
             raise ContainerHostRefused(f"Storage could not complete {args[0]}: {output}")
@@ -144,16 +154,25 @@ def storage_helper(
     labels: dict[str, str] | None = None,
     read_only_mount: bool = False,
     scrub_directory: str | None = None,
+    overlay: bool = False,
+    overlay_view: str | None = None,
 ) -> Generator[Container]:
     if scrub_directory:
         mount = Mount("/copy", scrub_directory, type="bind")
         capabilities, devices = ["DAC_OVERRIDE"], []
+    elif overlay:
+        mount = Mount(str(DATA), str(DATA), type="bind", read_only=reading)
+        capabilities = ["DAC_OVERRIDE"] if reading else ["CHOWN", "FOWNER", "DAC_OVERRIDE", "FSETID", "SETFCAP"]
+        devices = []
     else:
         read_only = reading or read_only_mount
         mount = Mount(str(DATA), str(DATA), type="bind", read_only=read_only, propagation="rslave" if read_only else "rshared")
         capabilities, devices = ([] if reading else ["SYS_ADMIN"]), ["/dev/zfs:/dev/zfs:rw"]
+    mounts = [mount]
+    if overlay_view:
+        mounts.append(Mount("/release-view", overlay_view, type="volume", read_only=True, no_copy=True))
     helper = client.containers.create(
-        HELPER_IMAGE,
+        OVERLAY_IMAGE if overlay else HELPER_IMAGE,
         command,
         name=name,
         labels=labels,
@@ -162,7 +181,7 @@ def storage_helper(
         cap_drop=["ALL"],
         cap_add=capabilities,
         devices=devices,
-        mounts=[mount],
+        mounts=mounts,
     )
     try:
         yield helper
@@ -172,11 +191,16 @@ def storage_helper(
 
 
 def read_storage_on(client: docker.DockerClient, address: str, *args: str) -> str:
-    if args[:2] not in (("zfs", "list"), ("zfs", "get"), ("zpool", "status")):
+    reader = STORAGE_READER
+    if args[0] == "overlay-data" and args[1] in ("owner", "state", "kept"):
+        reader = FOLDER_READER
+        command = ["python3", "/launchplane-overlay.py", *args[1:]]
+    elif args[:2] in (("zfs", "list"), ("zfs", "get"), ("zpool", "status")):
+        command = ["python3", "/launchplane-zfs.py", *args] if args[:2] == ("zfs", "list") else list(args)
+    else:
         raise ContainerHostRefused("The inventory connection can only read the delegated storage.")
-    command = ["python3", "/launchplane-zfs.py", *args] if args[:2] == ("zfs", "list") else list(args)
     with attempting("Reading the delegated storage", address):
-        result = command_by_name(client, STORAGE_READER, command)
+        result = command_by_name(client, reader, command)
     if not result.succeeded:
         raise ContainerHostError(f"The delegated storage could not be read: {result.output}")
     return result.output
@@ -204,6 +228,23 @@ class Storage:
 
     def directory(self, data_set: str) -> PurePosixPath:
         return DATA / self.name(data_set).rsplit("/", 1)[1]
+
+    @property
+    def uses_folders(self) -> bool:
+        return self.root == str(DATA)
+
+    def volume_directory(self, data_set: str, *, copied: bool) -> PurePosixPath:
+        directory = self.directory(data_set)
+        return directory / ("view" if copied else "plain") if self.uses_folders else directory
+
+    def overlay(self, action: str, source: str, destination: str, *details: str) -> str:
+        self.name(source)
+        self.name(destination)
+        return self.run("overlay-data", action, str(DATA), source, destination, *details)
+
+    def overlay_options(self, source: str, destination: str, part: str) -> dict[str, str]:
+        layer = Overlay(Path(self.directory(source) / "plain" / part), Path(self.directory(destination) / part))
+        return {"type": "overlay", "device": "overlay", "o": ",".join((*layer.layers, *MOUNT_OPTIONS))}
 
     def mounted(self, inventory: Inventory, owner: str, data_set: str) -> bool:
         item = inventory.get(self.name(data_set))
@@ -242,7 +283,15 @@ class Storage:
         source = self.read_backup(item.origin)
         return source if source.guid == item.restored and source.facts.product == found.product else None
 
-    def volume_options(self, product: str, lane: str, data_set: str, part: str, *, fresh: bool) -> dict[str, str]:
+    def volume_options(
+        self, product: str, lane: str, data_set: str, part: str, *, fresh: bool, overlay_source: str | None = None
+    ) -> dict[str, str]:
+        if self.uses_folders:
+            if overlay_source is not None:
+                return self.overlay_options(overlay_source, data_set, part)
+            if fresh:
+                self.overlay("prepare", data_set, part, f"{product}/{lane}")
+            return {"type": "none", "o": "bind", "device": str(self.volume_directory(data_set, copied=not fresh) / part)}
         name = self.name(data_set)
         path = self.directory(data_set) / part
         if fresh:
@@ -256,6 +305,8 @@ class Storage:
         return {"type": "none", "o": "bind", "device": str(path)}
 
     def stop_snapshot(self, client: docker.DockerClient, data_set: str) -> None:
+        if self.uses_folders:
+            return
         source = self.name(data_set)
         # A helper created by a dead worker can still receive a delayed start by container ID.
         try:
@@ -279,6 +330,14 @@ class Storage:
     def clone(self, copy: CloneDataSet) -> None:
         if not is_generation(copy.generation):
             raise ContainerHostRefused(f"Invalid generation for the copy of {copy.source}.")
+        if self.uses_folders:
+            owner = f"{copy.product}/{copy.lane}"
+            if copy.release_copy:
+                parts = ("database", "files") if len(copy.volumes) == 2 else ("database",)
+                self.overlay("native", copy.source, copy.destination, owner, *parts)
+            else:
+                self.overlay("materialize", copy.source, copy.destination, owner)
+            return
         self.run(
             "clone-data",
             self.root,
@@ -496,6 +555,9 @@ class Storage:
         ]
 
     def keep(self, found: DataSet) -> None:
+        if self.uses_folders:
+            self.overlay("keep", found.data_set, "record", f"{found.product}/{found.lane}")
+            return
         inventory = self.inventory()
         if not self.mounted(inventory, f"{found.product}/{found.lane}", found.data_set):
             raise ContainerHostRefused(f"The storage for {found.data_set} could not be verified before keeping it.")
@@ -506,10 +568,15 @@ class Storage:
             raise ContainerHostRefused(f"The displaced data set {found.data_set} was marked to keep.")
 
     def is_kept(self, found: DataSet) -> bool:
+        if self.uses_folders:
+            return self.overlay("kept", found.data_set, "record").strip() == "yes"
         item = self.inventory().get(self.name(found.data_set))
         return item is not None and item.kept == "yes"
 
     def remove(self, found: DataSet, *, displaced: bool = False) -> None:
+        if self.uses_folders:
+            self.overlay("remove", found.data_set, "record", f"{found.product}/{found.lane}")
+            return
         inventory = self.inventory()
         name = self.name(found.data_set)
         if name not in inventory:

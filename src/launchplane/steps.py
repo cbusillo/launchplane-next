@@ -156,6 +156,15 @@ class CloneDataSet:
     generation: str
     volumes: tuple[str, ...]
     backup: BackupFacts | None = None
+    release_copy: bool = False
+
+
+@dataclass(frozen=True)
+class OverlayStep:
+    operation: Literal["arm", "merge", "discard"]
+    source: str
+    destination: str
+    facts: BackupFacts | None = None
 
 
 @dataclass(frozen=True)
@@ -503,6 +512,7 @@ type Action = (
     | CreateDataSetNetwork
     | CreateDataSetVolume
     | CloneDataSet
+    | OverlayStep
     | VerifyReleaseBackup
     | VerifyRollback
     | ConnectTestingSignIn

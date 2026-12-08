@@ -30,7 +30,7 @@ from launchplane.act import (
     Waiting,
     settle,
 )
-from launchplane.backup import Snapshot
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.control_gate import gate
 from launchplane.control_release import (
@@ -47,6 +47,7 @@ from launchplane.control_release import (
 )
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
 from launchplane.gate import Answer
+from launchplane.guest_backup import GuestBackup, GuestBackupError
 from launchplane.host_backup import BackupRefusal, read_status
 from launchplane.instance import (
     BACK_SOON,
@@ -362,14 +363,14 @@ class BedLanes(Lanes):
                 else description
             )
             storage = source.lane_storage()
+            candidate = target.model_copy(update={"published": True, "settings_revision": description.settings_revision})
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
 
             def check_host_backup(*, before_close: bool = False) -> None:
-                subject = storage.name(serving.data_set) if serving and serving.data_set else None
                 try:
-                    self.require_host_backup(proof, subject)
+                    self.check_release_backup(source, candidate, lane, serving, proof, witness.generation)
                 except HostBackupWaiting as waiting:
                     save_wait(waiting.refusal, reopened=before_close)
                     raise
@@ -392,7 +393,7 @@ class BedLanes(Lanes):
             healthy = False
             try:
                 result = production.move_with_backup(
-                    target.model_copy(update={"published": True, "settings_revision": description.settings_revision}),
+                    candidate,
                     witness.generation,
                     witness.attempt,
                     witness,
@@ -418,6 +419,55 @@ class BedLanes(Lanes):
             finally:
                 witness.hold()
                 prune_release(storage, self.store, target.product, proof.registration, witness.generation, healthy=healthy)
+
+    def check_release_backup(
+        self,
+        source: ContainerHost,
+        target: LaneBuild,
+        lane: LaneReading,
+        serving: RunningInstance | None,
+        proof: InvitationBackup,
+        generation: str,
+    ) -> None:
+        storage = source.lane_storage()
+        if storage.uses_folders:
+            self.require_guest_release_backup(source.guest_backup, target, lane, serving, proof.registration, generation)
+            return
+        subject = storage.name(serving.data_set) if serving and serving.data_set else None
+        self.require_host_backup(proof, subject)
+
+    @staticmethod
+    def require_guest_release_backup(
+        guest: GuestBackup | None,
+        target: LaneBuild,
+        lane: LaneReading,
+        serving: RunningInstance | None,
+        registration: int,
+        generation: str,
+    ) -> None:
+        data = lane.data_set(serving.data_set) if serving else None
+        if serving is None or data is None or not serving.build or not serving.settings_revision:
+            raise Stopped("The serving build and its data could not be identified for the PBS backup.")
+        facts = BackupFacts(
+            product=target.product,
+            lane=target.lane,
+            data_set=data.data_set,
+            generation=generation,
+            build=serving.build,
+            settings_revision=serving.settings_revision,
+            files=bool(data.files),
+            registration=registration,
+            release_build=target.build,
+            release_settings=target.settings_revision,
+        )
+        try:
+            if guest is None:
+                raise Stopped("The release backup requires the Proxmox connection in the executor.")
+            result = guest.start_backup(facts)
+        except (GuestBackupError, OSError) as error:
+            raise RefreshWaiting(str(error), "Storage operator") from error
+        if not isinstance(result, Snapshot):
+            raise RefreshWaiting("The release is waiting for its PBS backup. Production still serves.", "Launchplane")
 
     @staticmethod
     def interrupted_backup_wait(

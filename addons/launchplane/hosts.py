@@ -12,9 +12,11 @@ from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import OperationalError
+from pydantic import TypeAdapter
 
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBinding
 from launchplane.host_secrets import HostSecrets
 
 from .people import visible_products
@@ -30,6 +32,7 @@ class Host:
     address: str
     credentials: Path
     storage_root: str = ""
+    guest: GuestBinding | None = None
 
     @classmethod
     def prepared(cls, name: str, number: int | None = None) -> Self:
@@ -41,7 +44,40 @@ class Host:
         if endpoint.scheme != "tcp" or not endpoint.hostname or not endpoint.port or endpoint.username or endpoint.path:
             raise ValueError("The prepared host needs a private Docker address.")
         storage = root / "storage"
-        return cls(number, name, address, root / "current", storage.read_text().strip() if storage.is_file() else "")
+        guest = root / "guest.json"
+        return cls(
+            number,
+            name,
+            address,
+            root / "current",
+            storage.read_text().strip() if storage.is_file() else "",
+            GuestBinding.model_validate_json(guest.read_text()) if guest.is_file() else None,
+        )
+
+    def guest_backup(self, host: ContainerHost) -> GuestBackup | None:
+        binding = self.guest
+        if binding is None:
+            return None
+        docker = TypeAdapter(dict[str, object]).validate_python(host.system_information())
+        if docker.get("Name") != binding.hostname:
+            raise ContainerHostError("Docker reports a different hostname from the prepared LXC binding.")
+        token = os.getenv("LAUNCHPLANE_PROXMOX_TOKEN_FILE")
+        if not token:
+            raise ContainerHostError("The executor's Proxmox pool token is missing.")
+        backup = GuestBackup.connect(
+            binding.origin,
+            binding.node,
+            binding.storage,
+            binding.vmid,
+            Path(token),
+            self.credentials.parent / "proxmox-ca.pem",
+        )
+        try:
+            backup.check_guest(binding.hostname)
+        except GuestBackupError:
+            backup.session.close()
+            raise
+        return backup
 
     @property
     def is_default(self) -> bool:
@@ -52,8 +88,11 @@ class Host:
             role = "executor" if os.getenv("LAUNCHPLANE_EXECUTOR_CREDENTIALS") else "web"
             if role == "executor" and reading:
                 role = "inventory"
-            return ContainerHost.connect(self.address, self.credentials, secrets=secrets, storage_root=self.storage_root, role=role)
-        except (DockerException, OSError) as error:
+            host = ContainerHost.connect(self.address, self.credentials, secrets=secrets, storage_root=self.storage_root, role=role)
+            if role == "executor" and self.guest is not None:
+                host.guest_backup = self.guest_backup(host)
+            return host
+        except (DockerException, GuestBackupError, OSError) as error:
             raise ContainerHostError(f"Opening Docker on {self.name} failed. Check its mounted credential.") from error
 
 

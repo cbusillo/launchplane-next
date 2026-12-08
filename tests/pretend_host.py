@@ -48,7 +48,7 @@ from launchplane.judge import Judgement, Work, judge
 from launchplane.product import BackgroundService, Database, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError
 from launchplane.sizing import Limit
-from launchplane.steps import CloneDataSet, FreshNames, Initialize, Update, Verb
+from launchplane.steps import CloneDataSet, FreshNames, Initialize, OverlayStep, Update, Verb
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -305,6 +305,16 @@ class PretendHost:
             raise ContainerHostRefused(f"Cloning {copy.source} was refused: no space left")
         self.change_data_set(copy.product, copy.lane, copy.destination, storage_ready=True)
         self.record(f"clone {copy.source} to {copy.destination}")
+
+    def overlay_step(self, step: OverlayStep) -> None:
+        pair = self.data_sets[step.destination]
+        state = {"arm": "armed", "merge": "merged", "discard": "absent"}[step.operation]
+        if step.operation == "merge":
+            assert not any(
+                part.data_set == step.destination and part.state != InstanceState.STOPPED for part in self.instances.values()
+            )
+            assert pair.writers_stopped
+        self.data_sets[step.destination] = pair.model_copy(update={"overlay_state": state, "storage_ready": False})
 
     # noinspection PyUnusedParameter
     def create_database(

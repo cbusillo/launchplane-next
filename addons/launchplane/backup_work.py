@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 import os
 from collections.abc import Callable, Generator, Set
@@ -8,6 +10,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from threading import Lock, Thread
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
 from docker.errors import DockerException
@@ -27,6 +30,9 @@ from launchplane.telling import Witness
 
 from .store import RequestStore
 
+if TYPE_CHECKING:
+    from .hosts import Host
+
 _logger = logging.getLogger(__name__)
 
 
@@ -36,6 +42,7 @@ class ProductionStorage:
     root: str
     credentials: Path
     role: str = ""
+    attached: Host | None = None
 
     @classmethod
     def configured(cls) -> ProductionStorage | None:
@@ -56,7 +63,7 @@ class ProductionStorage:
                 host = host_connection(assigned)
                 testing = lane_host(env, product, "testing")
                 if testing is None or host.id != testing.id or cls.configured() is None:
-                    return cls(host.address, host.storage_root, host.credentials, "executor")
+                    return cls(host.address, host.storage_root, host.credentials, "executor", host)
         return cls.configured()
 
     @contextmanager
@@ -67,13 +74,21 @@ class ProductionStorage:
             yield target
             return
         try:
-            host = ContainerHost.connect(
-                self.address, self.credentials, secrets=target.secrets, storage_root=self.root, role=self.role
+            host = (
+                self.attached.connect(target.secrets)
+                if self.attached is not None
+                else ContainerHost.connect(
+                    self.address, self.credentials, secrets=target.secrets, storage_root=self.root, role=self.role
+                )
             )
         except (DockerException, OSError) as error:
             raise ContainerHostError("Could not open the production host. Check its mounted credential.") from error
         with closing(host.client):
-            yield host
+            try:
+                yield host
+            finally:
+                if host.guest_backup is not None:
+                    host.guest_backup.session.close()
 
     def proxy(self, host: ContainerHost) -> TraefikProxy:
         address = urlsplit(self.address).hostname
@@ -217,7 +232,9 @@ def prune_refresh_copies(source: Storage, target: Storage, facts: BackupFacts, r
     abandoned_full_receives(source, target, facts.product, facts.registration)
 
 
-def verify_release(storage: Storage, action: VerifyReleaseBackup, expected_guid: str | None) -> str:
+def verify_release(storage: Storage, action: VerifyReleaseBackup, expected_guid: str | None) -> str | None:
+    if storage.uses_folders:
+        return None
     facts = action.facts
     name = f"{storage.name(facts.data_set)}@{facts.generation}"
     captured = storage.read_backup(name)
@@ -272,6 +289,8 @@ def clear_unpublished_copy(host: ContainerHost, lane: LaneReading, original: str
 
 
 def prune_release(storage: Storage, store: RequestStore, product: str, registration: int, generation: str, *, healthy: bool) -> None:
+    if storage.uses_folders:
+        return
     try:
         owned = [
             snapshot

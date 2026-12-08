@@ -2,17 +2,21 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Final, Literal, TypedDict
 
-OVERLAY_METADATA = ("user.overlay.", "trusted.overlay.")
-SUPPORTED_METADATA = {"opaque", "origin", "whiteout", "impure", "uuid"}
+OVERLAY_METADATA: Final = ("user.overlay.", "trusted.overlay.")
+SUPPORTED_METADATA: Final = frozenset({"opaque", "origin", "whiteout", "impure", "uuid"})
+DATA_SET_NAME: Final = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
+MOUNT_OPTIONS: Final = ("userxattr", "index=off", "redirect_dir=nofollow", "metacopy=off")
 type Operation = Literal["delete", "file", "directory", "opaque"]
 
 
@@ -39,6 +43,16 @@ def overlay_path(path: Path) -> str:
     return name
 
 
+def mount_info(path: Path) -> str | None:
+    command = ("findmnt", "--mountpoint", str(path), "--noheadings", "--output", "FSTYPE,OPTIONS")
+    found = subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603 fixed command above
+    if found.returncode == 1 and not (found.stdout or found.stderr):
+        return None
+    if found.returncode:
+        raise CopyError(f"The mount at {path} could not be read.")
+    return found.stdout.strip()
+
+
 @dataclass(frozen=True)
 class Overlay:
     base: Path
@@ -56,6 +70,18 @@ class Overlay:
     def receipt(self) -> Path:
         return self.attempt / "merge.json"
 
+    @property
+    def abandoned(self) -> Path:
+        return self.attempt / "abandoned"
+
+    @property
+    def work(self) -> Path:
+        return self.attempt / "work"
+
+    @property
+    def layers(self) -> tuple[str, ...]:
+        return (f"lowerdir={self.base}", f"upperdir={self.upper}", f"workdir={self.work}")
+
     @contextmanager
     def locked(self) -> Generator[None]:
         if self.base.is_relative_to(self.attempt) or self.attempt.is_relative_to(self.base):
@@ -72,22 +98,64 @@ class Overlay:
             self.mount_candidate()
 
     def mount_candidate(self) -> None:
-        work = self.attempt / "work"
-        for path in (self.upper, work, self.view):
+        if self.is_mounted():
+            return
+        self.prepare_layers()
+        self.view.mkdir(exist_ok=True)
+        options = ",".join((*self.layers, *MOUNT_OPTIONS))
+        run("mount", "-t", "overlay", "overlay", "-o", options, str(self.view))
+        if not self.is_mounted():
+            raise CopyError("The mounted copy could not be confirmed.")
+
+    def prepare_layers(self) -> None:
+        for path in (self.upper, self.work, self.view):
             overlay_path(path)
-        if not self.base.is_dir() or self.receipt.exists():
-            raise CopyError("The base is missing or this copy has already begun merging.")
-        if self.view.is_mount():
-            raise CopyError("A filesystem is already mounted at the copy's mount path.")
+        if not self.base.is_dir() or self.receipt.exists() or self.abandoned.exists():
+            raise CopyError("The base is missing or this copy has already been taken out of use.")
         if self.base.stat().st_dev != self.attempt.stat().st_dev:
             raise CopyError("The copy and base must share the filesystem used to merge them.")
         is_new = not self.upper.exists()
-        for path in (self.upper, work, self.view):
-            path.mkdir(parents=True, exist_ok=True)
+        for path in (self.upper, self.work):
+            path.mkdir(exist_ok=True)
         if is_new:
             metadata(self.base, self.upper)
-        options = f"lowerdir={self.base},upperdir={self.upper},workdir={work},userxattr,index=off,redirect_dir=nofollow,metacopy=off"
-        run("mount", "-t", "overlay", "overlay", "-o", options, str(self.view))
+
+    def is_mounted(self, view: Path | None = None) -> bool:
+        info = mount_info(view or self.view)
+        if info is None:
+            return False
+        try:
+            kind, options = info.split(maxsplit=1)
+        except ValueError as error:
+            raise CopyError("The mounted copy could not be read.") from error
+        if kind != "overlay" or not set(self.layers).issubset(options.split(",")):
+            raise CopyError("The mounted copy does not match the expected layers.")
+        return True
+
+    def discard(self) -> None:
+        with self.locked():
+            if self.receipt.exists() or (self.attempt / "armed").exists():
+                raise CopyError("The merge already started. Finish recovering it before using the base.")
+            self.abandoned.touch()
+            run("sync", "-f", str(self.attempt))
+            if self.is_mounted():
+                run("umount", str(self.view))
+            for path in (self.view, self.work, self.upper):
+                remove(path)
+
+    def materialize(self) -> None:
+        with self.locked():
+            if (self.attempt / "plain").exists():
+                return
+            stage = self.attempt / "materializing"
+            remove(stage)
+            stage.mkdir()
+            run("cp", "-a", "--reflink=auto", "--", f"{self.base}/.", str(stage))
+            run("sync", "-f", str(stage))
+            remove(self.view)
+            stage.replace(self.view)
+            (self.attempt / "plain").touch()
+            run("sync", "-f", str(self.attempt))
 
     def merge(self, verified_snapshot: str) -> None:
         with self.locked():
@@ -97,7 +165,7 @@ class Overlay:
         receipt = self.merge_receipt(verified_snapshot)
         if receipt["finished"]:
             return
-        if self.view.is_mount():
+        if self.is_mounted():
             run("umount", str(self.view))
         staged = self.attempt / "replacement"
         links: dict[tuple[int, int], Path] = {}
@@ -115,7 +183,7 @@ class Overlay:
         receipt["finished"] = True
         self.save(receipt)
 
-    def merge_receipt(self, snapshot: str) -> MergeReceipt:
+    def merge_receipt(self, snapshot: str, view: Path | None = None) -> MergeReceipt:
         if not snapshot:
             raise CopyError("A checked LXC snapshot is required before merging the copy.")
         if self.receipt.exists():
@@ -123,9 +191,9 @@ class Overlay:
             if saved["snapshot"] != snapshot:
                 raise CopyError("The merge belongs to another snapshot.")
             return saved
-        if not self.view.is_mount():
+        if not self.is_mounted(view):
             raise CopyError("The candidate must be mounted before recording the data to merge.")
-        receipt: MergeReceipt = {"snapshot": snapshot, "expected": self.digest(self.view), "finished": False}
+        receipt: MergeReceipt = {"snapshot": snapshot, "expected": self.digest(view or self.view), "finished": False}
         self.save(receipt)
         return receipt
 
@@ -244,8 +312,13 @@ def describe(path: Path, operation: Operation, links: dict[tuple[int, int], str]
             raise CopyError(f"The deleted path {path} is still present.")
         return []
     info = path.lstat()
-    values: list[object] = [info.st_mode, info.st_uid, info.st_gid, info.st_mtime_ns]
-    values.append({name: value.hex() for name, value in visible(attributes(path)).items()})
+    values: list[object] = [
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_mtime_ns,
+        {name: value.hex() for name, value in visible(attributes(path)).items()},
+    ]
     if stat.S_ISREG(info.st_mode):
         with path.open("rb") as stream:
             values.append(hashlib.file_digest(stream, "sha256").hexdigest())
@@ -255,3 +328,173 @@ def describe(path: Path, operation: Operation, links: dict[tuple[int, int], str]
     elif operation == "opaque":
         values.append(sorted(child.name for child in path.iterdir()))
     return values
+
+
+def mark_owner(folder: Path, owner: str) -> None:
+    overlay_path(folder)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mark = folder / "owner"
+    try:
+        with mark.open("x") as stream:
+            stream.write(owner)
+    except FileExistsError:
+        if mark.read_text() != owner:
+            raise CopyError("The data set belongs to a different lane.") from None
+
+
+def remove_data_set(folder: Path, owner: str) -> None:
+    overlay_path(folder)
+    if not folder.exists():
+        return
+    require_owner(folder, owner)
+    for path in (folder, folder / "view", folder / "plain"):
+        if mount_info(path):
+            raise CopyError("The data set still has a mounted filesystem.")
+    receipt = folder / "merge.json"
+    if receipt.is_file() and not json.loads(receipt.read_text())["finished"]:
+        raise CopyError("The data set still has a merge to finish.")
+    remove(folder)
+
+
+def require_owner(folder: Path, owner: str) -> None:
+    overlay_path(folder)
+    marker = folder / "owner"
+    if not marker.is_file() or marker.read_text() != owner:
+        raise CopyError("The data set belongs to a different lane.")
+
+
+def parts_of(overlay: Overlay) -> tuple[Overlay, ...]:
+    path = overlay.attempt / "parts"
+    if not path.exists():
+        return ()
+    return tuple(Overlay(overlay.base / part, overlay.attempt / part) for part in checked_parts(path.read_text().split()))
+
+
+def checked_parts(parts: list[str]) -> list[str]:
+    if parts != ["database"] and parts != ["database", "files"]:
+        raise CopyError("The copy must contain its database and the product's files when present.")
+    return parts
+
+
+def prepare_native(overlay: Overlay, owner: str, parts: list[str]) -> None:
+    with overlay.locked():
+        require_owner(overlay.base.parent, owner)
+        mark_owner(overlay.attempt, owner)
+        if (existing := parts_of(overlay)) and [part.base.name for part in existing] != parts:
+            raise CopyError("The prepared copy has different data volumes.")
+        for name in checked_parts(parts):
+            part = Overlay(overlay.base / name, overlay.attempt / name)
+            with part.locked():
+                part.prepare_layers()
+        (overlay.attempt / "parts").write_text("\n".join(parts))
+        run("sync", "-f", str(overlay.attempt))
+
+
+def copy_state(overlay: Overlay) -> str:
+    if (overlay.attempt / "armed").exists():
+        parts = parts_of(overlay)
+        receipts = [json.loads(part.receipt.read_text()) for part in parts if part.receipt.is_file()]
+        if parts and len(receipts) == len(parts) and all(receipt["finished"] for receipt in receipts):
+            return "merged"
+        return "merging" if receipts else "armed"
+    if (overlay.attempt / "plain").is_file():
+        return "plain"
+    return "mounted" if parts_of(overlay) else "absent"
+
+
+def discard_native(overlay: Overlay) -> None:
+    with overlay.locked():
+        if (overlay.attempt / "armed").is_file():
+            raise CopyError("The merge has started and must finish before using the base.")
+        for part in parts_of(overlay):
+            part.discard()
+        (overlay.attempt / "parts").unlink(missing_ok=True)
+
+
+def arm_native(overlay: Overlay) -> None:
+    with overlay.locked():
+        if not parts_of(overlay):
+            raise CopyError("The checked overlay is missing.")
+        (overlay.attempt / "armed").touch()
+        run("sync", "-f", str(overlay.attempt))
+
+
+def seal_native(overlay: Overlay, name: str, snapshot: str) -> None:
+    part = next((each for each in parts_of(overlay) if each.base.name == name), None)
+    if part is None:
+        raise CopyError("The checked overlay volume is missing.")
+    with part.locked():
+        part.merge_receipt(snapshot, Path("/release-view"))
+
+
+def merge_native(overlay: Overlay, snapshot: str) -> None:
+    with overlay.locked():
+        parts = parts_of(overlay)
+        if not parts or not (overlay.attempt / "armed").is_file() or not all(part.receipt.is_file() for part in parts):
+            raise CopyError("The overlay has no complete record of the checked data to merge.")
+        for part in parts:
+            part.merge(snapshot)
+
+
+def operate_copy(command: str, overlay: Overlay, details: list[str]) -> None:
+    match command, details:
+        case "native", [owner, *parts]:
+            prepare_native(overlay, owner, parts)
+        case "materialize", [owner]:
+            require_owner(overlay.base.parent, owner)
+            mark_owner(overlay.attempt, owner)
+            overlay.materialize()
+        case "discard", []:
+            discard_native(overlay)
+        case "arm", []:
+            arm_native(overlay)
+        case "seal", [name, snapshot]:
+            seal_native(overlay, name, snapshot)
+        case "merge", [snapshot]:
+            merge_native(overlay, snapshot)
+        case "state", []:
+            print(copy_state(overlay))  # noqa: T201 state is the guest command's result
+        case _:
+            raise CopyError("The overlay copy command or its arguments are invalid.")
+
+
+def operate_folder(command: str, directory: Path, source: str, destination: str, details: list[str]) -> None:
+    match command, details:
+        case "prepare", [owner] if destination in ("database", "files"):
+            folder = directory / source
+            mark_owner(folder, owner)
+            (folder / "plain" / destination).mkdir(parents=True, exist_ok=True)
+        case "owner", []:
+            mark = directory / source / "owner"
+            observed = mark.read_text() if mark.is_file() and (directory / source / "plain").is_dir() else ""
+            print(observed)  # noqa: T201 owner is the guest command's result
+        case "remove", [owner]:
+            remove_data_set(directory / source, owner)
+        case "keep", [owner]:
+            folder = directory / source
+            require_owner(folder, owner)
+            (folder / "keep").touch()
+        case "kept", []:
+            print("yes" if (directory / source / "keep").is_file() else "no")  # noqa: T201 guest state
+        case _:
+            raise CopyError("The data set command or its arguments are invalid.")
+
+
+def main(arguments: list[str]) -> None:
+    command, root, source, destination, *details = arguments
+    if not all(DATA_SET_NAME.fullmatch(name) for name in (source, destination)):
+        raise CopyError("The overlay needs valid data set names.")
+    directory = Path(root)
+    if command in ("prepare", "owner", "remove", "keep", "kept"):
+        operate_folder(command, directory, source, destination, details)
+        return
+    if source == destination:
+        raise CopyError("The overlay cannot copy a data set onto itself.")
+    operate_copy(command, Overlay(directory / source / "plain", directory / destination), details)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (CopyError, OSError, ValueError) as error:
+        raise SystemExit(str(error)) from error

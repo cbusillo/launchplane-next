@@ -142,6 +142,7 @@ class DataSet(BaseModel, frozen=True):
     release_copy: bool = Field(default=False, exclude=True)
     storage_ready: bool = False
     storage_error: str | None = None
+    overlay_state: str | None = Field(default=None, exclude=True)
     testing_copy: bool = Field(default=False, exclude=True)
 
     commit_seen: bool | Unread | None = None

@@ -47,6 +47,36 @@ def serving() -> tuple[Lanes, PretendProxy, str]:
     return lanes, proxy, proxy.written[WEB_ADDRESS]
 
 
+def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, old = serving()
+    original = proxy.host.instances[old].data_set
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK_UPDATING.settings_revision})
+    copy_data = proxy.host.clone_data_set
+
+    def make_overlay(step: CloneDataSet) -> None:
+        copy_data(step)
+        mounted = proxy.host.data_sets[step.destination]
+        proxy.host.data_sets[step.destination] = mounted.model_copy(update={"overlay_state": "mounted"})
+
+    monkeypatch.setattr(proxy.host, "clone_data_set", make_overlay)
+    checks: list[tuple[str | None, str | None]] = []
+
+    def checked(container: str) -> None:
+        found = proxy.host.instances[container]
+        if found.generation == GENERATION:
+            checks.append((found.data_set, proxy.loaded_to(WEB_ADDRESS)))
+
+    proxy.while_checking = checked
+    result = lanes.move(BUILD_B, GENERATION, 1, first())
+
+    assert result.outcome is Outcome.SWITCHED
+    assert result.data_set == original
+    assert len(checks) == 2
+    assert checks[0][0] != original
+    assert checks[1][0] == original
+    assert all(route == BACK_SOON for _, route in checks)
+
+
 @pytest.mark.parametrize("same_build", [True, False])
 @pytest.mark.parametrize("interruption", ["snapshot missing", "status after clone", "status at switch", "held before switch", None])
 def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
