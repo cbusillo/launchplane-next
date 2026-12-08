@@ -213,7 +213,11 @@ class Storage:
 
     @classmethod
     def on(cls, client: docker.DockerClient, address: str, root: str) -> Storage:
-        return cls(root, partial(run_on, client, address, root))
+        return cls.for_location(root, partial(run_on, client, address, root))
+
+    @classmethod
+    def for_location(cls, root: str, run: Callable[..., str]) -> Storage:
+        return FolderStorage(root, run) if root == str(DATA) else cls(root, run)
 
     def inventory(self) -> Inventory:
         try:
@@ -231,11 +235,10 @@ class Storage:
 
     @property
     def uses_folders(self) -> bool:
-        return self.root == str(DATA)
+        return isinstance(self, FolderStorage)
 
     def volume_directory(self, data_set: str, *, copied: bool) -> PurePosixPath:
-        directory = self.directory(data_set)
-        return directory / ("view" if copied else "plain") if self.uses_folders else directory
+        return self.directory(data_set)
 
     def overlay(self, action: str, source: str, destination: str, *details: str) -> str:
         self.name(source)
@@ -289,12 +292,6 @@ class Storage:
     def volume_options(
         self, product: str, lane: str, data_set: str, part: str, *, fresh: bool, overlay_source: str | None = None
     ) -> dict[str, str]:
-        if self.uses_folders:
-            if overlay_source is not None:
-                return self.overlay_options(overlay_source, data_set, part)
-            if fresh:
-                self.overlay("prepare", data_set, part, f"{product}/{lane}")
-            return {"type": "none", "o": "bind", "device": str(self.volume_directory(data_set, copied=not fresh) / part)}
         name = self.name(data_set)
         path = self.directory(data_set) / part
         if fresh:
@@ -308,8 +305,6 @@ class Storage:
         return {"type": "none", "o": "bind", "device": str(path)}
 
     def stop_snapshot(self, client: docker.DockerClient, data_set: str) -> None:
-        if self.uses_folders:
-            return
         source = self.name(data_set)
         # A helper created by a dead worker can still receive a delayed start by container ID.
         try:
@@ -333,14 +328,6 @@ class Storage:
     def clone(self, copy: CloneDataSet) -> None:
         if not is_generation(copy.generation):
             raise ContainerHostRefused(f"Invalid generation for the copy of {copy.source}.")
-        if self.uses_folders:
-            owner = f"{copy.product}/{copy.lane}"
-            if copy.release_copy:
-                parts = ("database", "files") if len(copy.volumes) == 2 else ("database",)
-                self.overlay("native", copy.source, copy.destination, owner, *parts)
-            else:
-                self.overlay("materialize", copy.source, copy.destination, owner)
-            return
         self.run(
             "clone-data",
             self.root,
@@ -558,9 +545,6 @@ class Storage:
         ]
 
     def keep(self, found: DataSet) -> None:
-        if self.uses_folders:
-            self.overlay("keep", found.data_set, "record", f"{found.product}/{found.lane}")
-            return
         inventory = self.inventory()
         if not self.mounted(inventory, f"{found.product}/{found.lane}", found.data_set):
             raise ContainerHostRefused(f"The storage for {found.data_set} could not be verified before keeping it.")
@@ -571,15 +555,10 @@ class Storage:
             raise ContainerHostRefused(f"The displaced data set {found.data_set} was marked to keep.")
 
     def is_kept(self, found: DataSet) -> bool:
-        if self.uses_folders:
-            return self.overlay("kept", found.data_set, "record").strip() == "yes"
         item = self.inventory().get(self.name(found.data_set))
         return item is not None and item.kept == "yes"
 
     def remove(self, found: DataSet, *, displaced: bool = False) -> None:
-        if self.uses_folders:
-            self.overlay("remove", found.data_set, "record", f"{found.product}/{found.lane}")
-            return
         inventory = self.inventory()
         name = self.name(found.data_set)
         if name not in inventory:
@@ -670,3 +649,39 @@ class Storage:
                 except ContainerHostRefused:
                     if name in self.inventory():
                         raise
+
+
+class FolderStorage(Storage):
+    def volume_directory(self, data_set: str, *, copied: bool) -> PurePosixPath:
+        return self.directory(data_set) / ("view" if copied else "plain")
+
+    def volume_options(
+        self, product: str, lane: str, data_set: str, part: str, *, fresh: bool, overlay_source: str | None = None
+    ) -> dict[str, str]:
+        if overlay_source is not None:
+            return self.overlay_options(overlay_source, data_set, part)
+        if fresh:
+            self.overlay("prepare", data_set, part, f"{product}/{lane}")
+        return {"type": "none", "o": "bind", "device": str(self.volume_directory(data_set, copied=not fresh) / part)}
+
+    def stop_snapshot(self, client: docker.DockerClient, data_set: str) -> None:
+        return None
+
+    def clone(self, copy: CloneDataSet) -> None:
+        if not is_generation(copy.generation):
+            raise ContainerHostRefused(f"Invalid generation for the copy of {copy.source}.")
+        owner = f"{copy.product}/{copy.lane}"
+        if copy.release_copy:
+            parts = ("database", "files") if len(copy.volumes) == 2 else ("database",)
+            self.overlay("native", copy.source, copy.destination, owner, *parts)
+        else:
+            self.overlay("materialize", copy.source, copy.destination, owner)
+
+    def keep(self, found: DataSet) -> None:
+        self.overlay("keep", found.data_set, "record", f"{found.product}/{found.lane}")
+
+    def is_kept(self, found: DataSet) -> bool:
+        return self.overlay("kept", found.data_set, "record").strip() == "yes"
+
+    def remove(self, found: DataSet, *, displaced: bool = False) -> None:
+        self.overlay("remove", found.data_set, "record", f"{found.product}/{found.lane}")

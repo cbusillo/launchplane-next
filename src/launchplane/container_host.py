@@ -309,7 +309,9 @@ class ContainerHost:
         self.storage: Storage | None = None
         if root:
             self.storage = (
-                Storage(root, partial(read_storage_on, client, address)) if restricted else Storage.on(client, address, root)
+                Storage.for_location(root, partial(read_storage_on, client, address))
+                if restricted
+                else Storage.on(client, address, root)
             )
         self.images = HostImages(client, address, self.secrets)
         self.logins = HostLogins(client, address, self.secrets, restricted=restricted)
