@@ -452,16 +452,16 @@ class BedLanes(Lanes):
         witness: Witness,
     ) -> None:
         data = lane.data_set(serving.data_set) if serving else None
-        if serving is None or data is None or not serving.build or not serving.settings_revision:
+        if serving is None or (data is None and serving.data_set is not None) or not serving.build or not serving.settings_revision:
             raise Stopped("The serving build and its data could not be identified for the PBS backup.")
         facts = BackupFacts(
             product=target.product,
             lane=target.lane,
-            data_set=data.data_set,
+            data_set=data.data_set if data is not None else "",
             generation=witness.generation,
             build=serving.build,
             settings_revision=serving.settings_revision,
-            files=bool(data.files),
+            files=data is not None and bool(data.files),
             registration=registration,
             release_build=target.build,
             release_settings=target.settings_revision,
@@ -473,6 +473,12 @@ class BedLanes(Lanes):
             result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
             if isinstance(result, str):
                 self.store.record_release_backup_task(witness.attempt, result)
+            if isinstance(result, Snapshot) and data is None:
+                name = f"lp-{witness.generation}"
+                queued = guest.snapshot(name, facts)
+                if queued and guest.task(queued).status != "stopped":
+                    raise RefreshWaiting("The release is waiting for its LXC snapshot. Production still serves.", "Launchplane")
+                guest.check_snapshot(name, facts, queued)
         except (GuestBackupError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         if not isinstance(result, Snapshot):

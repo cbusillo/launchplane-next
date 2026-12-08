@@ -92,6 +92,25 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
     assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
 
 
+def test_a_release_with_empty_data_requires_the_backup_before_switching() -> None:
+    proxy = PretendProxy(PretendHost())
+    product = Product()
+    lanes = lanes_on(proxy, product)
+    source = BUILD_A.model_copy(update={"lane": "production", "build": "plain:old", "published": False})
+    original = lanes.move(source, EARLIER, 1)
+    target = source.model_copy(update={"build": "plain:new", "settings_revision": product.settings_revision})
+    observed: list[str | None] = []
+
+    def check_backup() -> None:
+        observed.append(proxy.loaded_to(original.web_address))
+
+    moved = lanes.move_with_backup(target, GENERATION, 1, first(), backup=(11, lambda _: None), check_host_backup=check_backup)
+
+    assert moved.outcome is Outcome.SWITCHED
+    assert observed == [original.container_receiving_visitors]
+    assert moved.data_set is None
+
+
 @pytest.mark.parametrize("same_build", [True, False])
 @pytest.mark.parametrize("interruption", ["snapshot missing", "status after clone", "status at switch", "held before switch", None])
 def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(

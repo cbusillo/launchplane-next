@@ -769,6 +769,10 @@ class Lanes:
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
         check_host_backup: Callable[[], None] | None = None,
     ) -> Event:
+        if action.empty_data:
+            with forward() if forward else nullcontext() as refusal:
+                self.require_release_close(refusal, check_host_backup)
+                return self.take(action, witness, behind_back_soon=False)
         if writes is None or action.write_database is None:
             return steps.GiveUp("The candidate database could not be identified to save its write position.")
         try:

@@ -303,6 +303,7 @@ class Switch:
     write_database: str | None = None
     events: bool = False
     after_merge: bool = False
+    empty_data: bool = False
 
 
 @dataclass(frozen=True)
