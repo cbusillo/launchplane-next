@@ -37,7 +37,7 @@ from launchplane.zfs_clone import (
 )
 
 HELPER_IMAGE: Final = "launchplane-storage:2"
-OVERLAY_IMAGE: Final = "python@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604"
+OVERLAY_IMAGE: Final = "python@sha256:899ff50f6b1ef40ab90e5e2007005f73a36ffc4d40bfcfc47f650a211447dc5c"
 STORAGE_READER: Final = "launchplane-storage-reader"
 FOLDER_READER: Final = "launchplane-folder-reader"
 DATA: Final = PurePosixPath("/srv/launchplane/data")
