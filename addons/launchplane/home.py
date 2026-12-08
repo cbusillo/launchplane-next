@@ -482,8 +482,12 @@ def _since(last_look: str | bool | None, env: api.Environment) -> datetime | Non
     if last_look is None:
         saved = env.user.sudo()["launchplane_home_seen_at"]
         return saved if isinstance(saved, datetime) else None
+    return _look_time(last_look, env)
+
+
+def _look_time(value: str | bool, env: api.Environment) -> datetime:
     try:
-        return datetime.fromisoformat(str(last_look)).astimezone(UTC).replace(tzinfo=None)
+        return datetime.fromisoformat(str(value)).astimezone(UTC).replace(tzinfo=None, microsecond=0)
     except ValueError:
         # noinspection PyProtectedMember,PyUnresolvedReferences
         raise ValidationError(env._("Home could not read the time of the previous look.")) from None  # pyright: ignore[reportUnknownMemberType]
@@ -558,6 +562,7 @@ class HomeProduct(models.Model):
         self._check_home_access()
         if fixture := watch_home():
             return fixture
+        read_started = datetime.now(UTC)
         products = records(self.env, Product).search([])
         signed_in = not request or current_request.session.uid == self.env.uid
         public = latest_public_checks(self.env, products.ids) if signed_in else {}
@@ -611,19 +616,20 @@ class HomeProduct(models.Model):
                 for product in products
             ],
             "look": look,
-            "canRecordLook": can_record_look,
+            "lookAt": read_started.isoformat() if can_record_look else None,
             "at": datetime.now(UTC).isoformat(),
             "questions": _open_questions(self.env, products.ids),
             "oldestWake": self.home_wake(),
         }
 
     @api.model
-    def home_seen(self) -> None:
+    def home_seen(self, shown_at: str) -> None:
         if not self._can_record_look():
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only a signed-in administrator can record a look at Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
         user = self.env.user.sudo()
         now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+        seen = min(_look_time(shown_at, self.env), now)
         previous = user["launchplane_home_seen_at"]
-        if not previous or previous < now:
-            user.write({"launchplane_home_seen_at": now})
+        if not previous or previous < seen:
+            user.write({"launchplane_home_seen_at": seen})

@@ -77,7 +77,7 @@ class Home extends Component {
     }
 
     checkLook() {
-        if (document.hidden || !this.canRecordLook || this.state.failed || this.recordingLook || this.lookSaved) {
+        if (document.hidden || !this.lookAt || this.state.failed || this.recordingLook || this.lookSaved) {
             return;
         }
         const now = performance.now();
@@ -85,7 +85,7 @@ class Home extends Component {
         if (now - this.visibleSince >= LOOK_DELAY) {
             this.recordingLook = true;
             this.lookSaved = true;
-            void this.orm.call("launchplane.product", "home_seen")
+            void this.orm.call("launchplane.product", "home_seen", [this.lookAt])
                 .catch(() => {
                     this.lookSaved = false;
                     this.visibleSince = undefined;
@@ -136,7 +136,7 @@ class Home extends Component {
             const args = this.lookBaseline === undefined ? [] : [this.lookBaseline];
             const data = await this.orm.call("launchplane.product", "home_dashboard", args);
             this.lookBaseline ??= data.look?.at || false;
-            this.canRecordLook = data.canRecordLook;
+            this.lookAt = data.lookAt;
             this.state.look = data.look || null;
             this.state.rows = data.rows;
             this.state.questions = data.questions;

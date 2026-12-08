@@ -123,10 +123,14 @@ test("Home records another look when a tab is visible again for ten seconds", as
         rows: [],
         questions: null,
         look: { at: "2026-12-04T08:15:00Z", releases: 3, failed: 1 },
-        canRecordLook: true,
+        lookAt: "2026-12-04T18:00:00Z",
     }));
     onRpc("launchplane.product", "home_wake", () => "");
-    onRpc("launchplane.product", "home_seen", () => { looks++; return null; });
+    onRpc("launchplane.product", "home_seen", ({ args }) => {
+        expect(args).toEqual(["2026-12-04T18:00:00Z"]);
+        looks++;
+        return null;
+    });
     await mountWithCleanup(registry.category("actions").get("launchplane.home"));
     await advanceFrame();
 

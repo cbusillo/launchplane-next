@@ -91,17 +91,14 @@ class TestHome(TransactionCase):
         self._move(product, ended_at=previous + timedelta(minutes=20))
         self._move(product, stands="failed", ended_at=previous + timedelta(minutes=35))
         self._move(untouched, ended_at=previous - timedelta(minutes=1))
-        with (
-            patch.object(inventory, "read_snapshot", return_value=None),
-            patch.object(fields.Datetime, "now", return_value=previous),
-        ):
-            dashboard.home_seen()
+        dashboard.home_seen(previous.replace(tzinfo=UTC).isoformat())
         seen = dashboard.home_dashboard()
         self.assertEqual(seen["look"]["releases"], 1)
         self.assertEqual(seen["look"]["failed"], 1)
         self.assertEqual({row["id"] for row in seen["rows"] if row["changed"]}, {product.id})
 
-        dashboard.home_seen()
+        dashboard.home_seen(seen["lookAt"])
+        dashboard.home_seen(seen["look"]["at"])
         self.assertEqual(dashboard.home_dashboard(seen["look"]["at"])["look"], seen["look"])
         self.assertEqual(dashboard.home_dashboard()["look"]["releases"], 0)
         self.assertIsNone(home_model.with_user(second).home_dashboard()["look"])
@@ -260,7 +257,7 @@ class TestHome(TransactionCase):
         self.assertIn(product.id, [row["id"] for row in result["rows"]])
         self.assertEqual(result["questions"]["by_product"][product.id]["count"], 1)
         with cast(TestCase, self).assertRaises(AccessError):
-            dashboard.home_seen()
+            dashboard.home_seen(result["at"])
         with cast(TestCase, self).assertRaises(AccessError):
             product.with_user(viewer).write({"label": "Changed"})
         viewer.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_staff").ids[0])]})
