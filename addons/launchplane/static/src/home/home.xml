@@ -1,21 +1,12 @@
 <templates xml:space="preserve">
     <t t-name="launchplane.HomeNav" t-inherit="web.NavBar" t-inherit-mode="extension">
         <xpath expr="//div[hasclass('o_menu_systray')]" position="before">
-            <div class="lp_home_nav">
-                <a class="lp_home_brand" href="/odoo/launchplane-home">
-                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                         stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M4 20l16-8L4 4l3 8-3 8z"/>
-                    </svg>
-                    <span>Launchplane</span>
-                </a>
-                <nav aria-label="Launchplane">
-                    <a href="/odoo/launchplane-products" class="lp_home_nav_on">Products</a>
-                    <a href="/release-reviews">Releases</a>
-                    <a href="/odoo/helpdesk-tickets">Helpdesk</a>
-                    <a href="/odoo/launchplane-hosts">Hosts</a>
-                </nav>
-            </div>
+            <nav class="lp_home_nav" aria-label="Launchplane shortcuts">
+                <a href="/odoo/launchplane-products">Products</a>
+                <a href="/release-reviews">Releases</a>
+                <a href="/odoo/helpdesk-tickets">Helpdesk</a>
+                <a href="/odoo/launchplane-hosts">Hosts</a>
+            </nav>
         </xpath>
     </t>
 
@@ -156,8 +147,6 @@
 
     <t t-name="launchplane.Home">
         <main class="lp_home" t-att-class="{lp_home_watch: this.state.watch}">
-            <span t-if="this.state.watch" class="lp_home_watch_activity"
-                  t-att-aria-label="'Fixture activities: ' + this.state.watch.activityCount" t-out="this.state.watch.activityCount"/>
             <div class="lp_home_page">
                 <p t-if="this.state.loading" role="status" class="lp_home_muted">Checking status…</p>
                 <p t-elif="this.state.failed" role="status" class="lp_home_muted">Dashboard unavailable</p>
