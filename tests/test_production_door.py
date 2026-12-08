@@ -42,7 +42,8 @@ def test_anonymous_requests_cannot_reach_odoo(browser: requests.Session) -> None
         for headers in ({}, NAVIGATION) if method == "GET" else ({},):
             result = browser.request(method, URL + path, headers=headers, allow_redirects=False, timeout=10)
             if result.status_code == 303:
-                assert method == "GET" and (headers or path == "/web/login")
+                assert method == "GET"
+                assert headers or path in ("/web", "/web/login") or re.match(r"^/odoo(?:/|$)", path)
                 assert result.headers["Location"].startswith("/authentik/login?redirect=/")
                 continue
             assert result.status_code in (401, 403, 404, 405), (method, path, result.status_code)
@@ -100,6 +101,14 @@ def test_html_accept_opens_sign_in_without_fetch_headers(browser: requests.Sessi
     assert response.status_code == 303 and response.headers["Location"].endswith(page)
 
 
+def test_expired_odoo_deep_link_recovers_without_browser_navigation_headers(browser: requests.Session) -> None:
+    path = "/odoo/launchplane-products?debug=1"
+    browser.cookies.set("session_id", "expired-session")
+    reply = browser.get(URL + path, allow_redirects=False, timeout=10)
+    assert reply.status_code == 303
+    assert parse_qs(urlsplit(reply.headers["Location"]).query)["redirect"] == [path]
+
+
 @pytest.mark.parametrize(
     ("path", "headers"),
     [
@@ -107,6 +116,9 @@ def test_html_accept_opens_sign_in_without_fetch_headers(browser: requests.Sessi
         ("/new/ticket?move_request=17", {"Accept": "text/html,application/problem+json"}),
         ("/new/ticket?move_request=17", {"Accept": "text/html", "Content-Type": "application/json"}),
         ("/new/ticket?move_request=17", {"Accept": "text/html", "Sec-Fetch-Mode": "cors"}),
+        ("/odoo/launchplane-home", {"Sec-Fetch-Mode": "cors"}),
+        ("/odoo/launchplane-home", {"Accept": "application/json"}),
+        ("/odoo/launchplane-home", {"X-Requested-With": "XMLHttpRequest"}),
         ("/web/dataset/call_kw", NAVIGATION),
         ("/json/2/res.users/search_read", NAVIGATION),
         ("/websocket", NAVIGATION),

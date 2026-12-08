@@ -111,3 +111,46 @@ test("Home keeps reading fresh checks after removing the Refresh button", async 
     await advanceFrame();
     expect('.lp_home_product[data-state="Down"]').toHaveCount(1);
 });
+
+test("Home records one look only after ten uninterrupted visible seconds", async () => {
+    let hidden = true;
+    let clock = 0;
+    let looks = 0;
+    patch(document, { get hidden() { return hidden; } });
+    patch(performance, { now: () => clock });
+    onRpc("launchplane.product", "home_dashboard", () => ({
+        at: "2026-12-04T18:00:00Z",
+        rows: [],
+        questions: null,
+        look: { at: "2026-12-04T08:15:00Z", releases: 3, failed: 1 },
+    }));
+    onRpc("launchplane.product", "home_wake", () => "");
+    onRpc("launchplane.product", "home_seen", () => { looks++; return null; });
+    await mountWithCleanup(registry.category("actions").get("launchplane.home"));
+    await advanceFrame();
+
+    async function tick(at) {
+        clock = at;
+        await advanceTime(1000);
+        await advanceFrame();
+    }
+
+    function setHidden(value) {
+        hidden = value;
+        document.dispatchEvent(new Event("visibilitychange"));
+    }
+
+    await tick(11_000);
+    expect(looks).toBe(0);
+    setHidden(false);
+    await tick(17_000);
+    setHidden(true);
+    await tick(28_000);
+    setHidden(false);
+    await tick(37_000);
+    expect(looks).toBe(0);
+    await tick(39_000);
+    await tick(51_000);
+    expect(looks).toBe(1);
+    expect(".lp_home_release_count").toHaveText("3 releases · 1 failed");
+});

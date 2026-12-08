@@ -13,7 +13,7 @@ from typing import Any, cast
 from urllib.parse import urljoin
 
 from odoo import api, fields, models
-from odoo.exceptions import AccessError, MissingError
+from odoo.exceptions import AccessError, MissingError, ValidationError
 from odoo.http import request
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
@@ -470,6 +470,66 @@ def watch_home() -> dict[str, Any] | None:
     }
 
 
+class HomeUser(models.Model):
+    _inherit = "res.users"
+
+    launchplane_home_seen_at = fields.Datetime(copy=False, groups=fields.NO_ACCESS)
+
+
+def _since(last_look: str | bool | None, env: api.Environment) -> datetime | None:
+    if last_look is False:
+        return None
+    if last_look is None:
+        saved = env.user.sudo()["launchplane_home_seen_at"]
+        return saved if isinstance(saved, datetime) else None
+    try:
+        if isinstance(last_look, str):
+            return datetime.fromisoformat(last_look).astimezone(UTC).replace(tzinfo=None)
+    except ValueError:
+        last_look = None
+    # noinspection PyProtectedMember,PyUnresolvedReferences
+    raise ValidationError(env._("Home could not read the time of the previous look."))  # pyright: ignore[reportUnknownMemberType]
+
+
+def _changes_since(env: api.Environment, products: list[int], since: datetime | None) -> tuple[dict[str, Any] | None, set[int]]:
+    if since is None:
+        return None, set()
+    moves = cast(
+        list[tuple[Product, str, str, int]],
+        records(env, MoveRequest).read_group(  # pyright: ignore[reportUnknownMemberType]
+            [
+                ("product_id", "in", products),
+                ("work", "=", Work.MOVE.value),
+                ("stands", "in", [Stands.DONE.value, Stands.FAILED.value]),
+                ("ended_at", ">=", since),
+                ("attempt_ids", "!=", False),
+            ],
+            groupby=["product_id", "lane", "stands"],
+            aggregates=["__count"],
+        ),
+    )
+    changed = {product.id for product, _, _, _ in moves}
+    checks = (
+        records(env, PublicCheck)
+        .sudo()
+        .search(
+            [
+                ("product_id", "in", products),
+                ("latest", "=", False),
+                ("observed", ">=", since),
+            ]
+        )
+    )
+    changed.update(checks["product_id"].ids)
+    production = [(stands, count) for _, lane, stands, count in moves if lane == "production"]
+    look = {
+        "at": since.replace(tzinfo=UTC).isoformat(),
+        "releases": sum(count for stands, count in production if stands == Stands.DONE),
+        "failed": sum(count for stands, count in production if stands == Stands.FAILED),
+    }
+    return look, changed
+
+
 class HomeProduct(models.Model):
     _inherit = "launchplane.product"
 
@@ -486,13 +546,15 @@ class HomeProduct(models.Model):
 
     @api.model
     @api.readonly
-    def home_dashboard(self) -> dict[str, Any]:
+    def home_dashboard(self, last_look: str | bool | None = None) -> dict[str, Any]:
         self._check_home_access()
         if fixture := watch_home():
             return fixture
         products = records(self.env, Product).search([])
         signed_in = not request or current_request.session.uid == self.env.uid
         public = latest_public_checks(self.env, products.ids) if signed_in else {}
+        since = _since(last_look, self.env) if signed_in and not is_watch_viewer(self.env) else None
+        look, changed = _changes_since(self.env, products.ids, since)
         try:
             snapshot = inventory.read_snapshot(self.env)
         except inventory.InventoryUnavailable:
@@ -536,9 +598,24 @@ class HomeProduct(models.Model):
                     backups[product.ids[0]],
                     public.get(product.ids[0]),
                 )
+                | {"changed": product.id in changed}
                 for product in products
             ],
+            "look": look,
             "at": datetime.now(UTC).isoformat(),
             "questions": _open_questions(self.env, products.ids),
             "oldestWake": self.home_wake(),
         }
+
+    @api.model
+    def home_seen(self) -> None:
+        if not has_group(self.env, "base.group_system") or (request and current_request.session.uid != self.env.uid):
+            # noinspection PyProtectedMember,PyUnresolvedReferences
+            raise AccessError(self.env._("Only a signed-in administrator can record a look at Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
+        if environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") == WATCH_ORIGIN:
+            return
+        user = self.env.user.sudo()
+        now = fields.Datetime.now()
+        previous = user["launchplane_home_seen_at"]
+        if not previous or previous < now:
+            user.write({"launchplane_home_seen_at": now})

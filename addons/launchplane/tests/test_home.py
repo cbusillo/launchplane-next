@@ -56,7 +56,7 @@ class TestHome(TransactionCase):
         admin = self.env.ref("base.user_admin")
         return records(self.env, Product).create({"name": name, "client_id": admin["partner_id"].id, "responsible_id": admin.id})
 
-    def _move(self, product: Product, **values: str) -> MoveRequest:
+    def _move(self, product: Product, **values: str | datetime) -> MoveRequest:
         return records(self.env, MoveRequest).create(
             {
                 "product_id": product.id,
@@ -73,6 +73,38 @@ class TestHome(TransactionCase):
     def _dashboard(self) -> dict[str, Any]:
         admin = self.env.ref("base.user_admin")
         return records(self.env, home.HomeProduct).with_user(admin).home_dashboard()
+
+    def test_last_look_follows_the_signed_in_person_and_keeps_the_open_views_baseline(self) -> None:
+        product = self._product("released")
+        untouched = self._product("unchanged")
+        admin = self.env.ref("base.user_admin")
+        second = self.env["res.users"].create(
+            {
+                "name": "Other administrator",
+                "login": "other-home-admin",
+                "group_ids": [fields.Command.set(self.env.ref("base.group_system").ids)],
+            }
+        )
+        home_model = records(self.env, home.HomeProduct)
+        dashboard = home_model.with_user(admin)
+        previous = fields.Datetime.now() - timedelta(hours=1)
+        self._move(product, ended_at=previous + timedelta(minutes=20))
+        self._move(product, stands="failed", ended_at=previous + timedelta(minutes=35))
+        self._move(untouched, ended_at=previous - timedelta(minutes=1))
+        with (
+            patch.object(inventory, "read_snapshot", return_value=None),
+            patch.object(fields.Datetime, "now", return_value=previous),
+        ):
+            dashboard.home_seen()
+        seen = dashboard.home_dashboard()
+        self.assertEqual(seen["look"]["releases"], 1)
+        self.assertEqual(seen["look"]["failed"], 1)
+        self.assertEqual({row["id"] for row in seen["rows"] if row["changed"]}, {product.id})
+
+        dashboard.home_seen()
+        self.assertEqual(dashboard.home_dashboard(seen["look"]["at"])["look"], seen["look"])
+        self.assertEqual(dashboard.home_dashboard()["look"]["releases"], 0)
+        self.assertIsNone(home_model.with_user(second).home_dashboard()["look"])
 
     def test_home_rereads_the_host_allowance_and_shows_an_unread_report(self) -> None:
         product = self._product(PRODUCT)
@@ -227,6 +259,8 @@ class TestHome(TransactionCase):
             result = dashboard.home_dashboard()
         self.assertIn(product.id, [row["id"] for row in result["rows"]])
         self.assertEqual(result["questions"]["by_product"][product.id]["count"], 1)
+        with cast(TestCase, self).assertRaises(AccessError):
+            dashboard.home_seen()
         with cast(TestCase, self).assertRaises(AccessError):
             product.with_user(viewer).write({"label": "Changed"})
         viewer.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_staff").ids[0])]})

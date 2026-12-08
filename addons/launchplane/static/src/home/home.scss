@@ -176,6 +176,7 @@ body:has(.lp_home) {
     }
 
     .lp_home_tile {
+        container-type: inline-size;
         min-width: 0;
         padding: 16px;
 
@@ -185,6 +186,8 @@ body:has(.lp_home) {
             color: var(--lp-strong);
         }
     }
+
+    .lp_home_tile .lp_home_release_count { font-size: clamp(13px, 11cqi, 28px); white-space: nowrap; }
 
     .lp_home_tile [data-tone="danger"], .lp_home_summary [data-tone="danger"] { color: var(--lp-red); }
     .lp_home_tile [data-tone="warning"] { color: var(--lp-amber); }
@@ -267,9 +270,11 @@ body:has(.lp_home) {
         min-height: 18px;
         gap: 6px;
         font-size: 13px;
-        > :not(.lp_home_ellipsis) { flex: none; }
-        @media (max-width: 1099px) {
-            > :not(.lp_home_ellipsis, .lp_home_muted) { flex: 0 1 auto; overflow-wrap: anywhere; }
+        &.lp_home_with_reason { flex-wrap: wrap; row-gap: 0; }
+        .lp_home_explanation {
+            min-width: 0;
+            overflow-wrap: break-word;
+            .lp_home_ellipsis { display: inline-block; max-width: 100%; vertical-align: bottom; }
         }
         .lp_home_muted { flex: none; white-space: nowrap; }
     }

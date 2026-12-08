@@ -27,9 +27,12 @@
     </t>
 
     <t t-name="launchplane.HomeReading">
-        <span class="lp_home_reading">
-            <span t-if="cell.what" class="lp_home_ellipsis" t-out="cell.what"/>
-            <span t-if="cell.reason"><t t-if="cell.what">· </t><t t-out="cell.reason"/></span>
+        <span class="lp_home_reading" t-att-class="{'lp_home_with_reason': cell.reason}">
+            <span t-if="cell.reason" class="lp_home_explanation">
+                <span t-if="cell.what" class="lp_home_ellipsis" t-out="cell.what"/>
+                <t t-if="cell.what"> · </t><t t-out="cell.reason"/>
+            </span>
+            <span t-elif="cell.what" class="lp_home_ellipsis" t-out="cell.what"/>
             <span t-if="withAge and cell.age" class="lp_home_muted" t-out="cell.age"/>
         </span>
     </t>
@@ -39,8 +42,8 @@
                  t-att-data-product="row.name" t-att-data-state="row.state.label">
             <button type="button" class="lp_home_grid lp_home_toggle" t-att-aria-expanded="this.state.open === row.id ? 'true' : 'false'"
                     t-att-aria-controls="'lp_home_detail_' + group + '_' + row.id" t-on-click="() => this.toggle(row.id)">
-                <span class="lp_home_changed" t-att-title="row.changed ? 'Changed since 8:15 AM' : undefined">
-                    <span t-if="row.changed" class="lp_home_dot" aria-label="Changed since 8:15 AM"/>
+                <span class="lp_home_changed" t-att-title="row.changed ? this.sinceTitle.replace('Since ', 'Changed since ') : undefined">
+                    <span t-if="row.changed" class="lp_home_dot" t-att-aria-label="this.sinceTitle.replace('Since ', 'Changed since ')"/>
                 </span>
                 <span class="lp_home_identity">
                     <strong class="lp_home_ellipsis" t-out="row.name"/>
@@ -164,7 +167,7 @@
                     <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">
                             <h2 t-out="tile.title"/>
-                            <div t-att-data-tone="tile.tone" t-out="tile.value"/>
+                            <div t-att-data-tone="tile.tone" t-att-class="tile.className" t-out="tile.value"/>
                         </article>
                     </section>
                     <section t-else="" class="lp_home_summary" aria-label="Overview">

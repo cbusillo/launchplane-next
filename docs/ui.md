@@ -6,7 +6,7 @@ Launchplane is an Odoo app. Every screen follows these rules. They come from the
 
 The home screen is a dashboard, not a to-do list.
 
-- Four number tiles sit at the top: Production state, live and healthy count, releases since the Director last looked, and releases awaiting approval.
+- Four number tiles sit at the top: Production state, live and serving count, releases since the person last looked, and releases awaiting approval.
 - Below them, one row per product, in a fixed order. Columns: Preview, Testing, Production (the widest), and Needs you on the right edge. Each row shows the product's kind and Client under its name, and a week of production uptime as a small line.
 - A row opens in place. It shows what needs deciding (a fact line plus buttons), production history, health (uptime, last verified backup, last check), and links.
 - On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
@@ -30,6 +30,8 @@ The accepted mockup is revision 4 on the [Launchplane home mockups](https://clau
 8. **Human time, written one way:** 40 min ago, 9 hours ago, 6 days ago, Since Nov 24. Never a raw timestamp on the surface.
 9. **Truncate the title, never the age or the reason.** The end of a line is usually the part that matters.
 10. **Every element says what it is for.** If no one can say what a block is for, or which protection it serves, it goes.
+
+Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and dots show finished lane moves and recorded changes in public checks.
 
 For a product registered without a host, set **Public production address** on its product form. Use the final HTTPS address if the site redirects to another host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 30 seconds.
 
@@ -65,7 +67,7 @@ The ages, activity and ticket totals, release summaries, seven-day uptime,
 and illustrated action buttons in the watch fixture come from revision 4.
 The illustrated buttons and links have no effect. The ordinary dashboard shows
 recorded questions, recent release results, backups and current lane health.
-Its live count, release totals and week lines need their own observations
+Its live count and week lines need their own observations
 before they can be shown. Home follows the operating system's light or dark
 appearance.
 
