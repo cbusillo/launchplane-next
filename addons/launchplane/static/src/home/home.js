@@ -53,6 +53,7 @@ class Home extends Component {
         });
         useListener(document, "visibilitychange", () => {
             this.visibleSince = undefined;
+            this.lookSaved = false;
             this.update();
         });
         const timer = window.setInterval(() => this.update(), 1000);
@@ -76,17 +77,22 @@ class Home extends Component {
     }
 
     checkLook() {
-        if (document.hidden || this.state.watch || this.state.loading || this.state.failed || this.recordingLook) {
+        if (document.hidden || !this.canRecordLook || this.state.failed || this.recordingLook || this.lookSaved) {
             return;
         }
         const now = performance.now();
         this.visibleSince ??= now;
         if (now - this.visibleSince >= LOOK_DELAY) {
             this.recordingLook = true;
-            void this.orm.call("launchplane.product", "home_seen").catch(() => {
-                this.recordingLook = false;
-                this.visibleSince = undefined;
-            });
+            this.lookSaved = true;
+            void this.orm.call("launchplane.product", "home_seen")
+                .catch(() => {
+                    this.lookSaved = false;
+                    this.visibleSince = undefined;
+                })
+                .finally(() => {
+                    this.recordingLook = false;
+                });
         }
     }
 
@@ -130,6 +136,7 @@ class Home extends Component {
             const args = this.lookBaseline === undefined ? [] : [this.lookBaseline];
             const data = await this.orm.call("launchplane.product", "home_dashboard", args);
             this.lookBaseline ??= data.look?.at || false;
+            this.canRecordLook = data.canRecordLook;
             this.state.look = data.look || null;
             this.state.rows = data.rows;
             this.state.questions = data.questions;

@@ -112,7 +112,7 @@ test("Home keeps reading fresh checks after removing the Refresh button", async 
     expect('.lp_home_product[data-state="Down"]').toHaveCount(1);
 });
 
-test("Home records one look only after ten uninterrupted visible seconds", async () => {
+test("Home records another look when a tab is visible again for ten seconds", async () => {
     let hidden = true;
     let clock = 0;
     let looks = 0;
@@ -123,6 +123,7 @@ test("Home records one look only after ten uninterrupted visible seconds", async
         rows: [],
         questions: null,
         look: { at: "2026-12-04T08:15:00Z", releases: 3, failed: 1 },
+        canRecordLook: true,
     }));
     onRpc("launchplane.product", "home_wake", () => "");
     onRpc("launchplane.product", "home_seen", () => { looks++; return null; });
@@ -152,5 +153,12 @@ test("Home records one look only after ten uninterrupted visible seconds", async
     await tick(39_000);
     await tick(51_000);
     expect(looks).toBe(1);
+    setHidden(true);
+    await tick(55_000);
+    setHidden(false);
+    await tick(64_000);
+    expect(looks).toBe(1);
+    await tick(66_000);
+    expect(looks).toBe(2);
     expect(".lp_home_release_count").toHaveText("3 releases · 1 failed");
 });

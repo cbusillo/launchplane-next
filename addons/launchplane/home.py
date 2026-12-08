@@ -495,7 +495,7 @@ def _changes_since(env: api.Environment, products: list[int], since: datetime | 
     if since is None:
         return None, set()
     moves = cast(
-        list[tuple[Product, str, str, int]],
+        list[tuple[int, str, str, int]],
         records(env, MoveRequest).read_group(  # pyright: ignore[reportUnknownMemberType]
             [
                 ("product_id", "in", products),
@@ -508,7 +508,7 @@ def _changes_since(env: api.Environment, products: list[int], since: datetime | 
             aggregates=["__count"],
         ),
     )
-    changed = {product.id for product, _, _, _ in moves}
+    changed = {product_id for product_id, _, _, _ in moves}
     checks = (
         records(env, PublicCheck)
         .sudo()
@@ -538,6 +538,13 @@ class HomeProduct(models.Model):
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only administrators can open Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
 
+    def _can_record_look(self) -> bool:
+        return (
+            environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") != WATCH_ORIGIN
+            and has_group(self.env, "base.group_system")
+            and (not request or current_request.session.uid == self.env.uid)
+        )
+
     @api.model
     @api.readonly
     def home_wake(self) -> str:
@@ -553,7 +560,8 @@ class HomeProduct(models.Model):
         products = records(self.env, Product).search([])
         signed_in = not request or current_request.session.uid == self.env.uid
         public = latest_public_checks(self.env, products.ids) if signed_in else {}
-        since = _since(last_look, self.env) if signed_in and not is_watch_viewer(self.env) else None
+        can_record_look = self._can_record_look()
+        since = _since(last_look, self.env) if can_record_look else None
         look, changed = _changes_since(self.env, products.ids, since)
         try:
             snapshot = inventory.read_snapshot(self.env)
@@ -602,6 +610,7 @@ class HomeProduct(models.Model):
                 for product in products
             ],
             "look": look,
+            "canRecordLook": can_record_look,
             "at": datetime.now(UTC).isoformat(),
             "questions": _open_questions(self.env, products.ids),
             "oldestWake": self.home_wake(),
@@ -609,11 +618,9 @@ class HomeProduct(models.Model):
 
     @api.model
     def home_seen(self) -> None:
-        if not has_group(self.env, "base.group_system") or (request and current_request.session.uid != self.env.uid):
+        if not self._can_record_look():
             # noinspection PyProtectedMember,PyUnresolvedReferences
             raise AccessError(self.env._("Only a signed-in administrator can record a look at Launchplane Home."))  # pyright: ignore[reportUnknownMemberType]
-        if environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") == WATCH_ORIGIN:
-            return
         user = self.env.user.sudo()
         now = fields.Datetime.now()
         previous = user["launchplane_home_seen_at"]

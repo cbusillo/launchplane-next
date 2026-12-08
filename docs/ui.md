@@ -31,7 +31,7 @@ The accepted mockup is revision 4 on the [Launchplane home mockups](https://clau
 9. **Truncate the title, never the age or the reason.** The end of a line is usually the part that matters.
 10. **Every element says what it is for.** If no one can say what a block is for, or which protection it serves, it goes.
 
-Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and dots show finished lane moves and recorded changes in public checks.
+Home saves each person's look across devices after the dashboard has been visible for about ten seconds. The tile and blue dots keep comparing with the previous look while Home stays open. The count covers finished production moves, and dots show finished lane moves and public-check changes including gaps long enough to make the last result stale.
 
 For a product registered without a host, set **Public production address** on its product form. Use the final HTTPS address if the site redirects to another host. Launchplane checks the site every 30 seconds. Home expires the result at 60 seconds. Open Home tabs read fresh results every 30 seconds.
 
