@@ -1,0 +1,21 @@
+.o_web_client {
+    @include lp-colors($lp-palette);
+
+    font-family: $lp-body-font;
+
+    .o_main_navbar {
+        border-bottom: 1px solid var(--lp-border);
+
+        .o_menu_brand { font-family: $lp-heading-font; }
+    }
+
+    :is(.o_control_panel_main_buttons, .o_statusbar_buttons, .modal .modal-footer) :is(.btn-primary, .btn-secondary),
+    .lp_home_fact button {
+        @include lp-action;
+    }
+
+    :is(.o_control_panel_main_buttons, .o_statusbar_buttons, .modal .modal-footer) .btn-primary,
+    .lp_home_fact .lp_home_primary {
+        @include lp-primary-action;
+    }
+}

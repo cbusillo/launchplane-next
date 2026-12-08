@@ -1,0 +1,53 @@
+body:has(.o_database_list) {
+    @include lp-colors($lp-light);
+
+    @media (prefers-color-scheme: dark) {
+        @include lp-colors($lp-dark);
+        color-scheme: dark;
+    }
+
+    background: var(--lp-page) !important;
+    color: var(--lp-text);
+    font-family: $lp-body-font;
+
+    .o_database_list {
+        --#{$prefix}border-color: var(--lp-border);
+        --#{$prefix}secondary-color: var(--lp-muted);
+        border: 1px solid var(--lp-border) !important;
+        border-radius: $lp-card-radius;
+        background: var(--lp-card) !important;
+        color: var(--lp-text);
+
+        a { color: var(--lp-link); }
+
+        .form-control {
+            border-color: var(--lp-border);
+            background: var(--lp-card);
+            color: var(--lp-text);
+        }
+
+        .form-control::placeholder { color: var(--lp-muted); }
+
+        .list-group {
+            --#{$prefix}list-group-color: var(--lp-text);
+            --#{$prefix}list-group-bg: var(--lp-card);
+            --#{$prefix}list-group-border-color: var(--lp-border);
+            --#{$prefix}list-group-action-hover-color: var(--lp-nav-text);
+            --#{$prefix}list-group-action-hover-bg: var(--lp-nav-on);
+        }
+
+        .btn-secondary {
+            --#{$prefix}btn-color: var(--lp-text);
+            --#{$prefix}btn-bg: var(--lp-card);
+            --#{$prefix}btn-border-color: var(--lp-border);
+            --#{$prefix}btn-hover-color: var(--lp-nav-text);
+            --#{$prefix}btn-hover-bg: var(--lp-nav-on);
+            --#{$prefix}btn-hover-border-color: var(--lp-border);
+        }
+
+        .btn-primary {
+            @include lp-action;
+            @include lp-primary-action;
+        }
+    }
+}

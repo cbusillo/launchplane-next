@@ -10,12 +10,11 @@
         "portal",
         "auth_oauth",
         "authentik_sso",
-        "house_standard",
+        "launchplane_theme",
         "helpdesk_mgmt_team_portal_scope",
         "external_ids",
         "launchplane_readonly",
         "web",
-        "web_dark_mode",
     ],
     "application": True,
     "assets": {

@@ -68,8 +68,7 @@ and illustrated action buttons in the watch fixture come from revision 4.
 The illustrated buttons and links have no effect. The ordinary dashboard shows
 recorded questions, recent release results, backups and current lane health.
 Its live count and week lines need their own observations
-before they can be shown. Home follows the operating system's light or dark
-appearance.
+before they can be shown. The watch viewer follows the operating system's light or dark appearance.
 
 ## Capture a screen
 
@@ -82,3 +81,15 @@ uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs.
 
 The watch instance uses the beds Authentik application. After installing a watch slot, run `configure-watch-viewer SLOT VERIFIED_EMAIL` on the watch guest with the existing viewer's verified Authentik address. The same account can be configured again after a watch slot is rebuilt.
+
+## Launchplane theme
+
+The `launchplane_theme` addon holds the colors, Inter and Space Grotesk, and
+corner sizes. Home and Odoo's native screens use the Odoo appearance setting.
+The addon also styles Odoo's own sign-in form. The watch and production sign-in
+flow opens Authentik's hosted page, whose appearance is set in Authentik.
+
+Home's decision buttons use 32 px outlined buttons with 6 px corners. The main
+action has a 1.5 px blue outline and blue text. The second has a 1 px gray
+outline and gray text. On phones the tap area is 44 px tall. The first theme
+watch shows the same rule on native Odoo forms and wizards for Chris to review.
