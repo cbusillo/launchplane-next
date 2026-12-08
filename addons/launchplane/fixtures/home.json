@@ -1,11 +1,9 @@
 {
     "good": {
-        "releases": "3 releases",
-        "activityCount": 3
+        "releases": "3 releases"
     },
     "bad": {
-        "releases": "3 releases · 1 failed",
-        "activityCount": 6
+        "releases": "3 releases · 1 failed"
     },
     "rows": [
         {

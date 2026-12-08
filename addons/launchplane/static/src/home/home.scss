@@ -1,65 +1,30 @@
-body:has(.lp_home) {
-    .mk_apps_sidebar_panel { display: none; }
-
-    .o_main_navbar {
-        --o-navbar-height: 57px;
-        height: 57px;
-        min-height: 57px;
-        box-shadow: none;
-        padding: 0 12px 0 20px;
-        border-bottom: 1px solid var(--lp-border);
-        background: var(--lp-bar);
-        color: var(--lp-muted);
-
-        > :not(.lp_home_nav, .o_menu_systray) { display: none !important; }
-
-        .o_menu_systray > :not(:has([data-icon="schedule"]), [data-icon="schedule"]) { display: none !important; }
-        .o_menu_systray button:has([data-icon="schedule"]) {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            width: 44px;
-            min-height: 55px;
-            padding: 0;
-            color: var(--lp-muted);
-            background: transparent;
-            font-size: 20px;
-        }
-
-        .lp_home_nav { display: flex; }
-    }
-
-    &:has(.lp_home_watch_activity) .o-mail-ActivityMenu-counter { display: none; }
-}
+body:has(.lp_home) .lp_home_nav { display: flex; }
 
 .lp_home_nav {
     display: none;
     align-items: center;
+    gap: 2px;
     min-width: 0;
-    gap: 18px;
-    font: 14px $lp-body-font;
+    overflow-x: auto;
 
     a {
+        padding: 4px 8px;
+        border-radius: $lp-control-radius;
         color: var(--lp-muted);
         white-space: nowrap;
-        text-decoration: none;
+
+        &:hover, &:focus-visible {
+            background: var(--lp-nav-on);
+            color: var(--lp-nav-text);
+        }
+
+        &:focus-visible { outline-offset: -2px; }
     }
 
-    .lp_home_brand {
-        display: flex;
-        align-items: center;
-        gap: 14px;
-        color: var(--lp-strong);
-        font: 600 18px $lp-heading-font;
+    @media (max-width: 767px) {
+        gap: 0;
 
-        svg { color: var(--lp-link); }
-    }
-
-    nav {
-        display: flex;
-        gap: 2px;
-        a { border-radius: $lp-control-radius; padding: 6px 10px; }
-        a:hover, .lp_home_nav_on { background: var(--lp-nav-on); color: var(--lp-nav-text); }
+        a { padding-inline: 4px; font-size: 13px; }
     }
 }
 
@@ -78,23 +43,6 @@ body:has(.lp_home) {
         max-width: 1280px;
         margin: auto;
         padding: 20px 24px;
-    }
-
-    .lp_home_watch_activity {
-        position: fixed;
-        top: 12px;
-        right: 16px;
-        z-index: 1031;
-        padding: 0 4px;
-        min-width: 16px;
-        border-radius: 8px;
-        background: #b91c1c;
-        color: #fff;
-        font-size: 11px;
-        font-weight: 600;
-        line-height: 16px;
-        text-align: center;
-        pointer-events: none;
     }
 
     .lp_home_tiles {
@@ -357,8 +305,4 @@ body:has(.lp_home) {
         .lp_home_fact span { flex-basis: 100%; }
         &.lp_home_watch .lp_home_fact button { flex: 1 1 120px; }
     }
-}
-
-@media (max-width: 767px) {
-    .lp_home_nav nav a:not(.lp_home_nav_on) { display: none; }
 }
