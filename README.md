@@ -223,11 +223,11 @@ Transcript capture stores the full agent message that the turn answered. A crede
   - **Testing:** always up, so a Client who goes to test never finds it down. It is built from production's data, with private details removed and keys for outside services removed or replaced with testing keys.
   - **Preview:** a short-lived lane for one pull request. It is built from testing, with data cloned from testing, shared until something changes, and is paused when not in use.
 - **Web address:** what a person types to reach a lane, such as `testing.cellmechanic.com`. A lane has one. The proxy sends visits for it to one lane instance.
-- **Data set:** a lane's database server, its data and its files. A lane instance runs against one data set. A release that changes the data's structure makes a new data set by cloning. A release that does not keeps the same one.
+- **Data set:** a lane's database server, its data and its files. Each product keeps its database in its own LXC.
 - **Lane instance:** a build running against one data set. A lane normally has one. During a release it has two for a short time. Called an instance for short where the lane is clear.
 - **Web part and background service:** a lane instance has a web part, which answers visitors at the lane's web address, and may have a background service, which does the work that runs by itself, such as scheduled tasks and outgoing mail. Only one background service of a lane runs at a time. Always written in full, never as "service" alone.
 - **Active:** the lane instance a web address currently sends visitors to.
-- **Maintenance:** a lane is in maintenance when its web address shows the back soon page and nothing can write to its data set. A release that changes data puts the lane in maintenance before the data is cloned, and takes it out when the release switches or is given up.
+- **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** a product is Live when its Client uses production for real business. A Live site is the production lane of a Live product.
 - **Prelaunch:** a product whose production lane exists but whose Client does not yet run their business on it. Its production is not Live.
 - **Acceptance:** a Client's recorded yes to one exact build. It stays good until that build is live.
@@ -243,7 +243,7 @@ These protections are never removed. How they are built may change.
 **Lost data**
 
 1. A verified backup before production. No release starts without one.
-2. A failed release never reaches production. The old instance runs until the new one passes its checks, and the backup taken first can put back both the build and the data.
+2. A candidate must pass its checks before it can change the serving data. Visitors return only after the release restarts and passes its checks on plain files or the original is ready again.
 
 **A leaked secret**
 
@@ -267,7 +267,11 @@ Restoring a backup onto a Live site loses what was written since it was taken. I
 
 ## The move
 
-Start a new instance beside the old one with data cloned from it, update the new one, check it, then switch. The old one is not touched until the new one has passed its checks, so not switching is how a failed release is stopped. Going back after a switch is the same move again with the earlier build, on the data as it is now. The backup is the last resort underneath.
+Start a new instance beside the old one on a writable overlay of the database and files inside the product's LXC. Update and check the candidate with the original data untouched. If the candidate fails, discard the overlay and reopen the original. If the candidate passes, take a snapshot and merge the overlay into the base while the back-soon page is still up. Restart the build on plain files and check it again before opening the site.
+
+Wait for heavy storage jobs before starting a release. Recheck the overlay after a Proxmox upgrade and before the next release on that host. The overlay uses the existing pool token and works within the guest and its existing storage. Qualify it on a full-size restored copy before a product uses it. [Copy decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696) · [Merge-back decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488400940)
+
+Going back after a switch uses the earlier build on today's data. If that build cannot run on today's data, the Director decides how to recover.
 
 ## What Launchplane stores
 
@@ -329,12 +333,12 @@ The direction seat recorded these outcomes on November 28, 2026. Where the recor
 1. The direction seat confirmed that Chris is the Client of both invented products and that his standing acceptance covers the exact builds. The finish line also proves that a different Client's release waits for their acceptance. [Acceptance in the finish line](https://github.com/cbusillo/direction/issues/194#issuecomment-7244710936)
 2. An ordinary data release targets 30 seconds or less on the back-soon page. A longer measured window is shown before acceptance. Chris, November 28, 2026, “lets go with 1”. [Release interruption](https://github.com/cbusillo/direction/issues/194#issuecomment-7243588057)
 3. A candidate starts quietly with outbound connections closed and jobs off. It cannot cause a second outside effect while the old instance is serving. This is the direction seat's summary of the quiet-start rule carried into the plan. [Release plan](https://github.com/cbusillo/launchplane-next/issues/83)
-4. Launchplane verifies its local pre-release snapshot and reads the host's current backup status. The host owns off-host backup and its retention. Launchplane keeps its local rollback point through at least the next healthy accepted release. Product data requires ZFS. Chris, November 28, 2026, “Backups should be very fast, they should use snapshots and metadata backups”. [Backups](https://github.com/cbusillo/direction/issues/194#issuecomment-7244197209)
+4. Launchplane starts a PBS backup of the product's LXC before maintenance and checks its completion. It takes and checks a snapshot in the release window before changing the base. The host runs regular scheduled backups. Launchplane pins the last healthy accepted release's snapshot. [Release backup timing](https://github.com/cbusillo/direction/issues/194#issuecomment-7460452106) · [Snapshot retention](https://github.com/cbusillo/direction/issues/194#issuecomment-7464313444)
 5. Each kind supplies one scrub and an independent check. Products declare their integrations. The check runs after every testing update. Only approved test connections may return, outgoing mail stays blocked, and a failed check keeps the candidate closed. Chris, November 28, 2026, “yes”. [Scrub](https://github.com/cbusillo/direction/issues/194#issuecomment-7243840724)
 6. A requested build opens an invitation once it passes testing and refresh. A newer requested and ready build can replace an unanswered invitation. The rejection keeps the Client's words, and a retry of the same build reuses its acceptance. Chris, November 28, 2026, “agree”. [Invitations](https://github.com/cbusillo/direction/issues/194#issuecomment-7243979466)
 7. People sign in through Authentik and Clients are matched to the product. Agents use individual machine identities and cannot accept. Only the Director marks a product Live. Chris, November 28, 2026, “Agree”. [Identity](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710)
 8. A Live settings change first takes a snapshot. A changed destination is checked privately. The earlier setting remains available. Settings changes need no acceptance. Chris, November 28, 2026, “agree”. [Live settings](https://github.com/cbusillo/direction/issues/194#issuecomment-7244710936)
-9. Testing restores the newest verified production snapshot. A snapshot more than 24 hours old at invitation requires a new backup. Retrying the invitation reuses its result. Chris, November 28, 2026, “agree”. [Fresh testing data](https://github.com/cbusillo/direction/issues/194#issuecomment-7243956607)
+9. Testing restores the newest checked production backup, then scrubs and checks it. Production data more than 24 hours old at invitation requires a new backup. Retrying the invitation reuses its result. [Fresh testing data](https://github.com/cbusillo/direction/issues/194#issuecomment-7243956607)
 10. Testing serves until the replacement passes. The switch may sign testers out and lose unsaved work. Existing previews keep their edits. New previews copy refreshed testing. A hold has no timer. A testing override records who and why and keeps the displaced data. Chris, November 28, 2026, “agree”. [Testing and previews](https://github.com/cbusillo/direction/issues/194#issuecomment-7243871875)
 11. An administrator attaches a host. Launchplane proves and switches to the replacement certificate while the existing one is valid. A person acts on renewal failure. Chris, November 28, 2026, “yes”. [Host attachment and renewal](https://github.com/cbusillo/direction/issues/194#issuecomment-7243676901)
 

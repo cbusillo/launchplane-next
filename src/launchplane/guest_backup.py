@@ -1,0 +1,174 @@
+import base64
+import binascii
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+import requests
+from pydantic import BaseModel, TypeAdapter, ValidationError
+
+from launchplane.backup import BackupFacts, Snapshot
+
+HEAVY_TASKS = frozenset({"vzdump", "vzrestore", "vzclone", "move_volume", "qmrestore", "qmclone", "download"})
+RELEASE_NOTES = "Launchplane release "
+REQUEST_TIMEOUT = 15
+
+
+class GuestBackupError(RuntimeError):
+    pass
+
+
+class GuestTask(BaseModel):
+    upid: str | None = None
+    status: str | None = None
+    exitstatus: str | None = None
+    type: str | None = None
+    id: str | None = None
+
+
+class Verification(BaseModel):
+    state: str
+
+
+class Archive(BaseModel):
+    vmid: int
+    volid: str
+    ctime: int
+    size: int
+    notes: str | None = None
+    verification: Verification | None = None
+
+    def release(self) -> Snapshot | None:
+        if self.notes is None or not self.notes.startswith(RELEASE_NOTES):
+            return None
+        try:
+            facts = BackupFacts.model_validate_json(base64.urlsafe_b64decode(self.notes.removeprefix(RELEASE_NOTES)))
+        except ValidationError, binascii.Error, ValueError:
+            return None
+        return Snapshot(self.volid, self.volid, datetime.fromtimestamp(self.ctime, UTC), facts)
+
+
+class GuestBackup:
+    def __init__(self, session: requests.Session, origin: str, node: str, storage: str, vmid: int) -> None:
+        address = urlsplit(origin)
+        if (
+            address.scheme != "https"
+            or not address.hostname
+            or address.username is not None
+            or address.path not in ("", "/")
+            or address.query
+            or address.fragment
+            or vmid < 100
+        ):
+            raise GuestBackupError("The guest backup binding needs a verified HTTPS host and a container ID.")
+        self.session = session
+        self.origin = origin.rstrip("/")
+        self.node = f"/nodes/{quote(node, safe='')}"
+        self.storage = quote(storage, safe="")
+        self.guest = f"{self.node}/lxc/{vmid}"
+        self.vmid = vmid
+
+    @classmethod
+    def connect(cls, origin: str, node: str, storage: str, vmid: int, token_file: Path, ca: Path) -> GuestBackup:
+        session = requests.Session()
+        session.trust_env = False
+        session.verify = str(ca)
+        session.headers["Authorization"] = f"PVEAPIToken={token_file.read_text().strip()}"
+        return cls(session, origin, node, storage, vmid)
+
+    def ask(self, method: str, path: str, **fields: str | int) -> object:
+        try:
+            response = self.session.request(
+                method,
+                f"{self.origin}/api2/json{path}",
+                params=fields if method == "GET" else None,
+                data=fields if method == "POST" else None,
+                allow_redirects=False,
+                timeout=REQUEST_TIMEOUT,
+            )
+            if not 200 <= response.status_code < 300:
+                raise GuestBackupError(f"Proxmox returned HTTP {response.status_code} while handling {method} {path}.")
+            return response.json()["data"]
+        except (requests.RequestException, KeyError, ValueError) as error:
+            raise GuestBackupError(f"Could not confirm the Proxmox reply to {method} {path}.") from error
+
+    def archives(self) -> list[Archive]:
+        data = self.ask("GET", f"{self.node}/storage/{self.storage}/content", content="backup", vmid=self.vmid)
+        if not isinstance(data, list):
+            raise GuestBackupError("Proxmox did not return a list of PBS archives.")
+        records = TypeAdapter(list[Archive]).validate_python(data)
+        prefix = f"{self.storage}:backup/ct/{self.vmid}/"
+        return [archive for archive in records if archive.vmid == self.vmid and archive.volid.startswith(prefix)]
+
+    def newest_checked(self) -> Archive | None:
+        return max(
+            (archive for archive in self.archives() if archive.verification and archive.verification.state == "ok"),
+            key=lambda archive: archive.ctime,
+            default=None,
+        )
+
+    def heavy_tasks(self) -> list[GuestTask]:
+        data = self.ask("GET", f"{self.node}/tasks", source="active")
+        if not isinstance(data, list):
+            raise GuestBackupError("Proxmox did not return its active storage jobs.")
+        tasks = TypeAdapter(list[GuestTask]).validate_python(data)
+        return [task for task in tasks if task.type in HEAVY_TASKS]
+
+    def start_backup(self, facts: BackupFacts) -> str:
+        notes = RELEASE_NOTES + base64.urlsafe_b64encode(facts.model_dump_json().encode()).decode()
+        task_id = self.ask(
+            "POST",
+            f"{self.node}/vzdump",
+            vmid=self.vmid,
+            storage=self.storage,
+            mode="snapshot",
+            remove=0,
+            lockwait=1,
+            **{"notes-template": notes, "notification-mode": "none", "pbs-change-detection-mode": "metadata"},
+        )
+        return self.require_task(task_id)
+
+    def task(self, task_id: str) -> GuestTask:
+        return GuestTask.model_validate(self.ask("GET", f"{self.node}/tasks/{quote(self.require_task(task_id), safe='')}/status"))
+
+    def check_backup(self, task_id: str, facts: BackupFacts) -> Snapshot | None:
+        task = self.task(task_id)
+        if (task.type, task.id) != ("vzdump", str(self.vmid)):
+            raise GuestBackupError("The backup task belongs to another operation or container.")
+        if task.status != "stopped":
+            return None
+        if task.exitstatus != "OK":
+            raise GuestBackupError("The PBS task did not complete successfully.")
+        return self.release_archive(facts)
+
+    def release_archive(self, facts: BackupFacts) -> Snapshot:
+        matches = [
+            snapshot
+            for archive in self.archives()
+            if archive.size > 0 and (snapshot := archive.release()) is not None and snapshot.facts == facts
+        ]
+        if len(matches) != 1:
+            raise GuestBackupError("PBS did not report exactly one archive for the checked release.")
+        return matches[0]
+
+    def snapshot(self, name: str, facts: BackupFacts) -> str:
+        task_id = self.ask("POST", f"{self.guest}/snapshot", snapname=name, description=facts.model_dump_json())
+        return self.require_task(task_id)
+
+    def check_snapshot(self, name: str, facts: BackupFacts) -> None:
+        config = TypeAdapter(dict[str, object])
+        current = config.validate_python(self.ask("GET", f"{self.guest}/config"))
+        captured = config.validate_python(self.ask("GET", f"{self.guest}/snapshot/{quote(name, safe='')}/config"))
+        if captured.get("description") != facts.model_dump_json():
+            raise GuestBackupError("Proxmox did not report the snapshot requested for this release.")
+        if not current.get("rootfs"):
+            raise GuestBackupError("Proxmox did not report the container's current root filesystem.")
+        volumes = {key: value for key, value in current.items() if key == "rootfs" or key.startswith("mp")}
+        if any(captured.get(key) != value for key, value in volumes.items()):
+            raise GuestBackupError("The snapshot's volumes do not match the container's current volumes.")
+
+    @staticmethod
+    def require_task(task_id: object) -> str:
+        if not isinstance(task_id, str) or not task_id.startswith("UPID:"):
+            raise GuestBackupError("Proxmox did not return a task ID.")
+        return task_id
