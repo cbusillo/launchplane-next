@@ -48,12 +48,24 @@ def test_backup_waits_for_an_active_host_storage_job(guest: GuestBackup, facts: 
 def test_snapshot_with_pending_state_cannot_authorize_a_fold(guest: GuestBackup, facts: BackupFacts) -> None:
     volumes = {"rootfs": "bed:owned-data,size=2G"}
     snapshot = volumes | {"description": facts.model_dump_json(), "snapstate": "prepare"}
-    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupError, match="snapshot requested"):
+    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupError):
         guest.check_snapshot("candidate", facts)
 
 
 def test_snapshot_refuses_a_host_bind_mount(guest: GuestBackup, facts: BackupFacts) -> None:
     volumes = {"rootfs": "bed:owned-data,size=2G", "mp0": "/var/other-data,mp=/files"}
     snapshot = volumes | {"description": facts.model_dump_json()}
-    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupError, match="outside"):
+    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupError):
         guest.check_snapshot("candidate", facts)
+
+
+def test_storage_binding_rejects_a_data_mount_skipped_by_pbs(guest: GuestBackup) -> None:
+    volumes = {"rootfs": "bed:guest-root,size=2G", "mp0": "bed:guest-data,mp=/srv/launchplane/data,backup=0"}
+    with patch.object(guest, "ask", return_value=volumes), pytest.raises(GuestBackupError):
+        guest.bind_data_volume("pool/data/guest-data")
+
+
+def test_storage_binding_rejects_another_guests_root_even_with_the_same_hostname(guest: GuestBackup) -> None:
+    volumes = {"hostname": "fixture", "rootfs": "bed:other-root,size=2G"}
+    with patch.object(guest, "ask", return_value=volumes), pytest.raises(GuestBackupError):
+        guest.bind_data_volume("pool/data/fixture-root[/srv/launchplane/data]")

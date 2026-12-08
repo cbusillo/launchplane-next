@@ -972,30 +972,32 @@ class ContainerHost:
         storage = self.lane_storage()
         if not storage.uses_folders:
             raise ContainerHostRefused("This host does not have folder storage for the overlay.")
-        if step.operation == "arm":
-            storage.overlay("arm", step.source, step.destination)
-            return
         for data_set in (step.destination, step.source):
-            self.require_idle_storage(data_set, (data_volume_name(data_set), data_volume_name(data_set, True)))
-        if step.operation == "discard":
-            storage.overlay("discard", step.source, step.destination)
+            volumes = tuple(data_volume_name(data_set, files) for files in (False, True))
+            self.require_idle_storage(data_set, volumes)
+        if step.operation != "seal":
+            storage.overlay(step.operation, step.source, step.destination)
             return
         guest, facts = self.guest_backup, step.facts
         if guest is None or facts is None or facts.data_set != step.source:
             raise ContainerHostRefused("Could not identify the LXC and data to snapshot before the merge.")
         snapshot = f"lp-{facts.generation}"
         try:
+            guest.bind_data_volume(storage.filesystem())
             if guest.heavy_tasks():
                 raise ContainerHostRefused("The overlay is waiting for the host's storage jobs to finish.")
             if facts.lane == "production" and guest.release_archive(facts) is None:
                 raise ContainerHostRefused("Could not confirm the release's PBS backup before the merge.")
             job = guest.snapshot(snapshot, facts)
+            until = self.clock() + 10
+            while job is not None and self.clock() < until and guest.task(job).status != "stopped":
+                self.sleep(0.1)
             guest.check_snapshot(snapshot, facts, job)
         except GuestBackupError as error:
             raise ContainerHostRefused(str(error)) from error
         for part in ("database", "files") if facts.files else ("database",):
             storage.overlay("seal", step.source, step.destination, part, snapshot)
-        storage.overlay("merge", step.source, step.destination, snapshot)
+        storage.overlay("seal-all", step.source, step.destination, snapshot)
 
     def restore_data_set(self, restore: RestoreDataSet) -> None:
         if restore.snapshot.facts.product != restore.product:

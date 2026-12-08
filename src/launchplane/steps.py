@@ -161,7 +161,7 @@ class CloneDataSet:
 
 @dataclass(frozen=True)
 class OverlayStep:
-    operation: Literal["arm", "merge", "discard"]
+    operation: Literal["seal", "merge", "discard"]
     source: str
     destination: str
     facts: BackupFacts | None = None
@@ -302,6 +302,7 @@ class Switch:
     port: int = DEFAULT_HTTP_PORT
     write_database: str | None = None
     events: bool = False
+    after_merge: bool = False
 
 
 @dataclass(frozen=True)

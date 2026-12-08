@@ -92,9 +92,17 @@ def update_outcome_is_unknown(move: Move, copy: DataSet) -> bool:
     return bool(copy.databases) or any(part.data_set == copy.data_set for part in move.lane.instances)
 
 
+def started_on(move: Move, data_set: str) -> set[str]:
+    return {
+        action.container
+        for action in move.done
+        if isinstance(action, steps.StartInstance) and action.use is not None and action.use.data_set == data_set
+    }
+
+
 def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided:
     copy = of.copy
-    if copy is not None and copy.overlay_state in ("armed", "merging", "merged"):
+    if copy is not None and copy.overlay_state in ("sealed", "merged"):
         return merge_step(move, of, copy, cancel)
     if plan.is_turned_back(cancel) and move.gate.verdict is Verdict.NONE:
         return steps.Abandon(move.lane.web_address, move.generation)
@@ -103,6 +111,10 @@ def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided
         return back_step(move, of)
     if copy is None:
         return clone_step(move, on_original(of, move))
+    if copy.overlay_state == "mounted" and any(
+        steps.Retire(container) in move.done for container in started_on(move, copy.data_set)
+    ):
+        return seal_candidate(move, copy)
     if update_outcome_is_unknown(move, copy):
         return GiveUp(NOT_FINISHED)
     cloned = any(isinstance(step, steps.CloneDataSet) and step.destination == copy.data_set for step in move.done)
@@ -161,8 +173,8 @@ def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
         verify = steps.VerifyReleaseBackup(facts, copy.data_set, switching=isinstance(step, steps.Switch))
         if verify not in move.done:
             return verify
-    if isinstance(step, steps.Switch) and copy.overlay_state == "mounted" and copy.copy_of:
-        return steps.OverlayStep("arm", copy.copy_of, copy.data_set)
+    if isinstance(step, steps.Switch) and copy.overlay_state == "mounted":
+        return seal_candidate(move, copy)
     # Stops, waits and HTTP checks do not attach or route data. Read storage as each consumer is about to use it.
     if isinstance(
         step,
@@ -179,30 +191,37 @@ def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
     return GiveUp(step.reason) if type(step) is Stop else step
 
 
+def seal_candidate(move: Move, copy: DataSet) -> Decided:
+    if candidate := move.candidate:
+        return steps.Retire(candidate.container)
+    if running := next((part for part in copy.databases if part.state != InstanceState.STOPPED), None):
+        return steps.StopDatabase(running.container)
+    facts = backup_facts(move, copy.copy_of)
+    if facts is None:
+        return GiveUp("The checked candidate's base could not be identified for the release snapshot.")
+    return steps.OverlayStep("seal", facts.data_set, copy.data_set, facts)
+
+
 def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | None) -> Decided:
     if plan.is_turned_back(cancel):
         return steps.TooLate("The candidate passed and the merge is underway. The release is still in maintenance.")
-    if copy.overlay_state == "merged" and any(isinstance(event, steps.CheckRefused | steps.StartRefused) for event in move.done):
-        return back_step(move, of)
     if copy.copy_of is None or (source := move.lane.data_set(copy.copy_of)) is None:
         return steps.OperatorWait("The site is in maintenance. Its base data set could not be identified.")
+    if copy.overlay_state == "sealed":
+        return steps.OverlayStep("merge", source.data_set, copy.data_set)
+    plain = f"{move.fresh.container}-plain"
+    plain_started = started_on(move, source.data_set)
+    if any(isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in plain_started for event in move.done):
+        return back_step(move, of)
     candidate = next((part for part in move.lane.instances if part.generation == move.generation and not part.is_update), None)
-    if copy.overlay_state != "merged":
-        if candidate:
-            return steps.Retire(candidate.container)
-        if running := next((part for part in copy.databases if part.state != InstanceState.STOPPED), None):
-            return steps.StopDatabase(running.container)
-        facts = backup_facts(move, source.data_set)
-        if facts is None:
-            return steps.OperatorWait("The site is in maintenance. Its checked release snapshot could not be identified.")
-        return steps.OverlayStep("merge", source.data_set, copy.data_set, facts)
     judged = judge(move.lane, move.product, Work.END_MAINTENANCE)
     if candidate:
-        return plan.switch_or_check(replace(move, judged=judged, replacement_data_set=source.data_set), candidate)
+        step = plan.switch_or_check(replace(move, judged=judged, replacement_data_set=source.data_set), candidate)
+        return replace(step, after_merge=True) if isinstance(step, steps.Switch) else step
     use = plan.prepared(judged, source.data_set, None, move.product, move.done)
     if not isinstance(use, DataSetUse):
         return use or steps.OperatorWait("The site is in maintenance. Its plain data is not ready.")
-    return steps.StartInstance(move.target, f"{move.fresh.container}-plain", use, move.generation)
+    return steps.StartInstance(move.target, plain, use, move.generation)
 
 
 def check_testing_update(move: Move, start: steps.StartInstance) -> steps.Action:

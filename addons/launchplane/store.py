@@ -588,6 +588,18 @@ class RequestStore:
             refusal = BackupRefusal(str(row.release_backup_refusal)) if row.release_backup_refusal else None
             return refusal, bool(row.release_backup_reopened)
 
+    def release_backup_task(self, generation: str) -> str | None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+            return str(row.release_backup_task) if row.release_backup_task else None
+
+    def record_release_backup_task(self, attempt: int, task: str) -> None:
+        with self.open_attempt(attempt) as row:
+            release = row["request_id"]
+            if release.stands != Stands.WORKING or release.release_backup_task:
+                raise Interrupted("The release changed while starting its backup. Read its current request.")
+            release.release_backup_task = task
+
     def record_release_backup_wait(
         self, attempt: int, refusal: BackupRefusal | None, *, reopened: bool = False, resuming: bool = False
     ) -> None:

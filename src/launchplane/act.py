@@ -714,6 +714,8 @@ class Lanes:
         check_host_backup: Callable[[], None] | None = None,
     ) -> Event:
         self.require_overlay_maintenance(action, target, witness)
+        if isinstance(action, steps.OverlayStep) and action.operation == "seal":
+            return self.seal_overlay(action, witness, forward)
         if isinstance(action, steps.VerifyReleaseBackup):
             if verify_backup is None:
                 raise Stopped("No local release snapshot verifier was supplied for the accepted release.")
@@ -736,8 +738,20 @@ class Lanes:
             writes.verified = True
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
-            return self.switch_with_write_position(action, witness, writes, forward=forward, check_host_backup=check_host_backup)
+            backup_check = None if action.after_merge else check_host_backup
+            return self.switch_with_write_position(action, witness, writes, forward=forward, check_host_backup=backup_check)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
+
+    def seal_overlay(
+        self, action: steps.OverlayStep, witness: Witness, forward: Callable[[], AbstractContextManager[str | None]] | None
+    ) -> Event:
+        with forward() if forward else nullcontext() as refusal:
+            if refusal:
+                return steps.CopyRefused(action.destination, refusal)
+            try:
+                return self.take(action, witness, behind_back_soon=False)
+            except ContainerHostRefused as error:
+                return steps.CopyRefused(action.destination, str(error))
 
     def require_overlay_maintenance(self, action: Action, target: LaneBuild, witness: Witness) -> None:
         if not isinstance(action, steps.OverlayStep):

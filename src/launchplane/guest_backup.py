@@ -88,6 +88,7 @@ class GuestBackup:
         self.storage = quote(storage, safe="")
         self.guest = f"{self.node}/lxc/{vmid}"
         self.vmid = vmid
+        self.data_volume: tuple[str, str] | None = None
 
     @classmethod
     def connect(cls, origin: str, node: str, storage: str, vmid: int, token_file: Path, ca: Path) -> GuestBackup:
@@ -121,17 +122,25 @@ class GuestBackup:
         prefix = f"{self.storage}:backup/ct/{self.vmid}/"
         return [archive for archive in records if archive.vmid == self.vmid and archive.volid.startswith(prefix)]
 
-    def newest_checked(self) -> Archive | None:
-        return max(
-            (archive for archive in self.archives() if archive.verification and archive.verification.state == "ok"),
-            key=lambda archive: archive.ctime,
-            default=None,
-        )
-
     def check_guest(self, hostname: str) -> None:
         config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
         if config.get("hostname") != hostname:
             raise GuestBackupError("The bound LXC reports a different hostname.")
+
+    def bind_data_volume(self, mounted: str) -> None:
+        config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
+        disk = mounted.partition("[")[0].rsplit("/", 1)[-1]
+        volumes = [
+            (key, value.partition(",")[0])
+            for key, value in config.items()
+            if isinstance(value, str)
+            and value.partition(",")[0].partition(":")[2] == disk
+            and disk
+            and (key == "rootfs" or (key.startswith("mp") and "backup=1" in value.split(",")))
+        ]
+        if len(volumes) != 1:
+            raise GuestBackupError("The running data is not on a backed-up volume of the bound LXC.")
+        self.data_volume = volumes[0]
 
     def heavy_tasks(self) -> list[GuestTask]:
         data = self.ask("GET", f"{self.node}/tasks", source="active")
@@ -194,6 +203,10 @@ class GuestBackup:
         archived_config = self.ask("GET", f"{self.node}/vzdump/extractconfig", volume=archive.name)
         if not isinstance(archived_config, str) or not any(line.startswith("rootfs: ") for line in archived_config.splitlines()):
             raise GuestBackupError("PBS could not read the container configuration from the release archive.")
+        if self.data_volume is not None:
+            key, volume = self.data_volume
+            if not any(line.partition(",")[0] == f"{key}: {volume}" for line in archived_config.splitlines()):
+                raise GuestBackupError("The release archive does not cover the running data volume.")
         return archive
 
     def snapshot(self, name: str, facts: BackupFacts) -> str | None:

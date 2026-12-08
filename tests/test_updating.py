@@ -47,7 +47,8 @@ def serving() -> tuple[Lanes, PretendProxy, str]:
     return lanes, proxy, proxy.written[WEB_ADDRESS]
 
 
-def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("refuse", [None, "overlay", "seal", "plain"])
+def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: pytest.MonkeyPatch, refuse: str | None) -> None:
     lanes, proxy, old = serving()
     original = proxy.host.instances[old].data_set
     proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK_UPDATING.settings_revision})
@@ -59,22 +60,36 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
         proxy.host.data_sets[step.destination] = mounted.model_copy(update={"overlay_state": "mounted"})
 
     monkeypatch.setattr(proxy.host, "clone_data_set", make_overlay)
+    operation = proxy.host.overlay_step
+
+    def fold(step: steps.OverlayStep) -> None:
+        if refuse == "seal" and step.operation == "seal":
+            raise ContainerHostRefused("The snapshot was refused.")
+        operation(step)
+
+    monkeypatch.setattr(proxy.host, "overlay_step", fold)
     checks: list[tuple[str | None, str | None]] = []
 
     def checked(container: str) -> None:
         found = proxy.host.instances[container]
         if found.generation == GENERATION:
             checks.append((found.data_set, proxy.loaded_to(WEB_ADDRESS)))
+            stage = "plain" if found.data_set == original else "overlay"
+            if stage == refuse:
+                proxy.failing.add(container)
 
     proxy.while_checking = checked
     result = lanes.move(BUILD_B, GENERATION, 1, first())
 
-    assert result.outcome is Outcome.SWITCHED
     assert result.data_set == original
-    assert len(checks) == 2
+    expected = {None: Outcome.SWITCHED, "overlay": Outcome.CHECK_FAILED, "seal": Outcome.NOT_UPDATED, "plain": Outcome.CHECK_FAILED}
+    assert result.outcome is expected[refuse]
+    assert len(checks) == (1 if refuse in ("overlay", "seal") else 2)
     assert checks[0][0] != original
-    assert checks[1][0] == original
+    if len(checks) == 2:
+        assert checks[1][0] == original
     assert all(route == BACK_SOON for _, route in checks)
+    assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
 
 
 @pytest.mark.parametrize("same_build", [True, False])

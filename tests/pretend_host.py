@@ -308,7 +308,7 @@ class PretendHost:
 
     def overlay_step(self, step: OverlayStep) -> None:
         pair = self.data_sets[step.destination]
-        state = {"arm": "armed", "merge": "merged", "discard": "absent"}[step.operation]
+        state = {"seal": "sealed", "merge": "merged", "discard": "absent"}[step.operation]
         if step.operation == "merge":
             assert not any(
                 part.data_set == step.destination and part.state != InstanceState.STOPPED for part in self.instances.values()

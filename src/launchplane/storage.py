@@ -105,7 +105,7 @@ def run_on(client: docker.DockerClient, address: str, root: str, *args: str) -> 
     command = list(args)
     overlay = args[0] == "overlay-data"
     overlay_view = data_volume_name(args[4], args[5] == "files") if overlay and args[1] == "seal" else None
-    reading = reading or (overlay and args[1] in ("owner", "state", "kept"))
+    reading = reading or (overlay and args[1] in ("owner", "state", "kept", "filesystem"))
     # The source inventory before maintenance must work in the same runtime that will clone it.
     if args[:2] == ("zfs", "list") or args[0] in ("clone-data", "snapshot-data"):
         command = ["python3", "-c", files("launchplane").joinpath("zfs_clone.py").read_text(), *args]
@@ -241,6 +241,9 @@ class Storage:
         self.name(source)
         self.name(destination)
         return self.run("overlay-data", action, str(DATA), source, destination, *details)
+
+    def filesystem(self) -> str:
+        return self.overlay("filesystem", "source", "record").strip()
 
     def overlay_options(self, source: str, destination: str, part: str) -> dict[str, str]:
         layer = Overlay(Path(self.directory(source) / "plain" / part), Path(self.directory(destination) / part))

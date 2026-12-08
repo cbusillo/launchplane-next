@@ -8,6 +8,12 @@ When a merge is interrupted, leave the site behind the back-soon page. The reque
 
 The copy needs the existing Proxmox pool token for the LXC snapshot and PBS backup. Release work waits for heavy storage jobs. Recheck the overlay on a disposable guest after upgrading Proxmox and before using it for another release. Use the full-size proof for the product's expected back-soon window. [Overlay and recheck decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696)
 
+## Attach a disposable bed
+
+Use `scripts/prepare-bed-host` on the assigned bed with an existing Proxmox-managed LXC. The data under `/srv/launchplane/data` belongs on its managed root device or a managed mount included in backups. The executor reads the existing pool token from its mounted file through `LAUNCHPLANE_PROXMOX_TOKEN_FILE`. The prepared Docker host directory holds the Proxmox CA certificate as `proxmox-ca.pem` and a `guest.json` binding with `origin`, `node`, `storage`, `vmid` and `hostname`. The worker checks which volume holds the data before using the binding.
+
+The prior trials measured overlay setup, refusals, merge-back and restores on invented data. See the step issue for the full-size proof on restored OPW data. [Overlay trial](https://github.com/cbusillo/launchplane-next/issues/178) · [Merge-back trial](https://github.com/cbusillo/launchplane-next/issues/179) · [Step 66](https://github.com/cbusillo/launchplane-next/issues/191)
+
 ## Standalone copies
 
 `POST /lanes/{product}/{lane}/copy` makes an independent writable copy of a non-production lane's database and files. The serving instance stops writing during the copy and is checked before it reopens on its own data. The copied data is available for inspection. A release makes its own copy from the data serving at the time of release.
@@ -19,3 +25,5 @@ curl -i -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_
 ```
 
 A standalone copy belongs to the caller. Name its data set when retiring it. Launchplane may clear older copies it made for releases after it confirms the lane is serving.
+
+An independent copy writes the full data set when storage cannot share the file blocks. Expect a longer pause on a large lane than for a release overlay.

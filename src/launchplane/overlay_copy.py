@@ -44,7 +44,7 @@ def overlay_path(path: Path) -> str:
 
 
 def mount_info(path: Path) -> str | None:
-    command = ("findmnt", "--mountpoint", str(path), "--noheadings", "--output", "FSTYPE,OPTIONS")
+    command = ("/usr/bin/findmnt", "--mountpoint", str(path), "--noheadings", "--output", "FSTYPE,OPTIONS")
     found = subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603 fixed command above
     if found.returncode == 1 and not (found.stdout or found.stderr):
         return None
@@ -89,23 +89,10 @@ class Overlay:
         for path in (self.base, self.attempt):
             overlay_path(path)
         self.attempt.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with (self.attempt / "lock").open("a") as lock:
+        lock_file = self.attempt / "lock"
+        with lock_file.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
-
-    def mount(self) -> None:
-        with self.locked():
-            self.mount_candidate()
-
-    def mount_candidate(self) -> None:
-        if self.is_mounted():
-            return
-        self.prepare_layers()
-        self.view.mkdir(exist_ok=True)
-        options = ",".join((*self.layers, *MOUNT_OPTIONS))
-        run("mount", "-t", "overlay", "overlay", "-o", options, str(self.view))
-        if not self.is_mounted():
-            raise CopyError("The mounted copy could not be confirmed.")
 
     def prepare_layers(self) -> None:
         for path in (self.upper, self.work, self.view):
@@ -120,8 +107,8 @@ class Overlay:
         if is_new:
             metadata(self.base, self.upper)
 
-    def is_mounted(self, view: Path | None = None) -> bool:
-        info = mount_info(view or self.view)
+    def is_mounted(self, view: Path) -> bool:
+        info = mount_info(view)
         if info is None:
             return False
         try:
@@ -134,12 +121,10 @@ class Overlay:
 
     def discard(self) -> None:
         with self.locked():
-            if self.receipt.exists() or (self.attempt / "armed").exists():
+            if self.receipt.exists():
                 raise CopyError("The merge already started. Finish recovering it before using the base.")
             self.abandoned.touch()
             run("sync", "-f", str(self.attempt))
-            if self.is_mounted():
-                run("umount", str(self.view))
             for path in (self.view, self.work, self.upper):
                 remove(path)
 
@@ -165,8 +150,6 @@ class Overlay:
         receipt = self.merge_receipt(verified_snapshot)
         if receipt["finished"]:
             return
-        if self.is_mounted():
-            run("umount", str(self.view))
         staged = self.attempt / "replacement"
         links: dict[tuple[int, int], Path] = {}
         entries = changes(self.upper)
@@ -191,9 +174,9 @@ class Overlay:
             if saved["snapshot"] != snapshot:
                 raise CopyError("The merge belongs to another snapshot.")
             return saved
-        if not self.is_mounted(view):
+        if view is None or not self.is_mounted(view):
             raise CopyError("The candidate must be mounted before recording the data to merge.")
-        receipt: MergeReceipt = {"snapshot": snapshot, "expected": self.digest(view or self.view), "finished": False}
+        receipt: MergeReceipt = {"snapshot": snapshot, "expected": self.digest(view), "finished": False}
         self.save(receipt)
         return receipt
 
@@ -391,12 +374,12 @@ def prepare_native(overlay: Overlay, owner: str, parts: list[str]) -> None:
 
 
 def copy_state(overlay: Overlay) -> str:
-    if (overlay.attempt / "armed").exists():
+    if (overlay.attempt / "sealed").exists():
         parts = parts_of(overlay)
         receipts = [json.loads(part.receipt.read_text()) for part in parts if part.receipt.is_file()]
         if parts and len(receipts) == len(parts) and all(receipt["finished"] for receipt in receipts):
             return "merged"
-        return "merging" if receipts else "armed"
+        return "sealed"
     if (overlay.attempt / "plain").is_file():
         return "plain"
     return "mounted" if parts_of(overlay) else "absent"
@@ -404,18 +387,27 @@ def copy_state(overlay: Overlay) -> str:
 
 def discard_native(overlay: Overlay) -> None:
     with overlay.locked():
-        if (overlay.attempt / "armed").is_file():
+        if (overlay.attempt / "sealed").is_file():
             raise CopyError("The merge has started and must finish before using the base.")
         for part in parts_of(overlay):
+            if part.receipt.exists() and json.loads(part.receipt.read_text())["finished"]:
+                raise CopyError("The merge has started and must finish before using the base.")
+            part.receipt.unlink(missing_ok=True)
             part.discard()
         (overlay.attempt / "parts").unlink(missing_ok=True)
 
 
-def arm_native(overlay: Overlay) -> None:
+def seal_all(overlay: Overlay, snapshot: str) -> None:
     with overlay.locked():
-        if not parts_of(overlay):
-            raise CopyError("The checked overlay is missing.")
-        (overlay.attempt / "armed").touch()
+        parts = parts_of(overlay)
+        if not parts or any(
+            not part.receipt.is_file() or json.loads(part.receipt.read_text())["snapshot"] != snapshot for part in parts
+        ):
+            raise CopyError("The checked overlay volumes do not belong to the same snapshot.")
+        pending = overlay.attempt / "seal-pending"
+        pending.write_text(snapshot)
+        run("sync", "-f", str(overlay.attempt))
+        pending.replace(overlay.attempt / "sealed")
         run("sync", "-f", str(overlay.attempt))
 
 
@@ -427,11 +419,13 @@ def seal_native(overlay: Overlay, name: str, snapshot: str) -> None:
         part.merge_receipt(snapshot, Path("/release-view"))
 
 
-def merge_native(overlay: Overlay, snapshot: str) -> None:
+def merge_native(overlay: Overlay) -> None:
     with overlay.locked():
         parts = parts_of(overlay)
-        if not parts or not (overlay.attempt / "armed").is_file() or not all(part.receipt.is_file() for part in parts):
+        seal = overlay.attempt / "sealed"
+        if not parts or not seal.is_file() or not all(part.receipt.is_file() for part in parts):
             raise CopyError("The overlay has no complete record of the checked data to merge.")
+        snapshot = seal.read_text()
         for part in parts:
             part.merge(snapshot)
 
@@ -446,12 +440,12 @@ def operate_copy(command: str, overlay: Overlay, details: list[str]) -> None:
             overlay.materialize()
         case "discard", []:
             discard_native(overlay)
-        case "arm", []:
-            arm_native(overlay)
         case "seal", [name, snapshot]:
             seal_native(overlay, name, snapshot)
-        case "merge", [snapshot]:
-            merge_native(overlay, snapshot)
+        case "seal-all", [snapshot]:
+            seal_all(overlay, snapshot)
+        case "merge", []:
+            merge_native(overlay)
         case "state", []:
             print(copy_state(overlay))  # noqa: T201 state is the guest command's result
         case _:
@@ -488,6 +482,17 @@ def main(arguments: list[str]) -> None:
     if command in ("prepare", "owner", "remove", "keep", "kept"):
         operate_folder(command, directory, source, destination, details)
         return
+    if command == "filesystem" and not details:
+        filesystem = subprocess.run(  # noqa: S603 fixed command below
+            ("/usr/bin/findmnt", "--target", root, "--noheadings", "--output", "SOURCE"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if filesystem.returncode or not filesystem.stdout.strip():
+            raise CopyError("The mounted data filesystem could not be identified.")
+        print(filesystem.stdout.strip())  # noqa: T201 guest storage source
+        return
     if source == destination:
         raise CopyError("The overlay cannot copy a data set onto itself.")
     operate_copy(command, Overlay(directory / source / "plain", directory / destination), details)
@@ -496,5 +501,5 @@ def main(arguments: list[str]) -> None:
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (CopyError, OSError, ValueError) as error:
-        raise SystemExit(str(error)) from error
+    except (CopyError, OSError, ValueError) as failure:
+        raise SystemExit(str(failure)) from failure

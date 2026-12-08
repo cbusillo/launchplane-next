@@ -370,7 +370,7 @@ class BedLanes(Lanes):
 
             def check_host_backup(*, before_close: bool = False) -> None:
                 try:
-                    self.check_release_backup(source, candidate, lane, serving, proof, witness.generation)
+                    self.check_release_backup(source, candidate, lane, serving, proof, witness)
                 except HostBackupWaiting as waiting:
                     save_wait(waiting.refusal, reopened=before_close)
                     raise
@@ -427,23 +427,29 @@ class BedLanes(Lanes):
         lane: LaneReading,
         serving: RunningInstance | None,
         proof: InvitationBackup,
-        generation: str,
+        witness: Witness,
     ) -> None:
         storage = source.lane_storage()
         if storage.uses_folders:
-            self.require_guest_release_backup(source.guest_backup, target, lane, serving, proof.registration, generation)
+            guest = source.guest_backup
+            if guest is not None:
+                try:
+                    guest.bind_data_volume(storage.filesystem())
+                except GuestBackupError as error:
+                    raise RefreshWaiting(str(error), "Storage operator") from error
+            self.require_guest_release_backup(guest, target, lane, serving, proof.registration, witness)
             return
         subject = storage.name(serving.data_set) if serving and serving.data_set else None
         self.require_host_backup(proof, subject)
 
-    @staticmethod
     def require_guest_release_backup(
+        self,
         guest: GuestBackup | None,
         target: LaneBuild,
         lane: LaneReading,
         serving: RunningInstance | None,
         registration: int,
-        generation: str,
+        witness: Witness,
     ) -> None:
         data = lane.data_set(serving.data_set) if serving else None
         if serving is None or data is None or not serving.build or not serving.settings_revision:
@@ -452,7 +458,7 @@ class BedLanes(Lanes):
             product=target.product,
             lane=target.lane,
             data_set=data.data_set,
-            generation=generation,
+            generation=witness.generation,
             build=serving.build,
             settings_revision=serving.settings_revision,
             files=bool(data.files),
@@ -463,7 +469,10 @@ class BedLanes(Lanes):
         try:
             if guest is None:
                 raise Stopped("The release backup requires the Proxmox connection in the executor.")
-            result = guest.start_backup(facts)
+            task = self.store.release_backup_task(witness.generation)
+            result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
+            if isinstance(result, str):
+                self.store.record_release_backup_task(witness.attempt, result)
         except (GuestBackupError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         if not isinstance(result, Snapshot):
