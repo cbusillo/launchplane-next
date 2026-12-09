@@ -133,7 +133,7 @@ eval "$bed_settings"
 trap './scripts/setup-bed-tests --revoke' EXIT
 ```
 
-For the two-host backup tests, allocate both beds with control ZFS (`LP_CONTROL_ZFS=1`). Export the first row's four assignments plus its fifth field as `LAUNCHPLANE_BED_ALLOCATION`, and pass the complete five-field second row to `./scripts/setup-bed-tests --backup-peer "$peer" -- uv run pytest -p no:cacheprovider -v tests/test_bed_backup.py`. Setup requires both rows to share one allocation label, reads it from all four guests, and refuses missing or stale labels. It verifies both pairs, pins short-lived leaf certificates on separate scratch listeners, and gives the runner its own credential. Without a verified second bed the backup tests fail at setup, not collection. Manual runs restore the previous configuration on exit or `--revoke`, including after a guest reboot; missing ownership or saved settings are errors. Use fresh allocations for each run; use `--discard-beds` only when the caller will retire both allocated beds.
+Testing refresh on a throwaway bed needs an invented production LXC with a checked PBS archive. Use the prepared production host binding and existing pool token described in [Copying a lane’s data](copying.md#attach-a-disposable-bed). The scratch guest uses its normal data folder.
 
 | Setting | Used for |
 | --- | --- |
@@ -145,9 +145,9 @@ For the two-host backup tests, allocate both beds with control ZFS (`LP_CONTROL_
 | `LAUNCHPLANE_TEST_BEARER` | A disposable administrator key with the `launchplane` scope |
 | `LAUNCHPLANE_CONTROL_CONTAINER`, `LAUNCHPLANE_WORKER_CONTAINER` | The web and executor names printed by deployment. The default Compose names are `launchplane-odoo-odoo-1` and `launchplane-odoo-worker-1`. Use the printed slot names on an enrolled bed. |
 | `LAUNCHPLANE_EXECUTOR_PROOF`, `LAUNCHPLANE_FIRST_START_PROBE`, `LAUNCHPLANE_PEOPLE_PROOF` | Set by the test setup for interruption, first-start and people cases. Test setup adds a Compose overlay to the existing files. |
-| `LAUNCHPLANE_STORAGE_DATASET` | The assigned parent ZFS dataset. Deploy keeps the configured value and can fill a missing value from a single delegated `lp-beds` filesystem. Supply it explicitly if the scratch helper exposes multiple candidates. |
+| `LAUNCHPLANE_STORAGE_DATASET` | The scratch guest’s delegated folder. Bed setup uses `/srv/launchplane/data`. |
 
-The self-release, pre-upgrade, cold-fetch and OPW-sized watches have dedicated fixtures and entry points. The ordinary split leaves those cases under their existing skip conditions. Export mode preserves supplied fixture settings such as `LAUNCHPLANE_SELF_PROOF`, `LAUNCHPLANE_UPGRADE_IMAGE`, `LAUNCHPLANE_COLD_FETCH_PROOF` and `LAUNCHPLANE_SIZE_WATCH`.
+The self-release, pre-upgrade and cold-fetch watches have dedicated fixtures and entry points. The ordinary split leaves those cases under their existing skip conditions. Export mode preserves supplied fixture settings such as `LAUNCHPLANE_SELF_PROOF`, `LAUNCHPLANE_UPGRADE_IMAGE`, `LAUNCHPLANE_COLD_FETCH_PROOF` and `LAUNCHPLANE_SIZE_WATCH`.
 
 ```sh
 uv run pytest -v tests/test_bed_what_is_running.py

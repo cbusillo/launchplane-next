@@ -88,3 +88,46 @@ def test_restore_refuses_an_archive_for_another_guest(guest: GuestBackup) -> Non
             archive, destination=other_id + 1, hostname="lp-fixture", pool="fixture", storage="bed", network="link_down=1"
         )
     assert all(call.args[0] == "GET" for call in ask.call_args_list)
+
+
+def test_restore_stream_reads_only_the_checked_archives_data_set(guest: GuestBackup, facts: BackupFacts) -> None:
+    from compression.zstd import compress
+    from contextlib import nullcontext
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    facts = facts.model_copy(update={"registration": 19})
+    notes = RELEASE_NOTES + base64.urlsafe_b64encode(facts.model_dump_json().encode()).decode()
+    volume = f"pbs:backup/ct/{guest.vmid}/fixture"
+    checked = {
+        "vmid": guest.vmid,
+        "volid": volume,
+        "ctime": 1700000000,
+        "size": 1024,
+        "notes": notes,
+        "verification": {"state": "ok"},
+    }
+    unchecked = checked | {"volid": f"pbs:backup/ct/{guest.vmid}/unchecked", "verification": None}
+    foreign = checked | {"vmid": 999, "volid": "pbs:backup/ct/999/foreign"}
+    with patch.object(guest, "ask", return_value=[checked, unchecked, foreign]):
+        [snapshot] = guest.checked_archives(19)
+    assert snapshot.name == volume
+    response = Mock(
+        status_code=200, headers={"Content-Type": "application/octet-stream"}, raw=BytesIO(compress(b"plain fixture tar"))
+    )
+    with (
+        patch.object(guest, "ask", side_effect=[[checked], [{"text": "root.mpxar.didx", "leaf": 0}]]),
+        patch.object(guest.session, "get", return_value=nullcontext(response)) as download,
+        guest.restore_data(snapshot) as stream,
+    ):
+        assert b"".join(stream) == b"plain fixture tar"
+    query = download.call_args.kwargs["params"]
+    assert query["volume"] == volume
+    assert base64.b64decode(query["filepath"]) == f"/root.mpxar.didx/srv/launchplane/data/{facts.data_set}/plain".encode()
+    assert download.call_args.kwargs["allow_redirects"] is False
+    with (
+        patch.object(guest, "ask", return_value=[unchecked]),
+        pytest.raises(GuestBackupError, match="exact checked archive"),
+        guest.restore_data(snapshot),
+    ):
+        pytest.fail("An unchecked archive was opened.")

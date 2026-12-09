@@ -1,8 +1,13 @@
 import base64
 import re
+from collections.abc import Generator, Iterator
+from compression.zstd import ZstdFile
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Final
+from typing import BinaryIO, Final, cast
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -127,6 +132,51 @@ class GuestBackup:
         config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
         if config.get("hostname") != hostname:
             raise GuestBackupError("The bound LXC reports a different hostname.")
+
+    def checked_archives(self, registration: int) -> list[Snapshot]:
+        snapshots: list[Snapshot] = []
+        for archive in self.archives():
+            if archive.size <= 0 or archive.verification is None or archive.verification.state != "ok":
+                continue
+            if (snapshot := archive.release()) is not None and snapshot.facts.registration == registration:
+                snapshots.append(replace(snapshot, received=True))
+        return sorted(snapshots, key=lambda snapshot: (snapshot.created, snapshot.name), reverse=True)
+
+    @contextmanager
+    def restore_data(self, snapshot: Snapshot) -> Generator[Iterator[bytes]]:
+        facts = snapshot.facts
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", facts.data_set):
+            raise GuestBackupError("The checked archive does not identify a data set to restore.")
+        if facts.registration is None or not any(
+            snapshot.matches(checked) and snapshot.name == checked.name for checked in self.checked_archives(facts.registration)
+        ):
+            raise GuestBackupError("PBS no longer reports the exact checked archive.")
+        root = f"{self.node}/storage/{self.storage}/file-restore"
+        entries = TypeAdapter(list[dict[str, object]]).validate_python(
+            self.ask("GET", f"{root}/list", volume=snapshot.name, filepath="/")
+        )
+        names = {entry.get("text") for entry in entries if entry.get("leaf") in (False, 0)}
+        roots = names & {"root.mpxar.didx", "root.pxar.didx"}
+        if len(roots) != 1:
+            raise GuestBackupError("PBS did not identify one archived LXC filesystem.")
+        [archive_root] = roots
+        path = f"/{archive_root}/srv/launchplane/data/{facts.data_set}/plain"
+        try:
+            with self.session.get(
+                f"{self.origin}/api2/json{root}/download",
+                params={"volume": snapshot.name, "filepath": base64.b64encode(path.encode()).decode(), "tar": 1},
+                stream=True,
+                allow_redirects=False,
+                timeout=REQUEST_TIMEOUT,
+            ) as response:
+                if response.status_code != 200 or not response.headers.get("Content-Type", "").startswith(
+                    "application/octet-stream"
+                ):
+                    raise GuestBackupError(f"PBS could not open the checked data set (HTTP {response.status_code}).")
+                with ZstdFile(cast(BinaryIO, response.raw)) as stream:
+                    yield iter(partial(stream.read, 256 * 1024), b"")
+        except (requests.RequestException, OSError, EOFError) as error:
+            raise GuestBackupError("PBS could not stream the checked data set to testing.") from error
 
     def restore_stopped(self, archive: str, *, destination: int, hostname: str, pool: str, storage: str, network: str) -> str:
         if destination == self.vmid or not re.fullmatch(r"lp[0-9]*-[a-z0-9-]+", hostname):

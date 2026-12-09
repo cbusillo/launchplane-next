@@ -60,15 +60,7 @@ else
         revision=$revision-worktree-${checksum:0:12}
     fi
     tag=launchplane-bed:$revision
-    storage=${LAUNCHPLANE_STORAGE_DATASET:-}
-    if [[ -z $storage ]]; then
-        storage=$("${scratch_shell[@]}" 'zfs list -H -t filesystem -o name 2>/dev/null' |
-            awk '/\/lp-beds\/[^\/]+$/ {bed=$0; count++} END {if (count == 1) print bed}' || true)
-    fi
-    if [[ -n $storage && ! $storage =~ ^[a-zA-Z0-9_./:-]+$ ]]; then
-        echo 'Supply one delegated filesystem in LAUNCHPLANE_STORAGE_DATASET.' >&2
-        exit 2
-    fi
+    storage=/srv/launchplane/data
     if [[ ${LAUNCHPLANE_EXECUTOR_PROOF:-0} == 1 || ${LAUNCHPLANE_FIRST_START_PROBE:-0} == 1 ]]; then probe=1; fi
 fi
 
@@ -200,8 +192,8 @@ set_default() {
 set_default LAUNCHPLANE_PUBLIC_ORIGIN "http://$scratch"
 set_default ODOO_LISTEN_ADDRESS 0.0.0.0
 set_default LAUNCHPLANE_ODOO_IMAGE "$candidate"
-if [[ -n $storage ]] && ! grep -q '^LAUNCHPLANE_STORAGE_DATASET=.' .env; then
-    sed -i '/^LAUNCHPLANE_STORAGE_DATASET=$/d' .env
+if ! grep -Fxq "LAUNCHPLANE_STORAGE_DATASET=$storage" .env; then
+    sed -i '/^LAUNCHPLANE_STORAGE_DATASET=/d' .env
     set_default LAUNCHPLANE_STORAGE_DATASET "$storage"
 fi
 
@@ -268,8 +260,7 @@ if [[ -d self-state/gate/routes ]]; then
     worker=${web/lp-web-/lp-worker-}
     matches_settings() {
         local role=$1 container=$2 wanted actual
-        local keys=(LAUNCHPLANE_STORAGE_DATASET ODOO_SERVER_WIDE_MODULES LAUNCHPLANE_FIRST_START_PROBE
-            LAUNCHPLANE_BACKUP_SOURCE LAUNCHPLANE_BACKUP_SOURCE_DATASET LAUNCHPLANE_BACKUP_SOURCE_CREDENTIALS)
+        local keys=(LAUNCHPLANE_STORAGE_DATASET ODOO_SERVER_WIDE_MODULES LAUNCHPLANE_FIRST_START_PROBE)
         wanted=$(docker compose config --format json | python3 -c 'import json, sys; env = json.load(sys.stdin)["services"][sys.argv[1]]["environment"]; print(*(env.get(k, "") for k in sys.argv[2:]), sep="\n")' "$role" "${keys[@]}")
         actual=$(docker inspect --format '{{json .Config.Env}}' "$container" | python3 -c 'import json, sys; env = dict(v.split("=", 1) for v in json.load(sys.stdin)); print(*(env.get(k, "") for k in sys.argv[1:]), sep="\n")' "${keys[@]}")
         [[ $wanted == "$actual" ]]

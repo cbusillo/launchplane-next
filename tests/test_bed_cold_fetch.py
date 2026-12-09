@@ -12,7 +12,7 @@ import pytest
 import requests
 
 from launchplane.product import Product
-from launchplane.storage import HELPER_IMAGE
+from launchplane.storage import OVERLAY_IMAGE
 from launchplane.workflow import Publisher
 from tests import bed
 from tests.bed_odoo import SignedIn, describe, retire_with_its_data
@@ -86,7 +86,7 @@ ODOO = Publication("cold-odoo", "cbusillo/odoo-tenant-tk", 46069914315, "785a68a
 @pytest.fixture(scope="module")
 def empty_cache() -> None:
     installed = bed.on_scratch("docker image ls --all --format '{{.Repository}}:{{.Tag}}'").splitlines()
-    assert set(installed) <= {HELPER_IMAGE}, "Start the isolated watch with python -m tests.cold_watch."
+    assert set(installed) <= {OVERLAY_IMAGE}, "Start the isolated watch with python -m tests.cold_watch."
 
 
 def previous_site() -> str:

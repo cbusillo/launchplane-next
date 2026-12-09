@@ -298,7 +298,7 @@ def test_an_unavailable_clone_interpreter_refuses_the_release_while_the_original
 
     client.containers.create.side_effect = make
     client.api.volumes.return_value = {"Volumes": []}
-    monkeypatch.setenv("LAUNCHPLANE_STORAGE_DATASET", "pool/guest")
+    monkeypatch.setenv("LAUNCHPLANE_STORAGE_DATASET", "/srv/launchplane/data")
     host = ContainerHost(as_docker_client(client), "scratch")
     monkeypatch.setattr(proxy.host, "inspect_data", host.inspect_data)
     with pytest.raises(Stopped, match="python3 executable missing"):

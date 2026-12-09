@@ -11,6 +11,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Final, Literal, TypedDict
 
 OVERLAY_METADATA: Final = ("user.overlay.", "trusted.overlay.")
@@ -452,7 +453,101 @@ def operate_copy(command: str, overlay: Overlay, details: list[str]) -> None:
             raise CopyError("The overlay copy command or its arguments are invalid.")
 
 
+def restore_attempts(directory: Path, owner: str, generation: str) -> None:
+    for entry in sorted(directory.iterdir()):
+        if entry.is_symlink() or not entry.is_dir() or not DATA_SET_NAME.fullmatch(entry.name):
+            continue
+        marker = entry / "restore-generation"
+        if (
+            marker.is_file()
+            and not marker.is_symlink()
+            and marker.read_text() == generation
+            and (entry / "owner").read_text() == owner
+        ):
+            print(entry.name)  # noqa: T201 restore attempts are the guest command's result
+
+
+def prepare_restore(folder: Path, owner: str, generation: str) -> None:
+    overlay_path(folder)
+    if folder.exists():
+        require_owner(folder, owner)
+        marker = folder / "restore-generation"
+        if marker.is_symlink() or not marker.is_file() or marker.read_text() != generation or (folder / "plain").exists():
+            raise CopyError("The restore destination already contains data from another operation.")
+    else:
+        with TemporaryDirectory(prefix=".restore-", dir=folder.parent) as temporary:
+            pending = Path(temporary) / "owned"
+            mark_owner(pending, owner)
+            (pending / "restore-generation").write_text(generation)
+            pending.rename(folder)
+    incoming = folder / "incoming"
+    overlay_path(incoming)
+    remove(incoming)
+    incoming.mkdir(mode=0o700)
+
+
+def finish_restore(folder: Path, owner: str, receipt: str, parts: tuple[str, ...]) -> None:
+    require_owner(folder, owner)
+    incoming = folder / "incoming"
+    plain = incoming / "plain"
+    if (
+        plain.is_symlink()
+        or not plain.is_dir()
+        or {path.name for path in plain.iterdir()} != set(parts)
+        or any((plain / part).is_symlink() or not (plain / part).is_dir() for part in parts)
+        or (folder / "plain").exists()
+    ):
+        raise CopyError("The checked archive did not restore the expected database and file directories.")
+    plain.rename(folder / "plain")
+    (folder / "restore.json").write_text(receipt)
+    incoming.rmdir()
+    run("sync", "-f", str(folder))
+
+
+def save_preview(folder: Path, owner: str, receipt: str) -> None:
+    require_owner(folder, owner)
+    target = folder / "preview"
+    if target.exists():
+        previous = json.loads((target / "receipt.json").read_text())
+        if previous["facts"] != json.loads(receipt)["facts"]:
+            raise CopyError("The checked preview source already belongs to another build.")
+        return
+    pending = folder / "preview-pending"
+    remove(pending)
+    pending.mkdir(mode=0o700)
+    run("cp", "-a", "--reflink=auto", "--", str(folder / "plain"), str(pending / "plain"))
+    (pending / "receipt.json").write_text(receipt)
+    run("sync", "-f", str(pending))
+    pending.rename(target)
+    run("sync", "-f", str(folder))
+
+
+def restore_preview(source: Path, folder: Path, owner: str, receipt: str) -> None:
+    require_owner(folder, owner)
+    require_owner(source, f"{owner.partition('/')[0]}/testing")
+    saved = source / "preview"
+    overlay_path(saved)
+    if (saved / "receipt.json").read_text() != receipt:
+        raise CopyError("The checked preview source changed before its copy was made.")
+    run("cp", "-a", "--reflink=auto", "--", str(saved / "plain"), str(folder / "incoming" / "plain"))
+
+
+FOLDER_COMMANDS = frozenset({"prepare", "owner", "remove", "keep", "kept"})
+RESTORE_COMMANDS = frozenset(
+    {
+        "restored",
+        "preview-source",
+        "save-preview",
+        "restore-attempts",
+        "restore-prepare",
+        "restore-finish",
+        "restore-preview",
+    }
+)
+
+
 def operate_folder(command: str, directory: Path, source: str, destination: str, details: list[str]) -> None:
+    folder = directory / source
     match command, details:
         case "prepare", [owner] if destination in ("database", "files"):
             folder = directory / source
@@ -474,13 +569,37 @@ def operate_folder(command: str, directory: Path, source: str, destination: str,
             raise CopyError("The data set command or its arguments are invalid.")
 
 
+def operate_restore(command: str, directory: Path, source: str, destination: str, details: list[str]) -> None:
+    folder = directory / source
+    match command, details:
+        case "restored" | "preview-source", []:
+            marker = folder / ("restore.json" if command == "restored" else "preview/receipt.json")
+            if marker.is_file() and not marker.is_symlink():
+                print(marker.read_text())  # noqa: T201 the guest command's result
+        case "restore-attempts", [owner, generation]:
+            restore_attempts(directory, owner, generation)
+        case "restore-prepare", [owner, generation]:
+            prepare_restore(folder, owner, generation)
+        case "restore-finish", [owner, receipt, parts] if parts in ("database", "files"):
+            finish_restore(folder, owner, receipt, ("database", "files") if parts == "files" else ("database",))
+        case "save-preview", [owner, receipt]:
+            save_preview(folder, owner, receipt)
+        case "restore-preview", [owner, receipt]:
+            restore_preview(folder, directory / destination, owner, receipt)
+        case _:
+            raise CopyError("The data set command or its arguments are invalid.")
+
+
 def main(arguments: list[str]) -> None:
     command, root, source, destination, *details = arguments
     if not all(DATA_SET_NAME.fullmatch(name) for name in (source, destination)):
         raise CopyError("The overlay needs valid data set names.")
     directory = Path(root)
-    if command in ("prepare", "owner", "remove", "keep", "kept"):
+    if command in FOLDER_COMMANDS:
         operate_folder(command, directory, source, destination, details)
+        return
+    if command in RESTORE_COMMANDS:
+        operate_restore(command, directory, source, destination, details)
         return
     if command == "filesystem" and not details:
         filesystem = subprocess.run(  # noqa: S603 fixed command below

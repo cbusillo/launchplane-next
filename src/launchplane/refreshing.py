@@ -36,7 +36,7 @@ def prepare_copy(move: plan.Move, snapshot: Snapshot) -> Action | Stop:
     if restore not in move.done:
         return restore
     copy = move.lane.data_set(data_set)
-    if copy is None or not copy.is_whole_copy or len(copy.files) != 1:
+    if copy is None or not copy.storage_ready or not copy.testing_copy or len(copy.files) != 1:
         return Stop("The restored database and files could not be verified. Testing still serves its previous data.")
     if (save := checked_preview_source(move, snapshot, copy, product.odoo)) is not None:
         return save

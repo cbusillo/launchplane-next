@@ -10,9 +10,14 @@ The copy needs the existing Proxmox pool token for the LXC snapshot and PBS back
 
 ## Attach a disposable bed
 
-Use `scripts/prepare-bed-host` on the assigned bed with an existing Proxmox-managed LXC. The data under `/srv/launchplane/data` belongs on its managed root device or a managed mount included in backups. The executor reads the existing pool token from its mounted file through `LAUNCHPLANE_PROXMOX_TOKEN_FILE`. The prepared Docker host directory holds the Proxmox CA certificate as `proxmox-ca.pem` and a `guest.json` binding with `origin`, `node`, `storage`, `vmid` and `hostname`. The worker checks which volume holds the data before using the binding.
+Use `scripts/prepare-bed-host` on the assigned bed with an existing Proxmox-managed LXC. The data under `/srv/launchplane/data` belongs on its managed root device or a managed mount included in backups. The executor reads the existing pool token at `executor-tls/proxmox.token` through `LAUNCHPLANE_PROXMOX_TOKEN_FILE`. The prepared Docker host directory holds the Proxmox CA certificate as `proxmox-ca.pem` and a `guest.json` binding with `origin`, `node`, `storage`, `vmid` and `hostname`. The worker checks which volume holds the data before using the binding.
 
 The prior trials measured overlay setup, refusals, merge-back and restores on invented data. See the step issue for the full-size proof on restored OPW data. [Overlay trial](https://github.com/cbusillo/launchplane-next/issues/178) · [Merge-back trial](https://github.com/cbusillo/launchplane-next/issues/179) · [Step 66](https://github.com/cbusillo/launchplane-next/issues/191)
+
+
+## Testing refresh
+
+Launchplane selects the newest checked PBS archive of the serving production build and data set. It restores that data-set directory into private staging on the testing host using the existing pool token. The new database and filestore stay private while the scrub and independent checks run. Testing switches only after they pass. The checked testing files saved for new previews are separate from the running testing data.
 
 ## Standalone copies
 

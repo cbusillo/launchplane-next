@@ -48,7 +48,7 @@ from launchplane.control_release import (
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
 from launchplane.gate import Answer
 from launchplane.guest_backup import GuestBackup, GuestBackupError
-from launchplane.host_backup import BackupRefusal, read_status
+from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
     LaneBuild,
@@ -90,7 +90,7 @@ from launchplane.steps import (
 from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Said, Witness
 
-from .backup_work import BackupTransfers, ProductionStorage, clear_unpublished_copy, production_lanes, prune_release, verify_release
+from .backup_work import ProductionStorage, clear_unpublished_copy, production_lanes
 from .backups import AcceptedRelease, InvitationBackup, tested_backup
 from .requests import PREVIEW
 from .store import RequestStore
@@ -250,7 +250,6 @@ class BedLanes(Lanes):
         super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
         self.store = store
         self.scratch = host
-        self.backups = BackupTransfers()
 
     def first_start_recorded(self, step: Initialize) -> bool:
         return self.store.first_start_recorded(step)
@@ -299,16 +298,27 @@ class BedLanes(Lanes):
         if not isinstance(data_set, str):
             raise Stopped("The testing data set could not be identified.")
         storage = self.scratch.lane_storage()
-        filesystems = storage.inventory()
-        origin = storage.testing_replica(filesystems, product, data_set)
+        origin = storage.restored_snapshot(data_set)
         production = production or self.production_for_testing(product)
-        replicas = [
-            copy for copy in storage.replicas(product, registration, inventory=filesystems) if copy.is_from_production(production)
-        ]
+        replicas = [origin] if origin is not None and origin.is_from_production(production) else []
         verified = self.store.verified_replicas(registration, replicas)
-        if (replica := tested_backup(verified, build, data_set, at)) and replica.name == origin:
+        if (replica := tested_backup(verified, build, data_set, at)) and origin is not None and replica.matches(origin):
             return InvitationBackup(registration, product, build, data_set, replica, at), replicas
         return None, replicas
+
+    @contextmanager
+    def production_pbs(self, product: str) -> Generator[GuestBackup]:
+        source = ProductionStorage.for_product(self.store, product)
+        if source is None:
+            raise RefreshWaiting("Connect the production LXC and its PBS backup storage.", "Storage operator")
+        with source.open(self.scratch) as host:
+            if host.guest_backup is None:
+                raise RefreshWaiting("The production LXC has no PBS binding in the executor.", "Storage operator")
+            try:
+                host.guest_backup.bind_data_volume(host.lane_storage().filesystem())
+                yield host.guest_backup
+            except GuestBackupError as error:
+                raise RefreshWaiting(str(error), "Storage operator") from error
 
     def production_for_testing(self, product: str) -> RunningInstance:
         connection = ProductionStorage.for_product(self.store, product)
@@ -362,7 +372,6 @@ class BedLanes(Lanes):
                 if original and serving and serving.build == target.build
                 else description
             )
-            storage = source.lane_storage()
             candidate = target.model_copy(update={"published": True, "settings_revision": description.settings_revision})
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
@@ -381,18 +390,13 @@ class BedLanes(Lanes):
                     accepted, serving, witness.generation, partial(check_host_backup, before_close=True)
                 )
 
-            captured_guid: str | None = None
-
             def verify(action: VerifyReleaseBackup) -> None:
-                nonlocal captured_guid
                 self.verify_release_testing(action, proof, check_host_backup)
-                captured_guid = verify_release(storage, action, captured_guid)
                 if reopened and not action.switching:
                     save_wait(None)
 
-            healthy = False
             try:
-                result = production.move_with_backup(
+                return production.move_with_backup(
                     candidate,
                     witness.generation,
                     witness.attempt,
@@ -405,20 +409,13 @@ class BedLanes(Lanes):
                     writes=writes,
                     forward=partial(self.store.release_permission, witness.generation),
                 )
-                healthy = result.outcome is Outcome.SWITCHED
-                return result
             except HostBackupWaiting as error:
                 if error.recovered:
                     restored = production.read(Scope(lane=(target.product, target.lane))).lane(target.product, target.lane)
                     witness.hold()
-                    clear_unpublished_copy(
-                        source, restored, serving.container if serving else "", proof.registration, witness.generation
-                    )
+                    clear_unpublished_copy(source, restored, serving.container if serving else "", witness.generation)
                     save_wait(error.refusal, reopened=True)
                 raise
-            finally:
-                witness.hold()
-                prune_release(storage, self.store, target.product, proof.registration, witness.generation, healthy=healthy)
 
     def check_release_backup(
         self,
@@ -429,18 +426,13 @@ class BedLanes(Lanes):
         proof: InvitationBackup,
         witness: Witness,
     ) -> None:
-        storage = source.lane_storage()
-        if storage.uses_folders:
-            guest = source.guest_backup
-            if guest is not None:
-                try:
-                    guest.bind_data_volume(storage.filesystem())
-                except GuestBackupError as error:
-                    raise RefreshWaiting(str(error), "Storage operator") from error
-            self.require_guest_release_backup(guest, target, lane, serving, proof.registration, witness)
-            return
-        subject = storage.name(serving.data_set) if serving and serving.data_set else None
-        self.require_host_backup(proof, subject)
+        guest = source.guest_backup
+        if guest is not None:
+            try:
+                guest.bind_data_volume(source.lane_storage().filesystem())
+            except GuestBackupError as error:
+                raise RefreshWaiting(str(error), "Storage operator") from error
+        self.require_guest_release_backup(guest, target, lane, serving, proof.registration, witness)
 
     def require_guest_release_backup(
         self,
@@ -535,16 +527,6 @@ class BedLanes(Lanes):
             check_host_backup()
             self.require_invitation_backup(proof)
 
-    def require_host_backup(self, proof: InvitationBackup, subject: str | None) -> None:
-        with self.store.transaction() as env:
-            binding = self.store.registration(env, proof.product, proof.registration).backup_binding
-        at = datetime.now(UTC)
-        status = read_status(binding or "", at)
-        if status is None or not subject or status.subject != subject:
-            raise HostBackupWaiting(BackupRefusal.UNREAD)
-        if not status.is_current(at):
-            raise HostBackupWaiting(BackupRefusal.OVERDUE)
-
     @staticmethod
     def release_route(production: Lanes, address: str, generation: str) -> tuple[LaneRoute, Verdict]:
         route = production.read(ROUTES_ONLY).proxy.route_of(address)
@@ -588,14 +570,8 @@ class BedLanes(Lanes):
         return proof
 
     def require_invitation_backup(self, proof: InvitationBackup) -> None:
-        found = next(
-            (
-                copy
-                for copy in self.scratch.lane_storage().replicas(proof.product, proof.registration)
-                if copy.name == proof.snapshot.name
-            ),
-            None,
-        )
+        with self.production_pbs(proof.product) as guest:
+            found = next((copy for copy in guest.checked_archives(proof.registration) if copy.name == proof.snapshot.name), None)
         if (
             found is None
             or not proof.snapshot.matches(found)
@@ -694,7 +670,6 @@ class BedLanes(Lanes):
         product, lane, generation = request.product, request.lane, request.generation
         if lane != "testing" or is_control(product, lane):
             raise Stopped("Only a product testing lane can refresh from a replica.")
-        self.backups.recover_source(self.scratch, self.store, request, witness)
         description = self.operation_product(product, generation)
         reading = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
         active = reading.active
@@ -790,7 +765,7 @@ class BedLanes(Lanes):
         if pair is None or pair.generation != request.generation or request.product_id is None:
             raise NeedsOperator("Could not identify the testing copy that received visitors.")
         storage = self.scratch.lane_storage()
-        replica = storage.restored_snapshot(storage.inventory(), pair)
+        replica = storage.restored_snapshot(pair.data_set)
         if replica is None or not replica.received or replica.facts.registration != request.product_id:
             raise NeedsOperator("Could not verify which replica supplied the testing copy that received visitors.")
         if not (self.store.can_use_replica(request.product_id, replica) or self.store.restore_failed(request.product_id, replica)):
@@ -799,42 +774,58 @@ class BedLanes(Lanes):
         self.finish_displaced(request, result, witness)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
-        if request.product_id is None:
+        registration = request.product_id
+        if registration is None:
             raise Stopped("The refresh has no product registration.")
-        storage = self.scratch.lane_storage()
-        production = self.production_for_testing(request.product)
-        copies = [copy for copy in storage.replicas(request.product, request.product_id) if copy.is_from_production(production)]
-        replica = self.store.eligible_replica(request.product_id, copies)
         at = datetime.now(UTC)
-        if replica is not None and replica.facts.generation == request.generation:
-            self.require_fresh_refresh_copy(replica, at)
-        failed_here = any(
-            copy.facts.generation == request.generation and self.store.restore_failed(request.product_id, copy) for copy in copies
-        )
-        if replica is not None and (
-            replica.facts.generation == request.generation
-            or ((request.build is None or failed_here) and not replica.needs_refresh_at(at))
-        ):
-            return replica
-        if failed_here:
-            raise RefreshWaiting(
-                "The new backup failed restore and no other fresh verified replica is available.", "Storage operator"
+        production = self.production_for_testing(request.product)
+        with self.production_pbs(request.product) as guest:
+            found = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(production)]
+            for copy in found:
+                if copy.facts.generation == request.generation:
+                    self.require_fresh_refresh_copy(copy, at)
+            copies = [copy for copy in found if not copy.needs_refresh_at(at)]
+            for copy in copies:
+                self.store.record_replica(registration, copy)
+            if replica := self.store.eligible_replica(registration, copies):
+                return replica
+            recheck = self.store.replica_to_recheck(registration, copies, request.asked_at)
+            if recheck is not None:
+                return recheck
+            if any(copy.facts.generation == request.generation for copy in copies):
+                raise RefreshWaiting("This refresh's checked PBS archive failed its restore.", "Storage operator")
+            self.request_refresh_archive(request, production, guest, witness)
+        raise RefreshWaiting("Waiting for a fresh checked PBS archive. Testing still serves its previous data.", "Storage operator")
+
+    def request_refresh_archive(self, request: Request, serving: RunningInstance, guest: GuestBackup, witness: Witness) -> None:
+        with self.store.turn(request.product, "production") as held:
+            if held is None:
+                raise RefreshWaiting("Production is being changed. A backup is next.", "Lane worker")
+            witness.hold()
+            if not serving.data_set or not serving.build or not serving.settings_revision:
+                raise RefreshWaiting("The serving production data set could not be verified.", "Storage operator")
+            facts = BackupFacts(
+                product=request.product,
+                lane="production",
+                data_set=serving.data_set,
+                generation=request.generation,
+                build=serving.build,
+                settings_revision=serving.settings_revision,
+                files=True,
+                registration=request.product_id,
             )
-        if (
-            replica is None
-            and request.build is None
-            and (recheck := self.store.replica_to_recheck(request.product_id, copies, request.asked_at))
-            and not recheck.needs_refresh_at(at)
-        ):
-            return recheck
-        base = self.store.incremental_replica(request.product_id, copies)
-        replica = self.backups.refresh_backup(self.scratch, self.store, request, witness, base)
-        witness.hold()
-        self.store.record_replica(request.product_id, replica)
-        self.require_fresh_refresh_copy(replica, datetime.now(UTC))
-        if not replica.is_from_production(self.production_for_testing(request.product)):
-            raise Stopped("Production changed during this refresh. Request a new testing refresh.")
-        return replica
+            current = self.production_for_testing(request.product)
+            if (current.data_set, current.build, current.settings_revision) != (
+                facts.data_set,
+                facts.build,
+                facts.settings_revision,
+            ):
+                raise RefreshWaiting("Production changed before taking the PBS backup.", "Lane worker")
+            task = self.store.release_backup_task(request.generation)
+            result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
+            if isinstance(result, str):
+                witness.hold()
+                self.store.record_release_backup_task(witness.attempt, result)
 
     @staticmethod
     def require_fresh_refresh_copy(copy: Snapshot, at: datetime) -> None:
@@ -856,11 +847,12 @@ class BedLanes(Lanes):
     ) -> HostEvent:
         if isinstance(action, SavePreviewSource):
             self.scratch.require_idle_storage(action.facts.data_set, action.volumes)
-            self.scratch.lane_storage().capture(action.facts)
+            self.scratch.lane_storage().save_preview(action.facts)
             return action
         if isinstance(action, RestoreDataSet):
             try:
-                self.scratch.restore_data_set(action)
+                with self.production_pbs(request.product) as guest:
+                    self.scratch.restore_data_set(action, guest)
             except ReplicaDamaged:
                 if request.product_id is not None and replica is not None:
                     self.store.checked_replica(request.product_id, replica, "The replica could not be restored.")

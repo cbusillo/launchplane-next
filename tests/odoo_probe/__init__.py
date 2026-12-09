@@ -5,27 +5,23 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial, wraps
 from importlib import import_module
-from socket import socket
 from typing import Any
 
 from githubkit import GitHub
 
-from launchplane import git_host, replication, worker
-from launchplane.backup import Snapshot
+from launchplane import git_host, worker
 from launchplane.docker_answers import ContainerHostError
 from launchplane.host_logins import HostLogins
 from launchplane.instance import BACK_SOON
 from launchplane.record import Asked
-from launchplane.replication import Frames
 from launchplane.steps import Action, EditRoute
 
-from .holds import HOLDS, Holds, consume, pause, replace
+from .holds import HOLDS, Holds, consume, pause
 
 lifecycle = Holds(HOLDS / "lifecycle")
 admitting = ContextVar("admitting", default="")
 working = ContextVar("working", default="")
 delayed = ContextVar("delayed", default=False)
-backup_product = ContextVar("backup_product", default="")
 
 
 def track_lane(admit: Callable[..., Any], scope: ContextVar[str]) -> Callable[..., Any]:
@@ -100,38 +96,13 @@ def hold_step(take: Callable[..., Any]) -> Callable[..., Any]:
     return held
 
 
-SNAPSHOT_HELD = "Waiting immediately before zfs snapshot"
-SNAPSHOT_GATE = "/run/launchplane-snapshot-proof"
-PAUSE_SNAPSHOT = f"""\
-import os, sys, time
-def stop_before_snapshot(event, args):
-    if event == "subprocess.Popen" and list(args[1][:2]) == ["zfs", "snapshot"]:
-        print({SNAPSHOT_HELD!r}, flush=True)
-        while not os.path.exists("{SNAPSHOT_GATE}/release"):
-            time.sleep(0.05)
-sys.addaudithook(stop_before_snapshot)
-"""
-
-
-def hold_snapshot(create: Callable[..., Any]) -> Callable[..., Any]:
-    @wraps(create)
-    def held(collection: Any, image: object, command: Any = None, **kwargs: Any) -> Any:  # noqa: ANN401
-        if isinstance(command, list) and command[3:4] == ["clone-data"] and consume("inside-snapshot", working.get()):
-            kwargs["labels"] = (kwargs.get("labels") or {}) | {"launchplane.test-snapshot": working.get()}
-            kwargs["tmpfs"] = {SNAPSHOT_GATE: "size=4k,mode=0700"}
-            command = [*command[:2], PAUSE_SNAPSHOT + command[2], *command[3:]]
-        return create(collection, image, command, **kwargs)
-
-    return held
-
-
 def lose_inventory(inventory: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(inventory)
-    def read(storage: Any) -> Any:  # noqa: ANN401
+    def read(storage: Any, *args: Any) -> Any:  # noqa: ANN401
         if consume("lose-inventory", working.get()):
             raise ContainerHostError("The bed lost the storage inventory reply.")
         pause("reread-inventory", working.get())
-        return inventory(storage)
+        return inventory(storage, *args)
 
     return read
 
@@ -162,28 +133,6 @@ def use_recorded_publisher(reader: Callable[..., Any]) -> Callable[..., Any]:
     return open_reader
 
 
-def hold_backup_send(send: Callable[..., Snapshot]) -> Callable[..., Snapshot]:
-    @wraps(send)
-    def held(connection: object, host: object, captured: Snapshot, *args: object, **kwargs: object) -> Snapshot:
-        with backup_product.set(captured.facts.product):
-            return send(connection, host, captured, *args, **kwargs)
-
-    return held
-
-
-def hold_backup_stream(
-    copy: Callable[[Frames, socket], tuple[int, str]],
-) -> Callable[[Frames, socket], tuple[int, str]]:
-    @wraps(copy)
-    def held(source: Frames, target: socket) -> tuple[int, str]:
-        product = backup_product.get()
-        if product:
-            lifecycle.pause(f"backup-send-{product}", product)
-        return copy(source, target)
-
-    return held
-
-
 def install() -> None:
     running_worker = "lane_worker" in sys.argv and "--host-operations" not in sys.argv
     if running_worker and (HOLDS / "crash-worker").exists():
@@ -197,10 +146,8 @@ def install() -> None:
     proxy.switch = hold_switch(proxy.switch)
     host = import_module("launchplane.container_host").ContainerHost
     host.run_in = delay_delivery(host.run_in)
-    containers = import_module("docker.models.containers").ContainerCollection
-    containers.create = hold_snapshot(containers.create)
     storage = import_module("launchplane.storage").Storage
-    storage.inventory = lose_inventory(storage.inventory)
+    storage.owner = lose_inventory(storage.owner)
     worker.carried_out = track_lane(worker.carried_out, working)
     lanes = import_module("launchplane.act").Lanes
     lanes.take = hold_step(lanes.take)
@@ -216,9 +163,6 @@ def install() -> None:
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")
     if running_worker:
-        backups = import_module("odoo.addons.launchplane.backup_work")
-        replace(backups, "send_backup", hold_backup_send(backups.send_backup))
-        replace(replication, "copy_stream", hold_backup_stream(replication.copy_stream))
         container = import_module("docker.models.containers").Container
         container.remove = lifecycle.around("container.remove", container.remove)
         logins = import_module("launchplane.host_logins").HostLogins
