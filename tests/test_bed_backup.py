@@ -1085,6 +1085,14 @@ except SystemExit as error:
     assert all(model in str(error) for model in ("x_fixture.integration", "res.partner", "mail.guest"))
 else:
     raise AssertionError("The independent check let invented credentials through.")
+remove_retired_columns({"x_fixture_integration": ("opaque_payload",)}, stored_columns())
+assert not any(table == "x_fixture_integration" and field == "opaque_payload" for table, field, _ in stored_columns())
+try:
+    remove_retired_columns({"res_partner": ("name",)}, stored_columns())
+except SystemExit:
+    assert any(table == "res_partner" and field == "name" for table, field, _ in stored_columns())
+else:
+    raise AssertionError("A retired column declaration removed an active field.")
 env.cr.rollback()
 """
     code = "\n".join(("import re", MODEL_CREDENTIALS, f"credential = re.compile({CREDENTIAL!r}, re.I)", probe))
