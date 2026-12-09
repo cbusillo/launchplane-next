@@ -4,7 +4,7 @@ Launchplane is the control layer that puts a product's builds onto its sites, ke
 
 A product can be maintained without anyone touching Launchplane. That is the test of every change here.
 
-Clients file and discuss issues, see their products, and accept their releases. The full interface comes after the product works.
+Clients file and discuss issues, see their products, and accept their releases. Each Launchplane job gets a screen as its API becomes available.
 
 ## Inspect the checkout
 
@@ -92,6 +92,8 @@ Home reads the file again on refresh and compares its subject with the serving p
 
 ## Release production Launchplane
 
+This is the installed release and emergency recovery path. The move to checked snapshots and PBS backups of the control LXC follows TK's stage 1. [Control backup transition](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
+
 From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
 
 The timer reads the nightly `bed-suite-passed` branch anonymously to find the main commit that passed the full bed suite. Newer main commits wait for another pass. The candidate must still be on main and descend from the serving revision. The timer polls the public Actions API at most every five minutes. On a verified new build it pulls the image and archives the host files from the same commit. If the control-data lock is held, the timer retries the same commit on a later tick. The release makes a verified local PostgreSQL and filestore backup, updates Odoo and the sign-in setup, and checks the web and worker before opening. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
@@ -118,15 +120,15 @@ The addon lives in `addons/launchplane`, the project addons path in the house im
 
 ## Moves on the Odoo worker
 
-The Odoo web process admits a move for a registered product. A separate worker from the same image reads the committed request and switches the lane through the host gate. Use a bed administrator’s Odoo bearer with the `launchplane` scope for `GET /requests`, `POST /lanes/<product>/<lane>/move`, `GET /requests/<id>` and `POST /requests/<id>/cancel`. Send `{"build":"<image>"}` for a website without a publisher, or `{"run":<number>}` for a published website or Odoo product. The run must verify against the publisher in the product’s Odoo record. A Launchplane Agent may admit a routine publishing run to testing or its verified numbered preview. Under the same lane URL, POST an empty object to `copy`, `maintenance/begin`, `maintenance/end`, or `retire`. Retirement keeps the data unless the body names one `delete_data_set`. Admission returns 202. Poll its Location for the result. The Odoo deployment starts two HTTP workers per available core plus one, separately from the move worker. Replay an `Idempotency-Key` to read the same request. Production release requires its gated path. [Publisher setup and first start](docs/odoo.md#publisher-credentials-for-the-addon)
+The Odoo web process admits a move for a registered product. A separate worker from the same image reads the committed request and switches the lane through the host gate. Use a bed administrator’s Odoo bearer with the `launchplane` scope for `GET /requests`, `POST /lanes/<product>/<lane>/move`, `GET /requests/<id>` and `POST /requests/<id>/cancel`. Send `{"build":"<image>"}` for a website without a publisher, or `{"run":<number>}` for a published website or Odoo product. The run must verify against the publisher in the product’s Odoo record. A Launchplane Agent may admit a routine publishing run to testing or its verified numbered preview. Under a testing or preview lane URL, POST an empty object to `copy`, `maintenance/begin`, `maintenance/end`, or `retire`. Retirement keeps the data unless the body names one `delete_data_set`. The API refuses retirement on production. Admission returns 202. Poll its Location for the result. Replay an `Idempotency-Key` to read the same request. Use the gated release path for production. The production maintenance exit remains an administrator endpoint. The Odoo deployment currently starts two HTTP workers per available core plus one, separately from the move worker. [Publisher setup and first start](docs/odoo.md#publisher-credentials-for-the-addon)
 
 Launchplane requires a signed-in, authorized caller to read its data. When control PostgreSQL is stopped, `/running` and `/requests` return 503. If PostgreSQL hangs during Odoo dispatch, Launchplane is down.
 
 ## Refresh a testing lane
 
-An administrator posts an empty object to `/lanes/<product>/testing/refresh`. The request uses the newest eligible copy of production data and the build currently serving testing. A copy must come from the build, settings and data set now serving production, even when it is less than 24 hours old. When no eligible copy is at most 24 hours old, it needs a fresh capture. Launchplane reads the newest checked PBS archive for the serving LXC and restores the database and files into private testing storage. When a fresh capture is needed, testing waits for it to be checked. The archive age starts at capture. Testing copies are not production rollback points or evidence of a host backup. An administrator can also post an empty object to `/lanes/<product>/production/maintenance/end` to reopen production on its own host.
+An administrator posts an empty object to `/lanes/<product>/testing/refresh`. Launchplane restores the newest eligible checked PBS archive of the running production LXC into private testing storage and uses the build currently serving testing. The archive must match the serving production build, settings and data set. If there is no eligible archive at most 24 hours old, Launchplane requests a fresh backup and waits for it to be checked. Age starts at capture. Production stays open throughout the refresh. A testing copy is only for testing and new previews. It cannot prove a release backup or serve as a production rollback point.
 
-Testing stays up while the worker scrubs the copy, applies the lane's settings and checks it. The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage.
+Testing stays up while the worker scrubs the copy, applies the lane's settings and checks it. The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage. The refresh request reports restore conflicts and keeps a failed verification visible until a successful check clears it.
 
 Staff can set or clear a testing hold with `POST /lanes/<product>/testing/hold` and `{"keep":true}` or `{"keep":false}`. A hold waits for the tester and lets maintenance proceed. An administrator can refresh over a hold by passing `{"override_reason":"The tester finished checking the data."}`. The request records the actor and reason.
 
@@ -146,11 +148,11 @@ To ask to release a product, include `"release_changes":"What changed since prod
 
 A normal testing move has no release intent. A passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. Standing acceptance opens no review and this call never promotes.
 
-The invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester; clear the hold and request a refresh. A stale review names the person who acts next rather than starting another release. The acceptance transaction saves the exact checked testing proof and the accepted description with the production request. The worker rechecks the accepted build’s bound testing proof even if testing now serves a newer build. Separately, it reads current host backup status for the serving production data set and verifies the local snapshot of the stopped database and files before switching. If the host status expires during the release, the worker reopens the original and saves the wait across restarts. When the host publishes current status, the same accepted request takes a fresh snapshot and continues. A newer accepted review for another build replaces a request waiting on host status after the original is serving again. The optional `database.address` is a DNS alias on the new data set's isolated network. An accepted alias change keeps the build and takes the same backup path before checking the new connection.
+The invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. A stale review names the person who acts next. The acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build. See [The move](#the-move) for the release backup and switch.
 
-If the public check fails after switching, production goes into maintenance. Launchplane reopens the original only when it can still verify the candidate database's write position from the switch. Otherwise the candidate's data stays available for recovery and the request names the control administrator as next actor.
+If the release backup becomes unreadable before the merge, Launchplane reopens the original and records the wait. The request can continue after it verifies its PBS backup. A newer accepted review for another build can replace the waiting request once the original is serving.
 
-An interrupted full send resumes from private staging. Testing-copy cleanup is separate from production rollback retention, and keeps recent copies that passed a restore check. A name or network clash is reported on the restore request. Confirmed copy damage is reported until a successful verification clears it.
+The optional `database.address` sets a DNS alias on the new data set's isolated network. An accepted release that changes the alias follows the same backup and check path. The [confirmed settings decision](#decisions-for-the-rebuild) covers same-build changes separately.
 
 ## Release the control site on bed 3
 
@@ -209,7 +211,7 @@ The tool returns the turn number. For an agent proposal, the Director chooses **
 
 ### Known limits
 
-Transcript capture stores the full agent message that the turn answered. A credential in that message would be retained in the turn and shown to the Director.
+Transcript capture currently stores the full agent message that the turn answered, including any credential in that message.
 
 ## Words
 
@@ -230,7 +232,7 @@ Transcript capture stores the full agent message that the turn answered. A crede
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** a product is Live when its Client uses production for real business. A Live site is the production lane of a Live product.
 - **Prelaunch:** a product whose production lane exists but whose Client does not yet run their business on it. Its production is not Live.
-- **Acceptance:** a Client's recorded yes to one exact build. It stays good until that build is live.
+- **Acceptance:** a Client's recorded yes to one exact build. A retry of that release can reuse the acceptance.
 - **Release:** changes which build runs on production. Needs acceptance.
 - **Setting:** something that differs between lanes of the same build: addresses, secrets, sizes. A settings change keeps the same build, goes through the same move, and needs no acceptance. Anything that changes what the product does belongs in the build.
 
@@ -238,11 +240,11 @@ Launchplane manages only products described to it. A system outside it is not La
 
 ## What cannot be undone, and what guards it
 
-These protections are never removed. How they are built may change.
+These protections are never removed. Follow the direction's stop boundaries when changing how they work.
 
 **Lost data**
 
-1. A verified backup before production. No release starts without one.
+1. Every product release checks its LXC snapshot and PBS backup before switching. The installed control site has its [own release instructions during the backup transition](#release-production-launchplane).
 2. A candidate must pass its checks before it can change the serving data. Visitors return only after the release restarts and passes its checks on plain files or the original is ready again.
 
 **A leaked secret**
@@ -267,11 +269,11 @@ Restoring a backup onto a Live site loses what was written since it was taken. I
 
 ## The move
 
-Start a new instance beside the old one on a writable overlay of the database and files inside the product's LXC. Update and check the candidate with the original data untouched. If the candidate fails, discard the overlay and reopen the original. If the candidate passes, take a snapshot and merge the overlay into the base while the back-soon page is still up. Restart the build on plain files and check it again before opening the site.
+For a data release, the worker checks a writable overlay inside the product's LXC, merges its changes, and opens the checked build on plain files. See the [release sequence](docs/copying.md) for backup timing, recovery before opening, and storage checks. [Copy decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696) · [Merge-back decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488400940)
 
-Wait for heavy storage jobs before starting a release. Recheck the overlay after a Proxmox upgrade and before the next release on that host. The overlay uses the existing pool token and works within the guest and its existing storage. Qualify it on a full-size restored copy before a product uses it. [Copy decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696) · [Merge-back decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488400940)
+After the merge, recovery uses the earlier build on today's data. If that build cannot pass its checks on today's data, keep the site closed and let the Director decide how to recover.
 
-Going back after a switch uses the earlier build on today's data. If that build cannot run on today's data, the Director decides how to recover.
+After a failed public check on a database release, Launchplane checks for writes since the switch before reopening the earlier build on the current data. If it cannot verify the write position, it keeps the site in maintenance and names the control administrator as next actor.
 
 ## What Launchplane stores
 
@@ -285,12 +287,7 @@ It does not store what should be running either. That is worked out each time fr
 
 ## What Launchplane asks of a product
 
-Four commands, defined once per kind:
-
-- Two checks: a quiet check, which passes with no way out, and an active check, which passes once the instance has its way out. Both only look and never cause an effect outside. A product with nothing outside it may answer the same for both.
-- Back up.
-- Restore and scrub.
-- Update.
+Each kind supplies its update, its quiet and active checks, and the scrub and independent check for copied data. The quiet check runs with outbound connections closed. The active check runs with the connections the lane uses. Both checks only look and cause no effects outside. A product with no outside connections may use the same check for both.
 
 ## Who uses it
 
@@ -324,16 +321,12 @@ The first step is the one exception to the finish line: it proves the tools. Ruf
 
 Launchplane must release its own web and worker build on a test bed through the same gated move. Back up its control database before switching and preserve its request history across interruption. The outside deployment path is for emergency recovery.
 
-Not part of this finish line, and not built until Chris says: scheduled backups and disaster restore, telling the Director when a lane goes red, setting up hosts, the full interface, and Client agents.
-
 ## Decisions for the rebuild
 
-The direction seat recorded these outcomes on November 28, 2026. Where the record quotes Chris, his words are shown with the outcome.
-
 1. The direction seat confirmed that Chris is the Client of both invented products and that his standing acceptance covers the exact builds. The finish line also proves that a different Client's release waits for their acceptance. [Acceptance in the finish line](https://github.com/cbusillo/direction/issues/194#issuecomment-7244710936)
-2. An ordinary data release targets 30 seconds or less on the back-soon page. A longer measured window is shown before acceptance. Chris, November 28, 2026, “lets go with 1”. [Release interruption](https://github.com/cbusillo/direction/issues/194#issuecomment-7243588057)
-3. A candidate starts quietly with outbound connections closed and jobs off. It cannot cause a second outside effect while the old instance is serving. This is the direction seat's summary of the quiet-start rule carried into the plan. [Release plan](https://github.com/cbusillo/launchplane-next/issues/83)
-4. Launchplane starts a PBS backup of the product's LXC before maintenance and checks its completion. It takes and checks a snapshot in the release window before changing the base. The host runs regular scheduled backups. Launchplane pins the last healthy accepted release's snapshot. [Release backup timing](https://github.com/cbusillo/direction/issues/194#issuecomment-7460452106) · [Snapshot retention](https://github.com/cbusillo/direction/issues/194#issuecomment-7464313444)
+2. An ordinary data release targets 30 seconds or less on the back-soon page. A longer measured window is shown before acceptance. Chris, November 28, 2026, “lets go with 1”. The full-size OPW rehearsal measured 76.52 seconds for the successful release and 64.82 seconds to reopen after a refusal. Merging the overlay took 4.11 seconds. [Release interruption](https://github.com/cbusillo/direction/issues/194#issuecomment-7243588057) · [Timing breakdown](https://github.com/cbusillo/launchplane-next/issues/191#issuecomment-7540228576)
+3. Start the candidate with outbound connections closed and jobs off. [Release plan](https://github.com/cbusillo/launchplane-next/issues/83)
+4. Use the [release backup sequence](docs/copying.md). The host runs regular scheduled backups. Keep the snapshot of the last healthy accepted release. [Release backup timing](https://github.com/cbusillo/direction/issues/194#issuecomment-7460452106) · [Snapshot retention](https://github.com/cbusillo/direction/issues/194#issuecomment-7464313444)
 5. Each kind supplies one scrub and an independent check. Products declare their integrations. The check runs after every testing update. Only approved test connections may return, outgoing mail stays blocked, and a failed check keeps the candidate closed. Chris, November 28, 2026, “yes”. [Scrub](https://github.com/cbusillo/direction/issues/194#issuecomment-7243840724)
 6. A requested build opens an invitation once it passes testing and refresh. A newer requested and ready build can replace an unanswered invitation. The rejection keeps the Client's words, and a retry of the same build reuses its acceptance. Chris, November 28, 2026, “agree”. [Invitations](https://github.com/cbusillo/direction/issues/194#issuecomment-7243979466)
 7. People sign in through Authentik and Clients are matched to the product. Agents use individual machine identities and cannot accept. Only the Director marks a product Live. Chris, November 28, 2026, “Agree”. [Identity](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710)
@@ -346,19 +339,17 @@ The direction seat recorded these outcomes on November 28, 2026. Where the recor
 
 **Chris decides**
 
-12. How a product that cannot run two instances at once is released. Discord Blue holds one Discord connection and one shared state folder. Its new instance may start, but must not connect or write state until the old one has stopped, and then catches up what arrived in the gap. Its health can only be checked once it has connected, so it is checked after the old one stops, and a failed check puts the old one back. That gap is normal and does not turn the status page red. Blocks the release of Discord Blue, or any product like it.
+12. How a release checks a product that can only run one instance. Discord Blue has one Discord connection and one state folder. Its release needs a decision on the check, recovery, and what status shows during the handoff.
 
 **The builder measures, then Chris decides**
 
-13. How long cloning a database and updating it take at real size, and whether PostgreSQL 18 can clone a database without copying it on this file system.
-14. Whether the file store is shared or cloned in a move, and how the database and file store are kept consistent with each other.
 15. Whether a container manager such as Dokploy is needed at all, or Docker and a reverse proxy directly are enough. Measure the first move both ways where that is cheap, and report what each needed.
 16. How much disk and memory several previews use at once, and what pausing one actually frees.
 
 **The builder proposes in the step that needs it**
 
 17. What a product description contains and where it lives.
-18. How the four commands are called, and where they live for a kind other than Odoo.
+18. Where the update and checks live for a kind other than Odoo.
 19. How a running instance reports which product, lane and build it is.
 20. How a build proves which repository and commit it came from.
 21. What marks which instance is serving after a crash during the switch, and what Launchplane must record to finish or abandon a half-done move.
