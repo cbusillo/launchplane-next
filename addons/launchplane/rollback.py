@@ -150,6 +150,8 @@ def keep_rollback(
     store: RequestStore, name: str, number: int, target_id: int, digest: str, actor: int, reading: ReleaseReading
 ) -> Reply:
     with store.transaction() as env:
+        if not is_director(env(user=actor, su=False)):
+            raise Refused("Only the signed-in Director can start a rollback.")
         env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
         product = store.registration(env, name, reading.proof.registration)
         review_lock(product)

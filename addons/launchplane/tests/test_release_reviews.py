@@ -1352,6 +1352,13 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(result.status_code, 202, result.text)
             number = result.json()["request"]
             request = records(self.env, MoveRequest).browse(number)
+            self.assertEqual(request["asked_by_id"], director)
+            request.write({"asked_by_id": self.client.id})
+            with cast(TestCase, self).assertRaises(Refused):
+                self.store.accepted_release(str(request.generation))
+            with self.store.release_permission(str(request.generation)) as refusal:
+                self.assertTrue(refusal)
+            request.write({"asked_by_id": director.id})
             accepted = self.store.accepted_release(str(request.generation))
             if accepted is None:
                 raise AssertionError("The worker cannot resolve the rollback.")
@@ -1383,7 +1390,6 @@ class TestReleaseReviews(HttpCase):
                     cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "tested backup is no longer verified"),
                 ):
                     lanes.require_release_start(accepted, fixture.active, str(request.generation), check)
-            self.assertEqual(request["asked_by_id"], director)
             self.assertEqual(request["release_client_id"], self.product["client_id"])
             request.with_user(self.client).check_access("read")
             with self.store.release_permission(str(request.generation)) as refusal:

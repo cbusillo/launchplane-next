@@ -67,6 +67,7 @@ from launchplane.workflow import Publisher
 
 from .backups import AcceptedRelease, Backup, InvitationBackup, VerifiedBackup, receipt, verified_backups
 from .description import product_description
+from .people import is_director
 from .provenance import resolve
 from .reports import Product as ProductRecord
 from .requests import (
@@ -512,10 +513,13 @@ class RequestStore:
         backup: Backup = row["accepted_backup_id"]
         product = row["product_id"]
         original: MoveRequest = row["rollback_of_id"]
-        authority: MoveRequest = row["rollback_to_id"] or row
-        review = cls.review_binding(authority)
         if bool(original) != bool(row["rollback_to_id"]):
             raise Refused("A rollback needs both verified production releases.")
+        director = row["asked_by_id"]
+        if original and (not director or not is_director(row.env(user=director.ids[0], su=False))):
+            raise Refused("The rollback needs a recorded start from the Director.")
+        authority: MoveRequest = row["rollback_to_id"] or row
+        review = cls.review_binding(authority)
         if not product or backup["product_id"] != product:
             raise Refused("The accepted backup belongs to a different product.")
         if original and (
