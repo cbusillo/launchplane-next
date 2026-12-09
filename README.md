@@ -339,7 +339,7 @@ Launchplane must release its own web and worker build on a test bed through the 
 
 **Chris decides**
 
-12. How a release checks a product that can only run one instance. Discord Blue has one Discord connection and one state folder. Its release needs a decision on the check, recovery, and what status shows during the handoff.
+- **12.** How a release checks a product that can only run one instance. Discord Blue has one Discord connection and one state folder. Its release needs a decision on the check, recovery, and what status shows during the handoff.
 
 **The builder measures, then Chris decides**
 
@@ -348,12 +348,12 @@ Launchplane must release its own web and worker build on a test bed through the 
 
 **The builder proposes in the step that needs it**
 
-17. What a product description contains and where it lives.
-18. Where the update and checks live for a kind other than Odoo.
-19. How a running instance reports which product, lane and build it is.
-20. How a build proves which repository and commit it came from.
-21. What marks which instance is serving after a crash during the switch, and what Launchplane must record to finish or abandon a half-done move.
-22. How the status page shows a failed move separately from a lane's health, and what clears it.
+- **17.** What a product description contains and where it lives.
+- **18.** Where the update and checks live for a kind other than Odoo.
+- **19.** How a running instance reports which product, lane and build it is.
+- **20.** How a build proves which repository and commit it came from.
+- **21.** What marks which instance is serving after a crash during the switch, and what Launchplane must record to finish or abandon a half-done move.
+- **22.** How the status page shows a failed move separately from a lane's health, and what clears it.
 
 ## What exists today
 
