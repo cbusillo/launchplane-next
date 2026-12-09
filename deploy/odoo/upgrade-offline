@@ -1,6 +1,10 @@
 #!/bin/bash
 set -Eeuo pipefail
 cd "${LAUNCHPLANE_UPGRADE_DIRECTORY:-$(dirname "$0")}"
+if [[ -d self-state/gate/routes ]]; then
+    echo 'Use the installed offline recovery for this legacy control deployment.' >&2
+    exit 1
+fi
 original_umask=$(umask)
 umask 077
 mkdir -p offline-backups
@@ -155,13 +159,7 @@ control_data_paths() {
     fi
 }
 
-enrolled=false
-if [[ -d self-state/gate/routes ]]; then
-    web=$(PYTHONPATH=../../src python3 self/host.py --active)
-    enrolled=true
-else
-    web=$(docker compose ps -aq odoo)
-fi
+web=$(docker compose ps -aq odoo)
 
 if "$recorded"; then
     if [[ $marker == "$activating" ]]; then
@@ -222,9 +220,6 @@ for role in odoo worker; do
     test "$effective" = "$image" || { echo "Compose does not select the requested image for $role." >&2; exit 1; }
 done
 
-if "$enrolled"; then
-    test "$(docker image inspect --format '{{.Id}}' "launchplane-approved:${image#sha256:}")" = "$image"
-fi
 
 quiet() {
     if "$production_install"; then
@@ -316,18 +311,16 @@ close_production_door() {
 }
 
 quiesce() {
-    local roles slots containers
+    local roles containers
     if "$production_install"; then close_production_door; fi
-    if "$enrolled"; then systemctl stop launchplane-control-host; fi
     if systemctl cat launchplane-odoo >/dev/null 2>&1; then
         install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
         systemctl daemon-reload
         systemctl stop launchplane-odoo
     fi
     roles=$(docker compose ps -aq odoo worker reader)
-    slots=$(docker ps -aq --filter label=launchplane.control.role)
-    if [[ -n $roles || -n $slots ]]; then
-        mapfile -t containers < <(printf '%s\n' "$roles" "$slots" | sed '/^$/d')
+    if [[ -n $roles ]]; then
+        mapfile -t containers <<<"$roles"
         docker update --restart no "${containers[@]}" >/dev/null
         docker stop "${containers[@]}" >/dev/null
     fi
@@ -436,14 +429,8 @@ if [[ ! -f $activating ]]; then
         docker stop "$one_off" >/dev/null
         trap - ERR
     fi
-    if "$enrolled"; then
-        for container in "${web/lp-web-/lp-worker-}" "$web"; do
-            if docker container inspect "$container" >/dev/null 2>&1; then docker rm "$container"; fi
-        done
-    else
-        if ! "$production_install" || "$production_release"; then select_compose_image; fi
-        docker compose rm -f odoo worker
-    fi
+    if ! "$production_install" || "$production_release"; then select_compose_image; fi
+    docker compose rm -f odoo worker
     printf '%s\n' "$image" > "$work/serving-image"
     if "$production_release"; then
         printf '%s\n' "$requested" > "$work/opening"
@@ -510,31 +497,26 @@ activation_failed() {
     echo 'Production release needs a person. See /launchplane/release-status.' >&2
 }
 
-if "$enrolled"; then
-    PYTHONPATH=../../src python3 self/host.py --resume-upgrade "$image"
-    systemctl start launchplane-control-host
-else
-    if "$production_install"; then
-        install -d -m 0755 "$release_status"
-        if ! worker_ready "$(docker compose ps -q worker)"; then touch "$release_status/closed"; fi
-        trap activation_failed ERR
-    fi
-    docker compose up -d --wait db
-    LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait reader odoo
-    port=$(docker compose port odoo 8069)
-    curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
-    LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait --wait-timeout 50 worker
-    for role in odoo worker; do
-        actual=$(docker inspect --format '{{.Image}} {{.State.Status}}' "$(docker compose ps -q "$role")")
-        test "$actual" = "$image running"
-    done
-    if "$production_install"; then
-        check_worker "$(docker compose ps -q worker)"
-        open_production_door
-        worker_ready "$(docker compose ps -q worker)"
-        rm -f "$release_status/needs-person"
-        trap - ERR
-    fi
+if "$production_install"; then
+    install -d -m 0755 "$release_status"
+    if ! worker_ready "$(docker compose ps -q worker)"; then touch "$release_status/closed"; fi
+    trap activation_failed ERR
+fi
+docker compose up -d --wait db
+LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait reader odoo
+port=$(docker compose port odoo 8069)
+curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
+LAUNCHPLANE_ODOO_IMAGE="$image" docker compose up --no-build --pull never --no-deps -d --wait --wait-timeout 50 worker
+for role in odoo worker; do
+    actual=$(docker inspect --format '{{.Image}} {{.State.Status}}' "$(docker compose ps -q "$role")")
+    test "$actual" = "$image running"
+done
+if "$production_install"; then
+    check_worker "$(docker compose ps -q worker)"
+    open_production_door
+    worker_ready "$(docker compose ps -q worker)"
+    rm -f "$release_status/needs-person"
+    trap - ERR
 fi
 if "$production_release"; then
     read -r committed run < "$work/production-release"
@@ -554,7 +536,7 @@ if "$production_release"; then
 fi
 rm "$activating"
 if "$production_release"; then production_files prune "$PWD/offline-backups"; fi
-if ! "$enrolled" && systemctl -q is-enabled launchplane-odoo; then
+if systemctl -q is-enabled launchplane-odoo; then
     if "$production_release"; then
         install -m 0644 launchplane-odoo.service /etc/systemd/system/
         systemctl daemon-reload

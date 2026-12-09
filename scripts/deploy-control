@@ -103,6 +103,10 @@ if [[ -n $watch_slot ]]; then
     project=launchplane-watch-$watch_slot
 fi
 installed=$install_root/deploy/odoo
+if [[ -d $installed/self-state/gate/routes ]]; then
+    echo 'Use the installed offline recovery for this legacy control deployment, or select a Compose bed.' >&2
+    exit 1
+fi
 target=bed
 if [[ $production == 1 ]]; then
     target=production
@@ -276,47 +280,29 @@ fi
 runs_candidate() {
     [[ -n $1 && $(docker inspect --format '{{.Image}} {{.State.Status}}' "$1") == "$candidate running" ]]
 }
-if [[ -d self-state/gate/routes ]]; then
-    web=$(PYTHONPATH=../../src python3 self/host.py --active)
-    worker=${web/lp-web-/lp-worker-}
-    matches_settings() {
-        local role=$1 container=$2 wanted actual
-        local keys=(LAUNCHPLANE_STORAGE_DATASET ODOO_SERVER_WIDE_MODULES LAUNCHPLANE_FIRST_START_PROBE)
-        wanted=$(docker compose config --format json | python3 -c 'import json, sys; env = json.load(sys.stdin)["services"][sys.argv[1]]["environment"]; print(*(env.get(k, "") for k in sys.argv[2:]), sep="\n")' "$role" "${keys[@]}")
-        actual=$(docker inspect --format '{{json .Config.Env}}' "$container" | python3 -c 'import json, sys; env = dict(v.split("=", 1) for v in json.load(sys.stdin)); print(*(env.get(k, "") for k in sys.argv[1:]), sep="\n")' "${keys[@]}")
-        [[ $wanted == "$actual" ]]
-    }
-    if ! runs_candidate "$web" || ! runs_candidate "$worker" ||
-        ! matches_settings odoo "$web" || ! matches_settings worker "$worker"; then
-        docker tag "$candidate" "launchplane-approved:${candidate#sha256:}"
-        ./upgrade-offline --new "$candidate"
-    fi
-    port=$(docker port lp-control-proxy 8069/tcp)
+web=$(docker compose ps -aq odoo)
+worker=$(docker compose ps -aq worker)
+if [[ $production == 1 && -n $web$worker ]] || { runs_candidate "$web" && runs_candidate "$worker"; }; then
+    LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard docker compose up -d --no-build --pull never --wait odoo worker reader </dev/null
+elif [[ -n $web || -n $worker ]]; then
+    ./upgrade-offline --new "$candidate"
 else
-    web=$(docker compose ps -aq odoo)
-    worker=$(docker compose ps -aq worker)
-    if [[ $production == 1 && -n $web$worker ]] || { runs_candidate "$web" && runs_candidate "$worker"; }; then
-        LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard docker compose up -d --no-build --pull never --wait odoo worker reader </dev/null
-    elif [[ -n $web || -n $worker ]]; then
-        ./upgrade-offline --new "$candidate"
-    else
-        LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard bash -se -- "$production" <<'INITIALIZE'
+    LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard bash -se -- "$production" <<'INITIALIZE'
 test -z "$(docker compose ps -aq odoo worker)"
 docker compose up -d --wait db </dev/null
 docker compose run --rm --pull never --no-deps -T odoo odoo -c /etc/odoo.conf \
-    -d launchplane_odoo -i launchplane --without-demo --no-http --max-cron-threads=0 --stop-after-init </dev/null
+-d launchplane_odoo -i launchplane --without-demo --no-http --max-cron-threads=0 --stop-after-init </dev/null
 if [[ $1 == 0 ]]; then ./retire-prototype; fi
 docker compose up -d --no-build --pull never --wait odoo worker reader </dev/null
 INITIALIZE
-    fi
-    web=$(docker compose ps -q odoo)
-    worker=$(docker compose ps -q worker)
-    port=$(docker compose port odoo 8069)
-    if [[ -z $watch_slot ]]; then
-        install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
-        systemctl daemon-reload
-        systemctl enable launchplane-odoo.service
-    fi
+fi
+web=$(docker compose ps -q odoo)
+worker=$(docker compose ps -q worker)
+port=$(docker compose port odoo 8069)
+if [[ -z $watch_slot ]]; then
+    install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
+    systemctl daemon-reload
+    systemctl enable launchplane-odoo.service
 fi
 port=${port/#0.0.0.0:/127.0.0.1:}
 curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null

@@ -1,10 +1,8 @@
 import json
-import os
 from collections.abc import Mapping, MutableMapping
 from datetime import UTC, datetime
 from functools import partial
 from http import HTTPStatus
-from pathlib import Path
 from typing import Any, Protocol, cast
 
 from odoo import api, http
@@ -86,22 +84,6 @@ class Launchplane(http.Controller):
             administrator = env.uid == production_id(env, "admin") and has_group(env, "base.group_system")
             status = HTTPStatus.NO_CONTENT if administrator or is_watch_viewer(env) else HTTPStatus.FORBIDDEN
         return http.Response(status=status, headers=[("Cache-Control", "no-store")])
-
-    @http.route("/launchplane/build", type="http", auth="public", methods=["GET"], readonly=True, save_session=False)
-    def serving_build(self) -> http.Response:
-        if not (build := os.environ.get("LAUNCHPLANE_CONTROL_BUILD")):
-            return json_response({"error": "This deployment has no control build binding."}, HTTPStatus.NOT_FOUND)
-        slot = os.environ["LAUNCHPLANE_CONTROL_SLOT"]
-        own = records(current.env, MoveRequest).sudo().search([("generation", "=", slot)], limit=1)
-        if own and own.stands in ("cancelled", "failed", "replaced"):
-            return json_response({"error": "This private control candidate is no longer needed."}, HTTPStatus.GONE)
-        return json_response(
-            {
-                "build": build,
-                "slot": os.environ.get("LAUNCHPLANE_CONTROL_SLOT"),
-                "revision": Path("/opt/project/revision").read_text().strip(),
-            }
-        )
 
     @http.route("/<any(running,requests):_collection>", type="http", auth="none", methods=["GET"], save_session=False)
     def unavailable(self, _collection: str) -> http.Response:

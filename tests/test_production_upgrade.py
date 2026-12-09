@@ -88,6 +88,14 @@ def test_same_image_production_recovery_closes_the_door_before_stopping_roles(in
     assert (installed_control / "offline-backups/pending").exists()
 
 
+def test_offline_recovery_does_not_modify_an_enrolled_control_install(installed_control: Path) -> None:
+    (installed_control / "self-state/gate/routes").mkdir(parents=True)
+    result = upgrade(os.environ["SERVING"])
+    assert result.returncode != 0
+    assert not (installed_control / "offline-backups").exists()
+    assert not (installed_control / "calls").exists()
+
+
 @pytest.mark.parametrize(("backup_exit", "worker_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True)])
 def test_unfinished_pbs_backup_leaves_the_control_site_open(
     installed_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, worker_restarted: bool, delay: bool

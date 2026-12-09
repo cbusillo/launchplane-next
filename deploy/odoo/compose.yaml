@@ -87,7 +87,6 @@ services:
       <<: *odoo-environment
       LAUNCHPLANE_EXECUTOR_CREDENTIALS: "1"
       LAUNCHPLANE_HOST_OPERATIONS: "1"
-      LAUNCHPLANE_CONTROL_SLOT: ${LAUNCHPLANE_CONTROL_SLOT:-}
     volumes:
       - *tls
       - *config

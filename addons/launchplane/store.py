@@ -1,4 +1,3 @@
-import os
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -18,8 +17,8 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 import launchplane.git_host as git_host
 from launchplane.act import NeedsOperator, ReleaseWriteCheck
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.control_release import DIGEST, is_control
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_release import is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
@@ -177,19 +176,6 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
     return move
 
 
-def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher, int] | Stop:
-    if is_control(asked.product, asked.lane):
-        if (
-            not os.getenv("LAUNCHPLANE_CONTROL_BUILD")
-            or not asked.build
-            or not DIGEST.fullmatch(asked.build)
-            or asked.run is not None
-        ):
-            raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
-        return asked.build
-    return description.named_build(asked.product, asked.build, asked.run)
-
-
 EVENT_ACTOR = "Git host"
 PREVIEW_LIMIT = 5
 
@@ -235,7 +221,7 @@ def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *
 
 def check_publisher(asked: Asked, description: Product, source: Publisher | None) -> None:
     if asked.work is Work.MOVE or (is_control(asked.product, asked.lane) and asked.work is not Work.COPY):
-        build_request = requested_build(asked, description)
+        build_request = description.named_build(asked.product, asked.build, asked.run)
         if isinstance(build_request, Stop):
             raise NotABuild(build_request.reason)
         if isinstance(build_request, tuple) and build_request[0] != source:
@@ -701,6 +687,8 @@ class RequestStore:
     def admit(
         self, asked: Asked, by: int, key: str, *, release_scope: tuple[int, int] | None = None, agent: bool = False
     ) -> Request:
+        if is_control(asked.product, asked.lane):
+            raise Refused("Launchplane releases through the nightly-qualified production release.")
         self.gate.refuse(*said(asked))
         digest = key_digest(key)
         source: Publisher | None = None
@@ -713,7 +701,7 @@ class RequestStore:
                 verified_product_id = product["id"]
                 if previous := self.replay(env, digest, asked, product, by):
                     return previous
-                named = requested_build(asked, self.description(product))
+                named = self.description(product).named_build(asked.product, asked.build, asked.run)
             if not isinstance(named, tuple):
                 raise NotABuild(named.reason if isinstance(named, Stop) else "This product takes a literal build.")
             publisher, number = named

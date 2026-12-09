@@ -308,21 +308,6 @@ def wait_until(why: str, check: Callable[[], bool], *, seconds: int = HANDOFF_SE
 
 
 def roles() -> list[str]:
-    if (CONTROL / "self-state/gate/routes").is_dir():
-        source = CONTROL.parents[1] / "src"
-        web = (
-            checked(
-                "env",
-                f"PYTHONPATH={source}",
-                "python3",
-                "self/host.py",
-                "--active",
-                why="Could not identify the serving Odoo roles.",
-            )
-            .decode()
-            .strip()
-        )
-        return [web, web.replace("lp-web-", "lp-worker-", 1)]
     names: list[str] = []
     for service, role in (("odoo", "web"), ("worker", "executor")):
         rows = checked(*DOCKER, "compose", "ps", "-q", service, why=f"Could not identify the running Odoo {role}.").splitlines()

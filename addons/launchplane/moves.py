@@ -155,7 +155,9 @@ def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Respons
 def admit_request(env: api.Environment, asked: Asked, key: str, permit: str = "") -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
-    if not env.is_admin() and (asked.work is not Work.MOVE or is_control(asked.product, asked.lane)):
+    if is_control(asked.product, asked.lane):
+        return error_response("Launchplane releases through the nightly-qualified production release.", HTTPStatus.FORBIDDEN)
+    if not env.is_admin() and asked.work is not Work.MOVE:
         return error_response("Only the administrator can operate this lane.", HTTPStatus.FORBIDDEN)
     if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
         return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
