@@ -343,8 +343,8 @@ Launchplane must release its own web and worker build on a test bed through the 
 
 **The builder measures, then Chris decides**
 
-15. Whether a container manager such as Dokploy is needed at all, or Docker and a reverse proxy directly are enough. Measure the first move both ways where that is cheap, and report what each needed.
-16. How much disk and memory several previews use at once, and what pausing one actually frees.
+- **15.** Whether a container manager such as Dokploy is needed at all, or Docker and a reverse proxy directly are enough. Measure the first move both ways where that is cheap, and report what each needed.
+- **16.** How much disk and memory several previews use at once, and what pausing one actually frees.
 
 **The builder proposes in the step that needs it**
 
