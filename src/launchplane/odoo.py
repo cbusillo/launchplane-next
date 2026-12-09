@@ -166,6 +166,7 @@ nonsecret_parameters = {
     "auth_signup.template_user_id", "auth_totp.policy",
 }
 nonsecret_columns = {
+    ("ir_attachment", "key", "character varying"),
     ("res_groups", "api_key_duration", "double precision"),
     ("ir_ui_view", "key", "character varying"),
     ("ir_asset", "key", "character varying"),
@@ -184,6 +185,24 @@ def stored_columns():
          WHERE info.table_schema = current_schema() AND relation.table_type = 'BASE TABLE'
     ''')
     return env.cr.fetchall()
+
+def stored_model_columns():
+    return {
+        (model._table, name): field.type
+        for model in (env[name] for name in sorted(env))
+        if not model._abstract
+        for name, field in model._fields.items()
+        if field.store and not field.inherited
+    }
+
+def remove_retired_columns(declared, stored):
+    live = stored_model_columns()
+    for table, column, kind in stored:
+        if column not in declared.get(table, ()):
+            continue
+        if (table, column) in live or kind not in ("character varying", "character", "text", "json", "jsonb", "bytea"):
+            raise SystemExit(f"The retired column declaration names active or unsupported storage: {table}.{column}.")
+        env.cr.execute(SQL("ALTER TABLE %s DROP COLUMN %s", SQL.identifier(table), SQL.identifier(column)))
 
 def approved_fields(declarations):
     approved = set()
@@ -204,7 +223,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
     approved = approved_fields(declarations or {})
     if env["res.users.apikeys"].sudo().search_count([], limit=1):
         blocked.add("res.users.apikeys")
-    mapped = {}
+    mapped = stored_model_columns()
     model_names = {}
     for model_name in sorted(env):
         model = env[model_name]
@@ -215,7 +234,6 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
             if not field.store or field.inherited:
                 continue
             pair = (model._table, name)
-            mapped[pair] = field.type
             if field.type == "binary" and field.attachment and credential.search(name) and pair not in approved:
                 if env["ir.attachment"].sudo().search_count([("res_model", "=", model_name), ("res_field", "=", name)], limit=1):
                     blocked.add(model_name)
@@ -295,6 +313,8 @@ parameters.search([]).filtered(
     and secret_parameter(row.key, row.value or "", credential)
 ).unlink()
 stored = stored_columns()
+remove_retired_columns(retired_columns, stored)
+stored = stored_columns() if retired_columns else stored
 columns = {(table, name) for table, name, _kind in stored}
 env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
 for name in ("totp_secret", "oauth_access_token"):
@@ -305,6 +325,8 @@ if ("auth_totp_device", "key") in columns:
     env.cr.execute("DELETE FROM auth_totp_device")
 if "iap.account" in env:
     env["iap.account"].sudo().search([]).unlink()
+if ("website", "website_slide_google_app_key") in columns:
+    env.cr.execute("UPDATE website SET website_slide_google_app_key = NULL WHERE website_slide_google_app_key IS NOT NULL")
 if "auth.oauth.provider" in env:
     env["auth.oauth.provider"].sudo().search([]).enabled = False
 portal = {env[name]._table for name in env if {"access_url", "access_token"} <= env[name]._fields.keys()}
@@ -426,7 +448,8 @@ ODOO
             "-ec",
             f"{shlex.join(('python3', '-c', SCRUB_FILES, FILES_PATH))}\n{neutralize}\n"
             f"exec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
-            f"rules = {self.testing.anonymize!r}\n{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
+            f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
+            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
         )
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
