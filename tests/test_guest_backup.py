@@ -8,7 +8,14 @@ import requests
 
 from launchplane.backup import BackupFacts
 from launchplane.docker_answers import tar_of
-from launchplane.guest_backup import RELEASE_NOTES, GuestBackup, GuestBackupError, GuestBackupTaskFailed, tar_chunks
+from launchplane.guest_backup import (
+    RELEASE_NOTES,
+    GuestBackup,
+    GuestBackupError,
+    GuestBackupTaskFailed,
+    GuestBackupUnavailable,
+    tar_chunks,
+)
 
 
 @pytest.fixture
@@ -28,6 +35,19 @@ def facts() -> BackupFacts:
         files=True,
         release_build="candidate-build",
     )
+
+
+def test_unavailable_proxmox_is_distinct_from_a_refused_or_unreadable_check(guest: GuestBackup) -> None:
+    response = requests.Response()
+    with patch.object(guest.session, "request", side_effect=requests.ConnectionError), pytest.raises(GuestBackupUnavailable):
+        guest.ask("GET", f"{guest.guest}/config")
+    response.status_code = 503
+    with patch.object(guest.session, "request", return_value=response), pytest.raises(GuestBackupUnavailable):
+        guest.ask("GET", f"{guest.guest}/config")
+    response.status_code = 403
+    with patch.object(guest.session, "request", return_value=response), pytest.raises(GuestBackupError) as refused:
+        guest.ask("GET", f"{guest.guest}/config")
+    assert not isinstance(refused.value, GuestBackupUnavailable)
 
 
 def test_backup_reuses_its_readable_archive_after_a_lost_reply(guest: GuestBackup, facts: BackupFacts) -> None:

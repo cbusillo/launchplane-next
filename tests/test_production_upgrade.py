@@ -31,6 +31,7 @@ case "$1:$*" in
     compose:*"ps -aq odoo") echo web ;;
     compose:*"ps -aq door") echo door ;;
     compose:*"ps -q db") echo db ;;
+    compose:*"ps --status running -q worker") echo worker ;;
     inspect:*'.Mounts'*'/volumes/data/filestore'*) echo "$MOUNT_ROOT/filestore" ;;
     inspect:*'.Mounts'*'/var/lib/postgresql/data'*) echo "$MOUNT_ROOT/database" ;;
     image:*inspect*) printf '%s\n' "${@: -1}" ;;

@@ -104,11 +104,19 @@ fi
 
 require_control_backup() {
     local database files settings result=0
-    database=$(findmnt -n -o SOURCE --target "$database_path")
-    files=$(findmnt -n -o SOURCE --target "$filestore_path")
-    settings=$(sha256sum private/production-sign-in.json)
-    docker compose exec -T worker /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" "$database" "$files" \
-        < production/control-backup.py || result=$?
+    if [[ -z $(docker compose ps --status running -q worker) ]]; then
+        echo 'Waiting for the serving control executor to check its release backup.'
+        return 75
+    fi
+    if database=$(findmnt -n -o SOURCE --target "$database_path") &&
+        files=$(findmnt -n -o SOURCE --target "$filestore_path") &&
+        settings=$(sha256sum private/production-sign-in.json); then
+        docker compose exec -T worker /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" "$database" "$files" \
+            < production/control-backup.py || result=$?
+    else
+        echo 'Could not confirm the storage holding the mounted control database and filestore.' >&2
+        result=1
+    fi
     if (( result != 0 && result != 75 )); then
         install -d -m 0755 "$release_status"
         touch "$release_status/needs-person"
@@ -396,11 +404,9 @@ if [[ ! -f $activating ]]; then
             chown --reference="$work/production-sign-in.json" private/production-sign-in.json
             chmod --reference="$work/production-sign-in.json" private/production-sign-in.json
         fi
-        if "$production_install"; then
-            trap 'if (( $? != 75 )); then touch "$work/check-failed"; sync -f "$work"; fi' ERR
-        fi
         upgrade_data
         if "$production_install"; then
+            trap 'if (( $? != 75 )); then touch "$work/check-failed"; sync -f "$work"; fi' ERR
             # shellcheck source=deploy/odoo/configure-sign-in
             source ./configure-sign-in
             LAUNCHPLANE_ODOO_IMAGE="$image" quiet configure_sign_in --production

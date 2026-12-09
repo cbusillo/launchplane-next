@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from launchplane.backup import BackupFacts
 from launchplane.control_release import PRODUCT
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBinding
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupUnavailable, GuestBinding
 
 
 class StorageBusy(GuestBackupError):
@@ -65,7 +65,7 @@ def main(hostname: str, source: str, candidate: str, settings: str, database: st
 if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
-    except StorageBusy as error:
+    except (StorageBusy, GuestBackupUnavailable) as error:
         sys.stderr.write(f"Waiting for the control release backup: {error}\n")
         raise SystemExit(75) from None
     except (GuestBackupError, KeyError, OSError, ValueError) as error:
