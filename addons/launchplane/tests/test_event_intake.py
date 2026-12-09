@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import json
-import secrets
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,7 +17,7 @@ from ..requests import records
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestSourceEvents(HttpCase):
-    def test_signed_receiver_keeps_one_wake_and_rejects_unrelated_workflows(self) -> None:
+    def test_receiver_strips_key_file_whitespace_keeps_one_wake_and_rejects_unrelated_workflows(self) -> None:
         admin = self.env.ref("base.user_admin")
         records(self.env, Product).create(
             {
@@ -39,11 +38,11 @@ class TestSourceEvents(HttpCase):
             "repository": {"id": 12, "full_name": "owner/event"},
             "workflow_run": {"path": ".github/workflows/build.yml", "event": "push"},
         }
-        secret = secrets.token_bytes(32)
+        secret = b"fixture-webhook-signing-key"
         wakes = records(self.env, event_intake.SourceWake)
         with TemporaryDirectory() as folder:
             path = Path(folder) / "webhook"
-            path.write_bytes(secret)
+            path.write_bytes(b" \t" + secret + b"\r\n")
             with patch.object(event_intake, "SECRET", path):
                 body = json.dumps(payload).encode()
                 headers = {"Content-Type": "application/json", "X-GitHub-Event": "workflow_run"}
