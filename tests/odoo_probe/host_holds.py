@@ -36,6 +36,10 @@ class HeldLogins(Held, HostLogins):
 class HeldHost(Held, ContainerHost):
     held_as = "host"
 
+    @staticmethod
+    def start_set_up(database: Container) -> None:
+        calls.around("host.start_set_up", ContainerHost.start_set_up)(database)
+
     def __init__(
         self,
         client: docker.DockerClient,
