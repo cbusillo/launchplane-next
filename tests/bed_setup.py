@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from launchplane.storage import DATA
 from tests.backup_fixture import DEPLOY, Bed, on_bed
+from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
 
@@ -82,6 +83,17 @@ done
     on_bed(control, command, given=registry_auth(registry))
 
 
+def write_bed_file(control: list[str], path: str, value: str) -> None:
+    command = """import sys
+from pathlib import Path
+
+from host_access import atomic
+
+atomic(Path(sys.argv[1]), sys.stdin.buffer.read())
+"""
+    on_bed(control, f"cd {DEPLOY} && {shlex.join(['python3', '-c', command, path])}", given=value)
+
+
 def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str) -> str:
     slug = shlex.quote(name)
     verify = f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {slug}"
@@ -100,14 +112,7 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     if ready == "approved":
         subprocess.run([ROOT / "scripts/prepare-bed-storage", *scratch], check=True)  # noqa: S603
     if on_bed(control, f"cat {root}/storage") != str(DATA):
-        update = """import sys
-from pathlib import Path
-
-from host_access import atomic
-
-atomic(Path(sys.argv[1]), sys.argv[2].encode())
-"""
-        on_bed(control, f"cd {DEPLOY} && {shlex.join(['python3', '-c', update, f'{root}/storage', str(DATA)])}")
+        write_bed_file(control, f"{root}/storage", str(DATA))
     return docker_address
 
 
@@ -120,6 +125,23 @@ def deploy(env: dict[str, str]) -> dict[str, str]:
         if line.startswith(("LAUNCHPLANE_CONTROL_CONTAINER=", "LAUNCHPLANE_WORKER_CONTAINER="))
     )
     return names
+
+
+def record_bed_proxmox(control: list[str], scratch: list[str], env: dict[str, str], address: str) -> None:
+    if not env.get("LAUNCHPLANE_BED_ALLOCATION"):
+        return
+    hostname = on_bed(scratch, "docker info --format '{{.Name}}'")
+    source = on_bed(scratch, f"findmnt -n -o SOURCE --target {shlex.quote(str(DATA))}")
+    disk = source.partition("[")[0].rsplit("/", 1)[-1]
+    guest = {
+        "origin": BED_ORIGIN,
+        "node": "bed",
+        "storage": "pbs",
+        "vmid": Bed.from_env(env).number + 1,
+        "hostname": hostname,
+    }
+    report = json.dumps({"address": address, "guest": guest, "config": {"hostname": hostname, "rootfs": f"bed:{disk}"}})
+    write_bed_file(control, f"holds/{BED_REPORT}", report)
 
 
 def deployed_settings(
@@ -135,6 +157,7 @@ def deployed_settings(
     worker = names["LAUNCHPLANE_WORKER_CONTAINER"]
     paired = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_DEFAULT_HOST"]))
     docker_address = prepare_paired_host(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"], paired)
+    record_bed_proxmox(control, scratch, env, docker_address)
     storage = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_STORAGE_DATASET"]))
     if not storage:
         raise RuntimeError("Set LAUNCHPLANE_STORAGE_DATASET to the scratch bed's delegated filesystem before running the suite.")

@@ -155,9 +155,11 @@ def install() -> None:
 
         self_release.install()
     if os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
+        from . import bed_proxmox
         from .host_holds import HeldHost
 
         host.connect = HeldHost.connect
+        bed_proxmox.install()
 
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")

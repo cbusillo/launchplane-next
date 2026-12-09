@@ -14,6 +14,7 @@ import requests
 
 from launchplane.backup import BackupFacts
 from launchplane.container_host import ContainerHost
+from launchplane.docker_answers import ContainerHostRefused
 from launchplane.guest_backup import RELEASE_NOTES, GuestBackup
 from launchplane.instance import data_volume_name, new_generation
 from launchplane.steps import CloneDataSet, OverlayStep, RestoreDataSet
@@ -75,10 +76,11 @@ def seal(host: ContainerHost, guest: GuestBackup, facts: BackupFacts, candidate:
     archived = f"rootfs: {config['rootfs']}\n"
     snapshot = f"lp-{facts.generation}"
     task = "UPID:bed-fixture:vzsnapshot"
+    archive_path = f"{guest.node}/storage/{guest.storage}/content"
     responses: dict[str, object] = {
         f"{guest.guest}/config": config,
         f"{guest.node}/tasks": [],
-        f"{guest.node}/storage/{guest.storage}/content": [archive_of(guest, facts)],
+        archive_path: [],
         f"{guest.node}/vzdump/extractconfig": archived,
         f"{guest.guest}/snapshot": [],
         f"{guest.node}/tasks/{quote(task, safe='')}/status": {
@@ -96,8 +98,19 @@ def seal(host: ContainerHost, guest: GuestBackup, facts: BackupFacts, candidate:
             return task
         return responses[path]
 
-    with patch.object(guest, "ask", side_effect=reply):
-        host.overlay_step(OverlayStep("seal", facts.data_set, candidate, facts))
+    with patch.object(guest, "ask", side_effect=reply) as exchange:
+        action = OverlayStep("seal", facts.data_set, candidate, facts)
+        try:
+            host.overlay_step(action)
+        except ContainerHostRefused:
+            assert host.lane_storage().overlay("state", facts.data_set, candidate).strip() == "mounted"
+            assert f"{guest.guest}/snapshot/{snapshot}/config" not in responses
+        else:
+            raise AssertionError("The overlay was sealed without its release backup.")
+        responses[archive_path] = [archive_of(guest, facts)]
+        host.overlay_step(action)
+    observed = {call.args[1] for call in exchange.call_args_list}
+    assert {f"{guest.node}/vzdump/extractconfig", f"{guest.guest}/snapshot/{snapshot}/config"} <= observed
 
 
 def archive_payload() -> bytes:
