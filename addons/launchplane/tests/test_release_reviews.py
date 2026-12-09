@@ -1354,11 +1354,15 @@ class TestReleaseReviews(HttpCase):
             request = records(self.env, MoveRequest).browse(number)
             self.assertEqual(request["asked_by_id"], director)
             request.write({"asked_by_id": self.client.id})
-            with cast(TestCase, self).assertRaises(Refused):
-                self.store.accepted_release(str(request.generation))
             with self.store.release_permission(str(request.generation)) as refusal:
                 self.assertTrue(refusal)
             request.write({"asked_by_id": director.id})
+            director_setting = self.env["ir.config_parameter"].search([("key", "=", "launchplane.production_admin")])
+            director_setting.write({"value": str(self.client.id)})
+            self.assertIsNotNone(self.store.accepted_release(str(request.generation)))
+            with self.store.release_permission(str(request.generation)) as refusal:
+                self.assertTrue(refusal)
+            director_setting.write({"value": str(director.id)})
             accepted = self.store.accepted_release(str(request.generation))
             if accepted is None:
                 raise AssertionError("The worker cannot resolve the rollback.")

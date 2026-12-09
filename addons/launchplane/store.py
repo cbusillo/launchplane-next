@@ -515,8 +515,7 @@ class RequestStore:
         original: MoveRequest = row["rollback_of_id"]
         if bool(original) != bool(row["rollback_to_id"]):
             raise Refused("A rollback needs both verified production releases.")
-        director = row["asked_by_id"]
-        if original and (not director or not is_director(row.env(user=director.ids[0], su=False))):
+        if original and not row["asked_by_id"]:
             raise Refused("The rollback needs a recorded start from the Director.")
         authority: MoveRequest = row["rollback_to_id"] or row
         review = cls.review_binding(authority)
@@ -592,6 +591,9 @@ class RequestStore:
                 return
             if release is None:
                 yield "Production needs a recorded Client decision."
+                return
+            if row["rollback_of_id"] and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
+                yield "The rollback needs a recorded start from the Director."
                 return
             review = records(env, ReleaseReview).browse(release.review_id)
             if row.stands == Stands.REPLACED:
