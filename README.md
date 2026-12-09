@@ -82,7 +82,7 @@ On the fresh `launchplane` guest, run `sudo ./scripts/deploy-production /path/to
 
 Use the real values from the seat. In Authentik, use the application's own issuer and select an RSA signing key for RS256. Launchplane verifies that both tokens belong to this application before looking up the user. NPMplus terminates HTTPS and forwards to port 8780 on the guest, preserving the requested hostname and supporting WebSockets. Turn off request logging on the NPMplus route. The OAuth callback carries tokens in its query. Odoo's web and WebSocket ports listen on loopback. The installer starts the sign-in proxy after setting up Chris's account and the Launchplane product row. Opening the address starts Shiny sign-in and lands on Launchplane Home. The HTTPS address only accepts browser sessions for this install.
 
-Repeat the same command from the same checkout to finish an interrupted install. It reuses the database and filestore and checks the sign-in configuration again.
+Repeat the same command with the recorded revision and unchanged settings to finish an interrupted install. It reuses the recorded local image ID, database and filestore and checks the sign-in configuration again. Changed settings are refused; they must go through the verified release path. A missing recorded image or a pending offline upgrade refuses the installer; finish the recorded upgrade or recover the exact recorded image first.
 
 ### Read the host's backup
 
@@ -92,9 +92,13 @@ Home reads the file again on refresh and compares its subject with the serving p
 
 ## Release production Launchplane
 
+The nightly-qualified build is Launchplane's only ordinary self-release. Use the installed offline recovery for an emergency on the recorded image.
+
 From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
 
-The timer reads the nightly `bed-suite-passed` branch anonymously to find the main commit that passed the full bed suite. Newer main commits wait for another pass. The candidate must still be on main and descend from the serving revision. The timer polls the public Actions API at most every five minutes. On a verified new build it pulls the image and archives the host files from the same commit. If the control-data lock is held, the timer retries the same commit on a later tick. The release makes a verified local PostgreSQL and filestore backup, updates Odoo and the sign-in setup, and checks the web and worker before opening. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
+The timer reads the nightly `bed-suite-passed` branch anonymously to find the main commit that passed the full bed suite. Newer main commits wait for another pass. The candidate must still be on main and descend from the serving revision. The timer polls the public Actions API at most every five minutes. On a verified new build it pulls the image and archives the host files from the same commit. When the control PBS binding is installed, the serving executor takes and checks a fresh PBS backup and LXC snapshot of both mounted data volumes before closing the site. While the host is busy the site stays open and the timer retries. A failed backup check leaves the site open and reports that the release needs a person. The release makes its verified offline recovery archive, updates Odoo and the sign-in setup, and checks the web and worker before opening. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
+
+Prepare the control binding on the bed with `executor-tls/control/guest.json` and `proxmox-ca.pem` and the assigned bed credential. The binding identifies the Proxmox origin, node, storage, VM ID and hostname. The existing production path stays in place until the Director approves the live binding and credential after TK testing is in place. [Control LXC backup decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
 
 Open `/launchplane/release-status` on the production address to see when a release needs a person. Read the release result and its backup path in `journalctl -u launchplane-production-release`. If preflight refuses a release, it waits for a new commit, a changed serving build, or sufficient space when space was the reason. After repairing another preflight condition, stop the timer, clear `offline-backups/preflight-refused`, and restart the timer. The guest keeps the three most recent completed release archives. The host replicates the control guest with zrepl and also backs it up to PBS.
 
@@ -154,30 +158,9 @@ If the public check fails after switching, production goes into maintenance. Lau
 
 An interrupted full send resumes from private staging. Testing-copy cleanup is separate from production rollback retention, and keeps recent copies that passed a restore check. A name or network clash is reported on the restore request. Confirmed copy damage is reported until a successful verification clears it.
 
-## Release the control site on bed 3
-
-The installed control site accepts an administrator’s `POST /lanes/launchplane/testing/move` with `{"build":"sha256:<image ID>"}` and returns 202 with the request location. The normal release path is this API call, including a return to an earlier compatible image. `GET /launchplane/build` identifies the web image actually answering. A successful request ends only after the selected web serves through the proxy and the executor from the selected slot has taken over.
-
-The worker backs up its own Odoo database and filestore. The control host opens the backup in an isolated PostgreSQL instance, checks the candidate’s installed modules and attachments, and rehearses the addon update there. The candidate’s own executor must also take up work on the private restore and report the unavailable product host. Only its isolated database socket is supplied for that check. A compatible candidate serves against the original database and filestore, so records committed after the backup survive the switch. A candidate that requires a module or schema migration is refused on this path. The host gate’s atomic route rename selects the new web. The deployment stops the old executor before starting the new one, then retires the previous web.
-
-The deployment account stages eligible artifacts locally on this bed. The tag `launchplane-approved:<64 hex digits>` must resolve to that exact immutable image ID. The deployment host asks Odoo which control release is working before it prepares that image. Both application roles keep their existing scratch connection. The control host’s Docker socket stays on the host. The release answer identifies the backup. Its sealed Odoo archive and restore result live under `deploy/odoo/self-state/sealed` and `deploy/odoo/self-state/results` on control.
-
-For initial enrollment, use a release-capable web and executor image, register the `launchplane` product, and stage the initial image. From the installed `deploy/odoo` directory, run the following as the deployment account. The initial bootstrap keeps the existing database, filestore and address. Repeating it honors the existing gate.
-
-```sh
-export PYTHONPATH=/opt/launchplane-odoo/src
-./upgrade-offline --guard python3 self/host.py --bootstrap "$INITIAL_IMAGE_ID" \
-  --uid "$(docker compose exec -T odoo id -u)" --gid "$(docker compose exec -T odoo id -g)"
-install -m 0644 self/launchplane-control-host.service /etc/systemd/system/
-systemctl daemon-reload
-./upgrade-offline --guard systemctl enable --now launchplane-control-host
-```
-
-On an enrolled host, `launchplane-control-host.service` supervises the selected deployment across restarts. `PYTHONPATH=/opt/launchplane-odoo/src python3 self/host.py --active` reads the selected container name from the gate. The independent Compose installation is the operator’s emergency recovery path. Emergency takeover requires stopping the gate supervisor and its application roles first. Restoring a backup over a live database requires the Director’s decision.
-
 ## Upgrade the installed control site
 
-Use `deploy/odoo/upgrade-offline sha256:<image ID>` on the assigned control host for a change that needs an addon migration. It stops admission and the executor, writes a paired PostgreSQL and filestore archive in `offline-backups/`, and verifies the files referenced by Odoo before starting the migration. All Launchplane addons are updated with HTTP and scheduled jobs off. The web first answers a health check inside a private container. The public web opens once the backup can no longer be restored by the upgrade command, followed by the matching executor. An enrolled site keeps its address and gate.
+Use `deploy/odoo/upgrade-offline sha256:<image ID>` on the assigned control bed for a change that needs an addon migration. On an installed production control site, a new manual offline upgrade can only use the recorded image ID, for recovery; a different build waits for the nightly release. The production recovery also closes and checks the sign-in door. The upgrade stops admission and the executor, writes a paired PostgreSQL and filestore archive in `offline-backups/`, and verifies the files referenced by Odoo before starting the migration. All Launchplane addons are updated with HTTP and scheduled jobs off. The web first answers a health check inside a private container. The public web opens once the backup can no longer be restored by the upgrade command, followed by the matching executor.
 
 If the upgrade fails while its backup is pending, retry with the same image ID or run `./upgrade-offline --restore` from the installed `deploy/odoo` directory. Restore uses the pending upgrade's verified archive and previous image. Both public roles stay stopped across a reboot while the backup is pending. If starting the public roles fails, run the command again with the image it reports to finish opening the site. This command applies to the assigned test bed. Restoring a Live control database requires the Director’s decision.
 

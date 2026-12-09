@@ -120,7 +120,6 @@ class LaneWorker(Command):
                     store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
                     proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
                     lanes = BedLanes(host, proxy, store)
-                    lanes.stopping = stopped
                     worker = Worker(store, lanes, host)
                     threads = worker.start()
                     for thread in threads:

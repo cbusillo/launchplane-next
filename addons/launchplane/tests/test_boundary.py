@@ -12,6 +12,7 @@ from odoo.exceptions import AccessError
 from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.record import CarriesASecret, Gate, Reply
 from launchplane.secret_boundary import SECRET_REMOVED
 
@@ -113,6 +114,18 @@ class TestSavedOutcome(TransactionCase):
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestAnswerBoundary(HttpCase):
+    def test_an_administrator_cannot_release_the_control_site_through_the_lane_api(self) -> None:
+        admin = self.env.ref("base.user_admin")
+        headers = {
+            "Authorization": f"Bearer {reader_key(self.env, admin.ids[0])}",
+            "Content-Type": "application/json",
+        }
+        payload = json.dumps({"build": f"sha256:{'a' * 64}"})
+        path = f"/lanes/{CONTROL_PRODUCT}/testing/move"
+        result = self.url_open(path, data=payload, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(result.status_code, 403)
+        self.assertFalse(self.env["launchplane.request"].search_count([("product", "=", CONTROL_PRODUCT)]))
+
     def test_native_exports_and_generic_rpc_mask_saved_request_attempt_and_event_diagnostics(self) -> None:
         witness = "fixture-witness-only-known-to-the-host"
         row = self.env["launchplane.request"].create(

@@ -150,10 +150,6 @@ def install() -> None:
     worker.carried_out = track_lane(worker.carried_out, working)
     lanes = import_module("launchplane.act").Lanes
     lanes.take = hold_step(lanes.take)
-    if os.getenv("LAUNCHPLANE_CONTROL_BUILD"):
-        from . import self_release
-
-        self_release.install()
     if os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
         from . import bed_proxmox
         from .host_holds import HeldHost

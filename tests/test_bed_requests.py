@@ -274,13 +274,7 @@ assert bytes(env["ir.attachment"].browse({attachment:d}).raw) == b"offline pair 
 print("retained")
 """)
     assert "retained" in evidence.splitlines()
-    enrolled = on_control("systemctl is-active launchplane-control-host || true").strip() == "active"
-    if enrolled:
-        active = on_control(f"cd {deploy} && PYTHONPATH=../../src python3 self/host.py --active").strip()
-        roles = shlex.join([active, active.replace("lp-web-", "lp-worker-", 1)])
-        identity = on_control(f"docker inspect --format '{{{{.Image}}}} {{{{.State.Running}}}}' {roles}").splitlines()
-    else:
-        identity = on_control(
-            f"{odoo_compose()} ps -q odoo worker | xargs -r docker inspect --format '{{{{.Image}}}} {{{{.State.Running}}}}'"
-        ).splitlines()
+    identity = on_control(
+        f"{odoo_compose()} ps -q odoo worker | xargs -r docker inspect --format '{{{{.Image}}}} {{{{.State.Running}}}}'"
+    ).splitlines()
     assert identity == [f"{candidate} true"] * 2
