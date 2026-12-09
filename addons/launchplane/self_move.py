@@ -575,10 +575,7 @@ class BedLanes(Lanes):
         if (
             serving is None
             or serving.build != accepted.baseline
-            or (
-                accepted.baseline_generation is not None
-                and (serving.generation != accepted.baseline_generation or serving.data_set != accepted.baseline_data_set)
-            )
+            or (accepted.baseline_generation is not None and serving.generation != accepted.baseline_generation)
         ):
             raise Stopped("Production changed since the release was reviewed.")
         with self.store.release_permission(generation) as refusal:

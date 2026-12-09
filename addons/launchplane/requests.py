@@ -231,7 +231,18 @@ class MoveRequest(models.Model):
         return self
 
     @api.depends_context("uid")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
-    @api.depends("stands", "create_date", "waiting_since", "retry_at", "needs_operator", "error", "product", "lane", "waiting_for")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    @api.depends(  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+        "stands",
+        "create_date",
+        "waiting_since",
+        "retry_at",
+        "needs_operator",
+        "error",
+        "product",
+        "lane",
+        "waiting_for",
+        "rollback_of_id",
+    )
     def _compute_wait(self) -> None:
         waiting = self.filtered(lambda row: row.stands == "waiting")
         active = (
@@ -289,7 +300,7 @@ class MoveRequest(models.Model):
             row.wait_reason = reason or False
             row.wait_since = since or False
             row.blocked_by_id = previous or False
-            row.next_actor = actor if reason else False
+            row.next_actor = "Director" if row.stands == Stands.FAILED and row["rollback_of_id"] else (actor if reason else False)
             row.expected_by = deadline or False
             row.overdue = deadline is not None and now > deadline
 

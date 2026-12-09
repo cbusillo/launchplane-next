@@ -39,7 +39,7 @@ def read_production(env: api.Environment, product: Product) -> tuple[RunningInst
         source = ProductionStorage.for_product(store, name)
         if source is None:
             raise Refused("Production has no attached backup source.")
-        with source.open(host) as production:
+        with source.open(host, reading=True) as production:
             lanes = Lanes(production, source.proxy(production), lambda _name: RequestStore.description(product))
             reading = lanes.read(Scope(lane=(name, "production"), storage=False, web_addresses=True))
             lane = reading.lane(name, "production")
@@ -51,11 +51,7 @@ def read_production(env: api.Environment, product: Product) -> tuple[RunningInst
 
 def confirm_original(env: api.Environment, product: Product, original: MoveRequest) -> RunningInstance:
     active, _ = read_production(env, product)
-    if (active.generation, active.build, active.data_set) != (
-        original.generation,
-        original.build,
-        RequestStore.checked_data(original),
-    ):
+    if (active.generation, active.build) != (original.generation, original.build):
         raise Refused("Production changed. Read its current release before asking for a rollback.")
     return active
 
@@ -81,7 +77,7 @@ def rollback_reply(row: MoveRequest) -> Reply:
             "build": row.build,
             "stands": row.stands,
             "waiting": row.wait_reason or None,
-            "next_actor": row.next_actor or ("Director" if row.stands == Stands.FAILED else None),
+            "next_actor": row.next_actor or None,
             "error": row.error or None,
             "replaced_by": next(iter(row["replaced_by_id"].ids), None),
         },
@@ -130,7 +126,11 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
     target = RequestStore.rollback_target(original)
     try:
         reading = observe(env, product, str(target.build))
-    except (Refused, Stopped, RefreshWaiting) as error:
+    except ReviewNotReady:
+        raise
+    except RefreshWaiting as error:
+        raise ReviewNotReady(str(error), error.actor) from error
+    except (Refused, Stopped) as error:
         raise ReviewNotReady(
             f"Testing must pass the earlier build on a fresh production copy. {error}", "Testing operator"
         ) from error

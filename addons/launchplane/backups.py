@@ -36,7 +36,6 @@ class AcceptedRelease:
     retry: bool
     review_id: int = 0
     baseline_generation: str | None = None
-    baseline_data_set: str | None = None
 
 
 @dataclass(frozen=True)

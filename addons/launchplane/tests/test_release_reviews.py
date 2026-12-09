@@ -28,7 +28,6 @@ from launchplane.product import ProductError
 from launchplane.record import Asked, Gate, Held, Interrupted, Refused, Stands
 from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
-from launchplane.storage import Storage
 from launchplane.telling import NOBODY, Witness
 
 from .. import moves, release_relay, release_reviews, requests, rollback
@@ -1293,7 +1292,7 @@ class TestReleaseReviews(HttpCase):
         )
         return proof
 
-    def _rollback_fixture(self, *, changed: bool = False) -> RollbackFixture:
+    def _rollback_fixture(self) -> RollbackFixture:
         first = records(self.env, ReleaseReview).browse(self.number)
         target = self._checked_release(first, self.proof, "production")
         source = self.production_source.model_copy(update={"build": BUILD, "generation": target.generation})
@@ -1305,12 +1304,12 @@ class TestReleaseReviews(HttpCase):
         )
         with patch.object(release_reviews, "current_production", return_value=source):
             second = release_reviews.publish_review(self.env, self.product, reading, "Second build")
-        original = self._checked_release(second, proof, "changed-data" if changed else "production")
+        original = self._checked_release(second, proof, "changed-data")
         active = source.model_copy(
             update={
                 "build": BASELINE,
                 "generation": original.generation,
-                "data_set": "changed-data" if changed else "production",
+                "data_set": "changed-data",
             }
         )
         earlier = self._rollback_proof(active, BUILD, "rollback")
@@ -1357,7 +1356,9 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(accepted.review_id, fixture.target["release_review_id"].id)
             lanes = object.__new__(BedLanes)
             lanes.store = self.store
-            with patch.object(lanes, "require_invitation_backup"):
+            guest = Mock()
+            guest.checked_archives.return_value = [fixture.reading.proof.snapshot]
+            with patch.object(lanes, "production_pbs", return_value=nullcontext(guest)):
                 check = Mock()
                 self.assertEqual(
                     lanes.require_release_start(accepted, fixture.active, str(request.generation), check), fixture.reading.proof
@@ -1365,9 +1366,19 @@ class TestReleaseReviews(HttpCase):
                 check.assert_called_once()
                 with cast(TestCase, self).assertRaises(Stopped):
                     lanes.require_release_start(
-                        accepted, fixture.active.model_copy(update={"data_set": "another"}), str(request.generation), check
+                        accepted, fixture.active.model_copy(update={"generation": "another"}), str(request.generation), check
                     )
                 check.assert_called_once()
+                with cast(TestCase, self).assertRaisesRegex(Stopped, "predates the production release"):
+                    lanes.require_release_start(
+                        accepted, fixture.active.model_copy(update={"data_set": "another"}), str(request.generation), check
+                    )
+                guest.checked_archives.return_value = []
+                with (
+                    patch.object(lanes, "testing_for_invitation", side_effect=Stopped("The earlier build needs testing.")),
+                    cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "tested backup is no longer verified"),
+                ):
+                    lanes.require_release_start(accepted, fixture.active, str(request.generation), check)
             self.assertEqual(request["asked_by_id"], director)
             self.assertEqual(request["release_client_id"], self.product["client_id"])
             request.with_user(self.client).check_access("read")
@@ -1399,7 +1410,7 @@ class TestReleaseReviews(HttpCase):
                 {
                     "outcome": Outcome.SWITCHED,
                     "build": BUILD,
-                    "data_set": "production",
+                    "data_set": fixture.active.data_set,
                 },
                 None,
                 decided=Verdict.COMMITTED,
@@ -1426,30 +1437,43 @@ class TestReleaseReviews(HttpCase):
             self.assertNotEqual(new_review, review)
             self.assertFalse(new_review.decision)
 
-    def test_rollback_refuses_a_changed_data_set_before_reading_testing(self) -> None:
-        fixture = self._rollback_fixture(changed=True)
+    def test_rollback_stops_and_names_the_director_when_the_earlier_build_fails_on_current_data(self) -> None:
+        fixture = self._rollback_fixture()
         with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified Client-accepted release"):
             self.store.rollback_target(fixture.target)
         director = self._director()
+        actor = self.env(user=director.ids[0], su=False)
+        values: dict[str, JsonValue] = {"product": str(self.product.name), "number": fixture.original.ids[0], "key": "undo-B"}
         with (
-            patch.object(rollback, "read_production", return_value=(fixture.active, True)),
-            patch.object(rollback, "observe") as test,
+            patch.object(rollback, "read_production", return_value=(fixture.active, True)) as live,
+            patch.object(rollback, "observe", return_value=fixture.reading),
         ):
-            answer = rollback.rollback_from_session(
-                self.env(user=director.ids[0], su=False),
-                {
-                    "product": str(self.product.name),
-                    "number": fixture.original.ids[0],
-                    "key": "undo-B",
-                },
+            admitted = rollback.rollback_from_session(actor, values)
+            self.assertEqual(admitted.status, 202)
+            number = cast(int, cast(dict[str, JsonValue], admitted.body)["request"])
+            taken = self.store.take_up(number)
+            if taken is None:
+                raise AssertionError("The worker could not take the rollback.")
+            current_container = fixture.active.container
+            error = "The earlier build failed its check on the current data."
+            self.store.end(
+                taken.attempt,
+                Stands.FAILED,
+                {"outcome": Outcome.CHECK_FAILED, "container_receiving_visitors": current_container},
+                error,
+                decided=Verdict.NONE,
             )
-        self.assertEqual(answer.status, 409)
-        self.assertIn("changed the production data set", str(answer.body))
-        self.assertIn("restoring production data", str(answer.body))
-        self.assertIn("restoring the backup", str(answer.body))
-        self.assertEqual(cast(dict[str, JsonValue], answer.body).get("next_actor"), "Director")
-        self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)]))
-        test.assert_not_called()
+            reads = live.call_count
+            failed = rollback.rollback_from_session(actor, values)
+            self.assertEqual(failed.status, 200)
+            body = cast(dict[str, JsonValue], failed.body)
+            self.assertEqual(body.get("request"), number)
+            self.assertEqual(body.get("stands"), Stands.FAILED)
+            self.assertEqual(body.get("next_actor"), "Director")
+            self.assertEqual(body.get("error"), error)
+            self.assertEqual(live.call_count, reads)
+            review: ReleaseReview = fixture.original["release_review_id"]
+            self.assertFalse(review._superseded())  # pyright: ignore[reportPrivateUsage]
 
     def test_rollback_waits_for_testing_and_refuses_even_a_directors_bearer_key(self) -> None:
         fixture = self._rollback_fixture()

@@ -473,7 +473,7 @@ class RequestStore:
 
     @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
-        current = cls.checked_data(original)
+        cls.checked_data(original)
         review = cls.review_binding(original)
         previous: MoveRequest = review["baseline_id"]
         if (
@@ -486,11 +486,7 @@ class RequestStore:
         target: MoveRequest = previous["rollback_to_id"] or previous
         if not target["release_review_id"]:
             raise Refused("There is no earlier verified Client-accepted release.")
-        if cls.checked_data(previous) != current:
-            raise Refused(
-                "This release changed the production data set. Rolling it back requires restoring production data. "
-                "The Director must choose between another fix and restoring the backup."
-            )
+        cls.checked_data(previous)
         cls.checked_data(target)
         accepted = cls.review_binding(target)
         if (
@@ -563,7 +559,6 @@ class RequestStore:
             bool(row.release_retry or original),
             review.ids[0],
             str(original.generation) if original else None,
-            cls.checked_data(original) if original else None,
         )
 
     @staticmethod
