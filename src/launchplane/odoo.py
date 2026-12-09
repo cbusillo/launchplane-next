@@ -332,6 +332,8 @@ if ("ir_attachment", "access_token") in columns:
     env.cr.execute("UPDATE ir_attachment SET access_token = NULL WHERE access_token IS NOT NULL")
 if ("website", "website_slide_google_app_key") in columns:
     env.cr.execute("UPDATE website SET website_slide_google_app_key = NULL WHERE website_slide_google_app_key IS NOT NULL")
+if ("payment_provider", "is_published") in columns:
+    env.cr.execute("UPDATE payment_provider SET is_published = FALSE WHERE is_published")
 if "auth.oauth.provider" in env:
     env["auth.oauth.provider"].sudo().search([]).enabled = False
 portal = {env[name]._table for name in env if {"access_url", "access_token"} <= env[name]._fields.keys()}
