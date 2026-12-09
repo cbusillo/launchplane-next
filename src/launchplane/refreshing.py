@@ -16,7 +16,7 @@ def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Od
     before = tuple(
         Update(move.target, f"{move.fresh.container}-{name}", use, command, move.generation) for name, command in commands
     )
-    return before + odoo.testing_updates(
+    return before + odoo.prepare_testing(
         move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True
     )
 
@@ -39,7 +39,7 @@ def prepare_copy(move: plan.Move, snapshot: Snapshot) -> Action | Stop:
         return use or Stop("The restored data set has no database server.")
     checks = steps_on_copy(move, snapshot, use, product.odoo)
     if product.testing_settings:
-        checks += product.odoo.testing_updates(
+        checks += product.odoo.prepare_testing(
             move.target, move.fresh.container, use, move.generation, product.testing_settings, restored=True
         )
     for step in checks:

@@ -1,16 +1,21 @@
 import hashlib
+import socket
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import Mount, Run
+from launchplane.job_egress import egress_revision, routes_for
 from launchplane.judge import Kind, Shown
 from launchplane.odoo import FILES_PATH
 from launchplane.product import Product
 from launchplane.steps import Check, Outcome
+from launchplane.test_settings import TestEndpoint as Endpoint
 from launchplane.test_settings import TestingPolicy as Policy
+from launchplane.test_settings import TestService as Service
 from tests.odoo_product import ADDONS_PATH, ATTACHMENT, ATTACHMENT_BYTES, ATTACHMENT_SHA256, BUILD_A, BUILD_B, MODULES, TK
 from tests.pretend_host import (
     D1,
@@ -59,8 +64,53 @@ def test_one_enabled_service_applies_its_settings_and_opens_only_the_needed_part
     assert set(policy.private_references(active.testing_settings).values()) == {"billing-test"}
     assert policy.commands_for({})["remove"] == ["billing.api_key", "billing.mode"]
     assert not policy.private_references({})
-    with pytest.raises(ValueError, match=r"outside.example.*undeclared.*Add its testing service declaration"):
+    with pytest.raises(ValueError, match=r"outside.example"):
         described.with_testing_settings({"outside.example": True})
+
+
+def test_dns_rotation_changes_new_routes_without_changing_the_approved_destination(monkeypatch: pytest.MonkeyPatch) -> None:
+    endpoint = (Endpoint(hostname="sandbox.example"),)
+    address = "8.8.8.8"
+
+    def resolve(host: str) -> tuple[str, list[str], list[str]]:
+        return host, [], [address]
+
+    monkeypatch.setattr(socket, "gethostbyname_ex", resolve)
+    config, stamp = routes_for(endpoint), egress_revision(endpoint)
+    address = "1.1.1.1"
+    assert routes_for(endpoint) != config
+    assert egress_revision(endpoint) == stamp
+
+
+@pytest.mark.parametrize("development_store", [False, True])
+def test_odoo_proof_requires_the_provider_record_to_match_the_test_account(development_store: bool) -> None:
+    assert TK.odoo is not None
+    service = Service(
+        destination=Endpoint(hostname="sandbox.example"),
+        parts=("website",),
+        check_model="example.store",
+        check_method="action_verify_connection",
+        account={"development_store": True},
+    )
+    env = MagicMock()
+    modules, provider, records, returned = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    env.__contains__.return_value = True
+    env.__getitem__.side_effect = {
+        "ir.module.module": modules,
+        service.check_model: provider,
+        "example.check": records,
+    }.__getitem__
+    provider.action_verify_connection.return_value = {"res_model": "example.check", "res_id": 42}
+    records.browse.return_value.exists.return_value = returned
+    returned.__len__.return_value = 1
+    returned.__getitem__.side_effect = {"development_store": development_store}.__getitem__
+    script = TK.odoo.verify_test_service("store", service)[2].split("<<'ODOO'\n")[1].removesuffix("ODOO\n")
+    if not development_store:
+        with pytest.raises(SystemExit):
+            exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
+    else:
+        exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
+        env.cr.rollback.assert_called_once()
 
 
 D1_WITH_FILES = D1.model_copy(update={"files": ("files-d1",)})

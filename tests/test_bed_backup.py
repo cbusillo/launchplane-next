@@ -105,7 +105,7 @@ from uuid import uuid4
 
 from launchplane.container_host import ContainerHost
 from launchplane.job_egress import EGRESS_OUTSIDE
-from launchplane.test_settings import TestServiceEndpoint
+from launchplane.test_settings import TestEndpoint
 
 host = ContainerHost.from_environment()
 name = "testing-private-source-" + uuid4().hex[:10]
@@ -131,7 +131,7 @@ with closing(host.client):
         assert ready.exit_code == 0 and made.exit_code == 0
         source.reload()
         address = source.attrs["NetworkSettings"]["Networks"][EGRESS_OUTSIDE]["IPAddress"]
-        endpoint = TestServiceEndpoint(hostname="private.fixture", port=5432, private_address=address)
+        endpoint = TestEndpoint(hostname="private.fixture", port=5432, address=address, private=True)
         network = host.ensure_testing_egress(name, (endpoint,))
         command = [
             "psql", "--no-password", "-d", "postgres", "-At", "-c",

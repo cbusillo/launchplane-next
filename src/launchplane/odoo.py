@@ -8,7 +8,7 @@ from pydantic import Base64Bytes, BaseModel, Field, model_validator
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import DataSetUse, LaneBuild, Run
 from launchplane.steps import Update
-from launchplane.test_settings import CREDENTIAL, TestingPolicy, TestService, setting_rules
+from launchplane.test_settings import CREDENTIAL, TestEndpoint, TestingPolicy, TestService, setting_rules
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
@@ -388,9 +388,11 @@ check = getattr(env[model], method, None) if model in env else None
 if not callable(check):
     raise SystemExit(f"Testing service {{name}} has no connection check. Install the product module that supplies it.")
 try:
-    result = check()
-    record = env[result["res_model"]].browse(result["res_id"]).exists()
-    matches = len(record) == 1 and all(record[field] == value for field, value in account.items())
+    with env.cr.savepoint():
+        result = check()
+        record = env[result["res_model"]].browse(result["res_id"]).exists()
+        matches = len(record) == 1 and all(record[field] == value for field, value in account.items())
+    env.cr.rollback()
 except Exception:
     raise SystemExit(
         f"The check for testing service {{name}} failed. Check that the test account and its required records are available."
@@ -487,7 +489,13 @@ ODOO
         script = VERIFY_TEST_SERVICE.format(registry=CHECK_REGISTRY, proof=proof)
         return "sh", "-c", f"exec {self.shell} --logfile=/dev/null <<'ODOO'\n{script}ODOO\n"
 
-    def testing_updates(
+    def service_proofs(self, settings: dict[str, object]) -> tuple[tuple[tuple[str, ...], tuple[TestEndpoint, ...]], ...]:
+        return tuple(
+            (self.verify_test_service(name, service), (service.destination,))
+            for name, service in self.testing.enabled_services(settings).items()
+        )
+
+    def prepare_testing(
         self, target: LaneBuild, container: str, use: DataSetUse, generation: str, settings: dict[str, object], *, restored: bool
     ) -> tuple[Update, ...]:
         references = self.testing.private_references(settings)
@@ -502,12 +510,11 @@ ODOO
                 target,
                 f"{container}-service-{number}",
                 use,
-                self.verify_test_service(name, service),
+                command,
                 generation,
-                references,
-                (service.destination,),
+                testing_endpoints=endpoints,
             )
-            for number, (name, service) in enumerate(self.testing.enabled_services(settings).items())
+            for number, (command, endpoints) in enumerate(self.service_proofs(settings))
         )
 
     def testing_check(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:

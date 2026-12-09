@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 from docker.errors import APIError
 
-from launchplane import steps, updating
+from launchplane import refreshing, steps, updating
 from launchplane.act import Cancelled, HostBackupWaiting, Lanes, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
@@ -13,7 +13,7 @@ from launchplane.gate import Answer as GateAnswer
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, Verdict
 from launchplane.judge import Condition
-from launchplane.plan import Move, lane_data_set
+from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import Database, Product
 from launchplane.proxy import CheckFailed
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
@@ -283,11 +283,7 @@ def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_chec
     assert proxy.loaded_to(WEB_ADDRESS) == old
 
 
-@pytest.mark.parametrize("account_matches", [False, True])
-def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
-    monkeypatch: pytest.MonkeyPatch, account_matches: bool
-) -> None:
-    lanes, proxy, old = serving()
+def selected_testing_service() -> Product:
     assert TK_UPDATING.odoo is not None
     testing = Policy.model_validate(
         {
@@ -304,7 +300,31 @@ def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
         }
     )
     described = TK_UPDATING.model_copy(update={"odoo": TK_UPDATING.odoo.model_copy(update={"testing": testing})})
-    selected = described.with_testing_settings({"store": True})
+    return described.with_testing_settings({"store": True})
+
+
+def test_the_preview_source_runs_its_checks_without_testing_credentials_or_routes() -> None:
+    selected = selected_testing_service()
+    assert selected.odoo is not None
+    move = Mock(spec=Move)
+    move.product = selected
+    move.target = BUILD_B
+    move.generation = GENERATION
+    move.fresh = FreshNames("replacement", "copy")
+    use = DataSetUse("copy", "quiet-copy", "copied-db", "copied-files")
+    clean = refreshing.steps_on_copy(move, Mock(), use, selected.odoo)
+    configured = selected.odoo.prepare_testing(move.target, "replacement", use, GENERATION, selected.testing_settings, restored=True)
+    assert all(not update.setting_secrets and not update.testing_endpoints for update in clean)
+    assert any(update.setting_secrets for update in configured)
+    assert any(update.testing_endpoints for update in configured)
+
+
+@pytest.mark.parametrize("account_matches", [False, True])
+def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
+    monkeypatch: pytest.MonkeyPatch, account_matches: bool
+) -> None:
+    lanes, proxy, old = serving()
+    selected = selected_testing_service()
     inspect = proxy.host.inspect_data
     run_once = proxy.host.run_once
     saw_account_check: list[str] = []
@@ -312,9 +332,13 @@ def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
     def restored(pair: DataSet) -> DataSet:
         return inspect(pair).model_copy(update={"testing_copy": True})
 
+    def read_product(_name: str) -> Product:
+        return selected
+
     def check(update: Update, by: Witness) -> CommandResult:
         if update.testing_endpoints:
             assert proxy.loaded_to(WEB_ADDRESS) != update.container
+            assert not update.setting_secrets
             saw_account_check.extend(endpoint.hostname for endpoint in update.testing_endpoints)
             if not account_matches:
                 return CommandResult(exit_code=1, output="The store answered for the wrong test account.")
@@ -322,7 +346,7 @@ def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
 
     monkeypatch.setattr(proxy.host, "inspect_data", restored)
     monkeypatch.setattr(proxy.host, "run_once", check)
-    lanes.read_product = lambda _name: selected
+    lanes.read_product = read_product
     result = lanes.move(BUILD_B, GENERATION, 1, first())
     assert saw_account_check == ["sandbox.example"], result.error
     if account_matches:

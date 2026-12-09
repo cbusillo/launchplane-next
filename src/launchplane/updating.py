@@ -228,7 +228,7 @@ def check_testing_update(move: Move, start: steps.StartInstance) -> steps.Action
     odoo = move.product.odoo
     if odoo is None or start.use is None:
         return GiveUp("This product does not declare a check for updated testing data.")
-    checks = odoo.testing_updates(
+    checks = odoo.prepare_testing(
         move.target, start.container, start.use, move.generation, move.product.testing_settings, restored=False
     )
     ran = {

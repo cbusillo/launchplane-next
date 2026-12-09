@@ -148,7 +148,7 @@ For the testing-access trial, a service declaration combines a destination, the 
 }
 ```
 
-Use the product's read-only Odoo connection check. It opens a result record whose declared fields identify the expected test account. Declare any approved scheduled actions in `jobs` and include the `jobs` part. An outside HTTPS service uses its hostname. A declared private data source also needs its private address and port. Only its designated part receives that route. A failed account check keeps the replacement closed. Previews start from the checked copy before testing credentials and jobs are applied.
+Use the product's read-only Odoo connection check. It opens a result record whose declared fields identify the expected test account. Declare any approved scheduled actions in `jobs` and include the `jobs` part. An outside HTTPS service uses its hostname. For a private data source set `private` to true and give its address and port. Verify the source-side grants for its existing read-only testing login. Only the designated part receives the route. A failed account check keeps the replacement closed. Previews start from the checked copy before testing credentials and jobs are applied.
 
 Declare product-specific text anonymization under `odoo.testing.anonymize`. For example, `{"res.partner":{"email":"fixture-{id}@example.invalid"}}` replaces stored contact emails, including inactive records. An empty string clears the field. The private copy applies these rules during scrub and checks them again after any update. A new preview inherits the verified copy saved by its product's testing refresh. An existing preview keeps its data.
 

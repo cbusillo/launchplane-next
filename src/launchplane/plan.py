@@ -667,9 +667,9 @@ def resolve_first_start(
 def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
     settings, odoo = move.product.testing_settings, move.product.odoo
     if move.target.lane == "testing" and odoo is not None:
-        proofs = {odoo.verify_test_service(name, service) for name, service in odoo.testing.enabled_services(settings).items()}
+        proofs = set(odoo.service_proofs(settings))
         completed = {
-            event.command
+            (event.command, event.testing_endpoints)
             for event in move.done
             if isinstance(event, Update)
             and event.target == move.target

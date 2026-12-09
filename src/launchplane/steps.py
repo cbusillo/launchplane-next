@@ -8,8 +8,8 @@ from pydantic import BaseModel, Field
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBuild
-from launchplane.job_egress import TestingEndpoint
 from launchplane.sizing import Limit
+from launchplane.test_settings import TestEndpoint
 
 
 class Outcome(StrEnum):
@@ -182,7 +182,7 @@ class VerifyRollback:
 @dataclass(frozen=True)
 class ConnectTestingWebsite:
     container: str
-    endpoints: tuple[TestingEndpoint, ...]
+    endpoints: tuple[TestEndpoint, ...]
 
 
 @dataclass(frozen=True)
@@ -268,7 +268,7 @@ class Update:
     command: tuple[str, ...]
     generation: str | None = None
     setting_secrets: dict[str, str] = field(default_factory=dict[str, str])
-    testing_endpoints: tuple[TestingEndpoint, ...] = ()
+    testing_endpoints: tuple[TestEndpoint, ...] = ()
 
 
 @dataclass(frozen=True)

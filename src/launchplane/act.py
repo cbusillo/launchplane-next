@@ -33,7 +33,6 @@ from launchplane.instance import (
     new_data_set_name,
     web_address_of,
 )
-from launchplane.job_egress import TestingEndpoint
 from launchplane.judge import (
     BACKGROUND_SERVICE_STEADY_SECONDS,
     Judgement,
@@ -63,6 +62,7 @@ from launchplane.steps import (
     TooLate,
 )
 from launchplane.telling import CAPACITY_CHECK, NOBODY, OF_A_PART, TO_PUT_BACK, Said, Witness, named, observed_for_deletion, told
+from launchplane.test_settings import TestEndpoint
 
 MOST_STEPS: Final = 50
 LOG_TAIL_LINES: Final = 20
@@ -78,7 +78,7 @@ class InstanceHost(Protocol):
     def read_for_move(self, lane: Lane) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
     def database_write_position(self, container: str) -> str: ...
-    def connect_testing_website(self, container: str, endpoints: tuple[TestingEndpoint, ...], /) -> None: ...
+    def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...], /) -> None: ...
     def start_instance(self, to: LaneBuild, name: str, use: DataSetUse | None, generation: str | None, by: Witness, /) -> None: ...
     def start_background_service(
         self, target: LaneBuild, instance: str, use: DataSetUse | None, command: list[str], generation: str | None, by: Witness

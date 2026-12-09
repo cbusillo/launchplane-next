@@ -22,32 +22,27 @@ CREDENTIAL: Final = (
 )
 
 
-class TestEndpoint(BaseModel, extra="forbid", frozen=True):
-    hostname: str = Field(pattern=HOST_NAME)
-    address: IPv4Address
-    port: int = Field(default=443, gt=0, le=65535)
-
-
 TestingPart = Literal["website", "jobs"]
-PRIVATE_SOURCE_NETWORKS = tuple(
+PRIVATE_SOURCE_NETWORKS: Final = tuple(
     IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
 )
 
 
-class TestServiceEndpoint(BaseModel, extra="forbid", frozen=True):
+class TestEndpoint(BaseModel, extra="forbid", frozen=True):
     hostname: str = Field(pattern=HOST_NAME)
+    address: IPv4Address | None = Field(default=None, exclude_if=lambda value: value is None)
     port: int = Field(default=443, gt=0, le=65535)
-    private_address: IPv4Address | None = None
+    private: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
-    def check_private_address(self) -> TestServiceEndpoint:
-        if self.private_address is not None and not any(self.private_address in network for network in PRIVATE_SOURCE_NETWORKS):
+    def check_private_address(self) -> TestEndpoint:
+        if self.private and (self.address is None or not any(self.address in network for network in PRIVATE_SOURCE_NETWORKS)):
             raise ValueError("A private testing source needs its private address. Use a hostname for an outside HTTPS service.")
         return self
 
 
 class TestService(BaseModel, extra="forbid", frozen=True):
-    destination: TestServiceEndpoint
+    destination: TestEndpoint
     parts: tuple[TestingPart, ...] = Field(min_length=1)
     check_model: ModelName
     check_method: str = Field(pattern=r"^action_(?:verify|check|test)_[a-z][a-z0-9_]*$")
@@ -60,6 +55,9 @@ class TestService(BaseModel, extra="forbid", frozen=True):
     def check_settings(self) -> TestService:
         if self.jobs and "jobs" not in self.parts:
             raise ValueError("Scheduled actions need the jobs part in the testing service declaration.")
+        address = self.destination.address
+        if address is not None and not self.destination.private:
+            raise ValueError("An outside testing service needs just its hostname. Use a fixed address only for a private source.")
         if any(re.search(CREDENTIAL, name, re.IGNORECASE) for name in self.parameters.keys() - PUBLIC_CONNECTION_SETTINGS):
             raise ValueError("Name the testing key file under credentials instead of putting a credential in parameters.")
         return self
@@ -119,6 +117,8 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
         ):
             raise ValueError("Declare testing credentials by private reference.")
         destinations = {(endpoint.hostname.lower(), endpoint.port) for endpoint in self.endpoints}
+        if any(endpoint.address is None or endpoint.private for endpoint in self.endpoints):
+            raise ValueError("A legacy testing endpoint still needs its pinned address. Declare new endpoints under services.")
         if any(not provider.backend_addresses() <= destinations for provider in self.sign_in_providers.values()):
             raise ValueError("Every testing sign-in backend needs an approved network destination.")
         occupied = set(self.parameters) | set(self.credentials) | {SCHEDULED_JOBS, SIGN_IN_PROVIDER}
@@ -141,8 +141,12 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
                 self.check_service_choice(name, value)
             elif not isinstance(value, str) or value not in (self.parameters | self.credentials).get(name, []):
                 raise ValueError(f"The product does not approve that testing setting for {name}.")
-        for part in ("website", "jobs"):
-            self.service_endpoints(decisions, part)
+        self.check_service_routes(decisions)
+
+    def check_service_routes(self, decisions: dict[str, object]) -> None:
+        self.service_endpoints(decisions, "website")
+        if self.service_endpoints(decisions, "jobs") and not self.approved_jobs(decisions):
+            raise ValueError("No scheduled action is enabled. Declare the jobs that need the connection and enable their service.")
 
     def check_service_choice(self, name: str, value: object) -> None:
         if name not in self.services:
@@ -153,19 +157,14 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
     def enabled_services(self, decisions: dict[str, object]) -> dict[str, TestService]:
         return {name: service for name, service in self.services.items() if decisions.get(name) is True}
 
-    def service_endpoints(self, decisions: dict[str, object], part: TestingPart) -> tuple[TestServiceEndpoint, ...]:
+    def service_endpoints(self, decisions: dict[str, object], part: TestingPart) -> tuple[TestEndpoint, ...]:
         ends = tuple(service.destination for service in self.enabled_services(decisions).values() if part in service.parts)
         legacy = self.sign_in_endpoints(decisions) if part == "website" else self.endpoints if decisions.get(SCHEDULED_JOBS) else ()
         for number, each in enumerate(ends):
             conflicts = [other for other in (*legacy, *ends[number + 1 :]) if other.port == each.port]
-            if any(
-                other.hostname.lower() == each.hostname.lower()
-                or each.private_address is not None
-                or (isinstance(other, TestServiceEndpoint) and other.private_address is not None)
-                for other in conflicts
-            ):
+            if any(other.hostname.lower() == each.hostname.lower() or each.private or other.private for other in conflicts):
                 raise ValueError(
-                    f"Testing destination {each.hostname} conflicts on port {each.port}. Use a distinct port for a private source."
+                    f"Testing destination {each.hostname} conflicts on port {each.port}. Enable one of those services for this part."
                 )
         return ends
 
