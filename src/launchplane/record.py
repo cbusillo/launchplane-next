@@ -112,6 +112,8 @@ class Request(Asked, frozen=True):
     asked_by_id: int | None = None
     cancel_asked_by_id: int | None = None
     blocked_by_id: int | None = None
+    rollback_of_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    rollback_to_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
     wait_reason: str | None = None
     wait_since: datetime | None = None
     retry_at: datetime | None = None

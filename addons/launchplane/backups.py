@@ -34,6 +34,8 @@ class AcceptedRelease:
     description: Product
     baseline: str
     retry: bool
+    review_id: int = 0
+    baseline_generation: str | None = None
 
 
 @dataclass(frozen=True)

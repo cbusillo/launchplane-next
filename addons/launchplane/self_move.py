@@ -404,7 +404,11 @@ class BedLanes(Lanes):
     def require_release_start(
         self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
     ) -> InvitationBackup:
-        if serving is None or serving.build != accepted.baseline:
+        if (
+            serving is None
+            or serving.build != accepted.baseline
+            or (accepted.baseline_generation is not None and serving.generation != accepted.baseline_generation)
+        ):
             raise Stopped("Production changed since the release was reviewed.")
         with self.store.release_permission(generation) as refusal:
             if refusal == RELEASE_HELD:

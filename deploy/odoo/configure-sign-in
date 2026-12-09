@@ -101,6 +101,11 @@ elif production:
         raise SystemExit("The Launchplane product has a different Client.")
     elif product.label != label:
         product.label = label
+elif settings.get("admin_login"):
+    administrator = env["res.users"].search([("login", "=", settings["admin_login"])])
+    if not administrator or administrator == env.ref("base.user_admin") or not administrator.has_group("base.group_system"):
+        raise SystemExit("Sign in as the named bed Director before configuring admin_login.")
+    parameters.set_int("launchplane.production_admin", administrator.id)
 env.cr.commit()
 PY
 }
