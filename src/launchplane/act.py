@@ -96,6 +96,7 @@ class InstanceHost(Protocol):
         release_copy: bool = False,
     ) -> None: ...
     def clone_data_set(self, copy: steps.CloneDataSet) -> None: ...
+    def overlay_step(self, step: steps.OverlayStep) -> None: ...
     def create_database(
         self,
         product: str,
@@ -305,6 +306,7 @@ TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] =
     steps.StopDatabase: lambda host, _proxy, step, _by: host.stop_database(step.container),
     steps.GiveUp: lambda _host, _proxy, _step, _by: None,
     steps.CloneDataSet: lambda host, _proxy, step, _by: host.clone_data_set(step),
+    steps.OverlayStep: lambda host, _proxy, step, _by: host.overlay_step(step),
     steps.Initialize: lambda host, _proxy, step, by: host.initialize(step, by),
     steps.Update: lambda host, _proxy, step, by: run_update(host, step, by),
 }
@@ -711,9 +713,12 @@ class Lanes:
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
         check_host_backup: Callable[[], None] | None = None,
     ) -> Event:
+        self.require_overlay_maintenance(action, target, witness)
+        if isinstance(action, steps.OverlayStep) and action.operation == "seal":
+            return self.seal_overlay(action, witness, forward)
         if isinstance(action, steps.VerifyReleaseBackup):
             if verify_backup is None:
-                raise Stopped("No local release snapshot verifier was supplied for the accepted release.")
+                raise Stopped("No PBS backup verifier was supplied for the accepted release.")
             try:
                 verify_backup(action)
             except HostBackupWaiting as error:
@@ -733,8 +738,27 @@ class Lanes:
             writes.verified = True
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
-            return self.switch_with_write_position(action, witness, writes, forward=forward, check_host_backup=check_host_backup)
+            backup_check = None if action.after_merge else check_host_backup
+            return self.switch_with_write_position(action, witness, writes, forward=forward, check_host_backup=backup_check)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
+
+    def seal_overlay(
+        self, action: steps.OverlayStep, witness: Witness, forward: Callable[[], AbstractContextManager[str | None]] | None
+    ) -> Event:
+        with forward() if forward else nullcontext() as refusal:
+            if refusal:
+                return steps.CopyRefused(action.destination, refusal)
+            try:
+                return self.take(action, witness, behind_back_soon=False)
+            except ContainerHostRefused as error:
+                return steps.CopyRefused(action.destination, str(error))
+
+    def require_overlay_maintenance(self, action: Action, target: LaneBuild, witness: Witness) -> None:
+        if not isinstance(action, steps.OverlayStep):
+            return
+        route = self.proxy.read().route_of(web_address_of(target.product, target.lane))
+        if not route.in_maintenance or not is_loaded_as_written(route) or route.installed_by.partition(" ")[0] != witness.generation:
+            raise Waiting("The overlay action needs this release's installed maintenance route.")
 
     def switch_with_write_position(
         self,
@@ -745,6 +769,10 @@ class Lanes:
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
         check_host_backup: Callable[[], None] | None = None,
     ) -> Event:
+        if action.empty_data:
+            with forward() if forward else nullcontext() as refusal:
+                self.require_release_close(refusal, check_host_backup)
+                return self.take(action, witness, behind_back_soon=False)
         if writes is None or action.write_database is None:
             return steps.GiveUp("The candidate database could not be identified to save its write position.")
         try:

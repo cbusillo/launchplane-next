@@ -1,10 +1,9 @@
 import hashlib
 import json
 import shlex
-import time
 from collections.abc import Iterator
 from contextlib import ExitStack
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -38,7 +37,6 @@ from tests.bed_odoo import (
     serve_recorded_git_host,
     stop_recorded_git_host,
 )
-from tests.odoo_probe import SNAPSHOT_GATE, SNAPSHOT_HELD
 from tests.odoo_product import TK
 from tests.recorded_git_host import REPOSITORY, WORKFLOW
 from tests.test_bed_odoo_executor import armed_for_address, point_reached, reached
@@ -62,18 +60,12 @@ def started_at(container: str) -> str:
     return on_scratch(f"docker inspect --format '{{{{.State.StartedAt}}}}' {container}").strip()
 
 
-def mounted_filesystem(volume: str) -> str:
-    device = on_scratch(f"""docker volume inspect -f '{{{{index .Options "device"}}}}' {shlex.quote(volume)}""").strip()
-    directory = shlex.quote(str(PurePosixPath(device).parent))
-    return on_scratch(f"findmnt -n -o SOURCE --mountpoint {directory}").strip()
-
-
 def clone_identity(source_volume: str, clone_volume: str, generation: str) -> list[str]:
-    source = mounted_filesystem(source_volume)
-    clone = mounted_filesystem(clone_volume)
-    origin = on_scratch(f"zfs get -H -o value origin {shlex.quote(clone)}").strip()
-    assert origin == f"{source}@{generation}"
-    return on_scratch(f"zfs get -Hp -o value guid {shlex.quote(clone)} {shlex.quote(origin)}").splitlines()
+    volumes = shlex.join((source_volume, clone_volume))
+    paths = on_scratch("""docker volume inspect -f '{{index .Options "device"}}' """ + volumes).splitlines()
+    assert len(paths) == 2 and all(path.startswith("/srv/launchplane/data/") for path in paths)
+    assert "/plain/database" in paths[0] and generation in paths[1] and paths[1].endswith("/view/database")
+    return [on_scratch(f"stat -c '%d:%i' {shlex.quote(path)}").strip() for path in paths]
 
 
 def write_clone(database: str, files: str) -> None:
@@ -228,48 +220,6 @@ def test_an_unlabelled_writer_on_the_filestore_refuses_the_whole_copy_and_the_or
         assert read_lane(PRODUCT, LANE) == serving
     finally:
         on_scratch(f"docker rm -f {writer}")
-
-
-@pytest.mark.parametrize("cancel", [False, True], ids=["retry", "cancel"])
-@pytest.mark.usefixtures("lane")
-def test_killing_the_worker_inside_the_snapshot_cannot_reopen_the_database_under_the_old_helper(cancel: bool) -> None:
-    databases = f"docker ps -q --filter label=launchplane.product={PRODUCT} --filter label=launchplane.part=database"
-    [database] = on_scratch(databases).split()
-    helpers = f"docker ps -q --filter label=launchplane.test-snapshot={WEB_ADDRESS}"
-    with armed_for_address("inside-snapshot", WEB_ADDRESS):
-        status, asked = ask(COPY, {})
-        assert status == 202, asked
-        reached("inside-snapshot")
-        wait_for(lambda: bool(on_scratch(helpers).strip()), seconds=10)
-        [helper] = on_scratch(helpers).split()
-        try:
-            wait_for(lambda: SNAPSHOT_HELD in on_scratch(f"docker logs {helper}"), seconds=10)
-            assert on_scratch(f"docker inspect -f '{{{{.State.Running}}}}' {database}").strip() == "false"
-            if cancel:
-                assert ask(f"/requests/{asked['id']}/cancel", {})[0] == 202
-            crash_odoo_service("worker")
-            release_at = time.monotonic() + 45
-
-            def safe_to_release() -> bool:
-                running = database in on_scratch(databases).split()
-                if not on_scratch(helpers).strip():
-                    return True
-                assert not running, "The database reopened while the old helper could still snapshot."
-                return time.monotonic() >= release_at
-
-            wait_for(safe_to_release, seconds=60)
-            if on_scratch(helpers).strip():
-                on_scratch(f"docker exec {helper} touch {SNAPSHOT_GATE}/release")
-            ended = request_ended(asked["id"])
-        finally:
-            if on_scratch(helpers).strip():
-                on_scratch(f"docker rm -f {helper}")
-            request_ended(asked["id"])
-    assert site_status() == "200"
-    if cancel:
-        assert ended["stands"] == "cancelled", ended
-    else:
-        assert (ended["stands"], ended["answer"]["outcome"]) == ("done", "copied"), ended
 
 
 def lose_next_inventory(holds: ExitStack) -> None:

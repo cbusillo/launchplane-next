@@ -18,12 +18,14 @@ of product (Odoo and plain websites), each through one code path:
 2. **Preview:** serve a pull request's build on its own preview lane.
 3. **Deploy:** move a build onto the testing lane.
 4. **Promote:** move an accepted build to production, with rollback.
+   The accepted build passes its checks on plain files before the site
+   opens. Each product's database stays in its own LXC.
 5. **Back up:** before every release, take a snapshot and a PBS backup of
    the product's LXC, and check both. The host runs the regular scheduled
    backups; Launchplane leaves them alone.
 6. **Restore:**
-   - Testing gets fresh data from the newest checked production backup,
-     then is scrubbed and checked.
+   - Testing restores fresh data from the newest checked PBS backup of the
+     production LXC. The copy is scrubbed and checked before it serves.
    - After a bad release, production runs the earlier build again on the
      data it has now. It never puts old data back. If the earlier build
      can't run on that data, stop and ask the Director.
@@ -61,9 +63,10 @@ after the full bed suite passes.
 
 A CM website change goes issue, pull request, preview, testing and
 production through Launchplane's API on a throwaway lane in one pass: the
-Client accepts the exact build, a verified snapshot is taken, Launchplane
-promotes, and nobody repairs anything by hand. Then the same pass works for
-a plain website such as SellYourOutboard. Whatever blocks that journey is the next piece of work.
+Client accepts the exact build, Launchplane takes and checks a snapshot and
+a PBS backup, promotes, and nobody repairs anything by hand. Then the same
+pass works for a plain website such as SellYourOutboard. Whatever blocks that
+journey is the next piece of work.
 
 ## Retired
 

@@ -51,6 +51,7 @@ from launchplane.steps import (
     LoginsUnread,
     MoveResult,
     Outcome,
+    OverlayStep,
     PutBack,
     ReadPageAgain,
     RemovalRefused,
@@ -96,6 +97,11 @@ CHANGES: Final[dict[type, Callable[[Any], str | None]]] = {
     EditRoute: lambda step: f"sent {step.web_address} to {step.to}" if step.to else f"removed the route of {step.web_address}",
     StopDatabase: lambda step: f"stopped {step.container}",
     CloneDataSet: lambda step: f"copied the data set {step.source} to {step.destination}",
+    OverlayStep: lambda step: {
+        "seal": f"recorded the checked changes in {step.destination}",
+        "merge": f"merged the checked changes into {step.source}",
+        "discard": f"discarded the overlay for {step.destination}",
+    }[step.operation],
     Initialize: lambda step: f"set aside the data set {step.found.data_set}" if not step.found.databases else None,
     GiveUp: lambda step: f"gave the copy up: {step.why}",
     Update: lambda step: f"updated the data of {step.use.data_set}",
@@ -660,7 +666,8 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
             f"web address was not switched: {'; '.join(problems)}. {changes_so_far(move.done)} Asking again replaces the instance."
         )
     write_database = None
-    if move.backup_registration is not None:
+    empty_data = move.product.database is None and move.product.run.files is None and candidate.data_set is None
+    if move.backup_registration is not None and not empty_data:
         copy = move.lane.data_set(candidate.data_set)
         if copy is None or len(copy.databases) != 1:
             return Stop("The candidate database could not be identified to save its write position.")
@@ -673,6 +680,7 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
         move.product.port,
         write_database,
         events=bool(move.product.odoo and candidate.size_mark),
+        empty_data=empty_data and move.backup_registration is not None,
     )
 
 

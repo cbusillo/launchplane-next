@@ -15,7 +15,7 @@ from launchplane.instance import DataSet, DataSetUse, LaneBuild
 from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS
 from launchplane.proxy import CheckFailed
 from launchplane.steps import Update
-from launchplane.storage import Storage
+from launchplane.storage import DATA, Storage
 from tests.odoo_product import TK, TK_UPDATING
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker, as_docker_client
@@ -32,7 +32,6 @@ from tests.test_container_host import (
 )
 from tests.test_container_host import container as listed
 from tests.test_proxy import ProxyHost, ticking
-from tests.test_storage import Scratch
 
 DATABASE_VOLUME, FILES_VOLUME = "launchplane-data-d1-database", "launchplane-data-d1-files"
 FILES_LABELS = DATA_SET_LABELS | {"launchplane.part": "files"}
@@ -71,7 +70,7 @@ class DockerWithVolumes(RecordingDocker):
 def test_the_files_volume_is_marked_as_files_and_the_database_volume_is_made_as_it_always_was() -> None:
     docker = DockerWithVolumes()
     host = ContainerHost(docker.as_client(), "test")
-    host.storage = Storage("pool/guest", Scratch().run)
+    host.storage = Storage(str(DATA), lambda *_arguments: "")
     host.create_data_set_volume("shop", "testing", "d1")
     host.create_data_set_volume("shop", "testing", "d1", files=True)
     assert docker.volumes.made == {DATABASE_VOLUME: DATA_SET_LABELS, FILES_VOLUME: FILES_LABELS}
@@ -80,7 +79,7 @@ def test_the_files_volume_is_marked_as_files_and_the_database_volume_is_made_as_
 def test_deleting_a_data_set_deletes_its_files_with_its_database() -> None:
     docker = DockerWithVolumes()
     host = ContainerHost(docker.as_client(), "test")
-    host.storage = Storage("pool/guest", Scratch().run)
+    host.storage = Storage(str(DATA), lambda *_arguments: "")
     host.create_data_set_volume("shop", "testing", "d1")
     host.create_data_set_volume("shop", "testing", "d1", files=True)
     found = DataSet(product="shop", lane="testing", data_set="d1", networks=(), volumes=(DATABASE_VOLUME,), databases=())

@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import runpy
 import shlex
 import subprocess
@@ -16,7 +15,7 @@ from uuid import uuid4
 
 import pytest
 
-from launchplane.storage import DATA, HELPER_IMAGE, STORAGE_READER
+from launchplane.storage import DATA, FOLDER_READER, OVERLAY_IMAGE
 from tests import bed
 
 PROJECT = "launchplane-cold-watch"
@@ -75,8 +74,7 @@ def stage_isolated_tls(scratch: str, dataset: str, primary: str) -> None:
             f"ln -sf /run/launchplane/executor-tls/{COLD_HOST}/key.pem {host}/current/executor-key.pem"
         )
         bed.on_control(f"cat > {host}/address", given=f"tcp://{scratch}:2477")
-        bed.on_control(f"cat > {host}/storage", given=dataset)
-        bed.on_scratch(f"cat > {COLD_TLS}/zfs.py", given=Path("src/launchplane/zfs_clone.py").read_text())
+        bed.on_control(f"cat > {host}/storage", given=str(DATA))
 
 
 def odoo_shell(source: str) -> str:
@@ -95,7 +93,7 @@ def prepare_control(scratch: str, dataset: str) -> None:
   user: {json.dumps(user)}
   environment:
     HOME: /volumes/data
-    LAUNCHPLANE_STORAGE_DATASET: {json.dumps(dataset)}
+    LAUNCHPLANE_STORAGE_DATASET: {json.dumps(str(DATA))}
     LAUNCHPLANE_CONTAINER_HOST: {json.dumps(f"tcp://{scratch}:2477")}
     LAUNCHPLANE_DEFAULT_HOST: {COLD_HOST}
     LAUNCHPLANE_PUBLIC_ORIGIN: {json.dumps(urlunsplit(("http", f"{scratch}:8845", "", "", "")))}
@@ -126,9 +124,9 @@ def fresh_engine(dataset: str) -> None:
         f"set -eu; if docker container inspect {ENGINE} >/dev/null 2>&1; then "
         f"""test "$(docker inspect -f '{{{{index .Config.Labels "launchplane.proof"}}}}' {ENGINE})" = {PROJECT}; """
         f"docker rm -fv {ENGINE} >/dev/null; fi; "
-        f"zfs create -o mountpoint=none -o launchplane:proof={PROJECT} {shlex.quote(dataset)}; "
+        f"mkdir -m 0700 {shlex.quote(dataset)}; "
         f"docker run -d --name {ENGINE} --label launchplane.proof={PROJECT} --privileged -e DOCKER_TLS_CERTDIR= "
-        f"-p 2477:2376 -p 8845:80 -v {COLD_TLS}:/bed-tls:ro -v {DATA}:{DATA}:rshared docker:29-dind dockerd "
+        f"-p 2477:2376 -p 8845:80 -v {COLD_TLS}:/bed-tls:ro -v {dataset}:{DATA} docker:29-dind dockerd "
         "-H unix:///var/run/docker.sock -H tcp://0.0.0.0:2376 --tlsverify --tlscacert=/bed-tls/ca.pem "
         "--tlscert=/bed-tls/cert.pem --tlskey=/bed-tls/key.pem --bip=10.252.0.1/24 --default-address-pool=base=10.251.0.0/16,size=24"
     )
@@ -137,12 +135,13 @@ def fresh_engine(dataset: str) -> None:
         "&& exit 0; sleep 1; done; exit 1"
     )
     bed.on_scratch(
-        f"docker image save {HELPER_IMAGE} | docker exec -i {ENGINE} docker --host unix:///var/run/docker.sock image load"
+        f"docker image save {OVERLAY_IMAGE} | docker exec -i {ENGINE} docker --host unix:///var/run/docker.sock image load"
     )
     bed.on_scratch(
-        f"docker exec {ENGINE} docker run -d --name {STORAGE_READER} --network none --read-only --cap-drop ALL "
-        f"--device /dev/zfs:/dev/zfs:rw -v /bed-tls/zfs.py:/launchplane-zfs.py:ro -v {DATA}:{DATA}:ro,rslave "
-        f"{HELPER_IMAGE} sleep infinity"
+        f"docker exec {ENGINE} docker run -d --name {FOLDER_READER} --network none --read-only "
+        "--cap-drop ALL --cap-add DAC_OVERRIDE "
+        f"-v {DATA}:{DATA}:ro "
+        f"{OVERLAY_IMAGE} sleep infinity"
     )
 
 
@@ -211,10 +210,7 @@ def custody(shell: list[str], cleanup: str) -> Generator[None]:
 
 
 def replay() -> int:
-    root = bed.odoo_exec("odoo", "printenv", "LAUNCHPLANE_STORAGE_DATASET").strip()
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)+", root):
-        raise ValueError("The cold watch needs a delegated scratch ZFS dataset.")
-    dataset = f"{root}/{PROJECT}"
+    dataset = f"{COLD_TLS}/data"
     files = " ".join(f"{PRIVATE}/{name}" for name in CREDENTIALS)
     control_cleanup = (
         f"if test -f {ROOT}/cold-watch.yaml; then {COMPOSE} down --volumes --remove-orphans; fi; "
@@ -224,8 +220,6 @@ def replay() -> int:
         f"if docker container inspect {ENGINE} >/dev/null 2>&1; then "
         f"""test "$(docker inspect -f '{{{{index .Config.Labels "launchplane.proof"}}}}' {ENGINE})" = {PROJECT}; """
         f"docker rm -fv {ENGINE}; fi; "
-        f"if zfs list -H -o name {dataset} >/dev/null 2>&1; then "
-        f'test "$(zfs get -H -o value launchplane:proof {dataset})" = {PROJECT} && zfs destroy -r {dataset}; fi; '
         f"rm -rf -- {COLD_TLS}"
     )
     with custody(bed.CONTROL_SHELL, control_cleanup), custody(bed.SCRATCH_SHELL, engine_cleanup):

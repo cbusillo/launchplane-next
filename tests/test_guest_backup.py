@@ -1,0 +1,133 @@
+import base64
+from unittest.mock import patch
+
+import pytest
+import requests
+
+from launchplane.backup import BackupFacts
+from launchplane.docker_answers import tar_of
+from launchplane.guest_backup import RELEASE_NOTES, GuestBackup, GuestBackupError, GuestBackupTaskFailed, tar_chunks
+
+
+@pytest.fixture
+def guest() -> GuestBackup:
+    return GuestBackup(requests.Session(), "https://pve.example.invalid", "bed", "pbs", 220)
+
+
+@pytest.fixture
+def facts() -> BackupFacts:
+    return BackupFacts(
+        product="fixture",
+        lane="production",
+        data_set="original",
+        generation="abcdef123",
+        build="original-build",
+        settings_revision="unchanged-settings",
+        files=True,
+        release_build="candidate-build",
+    )
+
+
+def test_backup_reuses_its_readable_archive_after_a_lost_reply(guest: GuestBackup, facts: BackupFacts) -> None:
+    volume = f"{guest.storage}:backup/ct/{guest.vmid}/fixture"
+    notes = RELEASE_NOTES + base64.urlsafe_b64encode(facts.model_dump_json().encode()).decode()
+    row = {"vmid": guest.vmid, "volid": volume, "ctime": 1700000000, "size": 1024, "notes": notes}
+    with patch.object(guest, "ask", side_effect=[[row], "rootfs: bed:owned-data,size=2G\n"]) as ask:
+        backup = guest.start_backup(facts)
+    assert backup is not None
+    assert not isinstance(backup, str)
+    assert backup.facts == facts
+    assert all(call.args[0] == "GET" for call in ask.call_args_list)
+
+
+def test_backup_waits_for_an_active_host_storage_job(guest: GuestBackup, facts: BackupFacts) -> None:
+    with patch.object(guest, "ask", side_effect=[[], [{"type": "vzrestore"}]]) as ask:
+        assert guest.start_backup(facts) is None
+    assert all(call.args[0] == "GET" for call in ask.call_args_list)
+
+
+def test_snapshot_with_pending_state_cannot_authorize_a_fold(guest: GuestBackup, facts: BackupFacts) -> None:
+    volumes = {"rootfs": "bed:owned-data,size=2G"}
+    snapshot = volumes | {"description": facts.model_dump_json(), "snapstate": "prepare"}
+    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupError):
+        guest.check_snapshot("candidate", facts)
+
+
+def test_snapshot_refuses_a_host_bind_mount(guest: GuestBackup, facts: BackupFacts) -> None:
+    volumes = {"rootfs": "bed:owned-data,size=2G", "mp0": "/var/other-data,mp=/files"}
+    snapshot = volumes | {"description": facts.model_dump_json()}
+    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupError):
+        guest.check_snapshot("candidate", facts)
+
+
+def test_storage_binding_rejects_a_data_mount_skipped_by_pbs(guest: GuestBackup) -> None:
+    volumes = {"rootfs": "bed:guest-root,size=2G", "mp0": "bed:guest-data,mp=/srv/launchplane/data,backup=0"}
+    with patch.object(guest, "ask", return_value=volumes), pytest.raises(GuestBackupError):
+        guest.bind_data_volume("pool/data/guest-data")
+
+
+def test_storage_binding_rejects_another_guests_root_even_with_the_same_hostname(guest: GuestBackup) -> None:
+    volumes = {"hostname": "fixture", "rootfs": "bed:other-root,size=2G"}
+    with patch.object(guest, "ask", return_value=volumes), pytest.raises(GuestBackupError):
+        guest.bind_data_volume("pool/data/fixture-root[/srv/launchplane/data]")
+
+
+def test_restore_stream_reads_only_the_checked_archives_data_set(guest: GuestBackup, facts: BackupFacts) -> None:
+    from compression.zstd import compress
+    from contextlib import nullcontext
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    facts = facts.model_copy(update={"registration": 19})
+    notes = RELEASE_NOTES + base64.urlsafe_b64encode(facts.model_dump_json().encode()).decode()
+    volume = f"pbs:backup/ct/{guest.vmid}/fixture"
+    checked = {
+        "vmid": guest.vmid,
+        "volid": volume,
+        "ctime": 1700000000,
+        "size": 1024,
+        "notes": notes,
+        "verification": {"state": "ok"},
+    }
+    unchecked = checked | {"volid": f"pbs:backup/ct/{guest.vmid}/unchecked", "verification": None}
+    foreign = checked | {"vmid": 999, "volid": "pbs:backup/ct/999/foreign"}
+    other_facts = facts.model_copy(update={"registration": 20})
+    other_notes = RELEASE_NOTES + base64.urlsafe_b64encode(other_facts.model_dump_json().encode()).decode()
+    former = checked | {"volid": f"pbs:backup/ct/{guest.vmid}/former", "notes": other_notes}
+    with patch.object(guest, "ask", return_value=[checked, unchecked, foreign, former]):
+        [snapshot] = guest.checked_archives(19)
+    assert snapshot.name == volume
+    archive = tar_of("fixture", b"plain fixture")
+    response = Mock(status_code=200, headers={"Content-Type": "application/octet-stream"}, raw=BytesIO(compress(archive)))
+    with (
+        patch.object(guest, "ask", side_effect=[[checked], [{"text": "root.mpxar.didx", "leaf": 0}]]),
+        patch.object(guest.session, "get", return_value=nullcontext(response)) as download,
+        guest.restore_data(snapshot) as stream,
+    ):
+        assert b"".join(stream) == archive
+    query = download.call_args.kwargs["params"]
+    assert query["volume"] == volume
+    assert base64.b64decode(query["filepath"]) == f"/root.mpxar.didx/srv/launchplane/data/{facts.data_set}/plain".encode()
+    assert download.call_args.kwargs["allow_redirects"] is False
+    with (
+        patch.object(guest, "ask", return_value=[unchecked]),
+        pytest.raises(GuestBackupError, match="exact checked archive"),
+        guest.restore_data(snapshot),
+    ):
+        pytest.fail("An unchecked archive was opened.")
+
+
+def test_missing_tar_closing_blocks_refuse_the_staged_restore() -> None:
+    archive = tar_of("fixture", b"plain fixture")
+    assert b"".join(tar_chunks(iter((archive[:300], archive[300:])))) == archive
+    with pytest.raises(GuestBackupError, match="closing blocks"):
+        list(tar_chunks(iter([archive[:1024]])))
+
+
+@pytest.mark.parametrize("exit_status", ["interrupted", "OK"])
+def test_a_final_pbs_task_without_its_exact_archive_requires_a_new_request(
+    guest: GuestBackup, facts: BackupFacts, exit_status: str
+) -> None:
+    ended = {"type": "vzdump", "id": str(guest.vmid), "status": "stopped", "exitstatus": exit_status}
+    with patch.object(guest, "ask", side_effect=[ended, []]), pytest.raises(GuestBackupTaskFailed, match="new request"):
+        guest.check_backup("UPID:fixture", facts)

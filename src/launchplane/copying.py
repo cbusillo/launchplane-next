@@ -113,7 +113,15 @@ def copy_step(copying: Copying) -> steps.Action | Wait:
         or set(sources) & set(destinations)
     ):
         return GiveUp(f"The source and copy of {source.data_set} do not have distinct matching volumes on the host.")
-    return CloneDataSet(lane.product, lane.lane, source.data_set, copy.data_set, copying.generation, sources)
+    return CloneDataSet(
+        lane.product,
+        lane.lane,
+        source.data_set,
+        copy.data_set,
+        copying.generation,
+        sources,
+        release_copy=copy.release_copy if copy.overlay_state is not None else False,
+    )
 
 
 def bring_back(copying: Copying) -> steps.Action | Wait:

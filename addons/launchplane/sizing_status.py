@@ -61,7 +61,7 @@ def line_for(env: api.Environment, product: Product, row: LaneRegistration) -> s
                 if lane == "production":
                     store = RequestStore(env.registry, Gate(host), env, host_id=target.id, default=target.is_default)
                     if connection := ProductionStorage.for_product(store, product_name):
-                        with connection.open(host, maintenance=True) as production:
+                        with connection.open(host, reading=True) as production:
                             return lane_line(production, connection.proxy(production), product, lane, pending)
                 return lane_line(host, proxy, product, lane, pending)
     except ContainerHostError, DockerException, OSError, ProxyError, ValueError:

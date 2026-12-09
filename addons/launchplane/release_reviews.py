@@ -71,7 +71,7 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
     hosts = assignments(env, product)
     registry, registration = env.registry, product.ids[0]
     env.cr.rollback()
-    host = testing.connect(process_secrets)
+    host = testing.connect(process_secrets, reading=True)
     with closing(host.client):
         store = RequestStore(registry, Gate(host), host_id=testing.id, default=testing.is_default)
         lanes = BedLanes(host, TraefikProxy(host, attached_address=None if testing.is_default else testing.address), store)
@@ -82,7 +82,7 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
         active = serving.active
         if active is None or not isinstance(active.generation, str):
             raise Refused("The serving testing move could not be confirmed.")
-        with storage.open(host) as source:
+        with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
             original = production.lane(name, "production").active
             host.read_secrets()
@@ -485,7 +485,7 @@ def rejection_store(env: api.Environment, review: ReleaseReview) -> RequestStore
         source = ProductionStorage.for_product(store, product)
         if source is None:
             raise ContainerHostError("The production host could not check the rejection.")
-        with source.open(host) as production:
+        with source.open(host, reading=True) as production:
             host.read_secrets()
             production.read_secrets()
     return store

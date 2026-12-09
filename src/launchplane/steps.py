@@ -156,6 +156,15 @@ class CloneDataSet:
     generation: str
     volumes: tuple[str, ...]
     backup: BackupFacts | None = None
+    release_copy: bool = False
+
+
+@dataclass(frozen=True)
+class OverlayStep:
+    operation: Literal["seal", "merge", "discard"]
+    source: str
+    destination: str
+    facts: BackupFacts | None = None
 
 
 @dataclass(frozen=True)
@@ -293,6 +302,8 @@ class Switch:
     port: int = DEFAULT_HTTP_PORT
     write_database: str | None = None
     events: bool = False
+    after_merge: bool = False
+    empty_data: bool = False
 
 
 @dataclass(frozen=True)
@@ -503,6 +514,7 @@ type Action = (
     | CreateDataSetNetwork
     | CreateDataSetVolume
     | CloneDataSet
+    | OverlayStep
     | VerifyReleaseBackup
     | VerifyRollback
     | ConnectTestingSignIn

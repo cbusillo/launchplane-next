@@ -1,168 +1,57 @@
+import json
 import re
-from collections.abc import Callable, Generator, Set
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from importlib.resources import files
-from pathlib import PurePosixPath
-from time import sleep
+from pathlib import Path, PurePosixPath
 from typing import Final
 
 import docker
 import requests
-from docker.errors import DockerException, NotFound
+from docker.errors import NotFound
 from docker.models.containers import Container
 from docker.types import Mount
-from pydantic import BaseModel, NonNegativeInt, ValidationError
+from pydantic import ValidationError
 
-from launchplane import zfs_clone
-from launchplane.backup import BackupFacts, Snapshot, expired, snapshots_from_zfs
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged, attempting, command_by_name
-from launchplane.instance import DataSet, is_generation
+from launchplane.backup import BackupFacts, Snapshot
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_by_name
+from launchplane.instance import DataSet, data_volume_name, is_generation
+from launchplane.overlay_copy import MOUNT_OPTIONS, Overlay
 from launchplane.steps import CloneDataSet
-from launchplane.zfs_clone import (
-    BACKUP,
-    BIRTH,
-    COPY_OWNER,
-    KEPT,
-    OWNER,
-    RESTORED,
-    RESUME_GUID,
-    RETIRED,
-    TESTING_DATA,
-    Filesystem,
-    Inventory,
-)
 
-HELPER_IMAGE: Final = "launchplane-storage:2"
-STORAGE_READER: Final = "launchplane-storage-reader"
+OVERLAY_IMAGE: Final = "python@sha256:899ff50f6b1ef40ab90e5e2007005f73a36ffc4d40bfcfc47f650a211447dc5c"
+FOLDER_READER: Final = "launchplane-folder-reader"
 DATA: Final = PurePosixPath("/srv/launchplane/data")
 STORAGE_PATHS: Final = "launchplane.storage-paths"
 SCRUB_PATH: Final = "launchplane.scrub-path"
-SCRUB_WAIT_SECONDS: Final = 300
-BUSY_DESTROY_BACKOFF: Final = (0.1, 0.25, 0.5, 1.0)
-
-
-class ScrubStatus(BaseModel):
-    errors: NonNegativeInt
-
-
-class PoolStatus(BaseModel):
-    error_count: NonNegativeInt
-    scan_stats: ScrubStatus | None = None
-    errlist: list[str] | str = ""
-
-    def damaged_data_sets(self, pool: str) -> frozenset[str] | None:
-        if not self.error_count and (self.scan_stats is None or not self.scan_stats.errors):
-            return frozenset()
-        if not isinstance(self.errlist, list) or not self.errlist:
-            return None
-        damaged: set[str] = set()
-        for error in self.errlist:
-            name, separator, _ = error.partition(":")
-            if not separator or not name.startswith(pool + "/"):
-                return None
-            damaged.add(name.partition("@")[0])
-        return frozenset(damaged)
-
-
-class PoolReport(BaseModel):
-    pools: dict[str, PoolStatus]
-
-
-def helper_paths(root: str, args: tuple[str, ...]) -> dict[str, str]:
-    if args[0] in ("clone-data", "snapshot-data"):
-        operands = args[2:4] if args[0] == "clone-data" else args[2:3]
-    elif args[:3] == ("zfs", "receive", "-A") or (
-        args[0] == "zfs" and args[1] in ("clone", "create", "destroy", "inherit", "rollback", "set", "snapshot")
-    ):
-        operands = tuple(argument for argument in args[2:] if argument.startswith(root + "/"))
-    elif args[0] in ("mkdir", "touch"):
-        paths = [PurePosixPath(argument) for argument in args[1:] if argument.startswith(f"{DATA}/")]
-        return (
-            {STORAGE_PATHS: ":".join(map(str, paths))}
-            if paths and ".." not in [part for path in paths for part in path.parts]
-            else {}
-        )
-    else:
-        return {}
-    names = [argument.removeprefix(root + "/").partition("@")[0] for argument in operands]
-    if not names or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name) for name in names):
-        return {}
-    mounts = [argument.removeprefix("mountpoint=") for argument in args if argument.startswith("mountpoint=/")]
-    if any(".." in PurePosixPath(mount).parts for mount in mounts):
-        return {}
-    return {STORAGE_PATHS: ":".join([*(str(DATA / name) for name in names), *mounts])}
-
-
-def run_on(client: docker.DockerClient, address: str, root: str, *args: str) -> str:
-    reading = args[:2] in (("zfs", "list"), ("zfs", "get"), ("zfs", "holds"), ("zstream", "token"), ("zpool", "status"))
-    scrub_directory = args[2] if args[0] == "scrub-files" else None
-    command = list(args)
-    # The source inventory before maintenance must work in the same runtime that will clone it.
-    if args[:2] == ("zfs", "list") or args[0] in ("clone-data", "snapshot-data"):
-        command = ["python3", "-c", files("launchplane").joinpath("zfs_clone.py").read_text(), *args]
-    elif scrub_directory:
-        command = ["python3", "-c", args[1], "/copy/files"]
-    with (
-        attempting(f"Running {args[0]} on the delegated storage", address),
-        storage_helper(
-            client,
-            command,
-            reading=reading,
-            scrub_directory=scrub_directory,
-            labels={SCRUB_PATH: scrub_directory} if scrub_directory else helper_paths(root, args),
-            read_only_mount=args[:2] == ("zfs", "promote"),
-        ) as helper,
-    ):
-        helper.start()
-        status = wait_for_storage(helper, scrub=bool(scrub_directory))
-        output = helper.logs().decode(errors="replace").strip()
-        if status:
-            raise ContainerHostRefused(f"Storage could not complete {args[0]}: {output}")
-        return output
-
-
-def wait_for_storage(helper: Container, *, scrub: bool) -> int:
-    if not scrub:
-        return helper.wait(timeout=15)["StatusCode"]
-    while True:
-        try:
-            return helper.wait(timeout=SCRUB_WAIT_SECONDS)["StatusCode"]
-        except requests.exceptions.Timeout:
-            helper.reload()
+READS: Final = frozenset({"owner", "state", "kept", "filesystem", "restored", "preview-source", "restore-attempts"})
 
 
 @contextmanager
 def storage_helper(
     client: docker.DockerClient,
     command: list[str],
+    directory: PurePosixPath,
     *,
-    reading: bool,
-    name: str | None = None,
+    reading: bool = False,
     labels: dict[str, str] | None = None,
-    read_only_mount: bool = False,
-    scrub_directory: str | None = None,
+    overlay_view: str | None = None,
 ) -> Generator[Container]:
-    if scrub_directory:
-        mount = Mount("/copy", scrub_directory, type="bind")
-        capabilities, devices = ["DAC_OVERRIDE"], []
-    else:
-        read_only = reading or read_only_mount
-        mount = Mount(str(DATA), str(DATA), type="bind", read_only=read_only, propagation="rslave" if read_only else "rshared")
-        capabilities, devices = ([] if reading else ["SYS_ADMIN"]), ["/dev/zfs:/dev/zfs:rw"]
+    mounts = [Mount(str(directory), str(directory), type="bind", read_only=reading)]
+    if overlay_view:
+        mounts.append(Mount("/release-view", overlay_view, type="volume", read_only=True, no_copy=True))
     helper = client.containers.create(
-        HELPER_IMAGE,
+        OVERLAY_IMAGE,
         command,
-        name=name,
         labels=labels,
         network_mode="none",
         read_only=True,
         cap_drop=["ALL"],
-        cap_add=capabilities,
-        devices=devices,
-        mounts=[mount],
+        cap_add=["DAC_OVERRIDE"] if reading else ["CHOWN", "FOWNER", "DAC_OVERRIDE", "FSETID", "SETFCAP"],
+        mounts=mounts,
     )
     try:
         yield helper
@@ -171,31 +60,104 @@ def storage_helper(
             helper.remove(force=True)
 
 
+def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
+    if args[0] == "scrub-files":
+        directory = PurePosixPath(args[2])
+        command = ["python3", "-c", args[1], str(directory / "plain" / "files")]
+        labels = {SCRUB_PATH: str(directory)}
+        view = None
+    else:
+        directory = DATA
+        _, verb, root, source, destination, *details = args
+        command = ["python3", "-c", files("launchplane").joinpath("overlay_copy.py").read_text(), *args[1:]]
+        view = data_volume_name(destination, details[0] == "files") if verb == "seal" else None
+        labels = {STORAGE_PATHS: ":".join((f"{root}/{source}", f"{root}/{destination}"))}
+        if verb in {"restore-prepare", "restore-finish", "save-preview", "restore-preview"}:
+            labels[SCRUB_PATH] = f"{root}/{destination if verb == 'restore-preview' else source}"
+    with (
+        attempting(f"Running {args[0]} on the delegated storage", address),
+        storage_helper(client, command, directory, reading=args[1] in READS, labels=labels, overlay_view=view) as helper,
+    ):
+        helper.start()
+        while True:
+            try:
+                status = helper.wait(timeout=300)["StatusCode"]
+                break
+            except requests.exceptions.Timeout:
+                helper.reload()
+        output = helper.logs().decode(errors="replace").strip()
+        if status:
+            raise ContainerHostRefused(f"Storage could not complete {args[0]}: {output}")
+        return output
+
+
+def receive_on(client: docker.DockerClient, address: str, folder: PurePosixPath, stream: Iterable[bytes]) -> None:
+    with (
+        attempting("Restoring the checked PBS data set", address),
+        storage_helper(client, ["true"], folder, labels={SCRUB_PATH: str(folder.parent)}) as helper,
+    ):
+        written = helper.put_archive(str(folder), stream)  # pyright: ignore[reportUnknownMemberType]
+        if not written:
+            raise ContainerHostRefused("Docker did not confirm extraction of the checked data set.")
+
+
 def read_storage_on(client: docker.DockerClient, address: str, *args: str) -> str:
-    if args[:2] not in (("zfs", "list"), ("zfs", "get"), ("zpool", "status")):
+    if args[0] != "overlay-data" or args[1] not in READS - {"filesystem"}:
         raise ContainerHostRefused("The inventory connection can only read the delegated storage.")
-    command = ["python3", "/launchplane-zfs.py", *args] if args[:2] == ("zfs", "list") else list(args)
     with attempting("Reading the delegated storage", address):
-        result = command_by_name(client, STORAGE_READER, command)
+        result = command_by_name(
+            client, FOLDER_READER, ["python3", "-c", files("launchplane").joinpath("overlay_copy.py").read_text(), *args[1:]]
+        )
     if not result.succeeded:
         raise ContainerHostError(f"The delegated storage could not be read: {result.output}")
     return result.output
+
+
+def snapshot_record(snapshot: Snapshot) -> str:
+    return json.dumps(
+        {
+            "name": snapshot.name,
+            "guid": snapshot.guid,
+            "created": snapshot.created.isoformat(),
+            "facts": snapshot.facts.model_dump(mode="json"),
+            "received": snapshot.received,
+        }
+    )
+
+
+def read_snapshot(raw: str) -> Snapshot | None:
+    if not raw:
+        return None
+    try:
+        values = json.loads(raw)
+        return Snapshot(
+            str(values["name"]),
+            str(values["guid"]),
+            datetime.fromisoformat(values["created"]),
+            BackupFacts.model_validate(values["facts"]),
+            values["received"] is True,
+        )
+    except (KeyError, TypeError, ValueError, ValidationError) as error:
+        raise ContainerHostError("The data set's backup receipt could not be read.") from error
 
 
 @dataclass(frozen=True)
 class Storage:
     root: str
     run: Callable[..., str]
+    receive: Callable[[PurePosixPath, Iterable[bytes]], None] | None = None
 
     @classmethod
     def on(cls, client: docker.DockerClient, address: str, root: str) -> Storage:
-        return cls(root, partial(run_on, client, address, root))
+        return cls.for_location(root, partial(run_on, client, address), partial(receive_on, client, address))
 
-    def inventory(self) -> Inventory:
-        try:
-            return zfs_clone.inventory(self.run, self.root)
-        except ValueError as error:
-            raise ContainerHostError(str(error)) from error
+    @classmethod
+    def for_location(
+        cls, root: str, run: Callable[..., str], receive: Callable[[PurePosixPath, Iterable[bytes]], None] | None = None
+    ) -> Storage:
+        if root != str(DATA):
+            raise ContainerHostRefused(f"The product's data must use the delegated folder {DATA}.")
+        return cls(root, run, receive)
 
     def name(self, data_set: str) -> str:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", data_set):
@@ -203,400 +165,88 @@ class Storage:
         return f"{self.root}/{data_set}"
 
     def directory(self, data_set: str) -> PurePosixPath:
-        return DATA / self.name(data_set).rsplit("/", 1)[1]
+        return PurePosixPath(self.name(data_set))
 
-    def mounted(self, inventory: Inventory, owner: str, data_set: str) -> bool:
-        item = inventory.get(self.name(data_set))
-        return item is not None and item.mounted_at(owner, str(self.directory(data_set)))
+    def volume_directory(self, data_set: str, *, copied: bool) -> PurePosixPath:
+        return self.directory(data_set) / ("view" if copied else "plain")
 
-    def is_testing_copy(self, inventory: Inventory, data_set: str) -> bool:
-        item = inventory.get(self.name(data_set))
-        return item is not None and item.testing_data == "yes"
+    def overlay(self, action: str, source: str, destination: str, *details: str) -> str:
+        self.name(source)
+        self.name(destination)
+        return self.run("overlay-data", action, self.root, source, destination, *details)
 
-    def ready(self, inventory: Inventory, found: DataSet) -> bool:
-        if not self.mounted(inventory, f"{found.product}/{found.lane}", found.data_set):
-            return False
-        item = inventory[self.name(found.data_set)]
-        if item.restored != "-":
-            try:
-                return self.restored_snapshot(inventory, found) is not None
-            except ContainerHostRefused:
-                return False
-        if found.copy_of is None:
-            return item.birth == "-"
-        if not isinstance(found.generation, str) or item.birth != found.generation:
-            return False
-        snapshot = f"@{found.generation}"
-        # After promotion the clone owns its birth snapshot.
-        birth_name = item.origin if item.origin == self.name(found.copy_of) + snapshot else item.name + snapshot
-        birth = inventory.get(birth_name)
-        return birth is not None and birth.birth == found.generation and birth.owner == item.owner
+    def filesystem(self) -> str:
+        return self.overlay("filesystem", "source", "record").strip()
 
-    def restored_snapshot(self, inventory: Inventory, found: DataSet) -> Snapshot | None:
-        owner = f"{found.product}/{found.lane}"
-        if not self.mounted(inventory, owner, found.data_set):
-            return None
-        item = inventory[self.name(found.data_set)]
-        if item.birth != found.generation or item.origin not in inventory or item.restored == "-":
-            return None
-        source = self.read_backup(item.origin)
-        return source if source.guid == item.restored and source.facts.product == found.product else None
+    def owner(self, data_set: str) -> str:
+        return self.overlay("owner", data_set, "record").strip()
 
-    def volume_options(self, product: str, lane: str, data_set: str, part: str, *, fresh: bool) -> dict[str, str]:
-        name = self.name(data_set)
-        path = self.directory(data_set) / part
+    def overlay_options(self, source: str, destination: str, part: str) -> dict[str, str]:
+        layer = Overlay(Path(self.directory(source) / "plain" / part), Path(self.directory(destination) / part))
+        return {"type": "overlay", "device": "overlay", "o": ",".join((*layer.layers, *MOUNT_OPTIONS))}
+
+    def volume_options(
+        self, product: str, lane: str, data_set: str, part: str, *, fresh: bool, overlay_source: str | None = None
+    ) -> dict[str, str]:
+        if overlay_source is not None:
+            return self.overlay_options(overlay_source, data_set, part)
         if fresh:
-            inventory = self.inventory()
-            if name not in inventory:
-                self.run("zfs", "create", "-o", f"{OWNER}={product}/{lane}", "-o", f"mountpoint={path.parent}", name)
-                inventory = self.inventory()
-            if not self.mounted(inventory, f"{product}/{lane}", data_set) or inventory[name].birth != "-":
-                raise ContainerHostRefused(f"The existing storage for {data_set} cannot supply a fresh lane volume.")
-            self.run("mkdir", "-p", "--", str(path))
-        return {"type": "none", "o": "bind", "device": str(path)}
-
-    def stop_snapshot(self, client: docker.DockerClient, data_set: str) -> None:
-        source = self.name(data_set)
-        # A helper created by a dead worker can still receive a delayed start by container ID.
-        try:
-            filters: dict[str, str | list[str] | bool] = {"volume": str(DATA)}
-            for helper in client.containers.list(all=True, filters=filters, ignore_removed=True):
-                config = helper.attrs["Config"]
-                if config["Image"] != HELPER_IMAGE:
-                    continue
-                command: list[str] = config["Cmd"] or []
-                if (
-                    command[:2] == ["python3", "-c"]
-                    and len(command) > 5
-                    and command[3] in ("clone-data", "snapshot-data")
-                    and command[4:6] == [self.root, source]
-                ):
-                    with suppress(NotFound):
-                        helper.remove(force=True)
-        except DockerException as error:
-            raise ContainerHostError(f"Could not confirm the previous snapshot of {data_set} has stopped: {error}") from error
+            self.overlay("prepare", data_set, part, f"{product}/{lane}")
+        return {"type": "none", "o": "bind", "device": str(self.volume_directory(data_set, copied=not fresh) / part)}
 
     def clone(self, copy: CloneDataSet) -> None:
         if not is_generation(copy.generation):
             raise ContainerHostRefused(f"Invalid generation for the copy of {copy.source}.")
-        self.run(
-            "clone-data",
-            self.root,
-            self.name(copy.source),
-            self.name(copy.destination),
-            f"{copy.product}/{copy.lane}",
-            copy.generation,
-            str(self.directory(copy.source)),
-            str(self.directory(copy.destination)),
-            *([copy.backup.model_dump_json()] if copy.backup else []),
-        )
+        owner = f"{copy.product}/{copy.lane}"
+        if copy.release_copy:
+            parts = ("database", "files") if len(copy.volumes) == 2 else ("database",)
+            self.overlay("native", copy.source, copy.destination, owner, *parts)
+        else:
+            self.overlay("materialize", copy.source, copy.destination, owner)
 
-    def capture(self, facts: BackupFacts) -> Snapshot:
-        if not is_generation(facts.generation):
-            raise ContainerHostRefused("The backup request does not identify a valid snapshot.")
-        name = self.run(
-            "snapshot-data",
-            self.root,
-            self.name(facts.data_set),
-            f"{facts.product}/{facts.lane}",
-            facts.generation,
-            str(self.directory(facts.data_set)),
-            facts.model_dump_json(),
-        )
-        snapshot = self.read_backup(name)
-        if snapshot.facts != facts:
-            raise ContainerHostRefused("The captured snapshot has different backup metadata.")
-        return snapshot
-
-    def backup_generation(self, name: str) -> str:
-        dataset, delimiter, generation = name.partition("@")
-        if not delimiter or not is_generation(generation) or dataset != self.name(dataset.rsplit("/", 1)[-1]):
-            raise ContainerHostRefused("The backup snapshot is outside the delegated storage.")
-        return generation
-
-    def read_backup(self, name: str) -> Snapshot:
-        generation = self.backup_generation(name)
-        snapshots = self.read_backups(name)
-        if len(snapshots) != 1 or snapshots[0].facts.generation != generation:
-            raise ContainerHostRefused(f"Snapshot {name} has no matching backup metadata.")
-        return snapshots[0]
-
-    def read_backups(self, *args: str) -> list[Snapshot]:
-        output = self.run(
-            "zfs", "get", "-Hp", "-o", "name,property,value,source", f"guid,creation,{BACKUP},{RESUME_GUID},{COPY_OWNER}", *args
-        )
-        try:
-            return snapshots_from_zfs(output)
-        except (KeyError, ValueError, ValidationError) as error:
-            raise ContainerHostRefused("Storage returned incomplete or invalid backup metadata.") from error
-
-    def backups(self, product: str) -> list[Snapshot]:
-        return self.backups_in(product, self.inventory())
-
-    def testing_lineage(self, inventory: Inventory, product: str, data_set: str) -> list[Filesystem]:
-        owner = f"{product}/testing"
-        if not self.mounted(inventory, owner, data_set):
-            raise ContainerHostError(f"Storage could not verify the mounted testing data set {data_set}.")
-        lineage: list[Filesystem] = []
-        item = inventory[self.name(data_set)]
-        while item.owner == owner:
-            lineage.append(item)
-            if item.origin == "-":
-                break
-            origin = inventory.get(item.origin.partition("@")[0])
-            if origin is None or item.origin not in inventory:
-                raise ContainerHostError(f"Storage could not read the origin of the testing data set {data_set}.")
-            item = origin
-        return lineage
-
-    def testing_preview(self, product: str, registration: int, data_set: str) -> Snapshot | None:
-        inventory = self.inventory()
-        lineage = {item.name for item in self.testing_lineage(inventory, product, data_set)}
-        names = [name for name in inventory if "@" in name and name.partition("@")[0] in lineage]
-        copies = [
-            copy
-            for copy in (self.read_backups(*names) if names else [])
-            if copy.facts.product == product and copy.facts.lane == "testing" and not copy.received
-        ]
-        if not copies and self.is_testing_copy(inventory, data_set):
-            raise ContainerHostError(f"Storage could not read the checked snapshot of the refreshed testing data set {data_set}.")
-        return next((copy for copy in copies if copy.facts.registration == registration), None)
-
-    def testing_replica(self, inventory: Inventory, product: str, data_set: str) -> str | None:
-        origin = self.testing_lineage(inventory, product, data_set)[-1].origin
-        source = inventory.get(origin)
-        if source is not None and source.owner == f"{product}/production":
-            return origin
-        if self.is_testing_copy(inventory, data_set):
-            raise ContainerHostError(
-                f"Storage could not identify the replica that supplied the refreshed testing data set {data_set}."
-            )
-        return None
-
-    def backups_in(self, product: str, inventory: Inventory) -> list[Snapshot]:
-        names = [entry.name for entry in inventory.values() if "@" in entry.name and entry.owner.partition("/")[0] == product]
-        return [each for each in self.read_backups(*names) if each.facts.product == product] if names else []
-
-    def replicas(self, product: str, registration: int, *, inventory: Inventory | None = None) -> list[Snapshot]:
-        if inventory is None:
-            inventory = self.inventory()
-        candidates = [
-            each
-            for each in self.backups_in(product, inventory)
-            if each.received
-            and each.facts.lane == "production"
-            and each.facts.registration == registration
-            and self.is_private_replica(each, inventory)
-        ]
-        if not candidates:
-            return []
-        damage = self.reported_replica_damage()
-        return [] if damage is None else [each for each in candidates if each.name.partition("@")[0] not in damage]
-
-    @staticmethod
-    def is_private_replica(snapshot: Snapshot, inventory: Inventory) -> bool:
-        parent = inventory.get(snapshot.name.partition("@")[0])
-        return (
-            snapshot.received
-            and snapshot.facts.lane == "production"
-            and snapshot.copy_owner in (None, f"{snapshot.facts.product}/testing")
-            and parent is not None
-            and parent.is_private_staging(f"{snapshot.facts.product}/production")
-        )
-
-    def reported_replica_damage(self) -> frozenset[str] | None:
-        pool = self.root.partition("/")[0]
-        output = self.run("zpool", "status", "-j", "-v", "--json-int", pool)
-        try:
-            return PoolReport.model_validate_json(output).pools[pool].damaged_data_sets(pool)
-        except (KeyError, ValidationError) as error:
-            raise ContainerHostError("The replica pool did not report whether its data is readable.") from error
-
-    def require_readable_replica(self, snapshot: str) -> None:
-        damage = self.reported_replica_damage()
-        if damage is None or snapshot.partition("@")[0] in damage:
-            raise ReplicaDamaged("ZFS reports data errors affecting the replica.")
-
-    def prune_refresh_copies(
-        self, product: str, registration: int | None, now: datetime, restored: Set[str] = frozenset(), *, received: bool
-    ) -> None:
-        owned = [
-            each
-            for each in self.backups(product)
-            if each.facts.registration == registration
-            and each.facts.lane == "production"
-            and not each.facts.release_build
-            and each.received == received
-            and each.copy_owner in (None, f"{product}/testing")
-        ]
-        self.prune_snapshots(owned, now, restored)
-
-    def prune_snapshots(
-        self,
-        snapshots: list[Snapshot],
-        now: datetime,
-        restored: Set[str] = frozenset(),
-        *,
-        keep_generation: str | None = None,
-        eligible: Set[str] | None = None,
-    ) -> None:
-        for snapshot in expired(snapshots, now, restored):
-            generation = snapshot.facts.generation
-            if generation != keep_generation and (eligible is None or generation in eligible):
-                self.run("zfs", "destroy", "-d", snapshot.name)
-
-    def restore(self, snapshot: Snapshot, lane: str, data_set: str, generation: str) -> None:
+    def prepare_restore(self, snapshot: Snapshot, lane: str, name: str, generation: str) -> None:
         if not is_generation(generation):
-            raise ContainerHostRefused("The restore request does not identify a valid generation.")
-        actual = self.read_backup(snapshot.name)
-        if not snapshot.matches(actual):
-            raise ReplicaDamaged("The replica's snapshot metadata did not match the verified backup.")
-        inventory = self.inventory()
-        if actual.received or actual.facts.lane == "production":
-            if lane != "testing" or not self.is_private_replica(actual, inventory):
-                raise ContainerHostRefused("Production data can only be restored from private staging into testing.")
-            self.require_readable_replica(snapshot.name)
-        name, path = self.name(data_set), str(self.directory(data_set))
+            raise ContainerHostRefused("The restore does not identify its request.")
+        self.overlay("restore-prepare", name, "record", f"{snapshot.facts.product}/{lane}", generation)
+
+    def restore(self, snapshot: Snapshot, lane: str, name: str, stream: Iterable[bytes] | None) -> None:
         owner = f"{snapshot.facts.product}/{lane}"
-        existing = inventory.get(name)
-        if existing is None:
-            self.run(
-                "zfs",
-                "clone",
-                "-o",
-                f"{OWNER}={owner}",
-                "-o",
-                f"{BIRTH}={generation}",
-                "-o",
-                f"{RESTORED}={snapshot.guid}",
-                "-o",
-                f"{TESTING_DATA}={'no' if lane == 'production' else 'yes'}",
-                "-o",
-                "canmount=on",
-                "-o",
-                f"mountpoint={path}",
-                snapshot.name,
-                name,
-            )
-            existing = self.inventory().get(name)
-        if (
-            existing is None
-            or not existing.mounted_at(owner, path)
-            or existing.origin != snapshot.name
-            or existing.birth != generation
-            or existing.restored != snapshot.guid
-        ):
-            raise ContainerHostRefused(f"The existing storage for {data_set} belongs to a different restore.")
+        receipt = snapshot_record(snapshot)
+        if stream is None:
+            self.overlay("restore-preview", snapshot.facts.data_set, name, owner, receipt)
+        elif self.receive is None:
+            raise ContainerHostRefused("The executor does not have a connection that can restore storage.")
+        else:
+            self.receive(self.directory(name) / "incoming", stream)
+        self.overlay("restore-finish", name, "record", owner, receipt, "files" if snapshot.facts.files else "database")
+
+    def restored_snapshot(self, data_set: str) -> Snapshot | None:
+        return read_snapshot(self.overlay("restored", data_set, "record"))
 
     def restore_attempts(self, product: str, lane: str, generation: str) -> list[str]:
-        return [
-            item.name.rsplit("/", 1)[-1]
-            for item in self.inventory().values()
-            if "@" not in item.name and item.owner == f"{product}/{lane}" and item.birth == generation and item.restored != "-"
-        ]
+        return self.overlay("restore-attempts", "source", "record", f"{product}/{lane}", generation).splitlines()
+
+    def save_preview(self, facts: BackupFacts) -> None:
+        snapshot = Snapshot(facts.data_set, facts.generation, datetime.now().astimezone(), facts)
+        self.overlay("save-preview", facts.data_set, "record", f"{facts.product}/testing", snapshot_record(snapshot))
+
+    def testing_preview(self, product: str, registration: int, data_set: str) -> Snapshot | None:
+        entry = read_snapshot(self.overlay("preview-source", data_set, "record"))
+        return (
+            entry
+            if entry and (entry.facts.product, entry.facts.registration, entry.facts.data_set) == (product, registration, data_set)
+            else None
+        )
 
     def keep(self, found: DataSet) -> None:
-        inventory = self.inventory()
-        if not self.mounted(inventory, f"{found.product}/{found.lane}", found.data_set):
-            raise ContainerHostRefused(f"The storage for {found.data_set} could not be verified before keeping it.")
-        self.run("zfs", "set", f"{KEPT}=yes", self.name(found.data_set))
+        self.overlay("keep", found.data_set, "record", f"{found.product}/{found.lane}")
+
+    def is_kept(self, found: DataSet) -> bool:
+        return self.overlay("kept", found.data_set, "record").strip() == "yes"
 
     def require_not_kept(self, found: DataSet) -> None:
         if self.is_kept(found):
-            raise ContainerHostRefused(f"The displaced data set {found.data_set} was marked to keep.")
+            raise ContainerHostRefused(f"Data set {found.data_set} is marked to keep.")
 
-    def is_kept(self, found: DataSet) -> bool:
-        item = self.inventory().get(self.name(found.data_set))
-        return item is not None and item.kept == "yes"
-
-    def remove(self, found: DataSet, *, displaced: bool = False) -> None:
-        inventory = self.inventory()
-        name = self.name(found.data_set)
-        if name not in inventory:
-            self.reap_displaced(found.product)
-            return
-        owner = f"{found.product}/{found.lane}"
-        if found.copy_of is not None and inventory[name].birth != found.generation:
-            raise ContainerHostRefused(f"The existing storage for copy {found.data_set} belongs to another operation.")
-        if inventory[name].owner != owner:
-            raise ContainerHostRefused(f"The storage named {found.data_set} belongs to another lane.")
-        if displaced and found.lane == "testing":
-            self.detach_displaced(name, inventory)
-        else:
-            self.remove_owned(name, owner, inventory)
-        self.reap_displaced(found.product)
-
-    def remove_owned(self, name: str, owner: str, inventory: Inventory) -> None:
-        for child in inventory.values():
-            if child.origin.startswith(name + "@"):
-                if child.owner != owner:
-                    raise ContainerHostRefused(f"Another lane depends on {name.rsplit('/', 1)[-1]}.")
-                self.run("zfs", "promote", child.name)
-                inventory = self.inventory()
-                break
-        for item in inventory.values():
-            if item.name.startswith(name + "@") and is_generation(item.birth) and item.name.endswith(f"@{item.birth}"):
-                saved = self.read_backups(item.name)
-                if any(entry.facts.lane == "production" for entry in saved):
-                    raise ContainerHostRefused(f"{name.rsplit('/', 1)[-1]} still holds a release backup.")
-                self.run("zfs", "destroy", item.name)
-        self.destroy_filesystem(name)
-
-    def destroy_filesystem(self, name: str) -> None:
-        busy = f"Storage could not complete zfs: cannot destroy '{name}': dataset is busy"
-        for seconds in BUSY_DESTROY_BACKOFF:
-            try:
-                self.run("zfs", "destroy", name)
-            except ContainerHostRefused as error:
-                if str(error) != busy:
-                    raise
-            else:
-                return
-            sleep(seconds)
-        self.run("zfs", "destroy", name)
-
-    def detach_displaced(self, name: str, inventory: Inventory) -> None:
-        snapshots = [item.name for item in inventory.values() if item.name.startswith(name + "@")]
-        if snapshots and any(entry.facts.lane == "production" for entry in self.read_backups(*snapshots)):
-            raise ContainerHostRefused(f"{name} still holds a release backup.")
-        self.run("zfs", "set", "mountpoint=none", f"{RETIRED}=yes", name)
-        for snapshot in snapshots:
-            try:
-                self.run("zfs", "destroy", "-d", snapshot)
-            except ContainerHostRefused:
-                if snapshot in self.inventory():
-                    raise
-        self.trim_displaced_head(name)
-
-    def trim_displaced_head(self, name: str) -> None:
-        while snapshots := self.run("zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-s", "createtxg", "-o", "name", name):
-            newest = snapshots.splitlines()[-1]
-            try:
-                self.run("zfs", "rollback", newest)
-            except ContainerHostRefused:
-                if newest in self.inventory():
-                    raise
-            else:
-                return
-
-    def reap_displaced(self, product: str) -> None:
-        while True:
-            inventory = self.inventory()
-            pinned = {name.partition("@")[0] for name in inventory if "@" in name}
-            unused = [
-                item.name
-                for item in inventory.values()
-                if item.owner == f"{product}/testing"
-                and item.retired == "yes"
-                and item.mounted == "no"
-                and "@" not in item.name
-                and item.name not in pinned
-            ]
-            if not unused:
-                return
-            for name in unused:
-                try:
-                    self.destroy_filesystem(name)
-                except ContainerHostRefused:
-                    if name in self.inventory():
-                        raise
+    def remove(self, found: DataSet) -> None:
+        self.overlay("remove", found.data_set, "record", f"{found.product}/{found.lane}")

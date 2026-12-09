@@ -158,7 +158,6 @@ def backup_health_for_actor(env: api.Environment, host_id: JsonValue, requested:
     receipts = records(env, Backup).search([("product_id", "in", list(by_product))])
     result: dict[str, JsonValue] = {}
     storage = None
-    filesystems = {}
     with ExitStack() as connections:
         for product, rows in receipts.grouped("product_id").items():
             target = lane_host(env, product.name, "testing")
@@ -168,12 +167,10 @@ def backup_health_for_actor(env: api.Environment, host_id: JsonValue, requested:
                 host = target.connect(process_secrets, reading=True)
                 connections.callback(host.client.close)
                 storage = host.lane_storage()
-                filesystems = storage.inventory()
             data_set = by_product[product.id]
             try:
-                replicas = storage.replicas(product.name, product.id, inventory=filesystems)
-                verified = verified_backups(rows, replicas)
-                origin = storage.testing_replica(filesystems, product.name, data_set) if data_set is not None else None
+                origin = storage.restored_snapshot(data_set) if data_set is not None else None
+                verified = verified_backups(rows, [origin] if origin is not None else [])
                 result[str(product.id)] = BackupHealth(
                     verified=[
                         BackupReading(
@@ -181,7 +178,7 @@ def backup_health_for_actor(env: api.Environment, host_id: JsonValue, requested:
                         )
                         for backup in verified
                     ],
-                    testing_replica_missing=origin is not None and all(backup.snapshot.name != origin for backup in verified),
+                    testing_replica_missing=data_set is not None and not verified,
                 ).model_dump(mode="json")
             except ContainerHostError, KeyError, OSError, ValidationError:
                 result[str(product.id)] = None

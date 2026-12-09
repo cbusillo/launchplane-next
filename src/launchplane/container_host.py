@@ -81,6 +81,7 @@ from launchplane.docker_answers import (
     tar_of,
 )
 from launchplane.docker_sizing import HostCapacity, charged_for, configured_limit, observed_limit
+from launchplane.guest_backup import GuestBackup, GuestBackupError
 from launchplane.host_images import HostImages
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
@@ -102,8 +103,8 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import EGRESS_OUTSIDE, EGRESS_RULES, EGRESS_STAMP, TRAEFIK_IMAGE, command_for, egress_name, routes_for
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
-from launchplane.steps import CloneDataSet, Initialize, RestoreDataSet, Update
-from launchplane.storage import DATA, HELPER_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_storage_on
+from launchplane.steps import CloneDataSet, Initialize, OverlayStep, RestoreDataSet, Update
+from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_storage_on
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -300,6 +301,8 @@ class ContainerHost:
         self.sleep = sleep
         self.clock = clock
         self.restricted = restricted
+        self.guest_backup: GuestBackup | None = None
+        self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
         self.secrets = secrets if secrets is not None else HostSecrets()
         self.inventory_deadline: float | None = None
         self.inventory_generations: Callable[[OnHost], set[str]] | None = None
@@ -307,7 +310,9 @@ class ContainerHost:
         self.storage: Storage | None = None
         if root:
             self.storage = (
-                Storage(root, partial(read_storage_on, client, address)) if restricted else Storage.on(client, address, root)
+                Storage.for_location(root, partial(read_storage_on, client, address))
+                if restricted
+                else Storage.on(client, address, root)
             )
         self.images = HostImages(client, address, self.secrets)
         self.logins = HostLogins(client, address, self.secrets, restricted=restricted)
@@ -409,7 +414,8 @@ class ContainerHost:
         return read_whole(lambda: self.read_once(lane), self.address)
 
     def read_for_move(self, lane: Lane) -> OnHost:
-        return read_whole(lambda: self.read_once(lane, storage=False), self.address)
+        folders = self.storage is not None
+        return read_whole(lambda: self.read_once(lane, storage=folders), self.address)
 
     def require_inventory_time(self) -> None:
         if self.inventory_deadline is not None:
@@ -483,22 +489,28 @@ class ContainerHost:
             return self.read_storage([found], self.list_marked("volumes", lane))[0]
 
     def read_storage(self, found: list[DataSet], volumes: object) -> list[DataSet]:
-        try:
-            storage = self.lane_storage()
-            inventory = storage.inventory()
-        except ContainerHostError as error:
-            return [item.model_copy(update={"storage_error": str(error)}) for item in found]
         listed = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
         options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
-        return [
-            item.model_copy(
+        try:
+            return [self.read_folder_data(item, options) for item in found]
+        except ContainerHostError as error:
+            return [item.model_copy(update={"storage_error": str(error)}) for item in found]
+
+    def read_folder_data(self, data: DataSet, options: dict[str, dict[str, str] | None]) -> DataSet:
+        storage = self.lane_storage()
+        if data.copy_of is None:
+            owner = storage.owner(data.data_set)
+            restored = storage.restored_snapshot(data.data_set) if data.data_set.startswith(("refresh-", "preview-")) else None
+            return data.model_copy(
                 update={
-                    "storage_ready": storage.ready(inventory, item) and self.volumes_match(item, options),
-                    "testing_copy": storage.is_testing_copy(inventory, item.data_set),
+                    "storage_ready": owner == f"{data.product}/{data.lane}" and self.volumes_match(data, options),
+                    "testing_copy": restored is not None,
                 }
             )
-            for item in found
-        ]
+        state = storage.overlay("state", data.copy_of, data.data_set).strip()
+        return data.model_copy(
+            update={"storage_ready": state in ("mounted", "plain") and self.volumes_match(data, options), "overlay_state": state}
+        )
 
     # A build that names a digest is the image the host has for that digest, whatever the instance's label says.
     def held_to_its_build(self, instance: RunningInstance, image: str) -> RunningInstance:
@@ -874,15 +886,27 @@ class ContainerHost:
             labels = data_set_labels(product, lane, data_set) | stamp_of(generation)
             self.create_network(data_network_name(data_set), labels, quiet=True)
 
+    def open_guest_backup(self) -> GuestBackup | None:
+        if self.guest_backup is None and self.connect_guest_backup is not None:
+            self.guest_backup = self.connect_guest_backup()
+        return self.guest_backup
+
     def lane_storage(self) -> Storage:
         if self.storage is None:
             raise ContainerHostRefused("Set LAUNCHPLANE_STORAGE_DATASET to the product-data filesystem delegated to this host.")
         return self.storage
 
     def volumes_match(self, found: DataSet, options: dict[str, dict[str, str] | None]) -> bool:
-        path = self.lane_storage().directory(found.data_set)
+        storage = self.lane_storage()
+        path = storage.volume_directory(found.data_set, copied=found.copy_of is not None)
+
+        def expected(part: str) -> dict[str, str]:
+            if found.release_copy and found.copy_of is not None:
+                return storage.overlay_options(found.copy_of, found.data_set, part)
+            return {"type": "none", "o": "bind", "device": str(path / part)}
+
         return bool(found.volumes) and all(
-            options.get(volume) == {"type": "none", "o": "bind", "device": str(path / part)}
+            options.get(volume) == expected(part)
             for part, volumes in (("database", found.volumes), ("files", found.files))
             for volume in volumes
         )
@@ -904,7 +928,9 @@ class ContainerHost:
             labels = data_set_labels(product, lane, data_set) | marks | copy | stamp_of(generation)
             if release_copy and generation:
                 labels[RELEASE_COPY_LABEL] = generation
-            options = self.lane_storage().volume_options(product, lane, data_set, part, fresh=copy_of is None)
+            options = self.lane_storage().volume_options(
+                product, lane, data_set, part, fresh=copy_of is None, overlay_source=copy_of if release_copy else None
+            )
             name = data_volume_name(data_set, files)
             volume = self.client.volumes.create(name, driver="local", driver_opts=options, labels=labels)
             if volume.attrs.get("Options") != options or volume.attrs.get("Labels") != labels:
@@ -915,7 +941,7 @@ class ContainerHost:
     ) -> None:
         directory = self.lane_storage().directory(data_set)
         if files_only:
-            directory /= "files"
+            directory /= "plain/files"
         containers = container_summaries(self.client.api.containers(all=stopped_too))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
         listed = checked(DOCKER_VOLUME_LIST, self.client.api.volumes(), "volume list").volumes or []  # pyright: ignore[reportUnknownMemberType]
         devices = {item.name: (item.options or {}).get("device") for item in listed if item.driver == "local"}
@@ -924,7 +950,7 @@ class ContainerHost:
                 backing = devices.get(mount.name or "") or mount.source
                 path = PurePosixPath(backing)
                 holds_parent = mount.writable and container.state != "exited" and directory.is_relative_to(path)
-                if holds_parent and path == DATA and container.image == HELPER_IMAGE:
+                if holds_parent and path == DATA and container.image == OVERLAY_IMAGE:
                     scopes = container.labels.get(STORAGE_PATHS)
                     if scopes:
                         holds_parent = any(
@@ -938,25 +964,65 @@ class ContainerHost:
 
     def clone_data_set(self, copy: CloneDataSet) -> None:
         with attempting(f"Cloning the data set {copy.source} to {copy.destination}", self.address):
-            self.lane_storage().stop_snapshot(self.client, copy.source)
             self.require_idle_storage(copy.source, copy.volumes)
             self.lane_storage().clone(copy)
 
-    def restore_data_set(self, restore: RestoreDataSet) -> None:
+    def overlay_step(self, step: OverlayStep) -> None:
+        storage = self.lane_storage()
+        for data_set in (step.destination, step.source):
+            volumes = tuple(data_volume_name(data_set, files) for files in (False, True))
+            self.require_idle_storage(data_set, volumes)
+        if step.operation != "seal":
+            storage.overlay(step.operation, step.source, step.destination)
+            return
+        facts = step.facts
+        if facts is None or facts.data_set != step.source:
+            raise ContainerHostRefused("Could not identify the data to snapshot before the merge.")
+        snapshot = f"lp-{facts.generation}"
+        try:
+            guest = self.open_guest_backup()
+            if guest is None:
+                raise ContainerHostRefused("Could not identify the LXC to snapshot before the merge.")
+            guest.bind_data_volume(storage.filesystem())
+            if guest.heavy_tasks():
+                raise ContainerHostRefused("The overlay is waiting for the host's storage jobs to finish.")
+            if facts.lane == "production" and guest.release_archive(facts) is None:
+                raise ContainerHostRefused("Could not confirm the release's PBS backup before the merge.")
+            job = guest.snapshot(snapshot, facts)
+            until = self.clock() + 10
+            while job is not None and self.clock() < until and guest.task(job).status != "stopped":
+                self.sleep(0.1)
+            guest.check_snapshot(snapshot, facts, job)
+        except (GuestBackupError, OSError) as error:
+            raise ContainerHostRefused(str(error)) from error
+        for part in ("database", "files") if facts.files else ("database",):
+            storage.overlay("seal", step.source, step.destination, part, snapshot)
+        storage.overlay("seal-all", step.source, step.destination, snapshot)
+
+    def restore_data_set(self, restore: RestoreDataSet, guest: GuestBackup | None = None) -> None:
         if restore.snapshot.facts.product != restore.product:
             raise ContainerHostRefused("The backup belongs to a different product.")
         if restore.snapshot.facts.lane == "production" and (restore.lane != "testing" or not restore.scrub_odoo_files):
             raise ContainerHostRefused("Production data must enter testing through the private scrub path.")
-        self.discard_restores(restore.product, restore.lane, restore.generation, other_than=restore.data_set)
+        if restore.snapshot.facts.lane not in ("production", "testing"):
+            raise ContainerHostRefused("The restore needs a checked production archive or testing preview source.")
+        self.discard_restores(restore.product, restore.lane, restore.generation)
         self.require_idle_storage(restore.data_set, (), stopped_too=True)
-        self.prepare_restore_network(restore)
+        storage = self.lane_storage()
+        storage.prepare_restore(restore.snapshot, restore.lane, restore.data_set, restore.generation)
         try:
-            self.lane_storage().restore(restore.snapshot, restore.lane, restore.data_set, restore.generation)
+            self.prepare_restore_network(restore)
+            if restore.snapshot.facts.lane == "production":
+                if guest is None:
+                    raise ContainerHostRefused("The restore needs the production LXC's existing PBS connection.")
+                with guest.restore_data(restore.snapshot) as archive:
+                    storage.restore(restore.snapshot, restore.lane, restore.data_set, archive)
+            else:
+                storage.restore(restore.snapshot, restore.lane, restore.data_set, None)
             if restore.scrub_odoo_files and restore.snapshot.facts.files:
                 self.scrub_odoo_files(restore.product, restore.lane, restore.data_set)
-            source = restore.snapshot.name.partition("@")[0].rsplit("/", 1)[-1]
             for files in (False, True) if restore.snapshot.facts.files else (False,):
-                self.create_data_set_volume(restore.product, restore.lane, restore.data_set, files, source, restore.generation)
+                self.create_data_set_volume(restore.product, restore.lane, restore.data_set, files, generation=restore.generation)
         except Exception:
             self.discard_restores(restore.product, restore.lane, restore.generation, only=restore.data_set)
             raise
@@ -1007,7 +1073,7 @@ class ContainerHost:
         filters: dict[str, str | list[str] | bool] = {"label": f"{SCRUB_PATH}={directory}"}
         with attempting(f"Stopping the earlier file scrub of {directory}", self.address):
             for helper in self.client.containers.list(all=True, filters=filters):
-                if helper.attrs.get("Config", {}).get("Image") == HELPER_IMAGE:
+                if helper.attrs.get("Config", {}).get("Image") == OVERLAY_IMAGE:
                     with suppress(NotFound):
                         helper.remove(force=True)
 
@@ -1016,7 +1082,7 @@ class ContainerHost:
 
         self.require_idle_storage(data_set, (), stopped_too=True, files_only=True)
         storage = self.lane_storage()
-        if not storage.mounted(storage.inventory(), f"{product}/{lane}", data_set):
+        if storage.owner(data_set) != f"{product}/{lane}":
             raise ContainerHostRefused(f"The files mount of {data_set} could not be verified before scrubbing it.")
         storage.run("scrub-files", SCRUB_FILES, str(storage.directory(data_set)))
 
@@ -1067,9 +1133,8 @@ class ContainerHost:
             self.start_set_up(self.client.containers.get(container))
 
     # A server made and never started has no set-up yet, and one with data does not run it again.
-    def start_set_up(self, database: Container) -> None:
-        if self.storage is not None:
-            self.storage.stop_snapshot(self.client, database.labels[DATA_SET_LABEL])
+    @staticmethod
+    def start_set_up(database: Container) -> None:
         script = FIRST_SET_UP_SCRIPT if database.labels[DATA_SET_LABEL].startswith("first-") else SET_UP_SCRIPT
         database.put_archive(str(SET_UP_PATH.parent), tar_of(SET_UP_PATH.name, script.encode()))  # pyright: ignore[reportUnknownMemberType]
         database.start()
@@ -1132,7 +1197,7 @@ class ContainerHost:
                 )
             self.sleep(POLL_SECONDS)
 
-    def delete_data_set(self, found: DataSet, *, displaced: bool = False, automatic: bool = False) -> None:
+    def delete_data_set(self, found: DataSet, *, automatic: bool = False) -> None:
         with attempting(f"Deleting the data set {found.data_set}", self.address):
             if automatic and self.storage is not None:
                 self.storage.require_not_kept(found)
@@ -1145,7 +1210,7 @@ class ContainerHost:
                     self.client.networks.get(network.name).remove()
             if self.storage is not None:
                 self.require_idle_storage(found.data_set, (*found.volumes, *found.files), stopped_too=True)
-                self.storage.remove(found, displaced=displaced)
+                self.storage.remove(found)
             # Last, since a copy is known as one by its volumes: one Docker refuses to delete whole is still read as a copy.
             for volume in (*found.volumes, *found.files):
                 with suppress(NotFound):

@@ -70,6 +70,7 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
     endpoints: tuple[TestEndpoint, ...] = ()
     anonymize: dict[ModelName, dict[FieldName, str]] = {}
     safe_fields: dict[ModelName, tuple[FieldName, ...]] = {}
+    retired_columns: dict[FieldName, tuple[FieldName, ...]] = {}
 
     @model_validator(mode="after")
     def parameters_use_references(self) -> TestingPolicy:

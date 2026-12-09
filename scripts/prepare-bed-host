@@ -33,7 +33,6 @@ install_file() {
     fi
     install -d -m 0700 /etc/launchplane-docker-tls /var/lib/launchplane-docker-tls
 '
-install_file "$scratch" /etc/launchplane-docker-tls/zfs.py src/launchplane/zfs_clone.py
 install_file "$scratch" /opt/launchplane-host-access.py deploy/odoo/host_access.py
 install_file "$scratch" /etc/systemd/system/launchplane-docker-tls.service deploy/odoo/launchplane-docker-tls.service
 for unit in launchplane-host-trust.service launchplane-host-trust.timer; do
@@ -43,17 +42,19 @@ for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
     install_file "$control" "/etc/systemd/system/$unit" "deploy/odoo/$unit"
 done
 
-storage=$("$scratch" 'zfs list -H -t filesystem -o name | awk "/\/lp-beds\/[^\/]+$/ { print }"')
+storage=/srv/launchplane/data
+overlay_image=$(uv run python -c 'from launchplane.storage import OVERLAY_IMAGE; print(OVERLAY_IMAGE)')
 printf -v prepare 'cd /opt/launchplane-odoo/deploy/odoo && umask 077 && python3 host_access.py prepare %q %q %q %q' \
     "$name" "$scratch_port" "$storage" "$days"
 scratch_ip=$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$address")
 printf -v setup_server 'umask 077 && python3 /opt/launchplane-host-access.py prepare-server %q %q %q %q' \
     "$address" "$server_days" "$scratch_ip" "$control_identity"
 server_ca=$("$scratch" "$setup_server")
-"$scratch" 'docker image inspect launchplane-storage:2 >/dev/null 2>&1 || sh -s' < deploy/build-storage-helper
+printf -v prepare_image 'docker image inspect %q >/dev/null 2>&1 || docker pull %q' "$overlay_image" "$overlay_image"
+"$scratch" "$prepare_image"
 issuer=$(printf '%s\n' "$server_ca" | "$control" "$prepare")
 issuer_digest=$(printf '%s\n' "$issuer" | shasum -a 256 | cut -d ' ' -f 1)
-printf -v digest_assignment 'expected_digest=%q\nstorage=%q\n' "$issuer_digest" "$storage"
+printf -v digest_assignment 'expected_digest=%q\nstorage=%q\noverlay_image=%q\n' "$issuer_digest" "$storage" "$overlay_image"
 read -r -d '' scratch_stage <<'SH' || true
 set -eu
 cd /var/lib/launchplane-docker-tls
@@ -66,12 +67,12 @@ cat > "$candidate"
 printf '%s  %s\n' "$expected_digest" "$candidate" | sha256sum -c - >/dev/null
 openssl crl2pkcs7 -nocrl -certfile "$candidate" -out /dev/null
 mv "$candidate" ca.pem
-if [ -n "$storage" ] && ! docker container inspect launchplane-storage-reader >/dev/null 2>&1; then
-    docker run --pull never --detach --name launchplane-storage-reader --network none --read-only --restart always \
-        --cap-drop ALL --device /dev/zfs:/dev/zfs:rw \
-        --mount type=bind,src=/etc/launchplane-docker-tls/zfs.py,dst=/launchplane-zfs.py,readonly \
-        --mount type=bind,src=/srv/launchplane/data,dst=/srv/launchplane/data,readonly,bind-propagation=rslave \
-        launchplane-storage:2 sleep infinity >/dev/null
+install -d -m 0700 "$storage"
+if ! docker container inspect launchplane-folder-reader >/dev/null 2>&1; then
+    docker run --pull never --detach --name launchplane-folder-reader --network none --read-only --restart always \
+        --cap-drop ALL --cap-add DAC_OVERRIDE \
+        --mount "type=bind,src=$storage,dst=$storage,readonly" \
+        "$overlay_image" sleep infinity >/dev/null
 fi
 systemctl daemon-reload
 SH

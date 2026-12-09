@@ -168,6 +168,7 @@ class MoveRequest(models.Model):
     release_original = fields.Char(readonly=True)
     release_write_position = fields.Char(readonly=True)
     release_backup_refusal = fields.Char(readonly=True, copy=False)
+    release_backup_task = fields.Char(readonly=True, copy=False, groups="base.group_system")
     release_backup_reopened = fields.Boolean(readonly=True, copy=False)
     release_switch_sent = fields.Boolean(readonly=True, copy=False)
     release_rollback_verified = fields.Boolean(readonly=True)

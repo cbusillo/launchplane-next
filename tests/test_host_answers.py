@@ -121,6 +121,7 @@ CHANGING = (
         GENERATION,
     ),
     steps.GiveUp("The database did not stop cleanly."),
+    steps.OverlayStep("merge", "d1", "d2"),
     steps.Initialize(BUILD_A, D1, ()),
     steps.Update(BUILD_A, "a", DataSetUse("d1", "network", "database"), ("update",)),
     steps.StartDatabase("database"),

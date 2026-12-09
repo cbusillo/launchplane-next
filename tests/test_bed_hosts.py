@@ -298,7 +298,7 @@ def test_the_web_key_cannot_drive_the_renewal_inbox() -> None:
     client = web_tls_request(path) + " -o /dev/null -w '%{http_code}'"
     assert on_control(credential(path)).strip() == "OK"
     assert on_control(f"""{client} --json '{{"Image":"busybox:1.37"}}' {web_tls_url("/containers/create")}""").strip() == "403"
-    for container in ("launchplane-proxy", "launchplane-storage-reader"):
+    for container in ("launchplane-proxy", "launchplane-folder-reader"):
         source = f"/containers/{container}"
         assert on_control(f"{client} {web_tls_url(source + '/json')}").strip() == "403"
         command = """--json '{"Cmd":["true"]}'"""

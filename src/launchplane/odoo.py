@@ -55,6 +55,13 @@ if read != [want["sha256"]]:
                      f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
 """
 
+CHECK_REGISTRY: Final = """\
+loaded_modules = env.registry._init_modules
+installed_modules = set(env["ir.module.module"].search([("state", "in", ("installed", "to upgrade", "to remove"))]).mapped("name"))
+if missing := sorted(installed_modules - loaded_modules):
+    raise SystemExit(f"The installed modules could not be loaded: {', '.join(missing)}.")
+"""
+
 TESTING_FILES_CHECK: Final = """\
 from pathlib import Path
 
@@ -142,6 +149,8 @@ for records, name, pattern in anonymization(settings["anonymize"]):
 MODEL_CREDENTIALS: Final = """\
 from odoo.tools import SQL
 
+text_kinds = ("character varying", "character", "text", "json", "jsonb")
+scannable_kinds = (*text_kinds, "bytea")
 url_credential = (
     r"[A-Za-z][A-Za-z0-9+.-]*://[^/@\\s<>'\\u0022\\\\]+:[^/@\\s<>'\\u0022\\\\]+@|"
     r"https?://[^/\\s<>'\\u0022\\\\]+/[^\\s<>'\\u0022\\\\]*webhooks?/[^\\s<>'\\u0022\\\\]+|"
@@ -159,6 +168,7 @@ nonsecret_parameters = {
     "auth_signup.template_user_id", "auth_totp.policy",
 }
 nonsecret_columns = {
+    ("ir_attachment", "key", "character varying"),
     ("res_groups", "api_key_duration", "double precision"),
     ("ir_ui_view", "key", "character varying"),
     ("ir_asset", "key", "character varying"),
@@ -177,6 +187,24 @@ def stored_columns():
          WHERE info.table_schema = current_schema() AND relation.table_type = 'BASE TABLE'
     ''')
     return env.cr.fetchall()
+
+def stored_model_columns():
+    return {
+        (model._table, name): field.type
+        for model in (env[name] for name in sorted(env))
+        if not model._abstract
+        for name, field in model._fields.items()
+        if field.store and not field.inherited
+    }
+
+def remove_retired_columns(declared, stored):
+    live = stored_model_columns()
+    for table, column, kind in stored:
+        if column not in declared.get(table, ()):
+            continue
+        if (table, column) in live or kind not in scannable_kinds:
+            raise SystemExit(f"The retired column declaration names active or unsupported storage: {table}.{column}.")
+        env.cr.execute(SQL("ALTER TABLE %s DROP COLUMN %s", SQL.identifier(table), SQL.identifier(column)))
 
 def approved_fields(declarations):
     approved = set()
@@ -197,7 +225,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
     approved = approved_fields(declarations or {})
     if env["res.users.apikeys"].sudo().search_count([], limit=1):
         blocked.add("res.users.apikeys")
-    mapped = {}
+    mapped = stored_model_columns()
     model_names = {}
     for model_name in sorted(env):
         model = env[model_name]
@@ -208,7 +236,6 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
             if not field.store or field.inherited:
                 continue
             pair = (model._table, name)
-            mapped[pair] = field.type
             if field.type == "binary" and field.attachment and credential.search(name) and pair not in approved:
                 if env["ir.attachment"].sudo().search_count([("res_model", "=", model_name), ("res_field", "=", name)], limit=1):
                     blocked.add(model_name)
@@ -218,7 +245,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
             continue
         column = SQL.identifier(name)
         pair = (table, name)
-        text = kind in ("character varying", "character", "text", "json", "jsonb", "bytea")
+        text = kind in scannable_kinds
         named = credential.search(name) and mapped.get(pair) not in ("boolean", "selection")
         unclassified = text and pair not in mapped
         visitor = not restored and pair == ("website_visitor", "access_token")
@@ -230,7 +257,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
             pattern = "^(" + "|".join(patterns) + ")$"
             check = SQL("(%s ~ %s) IS NOT TRUE", column, pattern) if patterns else SQL("TRUE")
             tests.setdefault(table, []).append(check)
-        elif (table, name, kind) not in nonsecret_columns and pair not in approved and not visitor and (named or unclassified):
+        elif pair not in approved and not visitor and (unclassified or (named and (table, name, kind) not in nonsecret_columns)):
             nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
             check = SQL(nonempty, column)
             if table == env["ir.actions.server"]._table and name == "webhook_url":
@@ -288,6 +315,9 @@ parameters.search([]).filtered(
     and secret_parameter(row.key, row.value or "", credential)
 ).unlink()
 stored = stored_columns()
+if retired_columns:
+    remove_retired_columns(retired_columns, stored)
+    stored = stored_columns()
 columns = {(table, name) for table, name, _kind in stored}
 env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
 for name in ("totp_secret", "oauth_access_token"):
@@ -298,6 +328,12 @@ if ("auth_totp_device", "key") in columns:
     env.cr.execute("DELETE FROM auth_totp_device")
 if "iap.account" in env:
     env["iap.account"].sudo().search([]).unlink()
+if ("ir_attachment", "access_token") in columns:
+    env.cr.execute("UPDATE ir_attachment SET access_token = NULL WHERE access_token IS NOT NULL")
+if ("website", "website_slide_google_app_key") in columns:
+    env.cr.execute("UPDATE website SET website_slide_google_app_key = NULL WHERE website_slide_google_app_key IS NOT NULL")
+if ("payment_provider", "is_published") in columns:
+    env.cr.execute("UPDATE payment_provider SET is_published = FALSE WHERE is_published")
 if "auth.oauth.provider" in env:
     env["auth.oauth.provider"].sudo().search([]).enabled = False
 portal = {env[name]._table for name in env if {"access_url", "access_token"} <= env[name]._fields.keys()}
@@ -308,7 +344,7 @@ if ("mail_guest", "access_token") in columns:
     env.cr.execute("UPDATE mail_guest SET access_token = %s || ':' || replace(gen_random_uuid()::text, '-', '')", (database_uuid,))
 redactions = {}
 for table, column, kind in stored:
-    if kind in ("character varying", "character", "text", "json", "jsonb"):
+    if kind in text_kinds:
         redactions.setdefault(table, []).append((SQL.identifier(column), SQL(kind if kind in ("json", "jsonb") else "text")))
 for table, fields_to_redact in redactions.items():
     assignments = SQL(", ").join(
@@ -374,7 +410,7 @@ set -eu
 entry=$(find {FILES_PATH} -mindepth 1 -printf x -quit)
 if [ -n "$entry" ]; then echo 'The files volume contains an entry. First start left it alone.'; exit 1; fi
 {install}
-exec {SERVER} shell --no-http --log-level=error <<'ODOO'
+exec {self.shell} <<'ODOO'
 import secrets
 env["ir.attachment"].create({{"name": {self.attachment!r}, "raw": {self.first_start.attachment!r}}})
 env.ref("base.user_admin").password = secrets.token_urlsafe(48)
@@ -386,7 +422,15 @@ ODOO
 
     @property
     def run(self) -> Run:
-        return Run((SERVER,), SETTINGS | {"ODOO_ADDONS_PATH": ",".join(self.addons_path)}, USER, FILES_PATH)
+        return Run((SERVER,), SETTINGS | {"ODOO_ADDONS_PATH": self.addon_paths}, USER, FILES_PATH)
+
+    @property
+    def addon_paths(self) -> str:
+        return ",".join(self.addons_path)
+
+    @property
+    def shell(self) -> str:
+        return shlex.join((SERVER, "shell", f"--addons-path={self.addon_paths}", "--no-http", "--log-level=error"))
 
     # Run by the build before its server is started: with a login, the files and no way out, and no scheduled job is run.
     @property
@@ -401,16 +445,18 @@ ODOO
     def check_data(self, modules: list[str]) -> tuple[str, ...]:
         expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
         script = CHECK.format(want=json.dumps(expected))
-        return "sh", "-c", f"exec {SERVER} shell --no-http --log-level=error <<'CHECK'\n{script}CHECK\n"
+        return "sh", "-c", f"exec {self.shell} <<'CHECK'\n{script}CHECK\n"
 
     @property
     def scrub(self) -> tuple[str, ...]:
+        neutralize = shlex.join((SERVER, "neutralize", f"--addons-path={self.addon_paths}", "-d", DATABASE_NAME))
         return (
             "sh",
             "-ec",
-            f"{shlex.join(('python3', '-c', SCRUB_FILES, FILES_PATH))}\n{SERVER} neutralize -d {DATABASE_NAME}\n"
-            f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\npattern = {CREDENTIAL!r}\n"
-            f"rules = {self.testing.anonymize!r}\n{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
+            f"{shlex.join(('python3', '-c', SCRUB_FILES, FILES_PATH))}\n{neutralize}\n"
+            f"exec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
+            f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
+            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
         )
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
@@ -425,7 +471,7 @@ ODOO
         return (
             "sh",
             "-c",
-            f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\nimport json, os\n{rules}\n"
+            f"exec {self.shell} <<'ODOO'\nimport json, os\n{CHECK_REGISTRY}{rules}\n"
             'values = settings["parameters"] | {key: os.environ[var] for key, var in settings["credentials"].items()}\n'
             f"{ANONYMIZATION}{APPROVED_TEST_JOBS}{APPROVED_SIGN_IN}{script}ODOO\n",
         )
