@@ -441,12 +441,11 @@ def container_summaries(containers: object) -> list[DockerContainerSummary]:
 def on_host_from(found: Listed, networks: object, volumes: object, system: object, *, lane: tuple[str, str] | None = None) -> OnHost:
     every_network = checked(DOCKER_NETWORK_LIST, networks, "network list")
     volume_list = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
-    marked_networks = [
-        network
-        for network in every_network
-        if PRODUCT_LABEL in (labels := network.labels or {})
-        and (lane is None or (labels[PRODUCT_LABEL], labels.get(LANE_LABEL)) == lane)
-    ]
+    marked_networks: list[DockerNetworkSummary] = []
+    for network in every_network:
+        labels = network.labels or {}
+        if PRODUCT_LABEL in labels and (lane is None or (labels[PRODUCT_LABEL], labels.get(LANE_LABEL)) == lane):
+            marked_networks.append(network)
     by_part: dict[Part, list[DockerContainerSummary]] = {
         name: [] for name in ("web", "update", "background-service", "database", "copier", "initializer")
     }
