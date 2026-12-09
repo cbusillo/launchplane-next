@@ -34,6 +34,7 @@ from tests.bed import (
     on_scratch,
     read_running,
     register_bed_website,
+    request_ended,
     request_loop,
     server_answering,
     wait_for,
@@ -81,17 +82,7 @@ def location(reply: requests.Response) -> str:
 
 
 def terminal(path: str) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-
-    def ended() -> bool:
-        nonlocal result
-        reply = call(path)
-        reply.raise_for_status()
-        result = reply.json()
-        return result["stands"] in ("done", "failed", "cancelled", "replaced")
-
-    wait_for(ended, seconds=90)
-    return result
+    return request_ended(int(path.rsplit("/", 1)[1]))
 
 
 def sql(query: str, **variables: str) -> str:
