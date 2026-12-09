@@ -101,12 +101,21 @@ from launchplane.instance import (
     data_volume_name,
     new_password,
 )
-from launchplane.job_egress import EGRESS_OUTSIDE, EGRESS_RULES, EGRESS_STAMP, TRAEFIK_IMAGE, command_for, egress_name, routes_for
+from launchplane.job_egress import (
+    EGRESS_OUTSIDE,
+    EGRESS_RULES,
+    EGRESS_STAMP,
+    TRAEFIK_IMAGE,
+    DestinationUnavailable,
+    TestingEndpoint,
+    command_for,
+    egress_name,
+    routes_for,
+)
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, RestoreDataSet, Update
 from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_storage_on
 from launchplane.telling import NOBODY, Said, Witness
-from launchplane.test_settings import TestEndpoint
 
 DOCKER_API_VERSION: Final = "1.47"
 ADDRESS_CHECKS_AT_ONCE: Final = 4
@@ -699,10 +708,17 @@ class ContainerHost:
                     labels=as_instance.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))},
                 )
             once = replace(as_instance, networks={use.network: []}, command=[*update.command], restart=RUNS_ONCE)
-            ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by)
-            exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
-            output = ran.logs(tail=LOG_TAIL_LINES).decode(errors="replace").strip()
-            self.retire_container(container, by)
+            if update.testing_endpoints and target.lane != "testing":
+                raise ContainerHostRefused("A testing connection check needs a testing lane.")
+            try:
+                if update.testing_endpoints:
+                    network = self.ensure_testing_egress(container, update.testing_endpoints)
+                    once = replace(once, networks=once.networks | {network: []})
+                ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by)
+                exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
+                output = ran.logs(tail=LOG_TAIL_LINES).decode(errors="replace").strip()
+            finally:
+                self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
 
     def testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
@@ -718,9 +734,11 @@ class ContainerHost:
             try:
                 value = path.read_text().rstrip("\r\n")
             except OSError:
-                raise ContainerHostRefused("An approved testing credential is missing from this lane's private files.") from None
+                raise ContainerHostRefused(
+                    f"Testing credential file {reference} could not be read. Put the named test key in this lane's private files."
+                ) from None
             if not value:
-                raise ContainerHostRefused("An approved testing credential is empty.")
+                raise ContainerHostRefused(f"Testing credential file {reference} is empty. Fill it with the approved test key.")
             values[variable] = value
             self.secrets.note([value])
         return values
@@ -838,11 +856,14 @@ class ContainerHost:
             networks[self.ensure_testing_egress(name, approved)] = []
         return replace(options, networks=networks, command=command, environment=options.environment | {"ODOO_MAX_CRON_THREADS": "1"})
 
-    def ensure_testing_egress(self, service: str, approved: tuple[TestEndpoint, ...]) -> str:
+    def ensure_testing_egress(self, service: str, approved: tuple[TestingEndpoint, ...]) -> str:
         name = egress_name(service)
+        try:
+            config = routes_for(approved)
+        except DestinationUnavailable as error:
+            raise ContainerHostRefused(str(error)) from error
         self.ensure_network(name, quiet=True)
         self.ensure_network(EGRESS_OUTSIDE, quiet=False)
-        config = routes_for(approved)
         revision = sha256(config).hexdigest()
         command = command_for(approved)
         found = self.find_container(name)
@@ -852,18 +873,18 @@ class ContainerHost:
             options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command)
             found = self.create(options)
         if found.labels.get(EGRESS_STAMP) != revision:
-            raise ContainerHostRefused("The testing connection has different approved destinations.")
+            raise ContainerHostRefused("The testing connection has different approved destinations. Refresh testing to replace it.")
         if found.status != "running":
             path = PurePosixPath(EGRESS_RULES)
             found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
             found.start()
         return name
 
-    def connect_testing_sign_in(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
-        with attempting(f"Connecting the approved testing sign-in provider to {container}", self.address):
+    def connect_testing_website(self, container: str, approved: tuple[TestingEndpoint, ...], /) -> None:
+        with attempting(f"Connecting the approved testing services to {container}", self.address):
             part = self.client.containers.get(container)
             if part.labels.get(LANE_LABEL) != "testing":
-                raise ContainerHostRefused("The testing sign-in connection belongs to testing.")
+                raise ContainerHostRefused("Service connections through this helper belong only to testing. Use a testing lane.")
             network = self.client.networks.get(self.ensure_testing_egress(container, approved))
             if network.name not in part.attrs.get("NetworkSettings", {}).get("Networks", {}):
                 network.connect(part)  # pyright: ignore[reportUnknownMemberType]

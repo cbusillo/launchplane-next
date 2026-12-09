@@ -52,7 +52,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
             raise ProductError("The product declares no testing settings.")
         self.odoo.testing.check(settings)
         background = self.background_service
-        if settings.get(SCHEDULED_JOBS):
+        if self.odoo.testing.approved_jobs(settings):
             if background is not None:
                 raise ProductError("The product already has a background service.")
             background = BackgroundService(command=["/odoo/odoo-bin", "--no-http", "--max-cron-threads=1"])
@@ -107,7 +107,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.odoo is None:
             return Run(limit=app, size_mark=mark)
         run = self.odoo.run
-        cron = bool(self.testing_settings.get(SCHEDULED_JOBS))
+        policy, settings = self.odoo.testing, self.testing_settings
+        cron = bool(policy.approved_jobs(settings))
         database = self.database_limit
         arguments = (
             (*OdooSize.within(app, database).arguments(), f"--gevent-port={events_port_for(self.port)}")
@@ -119,8 +120,12 @@ class Product(BaseModel, extra="forbid", frozen=True):
             command=run.command + arguments,
             environment={**run.environment, "ODOO_HTTP_PORT": str(self.port)},
             testing_jobs=cron,
-            testing_endpoints=self.odoo.testing.endpoints if cron else (),
-            sign_in_endpoints=self.odoo.testing.sign_in_endpoints(self.testing_settings),
+            testing_endpoints=(
+                (*(policy.endpoints if settings.get(SCHEDULED_JOBS) else ()), *policy.service_endpoints(settings, "jobs"))
+                if cron
+                else ()
+            ),
+            testing_web_endpoints=(*policy.sign_in_endpoints(settings), *policy.service_endpoints(settings, "website")),
             limit=app,
             size_mark=mark,
         )

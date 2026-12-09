@@ -35,7 +35,7 @@ from launchplane.steps import (
     CheckRefused,
     CloneDataSet,
     Command,
-    ConnectTestingSignIn,
+    ConnectTestingWebsite,
     CreateDatabase,
     CreateDataSetNetwork,
     CreateDataSetVolume,
@@ -511,12 +511,20 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     judged, done = move.judged, move.done
     if step := public_failure(move, serving):
         return step
+    odoo = move.product.odoo
     if (
         move.target.lane == "testing"
-        and (endpoints := move.product.run.sign_in_endpoints)
+        and odoo is not None
+        and odoo.testing.enabled_services(move.product.testing_settings)
+        and serving.settings_revision != move.target.settings_revision
+    ):
+        return Stop("Testing still serves its previous settings. Refresh testing to check and apply the declared services.")
+    if (
+        move.target.lane == "testing"
+        and (endpoints := move.product.run.testing_web_endpoints)
         and egress_name(serving.container) not in serving.networks
     ):
-        return ConnectTestingSignIn(serving.container, endpoints)
+        return ConnectTestingWebsite(serving.container, endpoints)
     if (step := old_part_step(move, serving.container, background_services_only=True)) is not None:
         return step
     use = prepared(judged, serving.data_set, None, move.product, done)
@@ -657,6 +665,20 @@ def resolve_first_start(
 
 
 def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
+    settings, odoo = move.product.testing_settings, move.product.odoo
+    if move.target.lane == "testing" and odoo is not None:
+        proofs = {odoo.verify_test_service(name, service) for name, service in odoo.testing.enabled_services(settings).items()}
+        completed = {
+            event.command
+            for event in move.done
+            if isinstance(event, Update)
+            and event.target == move.target
+            and event.generation == move.generation
+            and event.use.data_set == candidate.data_set
+            and event.testing_endpoints
+        }
+        if proofs - completed:
+            return Stop("The candidate has unchecked services. Refresh testing to verify the test accounts before switching.")
     if not is_checked(candidate, move.product, move.done):
         return move.product.check(candidate.container, sized=bool(candidate.size_mark))
     problems = problems_switching_to(move.judged, candidate, move.replacement_data_set)

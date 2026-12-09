@@ -6,8 +6,9 @@ from typing import Final, Self
 from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
 from launchplane.data_set import DATABASE_NAME
-from launchplane.instance import Run
-from launchplane.test_settings import CREDENTIAL, TestingPolicy, setting_rules
+from launchplane.instance import DataSetUse, LaneBuild, Run
+from launchplane.steps import Update
+from launchplane.test_settings import CREDENTIAL, TestingPolicy, TestService, setting_rules
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
@@ -140,7 +141,7 @@ if env["ir.cron"].search([]) - autovacuum != approved_test_jobs() - autovacuum:
     raise SystemExit("The enabled scheduled jobs differ from the testing lane's decision.")
 for key in settings["remove"]:
     if parameters.get_str(key, "") != values.get(key, ""):
-        raise SystemExit("A test connection differs from the testing lane's decision.")
+        raise SystemExit(f"Testing setting {key} changed. Check its test value or key file and refresh testing.")
 for records, name, pattern in anonymization(settings["anonymize"]):
     if any((row[name] or "") != pattern.replace("{id}", str(row.id)) for row in records):
         raise SystemExit("The testing copy still contains data covered by its anonymization rules.")
@@ -379,6 +380,25 @@ if provider:
 env.cr.commit()
 """
 
+VERIFY_TEST_SERVICE: Final = """\
+import json
+
+{registry}name, model, method, account = json.loads({proof!r})
+check = getattr(env[model], method, None) if model in env else None
+if not callable(check):
+    raise SystemExit(f"Testing service {{name}} has no connection check. Install the product module that supplies it.")
+try:
+    result = check()
+    record = env[result["res_model"]].browse(result["res_id"]).exists()
+    matches = len(record) == 1 and all(record[field] == value for field, value in account.items())
+except Exception:
+    raise SystemExit(
+        f"The check for testing service {{name}} failed. Check that the test account and its required records are available."
+    ) from None
+if not matches:
+    raise SystemExit(f"Testing service {{name}} answered for another or unknown account. Check its test settings and key file.")
+"""
+
 
 class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
@@ -461,6 +481,34 @@ ODOO
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
         return self.testing_shell(decisions, APPLY_TEST_SETTINGS)
+
+    def verify_test_service(self, name: str, service: TestService) -> tuple[str, ...]:
+        proof = json.dumps((name, service.check_model, service.check_method, service.account))
+        script = VERIFY_TEST_SERVICE.format(registry=CHECK_REGISTRY, proof=proof)
+        return "sh", "-c", f"exec {self.shell} --logfile=/dev/null <<'ODOO'\n{script}ODOO\n"
+
+    def testing_updates(
+        self, target: LaneBuild, container: str, use: DataSetUse, generation: str, settings: dict[str, object], *, restored: bool
+    ) -> tuple[Update, ...]:
+        references = self.testing.private_references(settings)
+        steps = (
+            Update(target, f"{container}-settings", use, self.apply_testing(settings), generation, references),
+            Update(target, f"{container}-scrub-check", use, self.testing_check(settings, restored=restored), generation, references),
+        )
+        if target.lane != "testing":
+            return steps
+        return steps + tuple(
+            Update(
+                target,
+                f"{container}-service-{number}",
+                use,
+                self.verify_test_service(name, service),
+                generation,
+                references,
+                (service.destination,),
+            )
+            for number, (name, service) in enumerate(self.testing.enabled_services(settings).items())
+        )
 
     def testing_check(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
         files = TESTING_FILES_CHECK if restored else ""

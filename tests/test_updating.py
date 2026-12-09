@@ -18,6 +18,7 @@ from launchplane.product import Database, Product
 from launchplane.proxy import CheckFailed
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import Witness
+from launchplane.test_settings import TestingPolicy as Policy
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
 from tests.pretend_host import (
     EARLIER,
@@ -280,6 +281,56 @@ def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_chec
     assert result.outcome == Outcome.NOT_UPDATED
     assert result.error and "A live credential was found." in result.error
     assert proxy.loaded_to(WEB_ADDRESS) == old
+
+
+@pytest.mark.parametrize("account_matches", [False, True])
+def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
+    monkeypatch: pytest.MonkeyPatch, account_matches: bool
+) -> None:
+    lanes, proxy, old = serving()
+    assert TK_UPDATING.odoo is not None
+    testing = Policy.model_validate(
+        {
+            "services": {
+                "store": {
+                    "destination": {"hostname": "sandbox.example"},
+                    "parts": ["website"],
+                    "check_model": "test.store",
+                    "check_method": "action_check_store",
+                    "account": {"development_store": True},
+                    "credentials": {"store.api_key": "test-store"},
+                }
+            }
+        }
+    )
+    described = TK_UPDATING.model_copy(update={"odoo": TK_UPDATING.odoo.model_copy(update={"testing": testing})})
+    selected = described.with_testing_settings({"store": True})
+    inspect = proxy.host.inspect_data
+    run_once = proxy.host.run_once
+    saw_account_check: list[str] = []
+
+    def restored(pair: DataSet) -> DataSet:
+        return inspect(pair).model_copy(update={"testing_copy": True})
+
+    def check(update: Update, by: Witness) -> CommandResult:
+        if update.testing_endpoints:
+            assert proxy.loaded_to(WEB_ADDRESS) != update.container
+            saw_account_check.extend(endpoint.hostname for endpoint in update.testing_endpoints)
+            if not account_matches:
+                return CommandResult(exit_code=1, output="The store answered for the wrong test account.")
+        return run_once(update, by)
+
+    monkeypatch.setattr(proxy.host, "inspect_data", restored)
+    monkeypatch.setattr(proxy.host, "run_once", check)
+    lanes.read_product = lambda _name: selected
+    result = lanes.move(BUILD_B, GENERATION, 1, first())
+    assert saw_account_check == ["sandbox.example"], result.error
+    if account_matches:
+        assert result.outcome == Outcome.SWITCHED
+        assert proxy.loaded_to(WEB_ADDRESS) != old
+    else:
+        assert result.outcome == Outcome.NOT_UPDATED
+        assert proxy.loaded_to(WEB_ADDRESS) == old
 
 
 def test_an_unavailable_clone_interpreter_refuses_the_release_while_the_original_still_serves(

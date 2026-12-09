@@ -8,8 +8,8 @@ from typing import Final, Protocol
 
 from pydantic import BaseModel, Field
 
+from launchplane.job_egress import TestingEndpoint
 from launchplane.sizing import Limit
-from launchplane.test_settings import TestEndpoint
 
 LANE_NETWORK: Final = "launchplane-lanes"
 LANE_DOMAIN: Final = "test"
@@ -175,8 +175,8 @@ class Run:
     user: str | None = None
     files: str | None = None
     testing_jobs: bool = False
-    testing_endpoints: tuple[TestEndpoint, ...] = ()
-    sign_in_endpoints: tuple[TestEndpoint, ...] = ()
+    testing_endpoints: tuple[TestingEndpoint, ...] = ()
+    testing_web_endpoints: tuple[TestingEndpoint, ...] = ()
     limit: Limit | None = None
     size_mark: str | None = None
 

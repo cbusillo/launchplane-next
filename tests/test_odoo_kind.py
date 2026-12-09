@@ -33,6 +33,36 @@ def test_compact_credential_names_require_private_references(name: str) -> None:
         Policy(parameters={name: ["invented"]})
 
 
+def test_one_enabled_service_applies_its_settings_and_opens_only_the_needed_part() -> None:
+    assert TK.odoo is not None
+    policy = Policy.model_validate(
+        {
+            "services": {
+                "billing": {
+                    "destination": {"hostname": "sandbox.example", "port": 443},
+                    "parts": ["website"],
+                    "check_model": "test.billing",
+                    "check_method": "action_check_connection",
+                    "account": {"mode": "sandbox"},
+                    "parameters": {"billing.mode": "sandbox"},
+                    "credentials": {"billing.api_key": "billing-test"},
+                }
+            }
+        }
+    )
+    described = TK.model_copy(update={"odoo": TK.odoo.model_copy(update={"testing": policy})})
+    active = described.with_testing_settings({"billing": True})
+    assert [endpoint.hostname for endpoint in active.run.testing_web_endpoints] == ["sandbox.example"]
+    assert not active.run.testing_endpoints and not active.run.testing_jobs
+    assert not described.run.testing_web_endpoints
+    assert policy.commands_for(active.testing_settings)["parameters"] == {"billing.mode": "sandbox"}
+    assert set(policy.private_references(active.testing_settings).values()) == {"billing-test"}
+    assert policy.commands_for({})["remove"] == ["billing.api_key", "billing.mode"]
+    assert not policy.private_references({})
+    with pytest.raises(ValueError, match=r"outside.example.*undeclared.*Add its testing service declaration"):
+        described.with_testing_settings({"outside.example": True})
+
+
 D1_WITH_FILES = D1.model_copy(update={"files": ("files-d1",)})
 OLD_WITH_FILES = OLD_ON_D1.model_copy(update={"mounts": (Mount(source="files-d1", path=FILES_PATH),)})
 SERVING = (OLD_WITH_FILES.container, OLD_WITH_FILES.container)
