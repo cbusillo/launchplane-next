@@ -102,7 +102,11 @@ def test_control_release_checks_the_archive_for_a_separate_filestore(
         f"{guest.guest}/snapshot": [{"name": name}],
         f"{guest.guest}/snapshot/{name}/config": config | {"description": facts.model_dump_json()},
     }
-    with patch.object(guest, "ask", side_effect=lambda method, path, **fields: replies[path]) as exchange:
+
+    def reply(_method: str, path: str, **_fields: str | int) -> object:
+        return replies[path]
+
+    with patch.object(guest, "ask", side_effect=reply) as exchange:
         if archived_filestore:
             check_release(guest, facts, ["pool/database", "pool/filestore"])
         else:
