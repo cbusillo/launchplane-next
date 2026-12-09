@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import secrets
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,7 +39,7 @@ class TestSourceEvents(HttpCase):
             "repository": {"id": 12, "full_name": "owner/event"},
             "workflow_run": {"path": ".github/workflows/build.yml", "event": "push"},
         }
-        secret = b"fixture-webhook-signing-key"
+        secret = secrets.token_hex(32).encode("ascii")
         wakes = records(self.env, event_intake.SourceWake)
         with TemporaryDirectory() as folder:
             path = Path(folder) / "webhook"
