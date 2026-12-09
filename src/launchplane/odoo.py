@@ -393,9 +393,10 @@ try:
         record = env[result["res_model"]].browse(result["res_id"]).exists()
         matches = len(record) == 1 and all(record[field] == value for field, value in account.items())
     env.cr.rollback()
-except Exception:
+except Exception as error:
     raise SystemExit(
-        f"The check for testing service {{name}} failed. Check that the test account and its required records are available."
+        f"The check for testing service {{name}} failed ({{type(error).__name__}}). "
+        "Check that the test account and its required records are available."
     ) from None
 if not matches:
     raise SystemExit(f"Testing service {{name}} answered for another or unknown account. Check its test settings and key file.")

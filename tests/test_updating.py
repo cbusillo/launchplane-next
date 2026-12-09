@@ -319,6 +319,29 @@ def test_the_preview_source_runs_its_checks_without_testing_credentials_or_route
     assert any(update.testing_endpoints for update in configured)
 
 
+def test_a_same_build_move_cannot_report_a_disabled_service_as_applied() -> None:
+    lanes, proxy, old = serving()
+    enabled = selected_testing_service()
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": enabled.settings_revision})
+    disabled = enabled.with_testing_settings({"store": False})
+
+    def read_product(_name: str) -> Product:
+        return disabled
+
+    lanes.read_product = read_product
+    with pytest.raises(Stopped, match="Refresh testing"):
+        lanes.move(BUILD_A, GENERATION, 1, first())
+    assert proxy.loaded_to(WEB_ADDRESS) == old
+
+
+def test_a_plain_move_does_not_start_an_instance_with_unchecked_services() -> None:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, selected_testing_service())
+    with pytest.raises(Stopped, match="Refresh testing"):
+        lanes.move(BUILD_A, GENERATION, 1, first())
+    assert not proxy.host.instances
+
+
 @pytest.mark.parametrize("account_matches", [False, True])
 def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
     monkeypatch: pytest.MonkeyPatch, account_matches: bool

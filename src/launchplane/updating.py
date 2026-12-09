@@ -186,8 +186,8 @@ def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
             return steps.Reread(verified.storage_error) if copy.databases else Wait(verified.storage_error)
         if not of.has_expected_volumes(verified) or not verified.is_whole_copy:
             return GiveUp(f"The clone {copy.data_set} is not mounted with its expected origin and volumes.")
-        if isinstance(step, steps.StartInstance) and verified.testing_copy and move.target.lane != "production":
-            return check_testing_update(move, step)
+        if isinstance(step, steps.StartInstance) and move.target.lane != "production":
+            return check_testing_update(move, step, checked_copy=verified.testing_copy)
     return GiveUp(step.reason) if type(step) is Stop else step
 
 
@@ -224,8 +224,12 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
     return steps.StartInstance(move.target, plain, use, move.generation)
 
 
-def check_testing_update(move: Move, start: steps.StartInstance) -> steps.Action:
+def check_testing_update(move: Move, start: steps.StartInstance, *, checked_copy: bool) -> steps.Action:
     odoo = move.product.odoo
+    if not checked_copy:
+        if move.target.lane == "testing" and odoo and odoo.testing.enabled_services(move.product.testing_settings):
+            return GiveUp("Refresh testing from a checked copy before enabling its test services.")
+        return start
     if odoo is None or start.use is None:
         return GiveUp("This product does not declare a check for updated testing data.")
     checks = odoo.prepare_testing(

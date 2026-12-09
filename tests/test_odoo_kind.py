@@ -106,7 +106,7 @@ def test_odoo_proof_requires_the_provider_record_to_match_the_test_account(devel
     returned.__getitem__.side_effect = {"development_store": development_store}.__getitem__
     script = TK.odoo.verify_test_service("store", service)[2].split("<<'ODOO'\n")[1].removesuffix("ODOO\n")
     if not development_store:
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit, match=r"store.*account"):
             exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
     else:
         exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check

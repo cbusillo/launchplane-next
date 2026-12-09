@@ -155,7 +155,7 @@ with closing(host.client):
 """
 
 
-def test_the_declared_private_source_answers_with_its_read_only_account() -> None:
+def test_the_private_fixture_answers_through_its_route_and_its_direct_address_stays_closed() -> None:
     assert TK.database is not None
     proof = PRIVATE_SOURCE_PROOF.replace("image = IMAGE", f"image = {TK.database.image!r}")
     result = odoo_shell(proof, executor=True)

@@ -515,7 +515,7 @@ def finish(move: Move, serving: RunningInstance) -> Step[MoveResult] | CannotPut
     if (
         move.target.lane == "testing"
         and odoo is not None
-        and odoo.testing.enabled_services(move.product.testing_settings)
+        and odoo.testing.services
         and serving.settings_revision != move.target.settings_revision
     ):
         return Stop("Testing still serves its previous settings. Refresh testing to check and apply the declared services.")
@@ -605,6 +605,8 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
 def prepare_instance(move: Move) -> Action | Stop:
     lane, fresh = move.lane, move.fresh.data_set
     odoo = move.product.odoo
+    if move.target.lane == "testing" and odoo and odoo.testing.enabled_services(move.product.testing_settings):
+        return Stop("This move cannot check the test accounts on a private copy. Refresh testing to prepare the declared services.")
     if odoo and odoo.first_start:
         number = 1
         while lane.data_set(f"first-{move.generation}-{number}"):
