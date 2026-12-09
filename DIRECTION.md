@@ -75,7 +75,6 @@ journey is the next piece of work.
   receiver; regular host backups belong to the host (Q45, Q47, Q48 on
   cbusillo/direction#194)
 - product repositories calling Launchplane or supplying its build settings
-- reviewer approval as a merge or completion gate
 
 ## Milestones
 
