@@ -17,6 +17,7 @@ def production(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     tools.mkdir()
     executable(tools / "flock", "")
     executable(tools / "sync", "")
+    executable(tools / "findmnt", "printf '%s\\n' 'r750/subvol-control-proof'")
     executable(
         tools / "docker",
         """
@@ -24,13 +25,14 @@ printf '%s\n' "$*" >> "$CALLS"
 case "$1:$*" in
     compose:*"ps -aq odoo") echo web ;;
     compose:*"ps -aq door") echo door ;;
+    compose:*"ps -q db") echo db ;;
+    inspect:*'.Mounts'*) echo /run/proof ;;
     image:*inspect*) printf '%s\n' "${@: -1}" ;;
     inspect:*org.opencontainers.image.revision*) printf '%s\n' "$REVISION" ;;
     inspect:*) printf '%s\n' "$SERVING" ;;
     compose:*"config --format json")
-        printf '{"services":{"odoo":{"image":"%s","environment":%s},"worker":{"image":"%s"}}}\n' \
-            "$SERVING" '{"LAUNCHPLANE_CONTROL_DATASET":"tank/control"}' "$SERVING" ;;
-    run:*) exit 75 ;;
+        printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
+    compose:*"exec -T worker /venv/bin/python - "*) exit 75 ;;
     update:*) ;;
     stop:*) exit 91 ;;
     *) exit 92 ;;
@@ -46,7 +48,8 @@ esac
     monkeypatch.setenv("REVISION", revision)
     monkeypatch.setenv("CALLS", str(tmp_path / "calls"))
     (tmp_path / ".env").write_text(
-        f"LAUNCHPLANE_PRODUCTION_REVISION={revision}\nLAUNCHPLANE_ODOO_IMAGE={serving}\nLAUNCHPLANE_CONTROL_DATASET=tank/control\nLAUNCHPLANE_PUBLIC_ORIGIN=https://control.example\n"
+        f"LAUNCHPLANE_PRODUCTION_REVISION={revision}\nLAUNCHPLANE_ODOO_IMAGE={serving}\n"
+        "LAUNCHPLANE_PUBLIC_ORIGIN=https://control.example\n"
     )
     return tmp_path
 
@@ -71,21 +74,20 @@ def test_same_image_production_recovery_closes_the_door_before_stopping_roles(pr
     assert (production / "offline-backups/pending").exists()
 
 
-@pytest.mark.parametrize("assignment", ["tank/control", "'tank/control'", '"tank/control" # comment', "tank/control # comment"])
-def test_host_backup_wait_leaves_the_control_site_open_and_creates_no_upgrade(production: Path, assignment: str) -> None:
-    settings = production / ".env"
-    settings.write_text(
-        settings.read_text().replace("LAUNCHPLANE_CONTROL_DATASET=tank/control", f"LAUNCHPLANE_CONTROL_DATASET={assignment}")
-    )
+def test_pbs_backup_wait_leaves_the_control_site_open_and_creates_no_upgrade(production: Path) -> None:
     candidate = "sha256:" + "2" * 64
-    (production / "private/host-backups").mkdir(parents=True)
+    (production / "private").mkdir()
+    (production / "private/production-sign-in.json").write_text("{}")
+    (production / "production").mkdir()
+    (production / "production/control-backup.py").touch()
     result = upgrade("--release", candidate, "2" * 40, "42", str(production), os.environ["REVISION"])
     assert result.returncode == 75
     assert not list((production / "offline-backups").glob("upgrade-*"))
     assert not (production / "offline-backups/pending").exists()
     calls = (production / "calls").read_text().splitlines()
-    assert f"{os.environ['SERVING']} -c from launchplane.host_backup import require_control_backup" in calls[-1]
-    assert " -e LAUNCHPLANE_CONTROL_DATASET=tank/control " in calls[-1]
+    assert "compose exec -T worker /venv/bin/python - " in calls[-1]
+    assert f"{os.environ['SERVING']} {candidate}" in calls[-1]
+    assert calls[-1].endswith("r750/subvol-control-proof r750/subvol-control-proof")
     assert "stop door" not in calls
 
 
@@ -97,6 +99,7 @@ def test_private_sign_in_interruption_does_not_reject_the_revision(
     shutil.copy2(source / "configure-sign-in", production)
     (production / "production").mkdir()
     shutil.copy2(source / "production/settings.py", production / "production")
+    shutil.copy2(source / "production/sign-in-python", production / "production")
     (production / "production/door.conf").write_text("launchplane_navigation @SITE@ @PROXY@")
     private = production / "private"
     private.mkdir()
@@ -132,7 +135,7 @@ def test_private_sign_in_interruption_does_not_reject_the_revision(
         "    if os.getenv('SIGN_IN_FAILURE') == 'connection': raise OperationalError('connection lost')\n"
         "    if os.getenv('SIGN_IN_FAILURE') == 'invalid': raise SystemExit('invalid sign-in')\n"
     )
-    monkeypatch.setenv("PYTHONPATH", str(production))
+    (production / "odoo-bin.source").write_text("import odoo.cli\nodoo.cli.main()\n")
     monkeypatch.setenv("TEST_PYTHON", sys.executable)
     monkeypatch.setenv("SIGN_IN_FAILURE", failure)
     executable(production / "bin/chown", "")
@@ -151,10 +154,8 @@ case "$1:$*" in
         printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$selected" "$selected" ;;
     image:*inspect*) printf '%s\n' "${@: -1}" ;;
     inspect:*State.Status*) printf '%s running\n' "$SERVING" ;;
-    compose:*PRODUCTION_SIGN_IN*)
-        while [[ $1 != /venv/bin/python ]]; do shift; done
-        shift
-        exec "$TEST_PYTHON" "$@" ;;
+    compose:*"ODOO_WRAPPER_PYTHON=/run/launchplane-sign-in-python"*"odoo odoo shell "*)
+        exec "$TEST_PYTHON" production/sign-in-python odoo-bin.source shell ;;
     compose:*exec*|compose:*run*) cat >/dev/null ;;
     compose:*|update:*|stop:*|ps:*|exec:*) ;;
     *) exit 92 ;;

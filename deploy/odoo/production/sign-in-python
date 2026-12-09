@@ -1,0 +1,17 @@
+#!/venv/bin/python
+import runpy
+import sys
+from pathlib import Path
+
+from psycopg2 import InterfaceError, OperationalError
+
+source = Path(sys.argv.pop(1))
+sys.path.insert(0, str(source.parent))
+try:
+    runpy.run_path(str(source), run_name="__main__")
+except (InterfaceError, OperationalError) as error:
+    code = error.pgcode
+    if code is not None and not code.startswith("08") and code not in {"57P01", "57P02", "57P03"}:
+        raise
+    print("The sign-in transaction lost its database connection. Retry after PostgreSQL recovers.", file=sys.stderr)
+    raise SystemExit(75) from error

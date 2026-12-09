@@ -362,10 +362,10 @@ if [[ -n ${10} ]]; then install_root=/opt/launchplane-watch/${10}; fi
 mkdir -p "$install_root/deploy/odoo/offline-backups"
 exec 7>"$install_root/deploy/odoo/offline-backups/release.lock"
 flock -x 7
-exec 9>/opt/launchplane-odoo/deploy/odoo/offline-backups/upgrade.lock
+exec 9>"$install_root/deploy/odoo/offline-backups/upgrade.lock"
 flock -s 9
-if [[ -e /opt/launchplane-odoo/deploy/odoo/offline-backups/pending ||
-    -e /opt/launchplane-odoo/deploy/odoo/offline-backups/activating ]]; then
+if [[ -e $install_root/deploy/odoo/offline-backups/pending ||
+    -e $install_root/deploy/odoo/offline-backups/activating ]]; then
     echo 'Finish the recorded control upgrade before repeating the production installer.' >&2
     exit 1
 fi

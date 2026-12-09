@@ -103,22 +103,22 @@ if "$recorded" && [[ -f $work/production-release ]]; then
 fi
 
 require_control_backup() {
-    local subject
-    local checker=(--entrypoint /venv/bin/python)
-    subject=$(docker compose config --format json | python3 -c \
-        'import json, sys; print(json.load(sys.stdin)["services"]["odoo"]["environment"].get("LAUNCHPLANE_CONTROL_DATASET") or "")') ||
-        return 75
-    if [[ -z $subject || ! -d private/host-backups ]]; then
-        echo 'Waiting for current host backup status for production.'
+    local database files settings
+    database=$(data_mount "$(docker compose ps -q db)" /var/lib/postgresql/data) &&
+    files=$(data_mount "$web" /volumes/data) &&
+    settings=$(sha256sum private/production-sign-in.json) &&
+    docker compose exec -T worker /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" "$database" "$files" \
+        < "$staged/production/control-backup.py" || return 75
+}
+
+data_mount() {
+    local container=$1 destination=$2 path
+    path=$(docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$destination\"}}{{.Source}}{{end}}{{end}}" "$container")
+    if [[ $path != /* ]]; then
+        echo "Could not identify the control release's $destination volume." >&2
         return 75
     fi
-    if [[ -f $runner/host-backup.py ]]; then
-        checker+=(-v "$runner/host-backup.py:/opt/project/src/launchplane/host_backup.py:ro")
-    fi
-    docker run --rm --pull never --network none \
-        --mount "type=bind,src=$PWD/private/host-backups,dst=/run/launchplane/host-backups,readonly" \
-        "${checker[@]}" -e "LAUNCHPLANE_CONTROL_DATASET=$subject" "$source_image" \
-        -c 'from launchplane.host_backup import require_control_backup; require_control_backup()' || return 75
+    findmnt -n -o SOURCE --target "$path"
 }
 
 enrolled=false

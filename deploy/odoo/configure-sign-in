@@ -11,21 +11,10 @@ configure_sign_in() {
         return 1
     fi
     "$@" docker compose run --rm -T -e "PRODUCTION_SIGN_IN=$production" -e "LAUNCHPLANE_WATCH=$watch" \
+        -e ODOO_WRAPPER_PYTHON=/run/launchplane-sign-in-python \
+        -v "$PWD/production/sign-in-python:/run/launchplane-sign-in-python:ro" \
         -v "$PWD/$settings:/run/sign-in.json:ro" odoo \
-        /venv/bin/python -c '
-import sys
-from psycopg2 import InterfaceError, OperationalError
-from odoo.cli import main
-
-try:
-    main()
-except (InterfaceError, OperationalError) as error:
-    code = error.pgcode
-    if code is not None and not code.startswith("08") and code not in {"57P01", "57P02", "57P03"}:
-        raise
-    print("The sign-in transaction lost its database connection. Retry after PostgreSQL recovers.", file=sys.stderr)
-    raise SystemExit(75) from error
-' shell -c /etc/odoo.conf --no-http --max-cron-threads=0 <<'PY'
+        odoo shell -c /etc/odoo.conf --no-http --max-cron-threads=0 <<'PY'
 import json
 import os
 from pathlib import Path
