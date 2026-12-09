@@ -16,6 +16,7 @@ from uuid import uuid4
 import requests
 from odoo.modules import db
 from odoo.tools import config
+from pydantic import TypeAdapter
 
 from launchplane.act import (
     ROUTES_ONLY,
@@ -47,7 +48,7 @@ from launchplane.control_release import (
 )
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
 from launchplane.gate import Answer
-from launchplane.guest_backup import GuestBackup, GuestBackupError
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -58,6 +59,7 @@ from launchplane.instance import (
     Unread,
     Verdict,
     WrittenRoute,
+    data_volume_name,
     web_address_of,
 )
 from launchplane.judge import Judgement, Work, is_loaded_as_written, serving_data_set
@@ -243,6 +245,28 @@ class InvitationRefresh(RefreshWaiting):
         self.asked = asked
 
 
+def release_backup_check(check: Callable[[], None], record_wait: Callable[[BackupRefusal], None]) -> Callable[..., None]:
+    checked = False
+
+    def check_once(*, before_close: bool = False) -> None:
+        nonlocal checked
+        if checked:
+            return
+        try:
+            check()
+        except (GuestBackupTaskFailed, RefreshWaiting) as error:
+            if before_close:
+                if isinstance(error, GuestBackupTaskFailed):
+                    raise Stopped(str(error)) from error
+                raise
+            defer = HostBackupWaiting(BackupRefusal.UNREAD)
+            record_wait(defer.refusal)
+            raise defer from error
+        checked = True
+
+    return check_once
+
+
 class BedLanes(Lanes):
     stopping: Event | None = None
 
@@ -311,12 +335,23 @@ class BedLanes(Lanes):
         source = ProductionStorage.for_product(self.store, product)
         if source is None:
             raise RefreshWaiting("Connect the production LXC and its PBS backup storage.", "Storage operator")
+        if source.address == self.scratch.address:
+            raise RefreshWaiting("Testing and production need separate writable LXC storage.", "Storage operator")
         with source.open(self.scratch) as host:
-            if host.guest_backup is None:
-                raise RefreshWaiting("The production LXC has no PBS binding in the executor.", "Storage operator")
             try:
-                host.guest_backup.bind_data_volume(host.lane_storage().filesystem())
-                yield host.guest_backup
+                info = TypeAdapter(dict[str, object])
+                production_id = info.validate_python(host.system_information()).get("ID")
+                testing_id = info.validate_python(self.scratch.system_information()).get("ID")
+                if not production_id or not testing_id or production_id == testing_id:
+                    raise RefreshWaiting("Testing and production must identify separate Docker hosts.", "Storage operator")
+                guest = host.open_guest_backup()
+                if guest is None:
+                    raise RefreshWaiting("The production LXC has no PBS binding in the executor.", "Storage operator")
+                guest.bind_data_volume(host.lane_storage().filesystem())
+            except (GuestBackupError, ContainerHostError, OSError) as error:
+                raise RefreshWaiting(str(error), "Storage operator") from error
+            try:
+                yield guest
             except GuestBackupError as error:
                 raise RefreshWaiting(str(error), "Storage operator") from error
 
@@ -377,12 +412,10 @@ class BedLanes(Lanes):
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
 
-            def check_host_backup(*, before_close: bool = False) -> None:
-                try:
-                    self.check_release_backup(source, candidate, lane, serving, proof, witness)
-                except HostBackupWaiting as waiting:
-                    save_wait(waiting.refusal, reopened=before_close)
-                    raise
+            check_host_backup = release_backup_check(
+                lambda: self.check_release_backup(source, candidate, lane, serving, proof, witness),
+                save_wait,
+            )
 
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)
             if recovering is None and self.release_can_start(route, verdict, witness):
@@ -426,12 +459,12 @@ class BedLanes(Lanes):
         proof: InvitationBackup,
         witness: Witness,
     ) -> None:
-        guest = source.guest_backup
-        if guest is not None:
-            try:
+        try:
+            guest = source.open_guest_backup()
+            if guest is not None:
                 guest.bind_data_volume(source.lane_storage().filesystem())
-            except GuestBackupError as error:
-                raise RefreshWaiting(str(error), "Storage operator") from error
+        except (GuestBackupError, ContainerHostError, OSError) as error:
+            raise RefreshWaiting(str(error), "Storage operator") from error
         self.require_guest_release_backup(guest, target, lane, serving, proof.registration, witness)
 
     def require_guest_release_backup(
@@ -460,7 +493,7 @@ class BedLanes(Lanes):
         )
         try:
             if guest is None:
-                raise Stopped("The release backup requires the Proxmox connection in the executor.")
+                raise RefreshWaiting("The release backup requires the Proxmox connection in the executor.", "Storage operator")
             task = self.store.release_backup_task(witness.generation)
             result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
             if isinstance(result, str):
@@ -471,6 +504,8 @@ class BedLanes(Lanes):
                 if queued and guest.task(queued).status != "stopped":
                     raise RefreshWaiting("The release is waiting for its LXC snapshot. Production still serves.", "Launchplane")
                 guest.check_snapshot(name, facts, queued)
+        except GuestBackupTaskFailed:
+            raise
         except (GuestBackupError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         if not isinstance(result, Snapshot):
@@ -811,7 +846,7 @@ class BedLanes(Lanes):
                 generation=request.generation,
                 build=serving.build,
                 settings_revision=serving.settings_revision,
-                files=True,
+                files=any(mount.source == data_volume_name(serving.data_set, True) for mount in serving.mounts),
                 registration=request.product_id,
             )
             current = self.production_for_testing(request.product)
@@ -822,7 +857,10 @@ class BedLanes(Lanes):
             ):
                 raise RefreshWaiting("Production changed before taking the PBS backup.", "Lane worker")
             task = self.store.release_backup_task(request.generation)
-            result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
+            try:
+                result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
+            except GuestBackupTaskFailed as error:
+                raise Stopped(str(error)) from error
             if isinstance(result, str):
                 witness.hold()
                 self.store.record_release_backup_task(witness.attempt, result)

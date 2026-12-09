@@ -37,6 +37,21 @@ class GuestBackupError(RuntimeError):
     pass
 
 
+class GuestBackupTaskFailed(GuestBackupError):
+    pass
+
+
+def tar_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
+    end = b""
+    size = 0
+    for chunk in chunks:
+        end = (end + chunk[-1024:])[-1024:]
+        size += len(chunk)
+        yield chunk
+    if size % 512 or end != bytes(1024):
+        raise GuestBackupError("PBS ended the data-set tar before its closing blocks.")
+
+
 class GuestTask(BaseModel):
     upid: str | None = None
     status: str | None = None
@@ -174,34 +189,9 @@ class GuestBackup:
                 ):
                     raise GuestBackupError(f"PBS could not open the checked data set (HTTP {response.status_code}).")
                 with ZstdFile(response.raw) as stream:
-                    yield iter(partial(stream.read, 256 * 1024), b"")
+                    yield tar_chunks(iter(partial(stream.read, 256 * 1024), b""))
         except (requests.RequestException, OSError, EOFError) as error:
             raise GuestBackupError("PBS could not stream the checked data set to testing.") from error
-
-    def restore_stopped(self, archive: str, *, destination: int, hostname: str, pool: str, storage: str, network: str) -> str:
-        if destination == self.vmid or not re.fullmatch(r"lp[0-9]*-[a-z0-9-]+", hostname):
-            raise GuestBackupError("Restore requires a new, explicitly named disposable guest.")
-        if "link_down=1" not in network.split(","):
-            raise GuestBackupError("The restore requires a link-down network while Proxmox reads the archived configuration.")
-        if not any(
-            entry.volid == archive and entry.verification is not None and entry.verification.state == "ok"
-            for entry in self.archives()
-        ):
-            raise GuestBackupError("The restore did not identify a checked backup of the bound LXC.")
-        task = self.ask(
-            "POST",
-            f"{self.node}/lxc",
-            vmid=destination,
-            hostname=hostname,
-            pool=pool,
-            ostemplate=archive,
-            restore=1,
-            storage=storage,
-            start=0,
-            onboot=0,
-            net0=network,
-        )
-        return self.require_task(task)
 
     def bind_data_volume(self, mounted: str) -> None:
         config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
@@ -256,14 +246,16 @@ class GuestBackup:
     def check_backup(self, task_id: str, facts: BackupFacts) -> Snapshot | None:
         task = self.task(task_id)
         if (task.type, task.id) != ("vzdump", str(self.vmid)):
-            raise GuestBackupError("The backup task belongs to another operation or container.")
+            raise GuestBackupTaskFailed("The backup task belongs to another operation or container.")
         if task.status != "stopped":
             return None
         if task.exitstatus != "OK":
-            raise GuestBackupError("The PBS task did not complete successfully.")
+            raise GuestBackupTaskFailed("This request's PBS task failed. Start a new request after resolving the backup failure.")
         archive = self.release_archive(facts)
         if archive is None:
-            raise GuestBackupError("PBS did not list the release archive after the backup completed.")
+            raise GuestBackupTaskFailed(
+                "The finished PBS task has no archive matching the current build and data. Start a new request."
+            )
         return archive
 
     def release_archive(self, facts: BackupFacts) -> Snapshot | None:

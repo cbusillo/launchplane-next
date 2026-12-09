@@ -90,7 +90,7 @@ class Host:
                 role = "inventory"
             host = ContainerHost.connect(self.address, self.credentials, secrets=secrets, storage_root=self.storage_root, role=role)
             if role == "executor" and self.guest is not None:
-                host.guest_backup = self.guest_backup(host)
+                host.connect_guest_backup = lambda: self.guest_backup(host)
             return host
         except (DockerException, GuestBackupError, OSError) as error:
             raise ContainerHostError(f"Opening Docker on {self.name} failed. Check its mounted credential.") from error

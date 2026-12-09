@@ -302,6 +302,7 @@ class ContainerHost:
         self.clock = clock
         self.restricted = restricted
         self.guest_backup: GuestBackup | None = None
+        self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
         self.secrets = secrets if secrets is not None else HostSecrets()
         self.inventory_deadline: float | None = None
         self.inventory_generations: Callable[[OnHost], set[str]] | None = None
@@ -885,6 +886,11 @@ class ContainerHost:
             labels = data_set_labels(product, lane, data_set) | stamp_of(generation)
             self.create_network(data_network_name(data_set), labels, quiet=True)
 
+    def open_guest_backup(self) -> GuestBackup | None:
+        if self.guest_backup is None and self.connect_guest_backup is not None:
+            self.guest_backup = self.connect_guest_backup()
+        return self.guest_backup
+
     def lane_storage(self) -> Storage:
         if self.storage is None:
             raise ContainerHostRefused("Set LAUNCHPLANE_STORAGE_DATASET to the product-data filesystem delegated to this host.")
@@ -969,11 +975,14 @@ class ContainerHost:
         if step.operation != "seal":
             storage.overlay(step.operation, step.source, step.destination)
             return
-        guest, facts = self.guest_backup, step.facts
-        if guest is None or facts is None or facts.data_set != step.source:
-            raise ContainerHostRefused("Could not identify the LXC and data to snapshot before the merge.")
+        facts = step.facts
+        if facts is None or facts.data_set != step.source:
+            raise ContainerHostRefused("Could not identify the data to snapshot before the merge.")
         snapshot = f"lp-{facts.generation}"
         try:
+            guest = self.open_guest_backup()
+            if guest is None:
+                raise ContainerHostRefused("Could not identify the LXC to snapshot before the merge.")
             guest.bind_data_volume(storage.filesystem())
             if guest.heavy_tasks():
                 raise ContainerHostRefused("The overlay is waiting for the host's storage jobs to finish.")
@@ -984,7 +993,7 @@ class ContainerHost:
             while job is not None and self.clock() < until and guest.task(job).status != "stopped":
                 self.sleep(0.1)
             guest.check_snapshot(snapshot, facts, job)
-        except GuestBackupError as error:
+        except (GuestBackupError, OSError) as error:
             raise ContainerHostRefused(str(error)) from error
         for part in ("database", "files") if facts.files else ("database",):
             storage.overlay("seal", step.source, step.destination, part, snapshot)
