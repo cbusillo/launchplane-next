@@ -13,5 +13,5 @@ except (InterfaceError, OperationalError) as error:
     code = error.pgcode
     if code is not None and not code.startswith("08") and code not in {"57P01", "57P02", "57P03"}:
         raise
-    print("The sign-in transaction lost its database connection. Retry after PostgreSQL recovers.", file=sys.stderr)
+    sys.stderr.write("The sign-in transaction lost its database connection. Retry after PostgreSQL recovers.\n")
     raise SystemExit(75) from error
