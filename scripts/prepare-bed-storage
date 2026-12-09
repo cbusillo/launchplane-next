@@ -12,10 +12,17 @@ set -eu
 storage=$1 image=$2
 install -d -m 0700 "$storage"
 docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
-if ! docker container inspect launchplane-folder-reader >/dev/null 2>&1; then
-    docker run --pull never --detach --name launchplane-folder-reader --network none --read-only --restart always \
-        --cap-drop ALL --cap-add DAC_OVERRIDE \
-        --mount "type=bind,src=$storage,dst=$storage,readonly" \
-        "$image" sleep infinity >/dev/null
+image_id=$(docker image inspect --format '{{.Id}}' "$image")
+reader=launchplane-folder-reader
+observed=$(docker container inspect \
+    --format '{{.Image}}{{range .Mounts}} {{.Source}} {{.Destination}} {{.RW}}{{end}}' "$reader" 2>/dev/null || true)
+if [[ $observed == "$image_id $storage $storage false" ]]; then
+    docker container start "$reader" >/dev/null
+    exit 0
 fi
+if [[ -n $observed ]]; then docker container rm --force "$reader" >/dev/null; fi
+docker run --pull never --detach --name "$reader" --network none --read-only --restart always \
+    --cap-drop ALL --cap-add DAC_OVERRIDE \
+    --mount "type=bind,src=$storage,dst=$storage,readonly" \
+    "$image" sleep infinity >/dev/null
 SH

@@ -7,6 +7,7 @@ from pathlib import Path
 from tarfile import open as open_tar
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import quote
 from uuid import uuid4
 
 import requests
@@ -73,16 +74,26 @@ def seal(host: ContainerHost, guest: GuestBackup, facts: BackupFacts, candidate:
     config = {"rootfs": f"bed:{device},size=2G"}
     archived = f"rootfs: {config['rootfs']}\n"
     snapshot = f"lp-{facts.generation}"
+    task = "UPID:bed-fixture:vzsnapshot"
     responses: dict[str, object] = {
         f"{guest.guest}/config": config,
         f"{guest.node}/tasks": [],
         f"{guest.node}/storage/{guest.storage}/content": [archive_of(guest, facts)],
         f"{guest.node}/vzdump/extractconfig": archived,
-        f"{guest.guest}/snapshot": [{"name": snapshot}],
-        f"{guest.guest}/snapshot/{snapshot}/config": config | {"description": facts.model_dump_json()},
+        f"{guest.guest}/snapshot": [],
+        f"{guest.node}/tasks/{quote(task, safe='')}/status": {
+            "type": "vzsnapshot",
+            "id": str(guest.vmid),
+            "status": "stopped",
+            "exitstatus": "OK",
+        },
     }
 
-    def reply(_method: str, path: str, **_fields: str | int) -> object:
+    def reply(method: str, path: str, **fields: str | int) -> object:
+        if (method, path) == ("POST", f"{guest.guest}/snapshot"):
+            assert fields["snapname"] == snapshot
+            responses[f"{path}/{snapshot}/config"] = config | {"description": fields["description"]}
+            return task
         return responses[path]
 
     with patch.object(guest, "ask", side_effect=reply):
@@ -157,6 +168,7 @@ def exercise_storage(host: ContainerHost, guest: GuestBackup) -> None:
         assert_pair(host, refused, ACCEPTED)
         assert_pair(host, original, ORIGINAL)
         host.overlay_step(OverlayStep("discard", original, refused))
+        assert host.lane_storage().overlay("state", original, refused).strip() == "absent"
         assert_pair(host, original, ORIGINAL)
 
         create_pair(host, facts, candidate, source=original)

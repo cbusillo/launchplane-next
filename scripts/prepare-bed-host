@@ -42,7 +42,7 @@ for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
     install_file "$control" "/etc/systemd/system/$unit" "deploy/odoo/$unit"
 done
 
-storage=/srv/launchplane/data
+storage=$(uv run python -c 'from launchplane.storage import DATA; print(DATA)')
 printf -v prepare 'cd /opt/launchplane-odoo/deploy/odoo && umask 077 && python3 host_access.py prepare %q %q %q %q' \
     "$name" "$scratch_port" "$storage" "$days"
 scratch_ip=$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$address")

@@ -298,9 +298,10 @@ def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its
         on_control(f"rm -f {folder}/builds.json")
     ended = request_ended(asked["id"], seconds=240)
     assert ended["stands"] == "done", ended
-    assert (ended["answer"]["outcome"], ended["answer"]["data_set"]) == ("switched", clone["data_set"])
+    assert (ended["answer"]["outcome"], ended["answer"]["data_set"]) == ("switched", clone["copy_of"])
     starts = [event["command"] for event in ended["events"] if event["command"] and event["command"]["verb"] == "start"]
     assert len([cmd for cmd in starts if cmd["container"].endswith("-update")]) == 1
     after = read_lane(PRODUCT, LANE)
     assert (after["build"], after["lead"], after["attachment"]) == (candidate, serving["lead"], serving["attachment"])
+    assert after["volumes"] == serving["volumes"]
     print(f"Request {asked['id']} reread clone {clone['data_set']} before database creation and switched after one update.")  # noqa: T201

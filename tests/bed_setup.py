@@ -97,8 +97,9 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     docker_address = on_bed(control, f"cat {root}/address")
     if urlsplit(docker_address).hostname != address:
         raise RuntimeError("The existing paired attachment does not point to the assigned scratch host.")
-    if on_bed(control, f"cat {root}/storage") != str(DATA):
+    if ready == "approved":
         subprocess.run([ROOT / "scripts/prepare-bed-storage", *scratch], check=True)  # noqa: S603
+    if on_bed(control, f"cat {root}/storage") != str(DATA):
         update = """import sys
 from pathlib import Path
 

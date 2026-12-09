@@ -3,6 +3,7 @@ import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest.mock import Mock, patch
 
 import docker
 from docker.models.containers import Container
@@ -10,8 +11,10 @@ from docker.models.containers import Container
 from launchplane.container_host import ContainerHost, RunOptions
 from launchplane.data_set import SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.docker_answers import CommandResult, tar_of
+from launchplane.guest_backup import GuestBackup
 from launchplane.host_logins import HostLogins
 from launchplane.host_secrets import HostSecrets
+from launchplane.steps import OverlayStep
 
 from .holds import Holds
 
@@ -47,6 +50,16 @@ class HeldHost(Held, ContainerHost):
     ) -> None:
         super().__init__(client, address, secrets=secrets, storage_root=storage_root, restricted=restricted)
         self.logins = HeldLogins(client, address, self.secrets, restricted=restricted)
+
+    def overlay_step(self, step: OverlayStep) -> None:
+        if step.operation != "seal" or step.facts is None or step.facts.lane == "production" or self.open_guest_backup() is not None:
+            super().overlay_step(step)
+            return
+        guest = Mock(spec=GuestBackup)
+        guest.heavy_tasks.return_value = []
+        guest.snapshot.return_value = None
+        with patch.object(self, "guest_backup", guest):
+            super().overlay_step(step)
 
     def create(self, options: RunOptions) -> Container:
         command = options.command
