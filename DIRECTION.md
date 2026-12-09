@@ -25,7 +25,7 @@ of product (Odoo and plain websites), each through one code path:
    backups; Launchplane leaves them alone.
 6. **Restore:**
    - Testing restores fresh data from the newest checked PBS backup of the
-     production LXC. The copy is scrubbed and checked before it serves.
+     production LXC. The copy is scrubbed and checked before it runs.
    - After a bad release, production runs the earlier build again on the
      data it has now. It never puts old data back. If the earlier build
      can't run on that data, stop and ask the Director.
@@ -55,7 +55,8 @@ An agent asks the Director before:
 - adding a job to the list above
 
 Everything else is ordinary engineering and needs no ceremony, including
-throwaway beds, testing and preview lanes nobody is using, and production
+testing and preview lanes under the overall direction's rule for them, and
+production
 Launchplane's own releases, which ship on the Director's standing acceptance
 after the full bed suite passes.
 
