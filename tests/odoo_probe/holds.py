@@ -6,7 +6,6 @@ from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 
@@ -36,10 +35,6 @@ def pause(point: str, target: str) -> bool:
             raise TimeoutError(f"The bed watch did not release {point}.")
         time.sleep(0.03)
     return True
-
-
-def replace(target: object, attribute: str, value: object) -> None:
-    patch.object(target, attribute, value).start()
 
 
 class Holds:
