@@ -487,7 +487,8 @@ class RequestStore:
         if not target["release_review_id"]:
             raise Refused("There is no earlier verified Client-accepted release.")
         cls.checked_data(previous)
-        cls.checked_data(target)
+        if target != previous:
+            cls.checked_data(target)
         accepted = cls.review_binding(target)
         if (
             target["product_id"] != original["product_id"]

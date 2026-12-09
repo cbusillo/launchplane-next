@@ -242,6 +242,7 @@ class MoveRequest(models.Model):
         "lane",
         "waiting_for",
         "rollback_of_id",
+        "replaced_by_id",
     )
     def _compute_wait(self) -> None:
         waiting = self.filtered(lambda row: row.stands == "waiting")
@@ -300,7 +301,8 @@ class MoveRequest(models.Model):
             row.wait_reason = reason or False
             row.wait_since = since or False
             row.blocked_by_id = previous or False
-            row.next_actor = "Director" if row.stands == Stands.FAILED and row["rollback_of_id"] else (actor if reason else False)
+            director = row.stands == Stands.FAILED and row["rollback_of_id"] and not row["replaced_by_id"]
+            row.next_actor = "Director" if director else (actor if reason else False)
             row.expected_by = deadline or False
             row.overdue = deadline is not None and now > deadline
 

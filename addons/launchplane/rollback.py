@@ -15,13 +15,13 @@ from launchplane.secret_boundary import JsonValue
 
 from .backup_work import ProductionStorage
 from .boundary import process_secrets
-from .controllers import current, json_response
+from .controllers import current, has_browser_session, json_response
 from .description import product_description
 from .hosts import lane_host
 from .moves import SLUG, cancel_request, release_work
 from .operations import Reply, forward_operation
 from .people import is_director
-from .release_reviews import ReleaseReading, ReviewNotReady, assignments, observe
+from .release_reviews import ReleaseReading, ReviewNotReady, assignments, lane_work_wait, observe
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
 from .reviews import review_lock
@@ -93,6 +93,13 @@ def replay(env: api.Environment, product: Product, original: MoveRequest, digest
         or row["release_client_id"] != product["client_id"]
     ):
         raise Refused("This key belongs to another request. Use a new key.")
+    replacement: MoveRequest = row["replaced_by_id"]
+    if (
+        replacement.release_retry
+        and replacement["rollback_of_id"] == original
+        and replacement["rollback_to_id"] == row["rollback_to_id"]
+    ):
+        return replacement
     return row
 
 
@@ -122,8 +129,10 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
     )
     if finished:
         return rollback_reply(finished)
-    confirm_original(env, product, original)
     target = RequestStore.rollback_target(original)
+    if blocker := release_work(RequestStore.review_binding(target))[:1]:
+        raise lane_work_wait(blocker, env)
+    confirm_original(env, product, original)
     try:
         reading = observe(env, product, str(target.build))
     except ReviewNotReady:
@@ -151,8 +160,10 @@ def keep_rollback(
             return rollback_reply(previous)
         target = store.rollback_target(original)
         review = store.review_binding(target)
-        if release_work(review, lock=True) or not try_lane_turn(env, name, "production"):
-            raise ReviewNotReady("Another operation is waiting or working on testing or production.", "Lane worker")
+        if blocker := release_work(review, lock=True)[:1]:
+            raise lane_work_wait(blocker, env)
+        if not try_lane_turn(env, name, "production"):
+            raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
         active = confirm_original(env, product, original)
         proof = reading.proof
         if (
@@ -217,7 +228,7 @@ def rollback_from_session(env: api.Environment, values: dict[str, JsonValue]) ->
 
 
 def signed_in_director() -> bool:
-    return current.session.uid == current.env.uid and "Authorization" not in current.httprequest.headers and is_director(current.env)
+    return has_browser_session() and is_director(current.env)
 
 
 class Rollbacks(http.Controller):
