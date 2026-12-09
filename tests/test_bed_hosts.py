@@ -605,9 +605,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 root = Path(sys.argv[1])
+retiring = Path(sys.argv[2])
 current = root / "current"
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-context.load_cert_chain(current / "cert.pem", current / "key.pem")
+context.load_cert_chain(retiring / "cert.pem", retiring / "key.pem")
 print("loaded", flush=True)
 if not sys.stdin.readline():
     raise SystemExit("The retired credential probe was not requested.")
@@ -626,8 +627,8 @@ with closing(HTTPSConnection(address.hostname, address.port, timeout=5, context=
 
 
 @contextmanager
-def check_retired_web_key(root: str) -> Generator[Callable[[], None]]:
-    command = shlex.join(["python3", "-c", PROBE_RETIRED_WEB, root])
+def check_retired_web_key(root: str, retiring: str) -> Generator[Callable[[], None]]:
+    command = shlex.join(["python3", "-c", PROBE_RETIRED_WEB, root, retiring])
     with subprocess.Popen(  # noqa: S603
         [*CONTROL_SHELL, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as process:
@@ -674,10 +675,10 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
     root = f"{DEPLOY}/tls/hosts/{ATTACHED}"
     with people_on_host(host) as people, ExitStack() as restore:
         visitors = [people[key]["login"] for key in ("first", "second")]
-        previous = on_control(f"readlink -f {root}/current").strip()
-        old_web_is_refused = restore.enter_context(check_retired_web_key(root))
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
         on_control("systemctl stop launchplane-host-renewal.timer")
+        previous = on_control(f"readlink -f {root}/current").strip()
+        old_web_is_refused = restore.enter_context(check_retired_web_key(root, previous))
         server = "/etc/launchplane-docker-tls/server/current"
         peer(f"openssl x509 -checkend 0 -noout -in {server}/cert.pem >/dev/null")
         docker_start = "systemctl show -p MainPID -p ActiveEnterTimestampMonotonic docker.service"
