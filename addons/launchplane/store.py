@@ -1089,12 +1089,6 @@ class RequestStore:
             elif not row.restore_failed and snapshot.received and BackupFacts.model_validate(row["facts"]) == snapshot.facts:
                 row.replica_problem = False
 
-    def restorable_guids(self, product: int) -> set[str]:
-        with self.transaction() as env:
-            verified = records(env, Backup).search([("product_id", "=", product), ("replica_problem", "=", False)])
-            restored = verified.filtered(lambda row: bool(row.testing_data_set))
-            return {str(row.guid) for row in restored or verified}
-
     def restore_failed(self, product: int, snapshot: Snapshot) -> bool:
         with self.transaction() as env:
             return bool(self.backup_record(records(env, Backup), product, snapshot).restore_failed)
@@ -1126,10 +1120,6 @@ class RequestStore:
     def eligible_replica(self, product: int, found: list[Snapshot]) -> Snapshot | None:
         verified = self.verified_replicas(product, found)
         return verified[0].snapshot if verified else None
-
-    def incremental_replica(self, product: int, found: list[Snapshot]) -> Snapshot | None:
-        newest = next(iter(found), None)
-        return newest if newest is not None and self.can_use_replica(product, newest) else None
 
     def verified_replicas(self, product: int, found: list[Snapshot]) -> list[VerifiedBackup]:
         with self.transaction() as env:

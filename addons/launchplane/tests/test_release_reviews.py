@@ -16,9 +16,10 @@ from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVari
 from requests import Response
 
 import launchplane.git_host as git_host
-from launchplane.act import RefreshWaiting, Stopped
+from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError
+from launchplane.guest_backup import GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verdict
 from launchplane.judge import Work
@@ -38,7 +39,7 @@ from ..release_reviews import ReleaseReading
 from ..reports import Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
-from ..self_move import BedLanes, InvitationRefresh
+from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..store import RequestStore, set_testing_hold, try_lane_turn
 from .test_boundary import reader_key
 
@@ -810,7 +811,12 @@ class TestReleaseReviews(HttpCase):
     def test_manual_refresh_does_not_reuse_a_recent_copy_of_displaced_production_data(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "new-source")
         newer = self.production_source.model_copy(update={"data_set": "new-production"})
-        fresh = replace(self.proof.snapshot, facts=self.proof.snapshot.facts.model_copy(update={"data_set": "new-production"}))
+        fresh = replace(
+            self.proof.snapshot,
+            name="pbs:backup/ct/120/fresh",
+            guid="pbs:backup/ct/120/fresh",
+            facts=self.proof.snapshot.facts.model_copy(update={"data_set": "new-production"}),
+        )
         lanes = object.__new__(BedLanes)
         lanes.store = self.store
         lanes.scratch = Mock()
@@ -1029,6 +1035,25 @@ class TestReleaseReviews(HttpCase):
             lanes.verify_release_testing(Mock(switching=True, facts=self.proof.snapshot.facts), self.proof, check)
             tested.assert_called_with(self.proof)
             testing.assert_not_called()
+
+    def test_pbs_failure_defers_an_in_window_release_and_invalid_tasks_stop_before_close(self) -> None:
+        waiting = Mock()
+        verify = Mock(side_effect=RefreshWaiting("PBS could not answer.", "Storage operator"))
+        check = release_backup_check(verify, waiting)
+        with cast(TestCase, self).assertRaises(RefreshWaiting):
+            check(before_close=True)
+        waiting.assert_not_called()
+        with cast(TestCase, self).assertRaises(HostBackupWaiting):
+            check()
+        waiting.assert_called_once_with(BackupRefusal.UNREAD)
+        verify.side_effect = GuestBackupTaskFailed("Start a new request after a failed PBS task.")
+        with cast(TestCase, self).assertRaisesRegex(Stopped, "new request"):
+            check(before_close=True)
+        verify.side_effect = None
+        check(before_close=True)
+        calls = verify.call_count
+        check()
+        self.assertEqual(verify.call_count, calls)
 
     def test_accepted_retry_with_unavailable_proof_waits_even_if_testing_has_moved(self) -> None:
         lanes = object.__new__(BedLanes)

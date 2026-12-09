@@ -30,7 +30,6 @@ class Snapshot:
     created: datetime
     facts: BackupFacts
     received: bool = False
-    copy_owner: str | None = None
 
     def matches(self, received: Snapshot) -> bool:
         return (self.guid, self.created, self.facts) == (received.guid, received.created, received.facts)
