@@ -46,13 +46,19 @@ UPDATE_DEADLINE_SECONDS: Final = 600
 CHECK: Final = """\
 import hashlib, json
 want = json.loads({want!r})
-installed = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
-if missing := sorted(set(want["modules"]) - installed):
-    raise SystemExit(f"The database {{env.cr.dbname}} does not have these modules installed: {{', '.join(missing)}}.")
+if missing := sorted(set(want["modules"]) - loaded_modules):
+    raise SystemExit(f"The database {{env.cr.dbname}} did not load these modules: {{', '.join(missing)}}.")
 read = [hashlib.sha256(each.raw).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
 if read != [want["sha256"]]:
     raise SystemExit(f"The attachment {{want['attachment']}} of the database {{env.cr.dbname}} must be there once with the "
                      f"SHA-256 {{want['sha256']}}. Read through Odoo from its file, it has: {{', '.join(read) or 'none'}}.")
+"""
+
+CHECK_REGISTRY: Final = """\
+loaded_modules = env.registry._init_modules
+installed_modules = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
+if missing := sorted(installed_modules - loaded_modules):
+    raise SystemExit(f"The installed modules could not be loaded: {', '.join(missing)}.")
 """
 
 TESTING_FILES_CHECK: Final = """\
@@ -374,7 +380,7 @@ set -eu
 entry=$(find {FILES_PATH} -mindepth 1 -printf x -quit)
 if [ -n "$entry" ]; then echo 'The files volume contains an entry. First start left it alone.'; exit 1; fi
 {install}
-exec {SERVER} shell --no-http --log-level=error <<'ODOO'
+exec {self.shell} <<'ODOO'
 import secrets
 env["ir.attachment"].create({{"name": {self.attachment!r}, "raw": {self.first_start.attachment!r}}})
 env.ref("base.user_admin").password = secrets.token_urlsafe(48)
@@ -386,7 +392,15 @@ ODOO
 
     @property
     def run(self) -> Run:
-        return Run((SERVER,), SETTINGS | {"ODOO_ADDONS_PATH": ",".join(self.addons_path)}, USER, FILES_PATH)
+        return Run((SERVER,), SETTINGS | {"ODOO_ADDONS_PATH": self.addon_paths}, USER, FILES_PATH)
+
+    @property
+    def addon_paths(self) -> str:
+        return ",".join(self.addons_path)
+
+    @property
+    def shell(self) -> str:
+        return shlex.join((SERVER, "shell", f"--addons-path={self.addon_paths}", "--no-http", "--log-level=error"))
 
     # Run by the build before its server is started: with a login, the files and no way out, and no scheduled job is run.
     @property
@@ -401,15 +415,16 @@ ODOO
     def check_data(self, modules: list[str]) -> tuple[str, ...]:
         expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
         script = CHECK.format(want=json.dumps(expected))
-        return "sh", "-c", f"exec {SERVER} shell --no-http --log-level=error <<'CHECK'\n{script}CHECK\n"
+        return "sh", "-c", f"exec {self.shell} <<'CHECK'\n{CHECK_REGISTRY}{script}CHECK\n"
 
     @property
     def scrub(self) -> tuple[str, ...]:
+        neutralize = shlex.join((SERVER, "neutralize", f"--addons-path={self.addon_paths}", "-d", DATABASE_NAME))
         return (
             "sh",
             "-ec",
-            f"{shlex.join(('python3', '-c', SCRUB_FILES, FILES_PATH))}\n{SERVER} neutralize -d {DATABASE_NAME}\n"
-            f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\npattern = {CREDENTIAL!r}\n"
+            f"{shlex.join(('python3', '-c', SCRUB_FILES, FILES_PATH))}\n{neutralize}\n"
+            f"exec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
             f"rules = {self.testing.anonymize!r}\n{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
         )
 
@@ -425,7 +440,7 @@ ODOO
         return (
             "sh",
             "-c",
-            f"exec {SERVER} shell --no-http --log-level=error <<'ODOO'\nimport json, os\n{rules}\n"
+            f"exec {self.shell} <<'ODOO'\nimport json, os\n{CHECK_REGISTRY}{rules}\n"
             'values = settings["parameters"] | {key: os.environ[var] for key, var in settings["credentials"].items()}\n'
             f"{ANONYMIZATION}{APPROVED_TEST_JOBS}{APPROVED_SIGN_IN}{script}ODOO\n",
         )
