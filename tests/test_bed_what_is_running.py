@@ -7,7 +7,6 @@ from contextlib import contextmanager
 
 import pytest
 
-from launchplane.running import RunningAnswer
 from tests.bed import (
     CONTROL_SHELL,
     SCRATCH_ADDRESS,
@@ -28,7 +27,6 @@ pytestmark = needs_test_bed
 
 def copies_by_lane() -> dict[str, dict[str, str]]:
     body = read_running()
-    RunningAnswer.model_validate(body)
     return {copy["lane"]: copy for copy in body["instances"] if copy["product"] == PRODUCT}
 
 

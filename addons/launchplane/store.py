@@ -895,7 +895,7 @@ class RequestStore:
             requests = records(env, MoveRequest)
             lane = requests.search([*self.on_host(), ("product", "=", step.target.product), ("lane", "=", step.target.lane)])
             if records(env, EventRecord).search_count(
-                [("attempt_id.request_id", "in", lane.ids), ("did", "=", named(step)), ("error", "=", False)], limit=1
+                [("attempt_id.request_id", "in", lane.ids), ("saved_did", "=", named(step)), ("saved_error", "=", False)], limit=1
             ):
                 return True
             origin = lane.filtered(lambda row: row.generation == step.found.first_start_generation)

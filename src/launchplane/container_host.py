@@ -427,7 +427,7 @@ class ContainerHost:
             found = self.described(lane)
             networks, volumes = self.list_networks(), self.list_marked("volumes", lane)
             system = self.system_information() if found.has_part("background-service") else None
-        on_host, held = on_host_from(found, networks, volumes, system), logins_held(found)
+        on_host, held = on_host_from(found, networks, volumes, system, lane=lane), logins_held(found)
         generations = self.inventory_generations(on_host) if self.inventory_generations else None
 
         def needs_details(part: DataSet | RunningInstance) -> bool:
