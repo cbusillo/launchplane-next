@@ -98,9 +98,9 @@ def test_odoo_proof_requires_the_provider_record_to_match_the_test_account(devel
     env.__getitem__.side_effect = {
         "ir.module.module": modules,
         service.check_model: provider,
-        "example.check": records,
+        "res.company": records,
     }.__getitem__
-    provider.action_verify_connection.return_value = {"res_model": "example.check", "res_id": 42}
+    provider.action_verify_connection.return_value = {"res_model": "res.company", "res_id": 42}
     records.browse.return_value.exists.return_value = returned
     returned.__len__.return_value = 1
     returned.__getitem__.side_effect = {"development_store": development_store}.__getitem__
