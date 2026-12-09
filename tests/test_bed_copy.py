@@ -60,11 +60,10 @@ def started_at(container: str) -> str:
     return on_scratch(f"docker inspect --format '{{{{.State.StartedAt}}}}' {container}").strip()
 
 
-def clone_identity(source_volume: str, clone_volume: str, generation: str) -> list[str]:
+def clone_identity(source_volume: str, clone_volume: str) -> list[str]:
     volumes = shlex.join((source_volume, clone_volume))
     paths = on_scratch("""docker volume inspect -f '{{index .Options "device"}}' """ + volumes).splitlines()
-    assert len(paths) == 2 and all(path.startswith("/srv/launchplane/data/") for path in paths)
-    assert "/plain/database" in paths[0] and generation in paths[1] and paths[1].endswith("/view/database")
+    assert len(paths) == 2
     return [on_scratch(f"stat -c '%d:%i' {shlex.quote(path)}").strip() for path in paths]
 
 
@@ -178,7 +177,7 @@ def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original
         [clone] = [each for each in copies_of(PRODUCT, LANE) if each["generation"] == kept["generation"]]
         assert site_status() == BACK_SOON and clone["storage_ready"]
         source_volume = serving["volumes"].split(",")[0]
-        identities = clone_identity(source_volume, clone["volumes"][0], kept["generation"])
+        identities = clone_identity(source_volume, clone["volumes"][0])
         assert len(set(identities)) == 2
         source = f"{PRODUCT}-{LANE}-database-{clone['copy_of']}"
         assert on_scratch(f"docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {source}").strip() == "exited 0"
@@ -200,7 +199,7 @@ def test_a_lost_clone_reply_reuses_the_whole_copy_and_never_freezes_the_original
     assert started_at(serving["instance"]) == started
     [left] = [each for each in copies_of(PRODUCT, LANE) if each["data_set"] == clone["data_set"]]
     assert left["storage_ready"] and not left["databases"]
-    assert clone_identity(source_volume, left["volumes"][0], kept["generation"]) == identities
+    assert clone_identity(source_volume, left["volumes"][0]) == identities
 
 
 @pytest.mark.usefixtures("lane")

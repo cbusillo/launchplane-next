@@ -125,7 +125,7 @@ With the assigned control URL and shell settings exported, run the checker's ass
 ./scripts/setup-bed-tests -- uv run pytest @bed-1.args -v --durations=0 --tb=short
 ```
 
-The command deploys with the executor and first-start probes, prepares the people test site, and obtains a temporary bearer. It checks the pinned TK fixture images on scratch and fetches any missing images using the existing read-only `deploy/odoo/private/registry.env` on the checkout or control. The temporary Docker auth file stays on control and is removed after the pull. The test process gets the same environment on an enrolled or plain Compose bed. Export mode keeps the bearer in an operator-only file. The generated exports read that file, and `--revoke` removes the key and file. Apply the exports with shell tracing off.
+The command deploys with the executor and first-start probes, prepares the people test site, and obtains a temporary bearer. It checks the pinned TK fixture images on scratch and fetches any missing images with the existing read-only registry credential. Set `LAUNCHPLANE_BED_REGISTRY_ENV` to that file in place, or use `deploy/odoo/private/registry.env` in the checkout. The temporary Docker auth file stays on control and is removed after the pull. The test process gets the same environment on an enrolled or plain Compose bed. Export mode keeps the bearer in an operator-only file. The generated exports read that file, and `--revoke` removes the key and file. Apply the exports with shell tracing off.
 
 ```sh
 bed_settings=$(./scripts/setup-bed-tests) || exit
@@ -134,6 +134,8 @@ trap './scripts/setup-bed-tests --revoke' EXIT
 ```
 
 Testing refresh on a throwaway bed needs an invented production LXC with a checked PBS archive. Use the prepared production host binding and existing pool token described in [Copying a lane’s data](copying.md#attach-a-disposable-bed). The scratch guest uses its normal data folder.
+
+On an existing allocated bed, setup updates the paired scratch attachment to the data folder after checking its identity. The ordinary bed split checks native overlays and PBS restore with invented archive data. A production-like host proof uses the existing pool token on a disposable LXC.
 
 | Setting | Used for |
 | --- | --- |
