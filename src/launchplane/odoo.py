@@ -328,6 +328,8 @@ if ("auth_totp_device", "key") in columns:
     env.cr.execute("DELETE FROM auth_totp_device")
 if "iap.account" in env:
     env["iap.account"].sudo().search([]).unlink()
+if ("ir_attachment", "access_token") in columns:
+    env.cr.execute("UPDATE ir_attachment SET access_token = NULL WHERE access_token IS NOT NULL")
 if ("website", "website_slide_google_app_key") in columns:
     env.cr.execute("UPDATE website SET website_slide_google_app_key = NULL WHERE website_slide_google_app_key IS NOT NULL")
 if "auth.oauth.provider" in env:
