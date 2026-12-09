@@ -46,8 +46,9 @@ UPDATE_DEADLINE_SECONDS: Final = 600
 CHECK: Final = """\
 import hashlib, json
 want = json.loads({want!r})
-if missing := sorted(set(want["modules"]) - loaded_modules):
-    raise SystemExit(f"The database {{env.cr.dbname}} did not load these modules: {{', '.join(missing)}}.")
+installed = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
+if missing := sorted(set(want["modules"]) - installed):
+    raise SystemExit(f"The database {{env.cr.dbname}} does not have these modules installed: {{', '.join(missing)}}.")
 read = [hashlib.sha256(each.raw).hexdigest() for each in env["ir.attachment"].search([("name", "=", want["attachment"])])]
 if read != [want["sha256"]]:
     raise SystemExit(f"The attachment {{want['attachment']}} of the database {{env.cr.dbname}} must be there once with the "
@@ -415,7 +416,7 @@ ODOO
     def check_data(self, modules: list[str]) -> tuple[str, ...]:
         expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
         script = CHECK.format(want=json.dumps(expected))
-        return "sh", "-c", f"exec {self.shell} <<'CHECK'\n{CHECK_REGISTRY}{script}CHECK\n"
+        return "sh", "-c", f"exec {self.shell} <<'CHECK'\n{script}CHECK\n"
 
     @property
     def scrub(self) -> tuple[str, ...]:
