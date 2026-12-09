@@ -718,7 +718,7 @@ class Lanes:
             return self.seal_overlay(action, witness, forward)
         if isinstance(action, steps.VerifyReleaseBackup):
             if verify_backup is None:
-                raise Stopped("No local release snapshot verifier was supplied for the accepted release.")
+                raise Stopped("No PBS backup verifier was supplied for the accepted release.")
             try:
                 verify_backup(action)
             except HostBackupWaiting as error:

@@ -170,8 +170,11 @@ class GuestBackup:
         entries = TypeAdapter(list[dict[str, object]]).validate_python(
             self.ask("GET", f"{root}/list", volume=snapshot.name, filepath="/")
         )
-        names = {name for entry in entries if entry.get("leaf") in (False, 0) and isinstance(name := entry.get("text"), str)}
-        roots = names & {"root.mpxar.didx", "root.pxar.didx"}
+        roots: set[str] = set()
+        for entry in entries:
+            name = entry.get("text")
+            if isinstance(name, str) and name in ("root.mpxar.didx", "root.pxar.didx") and entry.get("leaf") in (False, 0):
+                roots.add(name)
         if len(roots) != 1:
             raise GuestBackupError("PBS did not identify one archived LXC filesystem.")
         [archive_root] = roots
