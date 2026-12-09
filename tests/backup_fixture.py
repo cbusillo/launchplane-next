@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from launchplane.storage import DATA
+
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 ALLOCATION = "/etc/launchplane-bed-allocation"
 
@@ -42,7 +44,7 @@ class Bed:
 
     @property
     def root(self) -> str:
-        return "/srv/launchplane/data"
+        return str(DATA)
 
     def environment(self) -> dict[str, str]:
         return {

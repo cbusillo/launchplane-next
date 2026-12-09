@@ -1,8 +1,19 @@
 from pathlib import Path
+from subprocess import CalledProcessError
 
-from tests.bed import needs_test_bed, odoo_shell
+import pytest
+
+from tests.bed import needs_test_bed, odoo_exec, odoo_shell
 
 pytestmark = needs_test_bed
+
+
+def test_release_overlay_and_pbs_restore_use_the_deployed_storage() -> None:
+    probe = Path(__file__).with_name("bed_release_storage.py").read_text()
+    try:
+        odoo_exec("worker", "/venv/bin/python", "-", given=probe)
+    except CalledProcessError as error:
+        pytest.fail(error.stderr or error.stdout, pytrace=False)
 
 
 EGRESS_PROOF = """

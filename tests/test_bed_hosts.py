@@ -15,6 +15,7 @@ import requests
 
 from launchplane.secret_boundary import SECRET_REMOVED
 from tests.bed import (
+    CONTROL_SHELL,
     LAUNCHPLANE_URL,
     SCRATCH_ADDRESS,
     TEST_WEBSITE,
@@ -79,11 +80,19 @@ def attach(*, activate: bool = True) -> int:
 
 
 @contextmanager
-def people_on_host(host: int, *, background: bool = False) -> Generator[dict[str, dict[str, str]]]:
+def host_accounts() -> Generator[dict[str, dict[str, str]]]:
     prefix = f"hosts-{uuid4().hex[:8]}"
     setup = "from odoo.addons.launchplane.tests.people import prepare, remove"
     accounts = json.loads(odoo_shell(f"{setup}\nimport json\nprint(json.dumps(prepare(env, {prefix!r})))"))
     try:
+        yield accounts
+    finally:
+        odoo_shell(f"{setup}\nremove(env, {prefix!r})")
+
+
+@contextmanager
+def people_on_host(host: int, *, background: bool = False) -> Generator[dict[str, dict[str, str]]]:
+    with host_accounts() as accounts, ExitStack() as cleanup:
         for key in ("first", "second"):
             account = accounts[key]
             values = {"host_id": host} | (
@@ -92,17 +101,18 @@ def people_on_host(host: int, *, background: bool = False) -> Generator[dict[str
                 else {}
             )
             odoo_shell(f'env["launchplane.product"].browse({account["product"]}).write({values!r})\nenv.cr.commit()')
-            assert ask_and_wait(f"/lanes/{account['login']}/testing/move", {"build": WEBSITE_A})[0] == 200
+            path = f"/lanes/{account['login']}/testing"
+            cleanup.callback(retire_host_fixture, path)
+            assert ask_and_wait(f"{path}/move", {"build": WEBSITE_A})[0] == 200
         yield accounts
-    finally:
-        for key in ("first", "second"):
-            assert ask_and_wait(f"/lanes/{accounts[key]['login']}/testing/retire", {})[0] == 200
-        odoo_shell(f"{setup}\nremove(env, {prefix!r})")
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_ENROLLED_ATTACH_PROOF"), reason="requires a fresh attachment on enrolled control")
-def test_enrolled_attachment_reports_the_executor_failure_and_recovers() -> None:
-    on_control("systemctl is-active --quiet launchplane-control-host.service")
+def retire_host_fixture(path: str) -> None:
+    assert ask_and_wait(f"{path}/retire", {})[0] == 200
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_FRESH_ATTACH_PROOF"), reason="requires a fresh host attachment")
+def test_fresh_attachment_reports_the_executor_failure_and_recovers(renewal_card: Callable[[int], dict[str, str]]) -> None:
     host = int(
         odoo_shell(f"""
 administrator = env.ref('base.user_admin')
@@ -179,13 +189,10 @@ def attached_address() -> str:
     return on_control(f"cat {DEPLOY}/tls/hosts/{ATTACHED}/address").strip()
 
 
-def renewal_card(host: int) -> dict[str, str]:
-    result = odoo_shell(f"""
-import json
-row = env["launchplane.host"].with_user(env.ref("base.user_admin")).browse({host})
-print(json.dumps(row.read({ROLE_FIELDS!r})[0]))
-""")
-    return json.loads(result)
+@pytest.fixture(scope="module")
+def renewal_card() -> Generator[Callable[[int], dict[str, str]]]:
+    with host_accounts() as accounts, signed_in(accounts["staff"]) as viewer:
+        yield lambda host: rpc(viewer, "launchplane.host", "read", [[host], ROLE_FIELDS])["result"][0]
 
 
 def test_a_cut_or_empty_trust_proposal_leaves_the_active_issuer_working() -> None:
@@ -308,7 +315,7 @@ def test_the_web_key_cannot_drive_the_renewal_inbox() -> None:
     on_control(f"docker exec {web} test ! -e /run/launchplane/executor-tls")
 
 
-def test_host_card_names_a_worker_which_is_still_stopped_after_restart() -> None:
+def test_host_card_names_a_worker_which_is_still_stopped_after_restart(renewal_card: Callable[[int], dict[str, str]]) -> None:
     host = attach()
     address = socket.gethostbyname(PEER_ADDRESS)
     with people_on_host(host) as people, stopped_executor() as worker:
@@ -411,7 +418,11 @@ record.write_text(json.dumps(document))
         [late] = rpc(staff, "launchplane.host", "read", [[host], ROLE_FIELDS])["result"]
         assert late["condition"] in {"Stuck", "Down"} and "behind its check window" in late["problem"]
         agent = int(people["agent"]["user"])
-        condition = odoo_shell(f"print(env['launchplane.host'].with_user({agent}).browse({host}).condition)")
+        condition = odoo_shell(
+            f"import os\nos.environ['LAUNCHPLANE_HOST_OPERATIONS'] = '1'\n"
+            f"print(env['launchplane.host'].with_user({agent}).browse({host}).condition)",
+            executor=True,
+        )
         assert condition.strip() in {"Stuck", "Down"}
         on_control("systemctl start launchplane-host-renewal.service")
 
@@ -443,7 +454,9 @@ env.cr.commit()
         assert row["error"] in (False, None, SECRET_REMOVED)
 
 
-def test_host_card_reports_a_stopped_background_service_and_unregistered_product() -> None:
+def test_host_card_reports_a_stopped_background_service_and_unregistered_product(
+    renewal_card: Callable[[int], dict[str, str]],
+) -> None:
     host = attach()
     with people_on_host(host, background=True) as people, ExitStack() as cleanup:
         name = people["first"]["login"]
@@ -497,7 +510,9 @@ def held_docker_call(request: Callable[[str], str], caller: Callable[[str], str]
 
 
 @pytest.mark.parametrize("target", ["other", "current"])
-def test_revocation_survives_stale_trust_and_closes_in_flight_calls(target: str) -> None:
+def test_revocation_survives_stale_trust_and_closes_in_flight_calls(
+    target: str, renewal_card: Callable[[int], dict[str, str]]
+) -> None:
     host = attach()
     token = uuid4().hex
     root = f"{DEPLOY}/tls/hosts/{ATTACHED}"
@@ -580,6 +595,55 @@ def executor_wait(root: str, name: str, token: str | None = None) -> str:
     )
 
 
+PROBE_RETIRED_WEB = """
+import ssl
+import sys
+from contextlib import closing
+from http.client import HTTPSConnection
+from pathlib import Path
+from urllib.parse import urlsplit
+
+root = Path(sys.argv[1])
+retiring = Path(sys.argv[2])
+current = root / "current"
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+context.load_cert_chain(retiring / "cert.pem", retiring / "key.pem")
+print("loaded", flush=True)
+if not sys.stdin.readline():
+    raise SystemExit("The retired credential probe was not requested.")
+context.load_verify_locations(current / "ca.pem")
+address = urlsplit((root / "address").read_text().strip())
+with closing(HTTPSConnection(address.hostname, address.port, timeout=5, context=context)) as connection:
+    try:
+        connection.request("GET", "/_ping")
+        with connection.getresponse() as answer:
+            print(answer.status)
+    except ssl.SSLError as error:
+        if (error.reason or "").rsplit("_ALERT_", 1)[-1] not in ("CERTIFICATE_REQUIRED", "BAD_CERTIFICATE", "UNKNOWN_CA"):
+            raise
+        print("refused at TLS")
+"""
+
+
+@contextmanager
+def check_retired_web_key(root: str, retiring: str) -> Generator[Callable[[], None]]:
+    command = shlex.join(["python3", "-c", PROBE_RETIRED_WEB, root, retiring])
+    with subprocess.Popen(  # noqa: S603
+        [*CONTROL_SHELL, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as process:
+        try:
+            assert process.stdout is not None and process.stdout.readline().strip() == "loaded"
+
+            def check() -> None:
+                answer, _ = process.communicate(input="check\n", timeout=15)
+                assert process.returncode == 0 and answer.strip() in ("403", "refused at TLS"), answer
+
+            yield check
+        finally:
+            if process.poll() is None:
+                process.terminate()
+
+
 def renew_server_for_proof() -> None:
     old_server = peer(f"readlink -f {SERVER}/current")
     command = """
@@ -603,17 +667,17 @@ apply()
     assert on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")).strip() == "OK"
 
 
-def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interrupting_two_sites() -> None:
+def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interrupting_two_sites(
+    renewal_card: Callable[[int], dict[str, str]],
+) -> None:
     host = attach()
     root = f"{DEPLOY}/tls/hosts/{ATTACHED}"
     with people_on_host(host) as people, ExitStack() as restore:
         visitors = [people[key]["login"] for key in ("first", "second")]
-        previous = on_control(
-            f'umask 077; d=$(mktemp -d /run/launchplane-renewal.XXXXXX); cp -p {root}/current/*.pem "$d/"; echo "$d"'
-        ).strip()
-        restore.callback(on_control, f"rm -rf {shlex.quote(previous)}")
         restore.callback(on_control, "systemctl start launchplane-host-renewal.timer")
         on_control("systemctl stop launchplane-host-renewal.timer")
+        previous = on_control(f"readlink -f {root}/current").strip()
+        old_web_is_refused = restore.enter_context(check_retired_web_key(root, previous))
         server = "/etc/launchplane-docker-tls/server/current"
         peer(f"openssl x509 -checkend 0 -noout -in {server}/cert.pem >/dev/null")
         docker_start = "systemctl show -p MainPID -p ActiveEnterTimestampMonotonic docker.service"
@@ -633,9 +697,7 @@ def test_the_timer_renews_with_both_roles_and_refuses_the_old_key_without_interr
             with held_docker_call(lambda container: executor_wait(root, container), on_control) as (name, call):
                 renew_due_for_proof()
                 on_control(f"openssl x509 -checkend 0 -noout -in {shlex.quote(previous)}/cert.pem")
-                on_control(f"cp -L {root}/current/ca.pem {shlex.quote(previous)}/ca.pem")
-                failure = on_control(f"({credential(previous)}) >/dev/null 2>&1 && echo accepted || echo refused")
-                assert failure.strip() == "refused"
+                old_web_is_refused()
                 assert not call.done()
                 peer(f"docker stop -t 0 {name}")
                 assert call.result(timeout=8).strip() == "completed"
@@ -684,30 +746,6 @@ def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
 
     assert passes()
     assert ask("/running")[0] == 200
-    host = attach()
-    reader_request = json.dumps(
-        {
-            "operation": "inventory",
-            "user": int(odoo_shell("print(env.ref('base.user_admin').id)")),
-            "context": {},
-            "arguments": {"host": host},
-        }
-    )
-    reader = shlex.join(
-        [
-            "docker",
-            "exec",
-            os.environ["LAUNCHPLANE_CONTROL_CONTAINER"],
-            "curl",
-            "-fsS",
-            "--unix-socket",
-            "/run/launchplane-operations/reader.sock",
-            "--json",
-            reader_request,
-            "http://localhost/",
-        ]
-    )
-
     web = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
     started = f"docker inspect --format '{{{{.State.StartedAt}}}}' {web}"
     before = on_control(started)
@@ -734,17 +772,22 @@ def test_database_aware_outside_monitor_recovers_after_database_stops() -> None:
     recovered = finish_move()
     domain = [("product", "=", TEST_WEBSITE), ("lane", "=", "website"), ("id", ">", previous)]
     assert json.loads(odoo_shell(f'print(env["launchplane.request"].search({domain!r}).ids)')) == [recovered]
-    inventory = json.loads(on_control(reader))
-    assert inventory["status"] == 200, inventory["body"]
     assert on_control(started) == before
-    wait_for(lambda: ask("/running", timeout=20)[0] == 200, 30)
+
+    def inventory_recovers() -> bool:
+        status, inventory = ask("/running", timeout=20)
+        return status == 200 and any(lane["product"] == TEST_WEBSITE for lane in inventory["lanes"])
+
+    wait_for(inventory_recovers, 30)
 
 
 @pytest.mark.skipif(
     os.getenv("LAUNCHPLANE_HOST_REBOOT_PROOF") != "1" or not os.getenv("LAUNCHPLANE_SCRATCH_REBOOT_SHELL"),
     reason="requires the seat's Proxmox reboot command for the assigned scratch",
 )
-def test_a_scratch_reboot_recovers_the_products_and_the_control_worker_starts_after_reboot() -> None:
+def test_a_scratch_reboot_recovers_the_products_and_the_control_worker_starts_after_reboot(
+    renewal_card: Callable[[int], dict[str, str]],
+) -> None:
     host = attach()
     with people_on_host(host) as people:
         product = people["first"]["login"]

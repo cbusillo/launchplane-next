@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$1
+if [[ ${scratch##*/} != lp-scratch-tb* ]]; then
+    echo 'Use the assigned throwaway scratch helper.' >&2
+    exit 2
+fi
+read -r storage image < <(uv run python -c 'from launchplane.storage import DATA, OVERLAY_IMAGE; print(DATA, OVERLAY_IMAGE)')
+printf -v command 'bash -s -- %q %q' "$storage" "$image"
+"$scratch" "$command" <<'SH'
+set -eu
+storage=$1 image=$2
+install -d -m 0700 "$storage"
+docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
+image_id=$(docker image inspect --format '{{.Id}}' "$image")
+reader=launchplane-folder-reader
+observed=$(docker container inspect \
+    --format '{{.Image}}{{range .Mounts}} {{.Source}} {{.Destination}} {{.RW}}{{end}}' "$reader" 2>/dev/null || true)
+if [[ $observed == "$image_id $storage $storage false" ]]; then
+    docker container start "$reader" >/dev/null
+    exit 0
+fi
+if [[ -n $observed ]]; then docker container rm --force "$reader" >/dev/null; fi
+docker run --pull never --detach --name "$reader" --network none --read-only --restart always \
+    --cap-drop ALL --cap-add DAC_OVERRIDE \
+    --mount "type=bind,src=$storage,dst=$storage,readonly" \
+    "$image" sleep infinity >/dev/null
+SH

@@ -598,14 +598,16 @@ except psycopg.Error as error:
 
 
 def session_holder_log() -> str:
-    return on_scratch(f"docker exec {SESSION_HOLDER} cat /hold.log")
+    return on_scratch(f"docker logs {SESSION_HOLDER}")
 
 
 def hold_a_session(network: str, login: dict[str, str]) -> None:
-    given = " ".join(f"--env {name}={value}" for name, value in login.items() if name.startswith("PG"))
-    on_scratch(f"docker run --detach --name {SESSION_HOLDER} --network {network} {given} {BUILD_A} sleep 600")
-    on_scratch(f"docker exec --interactive {SESSION_HOLDER} sh -c 'cat > /hold.py'", given=HOLD_A_SESSION)
-    on_scratch(f"docker exec --detach {SESSION_HOLDER} sh -c 'python /hold.py > /hold.log 2>&1'")
+    command = ["docker", "run", "--detach", "--name", SESSION_HOLDER, "--network", network]
+    for name, value in login.items():
+        if name.startswith("PG"):
+            command.extend(("--env", f"{name}={value}"))
+    command.extend((BUILD_A, "timeout", "600", "python", "-c", HOLD_A_SESSION))
+    on_scratch(shlex.join(command))
     wait_for(lambda: "holding" in session_holder_log(), seconds=15)
 
 

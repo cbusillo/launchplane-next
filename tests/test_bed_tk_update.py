@@ -361,7 +361,7 @@ def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everyth
         **after,
     )
     assert (after["build"], after["instance"]) == (build_of(LATER_RUN), moved["container_receiving_visitors"])
-    assert not set(after["volumes"].split(",")) & {old_database, old_files}
+    assert after["volumes"].split(",") == [old_database, old_files]
     assert (len(lines_of(ended, "update the data of ")), len(lines_of(ended, "switch ")), ended["release_verdict"]) == (
         1,
         1,
@@ -378,12 +378,11 @@ def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everyth
 
     running = read_running()
     [instance] = of_this_lane(running["instances"])
-    [used] = [each for each in of_this_lane(running["data_sets"]) if each["data_set"] == instance["data_set"]]
-    [old] = [each for each in of_this_lane(running["data_sets"]) if old_database in each["volumes"]]
+    [used] = of_this_lane(running["data_sets"])
     quiet = {each["name"]: each["is_quiet"] for each in running["networks"]}
-    assert (used["generation"], [each["source"] for each in instance["mounts"]]) == (ended["generation"], used["files"])
+    assert (instance["generation"], instance["data_set"]) == (ended["generation"], used["data_set"])
+    assert [each["source"] for each in instance["mounts"]] == used["files"] == [old_files]
     assert [quiet[each] for each in instance["networks"]] == [True, True]
-    assert (old["files"], [(each["state"], each["exit_code"]) for each in old["databases"]]) == ([old_files], [("stopped", 0)])
 
     gone = lines_of(ended, "delete the data set ")
     volumes = on_scratch(f"docker volume ls --quiet --filter label=launchplane.product={PRODUCT}").split()
@@ -392,10 +391,8 @@ def test_6_an_uninterrupted_release_updates_once_switches_once_and_keeps_everyth
         deleted=gone,
         volumes_on_the_scratch_host=volumes,
     )
-    assert (len(old_copies), sorted(gone)) == (3, [f"delete the data set {each}" for each in old_copies])
-    assert sorted(each["data_set"] for each in of_this_lane(running["data_sets"])) == sorted([used["data_set"], old["data_set"]])
-    assert sorted(volumes) == sorted([*used["volumes"], *used["files"], *old["volumes"], *old["files"]])
-    assert used["copy_of"] == old["data_set"]
+    assert {f"delete the data set {each}" for each in old_copies}.issubset(gone)
+    assert sorted(volumes) == sorted([old_database, old_files])
 
     write("after the switch")
     replayed = ask(MOVE, NEXT, headers=key)[1]
@@ -540,6 +537,7 @@ def test_8_an_update_that_fails_starts_no_web_process_of_the_new_build_and_the_o
 def test_9_the_update_is_committed_before_the_first_web_process_of_the_new_build_which_then_serves_the_website_route(
     builds: dict[int, str],
 ) -> None:
+    plain_data = serving_data_set()
     with launchplane_held():
         hold("before.host.run_once")
         status, asked = ask(MOVE, {"run": NEW_RUN})
@@ -622,7 +620,11 @@ def test_9_the_update_is_committed_before_the_first_web_process_of_the_new_build
     after, observed_lane = read_fixture_lane(), lane_state(ended["id"])
     said("9. Switched", request=ended["stands"], website=site_status("/"), still=containers_of(asked), state=observed_lane, **after)
     assert (ended["stands"], ended["answer"]["outcome"], len(lines_of(ended, "switch "))) == ("done", "switched", 1)
-    assert (containers_of(asked), after["instance"], after["build"]) == ([first], candidate, builds[NEW_RUN])
+    [restarted] = containers_of(asked)
+    assert (after["build"], serving_data_set()) == (builds[NEW_RUN], plain_data)
+    assert restarted.split()[:3] == [f"/{after['instance']}", "running", "restarts=0"]
+    assert after["instance"] != candidate
+    assert in_database(plain_data, READ_THE_FIELD) == committed
     assert (site_status("/"), observed_lane["condition"], observed_lane["route"]) == ("200", "good", "answering")
     assert partners_written() == [f"{PARTNER}after its update failed"]
 

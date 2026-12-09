@@ -25,7 +25,7 @@ from .backup_work import ProductionStorage
 from .backups import Backup, InvitationBackup
 from .boundary import process_secrets
 from .client import is_client
-from .controllers import current, json_response
+from .controllers import current, has_browser_session, json_response
 from .hosts import default_host_record, lane_host
 from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
@@ -98,7 +98,7 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             proof, _ = lanes.tested_proof(serving, registration, build, datetime.now(UTC), production=original)
             if proof is None:
                 raise ReviewNotReady(
-                    "Testing needs a fresh verified backup restore before accepting this release.", "Testing operator"
+                    "Refresh testing from a fresh, verified backup of the data serving production.", "Testing operator"
                 )
         return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts)
 
@@ -173,7 +173,7 @@ def publish_review(
             ],
             limit=1,
         )
-        if decided:
+        if decided and not decided._superseded():  # pyright: ignore[reportPrivateUsage]
             return decided
     if (
         pending
@@ -547,19 +547,23 @@ def refusal_actor(refusal: str) -> str:
     return "Control administrator" if refusal == RELEASE_HELD else "Release requester"
 
 
+def lane_work_wait(blocker: MoveRequest, env: api.Environment) -> ReviewNotReady:
+    visible = visible_request(blocker, env)
+    if not visible:
+        return ReviewNotReady("Waiting for earlier lane work to finish.", "Lane worker")
+    return ReviewNotReady(
+        str(visible.wait_reason or f"Waiting for request {visible.id} to finish."), str(visible.next_actor or "Lane worker")
+    )
+
+
 def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_work: bool = True) -> dict[str, JsonValue] | None:
     if review["product_id"]["client_id"] != review["client_id"] or review["product_id"]["director_standing"]:
         return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
     if include_lane_work and (blocker := release_blocker(release_work(review), str(review.build))):
-        visible = visible_request(blocker, env)
-        return {
-            "error": str(visible.wait_reason or f"Waiting for request {visible.id} to finish.")
-            if visible
-            else "Waiting for earlier lane work to finish.",
-            "next_actor": str(visible.next_actor or "Lane worker"),
-        }
+        wait = lane_work_wait(blocker, env)
+        return {"error": str(wait), "next_actor": wait.actor}
     try:
         check_review_age(review)
     except ReviewNotReady as error:
@@ -721,7 +725,7 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
 
 
 def browser_session() -> None:
-    if current.session.uid != current.env.uid or "Authorization" in current.httprequest.headers:
+    if not has_browser_session():
         raise Forbidden("A signed-in Client session is required.")
 
 

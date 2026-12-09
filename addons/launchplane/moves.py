@@ -30,7 +30,7 @@ from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, json_response
 from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
-from .people import can_hold_testing, can_operate
+from .people import can_hold_testing, can_operate, is_director
 from .release_relay import approve_relay, release_asker
 from .reports import Product as ProductRecord
 from .requests import MoveRequest, is_routine_lane, records, release_bound, with_history
@@ -155,7 +155,9 @@ def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Respons
 def admit_request(env: api.Environment, asked: Asked, key: str, permit: str = "") -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
-    if not env.is_admin() and (asked.work is not Work.MOVE or is_control(asked.product, asked.lane)):
+    if is_control(asked.product, asked.lane):
+        return error_response("Launchplane releases through the nightly-qualified production release.", HTTPStatus.FORBIDDEN)
+    if not env.is_admin() and asked.work is not Work.MOVE:
         return error_response("Only the administrator can operate this lane.", HTTPStatus.FORBIDDEN)
     if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
         return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
@@ -210,7 +212,12 @@ def release_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
 def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
     return pending.filtered(
         lambda row: (
-            not (row.release_backup_reopened and not row.release_switch_sent and row.build != build and row["release_review_id"])
+            not (
+                row.release_backup_reopened
+                and not row.release_switch_sent
+                and row.build != build
+                and (row["release_review_id"] or row["rollback_to_id"])
+            )
         )
     )[:1]
 
@@ -226,13 +233,13 @@ def admit_accepted(store: RequestStore, review: ReleaseReview, proof: Invitation
     return replacement
 
 
-def cancel_request(env: api.Environment, number: int, *, forward: bool = False) -> http.Response:
+def cancel_request(env: api.Environment, number: int, *, forward: bool = False, director_session: bool = False) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
     visible = records(env, MoveRequest).search([("id", "=", number)], limit=1)
     if not visible:
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-    if problem := cancellation_permission(env, visible):
+    if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
     if forward:
         from .operations import forward_operation
@@ -264,7 +271,9 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
     return located(kept, number, HTTPStatus.OK if kept.stands == Stands.CANCELLED else HTTPStatus.ACCEPTED)
 
 
-def cancellation_permission(env: api.Environment, row: MoveRequest) -> str:
+def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_session: bool = False) -> str:
+    if row["rollback_to_id"]:
+        return "" if director_session and is_director(env) else "Only the signed-in Director can cancel a rollback."
     if row.lane == "production" and (not env.is_admin() or not row["release_review_id"] or not row["accepted_backup_id"]):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():

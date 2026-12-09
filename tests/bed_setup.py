@@ -10,7 +10,9 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from launchplane.storage import DATA
 from tests.backup_fixture import DEPLOY, Bed, on_bed
+from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
 
@@ -21,13 +23,12 @@ FIXTURE_SETTINGS = (
     "LAUNCHPLANE_FIRST_START_DESCRIPTION",
     "LAUNCHPLANE_RECORDED_GIT_HOST_PORT",
     "LAUNCHPLANE_SCRATCH_PORT",
-    "LAUNCHPLANE_SELF_PROOF",
     "LAUNCHPLANE_UPGRADE_IMAGE",
     "LAUNCHPLANE_COLD_FETCH_PROOF",
     "LAUNCHPLANE_COLD_WORKER",
     "LAUNCHPLANE_TEST_ENGINE",
     "LAUNCHPLANE_SIZE_WATCH",
-    "LAUNCHPLANE_ENROLLED_ATTACH_PROOF",
+    "LAUNCHPLANE_FRESH_ATTACH_PROOF",
     "LAUNCHPLANE_SCRATCH_REBOOT_SHELL",
 )
 
@@ -41,16 +42,14 @@ def control_url(value: str) -> str:
 
 
 def registry_auth(registry: str) -> str:
-    local = ROOT / "deploy/odoo/private/registry.env"
+    local = Path(os.environ.get("LAUNCHPLANE_BED_REGISTRY_ENV") or ROOT / "deploy/odoo/private/registry.env")
     source = local.read_text() if local.is_file() else ""
     values = dict(item.split("=", 1) for item in shlex.split(source, comments=True) if "=" in item)
     if (
         values.get("LAUNCHPLANE_REGISTRY") != registry
         or not {"LAUNCHPLANE_REGISTRY_USER", "LAUNCHPLANE_REGISTRY_PASSWORD"} <= values.keys()
     ):
-        raise RuntimeError(
-            f"The pinned Odoo fixtures are absent. Set the read-only {registry} credential in deploy/odoo/private/registry.env."
-        )
+        raise RuntimeError(f"The pinned Odoo fixtures are absent. Supply the existing read-only {registry} credential file.")
     token = base64.b64encode(f"{values['LAUNCHPLANE_REGISTRY_USER']}:{values['LAUNCHPLANE_REGISTRY_PASSWORD']}".encode()).decode()
     return json.dumps({"auths": {registry: {"auth": token}}})
 
@@ -83,6 +82,17 @@ done
     on_bed(control, command, given=registry_auth(registry))
 
 
+def write_bed_file(control: list[str], path: str, value: str) -> None:
+    command = """import sys
+from pathlib import Path
+
+from host_access import atomic
+
+atomic(Path(sys.argv[1]), sys.stdin.buffer.read())
+"""
+    on_bed(control, f"cd {DEPLOY} && {shlex.join(['python3', '-c', command, path])}", given=value)
+
+
 def prepare_paired_host(control: list[str], scratch: list[str], address: str, name: str) -> str:
     slug = shlex.quote(name)
     verify = f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py verify {slug}"
@@ -95,7 +105,14 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
         on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
         on_bed(control, "systemctl start launchplane-host-renewal.service")
     on_bed(control, verify)
-    return on_bed(control, f"cat {root}/address")
+    docker_address = on_bed(control, f"cat {root}/address")
+    if urlsplit(docker_address).hostname != address:
+        raise RuntimeError("The existing paired attachment does not point to the assigned scratch host.")
+    if ready == "approved":
+        subprocess.run([ROOT / "scripts/prepare-bed-storage", *scratch], check=True)  # noqa: S603
+    if on_bed(control, f"cat {root}/storage") != str(DATA):
+        write_bed_file(control, f"{root}/storage", str(DATA))
+    return docker_address
 
 
 def deploy(env: dict[str, str]) -> dict[str, str]:
@@ -107,6 +124,23 @@ def deploy(env: dict[str, str]) -> dict[str, str]:
         if line.startswith(("LAUNCHPLANE_CONTROL_CONTAINER=", "LAUNCHPLANE_WORKER_CONTAINER="))
     )
     return names
+
+
+def record_bed_proxmox(control: list[str], scratch: list[str], env: dict[str, str], address: str) -> None:
+    if not env.get("LAUNCHPLANE_BED_ALLOCATION"):
+        return
+    hostname = on_bed(scratch, "docker info --format '{{.Name}}'")
+    source = on_bed(scratch, f"findmnt -n -o SOURCE --target {shlex.quote(str(DATA))}")
+    disk = source.partition("[")[0].rsplit("/", 1)[-1]
+    guest = {
+        "origin": BED_ORIGIN,
+        "node": "bed",
+        "storage": "pbs",
+        "vmid": Bed.from_env(env).number + 1,
+        "hostname": hostname,
+    }
+    report = json.dumps({"address": address, "guest": guest, "config": {"hostname": hostname, "rootfs": f"bed:{disk}"}})
+    write_bed_file(control, f"holds/{BED_REPORT}", report)
 
 
 def deployed_settings(
@@ -122,8 +156,7 @@ def deployed_settings(
     worker = names["LAUNCHPLANE_WORKER_CONTAINER"]
     paired = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_DEFAULT_HOST"]))
     docker_address = prepare_paired_host(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"], paired)
-    if urlsplit(docker_address).hostname != env["LAUNCHPLANE_SCRATCH_ADDRESS"]:
-        raise RuntimeError("The existing paired attachment does not point to the assigned scratch host.")
+    record_bed_proxmox(control, scratch, env, docker_address)
     storage = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_STORAGE_DATASET"]))
     if not storage:
         raise RuntimeError("Set LAUNCHPLANE_STORAGE_DATASET to the scratch bed's delegated filesystem before running the suite.")
@@ -165,9 +198,9 @@ def prepare_people_site(environment: dict[str, str]) -> None:
     product = environment["LAUNCHPLANE_TEST_WEBSITE"]
     register_bed_website(product)
     prepare_websites()
-    status, _ = move_lane(product, "website", WEBSITE_A)
+    status, answer = move_lane(product, "website", WEBSITE_A)
     if status != 200:
-        raise RuntimeError(f"The bed test website {product} did not start. Read its request in Odoo.")
+        raise RuntimeError(f"The bed test website {product} did not start: {answer.get('error') or answer.get('outcome')}.")
 
 
 def main() -> int:

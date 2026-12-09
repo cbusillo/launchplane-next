@@ -51,6 +51,15 @@ def read_settings(raw: str) -> Settings:
     }
 
 
+def require_unchanged(settings: Settings) -> None:
+    try:
+        installed = read_settings(Path("private/production-sign-in.json").read_text())
+    except (OSError, *SETTINGS_ERRORS):
+        raise SystemExit("Production recovery needs its recorded sign-in settings.") from None
+    if settings != installed:
+        raise SystemExit("Production recovery cannot change settings. Use the verified release path.")
+
+
 def write_file(path: Path, content: str) -> None:
     if path.is_file() and path.read_text() == content:
         return
@@ -108,6 +117,10 @@ def render_ports(nginx: str, base: int) -> str:
 
 if __name__ == "__main__":
     try:
-        prepare(read_settings(sys.argv[1]), *sys.argv[2:])
+        requested_settings = read_settings(sys.argv[1])
+        if sys.argv[2:] == ["--check-installed"]:
+            require_unchanged(requested_settings)
+        else:
+            prepare(requested_settings, *sys.argv[2:])
     except SETTINGS_ERRORS:
         sys.exit("Supply HTTPS origins, Authentik client ID and app slug, proxy IPv4 and administrator.")

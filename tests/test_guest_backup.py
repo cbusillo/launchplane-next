@@ -1,4 +1,6 @@
 import base64
+from pathlib import Path
+from runpy import run_path
 from unittest.mock import patch
 
 import pytest
@@ -6,7 +8,14 @@ import requests
 
 from launchplane.backup import BackupFacts
 from launchplane.docker_answers import tar_of
-from launchplane.guest_backup import RELEASE_NOTES, GuestBackup, GuestBackupError, GuestBackupTaskFailed, tar_chunks
+from launchplane.guest_backup import (
+    RELEASE_NOTES,
+    GuestBackup,
+    GuestBackupError,
+    GuestBackupTaskFailed,
+    GuestBackupUnavailable,
+    tar_chunks,
+)
 
 
 @pytest.fixture
@@ -26,6 +35,19 @@ def facts() -> BackupFacts:
         files=True,
         release_build="candidate-build",
     )
+
+
+def test_unavailable_proxmox_is_distinct_from_a_refused_or_unreadable_check(guest: GuestBackup) -> None:
+    response = requests.Response()
+    with patch.object(guest.session, "request", side_effect=requests.ConnectionError), pytest.raises(GuestBackupUnavailable):
+        guest.ask("GET", f"{guest.guest}/config")
+    response.status_code = 503
+    with patch.object(guest.session, "request", return_value=response), pytest.raises(GuestBackupUnavailable):
+        guest.ask("GET", f"{guest.guest}/config")
+    response.status_code = 403
+    with patch.object(guest.session, "request", return_value=response), pytest.raises(GuestBackupError) as refused:
+        guest.ask("GET", f"{guest.guest}/config")
+    assert not isinstance(refused.value, GuestBackupUnavailable)
 
 
 def test_backup_reuses_its_readable_archive_after_a_lost_reply(guest: GuestBackup, facts: BackupFacts) -> None:
@@ -70,6 +92,47 @@ def test_storage_binding_rejects_another_guests_root_even_with_the_same_hostname
     volumes = {"hostname": "fixture", "rootfs": "bed:other-root,size=2G"}
     with patch.object(guest, "ask", return_value=volumes), pytest.raises(GuestBackupError):
         guest.bind_data_volume("pool/data/fixture-root[/srv/launchplane/data]")
+
+
+@pytest.mark.parametrize("archived_filestore", [False, True])
+def test_control_release_checks_the_archive_for_a_separate_filestore(
+    guest: GuestBackup, facts: BackupFacts, archived_filestore: bool
+) -> None:
+    helper = Path(__file__).resolve().parents[1] / "deploy/odoo/production/control-backup.py"
+    check_release = run_path(str(helper))["check_release"]
+    name = f"lp-{facts.generation}"
+    config = {"rootfs": "bed:database,size=2G", "mp0": "bed:filestore,mp=/srv/files,backup=1"}
+    archive = f"rootfs: {config['rootfs']}\n"
+    if archived_filestore:
+        archive += f"mp0: {config['mp0']}\n"
+    notes = RELEASE_NOTES + base64.urlsafe_b64encode(facts.model_dump_json().encode()).decode()
+    replies = {
+        f"{guest.guest}/config": config,
+        f"{guest.node}/storage/{guest.storage}/content": [
+            {
+                "vmid": guest.vmid,
+                "volid": f"{guest.storage}:backup/ct/{guest.vmid}/fixture",
+                "ctime": 1700000000,
+                "size": 1024,
+                "notes": notes,
+            },
+        ],
+        f"{guest.node}/vzdump/extractconfig": archive,
+        f"{guest.node}/tasks": [],
+        f"{guest.guest}/snapshot": [{"name": name}],
+        f"{guest.guest}/snapshot/{name}/config": config | {"description": facts.model_dump_json()},
+    }
+
+    def reply(_method: str, path: str, **_fields: str | int) -> object:
+        return replies[path]
+
+    with patch.object(guest, "ask", side_effect=reply) as exchange:
+        if archived_filestore:
+            check_release(guest, facts, ["pool/database", "pool/filestore"])
+        else:
+            with pytest.raises(GuestBackupError):
+                check_release(guest, facts, ["pool/database", "pool/filestore"])
+    assert any(call.args[1] == f"{guest.guest}/snapshot/{name}/config" for call in exchange.call_args_list) == archived_filestore
 
 
 def test_restore_stream_reads_only_the_checked_archives_data_set(guest: GuestBackup, facts: BackupFacts) -> None:

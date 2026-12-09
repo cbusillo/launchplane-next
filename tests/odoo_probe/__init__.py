@@ -98,11 +98,11 @@ def hold_step(take: Callable[..., Any]) -> Callable[..., Any]:
 
 def lose_inventory(inventory: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(inventory)
-    def read(storage: Any, *args: Any) -> Any:  # noqa: ANN401
+    def read(host: Any, *args: Any) -> Any:  # noqa: ANN401
         if consume("lose-inventory", working.get()):
             raise ContainerHostError("The bed lost the storage inventory reply.")
         pause("reread-inventory", working.get())
-        return inventory(storage, *args)
+        return inventory(host, *args)
 
     return read
 
@@ -146,19 +146,16 @@ def install() -> None:
     proxy.switch = hold_switch(proxy.switch)
     host = import_module("launchplane.container_host").ContainerHost
     host.run_in = delay_delivery(host.run_in)
-    storage = import_module("launchplane.storage").Storage
-    storage.owner = lose_inventory(storage.owner)
+    host.read_folder_data = lose_inventory(host.read_folder_data)
     worker.carried_out = track_lane(worker.carried_out, working)
     lanes = import_module("launchplane.act").Lanes
     lanes.take = hold_step(lanes.take)
-    if os.getenv("LAUNCHPLANE_CONTROL_BUILD"):
-        from . import self_release
-
-        self_release.install()
     if os.getenv("LAUNCHPLANE_FIRST_START_PROBE"):
+        from . import bed_proxmox
         from .host_holds import HeldHost
 
         host.connect = HeldHost.connect
+        bed_proxmox.install()
 
     watch_method(lanes, "abandon", "lanes.abandon")
     watch_method(store, "cancel", "record.cancel")

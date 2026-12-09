@@ -165,7 +165,7 @@ After ten crashes in five minutes the executor stops. The request view, API and 
 curl -fS -H "Authorization: Bearer $LAUNCHPLANE_TOKEN" --json '{}' "$LAUNCHPLANE_URL/requests/$REQUEST/give-up"
 ```
 
-The same gate and lane checks apply. Once the request ends, start the executor from the installed `deploy/odoo` directory. Run `./upgrade-offline --guard docker compose start worker` on Compose or `./upgrade-offline --guard docker start <worker>` on an enrolled control host. An explicit start after a crash stop begins a new crash window.
+The same gate and lane checks apply. Once the request ends, start the executor from the installed `deploy/odoo` directory. Run `./upgrade-offline --guard docker compose start worker`. An explicit start after a crash stop begins a new crash window.
 
 
 - **A lane's turn** is a PostgreSQL advisory lock held by a connection of its own for as long as the request is worked. When the work ends or Launchplane dies, the connection closes and the turn is free. No transaction is open and no row is locked while Launchplane talks to the container host. Before each action on the host the worker asks that connection whether it still holds the lock, and when it does not it stops without acting and writes nothing more; the request is then taken up again as interrupted.

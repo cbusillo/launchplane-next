@@ -92,6 +92,18 @@ def stopped(listed: dict[str, object]) -> dict[str, object]:
     return listed | {"State": "exited"}
 
 
+def test_reading_one_lane_keeps_other_networks_without_reading_their_data_sets(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    other = network(True, QUIET_OPTIONS, "another-data-network", DATA_SET_LABELS | {"launchplane.lane": "production"})
+    monkeypatch.setattr(host, "list_networks", lambda: [network(True, QUIET_OPTIONS), other])
+
+    found = host.read_for_move((TARGET.product, TARGET.lane))
+
+    [pair] = found.data_sets
+    assert (pair.product, pair.lane) == (TARGET.product, TARGET.lane)
+    assert {entry.name for entry in found.networks} == {DATA_SET_NETWORK, other["Name"]}
+
+
 def read(
     containers: Sequence[object],
     networks: Sequence[object] = (),

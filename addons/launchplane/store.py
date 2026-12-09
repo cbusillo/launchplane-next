@@ -1,4 +1,3 @@
-import os
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -18,8 +17,8 @@ from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleS
 import launchplane.git_host as git_host
 from launchplane.act import NeedsOperator, ReleaseWriteCheck
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.control_release import DIGEST, is_control
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.control_release import is_control
 from launchplane.docker_answers import inventory_time_left
 from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
@@ -67,6 +66,7 @@ from launchplane.workflow import Publisher
 
 from .backups import AcceptedRelease, Backup, InvitationBackup, VerifiedBackup, receipt, verified_backups
 from .description import product_description
+from .people import is_director
 from .provenance import resolve
 from .reports import Product as ProductRecord
 from .requests import (
@@ -177,19 +177,6 @@ def next_on_lane(lane: MoveRequest) -> MoveRequest:
     return move
 
 
-def requested_build(asked: Asked, description: Product) -> str | tuple[Publisher, int] | Stop:
-    if is_control(asked.product, asked.lane):
-        if (
-            not os.getenv("LAUNCHPLANE_CONTROL_BUILD")
-            or not asked.build
-            or not DIGEST.fullmatch(asked.build)
-            or asked.run is not None
-        ):
-            raise ProductError("Control self-release needs its enrolled deployment and an immutable image ID.")
-        return asked.build
-    return description.named_build(asked.product, asked.build, asked.run)
-
-
 EVENT_ACTOR = "Git host"
 PREVIEW_LIMIT = 5
 
@@ -235,7 +222,7 @@ def lock_admission(env: api.Environment, product: ProductRecord, asked: Asked, *
 
 def check_publisher(asked: Asked, description: Product, source: Publisher | None) -> None:
     if asked.work is Work.MOVE or (is_control(asked.product, asked.lane) and asked.work is not Work.COPY):
-        build_request = requested_build(asked, description)
+        build_request = description.named_build(asked.product, asked.build, asked.run)
         if isinstance(build_request, Stop):
             raise NotABuild(build_request.reason)
         if isinstance(build_request, tuple) and build_request[0] != source:
@@ -434,87 +421,171 @@ class RequestStore:
             and not proof.snapshot.needs_refresh_at(proof.invited_at)
         )
 
+    @staticmethod
+    def checked_data(row: MoveRequest) -> str:
+        answer: dict[str, Any] = row["answer"] or {}
+        data_set = answer.get("data_set")
+        if (
+            row.lane != "production"
+            or row.work != Work.MOVE
+            or row.stands != Stands.DONE
+            or row.release_verdict != Verdict.COMMITTED
+            or answer.get("outcome") != Outcome.SWITCHED
+            or answer.get("build") != row.build
+            or not isinstance(data_set, str)
+            or not data_set
+        ):
+            raise Refused("There is no verified production release to roll back to.")
+        return data_set
+
+    @staticmethod
+    def review_binding(row: MoveRequest) -> ReleaseReview:
+        review: ReleaseReview = row["release_review_id"]
+        if (
+            not review
+            or review.decision != "accept"
+            or review["product_id"] != row["product_id"]
+            or not row["accepted_backup_id"]
+            or row["accepted_backup_id"]["product_id"] != row["product_id"]
+            or review.build != row.accepted_build
+            or row.build != row.accepted_build
+            or review.invited_at != row.invited_at
+            or (not row.release_retry and review["backup_id"] != row["accepted_backup_id"])
+            or not review["decided_by_id"]
+            or not review.decided_at
+            or review["decided_by_id"] != row["asked_by_id"]
+        ):
+            raise Refused("The production request does not match its Client decision.")
+        return review
+
+    @classmethod
+    def rollback_target(cls, original: MoveRequest) -> MoveRequest:
+        cls.checked_data(original)
+        review = cls.review_binding(original)
+        previous: MoveRequest = review["baseline_id"]
+        if (
+            previous["product_id"] != original["product_id"]
+            or previous.build == original.build
+            or previous.build != review.baseline
+            or previous.ids[0] >= original.ids[0]
+        ):
+            raise Refused("There is no earlier verified Client-accepted release.")
+        target: MoveRequest = previous["rollback_to_id"] or previous
+        if not target["release_review_id"]:
+            raise Refused("There is no earlier verified Client-accepted release.")
+        cls.checked_data(previous)
+        if target != previous:
+            cls.checked_data(target)
+        accepted = cls.review_binding(target)
+        if (
+            target["product_id"] != original["product_id"]
+            or target.build != previous.build
+            or review["client_id"] != accepted["client_id"]
+        ):
+            raise Refused("The earlier release is no longer authorized by this product's Client.")
+        return target
+
     def accepted_release(self, generation: str) -> AcceptedRelease | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search(
-                [
-                    ("generation", "=", generation),
-                    ("lane", "=", "production"),
-                    ("work", "=", Work.MOVE),
-                    ("accepted_backup_id", "!=", False),
-                    ("release_review_id", "!=", False),
-                ],
-                limit=1,
+                [("generation", "=", generation), ("lane", "=", "production"), ("work", "=", Work.MOVE)], limit=1
             )
-            if not row:
-                return None
-            backup: Backup = row["accepted_backup_id"]
-            product = row["product_id"]
-            review: ReleaseReview = row["release_review_id"]
-            if not product or backup["product_id"] != product:
-                raise Refused("The accepted backup belongs to a different product.")
-            if (
-                review.decision != "accept"
-                or review["product_id"] != product
-                or review.build != row.accepted_build
-                or review.invited_at != row.invited_at
-                or (not row.release_retry and review["backup_id"] != backup)
-                or not review["decided_by_id"]
-                or not review.decided_at
-                or review["decided_by_id"] != row["asked_by_id"]
-            ):
-                raise Refused("The production request does not match its Client decision.")
-            captured, invited = backup.captured_at, row.invited_at
-            if (
-                not isinstance(captured, datetime)
-                or not isinstance(invited, datetime)
-                or not backup.snapshot
-                or not backup.guid
-                or not row.product
-                or not row.accepted_build
-                or row.build != row.accepted_build
-                or not row.accepted_testing_data_set
-            ):
-                raise Refused("The accepted release is missing its tested backup binding.")
-            snapshot = Snapshot(
-                backup.snapshot,
-                backup.guid,
-                captured.replace(tzinfo=UTC),
-                BackupFacts.model_validate(backup["facts"]),
-                received=True,
-            )
-            proof = InvitationBackup(
-                product.id,
-                row.product,
-                row.accepted_build,
-                row.accepted_testing_data_set,
-                snapshot,
-                invited.replace(tzinfo=UTC),
-            )
-            return AcceptedRelease(
-                proof, product_description(row["accepted_description"]), str(review.baseline), bool(row.release_retry)
-            )
+            return self.resolve_release(row)
+
+    @classmethod
+    def resolve_release(cls, row: MoveRequest) -> AcceptedRelease | None:
+        if not row or not row["accepted_backup_id"] or not (row["release_review_id"] or row["rollback_to_id"]):
+            return None
+        backup: Backup = row["accepted_backup_id"]
+        product = row["product_id"]
+        original: MoveRequest = row["rollback_of_id"]
+        if bool(original) != bool(row["rollback_to_id"]):
+            raise Refused("A rollback needs both verified production releases.")
+        if original and not row["asked_by_id"]:
+            raise Refused("The rollback needs a recorded start from the Director.")
+        authority: MoveRequest = row["rollback_to_id"] or row
+        review = cls.review_binding(authority)
+        if not product or backup["product_id"] != product:
+            raise Refused("The accepted backup belongs to a different product.")
+        if original and (
+            authority != cls.rollback_target(original)
+            or original["product_id"] != product
+            or authority.build != row.build
+            or row["release_review_id"]
+            or row["release_client_id"] != review["client_id"]
+        ):
+            raise Refused("The rollback does not match its earlier Client-accepted release.")
+        captured, invited = backup.captured_at, row.invited_at
+        if (
+            not isinstance(captured, datetime)
+            or not isinstance(invited, datetime)
+            or not backup.snapshot
+            or not backup.guid
+            or not row.product
+            or not row.accepted_build
+            or row.build != row.accepted_build
+            or not row.accepted_testing_data_set
+        ):
+            raise Refused("The accepted release is missing its tested backup binding.")
+        snapshot = Snapshot(
+            backup.snapshot,
+            backup.guid,
+            captured.replace(tzinfo=UTC),
+            BackupFacts.model_validate(backup["facts"]),
+            received=True,
+        )
+        proof = InvitationBackup(
+            product.id,
+            row.product,
+            row.accepted_build,
+            row.accepted_testing_data_set,
+            snapshot,
+            invited.replace(tzinfo=UTC),
+        )
+        return AcceptedRelease(
+            proof,
+            product_description(row["accepted_description"]),
+            str(original.build if original else review.baseline),
+            bool(row.release_retry or original),
+            review.ids[0],
+            str(original.generation) if original else None,
+        )
+
+    @staticmethod
+    def release_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
+        if product["director_standing"] or product["client_id"] != review["client_id"]:
+            return "The recorded Client no longer authorizes this release."
+        if review._superseded():  # pyright: ignore[reportPrivateUsage]
+            return "This acceptance was superseded by a rollback."
+        if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
+            return RELEASE_REJECTED
+        return RELEASE_HELD if product["releases_held"] else None
 
     @contextmanager
     def release_permission(self, generation: str) -> Generator[str | None]:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             product = row["product_id"]
-            review: ReleaseReview = row["release_review_id"]
-            if not product or not review:
+            if not product:
                 yield "Production needs a recorded Client decision."
                 return
             review_lock(product)
+            try:
+                release = self.resolve_release(row)
+            except Refused as error:
+                yield str(error)
+                return
+            if release is None:
+                yield "Production needs a recorded Client decision."
+                return
+            if row["rollback_of_id"] and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
+                yield "The rollback needs a recorded start from the Director."
+                return
+            review = records(env, ReleaseReview).browse(release.review_id)
             if row.stands == Stands.REPLACED:
                 yield "A newer accepted release replaced this request."
-            elif product["director_standing"] or product["client_id"] != review["client_id"]:
-                yield "The recorded Client no longer authorizes this release."
-            elif review._was_rejected():  # pyright: ignore[reportPrivateUsage]
-                yield RELEASE_REJECTED
-            elif product["releases_held"]:
-                yield RELEASE_HELD
             else:
-                yield None
+                yield self.release_refusal(product, review)
 
     def keep_accepted(self, review: ReleaseReview, proof: InvitationBackup, actor: int) -> MoveRequest:
         env = review.env
@@ -542,7 +613,11 @@ class RequestStore:
 
     def bind_retry_backup(self, generation: str, proof: InvitationBackup) -> None:
         with self.transaction() as env:
-            row = records(env, MoveRequest).search([("generation", "=", generation), ("release_retry", "=", True)]).ensure_one()
+            row = (
+                records(env, MoveRequest)
+                .search([("generation", "=", generation), "|", ("release_retry", "=", True), ("rollback_to_id", "!=", False)])
+                .ensure_one()
+            )
             values = self.accepted_values(env, proof, product_description(row["accepted_description"]))
             row.write({name: values[name] for name in ("accepted_backup_id", "accepted_testing_data_set")})
 
@@ -701,6 +776,8 @@ class RequestStore:
     def admit(
         self, asked: Asked, by: int, key: str, *, release_scope: tuple[int, int] | None = None, agent: bool = False
     ) -> Request:
+        if is_control(asked.product, asked.lane):
+            raise Refused("Launchplane releases through the nightly-qualified production release.")
         self.gate.refuse(*said(asked))
         digest = key_digest(key)
         source: Publisher | None = None
@@ -713,7 +790,7 @@ class RequestStore:
                 verified_product_id = product["id"]
                 if previous := self.replay(env, digest, asked, product, by):
                     return previous
-                named = requested_build(asked, self.description(product))
+                named = self.description(product).named_build(asked.product, asked.build, asked.run)
             if not isinstance(named, tuple):
                 raise NotABuild(named.reason if isinstance(named, Stop) else "This product takes a literal build.")
             publisher, number = named
@@ -895,7 +972,7 @@ class RequestStore:
             requests = records(env, MoveRequest)
             lane = requests.search([*self.on_host(), ("product", "=", step.target.product), ("lane", "=", step.target.lane)])
             if records(env, EventRecord).search_count(
-                [("attempt_id.request_id", "in", lane.ids), ("did", "=", named(step)), ("error", "=", False)], limit=1
+                [("attempt_id.request_id", "in", lane.ids), ("saved_did", "=", named(step)), ("saved_error", "=", False)], limit=1
             ):
                 return True
             origin = lane.filtered(lambda row: row.generation == step.found.first_start_generation)
@@ -1245,7 +1322,7 @@ class RequestStore:
     def retry_interrupted_release(request: MoveRequest, answer: dict[str, Any]) -> None:
         reason = str(answer.get("error") or "")
         if (
-            not request["release_review_id"]
+            not (request["release_review_id"] or request["rollback_to_id"])
             or request["release_retry"]
             or answer.get("outcome") != Outcome.NOT_UPDATED
             or not request.release_original
@@ -1269,7 +1346,17 @@ class RequestStore:
             "invited_at",
             "accepted_description",
         )
-        links = ("product_id", "lane_id", "host_id", "asked_by_id", "accepted_backup_id", "release_review_id", "release_client_id")
+        links = (
+            "product_id",
+            "lane_id",
+            "host_id",
+            "asked_by_id",
+            "accepted_backup_id",
+            "release_review_id",
+            "release_client_id",
+            "rollback_of_id",
+            "rollback_to_id",
+        )
         row = request.create(
             {name: request[name] for name in names} | {name: request[name].id or False for name in links} | {"release_retry": True}
         )
@@ -1280,7 +1367,9 @@ class RequestStore:
             rows = records(env, MoveRequest).search(
                 [
                     ("product_id", "=", registration),
+                    "|",
                     ("release_review_id", "!=", False),
+                    ("rollback_to_id", "!=", False),
                     ("release_verdict", "!=", Verdict.COMMITTED.value),
                     ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value, Stands.REPLACED.value]),
                 ]
