@@ -57,7 +57,7 @@ if read != [want["sha256"]]:
 
 CHECK_REGISTRY: Final = """\
 loaded_modules = env.registry._init_modules
-installed_modules = set(env["ir.module.module"].search([("state", "=", "installed")]).mapped("name"))
+installed_modules = set(env["ir.module.module"].search([("state", "in", ("installed", "to upgrade", "to remove"))]).mapped("name"))
 if missing := sorted(installed_modules - loaded_modules):
     raise SystemExit(f"The installed modules could not be loaded: {', '.join(missing)}.")
 """
@@ -149,6 +149,8 @@ for records, name, pattern in anonymization(settings["anonymize"]):
 MODEL_CREDENTIALS: Final = """\
 from odoo.tools import SQL
 
+text_kinds = ("character varying", "character", "text", "json", "jsonb")
+scannable_kinds = (*text_kinds, "bytea")
 url_credential = (
     r"[A-Za-z][A-Za-z0-9+.-]*://[^/@\\s<>'\\u0022\\\\]+:[^/@\\s<>'\\u0022\\\\]+@|"
     r"https?://[^/\\s<>'\\u0022\\\\]+/[^\\s<>'\\u0022\\\\]*webhooks?/[^\\s<>'\\u0022\\\\]+|"
@@ -200,7 +202,7 @@ def remove_retired_columns(declared, stored):
     for table, column, kind in stored:
         if column not in declared.get(table, ()):
             continue
-        if (table, column) in live or kind not in ("character varying", "character", "text", "json", "jsonb", "bytea"):
+        if (table, column) in live or kind not in scannable_kinds:
             raise SystemExit(f"The retired column declaration names active or unsupported storage: {table}.{column}.")
         env.cr.execute(SQL("ALTER TABLE %s DROP COLUMN %s", SQL.identifier(table), SQL.identifier(column)))
 
@@ -243,7 +245,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
             continue
         column = SQL.identifier(name)
         pair = (table, name)
-        text = kind in ("character varying", "character", "text", "json", "jsonb", "bytea")
+        text = kind in scannable_kinds
         named = credential.search(name) and mapped.get(pair) not in ("boolean", "selection")
         unclassified = text and pair not in mapped
         visitor = not restored and pair == ("website_visitor", "access_token")
@@ -255,7 +257,7 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
             pattern = "^(" + "|".join(patterns) + ")$"
             check = SQL("(%s ~ %s) IS NOT TRUE", column, pattern) if patterns else SQL("TRUE")
             tests.setdefault(table, []).append(check)
-        elif (table, name, kind) not in nonsecret_columns and pair not in approved and not visitor and (named or unclassified):
+        elif pair not in approved and not visitor and (unclassified or (named and (table, name, kind) not in nonsecret_columns)):
             nonempty = "octet_length(%s) > 0" if kind == "bytea" else "%s::text NOT IN ('', 'null', '{}', '[]')"
             check = SQL(nonempty, column)
             if table == env["ir.actions.server"]._table and name == "webhook_url":
@@ -313,8 +315,9 @@ parameters.search([]).filtered(
     and secret_parameter(row.key, row.value or "", credential)
 ).unlink()
 stored = stored_columns()
-remove_retired_columns(retired_columns, stored)
-stored = stored_columns() if retired_columns else stored
+if retired_columns:
+    remove_retired_columns(retired_columns, stored)
+    stored = stored_columns()
 columns = {(table, name) for table, name, _kind in stored}
 env.cr.execute("UPDATE res_users SET password = NULL WHERE password IS NOT NULL")
 for name in ("totp_secret", "oauth_access_token"):
@@ -337,7 +340,7 @@ if ("mail_guest", "access_token") in columns:
     env.cr.execute("UPDATE mail_guest SET access_token = %s || ':' || replace(gen_random_uuid()::text, '-', '')", (database_uuid,))
 redactions = {}
 for table, column, kind in stored:
-    if kind in ("character varying", "character", "text", "json", "jsonb"):
+    if kind in text_kinds:
         redactions.setdefault(table, []).append((SQL.identifier(column), SQL(kind if kind in ("json", "jsonb") else "text")))
 for table, fields_to_redact in redactions.items():
     assignments = SQL(", ").join(
