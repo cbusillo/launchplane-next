@@ -43,16 +43,20 @@ class ProductionStorage:
         return None
 
     @contextmanager
-    def open(self, target: ContainerHost, *, maintenance: bool = False) -> Generator[ContainerHost]:
+    def open(self, target: ContainerHost, *, reading: bool = False) -> Generator[ContainerHost]:
         if self.address == target.address:
             yield target
             return
         try:
             host = (
-                self.attached.connect(target.secrets)
+                self.attached.connect(target.secrets, reading=reading)
                 if self.attached is not None
                 else ContainerHost.connect(
-                    self.address, self.credentials, secrets=target.secrets, storage_root=self.root, role=self.role
+                    self.address,
+                    self.credentials,
+                    secrets=target.secrets,
+                    storage_root=self.root,
+                    role="inventory" if reading and self.role == "executor" else self.role,
                 )
             )
         except (DockerException, OSError) as error:

@@ -324,7 +324,7 @@ class BedLanes(Lanes):
         connection = ProductionStorage.for_product(self.store, product)
         if connection is None:
             raise RefreshWaiting("Connect the production host to confirm the testing data source.", "Storage operator")
-        with connection.open(self.scratch) as host:
+        with connection.open(self.scratch, reading=True) as host:
             lane = (
                 Lanes(host, connection.proxy(host), self.store.product)
                 .read(Scope(lane=(product, "production"), storage=False))
@@ -755,7 +755,7 @@ class BedLanes(Lanes):
                     self.scratch.scrub_odoo_files(request.product, request.lane, found.data_set)
             else:
                 self.refuse_to_take_from_visitors(DeleteDataSet(found))
-                self.scratch.delete_data_set(found, displaced=True, automatic=True)
+                self.scratch.delete_data_set(found, automatic=True)
         except ContainerHostError as error:
             raise NeedsOperator(f"Testing serves its new data. Displaced data could not be retired or secured: {error}") from error
 
@@ -914,7 +914,7 @@ class BedLanes(Lanes):
         connection = ProductionStorage.for_product(self.store, product)
         if connection is None:
             raise NeedsOperator("Connect the production host to end its maintenance.")
-        with connection.open(self.scratch, maintenance=True) as host:
+        with connection.open(self.scratch) as host:
             return production_lanes(connection, host, self.store, product).end_maintenance(product, lane, witness)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
@@ -966,7 +966,7 @@ class BedLanes(Lanes):
         connection = ProductionStorage.for_product(self.store, product)
         if connection is None:
             raise NeedsOperator("Connect the production host so Launchplane can confirm the request.")
-        with connection.open(self.scratch, maintenance=reopening) as host:
+        with connection.open(self.scratch) as host:
             if accepted is None:
                 yield production_lanes(connection, host, self.store, product)
             else:

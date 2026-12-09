@@ -332,7 +332,7 @@ def production_masks(env: api.Environment, product: str, target: Host, salt: str
     with closing(host.client):
         source = ProductionStorage.for_product(RequestStore(env.registry, Gate(host)), product)
         if source is not None:
-            with source.open(host, maintenance=True) as production:
+            with source.open(host, reading=True) as production:
                 production.client.api.timeout = seconds
                 production.inventory_deadline = monotonic() + seconds
                 return frozenset(fingerprint(secret, salt) for secret in production.read_secrets() if secret)

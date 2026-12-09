@@ -72,6 +72,8 @@ def run_on(client: docker.DockerClient, address: str, *args: str) -> str:
         command = ["python3", "-c", files("launchplane").joinpath("overlay_copy.py").read_text(), *args[1:]]
         view = data_volume_name(destination, details[0] == "files") if verb == "seal" else None
         labels = {STORAGE_PATHS: ":".join((f"{root}/{source}", f"{root}/{destination}"))}
+        if verb in {"restore-prepare", "restore-finish", "save-preview", "restore-preview"}:
+            labels[SCRUB_PATH] = f"{root}/{destination if verb == 'restore-preview' else source}"
     with (
         attempting(f"Running {args[0]} on the delegated storage", address),
         storage_helper(client, command, directory, reading=args[1] in READS, labels=labels, overlay_view=view) as helper,
@@ -95,7 +97,7 @@ def receive_on(client: docker.DockerClient, address: str, folder: PurePosixPath,
         storage_helper(client, ["true"], folder, labels={SCRUB_PATH: str(folder.parent)}) as helper,
     ):
         written = helper.put_archive(str(folder), stream)  # pyright: ignore[reportUnknownMemberType]
-        if written is not True:
+        if not written:
             raise ContainerHostRefused("Docker did not confirm extraction of the checked data set.")
 
 

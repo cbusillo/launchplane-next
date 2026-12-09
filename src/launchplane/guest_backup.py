@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import BinaryIO, Final, cast
+from typing import Final
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -140,7 +140,7 @@ class GuestBackup:
                 continue
             if (snapshot := archive.release()) is not None and snapshot.facts.registration == registration:
                 snapshots.append(replace(snapshot, received=True))
-        return sorted(snapshots, key=lambda snapshot: (snapshot.created, snapshot.name), reverse=True)
+        return sorted(snapshots, key=lambda entry: (entry.created, entry.name), reverse=True)
 
     @contextmanager
     def restore_data(self, snapshot: Snapshot) -> Generator[Iterator[bytes]]:
@@ -155,7 +155,7 @@ class GuestBackup:
         entries = TypeAdapter(list[dict[str, object]]).validate_python(
             self.ask("GET", f"{root}/list", volume=snapshot.name, filepath="/")
         )
-        names = {entry.get("text") for entry in entries if entry.get("leaf") in (False, 0)}
+        names = {name for entry in entries if entry.get("leaf") in (False, 0) and isinstance(name := entry.get("text"), str)}
         roots = names & {"root.mpxar.didx", "root.pxar.didx"}
         if len(roots) != 1:
             raise GuestBackupError("PBS did not identify one archived LXC filesystem.")
@@ -173,7 +173,7 @@ class GuestBackup:
                     "application/octet-stream"
                 ):
                     raise GuestBackupError(f"PBS could not open the checked data set (HTTP {response.status_code}).")
-                with ZstdFile(cast(BinaryIO, response.raw)) as stream:
+                with ZstdFile(response.raw) as stream:
                     yield iter(partial(stream.read, 256 * 1024), b"")
         except (requests.RequestException, OSError, EOFError) as error:
             raise GuestBackupError("PBS could not stream the checked data set to testing.") from error

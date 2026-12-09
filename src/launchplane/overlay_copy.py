@@ -81,7 +81,7 @@ class Overlay:
 
     @property
     def layers(self) -> tuple[str, ...]:
-        return (f"lowerdir={self.base}", f"upperdir={self.upper}", f"workdir={self.work}")
+        return f"lowerdir={self.base}", f"upperdir={self.upper}", f"workdir={self.work}"
 
     @contextmanager
     def locked(self) -> Generator[None]:
@@ -532,8 +532,8 @@ def restore_preview(source: Path, folder: Path, owner: str, receipt: str) -> Non
     run("cp", "-a", "--reflink=auto", "--", str(saved / "plain"), str(folder / "incoming" / "plain"))
 
 
-FOLDER_COMMANDS = frozenset({"prepare", "owner", "remove", "keep", "kept"})
-RESTORE_COMMANDS = frozenset(
+FOLDER_COMMANDS: Final = frozenset({"prepare", "owner", "remove", "keep", "kept"})
+RESTORE_COMMANDS: Final = frozenset(
     {
         "restored",
         "preview-source",
@@ -550,7 +550,6 @@ def operate_folder(command: str, directory: Path, source: str, destination: str,
     folder = directory / source
     match command, details:
         case "prepare", [owner] if destination in ("database", "files"):
-            folder = directory / source
             mark_owner(folder, owner)
             (folder / "plain" / destination).mkdir(parents=True, exist_ok=True)
         case "owner", []:
@@ -560,7 +559,6 @@ def operate_folder(command: str, directory: Path, source: str, destination: str,
         case "remove", [owner]:
             remove_data_set(directory / source, owner)
         case "keep", [owner]:
-            folder = directory / source
             require_owner(folder, owner)
             (folder / "keep").touch()
         case "kept", []:

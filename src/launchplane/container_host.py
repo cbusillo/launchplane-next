@@ -1124,7 +1124,8 @@ class ContainerHost:
             self.start_set_up(self.client.containers.get(container))
 
     # A server made and never started has no set-up yet, and one with data does not run it again.
-    def start_set_up(self, database: Container) -> None:
+    @staticmethod
+    def start_set_up(database: Container) -> None:
         script = FIRST_SET_UP_SCRIPT if database.labels[DATA_SET_LABEL].startswith("first-") else SET_UP_SCRIPT
         database.put_archive(str(SET_UP_PATH.parent), tar_of(SET_UP_PATH.name, script.encode()))  # pyright: ignore[reportUnknownMemberType]
         database.start()
@@ -1187,7 +1188,7 @@ class ContainerHost:
                 )
             self.sleep(POLL_SECONDS)
 
-    def delete_data_set(self, found: DataSet, *, displaced: bool = False, automatic: bool = False) -> None:
+    def delete_data_set(self, found: DataSet, *, automatic: bool = False) -> None:
         with attempting(f"Deleting the data set {found.data_set}", self.address):
             if automatic and self.storage is not None:
                 self.storage.require_not_kept(found)
