@@ -117,10 +117,10 @@ def render_ports(nginx: str, base: int) -> str:
 
 if __name__ == "__main__":
     try:
-        settings = read_settings(sys.argv[1])
+        requested_settings = read_settings(sys.argv[1])
         if sys.argv[2:] == ["--check-installed"]:
-            require_unchanged(settings)
+            require_unchanged(requested_settings)
         else:
-            prepare(settings, *sys.argv[2:])
+            prepare(requested_settings, *sys.argv[2:])
     except SETTINGS_ERRORS:
         sys.exit("Supply HTTPS origins, Authentik client ID and app slug, proxy IPv4 and administrator.")

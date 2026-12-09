@@ -28,7 +28,7 @@ def test_only_the_passed_main_commit_reaches_the_release(tmp_path: Path, monkeyp
     remote = tmp_path / "remote"
     remote.mkdir()
     git(remote, "init", "-b", "main")
-    for file in ("deploy/odoo/production/compose.yaml", "src/launchplane/git_host.py", "src/launchplane/host_backup.py"):
+    for file in ("deploy/odoo/production/compose.yaml", "src/launchplane/git_host.py"):
         path = remote / file
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()

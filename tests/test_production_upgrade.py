@@ -12,12 +12,17 @@ UPGRADE = Path(__file__).resolve().parents[1] / "deploy/odoo/upgrade-offline"
 
 
 @pytest.fixture
-def production(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def installed_control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     tools = tmp_path / "bin"
     tools.mkdir()
     executable(tools / "flock", "")
     executable(tools / "sync", "")
-    executable(tools / "findmnt", "printf '%s\\n' 'r750/subvol-control-proof'")
+    executable(
+        tools / "findmnt",
+        """path=${@: -1}
+printf 'r750/%s\n' "${path##*/}"
+""",
+    )
     executable(
         tools / "docker",
         """
@@ -26,13 +31,14 @@ case "$1:$*" in
     compose:*"ps -aq odoo") echo web ;;
     compose:*"ps -aq door") echo door ;;
     compose:*"ps -q db") echo db ;;
-    inspect:*'.Mounts'*) echo /run/proof ;;
+    inspect:*'.Mounts'*'/volumes/data/filestore'*) echo "$MOUNT_ROOT/filestore" ;;
+    inspect:*'.Mounts'*'/var/lib/postgresql/data'*) echo "$MOUNT_ROOT/database" ;;
     image:*inspect*) printf '%s\n' "${@: -1}" ;;
     inspect:*org.opencontainers.image.revision*) printf '%s\n' "$REVISION" ;;
     inspect:*) printf '%s\n' "$SERVING" ;;
     compose:*"config --format json")
         printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
-    compose:*"exec -T worker /venv/bin/python - "*) exit 75 ;;
+    compose:*"exec -T worker /venv/bin/python - "*) exit "${BACKUP_EXIT:-75}" ;;
     update:*) ;;
     stop:*) exit 91 ;;
     *) exit 92 ;;
@@ -47,6 +53,9 @@ esac
     monkeypatch.setenv("SERVING", serving)
     monkeypatch.setenv("REVISION", revision)
     monkeypatch.setenv("CALLS", str(tmp_path / "calls"))
+    monkeypatch.setenv("MOUNT_ROOT", str(tmp_path))
+    (tmp_path / "database").mkdir()
+    (tmp_path / "filestore").mkdir()
     (tmp_path / ".env").write_text(
         f"LAUNCHPLANE_PRODUCTION_REVISION={revision}\nLAUNCHPLANE_ODOO_IMAGE={serving}\n"
         "LAUNCHPLANE_PUBLIC_ORIGIN=https://control.example\n"
@@ -59,49 +68,55 @@ def upgrade(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.mark.parametrize("mode", [(), ("--new",)])
-def test_manual_production_upgrade_cannot_select_another_image(production: Path, mode: tuple[str, ...]) -> None:
+def test_manual_production_upgrade_cannot_select_another_image(installed_control: Path, mode: tuple[str, ...]) -> None:
     result = upgrade(*mode, "sha256:" + "2" * 64)
     assert result.returncode != 0
     assert "cannot change the recorded image" in result.stderr
-    assert not list((production / "offline-backups").glob("upgrade-*"))
-    assert (production / "calls").read_text().splitlines() == ["compose ps -aq odoo"]
+    assert not list((installed_control / "offline-backups").glob("upgrade-*"))
+    assert (installed_control / "calls").read_text().splitlines() == ["compose ps -aq odoo"]
 
 
-def test_same_image_production_recovery_closes_the_door_before_stopping_roles(production: Path) -> None:
+def test_same_image_production_recovery_closes_the_door_before_stopping_roles(installed_control: Path) -> None:
     result = upgrade(os.environ["SERVING"])
     assert result.returncode == 91
-    assert (production / "calls").read_text().splitlines()[-2:] == ["update --restart no door", "stop door"]
-    assert (production / "offline-backups/pending").exists()
+    assert (installed_control / "calls").read_text().splitlines()[-2:] == ["update --restart no door", "stop door"]
+    assert (installed_control / "offline-backups/pending").exists()
 
 
-def test_pbs_backup_wait_leaves_the_control_site_open_and_creates_no_upgrade(production: Path) -> None:
+@pytest.mark.parametrize("backup_exit", [1, 75])
+def test_unfinished_pbs_backup_leaves_the_control_site_open(
+    installed_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int
+) -> None:
     candidate = "sha256:" + "2" * 64
-    (production / "private").mkdir()
-    (production / "private/production-sign-in.json").write_text("{}")
-    (production / "production").mkdir()
-    (production / "production/control-backup.py").touch()
-    result = upgrade("--release", candidate, "2" * 40, "42", str(production), os.environ["REVISION"])
-    assert result.returncode == 75
-    assert not list((production / "offline-backups").glob("upgrade-*"))
-    assert not (production / "offline-backups/pending").exists()
-    calls = (production / "calls").read_text().splitlines()
+    monkeypatch.setenv("BACKUP_EXIT", str(backup_exit))
+    (installed_control / "private").mkdir()
+    (installed_control / "private/production-sign-in.json").write_text("{}")
+    (installed_control / "executor-tls/control").mkdir(parents=True)
+    (installed_control / "production").mkdir()
+    (installed_control / "production/control-backup.py").touch()
+    result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
+    assert result.returncode == backup_exit
+    assert not list((installed_control / "offline-backups").glob("upgrade-*"))
+    assert not (installed_control / "offline-backups/pending").exists()
+    calls = (installed_control / "calls").read_text().splitlines()
     assert "compose exec -T worker /venv/bin/python - " in calls[-1]
     assert f"{os.environ['SERVING']} {candidate}" in calls[-1]
-    assert calls[-1].endswith("r750/subvol-control-proof r750/subvol-control-proof")
+    assert calls[-1].endswith("r750/database r750/filestore")
     assert "stop door" not in calls
+    assert (installed_control / "private/release-status/needs-person").exists() == (backup_exit != 75)
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
 def test_private_sign_in_interruption_does_not_reject_the_revision(
-    production: Path, monkeypatch: pytest.MonkeyPatch, failure: str, status: int
+    installed_control: Path, monkeypatch: pytest.MonkeyPatch, failure: str, status: int
 ) -> None:
     source = UPGRADE.parent
-    shutil.copy2(source / "configure-sign-in", production)
-    (production / "production").mkdir()
-    shutil.copy2(source / "production/settings.py", production / "production")
-    shutil.copy2(source / "production/sign-in-python", production / "production")
-    (production / "production/door.conf").write_text("launchplane_navigation @SITE@ @PROXY@")
-    private = production / "private"
+    shutil.copy2(source / "configure-sign-in", installed_control)
+    (installed_control / "production").mkdir()
+    shutil.copy2(source / "production/settings.py", installed_control / "production")
+    shutil.copy2(source / "production/sign-in-python", installed_control / "production")
+    (installed_control / "production/door.conf").write_text("launchplane_navigation @SITE@ @PROXY@")
+    private = installed_control / "private"
     private.mkdir()
     (private / "production-door.conf").touch()
     (private / "production-sign-in.json").write_text(
@@ -109,8 +124,8 @@ def test_private_sign_in_interruption_does_not_reject_the_revision(
         '"admin_login":"admin@example.invalid","admin_name":"Proof",'
         '"authentik":{"base_url":"https://signin.example","client_id":"app","application_slug":"control"}}'
     )
-    (production / "control_archive.py").touch()
-    state = production / "offline-backups"
+    (installed_control / "control_archive.py").touch()
+    state = installed_control / "offline-backups"
     work = state / "upgrade-12345678"
     work.mkdir(parents=True)
     (state / "pending").write_text(work.name)
@@ -122,26 +137,26 @@ def test_private_sign_in_interruption_does_not_reject_the_revision(
     (work / "control.zip").touch()
     (work / "production-sign-in.json").write_text((private / "production-sign-in.json").read_text())
     (work / "production-door.conf").touch()
-    (work / ".env").write_text((production / ".env").read_text())
+    (work / ".env").write_text((installed_control / ".env").read_text())
     runner = state / "runner"
     runner.mkdir()
     (runner / "host_files.py").touch()
-    odoo = production / "odoo"
+    odoo = installed_control / "odoo"
     odoo.mkdir()
     (odoo / "__init__.py").touch()
     (odoo / "cli.py").write_text(
         "import os\nfrom psycopg2 import OperationalError\n"
         "def main():\n"
-        "    if os.getenv('SIGN_IN_FAILURE') == 'connection': raise OperationalError('connection lost')\n"
+        "    if os.getenv('SIGN_IN_FAILURE') == 'connection': raise OperationalError('server closed the connection unexpectedly')\n"
         "    if os.getenv('SIGN_IN_FAILURE') == 'invalid': raise SystemExit('invalid sign-in')\n"
     )
-    (production / "odoo-bin.source").write_text("import odoo.cli\nodoo.cli.main()\n")
+    (installed_control / "odoo-bin.source").write_text("import odoo.cli\nodoo.cli.main()\n")
     monkeypatch.setenv("TEST_PYTHON", sys.executable)
     monkeypatch.setenv("SIGN_IN_FAILURE", failure)
-    executable(production / "bin/chown", "")
-    executable(production / "bin/chmod", "")
+    executable(installed_control / "bin/chown", "")
+    executable(installed_control / "bin/chmod", "")
     executable(
-        production / "bin/docker",
+        installed_control / "bin/docker",
         """
 case "$1:$*" in
     compose:*"ps -aq odoo") echo web ;;
@@ -163,7 +178,7 @@ esac
 """,
     )
     executable(
-        production / "bin/curl",
+        installed_control / "bin/curl",
         """
 case "$*" in
     *https://control.example/web) echo '303 https://control.example/authentik/login?redirect=/web' ;;

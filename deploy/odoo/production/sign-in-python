@@ -11,7 +11,8 @@ try:
     runpy.run_path(str(source), run_name="__main__")
 except (InterfaceError, OperationalError) as error:
     code = error.pgcode
-    if code is not None and not code.startswith("08") and code not in {"57P01", "57P02", "57P03"}:
+    connection_lost = "server closed the connection unexpectedly" in str(error)
+    if not (connection_lost if code is None else code.startswith("08") or code in {"57P01", "57P02", "57P03"}):
         raise
     sys.stderr.write("The sign-in transaction lost its database connection. Retry after PostgreSQL recovers.\n")
     raise SystemExit(75) from error

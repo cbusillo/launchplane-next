@@ -127,7 +127,7 @@ if [[ $production == 1 ]]; then
             exit 1
         fi
     done
-    if [[ -n $(find "$installed/tls" "$installed/executor-tls" "$installed/private/reader" ! -type d -print 2>/dev/null) ]]; then
+    if [[ ! -e $installed/.env && -n $(find "$installed/tls" "$installed/executor-tls" "$installed/private/reader" ! -type d -print 2>/dev/null) ]]; then
         echo 'Production cannot start with product host or reader credentials already installed.' >&2
         exit 1
     fi

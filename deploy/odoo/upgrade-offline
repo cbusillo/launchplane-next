@@ -73,7 +73,7 @@ requested=${1:?Supply the candidate image ID or --restore}
 one_off=launchplane-offline-upgrade
 new_upgrade=false
 production_install=false
-if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env; then production_install=true; fi
+if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env && ! grep -q '^LAUNCHPLANE_WATCH_BRIDGE=' .env; then production_install=true; fi
 production_release=false
 if [[ $mode == --release ]]; then
     revision=${2:?Supply the verified production revision}
@@ -103,22 +103,35 @@ if "$recorded" && [[ -f $work/production-release ]]; then
 fi
 
 require_control_backup() {
-    local database files settings
-    database=$(data_mount "$(docker compose ps -q db)" /var/lib/postgresql/data) &&
-    files=$(data_mount "$web" /volumes/data) &&
-    settings=$(sha256sum private/production-sign-in.json) &&
+    local database files settings result=0
+    database=$(findmnt -n -o SOURCE --target "$database_path")
+    files=$(findmnt -n -o SOURCE --target "$filestore_path")
+    settings=$(sha256sum private/production-sign-in.json)
     docker compose exec -T worker /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" "$database" "$files" \
-        < "$staged/production/control-backup.py" || return 75
+        < production/control-backup.py || result=$?
+    if (( result != 0 && result != 75 )); then
+        install -d -m 0755 "$release_status"
+        touch "$release_status/needs-person"
+    fi
+    return "$result"
 }
 
 data_mount() {
-    local container=$1 destination=$2 path
-    path=$(docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$destination\"}}{{.Source}}{{end}}{{end}}" "$container")
-    if [[ $path != /* ]]; then
-        echo "Could not identify the control release's $destination volume." >&2
-        return 75
+    docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$2\"}}{{.Source}}{{end}}{{end}}" "$1"
+}
+
+control_data_paths() {
+    database_path=$(data_mount "$(docker compose ps -q db)" /var/lib/postgresql/data)
+    filestore_path=$(data_mount "$web" /volumes/data/filestore)
+    if [[ -z $filestore_path ]]; then
+        local data
+        data=$(data_mount "$web" /volumes/data)
+        filestore_path=$data
     fi
-    findmnt -n -o SOURCE --target "$path"
+    if [[ $database_path != /* || $filestore_path != /* || ! -d $database_path || ! -d $filestore_path ]]; then
+        echo 'Could not identify the mounted control database and filestore.' >&2
+        return 1
+    fi
 }
 
 enrolled=false
@@ -156,7 +169,10 @@ else
         echo "The serving production revision changed while verifying the release. Retry against the current build." >&2
         exit 1
     fi
-    if "$production_release"; then require_control_backup; fi
+    if "$production_release"; then
+        control_data_paths
+        if [[ -d executor-tls/control ]]; then require_control_backup; fi
+    fi
     if "$production_install" && ! "$production_release" && [[ $source_image != "$candidate" ]]; then
         echo 'Production recovery needs the recorded image on the serving web. Finish the recorded upgrade first.' >&2
         exit 1
@@ -333,16 +349,8 @@ check_worker() {
 }
 
 stage_production() {
-    local data files needed available
-    files=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/volumes/data"}}{{.Source}}{{end}}{{end}}' "$web")
-    data=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Source}}{{end}}{{end}}' \
-        "$(docker compose ps -q db)")
-    if [[ ! -d $data || ! -d $files ]]; then
-        echo 'Could not identify both production data mounts for the backup space check.' >&2
-        return 1
-    fi
-    local bytes
-    bytes=$(du -sb -- "$data" "$files" | awk '{size += $1} END {printf "%.0f", size}')
+    local needed available bytes
+    bytes=$(du -sb -- "$database_path" "$filestore_path" | awk '{size += $1} END {printf "%.0f", size}')
     needed=$((256 * 1024 * 1024 + 2 * bytes))
     production_files prune "$PWD/offline-backups"
     available=$(df -PB1 "$work" | awk 'NR == 2 {print $4}')
@@ -388,9 +396,11 @@ if [[ ! -f $activating ]]; then
             chown --reference="$work/production-sign-in.json" private/production-sign-in.json
             chmod --reference="$work/production-sign-in.json" private/production-sign-in.json
         fi
-        upgrade_data
         if "$production_install"; then
             trap 'if (( $? != 75 )); then touch "$work/check-failed"; sync -f "$work"; fi' ERR
+        fi
+        upgrade_data
+        if "$production_install"; then
             # shellcheck source=deploy/odoo/configure-sign-in
             source ./configure-sign-in
             LAUNCHPLANE_ODOO_IMAGE="$image" quiet configure_sign_in --production
@@ -409,7 +419,7 @@ if [[ ! -f $activating ]]; then
             if docker container inspect "$container" >/dev/null 2>&1; then docker rm "$container"; fi
         done
     else
-        select_compose_image
+        if ! "$production_install" || "$production_release"; then select_compose_image; fi
         docker compose rm -f odoo worker
     fi
     printf '%s\n' "$image" > "$work/serving-image"
