@@ -103,25 +103,38 @@ if "$recorded" && [[ -f $work/production-release ]]; then
 fi
 
 require_control_backup() {
-    local database files settings result=0
-    if [[ -z $(docker compose ps --status running -q worker) ]]; then
-        echo 'Waiting for the serving control executor to check its release backup.'
-        return 75
-    fi
+    local database files settings worker starting result=0
+    worker=$(docker compose ps -q worker)
+    starting=$(backup_executor "$worker") || return 75
     if database=$(findmnt -n -o SOURCE --target "$database_path") &&
         files=$(findmnt -n -o SOURCE --target "$filestore_path") &&
         settings=$(sha256sum private/production-sign-in.json); then
-        docker compose exec -T worker /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" "$database" "$files" \
+        docker exec -i "$worker" /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" "$database" "$files" \
             < production/control-backup.py || result=$?
+        if (( result )) && [[ $(backup_executor "$worker") != "$starting" ]]; then return 75; fi
     else
         echo 'Could not confirm the storage holding the mounted control database and filestore.' >&2
         result=1
     fi
-    if (( result != 0 && result != 75 )); then
-        install -d -m 0755 "$release_status"
-        touch "$release_status/needs-person"
-    fi
+    if (( result != 0 && result != 75 )); then mark_backup_refused; fi
     return "$result"
+}
+
+backup_executor() {
+    local status
+    if [[ -n $1 ]] &&
+        status=$(docker inspect --format '{{.State.Running}} {{.State.StartedAt}}' "$1" 2>/dev/null) &&
+        [[ $status == "true "* ]]; then
+        printf '%s\n' "$status"
+    else
+        echo 'Waiting for the serving control executor to check its release backup.' >&2
+        return 75
+    fi
+}
+
+mark_backup_refused() {
+    install -d -m 0755 "$release_status"
+    touch "$release_status/needs-person"
 }
 
 data_mount() {
@@ -129,11 +142,11 @@ data_mount() {
 }
 
 control_data_paths() {
-    database_path=$(data_mount "$(docker compose ps -q db)" /var/lib/postgresql/data)
-    filestore_path=$(data_mount "$web" /volumes/data/filestore)
+    database_path=$(data_mount "$(docker compose ps -q db)" /var/lib/postgresql/data) || return
+    filestore_path=$(data_mount "$web" /volumes/data/filestore) || return
     if [[ -z $filestore_path ]]; then
         local data
-        data=$(data_mount "$web" /volumes/data)
+        data=$(data_mount "$web" /volumes/data) || return
         filestore_path=$data
     fi
     if [[ $database_path != /* || $filestore_path != /* || ! -d $database_path || ! -d $filestore_path ]]; then
@@ -178,7 +191,10 @@ else
         exit 1
     fi
     if "$production_release"; then
-        control_data_paths
+        if ! control_data_paths; then
+            if [[ -d executor-tls/control ]]; then mark_backup_refused; fi
+            exit 1
+        fi
         if [[ -d executor-tls/control ]]; then require_control_backup; fi
     fi
     if "$production_install" && ! "$production_release" && [[ $source_image != "$candidate" ]]; then

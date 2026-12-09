@@ -31,15 +31,19 @@ case "$1:$*" in
     compose:*"ps -aq odoo") echo web ;;
     compose:*"ps -aq door") echo door ;;
     compose:*"ps -q db") echo db ;;
-    compose:*"ps --status running -q worker") echo worker ;;
+    compose:*"ps -q worker") echo worker ;;
     inspect:*'.Mounts'*'/volumes/data/filestore'*) echo "$MOUNT_ROOT/filestore" ;;
     inspect:*'.Mounts'*'/var/lib/postgresql/data'*) echo "$MOUNT_ROOT/database" ;;
+    inspect:*'State.Running'*)
+        if [[ -f $MOUNT_ROOT/restarted ]]; then echo 'true 2'; else echo 'true 1'; fi ;;
     image:*inspect*) printf '%s\n' "${@: -1}" ;;
     inspect:*org.opencontainers.image.revision*) printf '%s\n' "$REVISION" ;;
     inspect:*) printf '%s\n' "$SERVING" ;;
     compose:*"config --format json")
         printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
-    compose:*"exec -T worker /venv/bin/python - "*) exit "${BACKUP_EXIT:-75}" ;;
+    exec:*"-i worker /venv/bin/python - "*)
+        if [[ -n ${RESTART_ON_EXEC:-} ]]; then touch "$MOUNT_ROOT/restarted"; fi
+        exit "${BACKUP_EXIT:-75}" ;;
     update:*) ;;
     stop:*) exit 91 ;;
     *) exit 92 ;;
@@ -84,27 +88,29 @@ def test_same_image_production_recovery_closes_the_door_before_stopping_roles(in
     assert (installed_control / "offline-backups/pending").exists()
 
 
-@pytest.mark.parametrize("backup_exit", [1, 75])
+@pytest.mark.parametrize(("backup_exit", "worker_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True)])
 def test_unfinished_pbs_backup_leaves_the_control_site_open(
-    installed_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int
+    installed_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, worker_restarted: bool, delay: bool
 ) -> None:
     candidate = "sha256:" + "2" * 64
     monkeypatch.setenv("BACKUP_EXIT", str(backup_exit))
+    if worker_restarted:
+        monkeypatch.setenv("RESTART_ON_EXEC", "1")
     (installed_control / "private").mkdir()
     (installed_control / "private/production-sign-in.json").write_text("{}")
     (installed_control / "executor-tls/control").mkdir(parents=True)
     (installed_control / "production").mkdir()
     (installed_control / "production/control-backup.py").touch()
     result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
-    assert result.returncode == backup_exit
+    assert result.returncode == (75 if delay else 1)
     assert not list((installed_control / "offline-backups").glob("upgrade-*"))
     assert not (installed_control / "offline-backups/pending").exists()
     calls = (installed_control / "calls").read_text().splitlines()
-    assert "compose exec -T worker /venv/bin/python - " in calls[-1]
-    assert f"{os.environ['SERVING']} {candidate}" in calls[-1]
-    assert calls[-1].endswith("r750/database r750/filestore")
+    [executed] = [call for call in calls if call.startswith("exec -i worker /venv/bin/python - ")]
+    assert f"{os.environ['SERVING']} {candidate}" in executed
+    assert executed.endswith("r750/database r750/filestore")
     assert "stop door" not in calls
-    assert (installed_control / "private/release-status/needs-person").exists() == (backup_exit != 75)
+    assert (installed_control / "private/release-status/needs-person").exists() == (not delay)
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
