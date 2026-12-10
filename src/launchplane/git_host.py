@@ -350,7 +350,11 @@ class MergeRefused(GitHostError):
     pass
 
 
-class ChangedTarget(MergeRefused):
+class ChangedCandidate(MergeRefused):
+    pass
+
+
+class ChangedTarget(ChangedCandidate):
     def __init__(self) -> None:
         super().__init__("Changed target. The change must target the current default branch.")
 
@@ -394,6 +398,12 @@ class Commit:
     parents: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class CheckedChange:
+    commit: Commit
+    publication: Publication
+
+
 def merge_fixture_directory() -> Path:
     return Path(os.environ.get("LAUNCHPLANE_MERGE_FIXTURE_DIRECTORY", "/run/launchplane/merge-fixture"))
 
@@ -434,7 +444,7 @@ def require_outside_train(fixture: MergeFixture) -> None:
 
 
 @contextmanager
-def fixture_host(fixture: MergeFixture) -> Generator[MergeHost]:
+def fixture_host(fixture: MergeFixture, *, approved_target: str = "") -> Generator[MergeHost]:
     try:
         token = (merge_fixture_directory() / "installation-token").read_text().strip()
         if not token:
@@ -444,7 +454,10 @@ def fixture_host(fixture: MergeFixture) -> Generator[MergeHost]:
     try:
         with GitHub(token, timeout=10, http_cache=False, auto_retry=False) as client:
             host = MergeHost(client, fixture)
-            host.require_fixture_scope()
+            if approved_target:
+                host.target = approved_target
+            else:
+                host.require_fixture_scope()
             yield host
     except GitHubException, AttributeError, KeyError, TypeError, ValueError:
         raise GitHostError("Could not verify the merge with the git host.") from None
@@ -546,7 +559,7 @@ class MergeHost:
             raise GitHostError("The git host returned a different revision.")
         return Commit(revision, value["tree"]["sha"], tuple(parent["sha"] for parent in value["parents"]))
 
-    def manifest(self, source: Publisher, change: Change, candidate: Commit) -> TestMerge | None:
+    def tested_change(self, source: Publisher, change: Change, candidate: Commit, *, preview: bool = False) -> CheckedChange | None:
         owner, name = source.repository.split("/", 1)
         runs = self.client.rest.paginate(
             self.client.rest.actions.list_workflow_runs,
@@ -561,10 +574,17 @@ class MergeHost:
         )
         missing: GitHostError | None = None
         for run in runs:
+            attempt = run.run_attempt
+            if not isinstance(attempt, int) or attempt < 1:
+                continue
             if (run.event, run.head_sha, run.conclusion) != ("pull_request", change.head, "success"):
                 continue
             try:
-                manifest = verified_manifest(self.client, source, run.id)
+                if preview:
+                    target = PublicationTarget(self.fixture.repository_id, change.head, change.target, change.number, attempt)
+                    manifest = verified_manifest(self.client, source, run.id, expected=target)
+                else:
+                    manifest = verified_manifest(self.client, source, run.id)
             except NotABuild:
                 continue
             except GitHostError as error:
@@ -572,10 +592,20 @@ class MergeHost:
                 continue
             proof = manifest.test_merge
             if proof and (manifest.source_commit, proof.commit, proof.tree) == (change.head, candidate.revision, candidate.tree):
-                return proof
+                return CheckedChange(candidate, Publication(run.id, attempt, f"{manifest.repository}@{manifest.digest}"))
         if missing:
             raise missing
         return None
+
+    def update_branch(self, change: Change) -> None:
+        try:
+            self.client.request(  # pyright: ignore[reportUnknownMemberType]
+                "PUT", f"{self.path}/pulls/{change.number}/update-branch", json={"expected_head_sha": change.head}
+            )
+        except RequestFailed as error:
+            if error.response.status_code in (403, 404, 409, 422):
+                raise MergeRefused("The git host could not update this change. Read the current head and default branch.") from None
+            raise
 
     def landed(self, change: Change) -> Commit | None:
         if not change.merged or change.target != change.default_branch or not change.candidate:
@@ -588,23 +618,31 @@ class MergeHost:
         path = f"{self.path}/compare/{change.base}...{change.head}"
         return self.read(path, per_page=1)["status"] in ("ahead", "identical")
 
-    def merge(self, change: Change) -> None:
+    def confirm_change(self, change: Change) -> None:
         latest = self.change(change.number, target=change.target)
         if latest.head != change.head:
-            raise MergeRefused("Changed head. Open the current change before merging.")
+            raise ChangedCandidate("The change's head changed. Prepare the current candidate before merging.")
         if latest.base != change.base:
-            raise MergeRefused("The default branch moved. Read the current change before merging.")
-        if latest.state != "open" or latest.merged or (latest.readiness, latest.candidate) != (change.readiness, change.candidate):
+            raise ChangedCandidate("The default branch moved. Prepare the current candidate before merging.")
+        if latest.candidate != change.candidate:
+            raise ChangedCandidate("The tested candidate changed. Prepare the current candidate before merging.")
+        if latest.state != "open" or latest.merged or latest.readiness != change.readiness:
             raise MergeRefused("The change's readiness changed. Read the current change before merging.")
+
+    def submit_merge(self, change: Change) -> None:
         try:
             response = self.client.request(  # pyright: ignore[reportUnknownMemberType]
                 "PUT", f"{self.path}/pulls/{change.number}/merge", json={"sha": change.head, "merge_method": "merge"}
             )
         except RequestFailed as error:
             if error.response.status_code == 409:
-                raise MergeRefused("Changed head. Open the current change before merging.") from None
+                raise ChangedCandidate("The change's head changed. Prepare the current candidate before merging.") from None
             if error.response.status_code in (403, 404, 405, 422):
                 raise MergeRefused("The git host refused the merge. Read the current change and its requirements.") from None
             raise
         if response.json()["merged"] is False:
             raise MergeRefused("The git host refused the merge. Read the current change and its requirements.")
+
+    def merge(self, change: Change) -> None:
+        self.confirm_change(change)
+        self.submit_merge(change)
