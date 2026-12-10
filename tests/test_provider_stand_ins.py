@@ -4,7 +4,7 @@ import jwt
 import pytest
 from aiohttp import ClientSession, ClientTimeout
 
-from tests.provider_stand_ins import authentik_stand_in, stand_in
+from tests.provider_stand_ins import EBAY_READ_SCOPES, authentik_stand_in, stand_in
 
 
 def test_shopify_requires_the_credential_and_identity_query() -> None:
@@ -39,7 +39,7 @@ def test_ebay_joins_finance_and_order_reads_under_an_exchanged_token() -> None:
     async def check() -> None:
         async with stand_in("ebay") as (url, access), ClientSession() as caller:
             credentials = {"Authorization": access.basic(access.client, access.key)}
-            grant = {"grant_type": "refresh_token", "refresh_token": access.refresh}
+            grant = {"grant_type": "refresh_token", "refresh_token": access.refresh, "scope": " ".join(sorted(EBAY_READ_SCOPES))}
             async with caller.post(f"{url}/identity/v1/oauth2/token", headers=credentials, data=grant) as response:
                 token = (await response.json())["access_token"]
             headers = {"Authorization": f"Bearer {token}", "X-EBAY-C-MARKETPLACE-ID": "EBAY_US"}
@@ -78,7 +78,9 @@ def test_quickbooks_requires_a_company_access_token() -> None:
             grant = {"grant_type": "refresh_token", "refresh_token": access.refresh}
             async with caller.post(f"{url}/oauth2/v1/tokens/bearer", headers=credentials, data=grant) as response:
                 token = (await response.json())["access_token"]
-            async with caller.get(company, headers={"Authorization": f"Bearer {token}"}) as response:
+            async with caller.get(
+                company, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"}, params={"minorversion": 1}
+            ) as response:
                 assert (await response.json())["CompanyInfo"]["Id"] == "42"
 
     asyncio.run(check())

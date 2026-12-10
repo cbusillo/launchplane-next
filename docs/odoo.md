@@ -236,7 +236,7 @@ On an isolated bed, place the test webhook signing secret in `deploy/odoo/privat
 Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting other registered previews until retired. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.
 ## Automated provider stand-ins
 
-CI tests the HTTP stand-ins on local sockets with invented credentials. The provider bed test uses the actual product clients archived from named Git revisions, the shared Authentik verifier, and an isolated SQL Server fixture for TimeXpress. Each client uses a testing service declaration with a private fixture destination and expected account. The fixture containers share an internal Docker network. The setup pulls the pinned SQL Server test image before running the clients.
+CI checks the HTTP fixtures on local sockets with invented credentials. The bed test runs the product client source from named Git revisions and verifies the returned account or records. Its test-access declarations supply the private fixture destinations and credential references used by those probes. The Authentik probe uses a declared sign-in provider and the shared verifier. The fixture containers share an internal Docker network. Setup pulls the pinned SQL Server test image before running the clients.
 
 Create a private bundle from the product and shared-addon revisions under test. The packer reads tracked files from those commits and includes the Linux TimeXpress driver wheel.
 
@@ -250,7 +250,7 @@ LAUNCHPLANE_PROVIDER_BUNDLE=/private/path/provider-fixture.tar.gz \
   uv run pytest tests/test_bed_providers.py -q
 ~~~
 
-Use the assigned control bed and its usual [bed settings](what-is-running.md#choosing-the-test-bed). The probe reads Shopify store identity, PrintNode printers, eBay fees and orders, ShipStation labels and shipments, QuickBooks company identity, and TimeXpress punches and badges. The sign-in probe exchanges an invented Authentik authorization code and verifies its signed application identity. The fixture covers rejected keys, timeouts, and a ShipStation rate-limit retry.
+Use the assigned control bed and its usual [bed settings](what-is-running.md#choosing-the-test-bed). The probe reads Shopify store identity, PrintNode printers, eBay fees and orders, ShipStation labels and shipments, QuickBooks company identity, and TimeXpress punches and badges. The sign-in fixture exchanges an invented authorization code and the shared verifier checks its signed application identity. The PrintNode client handles a rejected key and a timeout, and the ShipStation client recovers from a rate limit.
 
 Staff testing follows the product's recorded sandbox qualifications. [Testing access trial](https://github.com/cbusillo/launchplane-next/issues/203#issuecomment-7569600871)
 

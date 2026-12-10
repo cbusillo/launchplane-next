@@ -11,9 +11,17 @@ sql_container="$network-sql"
 sql_image='mcr.microsoft.com/mssql/server@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff'
 downloaded=false
 cleanup() {
-    docker stop --time 3 "$sql_container" >/dev/null 2>&1 || true
-    docker network rm "$network" >/dev/null
-    if test "$downloaded" = true; then docker image rm "$sql_image" >/dev/null; fi
+    status=$?
+    if docker container inspect "$sql_container" >/dev/null 2>&1; then
+        docker stop --time 3 "$sql_container" >/dev/null || status=1
+        for count in $(seq 1 20); do
+            if ! docker container inspect "$sql_container" >/dev/null 2>&1; then break; fi
+            sleep 0.25
+        done
+    fi
+    docker network rm "$network" >/dev/null || status=1
+    if test "$downloaded" = true; then docker image rm "$sql_image" >/dev/null || status=1; fi
+    exit "$status"
 }
 docker network create --internal "$network" >/dev/null
 trap cleanup EXIT

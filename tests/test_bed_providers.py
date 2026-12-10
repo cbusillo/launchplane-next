@@ -42,6 +42,10 @@ def test_product_clients_use_the_declared_stand_in_providers() -> None:
         (tests / "__init__.py").touch()
         for name in ("provider_client_bed.py", "provider_stand_ins.py"):
             (tests / name).write_bytes((source / name).read_bytes())
+        package = root / "launchplane"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "test_settings.py").write_bytes((source.parent / "src/launchplane/test_settings.py").read_bytes())
         data = io.BytesIO()
         with open_tar(fileobj=data, mode="w") as archive:
             for path in sorted(root.iterdir()):

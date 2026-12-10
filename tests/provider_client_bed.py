@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import importlib
 import importlib.util
+import secrets
 import sys
 from datetime import UTC, datetime
 from ipaddress import IPv4Address
@@ -15,7 +16,7 @@ from urllib.parse import urlsplit
 import requests
 from urllib3.util import Timeout
 
-from launchplane.test_settings import TestEndpoint, TestingPolicy, TestService
+from launchplane.test_settings import SIGN_IN_PROVIDER, TestEndpoint, TestingPolicy, TestService, TestSignIn
 from tests.provider_stand_ins import FixtureAccess, authentik_stand_in, stand_in
 
 
@@ -57,6 +58,7 @@ def bed_service(name: str, origin: str, account: dict[str, str | bool | int]) ->
                 check_model="res.company",
                 check_method="action_check_fixture_account",
                 account=account,
+                credentials={"fixture.key": "fixture-key", "fixture.refresh": "fixture-refresh", "fixture.token": "fixture-token"},
             )
         }
     )
@@ -73,7 +75,18 @@ def bed_origin(service: TestService) -> str:
     return f"http://{endpoint.address}:{endpoint.port}"
 
 
+def bed_access(service: TestService, access: FixtureAccess) -> FixtureAccess:
+    secrets_by_reference = {"fixture-key": access.key, "fixture-refresh": access.refresh, "fixture-token": access.token}
+    return FixtureAccess(
+        key=secrets_by_reference[service.credentials["fixture.key"]],
+        refresh=secrets_by_reference[service.credentials["fixture.refresh"]],
+        token=secrets_by_reference[service.credentials["fixture.token"]],
+        client=access.client,
+    )
+
+
 def check_shopify(opw: Path, service: TestService, access: FixtureAccess) -> None:
+    access = bed_access(service, access)
     package = shopify_package(opw)
     module = importlib.import_module(f"{package}.gql.client")
     with module.Client(
@@ -85,6 +98,7 @@ def check_shopify(opw: Path, service: TestService, access: FixtureAccess) -> Non
 
 
 def check_ebay(opw: Path, service: TestService, access: FixtureAccess) -> None:
+    access = bed_access(service, access)
     module = load_client("fixture_ebay", opw / "addons/ebay_connector/services/ebay_client.py")
     client = module.EbayReadClient(module.EbayCredentials("sandbox", access.client, access.key, access.refresh))
     origin = bed_origin(service)
@@ -94,7 +108,8 @@ def check_ebay(opw: Path, service: TestService, access: FixtureAccess) -> None:
     assert client.get_orders([transactions[0]["orderId"]]) == [{"orderId": transactions[0]["orderId"]}]
 
 
-def check_printnode(shared: Path, service: TestService, access: FixtureAccess) -> None:
+def check_printnode(shared: Path, service: TestService, access: FixtureAccess, *, slow: bool = False) -> None:
+    access = bed_access(service, access)
     module = load_client("fixture_printnode", shared / "printnode_direct_print/transport.py")
 
     def send(
@@ -114,11 +129,24 @@ def check_printnode(shared: Path, service: TestService, access: FixtureAccess) -
         )
 
     with patch.object(module, "requests", SimpleNamespace(request=send, RequestException=requests.RequestException)):
+        if slow:
+            try:
+                module.PrintNodeClient(access.key).printers()
+            except module.Unconfirmed:
+                return
+            raise AssertionError("The PrintNode client accepted a response after its timeout.")
         printers = module.PrintNodeClient(access.key).printers()
+        try:
+            module.PrintNodeClient(secrets.token_urlsafe(32)).printers()
+        except module.Rejected:
+            pass
+        else:
+            raise AssertionError("The PrintNode client accepted a rejected fixture key.")
     assert [row["name"] for row in printers] == [service.account["name"]]
 
 
 def check_shipstation(opw: Path, service: TestService, access: FixtureAccess) -> None:
+    access = bed_access(service, access)
     shopify_package(opw)
     module = load_client("fixture_shipstation", opw / "addons/shipstation_connector/services/client.py")
     with patch.object(module, "API_BASE_URL", f"{bed_origin(service)}/v2"):
@@ -127,6 +155,7 @@ def check_shipstation(opw: Path, service: TestService, access: FixtureAccess) ->
 
 
 def check_quickbooks(cm: Path, service: TestService, access: FixtureAccess) -> None:
+    access = bed_access(service, access)
     module = load_client("fixture_quickbooks", cm / "addons/cm_custom/models/quickbooks_online.py")
     origin = bed_origin(service)
     with (
@@ -143,7 +172,8 @@ def check_timexpress(cm: Path, host: str, password: str) -> None:
     service = bed_service("timexpress", f"tcp://{host}:1433", {"badge": "fixture-badge", "employee": "42"})
     module = load_client("fixture_timexpress", cm / "addons/cm_data_import/services/timexpress.py")
     target = service.destination
-    client = module.TimeXpressConnection(str(target.address), "fixture_reader", password, target.port)
+    access = bed_access(service, FixtureAccess(key=password))
+    client = module.TimeXpressConnection(str(target.address), "fixture_reader", access.key, target.port)
     batch = module.read_increment(client, (0, 0))
     assert batch.badges == [(service.account["badge"], service.account["employee"])]
     assert {row["source"] for row in batch.punches} == {"timexpress", "timexpress_deleted"}
@@ -153,16 +183,30 @@ def check_timexpress(cm: Path, host: str, password: str) -> None:
 async def check_authentik(shared: Path, host: str) -> None:
     issuer = "https://auth.fixture.invalid/application/o/staff/"
     async with authentik_stand_in(issuer, host=host) as (origin, fixture):
-        service = bed_service("authentik", origin, {"identity": "fixture-staff"})
+        address = urlsplit(origin)
+        assert address.hostname is not None and address.port is not None
+        declaration = TestSignIn(
+            client_id=fixture.client,
+            auth_endpoint="https://auth.fixture.invalid/application/o/authorize/",
+            validation_endpoint=f"https://auth.fixture.invalid:{address.port}/application/o/userinfo/",
+        )
+        policy = TestingPolicy(
+            sign_in_providers={"fixture.staff": declaration},
+            endpoints=(TestEndpoint(hostname="auth.fixture.invalid", address=IPv4Address(address.hostname), port=address.port),),
+        )
+        decisions: dict[str, object] = {SIGN_IN_PROVIDER: "fixture.staff"}
+        policy.check(decisions)
+        (endpoint,) = policy.sign_in_endpoints(decisions)
+        local = f"http://{endpoint.address}:{endpoint.port}"
         form = {"grant_type": "authorization_code", "client_id": fixture.client, "code": fixture.code}
-        tokens = await asyncio.to_thread(requests.post, f"{bed_origin(service)}/application/o/token/", data=form, timeout=3)
+        tokens = await asyncio.to_thread(requests.post, f"{local}/application/o/token/", data=form, timeout=3)
         tokens.raise_for_status()
         grant = tokens.json()
         module = load_client("fixture_authentik", shared / "authentik_sso/models/id_token.py")
 
         def public_keys(url: str) -> object:
             assert url == f"{issuer}jwks/"
-            response = requests.get(f"{bed_origin(service)}/application/o/staff/jwks/", timeout=3)
+            response = requests.get(f"{local}/application/o/staff/jwks/", timeout=3)
             response.raise_for_status()
             return response.json()
 
@@ -170,11 +214,11 @@ async def check_authentik(shared: Path, host: str) -> None:
             module.verified_id_token_claims,
             grant["id_token"],
             grant["access_token"],
-            client_id=fixture.client,
-            issuer_prefix=issuer.removesuffix("staff/"),
+            client_id=declaration.client_id,
+            issuer_prefix=module.authentik_issuer_prefix(declaration.auth_endpoint),
             published_keys=public_keys,
         )
-        assert claims["iss"] == issuer and claims["sub"] == service.account["identity"]
+        assert claims["iss"] == issuer and claims["sub"] == "fixture-staff"
 
 
 async def bed_http_clients(opw: Path, cm: Path, shared: Path, host: str) -> None:
@@ -187,6 +231,9 @@ async def bed_http_clients(opw: Path, cm: Path, shared: Path, host: str) -> None
     async with stand_in("printnode", host=host) as (origin, access):
         service = bed_service("printnode", origin, {"name": "Fixture label printer"})
         await asyncio.to_thread(check_printnode, shared, service, access)
+    async with stand_in("printnode", host=host, delay=6.0) as (origin, access):
+        service = bed_service("printnode", origin, {"name": "Fixture label printer"})
+        await asyncio.to_thread(check_printnode, shared, service, access, slow=True)
     async with stand_in("shipstation", host=host, rate_limit=True) as (origin, access):
         service = bed_service("shipstation", origin, {"identity": "Fixture 42"})
         await asyncio.to_thread(check_shipstation, opw, service, access)

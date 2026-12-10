@@ -15,6 +15,9 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 Provider = Literal["shopify", "printnode", "ebay", "shipstation", "quickbooks"]
+EBAY_READ_SCOPES = frozenset(
+    f"https://api.ebay.com/oauth/api_scope/{scope}" for scope in ("sell.fulfillment.readonly", "sell.finances")
+)
 
 
 @dataclass(frozen=True)
@@ -74,16 +77,19 @@ def printnode(access: FixtureAccess) -> web.Application:
     return app
 
 
-async def refresh_grant(request: web.Request, access: FixtureAccess) -> None:
+async def refresh_grant(request: web.Request, access: FixtureAccess) -> str:
     require_header(request, "Authorization", access.basic(access.client, access.key))
     form = await request.post()
     if form.get("grant_type") != "refresh_token" or form.get("refresh_token") != access.refresh:
         raise web.HTTPUnauthorized()
+    return str(form.get("scope", ""))
 
 
 def ebay(access: FixtureAccess) -> web.Application:
     async def token(request: web.Request) -> web.Response:
-        await refresh_grant(request, access)
+        scope = await refresh_grant(request, access)
+        if frozenset(scope.split()) != EBAY_READ_SCOPES:
+            raise web.HTTPBadRequest()
         return web.json_response({"access_token": access.token, "expires_in": 7200, "token_type": "Bearer"})
 
     async def transactions(request: web.Request) -> web.Response:
@@ -139,6 +145,8 @@ def quickbooks(access: FixtureAccess) -> web.Application:
 
     async def company(request: web.Request) -> web.Response:
         require_header(request, "Authorization", f"Bearer {access.token}")
+        if request.headers.get("Accept") != "application/json" or not request.query.get("minorversion", "").isdigit():
+            raise web.HTTPBadRequest()
         return web.json_response({"CompanyInfo": {"Id": "42", "CompanyName": "Fixture books"}})
 
     app = web.Application()
