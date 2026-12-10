@@ -1,5 +1,15 @@
-from contextlib import AbstractContextManager
+import re
+import sys
+from contextlib import AbstractContextManager, redirect_stdout
 from hashlib import sha256
+from io import StringIO
+from pathlib import Path
+from random import SystemRandom
+from runpy import run_path
+from secrets import choice, token_hex
+from string import ascii_letters, digits
+from tempfile import TemporaryDirectory
+from time import monotonic
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -7,11 +17,50 @@ from unittest.mock import patch
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tests import Form, TransactionCase
+from odoo.tools import SQL
 from psycopg2 import errorcodes, errors
 from werkzeug.datastructures import Headers
 
+from launchplane.odoo import DATABASE_SCAN, MODEL_CREDENTIALS, SCRUB_URLS
+from launchplane.record import CarriesASecret
+from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
+
 from .. import decisions
 from ..requests import records
+
+
+def invented_token(length: int) -> str:
+    return "".join(choice(ascii_letters + digits) for _ in range(length))
+
+
+def invented_generic_key() -> str:
+    random = SystemRandom()
+    return "".join(
+        digit + letter for _ in range(4) for digit, letter in zip(random.sample(digits, 6), random.sample("abcdef", 6), strict=True)
+    )
+
+
+def credential_samples() -> dict[str, tuple[str, str | None]]:
+    host = "relay.westline-logistics.net"
+    return {
+        "integration.api_key": (f'api_key = "{invented_generic_key()}"', "generic-api-key"),
+        "shopify_binding.access_token": ("shpat_" + token_hex(16), "shopify-access-token"),
+        "ir_attachment.authorization": (f"Authorization: Bearer {invented_token(42)}", "http-bearer-token"),
+        "external_source.connection": (
+            f"postgres://stock_reader:{invented_token(34)}@sql.northline-logistics.net:5432/orders",
+            "url-userinfo-password",
+        ),
+        "ir_actions_server.webhook_url": (f"https://{host}/webhooks/{invented_token(36)}", "webhook-secret-path"),
+        "external_source.password_query": (f"https://{host}/session?password={invented_generic_key()}", "generic-api-key"),
+        "external_source.token_query": (f"https://{host}/callback?access_token={invented_generic_key()}", "generic-api-key"),
+        "website.slide_google_app_key": ("AI" + "za" + invented_token(35), "gcp-api-key"),
+        "payment_provider.stripe_access_token": ("sk_" + "live_" + invented_token(32), "stripe-access-token"),
+        "external_source.public_url": (f"https://{host}/status?limit=90&mode=compact", None),
+    }
+
+
+def copy_sample(value: str, stream: LineCounter) -> None:
+    stream.write((value + "\n").encode())
 
 
 class TestDecisions(TransactionCase):
@@ -67,6 +116,112 @@ class TestDecisions(TransactionCase):
             with self.subTest(source=source), TestCase.assertRaises(self, decisions.ChangedTurn):
                 self._capture(text, **source)
         self.assertEqual(self._capture(text), (turn, True))
+
+    def test_capture_refuses_a_credential_in_either_message_before_saving_a_turn(self) -> None:
+        text = f"Authorization: Bearer {invented_token(42)}"
+        turns = records(self.env, decisions.Turn).sudo()
+        for message, source in ((text, {}), ("Agree.", {"answered_text": text}), ("%PDF-1.7\n" + text, {})):
+            with TestCase.assertRaises(self, CarriesASecret):
+                self._capture(message, **source)
+        self.assertFalse(turns.search([("session", "=", "sample-session")]))
+        turn, _replayed = self._capture(" Agree. ")
+        self.assertEqual(turn.text, " Agree. ")
+
+    def test_answer_refuses_a_credential_in_the_recommendation_before_saving_a_turn(self) -> None:
+        question = self.questions.create(
+            {"subject": "Pick a name", "recommendation": f"Authorization: Bearer {invented_token(42)}", "step": "41"}
+        ).with_user(self.director)
+        with self._session(self.director.ids[0]), TestCase.assertRaises(self, UserError):
+            question.action_answer("Agree.")
+        self.assertFalse(records(self.env, decisions.Turn).sudo().search([("session", "=", str(question.id))]))
+
+    def test_shared_rules_report_the_field_in_each_credential_shape(self) -> None:
+        samples = credential_samples()
+        sources = [(field, value) for field, (value, _) in samples.items()]
+        found = scan_fields(sources, copy_sample, binary=GITLEAKS, config=CONFIG, timeout=10)
+        self.assertEqual({finding.field for finding in found}, {field for field, (_, rule) in samples.items() if rule})
+
+    def test_stored_field_scan_refuses_with_rule_and_field_only(self) -> None:
+        self.env.cr.execute("CREATE TEMP TABLE launchplane_scan_probe (notes text, callback text, body bytea)")  # pyright: ignore[reportUnknownMemberType]
+        bearer = ("A benign preceding line.\n" * 90000) + f"Authorization: Bearer {invented_token(40)}"
+        webhook = f"https://relay.westline-logistics.net/webhooks/{invented_token(36)}"
+        stripe = ("sk_" + "live_" + invented_token(32)).encode()
+        approved_key = "launchplane.scan_fixture.approved_api_key"
+        approved = f"Authorization: Bearer {invented_token(42)}"
+        parameters = self.env["ir.config_parameter"].sudo()
+        parameters.create(
+            [
+                {"key": approved_key, "value": approved},
+                {"key": "launchplane.scan_fixture.unapproved_api_key", "value": invented_generic_key()},
+            ]
+        )
+        database_secret = parameters.search([("key", "=", "database.secret")], limit=1)
+        self.assertTrue(database_secret)
+        database_secret.write({"value": f"Authorization: Bearer {invented_token(42)}"})
+        self.env.cr.execute("INSERT INTO launchplane_scan_probe VALUES (%s, %s, %s)", (bearer, webhook, stripe))  # pyright: ignore[reportUnknownMemberType]
+        module = SimpleNamespace(
+            COPY_CONFIG=CONFIG, COPY_SCANNER=GITLEAKS, SecretScanUnavailable=SecretScanUnavailable, scan_fields=scan_fields
+        )
+        columns = [
+            ("launchplane_scan_probe", "notes", "text"),
+            ("launchplane_scan_probe", "callback", "text"),
+            ("launchplane_scan_probe", "body", "bytea"),
+            ("ir_config_parameter", "value", "text"),
+        ]
+        output = StringIO()
+        with TemporaryDirectory() as folder:
+            script = Path(folder) / "scan.py"
+            script.write_text(DATABASE_SCAN)
+            with (
+                patch.dict(sys.modules, {"launchplane_secret_scan": module}),
+                patch.object(sys, "path", list(sys.path)),
+                redirect_stdout(output),
+                TestCase.assertRaises(self, SystemExit),
+            ):
+                run_path(
+                    str(script),
+                    init_globals={
+                        "env": self.env,
+                        "re": re,
+                        "SQL": SQL,
+                        "values": {approved_key: approved},
+                        "stored_columns": lambda: columns,
+                        "scannable_kinds": ("text", "bytea"),
+                        "scan_deadline": monotonic() + 10,
+                    },
+                )
+        self.assertCountEqual(
+            [field for line in output.getvalue().splitlines() for _rule, field in (line.split("\t"),)],
+            [
+                "launchplane_scan_probe.notes",
+                "launchplane_scan_probe.callback",
+                "launchplane_scan_probe.body",
+                "ir_config_parameter.value",
+            ],
+        )
+
+    def test_scrub_preserves_media_markup_and_removes_the_copied_access_values(self) -> None:
+        self.env.cr.execute("CREATE TEMP TABLE launchplane_media_probe (body text, embedding jsonb)")  # pyright: ignore[reportUnknownMemberType]
+        image = "https://lh7-rt.googleusercontent.com/docsz/invented-photo"
+        public_link = "https://relay.westline-logistics.net/media?key=public-gallery"
+        markup = (
+            f'<img src="{image}?key={invented_token(40)}&size=800">'
+            f'<img src="{image}?size=800&amp;key={invented_token(40)}">'
+            f'<a href="{public_link}">Gallery</a>'
+        )
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "INSERT INTO launchplane_media_probe VALUES (%s, jsonb_build_object('access_token', %s::text, 'kind', 'image'))",
+            (markup, invented_token(42)),
+        )
+        columns = [("launchplane_media_probe", "body", "text"), ("launchplane_media_probe", "embedding", "jsonb")]
+        with TemporaryDirectory() as folder:
+            script = Path(folder) / "scrub.py"
+            script.write_text(MODEL_CREDENTIALS + SCRUB_URLS + "scrub_credential_urls(columns)\n")
+            run_path(str(script), init_globals={"env": self.env, "columns": columns})
+
+        self.env.cr.execute("SELECT body, embedding FROM launchplane_media_probe")  # pyright: ignore[reportUnknownMemberType]
+        expected = f'<img src="{image}?key=&size=800"><img src="{image}?size=800&amp;key="><a href="{public_link}">Gallery</a>'
+        self.assertEqual(self.env.cr.fetchone(), (expected, {"access_token": "", "kind": "image"}))  # pyright: ignore[reportUnknownMemberType]
 
     def test_agent_cannot_forge_state_or_edit_another_agents_proposal(self) -> None:
         values = {"question_id": self.question.id, "reading": "Use the release name"}

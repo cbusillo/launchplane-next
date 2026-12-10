@@ -9,7 +9,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from docker.errors import DockerException
 
-from launchplane.act import Lanes, NeedsOperator, Scope
+from launchplane.act import NeedsOperator
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
 from launchplane.instance import LaneReading
@@ -73,21 +73,6 @@ class ProductionStorage:
         if address is None:
             raise ContainerHostRefused("The production backup source has no host name.")
         return TraefikProxy(host, direct_origin=urlunsplit(("https", address, "", "", "")))
-
-
-def production_lanes(
-    source: ProductionStorage, host: ContainerHost, store: RequestStore, product: str, registration: int | None = None
-) -> Lanes:
-    proxy = source.proxy(host)
-    lane = (product, "production")
-    observed = Lanes(host, proxy).read(Scope(lane=lane, storage=False)).lane(*lane)
-    serving = observed.active
-    if serving is None and observed.route.in_maintenance and len(observed.instances) == 1:
-        [serving] = observed.instances
-    if serving is None:
-        raise NeedsOperator("The original instance could not be identified for its backup.")
-    description = store.released_product(serving, registration)
-    return Lanes(host, proxy, lambda _name: description)
 
 
 def clear_unpublished_copy(host: ContainerHost, lane: LaneReading, original: str, generation: str) -> None:

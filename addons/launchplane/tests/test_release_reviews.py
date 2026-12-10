@@ -24,19 +24,18 @@ from launchplane.guest_backup import GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verdict
 from launchplane.judge import Work
-from launchplane.product import Database, ProductError
+from launchplane.product import Database
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Refused, Stands
 from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 
-from .. import moves, release_relay, release_reviews, requests, rollback
+from .. import hotfix, moves, release_reviews, requests, rollback
 from ..backups import AcceptedRelease, InvitationBackup, receipt
 from ..boundary import process_secrets
 from ..controllers import current
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
-from ..release_relay import approve_relay, release_asker
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, records
@@ -155,6 +154,47 @@ class TestReleaseReviews(HttpCase):
             "release_client_id": self.product["client_id"].id if requested and not refresh else False,
         }
         return records(self.env, MoveRequest).create(values)
+
+    def test_client_hours_follow_the_calendar_timezone_and_keep_the_request_waiting(self) -> None:
+        calendar = self.env["resource.calendar"].create(
+            {
+                "name": "Fixture business hours",
+                "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
+            }
+        )
+        self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "America/New_York"})
+        review = records(self.env, ReleaseReview).browse(self.number)
+        during = datetime(2026, 12, 7, 17, tzinfo=UTC)
+        after = datetime(2026, 12, 7, 22, tzinfo=UTC)
+        self.assertEqual(review._release_at(during), after)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(review._release_at(after), after)  # pyright: ignore[reportPrivateUsage]
+        row = records(self.env, MoveRequest).create(
+            {"product": self.product.name, "lane": "production", "work": Work.MOVE, "release_review_id": review.id}
+        )
+        self.assertTrue(self.store.wait_for_release_hours(row, during.replace(tzinfo=None)))
+        self.assertEqual(row.retry_at, after.replace(tzinfo=None))
+        self.assertFalse(row["attempt_ids"])
+
+    def test_client_release_now_requires_and_records_the_reason(self) -> None:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", side_effect=self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            self.assertEqual(self._post("release_now").status_code, 422)
+            accepted = self._post("release_now", reason="The store is closed early today.")
+        self.assertIn(accepted.status_code, (200, 202), accepted.text)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        self.assertTrue(review.release_now)
+        self.assertEqual(review["decided_by_id"], self.client)
+        self.assertEqual(review.reason, "The store is closed early today.")
+        calendar = self.env["resource.calendar"].create(
+            {"name": "Open Monday", "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})]}
+        )
+        self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
+        during = datetime(2026, 12, 7, 12, tzinfo=UTC)
+        row = review._request()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(self.store.release_window(str(row.generation), during), during)
 
     def _finish_testing(self, row: MoveRequest, reading: ReleaseReading | Exception, *, done: bool = True) -> None:
         taken = self.store.take_up(row.ids[0])
@@ -607,67 +647,23 @@ class TestReleaseReviews(HttpCase):
         self.assertIn("Standing acceptance", row["answer"]["release_review"]["waiting"])
         self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]).ids, [self.number])
 
-    def test_release_attribution_requires_the_person_and_shows_the_authorized_agent(self) -> None:
-        agent = cast(models.BaseModel, new_test_user(self.env, login="release-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
-        request = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="New layout")
-        actor = self.env(user=agent.ids[0], su=False)
-        claimed = request.model_copy(update={"release_asked_by_id": self.client.ids[0]})
-        with cast(TestCase, self).assertRaises(ProductError):
-            release_asker(actor, claimed)
-        with cast(TestCase, self).assertRaises(ProductError):
-            release_asker(self.env, claimed)
-        with cast(TestCase, self).assertRaises(ProductError):
-            approve_relay(self.env(user=self.other.ids[0], su=False), request, agent.ids[0])
-        client_key = reader_key(self.env, self.client.ids[0])
-        body = {"build": BUILD, "release_changes": "New layout"}
-        path = f"/lanes/{self.product.name}/testing"
-        approval = self.url_open(  # pyright: ignore[reportUnknownMemberType]
-            f"{path}/release-relay", json=body | {"agent_id": agent.id}, headers={"Authorization": f"Bearer {client_key}"}
-        )
-        self.assertEqual(approval.status_code, 200, approval.text)
-        permit = approval.json()
-        with cast(TestCase, self).assertRaises(ProductError):
-            release_asker(actor, claimed.model_copy(update={"release_changes": "Different layout"}), permit["release_relay_permit"])
-        target = Mock(id=None, is_default=True)
-        with (
-            patch.object(moves, "lane_host", return_value=target),
-            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
-        ):
-            headers = {"Authorization": f"Bearer {reader_key(self.env, agent.ids[0])}"}
-            admitted = self.url_open(f"{path}/move", json=body | permit, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+    def test_an_agent_opens_the_exact_release_under_their_name(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).unlink()
+        with self._routine_publisher() as (agent, headers):
+            link = "https://example.test/issues/32#comment-1"
+            set_testing_hold(self.env, self.product, True)
+            held = self._run_move(headers, release_changes="New layout", release_source=link)
+            self.assertEqual(held.status_code, 409, held.text)
+            set_testing_hold(self.env, self.product, False)
+            admitted = self._run_move(headers, release_changes="New layout", release_source=link)
         self.assertEqual(admitted.status_code, 202, admitted.text)
         row = records(self.env, MoveRequest).browse(admitted.json()["id"])
         self._finish_testing(row, self.reading)
         review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
-        self.assertNotEqual(review.id, self.number)
-        self.assertEqual(review["asked_by_id"], self.client)
-        self.assertEqual(review["relayed_by_id"], agent)
-        self._sign_in(self.client)
-        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
-        self.assertIn("Relayed by", page.text)
-
-    def test_a_client_permit_admits_a_publishing_run_without_an_administrator(self) -> None:
-        self.product["description"] = {
-            "publisher": {"repository": "owner/site", "workflow": ".github/workflows/build.yml", "image": "ghcr.io/owner/site"}
-        }
-        agent = cast(models.BaseModel, new_test_user(self.env, login="publishing-relay", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
-        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, run=123, release_changes="New layout")
-        permit = approve_relay(self.env(user=self.client.ids[0], su=False), asked, agent.ids[0])
-        body = {"run": 123, "release_changes": "New layout", "release_asked_by_id": self.client.id, "release_relay_permit": permit}
-        headers = {"Authorization": f"Bearer {reader_key(self.env, agent.ids[0])}"}
-        with (
-            patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
-            patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
-            patch.object(git_host, "published_build", return_value=BUILD),
-        ):
-            admitted = self.url_open(f"/lanes/{self.product.name}/testing/move", json=body, headers=headers)  # pyright: ignore[reportUnknownMemberType]
-        self.assertEqual(admitted.status_code, 202, admitted.text)
-        row = records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("run", "=", "123")])
-        self.assertEqual(row["asked_by_id"], agent)
-        self.assertEqual(row.build, BUILD)
-        self._finish_testing(row, self.reading)
-        review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
-        self.assertEqual(review["relayed_by_id"], agent)
+        self.assertEqual(review["asked_by_id"], agent)
+        self.assertEqual(review.build, BUILD)
+        self.assertEqual(review.source_link, link)
+        self.assertFalse(review.decision)
 
     @contextmanager
     def _routine_publisher(self) -> Generator[tuple[models.BaseModel, dict[str, str]]]:
@@ -708,7 +704,9 @@ class TestReleaseReviews(HttpCase):
                 self.assertEqual(replay.headers["Location"], admitted.headers["Location"])
             for lane in ("production", "other-lane"):
                 self.assertEqual(self._run_move(headers, lane).status_code, 403)
-            self.assertEqual(self._run_move(headers, release_changes="New layout", release_relay_permit="").status_code, 422)
+            self.assertEqual(
+                self._run_move(headers, release_changes="New layout", release_asked_by_id=self.client.id).status_code, 422
+            )
             self.assertEqual(records(self.env, ReleaseReview).search_count([("product_id", "=", self.product.id)]), 1)
 
     def test_agent_preview_number_is_passed_to_the_publisher_and_refusal_writes_nothing(self) -> None:
@@ -754,14 +752,10 @@ class TestReleaseReviews(HttpCase):
                 row.stands = Stands.CANCELLED
                 row.flush_recordset(["stands"])
 
-    def test_an_authorized_relay_does_not_replace_another_waiting_release(self) -> None:
-        with self._routine_publisher() as (agent, headers):
+    def test_an_agent_release_does_not_replace_another_waiting_release(self) -> None:
+        with self._routine_publisher() as (_, headers):
             pending = self._testing_request(BASELINE)
-            asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, run=123, release_changes="New layout")
-            permit = approve_relay(self.env(user=self.client.ids[0], su=False), asked, agent.ids[0])
-            refused = self._run_move(
-                headers, release_changes=asked.release_changes, release_asked_by_id=self.client.id, release_relay_permit=permit
-            )
+            refused = self._run_move(headers, release_changes="New layout")
             self.assertEqual(refused.status_code, 409, refused.text)
             self.assertIn("release requester", refused.json()["error"].lower())
             self.assertEqual(pending.stands, Stands.WAITING)
@@ -858,18 +852,16 @@ class TestReleaseReviews(HttpCase):
             set_testing_hold(self.env, self.product, True)
             self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
 
-    def test_replaying_a_completed_relay_does_not_need_a_current_permit(self) -> None:
-        agent = cast(models.BaseModel, new_test_user(self.env, login="replay-relay", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
-        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="New layout")
-        permit = approve_relay(self.env(user=self.client.ids[0], su=False), asked, agent.ids[0])
+    def test_replaying_an_agent_release_does_not_check_admission_again(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).unlink()
+        # noinspection PyUnnecessaryCast
+        agent = cast(models.BaseModel, new_test_user(self.env, login="replay-release", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
         body = {
             "build": BUILD,
             "release_changes": "New layout",
-            "release_asked_by_id": self.client.id,
-            "release_relay_permit": permit,
         }
         path = f"/lanes/{self.product.name}/testing/move"
-        headers = {"Authorization": f"Bearer {reader_key(self.env, agent.ids[0])}", "Idempotency-Key": "replay-relay"}
+        headers = {"Authorization": f"Bearer {reader_key(self.env, agent.ids[0])}", "Idempotency-Key": "replay-release"}
         with (
             patch.object(moves, "lane_host", return_value=Mock(id=None, is_default=True)),
             patch.object(moves, "read_admission_gate", return_value=Gate(process_secrets)),
@@ -878,10 +870,8 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(admitted.status_code, 202, admitted.text)
         row = records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("asked_by_id", "=", agent.id)])
         self._finish_testing(row, self.reading)
-        with patch.object(release_relay, "RELAY_VALIDITY", -timedelta(minutes=1)):
-            expired = approve_relay(self.env(user=self.client.ids[0], su=False), asked, agent.ids[0])
         with patch.object(moves, "read_admission_gate", side_effect=AssertionError("Replay checked admission again")):
-            replay = self.url_open(path, json=body | {"release_relay_permit": expired}, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+            replay = self.url_open(path, json=body, headers=headers)  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(replay.status_code, 202, replay.text)
         self.assertEqual(replay.headers["Location"], admitted.headers["Location"])
         self.assertEqual(replay.json()["id"], row.id)
@@ -1158,6 +1148,14 @@ class TestReleaseReviews(HttpCase):
             ):
                 release_reviews.prepare_review(self.env, self.product, newer, "Newer unanswered review")
             check.side_effect = None
+            check.reset_mock()
+            with (
+                patch.object(self.store, "release_window", return_value=datetime.now(UTC) + timedelta(hours=1)),
+                cast(TestCase, self).assertRaises(RefreshWaiting) as window,
+            ):
+                lanes.require_release_start(accepted, self.production_source, str(row.generation), check)
+            self.assertEqual(window.exception.actor, "Release window")
+            check.assert_not_called()
             self.assertEqual(lanes.require_release_start(accepted, self.production_source, str(row.generation), check), self.proof)
             lanes.verify_release_testing(Mock(switching=True, facts=self.proof.snapshot.facts), self.proof, check)
             tested.assert_called_with(self.proof)
@@ -1444,6 +1442,191 @@ class TestReleaseReviews(HttpCase):
 
     def _rollback_args(self, original: MoveRequest) -> dict[str, JsonValue]:
         return {"product": str(self.product.name), "number": original.ids[0], "key": "undo-B"}
+
+    def test_director_hotfix_bypasses_hours_and_waits_to_ask_the_client_until_it_ships(self) -> None:
+        first = records(self.env, ReleaseReview).browse(self.number)
+        target = self._checked_release(first, self.proof, "production")
+        source = self.production_source.model_copy(update={"build": BUILD, "generation": target.generation})
+        proof = self._rollback_proof(source, BASELINE, "hotfix")
+        testing = self._testing_request(BASELINE, requested=False)
+        testing.stands = Stands.DONE
+        reading = replace(
+            self.reading, proof=proof, testing=str(testing.generation), baseline=BUILD, original=str(target.generation)
+        )
+        director = self._director()
+        actor = self.env(user=director.ids[0], su=False)
+        values: dict[str, JsonValue] = {
+            "product": str(self.product.name),
+            "build": BASELINE,
+            "reason": "The checkout page is down.",
+            "key": "ship-temporary",
+        }
+        with (
+            patch.object(hotfix, "observe", return_value=reading),
+            patch.object(release_reviews, "current_production", return_value=source),
+            patch.object(release_reviews, "notify_client", wraps=release_reviews.notify_client) as notice,
+        ):
+            accepted = release_reviews.publish_review(self.env, self.product, reading, "Planned update")
+            accepted._save_decision(self.client.ids[0], "accept", "")  # pyright: ignore[reportPrivateUsage]
+            scheduled = self.store.keep_accepted(accepted, proof, self.client.ids[0])
+            attempt = self.store.take_up(scheduled.ids[0])
+            if attempt is None:
+                raise AssertionError("The planned release was not taken up.")
+            scheduled_at = (datetime.now(UTC) + timedelta(hours=2)).replace(microsecond=0)
+            with patch.object(self.store, "next_release_at", return_value=scheduled_at):
+                self.store.leave_open(attempt.attempt, "Waiting for after hours.", waiting_for="Release window")
+            self.assertEqual(scheduled.retry_at, scheduled_at.replace(tzinfo=None))
+            self.assertEqual(hotfix.hotfix_from_session(self.env(user=self.client.ids[0], su=False), values).status, 403)
+            self.product.write({"releases_held": True})
+            self.assertEqual(hotfix.hotfix_from_session(actor, values).status, 409)
+            self.product.write({"releases_held": False})
+            opened = hotfix.hotfix_from_session(actor, values)
+            self.assertEqual(opened.status, 202, opened.body)
+            if not isinstance(opened.body, dict):
+                raise AssertionError("No hotfix receipt.")
+            number, review_number = opened.body["request"], opened.body["review"]
+            if type(number) is not int or type(review_number) is not int:
+                raise AssertionError("The hotfix receipt must name the request and review.")
+            row = records(self.env, MoveRequest).browse(number)
+            review = records(self.env, ReleaseReview).browse(review_number)
+            self.assertEqual((review["asked_by_id"], review.changes), (director, values["reason"]))
+            self.assertFalse(review.decision)
+            self.assertEqual(scheduled["replaced_by_id"], row)
+            self.assertEqual(hotfix.hotfix_from_session(actor, values).body, opened.body)
+            self.assertEqual(hotfix.hotfix_from_session(actor, values | {"reason": "Different reason"}).status, 409)
+            with self.store.release_permission(str(row.generation)) as refusal:
+                self.assertIsNone(refusal)
+            self.assertIsNotNone(self.store.accepted_release(str(row.generation)))
+            calendar = self.env["resource.calendar"].create(
+                {
+                    "name": "Fixture business hours",
+                    "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
+                }
+            )
+            self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
+            during = datetime(2026, 12, 7, 12, tzinfo=UTC)
+            self.assertFalse(self.store.wait_for_release_hours(row, during.replace(tzinfo=None)))
+            notice.assert_not_called()
+            self._sign_in(self.client)
+            with patch.object(release_reviews, "call_operation", side_effect=self._socket):
+                self.assertEqual(self._post("accept", number=review_number).status_code, 409)
+                taken = self.store.take_up(number)
+                if taken is None:
+                    raise AssertionError("The worker did not take the hotfix.")
+                self.store.end(
+                    taken.attempt,
+                    Stands.DONE,
+                    {"outcome": Outcome.SWITCHED, "build": BASELINE, "data_set": "hotfix-data"},
+                    None,
+                    decided=Verdict.COMMITTED,
+                )
+                notice.assert_called_once()
+                active = source.model_copy(update={"build": BASELINE, "generation": row.generation, "data_set": "hotfix-data"})
+                with (
+                    patch.object(rollback, "read_production", return_value=(active, True)),
+                    patch.object(hotfix, "rejection_store", return_value=self.store),
+                ):
+                    self.assertEqual(self._post("accept", number=review_number).status_code, 200)
+            self.assertEqual(review["decided_by_id"], self.client)
+            self.assertEqual(row.search_count([("release_review_id", "=", review_number)]), 1)
+
+    def test_client_rejecting_a_hotfix_queues_the_earlier_accepted_build_without_another_director_decision(self) -> None:
+        fixture = self._rollback_fixture()
+        director = self._director()
+        original = fixture.original
+        review: ReleaseReview = original["release_review_id"]
+        review.write(
+            {
+                "decision": False,
+                "decided_by_id": False,
+                "decided_at": False,
+                "temporary_hotfix": True,
+                "changes": "Checkout is down",
+                "asked_by_id": director.id,
+            }
+        )
+        original.write({"asked_by_id": director.id})
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", side_effect=self._socket),
+            patch.object(rollback, "read_production", return_value=(fixture.active, True)),
+            patch.object(rollback, "rejection_store", return_value=self.store),
+        ):
+            rejected = self._post("reject", number=review.ids[0], reason="Orders still fail.")
+            self.assertEqual(rejected.status_code, 202, rejected.text)
+            self.assertEqual(
+                (review.decision, review.reason, review["decided_by_id"]), ("reject", "Orders still fail.", self.client)
+            )
+        row = records(self.env, MoveRequest).browse(rejected.json()["request"])
+        self.assertEqual((row.build, row["rollback_to_id"], row["rollback_of_id"]), (fixture.target.build, fixture.target, original))
+        with self.store.release_permission(str(row.generation)) as refusal:
+            self.assertIsNone(refusal)
+        with self.store.release_permission(str(original.generation)) as refusal:
+            self.assertIsNotNone(refusal)
+        now = datetime.now(UTC)
+        self.assertEqual(self.store.release_window(str(row.generation), now), now)
+        accepted = self.store.accepted_release(str(row.generation))
+        if accepted is None:
+            raise AssertionError("The rollback did not have a release binding.")
+        self.assertTrue(accepted.retest)
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        with (
+            patch.object(lanes, "require_invitation_backup"),
+            patch.object(lanes, "testing_for_invitation", side_effect=Stopped("Testing serves another build.")),
+            cast(TestCase, self).assertRaises(RefreshWaiting),
+        ):
+            lanes.require_tested_release(accepted.invitation, retry_generation=str(row.generation), serving=fixture.active)
+        with (
+            patch.object(lanes, "require_invitation_backup"),
+            patch.object(lanes, "testing_for_invitation"),
+            patch.object(lanes, "tested_proof", return_value=(fixture.reading.proof, [])),
+        ):
+            lanes.require_release_start(accepted, fixture.active, str(row.generation), Mock())
+        refreshed = self.store.accepted_release(str(row.generation))
+        if refreshed is None:
+            raise AssertionError("The rollback lost its verified release binding.")
+        self.assertTrue(refreshed.invitation.snapshot.is_from_production(fixture.active))
+
+    def test_second_hotfix_can_follow_an_unreviewed_one_and_keeps_the_accepted_fallback(self) -> None:
+        fixture = self._rollback_fixture()
+        director = self._director()
+        first = fixture.original
+        review: ReleaseReview = first["release_review_id"]
+        review.write({"decision": False, "temporary_hotfix": True, "asked_by_id": director.id})
+        first.write({"asked_by_id": director.id})
+        third = f"fixture@sha256:{'c' * 64}"
+        proof = self._rollback_proof(fixture.active, third, "second-hotfix")
+        testing = self._testing_request(third, requested=False)
+        testing.stands = Stands.DONE
+        reading = replace(fixture.reading, proof=proof, testing=str(testing.generation))
+        actor = self.env(user=director.ids[0], su=False)
+        values: dict[str, JsonValue] = {
+            "product": str(self.product.name),
+            "build": third,
+            "reason": "The first repair did not restore checkout.",
+            "key": "second",
+        }
+        with (
+            patch.object(hotfix, "observe", return_value=reading),
+            patch.object(release_reviews, "current_production", return_value=fixture.active),
+        ):
+            opened = hotfix.hotfix_from_session(actor, values)
+        self.assertEqual(opened.status, 202, opened.body)
+        if not isinstance(opened.body, dict):
+            raise AssertionError("No second hotfix receipt.")
+        number = opened.body["request"]
+        if type(number) is not int:
+            raise AssertionError("The hotfix receipt must name the request.")
+        row = records(self.env, MoveRequest).browse(number)
+        row.write(
+            {
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+                "answer": {"outcome": Outcome.SWITCHED, "build": third, "data_set": "latest"},
+            }
+        )
+        self.assertEqual(self.store.rollback_target(row), fixture.target)
 
     def test_director_can_roll_back_the_first_live_release_to_its_prelaunch_baseline(self) -> None:
         fixture = self._rollback_fixture()

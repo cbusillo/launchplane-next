@@ -466,11 +466,12 @@ def on_host_from(found: Listed, networks: object, volumes: object, system: objec
     )
 
 
-def tar_of(file_name: str, content: bytes) -> bytes:
+def tar_of(file_name: str, content: bytes, *, mode: int = 0o644) -> bytes:
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as tar:
         member = tarfile.TarInfo(file_name)
         member.size = len(content)
+        member.mode = mode
         member.mtime = int(time.time())
         tar.addfile(member, io.BytesIO(content))
     return archive.getvalue()

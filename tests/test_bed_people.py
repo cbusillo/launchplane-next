@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 import requests
 
-from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, move_lane, odoo_shell, on_scratch, wait_for
+from tests.bed import LAUNCHPLANE_URL, TEST_WEBSITE, ask, move_lane, odoo_shell, on_scratch, wait_for
 from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 CLIENT_INVENTORY_LIMIT_SECONDS = 20
@@ -83,7 +83,7 @@ def rpc(client: requests.Session, model: str, method: str, args: list[Any], **kw
 
 
 @pytest.mark.parametrize("operator_role", ["staff", "staff_client"])
-def test_only_staff_can_change_testing_holds_and_the_change_is_theirs(people: dict[str, Any], operator_role: str) -> None:
+def test_staff_set_testing_holds_and_people_with_testing_access_can_clear_them(people: dict[str, Any], operator_role: str) -> None:
     owner = people["first"]
     staff = people[operator_role]
     url = f"{LAUNCHPLANE_URL}/lanes/{owner['login']}/testing/hold"
@@ -93,9 +93,11 @@ def test_only_staff_can_change_testing_holds_and_the_change_is_theirs(people: di
         try:
             saved = operator.post(url, json={"keep": True}, timeout=15)
             assert saved.status_code == 200, saved.text
-            assert client.post(url, json={"keep": False}, timeout=15).status_code == 403
+            assert client.post(url, json={"keep": True}, timeout=15).status_code == 403
             agent = {"Authorization": f"Bearer {people['agent']['key']}"}
-            assert requests.post(url, json={"keep": False}, headers=agent, timeout=15).status_code == 403
+            assert requests.post(url, json={"keep": True}, headers=agent, timeout=15).status_code == 403
+            with signed_in(people["second"]) as other:
+                assert other.post(url, json={"keep": False}, timeout=15).status_code == 404
             [lane] = rpc(client, "launchplane.lane", "search_read", [domain, ["staff_testing"]])["result"]
             assert lane["staff_testing"] == "Staff testing"
             [hold] = rpc(operator, "launchplane.lane.registration", "search_read", [registration, ["hold_by_id", "write_uid"]])[
@@ -103,9 +105,23 @@ def test_only_staff_can_change_testing_holds_and_the_change_is_theirs(people: di
             ]
             assert hold["hold_by_id"][0] == hold["write_uid"][0] == staff["user"]
             assert rpc(operator, "launchplane.lane.registration", "write", [[hold["id"]], {"settings": {}}]).get("error")
+            assert client.post(url, json={"keep": False}, timeout=15).json() == {"hold_since": None}
+            assert operator.post(url, json={"keep": True}, timeout=15).status_code == 200
+            assert requests.post(url, json={"keep": False}, headers=agent, timeout=15).json() == {"hold_since": None}
         finally:
             cleared = operator.post(url, json={"keep": False}, timeout=15)
             assert cleared.status_code == 200, cleared.text
+
+
+def test_direct_production_reopen_cannot_skip_gated_recovery(people: dict[str, Any]) -> None:
+    product = people["first"]["login"]
+    status, _reply = ask(f"/lanes/{product}/production/maintenance/end", {})
+    assert status == 403
+    count = odoo_shell(
+        f'print(env["launchplane.request"].search_count([("product", "=", {product!r}), '
+        '("lane", "=", "production"), ("work", "=", "ending maintenance")]))'
+    )
+    assert count.strip() == "0"
 
 
 @pytest.mark.parametrize(("viewer", "peer"), [("first", "second"), ("second", "first")])

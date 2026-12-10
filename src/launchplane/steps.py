@@ -269,6 +269,7 @@ class Update:
     generation: str | None = None
     setting_secrets: dict[str, str] = field(default_factory=dict[str, str])
     testing_endpoints: tuple[TestEndpoint, ...] = ()
+    secret_scan: bool = False
 
 
 @dataclass(frozen=True)

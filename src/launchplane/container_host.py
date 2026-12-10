@@ -112,6 +112,8 @@ from launchplane.job_egress import (
     readiness_flags,
     routes_for,
 )
+from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
+from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, RestoreDataSet, Update
 from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_storage_on
@@ -662,7 +664,13 @@ class ContainerHost:
         )
 
     def run_part(
-        self, options: RunOptions, use: DataSetUse | None, login_on: Callable[[DataSetUse], dict[str, str]], by: Witness
+        self,
+        options: RunOptions,
+        use: DataSetUse | None,
+        login_on: Callable[[DataSetUse], dict[str, str]],
+        by: Witness,
+        *,
+        prepare: Callable[[Container], None] | None = None,
     ) -> Container:
         if LANE_NETWORK in options.networks:
             self.ensure_network(LANE_NETWORK, quiet=True)
@@ -670,6 +678,8 @@ class ContainerHost:
         self.client.images.get(ready.image)
         with sent(by, "make", ready.container):
             made = self.create(ready)
+        if prepare is not None:
+            prepare(made)
         with sent(by, "start", ready.container):
             made.start()
         return made
@@ -712,16 +722,36 @@ class ContainerHost:
             once = replace(as_instance, networks={use.network: []}, command=[*update.command], restart=RUNS_ONCE)
             if update.testing_endpoints and target.lane != "testing":
                 raise ContainerHostRefused("A testing connection check needs a testing lane.")
+            if update.secret_scan and update.testing_endpoints:
+                raise ContainerHostRefused("A stored secret scan needs an isolated network.")
             try:
                 if update.testing_endpoints:
                     network = self.ensure_testing_egress(container, update.testing_endpoints)
                     once = replace(once, networks=once.networks | {network: []})
-                ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by)
+                prepare = self.install_secret_scanner if update.secret_scan else None
+                ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by, prepare=prepare)
                 exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
                 output = ran.logs(tail=LOG_TAIL_LINES).decode(errors="replace").strip()
             finally:
                 self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
+
+    @staticmethod
+    def install_secret_scanner(container: Container) -> None:
+        source = SCANNER_CONFIG.with_name("secret_scan.py")
+        for path, destination, mode in (
+            (GITLEAKS, COPY_SCANNER, 0o755),
+            (SCANNER_CONFIG, COPY_CONFIG, 0o644),
+            (source, COPY_MODULE, 0o644),
+        ):
+            try:
+                packed = tar_of(destination.name, path.read_bytes(), mode=mode)
+            except OSError:
+                raise ContainerHostRefused(
+                    "The executor cannot read its pinned secret scanner. Check the installed image."
+                ) from None
+            if not container.put_archive(str(destination.parent), packed):  # pyright: ignore[reportUnknownMemberType]
+                raise ContainerHostRefused("Could not install the secret scanner on the private testing copy.")
 
     def read_testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
         if target.lane != "testing":

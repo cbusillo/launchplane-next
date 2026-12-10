@@ -33,6 +33,7 @@ type Operation = Literal[
     "sizing",
     "release_decision",
     "release_status",
+    "hotfix",
     "rollback",
 ]
 SOCKET = Path("/run/launchplane-operations/reader.sock")
@@ -149,6 +150,18 @@ def authenticated(env: api.Environment, call: Call) -> bool:
     return True
 
 
+def director_operation(env: api.Environment, call: Call) -> Reply:
+    if call.bearer or not call.session_id:
+        return Reply(status=403, body={"error": "A signed-in Director session is required."})
+    if call.operation == "hotfix":
+        from .hotfix import hotfix_from_session
+
+        return hotfix_from_session(env, call.arguments)
+    from .rollback import rollback_from_session
+
+    return rollback_from_session(env, call.arguments)
+
+
 def gate_operation(env: api.Environment, call: Call) -> Reply:
     from .moves import cancel_request, give_up_operation
 
@@ -158,12 +171,8 @@ def gate_operation(env: api.Environment, call: Call) -> Reply:
         if call.bearer:
             return Reply(status=403, body={"error": "A signed-in Client session is required."})
         return decide_from_session(env, call.arguments)
-    if call.operation == "rollback":
-        from .rollback import rollback_from_session
-
-        if call.bearer or not call.session_id:
-            return Reply(status=403, body={"error": "A signed-in Director session is required."})
-        return rollback_from_session(env, call.arguments)
+    if call.operation in ("hotfix", "rollback"):
+        return director_operation(env, call)
     number = call.arguments["number"]
     if type(number) is not int:
         raise ValueError("The operation needs a request number.")
