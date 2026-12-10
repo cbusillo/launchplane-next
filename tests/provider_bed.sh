@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 stage="$1"
-(umask 022; tar -xf - -C "$stage")
 cd "$2"
-test ! -f .env || ! grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env
-control="$(docker compose ps -q odoo)"
+if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env 2>/dev/null; then
+    printf '%s\n' 'The provider fixture needs a disposable Odoo bed.' >&2
+    exit 1
+fi
+(umask 022; tar -xf - -C "$stage")
+control="$3"
+if test -z "$control"; then control="$(docker compose ps -q odoo)"; fi
 image="$(docker inspect --format '{{.Image}}' "$control")"
 network="lp-provider-$(basename "$stage")"
 sql_container="$network-sql"
@@ -18,6 +22,9 @@ cleanup() {
             if ! docker container inspect "$sql_container" >/dev/null 2>&1; then break; fi
             sleep 0.25
         done
+        if docker container inspect "$sql_container" >/dev/null 2>&1; then
+            docker container rm "$sql_container" >/dev/null || status=1
+        fi
     fi
     docker network rm "$network" >/dev/null || status=1
     if test "$downloaded" = true; then docker image rm "$sql_image" >/dev/null || status=1; fi

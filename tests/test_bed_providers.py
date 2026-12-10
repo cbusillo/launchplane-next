@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 
 with TemporaryDirectory(prefix="lp-prov-") as stage:
     status = subprocess.run(
-        ["bash", "-c", sys.argv[1], "provider-bed", stage, sys.argv[2]],
+        ["bash", "-c", sys.argv[1], "provider-bed", stage, sys.argv[2], sys.argv[3]],
         input=base64.b64decode(sys.stdin.buffer.read()),
     ).returncode
 sys.exit(status)
@@ -50,7 +50,16 @@ def test_product_clients_use_the_declared_stand_in_providers() -> None:
         with open_tar(fileobj=data, mode="w") as archive:
             for path in sorted(root.iterdir()):
                 archive.add(path, arcname=path.name)
-        command = shlex.join(["python3", "-c", RUNNER, (source / "provider_bed.sh").read_text(), odoo_directory()])
+        command = shlex.join(
+            [
+                "python3",
+                "-c",
+                RUNNER,
+                (source / "provider_bed.sh").read_text(),
+                odoo_directory(),
+                os.environ.get("LAUNCHPLANE_CONTROL_CONTAINER", ""),
+            ]
+        )
         try:
             result = on_control(command, given=b64encode(data.getvalue()).decode())
         except CalledProcessError as error:

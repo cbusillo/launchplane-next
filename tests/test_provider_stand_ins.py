@@ -1,10 +1,34 @@
 import asyncio
+import io
+import subprocess
+from pathlib import Path
+from tarfile import TarInfo
+from tarfile import open as open_tar
 
 import jwt
 import pytest
 from aiohttp import ClientSession, ClientTimeout
 
 from tests.provider_stand_ins import EBAY_READ_SCOPES, authentik_stand_in, stand_in
+
+
+def test_provider_bed_refuses_production_before_opening_the_bundle(tmp_path: Path) -> None:
+    deployment = tmp_path / "deployment"
+    stage = tmp_path / "stage"
+    deployment.mkdir()
+    stage.mkdir()
+    (deployment / ".env").write_text("LAUNCHPLANE_PRODUCTION_REVISION=fixture\n")
+    payload = io.BytesIO()
+    with open_tar(fileobj=payload, mode="w") as archive:
+        archive.addfile(TarInfo("fixture"))
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(Path(__file__).with_name("provider_bed.sh")), str(stage), str(deployment), ""],
+        input=payload.getvalue(),
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert not list(stage.iterdir())
 
 
 def test_shopify_requires_the_credential_and_identity_query() -> None:
