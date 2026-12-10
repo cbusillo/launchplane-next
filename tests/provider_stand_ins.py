@@ -27,7 +27,8 @@ class FixtureAccess:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     client: str = "fixture-client"
 
-    def basic(self, client: str, password: str) -> str:
+    @staticmethod
+    def basic(client: str, password: str) -> str:
         return f"Basic {b64encode(f'{client}:{password}'.encode()).decode()}"
 
 

@@ -45,15 +45,20 @@ def shopify_package(opw: Path) -> str:
     return f"{name}.services.shopify"
 
 
+def bed_address(origin: str) -> tuple[IPv4Address, int]:
+    target = urlsplit(origin)
+    host, port = target.hostname, target.port
+    if host is None or port is None:
+        raise ValueError("A stand-in needs an isolated address and port.")
+    return IPv4Address(host), port
+
+
 def bed_service(name: str, origin: str, account: dict[str, str | bool | int]) -> TestService:
-    address = urlsplit(origin)
-    assert address.hostname is not None and address.port is not None
+    address, port = bed_address(origin)
     policy = TestingPolicy(
         services={
             name: TestService(
-                destination=TestEndpoint(
-                    hostname=f"{name}.fixture", address=IPv4Address(address.hostname), port=address.port, private=True
-                ),
+                destination=TestEndpoint(hostname=f"{name}.fixture", address=address, port=port, private=True),
                 parts=("website",),
                 check_model="res.company",
                 check_method="action_check_fixture_account",
@@ -72,6 +77,7 @@ def bed_origin(service: TestService) -> str:
     endpoint = service.destination
     if endpoint.address is None:
         raise ValueError("A provider stand-in needs its isolated bed address.")
+    # noinspection HttpUrlsUsage
     return f"http://{endpoint.address}:{endpoint.port}"
 
 
@@ -183,20 +189,20 @@ def check_timexpress(cm: Path, host: str, password: str) -> None:
 async def check_authentik(shared: Path, host: str) -> None:
     issuer = "https://auth.fixture.invalid/application/o/staff/"
     async with authentik_stand_in(issuer, host=host) as (origin, fixture):
-        address = urlsplit(origin)
-        assert address.hostname is not None and address.port is not None
+        address, port = bed_address(origin)
         declaration = TestSignIn(
             client_id=fixture.client,
             auth_endpoint="https://auth.fixture.invalid/application/o/authorize/",
-            validation_endpoint=f"https://auth.fixture.invalid:{address.port}/application/o/userinfo/",
+            validation_endpoint=f"https://auth.fixture.invalid:{port}/application/o/userinfo/",
         )
         policy = TestingPolicy(
             sign_in_providers={"fixture.staff": declaration},
-            endpoints=(TestEndpoint(hostname="auth.fixture.invalid", address=IPv4Address(address.hostname), port=address.port),),
+            endpoints=(TestEndpoint(hostname="auth.fixture.invalid", address=address, port=port),),
         )
         decisions: dict[str, object] = {SIGN_IN_PROVIDER: "fixture.staff"}
         policy.check(decisions)
         (endpoint,) = policy.sign_in_endpoints(decisions)
+        # noinspection HttpUrlsUsage
         local = f"http://{endpoint.address}:{endpoint.port}"
         form = {"grant_type": "authorization_code", "client_id": fixture.client, "code": fixture.code}
         tokens = await asyncio.to_thread(requests.post, f"{local}/application/o/token/", data=form, timeout=3)
