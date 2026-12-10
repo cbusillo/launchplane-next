@@ -135,6 +135,7 @@ class BedLanes(Lanes):
             wait = self.store.invitation_refresh(env, asked, registration)
         raise RefreshWaiting(str(wait["waiting"]), str(wait["next_actor"]))
 
+    # noinspection PytestFixtureUninjectedReferenceInspection
     def testing_for_invitation(self, product: str, build: str, *, stateless: bool = False) -> LaneReading:
         testing = self.read(Scope(lane=(product, "testing"), web_addresses=True)).lane(product, "testing")
         data_set = serving_data_set(testing, stateless=stateless)

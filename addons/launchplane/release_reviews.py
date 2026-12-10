@@ -90,16 +90,16 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             original = production.lane(name, "production").active
             host.read_secrets()
             source.read_secrets()
-        original_build = original.build if original is not None else None
-        if original is None or not isinstance(original_build, str) or not original_build or original.other_image:
+        if original is None or not original.build or original.other_image:
             raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
+        original_build = str(original.build)
         if original_build == build and not first_live:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
-        proof = tested_invitation(lanes, serving, original, registration, build, stateless=stateless, inviting=inviting)
+        proof = invitation_evidence(lanes, serving, original, registration, build, stateless=stateless, inviting=inviting)
         return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts)
 
 
-def tested_invitation(
+def invitation_evidence(
     lanes: BedLanes,
     testing: LaneReading,
     production: RunningInstance,
