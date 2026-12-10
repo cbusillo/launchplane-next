@@ -1,6 +1,7 @@
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import NoReturn, cast
 
@@ -34,9 +35,11 @@ from launchplane.instance import (
     Reading,
     Unread,
 )
+from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
 from launchplane.product import Product
 from launchplane.proxy import PROXY
+from launchplane.test_settings import TestEndpoint as Endpoint
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
 
@@ -59,11 +62,28 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
     private.mkdir(parents=True)
     value = "invented integration credential"
     (private / "approved").write_text(value)
-    assert host.testing_secrets(TARGET, {"SETTING": "approved"}) == {"SETTING": value}
+    assert host.read_testing_secrets(TARGET, {"SETTING": "approved"}) == {"SETTING": value}
     assert value in host.secrets_seen()
     (private / "other").symlink_to(private.parent / "other" / "credential")
     with pytest.raises(ContainerHostRefused, match="outside"):
-        host.testing_secrets(TARGET, {"SETTING": "other"})
+        host.read_testing_secrets(TARGET, {"SETTING": "other"})
+
+
+def test_a_private_testing_route_is_loaded_before_the_network_is_returned() -> None:
+    docker = RecordingDocker()
+    service = "private-source"
+    endpoints = (Endpoint(hostname="source.example", address=IPv4Address("10.23.0.10"), private=True),)
+    name = egress_name(service)
+    proxy = RecordingContainer(name, {EGRESS_STAMP: egress_revision(endpoints)}, [], {})
+    proxy.answers = [ExecResult(1), ExecResult(0)]
+    docker.containers.by_name[name] = proxy
+    sleeps: list[float] = []
+    host = ContainerHost(docker.as_client(), "test", sleep=sleeps.append)
+
+    assert host.ensure_testing_egress(service, endpoints) == name
+    assert proxy.status == "running"
+    assert len(sleeps) == 1
+    assert not proxy.answers
 
 
 def network(

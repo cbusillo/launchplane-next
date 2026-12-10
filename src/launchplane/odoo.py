@@ -383,10 +383,15 @@ env.cr.commit()
 VERIFY_TEST_SERVICE: Final = """\
 import json
 
-{registry}name, model, method, account = json.loads({proof!r})
+{registry}name, model, method, account, required_records = json.loads({proof!r})
 check = getattr(env[model], method, None) if model in env else None
 if not callable(check):
     raise SystemExit(f"Testing service {{name}} has no connection check. Install the product module that supplies it.")
+for record in required_records:
+    if not env.ref(record, raise_if_not_found=False):
+        raise SystemExit(
+            f"Testing service {{name}} is missing test record {{record}}. Restore that test record and refresh testing."
+        )
 try:
     with env.cr.savepoint():
         result = check()
@@ -396,7 +401,7 @@ try:
 except Exception as error:
     raise SystemExit(
         f"The check for testing service {{name}} failed ({{type(error).__name__}}). "
-        "Check that the test account and its required records are available."
+        "Check the test connection and key file."
     ) from None
 if not matches:
     raise SystemExit(f"Testing service {{name}} answered for another or unknown account. Check its test settings and key file.")
@@ -483,10 +488,10 @@ ODOO
         )
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
-        return self.testing_shell(decisions, APPLY_TEST_SETTINGS)
+        return self.shell_for_testing(decisions, APPLY_TEST_SETTINGS)
 
     def verify_test_service(self, name: str, service: TestService) -> tuple[str, ...]:
-        proof = json.dumps((name, service.check_model, service.check_method, service.account))
+        proof = json.dumps((name, service.check_model, service.check_method, service.account, service.required_records))
         script = VERIFY_TEST_SERVICE.format(registry=CHECK_REGISTRY, proof=proof)
         return "sh", "-c", f"exec {self.shell} --logfile=/dev/null <<'ODOO'\n{script}ODOO\n"
 
@@ -500,9 +505,10 @@ ODOO
         self, target: LaneBuild, container: str, use: DataSetUse, generation: str, settings: dict[str, object], *, restored: bool
     ) -> tuple[Update, ...]:
         references = self.testing.private_references(settings)
+        scrub_check = self.check_testing_data(settings, restored=restored)
         steps = (
             Update(target, f"{container}-settings", use, self.apply_testing(settings), generation, references),
-            Update(target, f"{container}-scrub-check", use, self.testing_check(settings, restored=restored), generation, references),
+            Update(target, f"{container}-scrub-check", use, scrub_check, generation, references),
         )
         if target.lane != "testing":
             return steps
@@ -518,11 +524,11 @@ ODOO
             for number, (command, endpoints) in enumerate(self.service_proofs(settings))
         )
 
-    def testing_check(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
+    def check_testing_data(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
         files = TESTING_FILES_CHECK if restored else ""
-        return self.testing_shell(decisions, files + MODEL_CREDENTIALS + TESTING_CHECK.replace("{restored}", repr(restored)))
+        return self.shell_for_testing(decisions, files + MODEL_CREDENTIALS + TESTING_CHECK.replace("{restored}", repr(restored)))
 
-    def testing_shell(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
+    def shell_for_testing(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
         rules = setting_rules(self.testing, decisions)
         return (
             "sh",

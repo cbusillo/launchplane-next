@@ -109,6 +109,7 @@ from launchplane.job_egress import (
     command_for,
     egress_name,
     egress_revision,
+    readiness_flags,
     routes_for,
 )
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
@@ -127,6 +128,7 @@ DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
 DATABASE_DEADLINE_SECONDS: Final = 60
 BACKGROUND_SERVICE_DEADLINE_MARGIN_SECONDS: Final = 15
+EGRESS_READY_SECONDS: Final = 10
 POLL_SECONDS: Final = 0.5
 # How long the host waits for what is run once. A command that must end sooner ends itself.
 RUN_ONCE_DEADLINE_SECONDS: Final = 900
@@ -701,7 +703,7 @@ class ContainerHost:
         with attempting(f"Running {update.command[0]} of build {target.build} once in {container}", self.address):
             as_instance = self.instance_options(target, container, use, update.generation, "update")
             if update.setting_secrets:
-                private = self.testing_secrets(target, update.setting_secrets)
+                private = self.read_testing_secrets(target, update.setting_secrets)
                 as_instance = replace(
                     as_instance,
                     environment=as_instance.environment | private,
@@ -721,7 +723,7 @@ class ContainerHost:
                 self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
 
-    def testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
+    def read_testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
         if target.lane != "testing":
             raise ContainerHostRefused("Testing credentials belong to the testing lane.")
         base = Path(os.getenv("LAUNCHPLANE_TEST_SETTINGS_DIR", "/run/launchplane/tls/testing-settings")).resolve()
@@ -843,11 +845,11 @@ class ContainerHost:
             if target.run.testing_jobs:
                 if target.lane != "testing" or use is None:
                     raise ContainerHostRefused("Odoo scheduled jobs need testing's paired data.")
-                options = self.testing_background_service(target, name, use, generation, command)
+                options = self.options_for_testing_jobs(target, name, use, generation, command)
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
             self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by)
 
-    def testing_background_service(
+    def options_for_testing_jobs(
         self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str]
     ) -> RunOptions:
         options = self.instance_options(target, name, use, generation, "background-service")
@@ -864,6 +866,7 @@ class ContainerHost:
             raise ContainerHostRefused("The testing connection has different approved destinations. Refresh testing to replace it.")
         if found is not None and found.status == "running":
             self.ensure_network(name, quiet=True)
+            self.await_testing_egress(name, approved)
             return name
         try:
             config = routes_for(approved)
@@ -879,7 +882,20 @@ class ContainerHost:
         path = PurePosixPath(EGRESS_RULES)
         found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
         found.start()
+        self.await_testing_egress(name, approved)
         return name
+
+    def await_testing_egress(self, name: str, approved: tuple[TestEndpoint, ...]) -> None:
+        flags = readiness_flags(approved)
+        if not flags:
+            return
+        deadline = self.clock() + EGRESS_READY_SECONDS
+        while not self.run_in(name, ["traefik", "healthcheck", *flags]).succeeded:
+            if self.clock() >= deadline:
+                raise ContainerHostRefused(
+                    f"The private testing routes in {name} did not load. Check its proxy log and refresh testing."
+                )
+            self.sleep(POLL_SECONDS)
 
     def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
         with attempting(f"Connecting the approved testing services to {container}", self.address):

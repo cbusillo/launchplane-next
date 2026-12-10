@@ -235,9 +235,7 @@ def check_testing_update(move: Move, start: steps.StartInstance, *, checked_copy
     checks = odoo.prepare_testing(
         move.target, start.container, start.use, move.generation, move.product.testing_settings, restored=False
     )
-    ran = {
-        (event.command, event.testing_endpoints) for event in move.done if isinstance(event, steps.Update) and event.use == start.use
-    }
+    ran = {(event.command, event.testing_endpoints) for event in steps.completed_updates(move.done) if event.use == start.use}
     return next((step for step in checks if (step.command, step.testing_endpoints) not in ran), start)
 
 

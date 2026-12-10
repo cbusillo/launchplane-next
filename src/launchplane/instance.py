@@ -53,9 +53,7 @@ class Conflicting[Seen]:
         return f"{self.asked} has {len(self.seen)} answers where it must have one: {'; '.join(map(str, self.seen))}"
 
 
-# What a question asked of the host was answered: the value, None for nothing there, or one of the two that are no
-# answer. It stays one of the four from the reading to whatever is decided from it.
-type Answered[Value] = Value | Unread | Conflicting[Value] | None
+type Answered[Value] = Value | Unread | Conflicting[Value]
 # The generation that made a part, where one did. A stamp that is not a generation is unread.
 type Stamp = Answered[str]
 
@@ -69,7 +67,7 @@ class RunningInstance(BaseModel, frozen=True):
     networks: tuple[str, ...]
     data_set: str | None = None
     mounts: tuple[Mount, ...] = ()
-    generation: Stamp = None
+    generation: Stamp | None = None
     # The image it runs, where its build names a digest and the host has another image for that digest, or none.
     other_image: str | None = None
     settings_revision: str | None = Field(default=None, exclude=True)
@@ -89,7 +87,7 @@ class RunningBackgroundService(BaseModel, frozen=True):
     instance: str | None
     mounts: tuple[Mount, ...] = ()
     data_set: str | None = None
-    generation: Stamp = None
+    generation: Stamp | None = None
 
 
 class HostNetwork(BaseModel, frozen=True):
@@ -107,7 +105,7 @@ class DataSetDatabase(BaseModel, frozen=True):
     exit_code: int | None = None
     image: str | None = None
     # Asked only of a server that accepts connections. A list that was read and is empty is ().
-    unheld_logins: Answered[tuple[str, ...]] = None
+    unheld_logins: Answered[tuple[str, ...]] | None = None
 
     @property
     def orphaned_logins(self) -> tuple[str, ...]:
@@ -132,7 +130,7 @@ class DataSet(BaseModel, frozen=True):
     databases: tuple[DataSetDatabase, ...]
     files: tuple[str, ...] = ()
     # Stamped on the first part of it that is made: its network, or the volumes of a copy.
-    generation: Stamp = None
+    generation: Stamp | None = None
     other_generations: tuple[str | None, ...] = Field(default=(), exclude=True)
     unstamped_volumes: dict[str, datetime | None] = Field(default_factory=dict, exclude=True)
     initializer: str | None = None
@@ -242,7 +240,7 @@ class WrittenRoute:
 @dataclass(frozen=True)
 class LaneRoute:
     loaded: LoadedRoute | Conflicting[LoadedRoute] | None
-    file: Answered[WrittenRoute]
+    file: Answered[WrittenRoute] | None
     proxy_runs: bool = True
     back_soon_runs: bool = True
 

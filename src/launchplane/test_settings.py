@@ -47,6 +47,7 @@ class TestService(BaseModel, extra="forbid", frozen=True):
     check_model: ModelName
     check_method: str = Field(pattern=r"^action_(?:verify|check|test)_[a-z][a-z0-9_]*$")
     account: dict[FieldName, str | bool | int] = Field(min_length=1)
+    required_records: tuple[XmlId, ...] = ()
     parameters: dict[SettingName, str] = {}
     credentials: dict[SettingName, SecretName] = {}
     jobs: tuple[XmlId, ...] = ()

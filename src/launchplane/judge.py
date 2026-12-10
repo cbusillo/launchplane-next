@@ -274,7 +274,7 @@ def data_set_label_findings(part: str, instance: RunningInstance, of: Judged) ->
 
 
 # A stamp that is not a generation is a fault of the part that carries it, and of nothing else on the host.
-def stamp_findings(subject: str, stamp: Stamp) -> list[Found]:
+def stamp_findings(subject: str, stamp: Stamp | None) -> list[Found]:
     return [Found(Weight.FAULT, subject, Kind.STAMP_UNREAD, str(stamp))] if isinstance(stamp, Unread | Conflicting) else []
 
 

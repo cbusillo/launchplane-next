@@ -265,7 +265,7 @@ def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_chec
     inspect = proxy.host.inspect_data
     run_once = proxy.host.run_once
     assert TK_UPDATING.odoo is not None
-    expected_check = TK_UPDATING.odoo.testing_check({})
+    expected_check = TK_UPDATING.odoo.check_testing_data({})
 
     def restored(pair: DataSet) -> DataSet:
         return inspect(pair).model_copy(update={"testing_copy": True})

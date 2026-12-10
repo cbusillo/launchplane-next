@@ -10,6 +10,7 @@ TRAEFIK_IMAGE: Final = "traefik:v3.7.18"
 EGRESS_OUTSIDE: Final = "launchplane-job-egress-outside"
 EGRESS_RULES: Final = "/etc/launchplane-jobs.yml"
 EGRESS_STAMP: Final = "launchplane.job-egress"
+READY_ENTRYPOINT: Final = "routes-ready"
 
 
 def egress_name(background_service: str) -> str:
@@ -25,6 +26,20 @@ def command_for(endpoints: tuple[TestEndpoint, ...]) -> list[str]:
         "traefik",
         f"--providers.file.filename={EGRESS_RULES}",
         *(f"--entrypoints.port-{port}.address=:{port}" for port in sorted({endpoint.port for endpoint in endpoints})),
+        *readiness_flags(endpoints),
+    ]
+
+
+def readiness_flags(endpoints: tuple[TestEndpoint, ...]) -> list[str]:
+    if not any(endpoint.private for endpoint in endpoints):
+        return []
+    used = {endpoint.port for endpoint in endpoints}
+    port = next(port for port in range(65535, 0, -1) if port not in used)
+    return [
+        "--ping=true",
+        "--ping.manualrouting=true",
+        f"--ping.entrypoint={READY_ENTRYPOINT}",
+        f"--entrypoints.{READY_ENTRYPOINT}.address=127.0.0.1:{port}",
     ]
 
 
@@ -65,4 +80,9 @@ def routes_for(endpoints: tuple[TestEndpoint, ...]) -> bytes:
         services[name] = {
             "loadBalancer": {"servers": [{"address": f"{address}:{endpoint.port}"} for address in addresses_for(endpoint)]}
         }
-    return json.dumps({"tcp": {"routers": routers, "services": services}}, sort_keys=True).encode()
+    config: dict[str, object] = {"tcp": {"routers": routers, "services": services}}
+    if any(endpoint.private for endpoint in endpoints):
+        config["http"] = {
+            "routers": {"routes-ready": {"entryPoints": [READY_ENTRYPOINT], "rule": "Path(`/ping`)", "service": "ping@internal"}}
+        }
+    return json.dumps(config, sort_keys=True).encode()

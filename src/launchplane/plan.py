@@ -73,6 +73,7 @@ from launchplane.steps import (
     TooLate,
     Update,
     Wait,
+    completed_updates,
 )
 
 type Step[Answer] = Action | Done[Answer] | Stop
@@ -672,9 +673,8 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
         proofs = set(odoo.service_proofs(settings))
         completed = {
             (event.command, event.testing_endpoints)
-            for event in move.done
-            if isinstance(event, Update)
-            and event.target == move.target
+            for event in completed_updates(move.done)
+            if event.target == move.target
             and event.generation == move.generation
             and event.use.data_set == candidate.data_set
             and event.testing_endpoints

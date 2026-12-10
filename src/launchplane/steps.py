@@ -541,3 +541,7 @@ type Action = (
     | ReadLog
 )
 type Event = Action | Refused | LogRead | Switched | Discarded | Command
+
+
+def completed_updates(events: tuple[Event, ...]) -> tuple[Update, ...]:
+    return tuple(event for event in events if isinstance(event, Update))

@@ -82,19 +82,22 @@ def test_dns_rotation_changes_new_routes_without_changing_the_approved_destinati
     assert egress_revision(endpoint) == stamp
 
 
-@pytest.mark.parametrize("development_store", [False, True])
-def test_odoo_proof_requires_the_provider_record_to_match_the_test_account(development_store: bool) -> None:
+@pytest.mark.parametrize(("record_found", "development_store"), [(False, True), (True, False), (True, True)])
+def test_odoo_proof_requires_the_named_record_and_the_right_test_account(record_found: bool, development_store: bool) -> None:
     assert TK.odoo is not None
+    record_id = "fixture.sandbox_sale"
     service = Service(
         destination=Endpoint(hostname="sandbox.example"),
         parts=("website",),
         check_model="example.store",
         check_method="action_verify_connection",
         account={"development_store": True},
+        required_records=(record_id,),
     )
     env = MagicMock()
     modules, provider, records, returned = MagicMock(), MagicMock(), MagicMock(), MagicMock()
     env.__contains__.return_value = True
+    env.ref.return_value = record_found
     env.__getitem__.side_effect = {
         "ir.module.module": modules,
         service.check_model: provider,
@@ -105,7 +108,11 @@ def test_odoo_proof_requires_the_provider_record_to_match_the_test_account(devel
     returned.__len__.return_value = 1
     returned.__getitem__.side_effect = {"development_store": development_store}.__getitem__
     script = TK.odoo.verify_test_service("store", service)[2].split("<<'ODOO'\n")[1].removesuffix("ODOO\n")
-    if not development_store:
+    if not record_found:
+        with pytest.raises(SystemExit, match=record_id):
+            exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
+        provider.action_verify_connection.assert_not_called()
+    elif not development_store:
         with pytest.raises(SystemExit, match=r"store.*account"):
             exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
     else:
