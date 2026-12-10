@@ -228,7 +228,7 @@ def publish_review(
         and (intent is None or (pending["asked_by_id"] == asker and pending.source_link == source_link))
     ):
         return pending
-    source = description.odoo or description.publisher
+    source = description.publishing_source
     review = reviews.create(
         {
             "product_id": product.id,

@@ -379,7 +379,7 @@ def product_row(
     product_id = product.ids[0]
     description = product_description(product["description"])
     kind = "Odoo" if description.odoo or product.name == CONTROL_PRODUCT else "Website" if product["description"] else ""
-    publisher = description.odoo or description.publisher
+    publisher = description.publishing_source
     repository = publisher.repository if publisher else ""
     checks = {name: value for (owner, name), value in observed.checks.items() if owner == product_id}
     current = {name for owner, name in moves if owner == product_id}
