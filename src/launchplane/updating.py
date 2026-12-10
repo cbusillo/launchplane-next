@@ -186,8 +186,8 @@ def checked_candidate_step(move: Move, of: Copying, copy: DataSet) -> Decided:
             return steps.Reread(verified.storage_error) if copy.databases else Wait(verified.storage_error)
         if not of.has_expected_volumes(verified) or not verified.is_whole_copy:
             return GiveUp(f"The clone {copy.data_set} is not mounted with its expected origin and volumes.")
-        if isinstance(step, steps.StartInstance) and verified.testing_copy and move.target.lane != "production":
-            return check_testing_update(move, step)
+        if isinstance(step, steps.StartInstance) and move.target.lane != "production":
+            return check_testing_update(move, step, checked_copy=verified.testing_copy)
     return GiveUp(step.reason) if type(step) is Stop else step
 
 
@@ -224,16 +224,19 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
     return steps.StartInstance(move.target, plain, use, move.generation)
 
 
-def check_testing_update(move: Move, start: steps.StartInstance) -> steps.Action:
+def check_testing_update(move: Move, start: steps.StartInstance, *, checked_copy: bool) -> steps.Action:
     odoo = move.product.odoo
+    if not checked_copy:
+        if move.target.lane == "testing" and odoo and odoo.testing.enabled_services(move.product.testing_settings):
+            return GiveUp("Refresh testing from a checked copy before enabling its test services.")
+        return start
     if odoo is None or start.use is None:
         return GiveUp("This product does not declare a check for updated testing data.")
-    settings = move.product.testing_settings
-    references = odoo.testing.private_references(settings)
-    for name, command in (("settings", odoo.apply_testing(settings)), ("scrub-check", odoo.testing_check(settings))):
-        if not any(isinstance(step, steps.Update) and step.command == command and step.use == start.use for step in move.done):
-            return steps.Update(move.target, f"{start.container}-{name}", start.use, command, move.generation, references)
-    return start
+    checks = odoo.prepare_testing(
+        move.target, start.container, start.use, move.generation, move.product.testing_settings, restored=False
+    )
+    ran = {(event.command, event.testing_endpoints) for event in steps.completed_updates(move.done) if event.use == start.use}
+    return next((step for step in checks if (step.command, step.testing_endpoints) not in ran), start)
 
 
 # The one rule of what a lane keeps of its data: why this data set stays, or None for a copy that goes once a release

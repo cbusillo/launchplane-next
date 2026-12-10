@@ -104,6 +104,15 @@ def has_indirect_reference(contact: models.BaseModel, metadata: models.BaseModel
     return any(contains_default(json.loads(item["json_value"]), contact.ids[0]) for item in defaults)
 
 
+def reference_tables(metadata: models.BaseModel) -> SQL:
+    env = metadata.env
+    models_used = {str(item["model"]) for item in metadata} | {"ir.default", "ir.model.fields"}
+    # noinspection PyProtectedMember
+    tables = sorted({env[name]._table for name in models_used if env[name]._auto and not env[name]._abstract})  # pyright: ignore[reportPrivateUsage]
+    # noinspection PyUnresolvedReferences
+    return SQL(", ").join(SQL.identifier(table) for table in tables)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+
+
 def remove_unused_contact(contact: models.BaseModel, user_id: int) -> bool:
     context = {"active_test": False, "skip_res_field_check": True}
     contact = contact.sudo().with_context(context).try_lock_for_update()  # pyright: ignore[reportUnknownMemberType]
@@ -117,14 +126,9 @@ def remove_unused_contact(contact: models.BaseModel, user_id: int) -> bool:
     if has_indirect_reference(contact, metadata):
         return True
     # Polymorphic references have no foreign key to lock the contact when they are written.
-    models_used = {str(item["model"]) for item in metadata} | {"ir.default", "ir.model.fields"}
-    # noinspection PyProtectedMember
-    tables = sorted({env[name]._table for name in models_used if env[name]._auto and not env[name]._abstract})  # pyright: ignore[reportPrivateUsage]
-    # noinspection PyUnresolvedReferences
-    identifiers = SQL(", ").join(SQL.identifier(table) for table in tables)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
     try:
         with env.cr.savepoint() as attempt:
-            env.cr.execute(SQL("LOCK TABLE %s IN SHARE MODE NOWAIT", identifiers))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+            env.cr.execute(SQL("LOCK TABLE %s IN SHARE MODE NOWAIT", reference_tables(metadata)))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
             # Check commits newer than the login's repeatable-read snapshot while the locks are held.
             with env.registry.cursor() as cr:
                 latest = api.Environment(cr, api.SUPERUSER_ID, context)

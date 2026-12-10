@@ -138,6 +138,26 @@ Send the settings to change to `POST /lanes/<product>/testing/settings`. A JSON 
 
 For staff sign-in, declare test OAuth providers under `odoo.testing.sign_in_providers`, keyed by the installed provider's Odoo external ID. Each declaration gives the test client ID, authorization and validation URLs, and optionally a data URL and scope. The validation and data URLs need matching approved HTTPS destinations with their test IP addresses. Set `sign_in_provider` to the approved external ID. The private copy clears copied login tokens and enables only that provider. The testing web part can reach its approved sign-in destinations after switching.
 
+For the testing-access trial, a service declaration combines a destination, the parts that need it, its test settings and a read-only account check. On a disposable product, add a named entry under `odoo.testing.services` and enable it through testing settings, for example `{"store":true}`. Refresh testing to apply it.
+
+```json
+{
+  "destination": {"hostname": "sandbox.example"},
+  "parts": ["website"],
+  "parameters": {"store.mode": "sandbox"},
+  "credentials": {"store.api_key": "store-test"},
+  "check_model": "example.store.check",
+  "check_method": "action_check_connection",
+  "account": {"is_sandbox": true, "account_id": "example-test-account"}
+}
+```
+
+Use the product's read-only Odoo connection check. It opens a result record whose declared fields identify the expected test account. The check runs in a transaction that Launchplane rolls back, so it must leave the commit to its caller. Declare any approved scheduled actions in `jobs` and include the `jobs` part. An outside HTTPS service uses its hostname. For a private data source set `private` to true and give its address and port. Verify the source-side grants for its existing read-only testing login. Only the designated part receives the route. A failed account check keeps the replacement closed. Previews start from the checked copy before testing credentials and jobs are applied.
+
+If a check needs matching Odoo records, list their external IDs in `required_records`. When one is missing from the testing copy, the refresh names the record to restore before it runs the check.
+
+An outside service keeps the addresses resolved when its testing connection starts. Refresh testing if the provider moves the service to other addresses.
+
 Declare product-specific text anonymization under `odoo.testing.anonymize`. For example, `{"res.partner":{"email":"fixture-{id}@example.invalid"}}` replaces stored contact emails, including inactive records. An empty string clears the field. The private copy applies these rules during scrub and checks them again after any update. A new preview inherits the verified copy saved by its product's testing refresh. An existing preview keeps its data.
 
 If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. List known public metadata whose field name resembles a credential under `odoo.testing.safe_fields`, for example `{"x.integration":["x_public_key_label"]}`. The independent check still checks declared fields for credential-shaped values, checks raw database columns, and reports all blocking models. The copy stays closed until it passes. Scrub removes copied passwords, API keys, OAuth tokens, two-factor secrets, trusted devices, IAP accounts and session files. It replaces copied live-chat guest tokens. The filestore stays with the database.

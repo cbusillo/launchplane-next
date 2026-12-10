@@ -44,6 +44,7 @@ from launchplane.instance import (
     WrittenRoute,
     background_service_container_of,
 )
+from launchplane.job_egress import egress_name
 from launchplane.judge import Judgement, Work, judge
 from launchplane.product import BackgroundService, Database, Product, ProductError
 from launchplane.proxy import CheckFailed, ProxyError
@@ -130,6 +131,7 @@ class PretendHost:
             networks=(LANE_NETWORK,) if use is None else (LANE_NETWORK, use.network),
             data_set=None if use is None else use.data_set,
             generation=generation,
+            settings_revision=target.settings_revision,
             size_mark=target.run.size_mark,
             mounts=() if files is None or path is None else (Mount(source=files, path=path),),
         )
@@ -146,8 +148,9 @@ class PretendHost:
     def database_write_position(container: str) -> str:
         return f"{container} 0/0"
 
-    def connect_testing_sign_in(self, container: str, endpoints: tuple[TestEndpoint, ...]) -> None:
-        pass
+    def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...]) -> None:
+        if endpoints:
+            self.attach(container, egress_name(container), quiet=True)
 
     def read_for_move(self, lane: Lane) -> OnHost:
         host = self.read(lane)

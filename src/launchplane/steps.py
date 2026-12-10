@@ -180,7 +180,7 @@ class VerifyRollback:
 
 
 @dataclass(frozen=True)
-class ConnectTestingSignIn:
+class ConnectTestingWebsite:
     container: str
     endpoints: tuple[TestEndpoint, ...]
 
@@ -268,6 +268,7 @@ class Update:
     command: tuple[str, ...]
     generation: str | None = None
     setting_secrets: dict[str, str] = field(default_factory=dict[str, str])
+    testing_endpoints: tuple[TestEndpoint, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -517,7 +518,7 @@ type Action = (
     | OverlayStep
     | VerifyReleaseBackup
     | VerifyRollback
-    | ConnectTestingSignIn
+    | ConnectTestingWebsite
     | SavePreviewSource
     | RestoreDataSet
     | GiveUp
@@ -540,3 +541,7 @@ type Action = (
     | ReadLog
 )
 type Event = Action | Refused | LogRead | Switched | Discarded | Command
+
+
+def completed_updates(events: tuple[Event, ...]) -> tuple[Update, ...]:
+    return tuple(event for event in events if isinstance(event, Update))
