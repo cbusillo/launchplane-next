@@ -35,6 +35,7 @@ class TestPreviewIdle(TransactionCase):
         self.cutoff = datetime.now(UTC) - timedelta(days=1)
         case = cast(TestCase, self)
         case.enterContext(patch.object(self.store, "transaction", side_effect=lambda: nullcontext(self.env)))
+        case.enterContext(patch.object(self.env.registry, "cursor", side_effect=lambda: nullcontext(self.env.cr)))
 
     def _request_pause(self) -> MoveRequest:
         preview_idle.queue_idle_pause(self.store, str(self.product.name), self.lane, self.cutoff)
@@ -55,6 +56,7 @@ class TestPreviewIdle(TransactionCase):
                 "reason": "Fixture review",
                 "actor_id": self.env.uid,
                 "review_until": datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=2),
+                "finished": False,
             }
         )
         self.assertFalse(self._request_pause())

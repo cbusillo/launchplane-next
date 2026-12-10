@@ -46,6 +46,7 @@ VOLUME_FOLDER: Final = PurePosixPath("/etc/traefik/launchplane")
 ROUTES_FOLDER: Final = VOLUME_FOLDER / "routes"
 ENTRY_POINT: Final = "web"
 EVENTS_SUFFIX: Final = "-events"
+PROBE_SUFFIX: Final = "-probe"
 PRODUCT_HTTPS_PORT: Final = 443
 PROBE_HEADER: Final = "X-Launchplane-Probe"
 PREVIEW_ACCESS_LOG: Final = [
@@ -180,6 +181,10 @@ def events_rule(web_address: str) -> str:
     return f"Host(`{web_address}`) && PathPrefix(`/websocket`)"
 
 
+def probe_rule(web_address: str) -> str:
+    return f"Host(`{web_address}`) && Header(`{PROBE_HEADER}`, `1`)"
+
+
 def preview_at_address(web_address: str) -> tuple[str, str] | None:
     lane = lane_at_address(web_address)
     return lane if lane and PREVIEW.fullmatch(lane[1]) else None
@@ -219,6 +224,11 @@ def route_body(
     if identified and container != BACK_SOON:
         router["middlewares"] = [web_address]
         http["middlewares"] = {web_address: {"headers": {"customResponseHeaders": {INSTANCE_HEADER: container}}}}
+    if visit_log and preview_at_address(web_address):
+        routers[web_address + PROBE_SUFFIX] = router | {
+            "rule": probe_rule(web_address),
+            "observability": {"accessLogs": False},
+        }
     if events:
         event_service = service + EVENTS_SUFFIX
         routers[web_address + EVENTS_SUFFIX] = router | {"rule": events_rule(web_address), "service": event_service}
@@ -251,6 +261,7 @@ type Loaded = LoadedRoute | Conflicting[LoadedRoute]
 def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
     seen: dict[str, list[LoadedRoute]] = {}
     events: dict[str, LoadedRouter] = {}
+    probes: dict[str, LoadedRouter] = {}
     for key, router in sorted(routes.routers.items()):
         if not key.endswith(FROM_ROUTES_FILE):
             continue
@@ -258,15 +269,30 @@ def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
         if name.endswith(EVENTS_SUFFIX):
             events[name.removesuffix(EVENTS_SUFFIX)] = router
             continue
+        if name.endswith(PROBE_SUFFIX):
+            probes[name.removesuffix(PROBE_SUFFIX)] = router
+            continue
         found = seen.setdefault(web_address_in(router), [])
         container, port = container_behind(router, routes.services)
         found.append(LoadedRoute(container, router.status, key, port))
     for address, router in events.items():
         seen[address] = [with_events_route(address, seen.get(address, []), router, routes.services)]
+    for address, router in probes.items():
+        check_probe_route(address, seen.get(address, []), router, routes.services)
     return {
         web_address: found[0] if len(found) == 1 else Conflicting(f"Where the proxy sends {web_address}", tuple(found))
         for web_address, found in seen.items()
     }
+
+
+def check_probe_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> None:
+    if (
+        len(main) != 1
+        or not preview_at_address(address)
+        or router.rule != probe_rule(address)
+        or container_behind(router, services) != (main[0].container, main[0].port)
+    ):
+        raise ProxyError(f"The probe route for {address} does not match its preview.")
 
 
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
