@@ -20,7 +20,7 @@ from odoo.tools import SQL
 from psycopg2 import errorcodes, errors
 from werkzeug.datastructures import Headers
 
-from launchplane.odoo import DATABASE_SCAN
+from launchplane.odoo import DATABASE_SCAN, MODEL_CREDENTIALS, SCRUB_URLS
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 
@@ -191,6 +191,29 @@ class TestDecisions(TransactionCase):
                 "ir_config_parameter.value",
             ],
         )
+
+    def test_scrub_preserves_media_markup_and_removes_the_copied_access_values(self) -> None:
+        self.env.cr.execute("CREATE TEMP TABLE launchplane_media_probe (body text, embedding jsonb)")  # pyright: ignore[reportUnknownMemberType]
+        image = "https://lh7-rt.googleusercontent.com/docsz/invented-photo"
+        public_link = "https://relay.westline-logistics.net/media?key=public-gallery"
+        markup = (
+            f'<img src="{image}?key={invented_token(40)}&size=800">'
+            f'<img src="{image}?size=800&amp;key={invented_token(40)}">'
+            f'<a href="{public_link}">Gallery</a>'
+        )
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "INSERT INTO launchplane_media_probe VALUES (%s, jsonb_build_object('access_token', %s::text, 'kind', 'image'))",
+            (markup, invented_token(42)),
+        )
+        columns = [("launchplane_media_probe", "body", "text"), ("launchplane_media_probe", "embedding", "jsonb")]
+        with TemporaryDirectory() as folder:
+            script = Path(folder) / "scrub.py"
+            script.write_text(MODEL_CREDENTIALS + SCRUB_URLS + "scrub_credential_urls(columns)\n")
+            run_path(str(script), init_globals={"env": self.env, "columns": columns})
+
+        self.env.cr.execute("SELECT body, embedding FROM launchplane_media_probe")  # pyright: ignore[reportUnknownMemberType]
+        expected = f'<img src="{image}?key=&size=800"><img src="{image}?size=800&amp;key="><a href="{public_link}">Gallery</a>'
+        self.assertEqual(self.env.cr.fetchone(), (expected, {"access_token": "", "kind": "image"}))  # pyright: ignore[reportUnknownMemberType]
 
     def test_agent_cannot_forge_state_or_edit_another_agents_proposal(self) -> None:
         values = {"question_id": self.question.id, "reading": "Use the release name"}
