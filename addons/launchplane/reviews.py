@@ -37,7 +37,8 @@ class ReleaseReview(models.Model):
     decided_at = fields.Datetime()
 
     def _is_current(self) -> bool:
-        return self.ids == self.search([("product_id", "=", self["product_id"].id)], limit=1).ids
+        candidates = self.search([("product_id", "=", self["product_id"].id), ("client_id", "=", self["client_id"].id)])
+        return self == next((row for row in candidates if not row.temporary_hotfix or row._can_review_hotfix()), self.browse())
 
     def _was_rejected(self) -> bool:
         return bool(
@@ -60,18 +61,14 @@ class ReleaseReview(models.Model):
             )
         )
 
-    def _awaits_hotfix_review(self) -> bool:
-        return bool(
-            self.temporary_hotfix and not self.decision and self._request().stands in (Stands.WAITING, Stands.WORKING, Stands.DONE)
-        )
+    def _can_review_hotfix(self) -> bool:
+        row = self._request()
+        return row.stands == Stands.DONE and row.release_verdict == "committed" and not self._superseded()
 
     def _refusal(self, *, accepting: bool) -> str | None:
         if not self._is_current():
             return "A newer invitation replaced this release review."
         if self.temporary_hotfix:
-            row = self._request()
-            if row.stands != "done" or row.release_verdict != "committed":
-                return "The temporary hotfix must finish before the Client can review it."
             return None
         if not accepting and records(self.env, MoveRequest).search_count(
             [

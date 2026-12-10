@@ -27,7 +27,7 @@ from .release_reviews import (
 from .requests import MoveRequest, RequestKey, records
 from .reviews import ReleaseReview, existing_decision, review_lock
 from .rollback import admit_rollback, confirm_original, signed_in_director
-from .store import RequestStore, lock_lane
+from .store import RequestStore, lock_lane, lock_request_key
 
 
 def hotfix_reply(row: MoveRequest, *, replayed: bool = False) -> Reply:
@@ -68,7 +68,7 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int) -
     with store.transaction() as env:
         if not is_director(env(user=actor, su=False)):
             raise Refused("Only the signed-in Director can start a hotfix.")
-        env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
+        lock_request_key(env, digest)
         product = store.registration(env, proof.product, proof.registration)
         review_lock(product)
         lock_lane(env, proof.product, "testing")

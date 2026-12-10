@@ -1029,12 +1029,14 @@ class TestReleaseReviews(HttpCase):
             ):
                 release_reviews.prepare_review(self.env, self.product, newer, "Newer unanswered review")
             check.side_effect = None
+            check.reset_mock()
             with (
                 patch.object(self.store, "release_window", return_value=datetime.now(UTC) + timedelta(hours=1)),
                 cast(TestCase, self).assertRaises(RefreshWaiting) as window,
             ):
                 lanes.require_release_start(accepted, self.production_source, str(row.generation), check)
             self.assertEqual(window.exception.actor, "Release window")
+            check.assert_not_called()
             self.assertEqual(lanes.require_release_start(accepted, self.production_source, str(row.generation), check), self.proof)
             lanes.verify_release_testing(Mock(switching=True, facts=self.proof.snapshot.facts), self.proof, check)
             tested.assert_called_with(self.proof)
@@ -1389,7 +1391,10 @@ class TestReleaseReviews(HttpCase):
                 )
                 notice.assert_called_once()
                 active = source.model_copy(update={"build": BASELINE, "generation": row.generation, "data_set": "hotfix-data"})
-                with patch.object(rollback, "read_production", return_value=(active, True)):
+                with (
+                    patch.object(rollback, "read_production", return_value=(active, True)),
+                    patch.object(hotfix, "rejection_store", return_value=self.store),
+                ):
                     self.assertEqual(self._post("accept", number=review_number).status_code, 200)
             self.assertEqual(review["decided_by_id"], self.client)
             self.assertEqual(row.search_count([("release_review_id", "=", review_number)]), 1)
@@ -1414,6 +1419,7 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(release_reviews, "call_operation", side_effect=self._socket),
             patch.object(rollback, "read_production", return_value=(fixture.active, True)),
+            patch.object(rollback, "rejection_store", return_value=self.store),
             patch.object(rollback, "observe") as observe,
         ):
             rejected = self._post("reject", number=review.ids[0], reason="Orders still fail.")
@@ -1430,6 +1436,62 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(refusal)
         now = datetime.now(UTC)
         self.assertEqual(self.store.release_window(str(row.generation), now), now)
+        accepted = self.store.accepted_release(str(row.generation))
+        if accepted is None:
+            raise AssertionError("The rollback did not have a release binding.")
+        self.assertTrue(accepted.retest)
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        with (
+            patch.object(lanes, "require_invitation_backup"),
+            patch.object(lanes, "testing_for_invitation", side_effect=Stopped("Testing serves another build.")),
+            cast(TestCase, self).assertRaises(RefreshWaiting),
+        ):
+            lanes.require_tested_release(accepted.invitation, retry_generation=str(row.generation), serving=fixture.active)
+        with (
+            patch.object(lanes, "require_invitation_backup"),
+            patch.object(lanes, "testing_for_invitation"),
+            patch.object(lanes, "tested_proof", return_value=(fixture.reading.proof, [])),
+        ):
+            proof = lanes.require_tested_release(accepted.invitation, retry_generation=str(row.generation), serving=fixture.active)
+        self.assertTrue(proof.snapshot.is_from_production(fixture.active))
+
+    def test_second_hotfix_can_follow_an_unreviewed_one_and_keeps_the_accepted_fallback(self) -> None:
+        fixture = self._rollback_fixture()
+        director = self._director()
+        first = fixture.original
+        review: ReleaseReview = first["release_review_id"]
+        review.write({"decision": False, "temporary_hotfix": True, "asked_by_id": director.id})
+        first.write({"asked_by_id": director.id})
+        third = f"fixture@sha256:{'c' * 64}"
+        proof = self._rollback_proof(fixture.active, third, "second-hotfix")
+        testing = self._testing_request(third, requested=False)
+        testing.stands = Stands.DONE
+        reading = replace(fixture.reading, proof=proof, testing=str(testing.generation))
+        actor = self.env(user=director.ids[0], su=False)
+        values: dict[str, JsonValue] = {
+            "product": str(self.product.name),
+            "build": third,
+            "reason": "The first repair did not restore checkout.",
+            "key": "second",
+        }
+        with (
+            patch.object(hotfix, "observe", return_value=reading),
+            patch.object(release_reviews, "current_production", return_value=fixture.active),
+        ):
+            opened = hotfix.hotfix_from_session(actor, values)
+        self.assertEqual(opened.status, 202, opened.body)
+        if not isinstance(opened.body, dict):
+            raise AssertionError("No second hotfix receipt.")
+        row = records(self.env, MoveRequest).browse(cast(int, opened.body["request"]))
+        row.write(
+            {
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+                "answer": {"outcome": Outcome.SWITCHED, "build": third, "data_set": "latest"},
+            }
+        )
+        self.assertEqual(self.store.rollback_target(row), fixture.target)
 
     def test_rollback_binds_the_historical_acceptance_to_fresh_testing_and_supersedes_only_on_success(self) -> None:
         fixture = self._rollback_fixture()

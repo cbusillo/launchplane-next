@@ -132,18 +132,6 @@ def current_production(env: api.Environment, reading: ReleaseReading) -> Running
         return lanes.production_for_testing(reading.proof.product)
 
 
-def require_hotfix_baseline(store: RequestStore, product: Product, baseline: MoveRequest) -> None:
-    checked = store.review_binding(baseline["rollback_to_id"] or baseline)
-    store.checked_data(baseline)
-    if checked.decision != "accept" or checked["client_id"] != product["client_id"]:
-        raise Refused("The hotfix needs the current Client's last accepted release for recovery.")
-
-
-def require_finished_hotfix(pending: ReleaseReview) -> None:
-    if pending._awaits_hotfix_review():  # pyright: ignore[reportPrivateUsage]
-        raise ReviewNotReady("The temporary hotfix is awaiting its Client review.", str(pending["client_id"].name))
-
-
 def publish_review(
     env: api.Environment,
     product: Product,
@@ -179,9 +167,8 @@ def publish_review(
     reviews = records(env, ReleaseReview)
     domain = fields.Domain("product_id", "=", product.id)
     pending = reviews.search(domain, limit=1)
-    require_finished_hotfix(pending)
     if hotfix_actor is not None:
-        require_hotfix_baseline(reading.store, product, baseline)
+        reading.store.checked_acceptance(baseline, product["client_id"])
     if intent is not None:
         decided = reviews.search(
             [
@@ -819,7 +806,7 @@ def render_review(*, number: int | None = None, error: str = "", status: int = 2
         row
         for row in reviews
         if ((number is not None and row.decision) or row._is_current())  # pyright: ignore[reportPrivateUsage]
-        and (not row.temporary_hotfix or row._request().release_verdict == "committed")  # pyright: ignore[reportPrivateUsage]
+        and (not row.temporary_hotfix or row.decision or row._can_review_hotfix())  # pyright: ignore[reportPrivateUsage]
     ]
     readiness = {row.id: shown_status(row) for row in shown if not row.decision}
     refusals = {number: status.get("error") for number, status in readiness.items()}

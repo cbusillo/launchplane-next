@@ -89,6 +89,10 @@ from .reviews import RELEASE_REJECTED, ReleaseReview, review_lock
 from .status import lane_owners
 
 
+def lock_request_key(env: api.Environment, digest: str) -> None:
+    env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
+
+
 def lock_requests(rows: models.BaseModel) -> None:
     rows.env.cr.execute("SELECT id FROM launchplane_request WHERE id = ANY(%s) ORDER BY id FOR UPDATE", [rows.ids])  # pyright: ignore[reportUnknownMemberType]
     rows.invalidate_recordset()
@@ -125,6 +129,10 @@ def refuse_routine_move(env: api.Environment, product: ProductRecord) -> None:
         raise Refused(f"{reason} Next actor: {actor}.")
 
 
+def waits_for_release_window(row: MoveRequest) -> bool:
+    return row.lane == "production" and row.waiting_for == "Release window" and not row["attempt_ids"]
+
+
 def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: MoveRequest | None = None) -> tuple[str, str] | None:
     requests = records(env, MoveRequest)
     active = requests.search(
@@ -133,7 +141,9 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if current is not None:
         active -= current
     lock_requests(active)
-    blocker = active.filtered(lambda row: row.stands in ("waiting", "working") and release_bound(row))[:1]
+    blocker = active.filtered(
+        lambda row: row.stands in ("waiting", "working") and release_bound(row) and not waits_for_release_window(row)
+    )[:1]
     if blocker:
         actor = "Lane worker" if blocker.stands == Stands.WORKING else "Release requester"
         return "Release work is waiting or working.", str(blocker.waiting_for or actor)
@@ -145,7 +155,7 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = records(env, ReleaseReview).search([("product_id", "=", product.id)], limit=1)
-    if review and not review.decision and (not review.temporary_hotfix or review._awaits_hotfix_review()):  # pyright: ignore[reportPrivateUsage]
+    if review and not review.decision and not review.temporary_hotfix:
         from .release_reviews import review_wait
 
         if waiting := review_wait(review, env, include_lane_work=False):
@@ -473,32 +483,41 @@ class RequestStore:
         return review
 
     @classmethod
+    def checked_acceptance(cls, previous: MoveRequest, client: models.BaseModel) -> MoveRequest:
+        product = previous["product_id"]
+        while previous:
+            cls.checked_data(previous)
+            target = previous["rollback_to_id"] or previous
+            if target != previous:
+                cls.checked_data(target)
+            review = cls.review_binding(target)
+            if target["product_id"] != product or target.build != previous.build or review["client_id"] != client:
+                raise Refused("The earlier release is no longer authorized by this product's Client.")
+            if review.decision == "accept":
+                return target
+            if not review.temporary_hotfix:
+                break
+            previous = cls.release_baseline(previous, review)
+        raise Refused("There is no earlier verified Client-accepted release.")
+
+    @staticmethod
+    def release_baseline(row: MoveRequest, review: ReleaseReview) -> MoveRequest:
+        previous: MoveRequest = review["baseline_id"]
+        if (
+            not previous
+            or previous["product_id"] != row["product_id"]
+            or previous.build == row.build
+            or previous.build != review.baseline
+            or previous.ids[0] >= row.ids[0]
+        ):
+            raise Refused("There is no earlier verified Client-accepted release.")
+        return previous
+
+    @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
         cls.checked_data(original)
         review = cls.review_binding(original)
-        previous: MoveRequest = review["baseline_id"]
-        if (
-            previous["product_id"] != original["product_id"]
-            or previous.build == original.build
-            or previous.build != review.baseline
-            or previous.ids[0] >= original.ids[0]
-        ):
-            raise Refused("There is no earlier verified Client-accepted release.")
-        target: MoveRequest = previous["rollback_to_id"] or previous
-        if not target["release_review_id"]:
-            raise Refused("There is no earlier verified Client-accepted release.")
-        cls.checked_data(previous)
-        if target != previous:
-            cls.checked_data(target)
-        accepted = cls.review_binding(target)
-        if (
-            accepted.decision != "accept"
-            or target["product_id"] != original["product_id"]
-            or target.build != previous.build
-            or review["client_id"] != accepted["client_id"]
-        ):
-            raise Refused("The earlier release is no longer authorized by this product's Client.")
-        return target
+        return cls.checked_acceptance(cls.release_baseline(original, review), review["client_id"])
 
     def accepted_release(self, generation: str) -> AcceptedRelease | None:
         with self.transaction() as env:
@@ -506,6 +525,16 @@ class RequestStore:
                 [("generation", "=", generation), ("lane", "=", "production"), ("work", "=", Work.MOVE)], limit=1
             )
             return self.resolve_release(row)
+
+    @staticmethod
+    def client_rejected_hotfix(row: MoveRequest) -> bool:
+        hotfix: ReleaseReview = row["rollback_of_id"]["release_review_id"]
+        return bool(
+            hotfix.temporary_hotfix
+            and hotfix.decision == "reject"
+            and hotfix["decided_by_id"] == row["asked_by_id"]
+            and hotfix["client_id"] == row["product_id"]["client_id"]
+        )
 
     @classmethod
     def resolve_release(cls, row: MoveRequest) -> AcceptedRelease | None:
@@ -564,6 +593,7 @@ class RequestStore:
             bool(row.release_retry or original),
             review.ids[0],
             str((original or review["baseline_id"]).generation) if original or review.temporary_hotfix else None,
+            retest=bool(original and cls.client_rejected_hotfix(row)),
         )
 
     @staticmethod
@@ -596,14 +626,7 @@ class RequestStore:
             review = records(env, ReleaseReview).browse(release.review_id)
             original = row["rollback_of_id"]
             if original:
-                hotfix = original["release_review_id"]
-                rejected = (
-                    hotfix.temporary_hotfix
-                    and hotfix.decision == "reject"
-                    and hotfix["decided_by_id"] == row["asked_by_id"]
-                    and hotfix["client_id"] == product["client_id"]
-                )
-                if not rejected and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
+                if not self.client_rejected_hotfix(row) and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
                     yield "The rollback needs a recorded start from the Director or the Client's hotfix rejection."
                     return
             elif review.temporary_hotfix and (
@@ -872,7 +895,7 @@ class RequestStore:
     ) -> Request:
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
             if event is None:
-                env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
+                lock_request_key(env, digest)
             product = self.registration(env, asked.product, verified_product_id, release_client)
             if event is None and (previous := self.replay(env, digest, asked, product, by)):
                 return previous
@@ -1134,6 +1157,12 @@ class RequestStore:
             since = request.waiting_since if request.error == error and request.waiting_since else now
             if waiting_for and request.work == Work.REFRESH:
                 self.wait_for_refresh(request, now)
+            retry = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
+            if waiting_for == "Release window":
+                try:
+                    retry = self.next_release_at(request, now.replace(tzinfo=UTC)).replace(tzinfo=None)
+                except Refused as refused:
+                    error, waiting_for = str(refused), "Control administrator"
             request.write(
                 {
                     "error": error,
@@ -1141,7 +1170,7 @@ class RequestStore:
                     "waiting_since": since,
                     "needs_operator": needs_operator,
                     "waiting_for": waiting_for,
-                    "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
+                    "retry_at": retry,
                 }
             )
 

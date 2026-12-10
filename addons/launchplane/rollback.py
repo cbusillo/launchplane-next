@@ -25,7 +25,7 @@ from .release_reviews import ReleaseReading, ReviewNotReady, assignments, lane_w
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
 from .reviews import review_lock
-from .store import RequestStore, lock_lane, try_lane_turn
+from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
 
 
 def read_production(env: api.Environment, product: Product) -> tuple[RunningInstance, bool]:
@@ -127,7 +127,7 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
         ],
         limit=1,
     )
-    if finished:
+    if finished and rejection is None:
         return rollback_reply(finished)
     target = RequestStore.rollback_target(original)
     if rejection is not None:
@@ -163,7 +163,7 @@ def keep_rollback(
     with store.transaction() as env:
         if rejection is None and not is_director(env(user=actor, su=False)):
             raise Refused("Only the signed-in Director can start a rollback.")
-        env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
+        lock_request_key(env, digest)
         product = store.registration(env, name, reading.proof.registration if reading else None)
         review_lock(product)
         lock_lane(env, name, "testing")

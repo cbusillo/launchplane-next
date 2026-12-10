@@ -415,14 +415,19 @@ class BedLanes(Lanes):
                 raise RefreshWaiting(refusal, "Control administrator")
             if refusal:
                 raise Stopped(refusal)
+        self.require_release_window(generation)
         check_host_backup()
         proof = self.require_tested_release(
             accepted.invitation,
             retry_generation=generation if accepted.retry else None,
-            serving=serving,
+            serving=serving if accepted.retest else None,
         )
         if not proof.snapshot.is_from_production(serving):
             raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
+        self.require_release_window(generation)
+        return proof
+
+    def require_release_window(self, generation: str) -> None:
         now = datetime.now(UTC)
         try:
             opening = self.store.release_window(generation, now)
@@ -430,7 +435,6 @@ class BedLanes(Lanes):
             raise RefreshWaiting(str(error), "Control administrator") from error
         if opening > now:
             raise RefreshWaiting(f"After hours release waits until {opening.strftime('%Y-%m-%d %H:%M UTC')}.", "Release window")
-        return proof
 
     def require_tested_release(
         self,
