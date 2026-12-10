@@ -4,6 +4,7 @@ from contextlib import AbstractContextManager, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
+from random import SystemRandom
 from runpy import run_path
 from secrets import choice, token_hex
 from string import ascii_letters, digits
@@ -32,10 +33,17 @@ def invented_token(length: int) -> str:
     return "".join(choice(ascii_letters + digits) for _ in range(length))
 
 
+def invented_generic_key() -> str:
+    random = SystemRandom()
+    return "".join(
+        digit + letter for _ in range(4) for digit, letter in zip(random.sample(digits, 6), random.sample("abcdef", 6), strict=True)
+    )
+
+
 def credential_samples() -> dict[str, tuple[str, str | None]]:
     host = "relay.westline-logistics.net"
     return {
-        "integration.api_key": (f'api_key = "{invented_token(42)}"', "generic-api-key"),
+        "integration.api_key": (f'api_key = "{invented_generic_key()}"', "generic-api-key"),
         "shopify_binding.access_token": ("shpat_" + token_hex(16), "shopify-access-token"),
         "ir_attachment.authorization": (f"Authorization: Bearer {invented_token(42)}", "http-bearer-token"),
         "external_source.connection": (
@@ -43,8 +51,8 @@ def credential_samples() -> dict[str, tuple[str, str | None]]:
             "url-userinfo-password",
         ),
         "ir_actions_server.webhook_url": (f"https://{host}/webhooks/{invented_token(36)}", "webhook-secret-path"),
-        "external_source.password_query": (f"https://{host}/session?password={invented_token(40)}", "generic-api-key"),
-        "external_source.token_query": (f"https://{host}/callback?access_token={invented_token(40)}", "generic-api-key"),
+        "external_source.password_query": (f"https://{host}/session?password={invented_generic_key()}", "generic-api-key"),
+        "external_source.token_query": (f"https://{host}/callback?access_token={invented_generic_key()}", "generic-api-key"),
         "website.slide_google_app_key": ("AI" + "za" + invented_token(35), "gcp-api-key"),
         "payment_provider.stripe_access_token": ("sk_" + "live_" + invented_token(32), "stripe-access-token"),
         "external_source.public_url": (f"https://{host}/status?limit=90&mode=compact", None),
@@ -144,7 +152,7 @@ class TestDecisions(TransactionCase):
         parameters.create(
             [
                 {"key": approved_key, "value": approved},
-                {"key": "launchplane.scan_fixture.unapproved_api_key", "value": invented_token(42)},
+                {"key": "launchplane.scan_fixture.unapproved_api_key", "value": invented_generic_key()},
             ]
         )
         database_secret = parameters.search([("key", "=", "database.secret")], limit=1)
