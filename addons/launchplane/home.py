@@ -228,6 +228,8 @@ class LaneCheck:
 class Surface:
     label: str
     reason: str = ""
+    request_id: int | None = None
+    next_actor: str = ""
 
 
 @dataclass
@@ -281,20 +283,25 @@ def failed_over_previous(check: LaneCheck | None, last: MoveRequest, serving: Mo
     return bool(serving and serving.ids[0] < last.ids[0] and serving.stands == Stands.DONE and serving.lane == last.lane)
 
 
-def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: bool) -> Surface:
+def request_problem(label: str, move: MoveRequest) -> Surface:
+    reason = move.wait_reason or move.error or "No reason recorded."
+    return Surface(label, reason, move.ids[0], move.next_actor or "Control administrator")
+
+
+def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
     address = check.address if check else None
     if check and check.paused:
         return Surface("Paused")
     if address and address.answers is False and not address.shows_back_soon_page:
         return Surface("Down", "Site unreachable")
     if move and (move.overdue or move.needs_operator):
-        return Surface("Stuck", "Move overdue" if move.overdue else "Operator needed")
+        return request_problem("Stuck", move)
     if move and move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH):
         return Surface("Deploying")
     if unread:
         return Surface("Stuck", "Host check unavailable")
     if failed:
-        return Surface("Release failed") if check and check.lane.lane == "production" else Surface("Stuck", "Update failed")
+        return request_problem("Release failed" if failed.lane == "production" else "Stuck", failed)
     if data.status:
         return Surface(data.status)
     if check and (not check.serving or check.lane.condition != Condition.GOOD):
@@ -311,7 +318,8 @@ def lane_card(name: str, check: LaneCheck | None, surface: Surface, serving: Mov
     return {
         "name": f"PR #{match[1]}" if match else name.capitalize(),
         "label": surface.label,
-        "reason": surface.reason,
+        "reason": surface.reason if surface.request_id is None else "",
+        "request": {"id": surface.request_id, "reason": surface.reason, "actor": surface.next_actor} if surface.request_id else None,
         "checked": check.at.isoformat() if address and address.answers is not None and check else None,
         "observed": check.at.isoformat() if check else None,
         "serving": serving.display_name if serving and server else "",
@@ -386,7 +394,8 @@ def product_row(
         unread = name in registered and (observed.unavailable or registered[name] in observed.failed_hosts) and check is None
         lane_data = data if name == "testing" and (check or name in registered) else DataHealth(False, "", "")
         serving = generations.get((product_id, str(active.generation)), fallback) if active else fallback
-        surface = lane_surface(check, unread, moves.get(key, fallback), lane_data, failed_over_previous(check, last, serving))
+        failed = last if failed_over_previous(check, last, serving) else None
+        surface = lane_surface(check, unread, moves.get(key, fallback), lane_data, failed)
         cards[name] = lane_card(name, check, surface, serving, repository)
 
     last_production = latest.get((product_id, "production"))

@@ -68,6 +68,11 @@
                     </span>
                 </span>
             </button>
+            <p t-foreach="row.lanes.filter((cell) => cell.request)" t-as="cell" t-key="cell.column" class="lp_home_request">
+                <span class="lp_home_muted" t-out="cell.column"/>
+                <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/>
+                <span class="lp_home_muted"><t t-out="cell.request.actor"/> acts next</span>
+            </p>
             <div t-att-id="'lp_home_detail_' + group + '_' + row.id" t-att-hidden="this.state.open !== row.id" class="lp_home_detail">
                 <div t-foreach="row.facts || []" t-as="fact" t-key="fact_index" class="lp_home_fact" t-att-data-tone="fact.tone">
                     <span t-out="fact.text"/>

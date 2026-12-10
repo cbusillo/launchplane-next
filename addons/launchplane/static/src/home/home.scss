@@ -110,6 +110,18 @@ body:has(.lp_home) .lp_home_nav { display: flex; }
     :is(button, a):focus-visible { outline: 2px solid var(--lp-link); outline-offset: -2px; }
     .lp_home_changed { display: flex; justify-content: center; color: var(--lp-link); }
 
+    .lp_home_request {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 2px 10px;
+        margin: 0;
+        padding: 0 16px 9px 34px;
+        font-size: 13px;
+        overflow-wrap: anywhere;
+
+        a { color: var(--lp-link); text-decoration: underline; }
+    }
+
     .lp_home_dot {
         display: inline-block;
         width: 8px;
@@ -264,6 +276,7 @@ body:has(.lp_home) .lp_home_nav { display: flex; }
         }
 
         .lp_home_grid { display: flex; flex-direction: column; align-items: stretch; min-height: 0; gap: 6px; padding: 12px; }
+        .lp_home_request { padding-inline: 12px; }
         .lp_home_identity { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
         .lp_home_identity strong { font: 600 15px $lp-body-font; }
         .lp_home_client, .lp_home_mobile_label, .lp_home_mobile_age { display: inline; }
