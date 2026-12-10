@@ -1,5 +1,6 @@
 import hashlib
 import socket
+import sys
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -82,8 +83,20 @@ def test_dns_rotation_changes_new_routes_without_changing_the_approved_destinati
     assert egress_revision(endpoint) == stamp
 
 
-@pytest.mark.parametrize(("record_found", "development_store"), [(False, True), (True, False), (True, True)])
-def test_odoo_proof_requires_the_named_record_and_the_right_test_account(record_found: bool, development_store: bool) -> None:
+@pytest.mark.parametrize(
+    ("record_found", "development_store", "valid_response", "account_field"),
+    [
+        (False, True, True, "development_store"),
+        (True, False, True, "development_store"),
+        (True, True, True, "development_store"),
+        (True, True, False, "development_store"),
+        (True, True, True, "wrong_field"),
+        (True, True, True, "parent_id"),
+    ],
+)
+def test_odoo_proof_requires_the_named_record_and_the_right_test_account(
+    record_found: bool, development_store: bool, valid_response: bool, account_field: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert TK.odoo is not None
     record_id = "fixture.sandbox_sale"
     service = Service(
@@ -91,7 +104,7 @@ def test_odoo_proof_requires_the_named_record_and_the_right_test_account(record_
         parts=("website",),
         check_model="example.store",
         check_method="action_verify_connection",
-        account={"development_store": True},
+        account={account_field: True},
         required_records=(record_id,),
     )
     env = MagicMock()
@@ -103,21 +116,37 @@ def test_odoo_proof_requires_the_named_record_and_the_right_test_account(record_
         service.check_model: provider,
         "res.company": records,
     }.__getitem__
-    provider.action_verify_connection.return_value = {"res_model": "res.company", "res_id": 42}
+
+    def answer() -> dict[str, object]:
+        sys.stdout.write("invented access key")
+        result: dict[str, object] = {"res_model": "res.company"}
+        if valid_response:
+            result["res_id"] = 42
+        return result
+
+    provider.action_verify_connection.side_effect = answer
     records.browse.return_value.exists.return_value = returned
     returned.__len__.return_value = 1
+    returned._fields = {"development_store": SimpleNamespace(relational=False), "parent_id": SimpleNamespace(relational=True)}
     returned.__getitem__.side_effect = {"development_store": development_store}.__getitem__
     script = TK.odoo.verify_test_service("store", service)[2].split("<<'ODOO'\n")[1].removesuffix("ODOO\n")
     if not record_found:
         with pytest.raises(SystemExit, match=record_id):
             exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
         provider.action_verify_connection.assert_not_called()
+    elif not valid_response:
+        with pytest.raises(SystemExit, match=r"store.*returned no result record"):
+            exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
+    elif account_field != "development_store":
+        with pytest.raises(SystemExit, match=rf"store.*account field {account_field}"):
+            exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
     elif not development_store:
         with pytest.raises(SystemExit, match=r"store.*account"):
             exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
     else:
         exec(script, {"env": env})  # noqa: S102 the actual Odoo connection check
         env.cr.rollback.assert_called_once()
+    assert not capsys.readouterr().out
 
 
 D1_WITH_FILES = D1.model_copy(update={"files": ("files-d1",)})

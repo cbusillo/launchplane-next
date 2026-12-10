@@ -31,7 +31,7 @@ def command_for(endpoints: tuple[TestEndpoint, ...]) -> list[str]:
 
 
 def readiness_flags(endpoints: tuple[TestEndpoint, ...]) -> list[str]:
-    if not any(endpoint.private for endpoint in endpoints):
+    if uses_pinned_https(endpoints):
         return []
     used = {endpoint.port for endpoint in endpoints}
     port = next(port for port in range(65535, 0, -1) if port not in used)
@@ -60,10 +60,14 @@ def addresses_for(endpoint: TestEndpoint) -> tuple[IPv4Address, ...]:
 
 
 def egress_revision(endpoints: tuple[TestEndpoint, ...]) -> str:
-    if all(endpoint.address is not None and not endpoint.private for endpoint in endpoints):
+    if uses_pinned_https(endpoints):
         return sha256(routes_for(endpoints)).hexdigest()
     declaration = [endpoint.model_dump(mode="json") for endpoint in endpoints]
     return sha256(json.dumps(declaration, sort_keys=True).encode()).hexdigest()
+
+
+def uses_pinned_https(endpoints: tuple[TestEndpoint, ...]) -> bool:
+    return all(endpoint.address is not None and not endpoint.private for endpoint in endpoints)
 
 
 def routes_for(endpoints: tuple[TestEndpoint, ...]) -> bytes:
@@ -81,7 +85,7 @@ def routes_for(endpoints: tuple[TestEndpoint, ...]) -> bytes:
             "loadBalancer": {"servers": [{"address": f"{address}:{endpoint.port}"} for address in addresses_for(endpoint)]}
         }
     config: dict[str, object] = {"tcp": {"routers": routers, "services": services}}
-    if any(endpoint.private for endpoint in endpoints):
+    if not uses_pinned_https(endpoints):
         config["http"] = {
             "routers": {"routes-ready": {"entryPoints": [READY_ENTRYPOINT], "rule": "Path(`/ping`)", "service": "ping@internal"}}
         }

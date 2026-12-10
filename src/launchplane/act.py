@@ -268,7 +268,8 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
     ran = host.run_once(action, by)
     if ran.succeeded:
         return None
-    why = f"The update of the data, run in {action.container}, ended with code {ran.exit_code}."
+    job = "testing service check" if action.testing_endpoints else "update of the data"
+    why = f"The {job}, run in {action.container}, ended with code {ran.exit_code}."
     return steps.UpdateRefused(action.container, plan.failure_report(why, "\n".join(ran.output.splitlines()[-LOG_TAIL_LINES:])))
 
 

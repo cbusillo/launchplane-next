@@ -152,6 +152,8 @@ Use the product's read-only Odoo connection check. It opens a result record whos
 
 If a check needs matching Odoo records, list their external IDs in `required_records`. When one is missing from the testing copy, the refresh names the record to restore before it runs the check.
 
+An outside service keeps the addresses resolved when its testing connection starts. Refresh testing if the provider moves the service to other addresses.
+
 Declare product-specific text anonymization under `odoo.testing.anonymize`. For example, `{"res.partner":{"email":"fixture-{id}@example.invalid"}}` replaces stored contact emails, including inactive records. An empty string clears the field. The private copy applies these rules during scrub and checks them again after any update. A new preview inherits the verified copy saved by its product's testing refresh. An existing preview keeps its data.
 
 If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. List known public metadata whose field name resembles a credential under `odoo.testing.safe_fields`, for example `{"x.integration":["x_public_key_label"]}`. The independent check still checks declared fields for credential-shaped values, checks raw database columns, and reports all blocking models. The copy stays closed until it passes. Scrub removes copied passwords, API keys, OAuth tokens, two-factor secrets, trusted devices, IAP accounts and session files. It replaces copied live-chat guest tokens. The filestore stays with the database.

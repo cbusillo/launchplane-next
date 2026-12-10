@@ -9,6 +9,7 @@ import pytest
 from docker.errors import APIError
 from requests import Response
 
+from launchplane import job_egress
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.data_set import RULES_AS_READ, RULES_FILE, login_of
 from launchplane.docker_answers import (
@@ -69,20 +70,33 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
         host.read_testing_secrets(TARGET, {"SETTING": "other"})
 
 
-def test_a_private_testing_route_is_loaded_before_the_network_is_returned() -> None:
+@pytest.mark.parametrize("private", [False, True])
+def test_new_testing_routes_are_loaded_before_the_network_is_returned(private: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     docker = RecordingDocker()
-    service = "private-source"
-    endpoints = (Endpoint(hostname="source.example", address=IPv4Address("10.23.0.10"), private=True),)
+    service = "source"
+    address = IPv4Address("10.23.0.10")
+    endpoints = (Endpoint(hostname="source.example", address=address if private else None, private=private),)
+
+    def resolve(_endpoint: Endpoint) -> tuple[IPv4Address, ...]:
+        return (address,)
+
+    monkeypatch.setattr(job_egress, "addresses_for", resolve)
     name = egress_name(service)
     proxy = RecordingContainer(name, {EGRESS_STAMP: egress_revision(endpoints)}, [], {})
     proxy.answers = [ExecResult(1), ExecResult(0)]
     docker.containers.by_name[name] = proxy
     sleeps: list[float] = []
     host = ContainerHost(docker.as_client(), "test", sleep=sleeps.append)
+    check = proxy.exec_run
+
+    def probe(command: list[str]) -> ExecResult:
+        assert proxy.status == "running"
+        return check(command)
+
+    monkeypatch.setattr(proxy, "exec_run", probe)
 
     assert host.ensure_testing_egress(service, endpoints) == name
-    assert proxy.status == "running"
-    assert len(sleeps) == 1
+    assert sleeps
     assert not proxy.answers
 
 

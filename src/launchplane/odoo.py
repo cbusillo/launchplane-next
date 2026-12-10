@@ -382,6 +382,9 @@ env.cr.commit()
 
 VERIFY_TEST_SERVICE: Final = """\
 import json
+from contextlib import redirect_stderr, redirect_stdout
+from os import devnull
+from pathlib import Path
 
 {registry}name, model, method, account, required_records = json.loads({proof!r})
 check = getattr(env[model], method, None) if model in env else None
@@ -392,17 +395,28 @@ for record in required_records:
         raise SystemExit(
             f"Testing service {{name}} is missing test record {{record}}. Restore that test record and refresh testing."
         )
-try:
-    with env.cr.savepoint():
-        result = check()
-        record = env[result["res_model"]].browse(result["res_id"]).exists()
-        matches = len(record) == 1 and all(record[field] == value for field, value in account.items())
-    env.cr.rollback()
-except Exception as error:
-    raise SystemExit(
-        f"The check for testing service {{name}} failed ({{type(error).__name__}}). "
-        "Check the test connection and key file."
-    ) from None
+with env.cr.savepoint():
+    try:
+        with Path(devnull).open("w") as hidden, redirect_stdout(hidden), redirect_stderr(hidden):
+            result = check()
+    except Exception as error:
+        raise SystemExit(
+            f"The check for testing service {{name}} failed ({{type(error).__name__}}). Check the test connection and key file."
+        ) from None
+    answer_model = result.get("res_model") if isinstance(result, dict) else None
+    answer_id = result.get("res_id") if isinstance(result, dict) else None
+    if not isinstance(answer_model, str) or answer_model not in env or type(answer_id) is not int or answer_id < 1:
+        raise SystemExit(
+            f"The check for testing service {{name}} returned no result record. Fix the product's {{model}}.{{method}} check."
+        )
+    record = env[answer_model].browse(answer_id).exists()
+    for field in account:
+        if field not in record._fields or record._fields[field].relational:
+            raise SystemExit(
+                f"Testing service {{name}} cannot compare account field {{field}}. Use a text, number, or yes-or-no result field."
+            )
+    matches = len(record) == 1 and all(record[field] == value for field, value in account.items())
+env.cr.rollback()
 if not matches:
     raise SystemExit(f"Testing service {{name}} answered for another or unknown account. Check its test settings and key file.")
 """

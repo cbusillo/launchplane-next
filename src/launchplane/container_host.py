@@ -892,9 +892,7 @@ class ContainerHost:
         deadline = self.clock() + EGRESS_READY_SECONDS
         while not self.run_in(name, ["traefik", "healthcheck", *flags]).succeeded:
             if self.clock() >= deadline:
-                raise ContainerHostRefused(
-                    f"The private testing routes in {name} did not load. Check its proxy log and refresh testing."
-                )
+                raise ContainerHostRefused(f"The testing routes in {name} did not load. Check its proxy log and refresh testing.")
             self.sleep(POLL_SECONDS)
 
     def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
