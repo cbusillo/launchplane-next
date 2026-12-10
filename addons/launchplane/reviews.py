@@ -38,7 +38,10 @@ class ReleaseReview(models.Model):
 
     def _is_current(self) -> bool:
         candidates = self.search([("product_id", "=", self["product_id"].id), ("client_id", "=", self["client_id"].id)])
-        return self == next((row for row in candidates if not row.temporary_hotfix or row._can_review_hotfix()), self.browse())
+        for row in candidates:
+            if not row.temporary_hotfix or row._can_review_hotfix():
+                return self.ids == row.ids
+        return False
 
     def _was_rejected(self) -> bool:
         return bool(

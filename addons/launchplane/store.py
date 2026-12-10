@@ -894,7 +894,7 @@ class RequestStore:
         event: EventAdmission | None = None,
     ) -> Request:
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
-            if event is None:
+            if event is None and digest is not None:
                 lock_request_key(env, digest)
             product = self.registration(env, asked.product, verified_product_id, release_client)
             if event is None and (previous := self.replay(env, digest, asked, product, by)):
