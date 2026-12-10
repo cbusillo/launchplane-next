@@ -736,7 +736,8 @@ class TestReleaseReviews(HttpCase):
 
     def test_replaying_an_agent_release_does_not_check_admission_again(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).unlink()
-        agent: models.BaseModel = new_test_user(self.env, login="replay-release", groups="launchplane.group_agent")  # pyright: ignore[reportUnknownArgumentType]
+        # noinspection PyUnnecessaryCast
+        agent = cast(models.BaseModel, new_test_user(self.env, login="replay-release", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
         body = {
             "build": BUILD,
             "release_changes": "New layout",
