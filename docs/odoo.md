@@ -234,3 +234,32 @@ How long an interruption is acceptable is not decided (README, open question 2).
 On an isolated bed, place the test webhook signing secret in `deploy/odoo/private/events/webhook`. The signed POST to `/git-host/events` admits a repository wake, not a deployment. Completed configured publishing workflows and PR open, update, reopen and close events wake the repository. The lane worker re-reads the actual default branch, open changes and registered previews using the reader's repository-scoped Actions, Pull requests and Contents read access. It uses ordinary verified move requests, or retires a closed preview while retaining its data. Home shows the oldest pending wake's age. Another event during processing remains pending.
 
 Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting other registered previews until retired. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.
+## Automated provider stand-ins
+
+CI checks the HTTP fixtures on local sockets with invented credentials. The bed test runs the product client source from named Git revisions and verifies the returned account or records. Its test-access declarations supply the private fixture destinations and credential references used by those probes. The Authentik probe uses a declared sign-in provider and the shared verifier. The fixture containers share an internal Docker network. Setup pulls the pinned SQL Server test image before running the clients.
+
+Create a private bundle from the product and shared-addon revisions under test. The packer reads tracked files from those commits and includes the Linux TimeXpress driver wheel.
+
+~~~sh
+uv run python -m tests.provider_bundle \
+  --opw /path/to/odoo-tenant-opw OPW_COMMIT \
+  --cm /path/to/odoo-tenant-cm CM_COMMIT \
+  --shared /path/to/odoo-shared-addons SHARED_COMMIT \
+  --output /private/path/provider-fixture.tar.gz
+LAUNCHPLANE_PROVIDER_BUNDLE=/private/path/provider-fixture.tar.gz \
+  uv run pytest tests/test_bed_providers.py -q
+~~~
+
+Use the assigned control bed and its usual [bed settings](what-is-running.md#choosing-the-test-bed). The probe reads Shopify store identity, PrintNode printers, eBay fees and orders, ShipStation labels and shipments, QuickBooks company identity, and TimeXpress punches and badges. The sign-in fixture exchanges an invented authorization code and the shared verifier checks its signed application identity. The PrintNode client handles a rejected key and a timeout, and the ShipStation client recovers from a rate limit.
+
+Staff testing follows the product's recorded sandbox qualifications. [Testing access trial](https://github.com/cbusillo/launchplane-next/issues/203#issuecomment-7569600871)
+
+| Integration | Staff testing account |
+| --- | --- |
+| OPW Shopify | A development store is recorded. |
+| OPW PrintNode | A separate testing account is recorded. |
+| OPW eBay | The vendor has a sandbox. No usable test account was qualified in the trial. |
+| OPW ShipStation | No usable sandbox account is recorded. |
+| CM QuickBooks | A sandbox company was verified. Its key was unavailable to the trial bed. |
+| CM TimeXpress | No sandbox is recorded. The trial confirmed network reachability; the production login still needs verification. |
+| Staff sign-in | The bed uses the shared Authentik test application for staff testing. |

@@ -1,20 +1,13 @@
 import json
-from base64 import urlsafe_b64encode
-from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
 
-import jwt
-from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
-from jwt import PyJWKClient
 from odoo import models
+from odoo.addons.authentik_sso.tests.fixtures.id_tokens import AuthentikSigner, application_claims
 from odoo.exceptions import AccessDenied
 from odoo.tests import TransactionCase
 from requests import Session
-
-from ..signin import ensure_token_pair
 
 
 class TestClientSignin(TransactionCase):
@@ -113,34 +106,31 @@ class TestClientSignin(TransactionCase):
             users.auth_oauth(alternate.id, {"access_token": "fixture-only"})
         outbound.assert_not_called()
 
-    def test_production_requires_a_signed_current_token_pair_for_the_configured_app(self) -> None:
-        issuer, audience, access = "https://issuer.example.test/app/", "production", "fixture-only"
-        key = generate_private_key(public_exponent=65537, key_size=2048)
-        different_key = generate_private_key(public_exponent=65537, key_size=2048)
-        public = jwt.get_algorithm_by_name("RS256").to_jwk(key.public_key(), as_dict=True)
-        jwks = {"keys": [dict(public, kid="signing")]}
-        claims = {
-            "iss": issuer,
-            "aud": audience,
-            "exp": datetime.now(UTC) + timedelta(minutes=10),
-            "at_hash": urlsafe_b64encode(sha256(access.encode()).digest()[:16]).rstrip(b"=").decode(),
-        }
-        header = {"kid": "signing"}
-        valid = jwt.encode(claims, key, algorithm="RS256", headers=header)
-        changed_claims = {
-            "another issuer": {"iss": "https://other.example.test/"},
-            "another audience": {"aud": "launchplane-beds"},
-            "expired assertion": {"exp": datetime.now(UTC) - timedelta(minutes=1)},
-        }
-        refusals: dict[str, tuple[str, str]] = {
-            "access token alone": ("", access),
-            "wrong signing key": (jwt.encode(claims, different_key, algorithm="RS256", headers=header), access),
-            "another access token": (valid, "unpaired-token"),
-        }
-        for case, change in changed_claims.items():
-            refusals[case] = (jwt.encode(claims | change, key, algorithm="RS256", headers=header), access)
-        with patch.object(PyJWKClient, "fetch_data", return_value=jwks):
-            ensure_token_pair(issuer, audience, valid, access)
-            for case, (identity, supplied_access) in refusals.items():
-                with self.subTest(case=case), TestCase.assertRaises(self, AccessDenied):
-                    ensure_token_pair(issuer, audience, identity, supplied_access)
+    def test_production_accepts_keys_only_from_the_configured_authentik_application(self) -> None:
+        site = "https://issuer.example.test/application/o/"
+        issuer, audience, access = f"{site}launchplane/", "launchplane", "fixture-only"
+        self.provider.write({"auth_endpoint": f"{site}authorize/", "client_id": audience})
+        self.env["ir.config_parameter"].create(
+            [
+                {"key": "launchplane.production_provider", "value": str(self.provider.id)},
+                {"key": "launchplane.production_issuer", "value": issuer},
+            ]
+        )
+        signer = AuthentikSigner("fixture-signing-key")
+        users: Any = self.env["res.users"]
+        with patch.object(Session, "request") as outbound:
+            another_app = signer.id_token(application_claims(f"{site}another/", audience, access))
+            with TestCase.assertRaises(self, AccessDenied):
+                users.auth_oauth(self.provider.id, {"id_token": another_app, "access_token": access})
+            outbound.assert_not_called()
+
+            outbound.return_value.json.return_value = signer.published_keys()
+            valid = signer.id_token(application_claims(issuer, audience, access))
+            with (
+                patch.object(type(users), "_auth_oauth_validate", side_effect=AccessDenied) as validate,
+                TestCase.assertRaises(self, AccessDenied),
+            ):
+                users.auth_oauth(self.provider.id, {"id_token": valid, "access_token": access})
+            validate.assert_called_once_with(self.provider.id, access)
+            outbound.assert_called_once()
+            self.assertEqual(outbound.call_args_list[0].kwargs["url"], f"{issuer}jwks/")

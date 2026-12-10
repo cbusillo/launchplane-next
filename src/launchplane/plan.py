@@ -691,7 +691,7 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
             f"web address was not switched: {'; '.join(problems)}. {changes_so_far(move.done)} Asking again replaces the instance."
         )
     write_database = None
-    empty_data = move.product.database is None and move.product.run.files is None and candidate.data_set is None
+    empty_data = move.product.stateless and candidate.data_set is None
     if move.backup_registration is not None and not empty_data:
         copy = move.lane.data_set(candidate.data_set)
         if copy is None or len(copy.databases) != 1:

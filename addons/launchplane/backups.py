@@ -29,8 +29,19 @@ class InvitationBackup:
 
 
 @dataclass(frozen=True)
+class WebsiteInvitation:
+    registration: int
+    product: str
+    build: str
+    invited_at: datetime
+
+
+type ReleaseInvitation = InvitationBackup | WebsiteInvitation
+
+
+@dataclass(frozen=True)
 class AcceptedRelease:
-    invitation: InvitationBackup
+    invitation: ReleaseInvitation
     description: Product
     baseline: str
     retry: bool
