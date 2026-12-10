@@ -1,15 +1,9 @@
 import json
 import os
-from base64 import urlsafe_b64encode
 from collections.abc import MutableMapping
-from functools import lru_cache
-from hashlib import sha256
-from hmac import compare_digest
 from typing import Any, Protocol, cast
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-import jwt
-from jwt import PyJWKClient, PyJWTError
 from odoo import api, fields, http, models
 from odoo.addons.authentik_sso.controllers.oauth_login import AuthentikOAuthLogin
 from odoo.exceptions import AccessDenied
@@ -18,7 +12,7 @@ from odoo.tools import email_normalize, single_email_re  # pyright: ignore[repor
 
 from .contact_references import remove_unused_contact
 from .controllers import IncomingHTTP
-from .people import production_id
+from .people import Configuration, production_id
 
 HOME = "/odoo/launchplane-home"
 
@@ -53,32 +47,6 @@ class ProductionLogin(AuthentikOAuthLogin):
         return super().authentik_login(**kwargs)
 
 
-@lru_cache(maxsize=4)
-def signing_keys(issuer: str) -> PyJWKClient:
-    return PyJWKClient(f"{issuer}jwks/", timeout=5)
-
-
-def ensure_token_pair(issuer: str, client_id: str, identity_token: str, access_token: str) -> None:
-    if not (issuer and client_id and identity_token and access_token and access_token.isascii()):
-        raise AccessDenied()
-    try:
-        key = signing_keys(issuer).get_signing_key_from_jwt(identity_token)
-        claims = jwt.decode(
-            identity_token,
-            key,
-            algorithms=["RS256"],
-            issuer=issuer,
-            audience=client_id,
-            options={"require": ["iss", "aud", "exp", "at_hash"], "strict_aud": True},
-        )
-    except PyJWTError, ValueError, TypeError:
-        raise AccessDenied() from None
-    claimed_hash = claims["at_hash"]
-    expected_hash = urlsafe_b64encode(sha256(access_token.encode("ascii")).digest()[:16]).rstrip(b"=")
-    if not isinstance(claimed_hash, str) or not compare_digest(claimed_hash.encode(), expected_hash):
-        raise AccessDenied()
-
-
 class Users(models.Model):
     _inherit = "res.users"
 
@@ -90,19 +58,30 @@ class Users(models.Model):
         if allowed:
             if provider != allowed:
                 raise AccessDenied()
-            client_id = self.env["auth.oauth.provider"].sudo().browse(allowed)["client_id"]
-            settings = self.env["ir.config_parameter"].sudo()
-            issuer = settings.search([("key", "=", "launchplane.production_issuer")])["value"]
-            if not isinstance(issuer, str) or not isinstance(client_id, str):
+            configured = self.env["auth.oauth.provider"].sudo().browse(allowed).exists()
+            if not configured or configured["name"] != self._authentik_provider_name():  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
                 raise AccessDenied()
-            ensure_token_pair(issuer, client_id, params.get("id_token", ""), params.get("access_token", ""))
         # noinspection PyUnresolvedReferences
         return super().auth_oauth(provider, params)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
 
+    def _authentik_published_keys(self, url: str) -> object:
+        if production_id(self.env, "provider"):
+            parameters = cast(Configuration, cast(object, self.env["ir.config_parameter"].sudo()))
+            issuer = parameters.get_str("launchplane.production_issuer")
+            if not issuer or url != f"{issuer}jwks/":
+                raise AccessDenied()
+        # noinspection PyProtectedMember,PyUnresolvedReferences
+        return super()._authentik_published_keys(url)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+
     def _create_user_from_template(self, values: dict[str, Any]) -> models.BaseModel:
         # noinspection PyUnresolvedReferences
-        internal = bool(self.env.context.get("oauth_use_internal_template"))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-        makes_contact = internal and not values.get("partner_id") and not self.default_get(["partner_id"]).get("partner_id")
+        signup_type: object = self.env.context.get("authentik_signup_user_type")  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        makes_contact = (
+            isinstance(signup_type, str)
+            and signup_type == "internal"
+            and not values.get("partner_id")
+            and not self.default_get(["partner_id"]).get("partner_id")
+        )
         # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
         user = cast(models.BaseModel, super()._create_user_from_template(values))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         if makes_contact:
@@ -174,7 +153,8 @@ class Users(models.Model):
             raise AccessDenied()
         return contact
 
-    def _sync_authentik_groups(self, oauth_user: models.BaseModel, validation: dict[str, Any], provider_id: int) -> None:
+    def _sync_authentik_groups(self, oauth_user: models.BaseModel, validation: dict[str, Any], provider_id: int) -> bool:
+        previous_contact = oauth_user["partner_id"]
         if self._is_client_signup(provider_id, validation):
             new_role = self.env.ref("launchplane.group_client") not in oauth_user["all_group_ids"]
             fallback = oauth_user.sudo()["launchplane_fallback_partner_id"]
@@ -183,7 +163,9 @@ class Users(models.Model):
             if fallback and (fallback == oauth_user["partner_id"] or remove_unused_contact(fallback, oauth_user.ids[0])):
                 oauth_user.sudo().write({"launchplane_fallback_partner_id": False})
         # noinspection PyProtectedMember,PyUnresolvedReferences
-        super()._sync_authentik_groups(oauth_user, validation, provider_id)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        if super()._sync_authentik_groups(oauth_user, validation, provider_id):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            return True
+        return oauth_user["partner_id"] != previous_contact
 
     def _link_client(self, user: models.BaseModel, validation: dict[str, Any]) -> None:
         if self.env["launchplane.product"].sudo().search_count([("client_id", "=", user["partner_id"].id)], limit=1):
