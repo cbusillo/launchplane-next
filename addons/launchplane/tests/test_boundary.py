@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 from odoo import api, models
 from odoo.exceptions import AccessError
-from odoo.orm.models import get_public_method
+from odoo.orm.models import get_public_method  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
