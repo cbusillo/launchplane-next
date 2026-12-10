@@ -71,7 +71,7 @@ class Users(models.Model):
             if not issuer or url != f"{issuer}jwks/":
                 raise AccessDenied()
         # noinspection PyProtectedMember,PyUnresolvedReferences
-        return super()._authentik_published_keys(url)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        return cast(object, super()._authentik_published_keys(url))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
     def _create_user_from_template(self, values: dict[str, Any]) -> models.BaseModel:
         # noinspection PyUnresolvedReferences
@@ -148,7 +148,8 @@ class Users(models.Model):
             raise AccessDenied()
         return contact
 
-    def _sync_authentik_groups(self, oauth_user: models.BaseModel, validation: dict[str, Any], provider_id: int) -> None:
+    def _sync_authentik_groups(self, oauth_user: models.BaseModel, validation: dict[str, Any], provider_id: int) -> bool:
+        previous_contact = oauth_user["partner_id"]
         if self._is_client_signup(provider_id, validation):
             new_role = self.env.ref("launchplane.group_client") not in oauth_user["all_group_ids"]
             fallback = oauth_user.sudo()["launchplane_fallback_partner_id"]
@@ -157,7 +158,8 @@ class Users(models.Model):
             if fallback and (fallback == oauth_user["partner_id"] or remove_unused_contact(fallback, oauth_user.ids[0])):
                 oauth_user.sudo().write({"launchplane_fallback_partner_id": False})
         # noinspection PyProtectedMember,PyUnresolvedReferences
-        super()._sync_authentik_groups(oauth_user, validation, provider_id)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        groups_changed = cast(bool, super()._sync_authentik_groups(oauth_user, validation, provider_id))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        return groups_changed or oauth_user["partner_id"] != previous_contact
 
     def _link_client(self, user: models.BaseModel, validation: dict[str, Any]) -> None:
         if self.env["launchplane.product"].sudo().search_count([("client_id", "=", user["partner_id"].id)], limit=1):
