@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 from odoo import api, fields, models
 from odoo.exceptions import AccessError
 
-from launchplane.record import RELEASE_HELD, Refused
+from launchplane.record import RELEASE_HELD, Refused, Stands
 
 from .people import has_group
 from .requests import MoveRequest, records
@@ -31,6 +31,7 @@ class ReleaseReview(models.Model):
     invited_at = fields.Datetime(required=True)
     decision = fields.Selection([("accept", "Accepted"), ("reject", "Rejected")])  # pyright: ignore[reportArgumentType]
     reason = fields.Text()
+    temporary_hotfix = fields.Boolean(readonly=True, copy=False)
     release_now = fields.Boolean(readonly=True, copy=False)
     decided_by_id = fields.Many2one("res.users", ondelete="restrict")
     decided_at = fields.Datetime()
@@ -59,9 +60,19 @@ class ReleaseReview(models.Model):
             )
         )
 
+    def _awaits_hotfix_review(self) -> bool:
+        return bool(
+            self.temporary_hotfix and not self.decision and self._request().stands in (Stands.WAITING, Stands.WORKING, Stands.DONE)
+        )
+
     def _refusal(self, *, accepting: bool) -> str | None:
         if not self._is_current():
             return "A newer invitation replaced this release review."
+        if self.temporary_hotfix:
+            row = self._request()
+            if row.stands != "done" or row.release_verdict != "committed":
+                return "The temporary hotfix must finish before the Client can review it."
+            return None
         if not accepting and records(self.env, MoveRequest).search_count(
             [
                 ("product_id", "=", self["product_id"].id),
@@ -90,7 +101,7 @@ class ReleaseReview(models.Model):
     def _release_at(self, now: datetime) -> datetime:
         client = self["client_id"].sudo()
         calendar = client["launchplane_release_calendar_id"]
-        if self.release_now or not calendar:
+        if self.temporary_hotfix or self.release_now or not calendar:
             return now
         local = now.astimezone(ZoneInfo(client["tz"] or "UTC"))
         horizon = local + timedelta(days=15)

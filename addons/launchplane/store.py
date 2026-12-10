@@ -145,7 +145,7 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = records(env, ReleaseReview).search([("product_id", "=", product.id)], limit=1)
-    if review and not review.decision:
+    if review and not review.decision and (not review.temporary_hotfix or review._awaits_hotfix_review()):  # pyright: ignore[reportPrivateUsage]
         from .release_reviews import review_wait
 
         if waiting := review_wait(review, env, include_lane_work=False):
@@ -455,7 +455,7 @@ class RequestStore:
         review: ReleaseReview = row["release_review_id"]
         if (
             not review
-            or review.decision != "accept"
+            or (not review.temporary_hotfix and review.decision != "accept")
             or review["product_id"] != row["product_id"]
             or not row["accepted_backup_id"]
             or row["accepted_backup_id"]["product_id"] != row["product_id"]
@@ -463,9 +463,11 @@ class RequestStore:
             or row.build != row.accepted_build
             or review.invited_at != row.invited_at
             or (not row.release_retry and review["backup_id"] != row["accepted_backup_id"])
-            or not review["decided_by_id"]
-            or not review.decided_at
-            or review["decided_by_id"] != row["asked_by_id"]
+            or (
+                not row["asked_by_id"] or review["asked_by_id"] != row["asked_by_id"]
+                if review.temporary_hotfix
+                else not review.decided_at or review["decided_by_id"] != row["asked_by_id"]
+            )
         ):
             raise Refused("The production request does not match its Client decision.")
         return review
@@ -490,7 +492,8 @@ class RequestStore:
             cls.checked_data(target)
         accepted = cls.review_binding(target)
         if (
-            target["product_id"] != original["product_id"]
+            accepted.decision != "accept"
+            or target["product_id"] != original["product_id"]
             or target.build != previous.build
             or review["client_id"] != accepted["client_id"]
         ):
@@ -560,7 +563,7 @@ class RequestStore:
             str(original.build if original else review.baseline),
             bool(row.release_retry or original),
             review.ids[0],
-            str(original.generation) if original else None,
+            str((original or review["baseline_id"]).generation) if original or review.temporary_hotfix else None,
         )
 
     @staticmethod
@@ -590,10 +593,24 @@ class RequestStore:
             if release is None:
                 yield "Production needs a recorded Client decision."
                 return
-            if row["rollback_of_id"] and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
-                yield "The rollback needs a recorded start from the Director."
-                return
             review = records(env, ReleaseReview).browse(release.review_id)
+            original = row["rollback_of_id"]
+            if original:
+                hotfix = original["release_review_id"]
+                rejected = (
+                    hotfix.temporary_hotfix
+                    and hotfix.decision == "reject"
+                    and hotfix["decided_by_id"] == row["asked_by_id"]
+                    and hotfix["client_id"] == product["client_id"]
+                )
+                if not rejected and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
+                    yield "The rollback needs a recorded start from the Director or the Client's hotfix rejection."
+                    return
+            elif review.temporary_hotfix and (
+                review.decision == "reject" or not is_director(env(user=row["asked_by_id"].ids[0], su=False))
+            ):
+                yield "The temporary hotfix needs a recorded start from the Director."
+                return
             if row.stands == Stands.REPLACED:
                 yield "A newer accepted release replaced this request."
             else:
@@ -1316,11 +1333,11 @@ class RequestStore:
     def end(
         self, attempt: int, stands: Stands, answer: dict[str, Any] | None, error: str | None, *, decided: Verdict | None = None
     ) -> bool:
-        from .release_reviews import plan_opening, save_opening
+        from .release_reviews import plan_opening, save_opening, tell_hotfix_client
 
         build = (answer or {}).get("build")
         opening = plan_opening(self, attempt, build) if stands == Stands.DONE and isinstance(build, str) else None
-        with self.open_attempt(attempt, release_lock=opening is not None) as row:
+        with self.open_attempt(attempt, release_lock=opening is not None or decided == Verdict.COMMITTED) as row:
             request: MoveRequest = row["request_id"]
             if (
                 Work(request.work).switches_route
@@ -1357,6 +1374,8 @@ class RequestStore:
                             {"stands": Stands.REPLACED.value, "replaced_by_id": request.id, "ended_at": now}
                         )
                 save_opening(request, opening, self)
+            if stands == Stands.DONE and decided == Verdict.COMMITTED:
+                tell_hotfix_client(request)
             if stands == Stands.FAILED and decided == Verdict.NONE and answer:
                 self.retry_interrupted_release(request, answer)
             return True

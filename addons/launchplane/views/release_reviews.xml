@@ -22,11 +22,12 @@
                 <p t-if="not reviews and not error">No releases awaiting review.</p>
                 <section t-foreach="reviews" t-as="row" class="border rounded p-3 mb-3">
                     <h2 class="h4"><span t-field="row.product_id.display_name"/> · Release <t t-out="row.id"/></h2>
-                    <p t-if="row.asked_by_id">Requested by <span t-field="row.asked_by_id.name"/></p>
+                    <p t-if="row.temporary_hotfix">Temporary hotfix started by <span t-field="row.asked_by_id.name"/>.</p>
+                    <p t-elif="row.asked_by_id">Requested by <span t-field="row.asked_by_id.name"/></p>
                     <p t-if="row.relayed_by_id">Opened by <span t-field="row.relayed_by_id.name"/></p>
                     <p>Opened at <time t-field="row.create_date"/></p>
                     <p t-if="row.source_link"><a t-att-href="row.source_link">Original request</a></p>
-                    <h3 class="h6">What changed</h3>
+                    <h3 class="h6" t-out="'Why the hotfix shipped' if row.temporary_hotfix else 'What changed'"/>
                     <div class="text-break mb-3" t-field="row.changes"/>
                     <p class="text-break">Reviewed build · <code t-out="row.build"/><br/>
                         Source · <t t-out="row.source or row.build.partition('@')[0]"/></p>
@@ -40,13 +41,15 @@
                     <t t-else="">
                         <p t-if="refusals.get(row.id)" t-out="refusals[row.id]"/>
                         <p t-if="refusals.get(row.id) and actors.get(row.id)">Next: <t t-out="actors[row.id]"/></p>
-                        <p t-if="not refusals.get(row.id)">Accept schedules this exact build for production. <t t-out="release_schedules[row.id]"/></p>
+                        <p t-if="row.temporary_hotfix">This exact build shipped as a temporary hotfix. Accept to keep it. Reject to return to the earlier accepted build on current data.</p>
+                        <p t-elif="not refusals.get(row.id)">Accept schedules this exact build for production. <t t-out="release_schedules[row.id]"/></p>
                         <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                             <button class="btn btn-primary" name="decision" value="accept"
-                                    t-att-disabled="bool(refusals.get(row.id))">Accept for after hours</button>
+                                    t-att-disabled="bool(refusals.get(row.id))"
+                                    t-out="'Accept hotfix' if row.temporary_hotfix else 'Accept for after hours'"/>
                         </form>
-                        <details t-if="not refusals.get(row.id)" class="mt-2"><summary>Release now</summary>
+                        <details t-if="not row.temporary_hotfix and not refusals.get(row.id)" class="mt-2"><summary>Release now</summary>
                             <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                                 <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                 <label t-attf-for="release-now-#{row.id}">Why release now?</label>

@@ -416,7 +416,11 @@ class BedLanes(Lanes):
             if refusal:
                 raise Stopped(refusal)
         check_host_backup()
-        proof = self.require_tested_release(accepted.invitation, retry_generation=generation if accepted.retry else None)
+        proof = self.require_tested_release(
+            accepted.invitation,
+            retry_generation=generation if accepted.retry else None,
+            serving=serving,
+        )
         if not proof.snapshot.is_from_production(serving):
             raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
         now = datetime.now(UTC)
@@ -428,8 +432,16 @@ class BedLanes(Lanes):
             raise RefreshWaiting(f"After hours release waits until {opening.strftime('%Y-%m-%d %H:%M UTC')}.", "Release window")
         return proof
 
-    def require_tested_release(self, proof: InvitationBackup, *, retry_generation: str | None = None) -> InvitationBackup:
+    def require_tested_release(
+        self,
+        proof: InvitationBackup,
+        *,
+        retry_generation: str | None = None,
+        serving: RunningInstance | None = None,
+    ) -> InvitationBackup:
         try:
+            if retry_generation and serving is not None and not proof.snapshot.is_from_production(serving):
+                raise RefreshWaiting("Refresh testing to the earlier build on current production data.", "Testing operator")
             self.require_invitation_backup(proof)
             return proof
         except RefreshWaiting as waiting:
@@ -439,7 +451,7 @@ class BedLanes(Lanes):
                 testing = self.testing_for_invitation(proof.product, proof.build)
             except Stopped:
                 raise waiting from None
-        tested, _ = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC))
+        tested, _ = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC), production=serving)
         if tested is None:
             raise RefreshWaiting("The refreshed testing copy needs a verified backup.", "Testing operator")
         proof = replace(tested, invited_at=proof.invited_at)

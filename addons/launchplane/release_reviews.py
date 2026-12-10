@@ -132,12 +132,26 @@ def current_production(env: api.Environment, reading: ReleaseReading) -> Running
         return lanes.production_for_testing(reading.proof.product)
 
 
+def require_hotfix_baseline(store: RequestStore, product: Product, baseline: MoveRequest) -> None:
+    checked = store.review_binding(baseline["rollback_to_id"] or baseline)
+    store.checked_data(baseline)
+    if checked.decision != "accept" or checked["client_id"] != product["client_id"]:
+        raise Refused("The hotfix needs the current Client's last accepted release for recovery.")
+
+
+def require_finished_hotfix(pending: ReleaseReview) -> None:
+    if pending._awaits_hotfix_review():  # pyright: ignore[reportPrivateUsage]
+        raise ReviewNotReady("The temporary hotfix is awaiting its Client review.", str(pending["client_id"].name))
+
+
 def publish_review(
     env: api.Environment,
     product: Product,
     reading: ReleaseReading,
     changes: str,
     intent: MoveRequest | None = None,
+    *,
+    hotfix_actor: int | None = None,
 ) -> ReleaseReview:
     proof = reading.proof
     if product["director_standing"] or not product["client_id"] or assignments(env, product) != reading.hosts:
@@ -165,6 +179,9 @@ def publish_review(
     reviews = records(env, ReleaseReview)
     domain = fields.Domain("product_id", "=", product.id)
     pending = reviews.search(domain, limit=1)
+    require_finished_hotfix(pending)
+    if hotfix_actor is not None:
+        require_hotfix_baseline(reading.store, product, baseline)
     if intent is not None:
         decided = reviews.search(
             [
@@ -179,6 +196,8 @@ def publish_review(
             return decided
     if (
         pending
+        and hotfix_actor is None
+        and not pending.temporary_hotfix
         and not pending.decision
         and pending.build == proof.build
         and pending.baseline == reading.baseline
@@ -194,7 +213,8 @@ def publish_review(
         {
             "product_id": product.id,
             "client_id": product["client_id"].id,
-            "asked_by_id": asker.id,
+            "asked_by_id": hotfix_actor or asker.id,
+            "temporary_hotfix": hotfix_actor is not None,
             "relayed_by_id": earlier_opener,
             "source_link": source_link,
             "testing_id": testing.id,
@@ -336,9 +356,10 @@ def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
             "message_type": "comment",
             "subtype_id": review.env.ref("mail.mt_comment").id,
             "partner_ids": [fields.Command.link(partner.ids[0])],
-            "body": Markup('<p>%s · Release %s is ready for <a href="/release-reviews">review</a>.</p>')
+            "body": Markup('<p>%s · %s <a href="/release-reviews">Review release %s</a>.</p>')
             % (
                 review["product_id"].display_name,
+                "The Director's temporary hotfix has shipped." if review.temporary_hotfix else "A release is ready for review.",
                 review.id,
             ),
         }
@@ -349,6 +370,17 @@ def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
         return None
     intent._notify_thread_by_inbox(message, [{"id": partner.id, "uid": recipient.id, "notif": "inbox"}])  # pyright: ignore[reportPrivateUsage,reportUnknownMemberType,reportAttributeAccessIssue]
     return message.ids[0]
+
+
+def tell_hotfix_client(row: MoveRequest) -> None:
+    review: ReleaseReview = row["release_review_id"]
+    if (
+        review.temporary_hotfix
+        and not review["notice_id"]
+        and review["client_id"] == row["product_id"]["client_id"]
+        and (notice := notify_client(review, row))
+    ):
+        review["notice_id"] = notice
 
 
 def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -> dict[str, JsonValue]:
@@ -431,8 +463,15 @@ def visible_request(row: MoveRequest, env: api.Environment) -> MoveRequest:
     return visible if not visible or visible.has_access("read") else visible.browse()
 
 
+def decision_request(review: ReleaseReview) -> MoveRequest:
+    row = review._request()  # pyright: ignore[reportPrivateUsage]
+    if review.temporary_hotfix and review.decision == "reject":
+        return row.search([("rollback_of_id", "=", row.id)], order="id desc", limit=1)
+    return row
+
+
 def reply_for(review: ReleaseReview, *, admitted: bool = False) -> Reply:
-    row = visible_request(review._request(), review.env(su=False))  # pyright: ignore[reportPrivateUsage]
+    row = visible_request(decision_request(review), review.env(su=False))
     decided = review["decided_at"]
     number = row.ids[0] if row else None
     return Reply(
@@ -464,6 +503,12 @@ def decide(env: api.Environment, number: int, decision: str, reason: str, *, rel
     actor = env.uid
     if existing_decision(review, actor, decision, reason, release_now=release_now):
         return reply_for(review)
+    if review.temporary_hotfix:
+        from .hotfix import decide_hotfix
+
+        if release_now:
+            raise Refused("This temporary hotfix has already shipped. Choose Accept or Reject.")
+        return decide_hotfix(env, review, decision, reason)
     accepting = decision == "accept"
     if refusal := review._refusal(accepting=accepting):  # pyright: ignore[reportPrivateUsage]
         raise Refused(refusal)
@@ -571,6 +616,8 @@ def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_wor
         return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
+    if review.temporary_hotfix:
+        return None
     if include_lane_work and (blocker := release_blocker(release_work(review), str(review.build))):
         wait = lane_work_wait(blocker, env)
         return {"error": str(wait), "next_actor": wait.actor}
@@ -693,6 +740,8 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
             )
         if wait := review_wait(review, env):
             return Reply(status=409, body=wait)
+        if review.temporary_hotfix:
+            return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
         reading = observe(review.env, review["product_id"], str(review.build))
         if from_request and review.decision:
             return Reply(status=200, body=decision_state(review, env))
@@ -766,12 +815,17 @@ def release_schedule(review: ReleaseReview) -> str:
 def render_review(*, number: int | None = None, error: str = "", status: int = 200) -> http.Response:
     browser_session()
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
-    shown = [row for row in reviews if (number is not None and row.decision) or row._is_current()]  # pyright: ignore[reportPrivateUsage]
+    shown = [
+        row
+        for row in reviews
+        if ((number is not None and row.decision) or row._is_current())  # pyright: ignore[reportPrivateUsage]
+        and (not row.temporary_hotfix or row._request().release_verdict == "committed")  # pyright: ignore[reportPrivateUsage]
+    ]
     readiness = {row.id: shown_status(row) for row in shown if not row.decision}
     refusals = {number: status.get("error") for number, status in readiness.items()}
     actors = {number: status.get("next_actor") for number, status in readiness.items()}
     reject_refusals = {row.id: row._refusal(accepting=False) for row in shown if not row.decision}  # pyright: ignore[reportPrivateUsage]
-    requests = {row.id: row._request().id for row in shown if row.decision}  # pyright: ignore[reportPrivateUsage]
+    requests = {row.id: decision_request(row).id for row in shown if row.decision}
     context = {
         "reviews": shown,
         "error": error,

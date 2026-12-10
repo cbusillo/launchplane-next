@@ -156,6 +156,8 @@ The invitation gate reads the source of the checked testing data serving the req
 
 If the release backup becomes unreadable before the merge, Launchplane reopens the original and records the wait. The request can continue after it verifies its PBS backup. A newer accepted review for another build can replace the waiting request once the original is serving.
 
+To ship a temporary hotfix, the signed-in Director posts the exact tested image as `build` and the outage reason as `reason` to `/lanes/<product>/production/hotfix`, with a CSRF token and an `Idempotency-Key` header. The hotfix skips the Client calendar and uses the same testing proof, release hold, backup, and production checks. It needs an earlier Client-accepted build to return to. After the hotfix ships, Launchplane sends the Client an Odoo inbox notice and shows the Director's reason on the review. Accept keeps the hotfix. Reject records the Client's reason and queues the same gated rollback described below. It waits for testing to check the earlier build on a fresh copy of current production.
+
 A standalone rollback starts with a new request from the signed-in Director. Launchplane records who started it, and the release worker checks that record before moving production. The earlier Client acceptance identifies the eligible build. To start, post the production request number as `number` with a CSRF token and an `Idempotency-Key` header to `/lanes/<product>/production/rollback`. Testing must already serve the earlier build on a fresh, checked PBS restore of current production. The worker checks a new PBS backup and LXC snapshot, then tries the earlier build on an overlay of today's production data. A successful check keeps today's data and switches to that build. If the earlier build fails on today's data, the worker stops and names the Director as the next actor. A successful rollback supersedes the undone acceptance. Returning to that build takes a new Client decision. Repeating a completed rollback confirms what serves through the host and public check. The Director can cancel through a signed-in, CSRF-protected POST to `/requests/<number>/rollback/cancel`.
 
 If the public check fails after switching, production goes into maintenance. Launchplane reopens the original only when it can still verify the candidate database's write position from the switch. Otherwise the candidate's data stays available for recovery and the request names the control administrator as next actor.
@@ -198,7 +200,7 @@ The tool returns the turn number. For an agent proposal, the Director chooses **
 
 ### Known limits
 
-Transcript capture checks both the exact reply and the message it answered for likely secrets before saving. If capture refuses, record the decision again from a conversation that leaves out the credential.
+Transcript capture uses Gitleaks to check both the exact reply and the message it answered for likely secrets before saving. If capture refuses, record the decision again from a conversation that leaves out the credential.
 
 ## Words
 

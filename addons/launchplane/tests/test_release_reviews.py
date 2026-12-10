@@ -29,7 +29,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 
-from .. import moves, release_reviews, requests, rollback
+from .. import hotfix, moves, release_reviews, requests, rollback
 from ..backups import AcceptedRelease, InvitationBackup, receipt
 from ..boundary import process_secrets
 from ..controllers import current
@@ -187,6 +187,13 @@ class TestReleaseReviews(HttpCase):
         self.assertTrue(review.release_now)
         self.assertEqual(review["decided_by_id"], self.client)
         self.assertEqual(review.reason, "The store is closed early today.")
+        calendar = self.env["resource.calendar"].create(
+            {"name": "Open Monday", "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})]}
+        )
+        self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
+        during = datetime(2026, 12, 7, 12, tzinfo=UTC)
+        row = review._request()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(self.store.release_window(str(row.generation), during), during)
 
     def _finish_testing(self, row: MoveRequest, reading: ReleaseReading | Exception, *, done: bool = True) -> None:
         taken = self.store.take_up(row.ids[0])
@@ -1314,6 +1321,115 @@ class TestReleaseReviews(HttpCase):
 
     def _rollback_args(self, original: MoveRequest) -> dict[str, JsonValue]:
         return {"product": str(self.product.name), "number": original.ids[0], "key": "undo-B"}
+
+    def test_director_hotfix_bypasses_hours_and_waits_to_ask_the_client_until_it_ships(self) -> None:
+        first = records(self.env, ReleaseReview).browse(self.number)
+        target = self._checked_release(first, self.proof, "production")
+        source = self.production_source.model_copy(update={"build": BUILD, "generation": target.generation})
+        proof = self._rollback_proof(source, BASELINE, "hotfix")
+        testing = self._testing_request(BASELINE, requested=False)
+        testing.stands = Stands.DONE
+        reading = replace(
+            self.reading, proof=proof, testing=str(testing.generation), baseline=BUILD, original=str(target.generation)
+        )
+        director = self._director()
+        actor = self.env(user=director.ids[0], su=False)
+        values: dict[str, JsonValue] = {
+            "product": str(self.product.name),
+            "build": BASELINE,
+            "reason": "The checkout page is down.",
+            "key": "ship-temporary",
+        }
+        with (
+            patch.object(hotfix, "observe", return_value=reading),
+            patch.object(release_reviews, "current_production", return_value=source),
+            patch.object(release_reviews, "notify_client", wraps=release_reviews.notify_client) as notice,
+        ):
+            self.assertEqual(hotfix.hotfix_from_session(self.env(user=self.client.ids[0], su=False), values).status, 403)
+            self.product.write({"releases_held": True})
+            self.assertEqual(hotfix.hotfix_from_session(actor, values).status, 409)
+            self.product.write({"releases_held": False})
+            opened = hotfix.hotfix_from_session(actor, values)
+            self.assertEqual(opened.status, 202, opened.body)
+            if not isinstance(opened.body, dict):
+                raise AssertionError("No hotfix receipt.")
+            number = cast(int, opened.body["request"])
+            review_number = cast(int, opened.body["review"])
+            row = records(self.env, MoveRequest).browse(number)
+            review = records(self.env, ReleaseReview).browse(review_number)
+            self.assertEqual((review["asked_by_id"], review.changes), (director, values["reason"]))
+            self.assertFalse(review.decision)
+            self.assertEqual(hotfix.hotfix_from_session(actor, values).body, opened.body)
+            self.assertEqual(hotfix.hotfix_from_session(actor, values | {"reason": "Different reason"}).status, 409)
+            with self.store.release_permission(str(row.generation)) as refusal:
+                self.assertIsNone(refusal)
+            self.assertIsNotNone(self.store.accepted_release(str(row.generation)))
+            calendar = self.env["resource.calendar"].create(
+                {
+                    "name": "Fixture business hours",
+                    "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
+                }
+            )
+            self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
+            during = datetime(2026, 12, 7, 12, tzinfo=UTC)
+            self.assertFalse(self.store.wait_for_release_hours(row, during.replace(tzinfo=None)))
+            notice.assert_not_called()
+            self._sign_in(self.client)
+            with patch.object(release_reviews, "call_operation", side_effect=self._socket):
+                self.assertEqual(self._post("accept", number=review_number).status_code, 409)
+                taken = self.store.take_up(number)
+                if taken is None:
+                    raise AssertionError("The worker did not take the hotfix.")
+                self.store.end(
+                    taken.attempt,
+                    Stands.DONE,
+                    {"outcome": Outcome.SWITCHED, "build": BASELINE, "data_set": "hotfix-data"},
+                    None,
+                    decided=Verdict.COMMITTED,
+                )
+                notice.assert_called_once()
+                active = source.model_copy(update={"build": BASELINE, "generation": row.generation, "data_set": "hotfix-data"})
+                with patch.object(rollback, "read_production", return_value=(active, True)):
+                    self.assertEqual(self._post("accept", number=review_number).status_code, 200)
+            self.assertEqual(review["decided_by_id"], self.client)
+            self.assertEqual(row.search_count([("release_review_id", "=", review_number)]), 1)
+
+    def test_client_rejecting_a_hotfix_queues_the_earlier_accepted_build_without_another_director_decision(self) -> None:
+        fixture = self._rollback_fixture()
+        director = self._director()
+        original = fixture.original
+        review: ReleaseReview = original["release_review_id"]
+        review.write(
+            {
+                "decision": False,
+                "decided_by_id": False,
+                "decided_at": False,
+                "temporary_hotfix": True,
+                "changes": "Checkout is down",
+                "asked_by_id": director.id,
+            }
+        )
+        original.write({"asked_by_id": director.id})
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", side_effect=self._socket),
+            patch.object(rollback, "read_production", return_value=(fixture.active, True)),
+            patch.object(rollback, "observe") as observe,
+        ):
+            rejected = self._post("reject", number=review.ids[0], reason="Orders still fail.")
+            self.assertEqual(rejected.status_code, 202, rejected.text)
+            self.assertEqual(
+                (review.decision, review.reason, review["decided_by_id"]), ("reject", "Orders still fail.", self.client)
+            )
+            observe.assert_not_called()
+        row = records(self.env, MoveRequest).browse(rejected.json()["request"])
+        self.assertEqual((row.build, row["rollback_to_id"], row["rollback_of_id"]), (fixture.target.build, fixture.target, original))
+        with self.store.release_permission(str(row.generation)) as refusal:
+            self.assertIsNone(refusal)
+        with self.store.release_permission(str(original.generation)) as refusal:
+            self.assertIsNotNone(refusal)
+        now = datetime.now(UTC)
+        self.assertEqual(self.store.release_window(str(row.generation), now), now)
 
     def test_rollback_binds_the_historical_acceptance_to_fresh_testing_and_supersedes_only_on_success(self) -> None:
         fixture = self._rollback_fixture()
