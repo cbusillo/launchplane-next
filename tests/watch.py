@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import requests
 
+from launchplane.proxy import PRODUCT_HTTPS_PORT
+
 PEOPLE_TESTS = [
     "tests/test_odoo_running.py",
     "tests/test_bed_requests.py::test_database_outage_refuses_a_move_and_preserves_the_serving_build",
@@ -74,7 +76,7 @@ def bearer(control: list[str], directory: str, container: str) -> Generator[str]
 
 
 @contextmanager
-def forward(helper: str, address: str, port: int) -> Generator[str]:
+def forward(helper: str, address: str, port: int, *, scheme: str = "http") -> Generator[str]:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         local_port = listener.getsockname()[1]
@@ -92,7 +94,7 @@ def forward(helper: str, address: str, port: int) -> Generator[str]:
                     if time.monotonic() > deadline:
                         raise
                     time.sleep(0.1)
-            yield f"http://127.0.0.1:{local_port}"
+            yield f"{scheme}://127.0.0.1:{local_port}"
         finally:
             process.terminate()
 
@@ -135,7 +137,7 @@ def watch() -> int:
                 LAUNCHPLANE_CONTROL_SHELL=control[0],
                 LAUNCHPLANE_SCRATCH_SHELL=scratch,
                 LAUNCHPLANE_SCRATCH_ADDRESS=urlsplit(scratch_uri).hostname or "",
-                LAUNCHPLANE_VISITOR_URL=stack.enter_context(forward(scratch, "127.0.0.1", 80)),
+                LAUNCHPLANE_VISITOR_URL=stack.enter_context(forward(scratch, "127.0.0.1", PRODUCT_HTTPS_PORT, scheme="https")),
                 LAUNCHPLANE_ODOO_DEPLOY=directory,
                 LAUNCHPLANE_PEOPLE_PROOF="1",
                 LAUNCHPLANE_TEST_WEBSITE="people-watch-site",

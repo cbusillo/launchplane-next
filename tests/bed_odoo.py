@@ -19,6 +19,7 @@ from launchplane.data_set import client_environment
 from launchplane.odoo import FILES_PATH, SERVER, USER
 from launchplane.product import Product
 from tests.bed import (
+    bed_tls,
     describe_bed_product,
     odoo_directory,
     odoo_exec,
@@ -27,7 +28,7 @@ from tests.bed import (
     read_product_running,
     read_running,
     retire,
-    visitor_address,
+    visitor_url,
 )
 from tests.odoo_product import ATTACHMENT, ATTACHMENT_BYTES, MODULES, TK, TK_UPDATING
 from tests.recorded_git_host import ANSWERS, LATER_RUN, PORT, RUN, build_of
@@ -178,15 +179,16 @@ def seed(product: str, lane: str, modules: list[str] = MODULES, *, attachment: b
 class SignedIn:
     def __init__(self, product: str, lane: str) -> None:
         self.web_address = f"{lane}.{product}.test"
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(), urllib.request.HTTPSHandler(context=bed_tls())
+        )
         self.ask("/web/session/authenticate", db="app", login=ADMIN_LOGIN, password=ADMIN_PASSWORD)
 
     # noinspection HttpUrlsUsage
     def ask(self, path: str, **given: object) -> Any:  # noqa: ANN401 whatever Odoo answers
         body = json.dumps({"jsonrpc": "2.0", "params": given}).encode()
         headers = {"Host": self.web_address, "Content-Type": "application/json"}
-        host, port = visitor_address()
-        request = urllib.request.Request(f"http://{host}:{port}{path}", body, headers)
+        request = urllib.request.Request(visitor_url(path), body, headers)  # noqa: S310 visitor_origin only allows HTTP and HTTPS
         with self.opener.open(request, timeout=60) as response:
             answer = json.loads(response.read())
         if "error" in answer:

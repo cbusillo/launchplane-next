@@ -35,7 +35,7 @@ Data set networks and volumes carry the product, lane and data set labels too.
 | --- | --- |
 | `instances` | `product`, `lane`, `build`, `container`, `state`, `networks`, `mounts`, `data_set`, `generation`, `other_image`, `is_update`, `receives_visitors_for`. An instance is its web part, or with `is_update` the build run once to update a copy, which is no web part: it is on its data set's network alone and never receives visitors. `other_image` is `null` unless [it runs another image than its build's digest](odoo.md#a-build-is-a-publishing-run). A missing lane or build label is `null`. |
 | `background_services` | `product`, `lane`, `build`, `container`, `state`, `networks`, `mounts`, `data_set`, `instance`, and `running_for_seconds` by Docker's clock, `null` unless it is running and not restarting or paused. |
-| `data_sets` | `product`, `lane`, `data_set`, `networks` (each `name` and `is_quiet`), `volumes` (names, of the database), `files` (names, of [the files volume](odoo.md#the-data-set)) and `databases` (each `container`, `state`, `networks`, `mounts`, `accepts_connections`, `exit_code`, `image`, `unheld_logins`). An empty list is a missing part and two are two. For [a copy](copying.md#a-copy-on-the-host) also `copy_of`, `generation` and `copies`. |
+| `data_sets` | `product`, `lane`, `data_set`, `networks` (each `name` and `is_quiet`), `volumes` (names, of the database), `files` (names, of [the files volume](odoo.md#the-data-set)) and `databases` (each `container`, `state`, `networks`, `mounts`, `accepts_connections`, `exit_code`, `image`, `unheld_logins`). An empty list is a missing part and two are two. For [a copy](copying.md#standalone-copies) also `copy_of`, `generation` and `copies`. |
 | `networks` | every network on the host, with `name` and `is_quiet`. |
 | `web_addresses` | `web_address`, `product`, `lane`, `sends_to_container`, `answers`, `shows_back_soon_page`, `error`, `says` and `standing`. |
 | `lanes` | the judgement on each lane: see [the judgement on a lane](data-sets.md#the-judgement-on-a-lane). |
@@ -116,6 +116,8 @@ HAProxy reloads gracefully during routine renewal, and Docker keeps running. Fre
 ## Choosing the test bed
 
 Use the shell helpers, URLs and credentials supplied by the person who assigned the throwaway bed. Use the same control and scratch pair throughout the watch.
+
+Product lanes on scratch answer on HTTPS port 443. A direct request to the bed keeps the lane hostname in `Host` and accepts the bed proxy's locally presented certificate. The control site keeps its separate listener.
 
 Run `./scripts/deploy-control` from the checkout to deploy its tracked source to that control. The command prints the serving container names. The standard port is 8701. The control hostnames are `launchplane.shiny` for bed 1, `launchplane-2.shiny` for bed 2, `lp-tb300.shiny` for bed 300 and `lp-tb302.shiny` for bed 302. If the port is bound to loopback, use the Odoo watch or forward it through the assigned helper. For example, run `lp-control-2 -N -L 127.0.0.1:18701:127.0.0.1:8701` in a separate shell and give the tests `http://127.0.0.1:18701`.
 

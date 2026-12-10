@@ -207,7 +207,10 @@ touch .env
 set_default() {
     if ! grep -q "^$1=" .env; then printf '\n%s=%s\n' "$1" "$2" >> .env; fi
 }
-set_default LAUNCHPLANE_PUBLIC_ORIGIN "http://$scratch"
+if grep -Fxq "LAUNCHPLANE_PUBLIC_ORIGIN=http://$scratch" .env; then
+    sed -i '/^LAUNCHPLANE_PUBLIC_ORIGIN=/d' .env
+fi
+set_default LAUNCHPLANE_PUBLIC_ORIGIN "https://$scratch"
 set_default ODOO_LISTEN_ADDRESS 0.0.0.0
 set_default LAUNCHPLANE_ODOO_IMAGE "$candidate"
 if ! grep -Fxq "LAUNCHPLANE_STORAGE_DATASET=$storage" .env; then

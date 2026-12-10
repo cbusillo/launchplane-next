@@ -27,6 +27,7 @@ from tests.bed import (
     odoo_shell,
     on_control,
     on_scratch,
+    read_page,
     request_ended,
     request_loop,
     stopped_executor,
@@ -50,11 +51,10 @@ def peer(cmd: str, *, given: str | None = None) -> str:
 
 
 def visitor(ip: str, lane: str, product: str) -> str:
-    # noinspection HttpUrlsUsage
-    response = requests.get(f"http://{ip}/", headers={"Host": f"{lane}.{product}.test"}, timeout=2)
-    if response.status_code != 200:
-        raise UnexpectedAnswer(f"{product} answered HTTP {response.status_code}.")
-    return response.text
+    status, body = read_page(f"{lane}.{product}.test", origin=f"https://{ip}", timeout=2)
+    if status != 200:
+        raise UnexpectedAnswer(f"{product} answered HTTP {status}.")
+    return body.decode()
 
 
 def visitor_state(products: list[str]) -> str:

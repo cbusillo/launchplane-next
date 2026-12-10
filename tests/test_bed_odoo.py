@@ -1,22 +1,25 @@
 import base64
 import hashlib
+import http.client
 import os
 import shlex
+import socket
 import subprocess
 import uuid
 from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlunsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
-import requests
+from lxml import html
 
 from launchplane.data_set import SET_UP_COMPLETE, SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.host_images import PULL_SECONDS
 from launchplane.odoo import FILES_PATH, SERVER, UPDATE_DEADLINE_SECONDS, USER
 from launchplane.product import Product
+from launchplane.proxy import INSTANCE_HEADER, PROXY_NAME, RETRY_AFTER_SECONDS
 from tests import bed
 from tests.bed import (
     ask,
@@ -37,8 +40,9 @@ from tests.bed_odoo import (
     serve_recorded_git_host,
     stop_recorded_git_host,
 )
-from tests.odoo_product import ATTACHMENT_SHA256, first_start_product
+from tests.odoo_product import ATTACHMENT_SHA256, MODULES, first_start_product
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
+from tests.watch import forward
 from tests.website_builds import WEBSITE_A, WEBSITE_PAGE
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
@@ -68,7 +72,7 @@ def clear_the_lane() -> None:
 
 
 def site_answer() -> str:
-    return on_scratch(f"curl --silent --show-error --max-time 20 --header 'Host: {WEB_ADDRESS}' http://127.0.0.1/")
+    return on_scratch(f"curl --insecure --silent --show-error --max-time 20 --header 'Host: {WEB_ADDRESS}' https://127.0.0.1/")
 
 
 def in_the_lanes_database(statement: str) -> str:
@@ -294,19 +298,20 @@ def visit_attachment(product: str, container: str, build: str, attachment: str) 
     lookup = f"""attachment = env["ir.attachment"].search([("name", "=", {attachment!r})])
 print(attachment.id, attachment._get_raw_access_token())
 """
-    # Only the visitor gets the file authorization, over stdin and then in the HTTP form body on loopback.
+    # Only the visitor gets the file authorization, over stdin and then in the HTTPS form body on loopback.
     visit = f"""import base64, sys
 import requests
 from lxml import html
 record, authorization = sys.stdin.read().strip().splitlines()[-1].split()
 with requests.Session() as visitor:
     visitor.trust_env = False
+    visitor.verify = False
     visitor.headers["Host"] = "{LANE}.{product}.test"
-    page = visitor.get("http://127.0.0.1/web/login", timeout=30)
+    page = visitor.get("https://127.0.0.1/web/login", timeout=30)
     page.raise_for_status()
     [csrf] = html.fromstring(page.content).xpath("//form[.//input[@name='password']]//input[@name='csrf_token']/@value")
     form = {{"csrf_token": csrf, "access_token": authorization}}
-    download = visitor.post(f"http://127.0.0.1/web/content/{{int(record)}}", data=form, allow_redirects=False, timeout=30)
+    download = visitor.post(f"https://127.0.0.1/web/content/{{int(record)}}", data=form, allow_redirects=False, timeout=30)
     if download.status_code != 200:
         raise SystemExit(f"Odoo answered the attachment download with HTTP {{download.status_code}}.")
     print(base64.b64encode(download.content).decode())
@@ -316,6 +321,96 @@ with requests.Session() as visitor:
     return base64.b64decode(content.strip(), validate=True)
 
 
+@contextmanager
+def outside_product_door() -> Generator[str]:
+    host = socket.gethostbyname(bed.SCRATCH_ADDRESS)
+    name = f"lp-origin-proof-{uuid.uuid4().hex[:10]}"
+    port = 19443
+    config = f"""
+map $http_upgrade $origin_connection {{
+    default upgrade;
+    '' close;
+}}
+server {{
+    listen 127.0.0.1:{port};
+    location / {{
+        proxy_pass https://{host};
+        proxy_ssl_verify off;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $origin_connection;
+    }}
+}}
+"""
+    try:
+        on_scratch(
+            f'set -eu; file=$(mktemp); trap \'rm -f "$file"\' EXIT; cat > "$file"; '
+            f"docker create --network host --name {name} {WEBSITE_A} >/dev/null; "
+            f'docker cp "$file" {name}:/etc/nginx/conf.d/default.conf; docker start {name} >/dev/null',
+            given=config,
+        )
+        with forward(bed.SCRATCH_SHELL[0], "127.0.0.1", port) as address:
+            yield address
+    finally:
+        on_scratch(f"if docker inspect {name} >/dev/null 2>&1; then docker rm --force {name} >/dev/null; fi")
+
+
+def visit_door(origin: str, host: str, path: str, *, upgrade: bool = False) -> tuple[int, http.client.HTTPMessage, bytes]:
+    headers = {"Host": host}
+    if upgrade:
+        headers |= {
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": base64.b64encode(uuid.uuid4().bytes).decode(),
+            "Origin": f"https://{host}",
+        }
+    connection = bed.scratch_connection(origin=origin)
+    try:
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.headers, b"" if response.status == 101 else response.read()
+    finally:
+        connection.close()
+
+
+def prove_product_door(site: str, odoo: str, instance: str) -> None:
+    assert "80/tcp" not in on_scratch(f"docker port {PROXY_NAME}")
+    web_address = f"testing.{odoo}.test"
+    endpoint = "https://identity.example.test/authorize"
+    setup = f"""
+env["auth.oauth.provider"].create({{
+    "name": "Fixture sign-in", "body": "Fixture sign-in", "client_id": "fixture-client", "enabled": True,
+    "auth_endpoint": {endpoint!r}, "validation_endpoint": "https://identity.example.test/userinfo",
+}})
+env.cr.commit()
+"""
+    on_scratch(f"docker exec -i {shlex.quote(instance)} {SERVER} shell --no-http --log-level=error", given=setup)
+    with outside_product_door() as door:
+        for product, path in ((site, "/"), (odoo, "/web/login")):
+            host = f"testing.{product}.test"
+            status, headers, page = visit_door(door, host, path)
+            assert status == 200 and headers.get(INSTANCE_HEADER)
+            if product == odoo:
+                assert headers[INSTANCE_HEADER] == instance
+                [sign_in] = [
+                    link for link in html.fromstring(page).xpath("//a/@href") if isinstance(link, str) and link.startswith(endpoint)
+                ]
+                assert parse_qs(urlsplit(sign_in).query)["redirect_uri"] == [f"https://{web_address}/auth_oauth/signin"]
+                assert visit_door(door, host, "/websocket", upgrade=True)[0] == 101
+            assert ask_and_wait(f"/lanes/{product}/testing/maintenance/begin", {})[0] == 200
+            try:
+                for stopped_path in (path, "/websocket") if product == odoo else (path,):
+                    status, stopped, _body = visit_door(door, host, stopped_path, upgrade=stopped_path == "/websocket")
+                    assert (status, stopped["Retry-After"], stopped["Cache-Control"]) == (503, str(RETRY_AFTER_SECONDS), "no-store")
+            finally:
+                assert ask_and_wait(f"/lanes/{product}/testing/maintenance/end", {})[0] == 200
+            status, reopened, _body = visit_door(door, host, path)
+            assert status == 200 and reopened[INSTANCE_HEADER] == headers[INSTANCE_HEADER]
+
+
+@pytest.mark.parametrize("odoo", [(*MODULES, "auth_oauth")], indirect=True)
 def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest) -> None:
     site, failing = f"{odoo}-website", f"{odoo}-refused"
     describe(site, Product())
@@ -324,9 +419,8 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     request.addfinalizer(lambda: retire_first_start(failing))
     print(f"New watch: website at testing.{site}.test and Odoo at testing.{odoo}.test/web/login", flush=True)  # noqa: T201
     assert ask_and_wait(f"/lanes/{site}/testing/move", {"build": WEBSITE_A})[0] == 200
-    page = requests.get(urlunsplit(("http", bed.SCRATCH_ADDRESS, "/", "", "")), headers={"Host": f"testing.{site}.test"}, timeout=10)
-    page.raise_for_status()
-    assert page.text.strip() == WEBSITE_PAGE
+    status, page = bed.read_page(f"testing.{site}.test")
+    assert status == 200 and page.decode().strip() == WEBSITE_PAGE
     before = [copy for copy in bed.read_running()["instances"] if copy["product"] == site and copy["lane"] == LANE]
     assert len(before) == 1
     status, admitted = ask(f"/lanes/{site}/{LANE}/move", {"build": WEBSITE_A})
@@ -348,6 +442,7 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     assert kind and kind.first_start
     downloaded = visit_attachment(odoo, container, admitted["build"], kind.attachment)
     assert downloaded == kind.first_start.attachment
+    prove_product_door(site, odoo, container)
     with pytest.raises(SystemExit, match="Access Denied"):
         SignedIn(odoo, LANE)
     print(  # noqa: T201
@@ -371,10 +466,8 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     hold(f"first-start-refuse?only={failing}")
     status, refused = ask_and_wait(f"/lanes/{failing}/testing/move", {"run": RUN}, UPDATE_DEADLINE_SECONDS)
     assert status == 503 and "The bed refused the final transaction." in refused["error"], refused
-    refused_page = requests.get(
-        urlunsplit(("http", bed.SCRATCH_ADDRESS, "/", "", "")), headers={"Host": f"testing.{failing}.test"}, timeout=10
-    )
-    assert refused_page.status_code == 404
+    status, _page = bed.read_page(f"testing.{failing}.test")
+    assert status == 404
     assert all(part["product"] != failing for part in ask("/running")[1]["instances"])
     [preserved] = first_start_pairs(failing)
     assert preserved["set_aside"] and preserved["files"] and preserved["volumes"]
