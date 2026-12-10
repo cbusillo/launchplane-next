@@ -1,5 +1,13 @@
-from contextlib import AbstractContextManager
+import re
+import sys
+from contextlib import AbstractContextManager, redirect_stdout
 from hashlib import sha256
+from io import StringIO
+from pathlib import Path
+from runpy import run_path
+from secrets import choice, token_hex
+from string import ascii_letters, digits
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -7,13 +15,43 @@ from unittest.mock import patch
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tests import Form, TransactionCase
+from odoo.tools import SQL
 from psycopg2 import errorcodes, errors
 from werkzeug.datastructures import Headers
 
+from launchplane.odoo import DATABASE_SCAN
 from launchplane.record import CarriesASecret
+from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 
 from .. import decisions
 from ..requests import records
+
+
+def invented_token(length: int) -> str:
+    return "".join(choice(ascii_letters + digits) for _ in range(length))
+
+
+def credential_samples() -> dict[str, tuple[str, str | None]]:
+    host = "relay.westline-logistics.net"
+    return {
+        "integration.api_key": (f'api_key = "{invented_token(42)}"', "generic-api-key"),
+        "shopify_binding.access_token": ("shpat_" + token_hex(16), "shopify-access-token"),
+        "ir_attachment.authorization": (f"Authorization: Bearer {invented_token(42)}", "http-bearer-token"),
+        "external_source.connection": (
+            f"postgres://stock_reader:{invented_token(34)}@sql.northline-logistics.net:5432/orders",
+            "url-userinfo-password",
+        ),
+        "ir_actions_server.webhook_url": (f"https://{host}/webhooks/{invented_token(36)}", "webhook-secret-path"),
+        "external_source.password_query": (f"https://{host}/session?password={invented_token(40)}", "generic-api-key"),
+        "external_source.token_query": (f"https://{host}/callback?access_token={invented_token(40)}", "generic-api-key"),
+        "website.slide_google_app_key": ("AI" + "za" + invented_token(35), "gcp-api-key"),
+        "payment_provider.stripe_access_token": ("sk_" + "live_" + invented_token(32), "stripe-access-token"),
+        "external_source.public_url": (f"https://{host}/status?limit=90&mode=compact", None),
+    }
+
+
+def copy_sample(value: str, stream: LineCounter) -> None:
+    stream.write((value + "\n").encode())
 
 
 class TestDecisions(TransactionCase):
@@ -71,8 +109,7 @@ class TestDecisions(TransactionCase):
         self.assertEqual(self._capture(text), (turn, True))
 
     def test_capture_refuses_a_credential_in_either_message_before_saving_a_turn(self) -> None:
-        fixture_value = "ghp_" + "k4B7vJxL9mZ3rQp2WnY6tR5cF8sG1aH0dXzU"
-        text = f"The test credential is {fixture_value}."
+        text = f"Authorization: Bearer {invented_token(42)}"
         turns = records(self.env, decisions.Turn).sudo()
         for message, source in ((text, {}), ("Agree.", {"answered_text": text})):
             with TestCase.assertRaises(self, CarriesASecret):
@@ -80,6 +117,54 @@ class TestDecisions(TransactionCase):
         self.assertFalse(turns.search([("session", "=", "sample-session")]))
         turn, _replayed = self._capture(" Agree. ")
         self.assertEqual(turn.text, " Agree. ")
+
+    def test_shared_rules_report_the_field_in_each_credential_shape(self) -> None:
+        samples = credential_samples()
+        sources = [(field, value) for field, (value, _) in samples.items()]
+        found = scan_fields(sources, copy_sample, binary=GITLEAKS, config=CONFIG, timeout=10)
+        self.assertEqual({tuple(item) for item in found}, {(rule, field) for field, (_, rule) in samples.items() if rule})
+
+    def test_stored_field_scan_refuses_with_rule_and_field_only(self) -> None:
+        self.env.cr.execute("CREATE TEMP TABLE launchplane_scan_probe (notes text, callback text, body bytea)")  # pyright: ignore[reportUnknownMemberType]
+        bearer = f"First line\nAuthorization: Bearer {invented_token(40)}"
+        webhook = f"https://relay.westline-logistics.net/webhooks/{invented_token(36)}"
+        stripe = ("sk_" + "live_" + invented_token(32)).encode()
+        self.env.cr.execute("INSERT INTO launchplane_scan_probe VALUES (%s, %s, %s)", (bearer, webhook, stripe))  # pyright: ignore[reportUnknownMemberType]
+        module = SimpleNamespace(
+            COPY_CONFIG=CONFIG, COPY_SCANNER=GITLEAKS, SecretScanUnavailable=SecretScanUnavailable, scan_fields=scan_fields
+        )
+        fields = [
+            ("launchplane_scan_probe", name, kind) for name, kind in (("notes", "text"), ("callback", "text"), ("body", "bytea"))
+        ]
+        output = StringIO()
+        with TemporaryDirectory() as folder:
+            script = Path(folder) / "scan.py"
+            script.write_text(DATABASE_SCAN)
+            with (
+                patch.dict(sys.modules, {"launchplane_secret_scan": module}),
+                patch.object(sys, "path", list(sys.path)),
+                redirect_stdout(output),
+                TestCase.assertRaises(self, SystemExit),
+            ):
+                run_path(
+                    str(script),
+                    init_globals={
+                        "env": self.env,
+                        "re": re,
+                        "SQL": SQL,
+                        "values": {},
+                        "stored_columns": lambda: fields,
+                        "scannable_kinds": ("text", "bytea"),
+                    },
+                )
+        self.assertEqual(
+            set(output.getvalue().splitlines()),
+            {
+                "http-bearer-token\tlaunchplane_scan_probe.notes",
+                "webhook-secret-path\tlaunchplane_scan_probe.callback",
+                "stripe-access-token\tlaunchplane_scan_probe.body",
+            },
+        )
 
     def test_agent_cannot_forge_state_or_edit_another_agents_proposal(self) -> None:
         values = {"question_id": self.question.id, "reading": "Use the release name"}

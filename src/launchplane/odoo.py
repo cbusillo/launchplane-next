@@ -279,6 +279,50 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
         raise SystemExit(f"A credential-shaped or unclassified value is still stored in {models} on the testing copy.")
 """
 
+DATABASE_SCAN: Final = r"""
+import sys
+
+from psycopg2 import Error
+
+sys.path.insert(0, "/opt")
+from launchplane_secret_scan import COPY_CONFIG, COPY_SCANNER, SecretScanUnavailable, scan_fields
+
+
+def fields_to_scan():
+    allowed_parameters = [SQL("key = %s", "database.secret")]
+    allowed_parameters += [SQL("(key = %s AND value = %s)", name, value) for name, value in values.items() if value]
+    for table, name, kind in stored_columns():
+        if kind not in scannable_kinds:
+            continue
+        field = f"{table}.{name}"
+        if not re.fullmatch(r"[a-zA-Z_0-9]+\.[a-zA-Z_0-9]+", field):
+            raise SystemExit("The scanner cannot identify a stored field.")
+        column = SQL.identifier(name)
+        value = SQL("encode(%s, 'escape')", column) if kind == "bytea" else SQL("%s::text", column)
+        within_scope = SQL("%s IS NOT NULL", column)
+        if (table, name) == ("ir_config_parameter", "value"):
+            value = SQL("key || ' = ' || value")
+            within_scope = SQL("%s AND NOT (%s)", within_scope, SQL(" OR ").join(allowed_parameters))
+        yield field, SQL(
+            "COPY (SELECT %s FROM %s WHERE %s) TO STDOUT (FORMAT CSV, DELIMITER %s, QUOTE %s, ESCAPE %s)",
+            value, SQL.identifier(table), within_scope, chr(1), chr(2), chr(3),
+        )
+
+
+def copy_scan_field(query, stream):
+    env.cr.copy_expert(env.cr.mogrify(query).decode(), stream)
+
+
+try:
+    findings = scan_fields(fields_to_scan(), copy_scan_field, binary=COPY_SCANNER, config=COPY_CONFIG, timeout=840)
+except (Error, SecretScanUnavailable):
+    raise SystemExit("Could not complete the secret scan on the testing copy.") from None
+for rule, field in findings:
+    print(f"{rule}\t{field}")
+if findings:
+    raise SystemExit("The testing copy contains fields that matched secret scanner rules.")
+"""
+
 ANONYMIZATION: Final = """\
 def anonymization(rules):
     for model, fields in rules.items():
@@ -523,7 +567,7 @@ ODOO
         scrub_check = self.check_testing_data(settings, restored=restored)
         steps = (
             Update(target, f"{container}-settings", use, self.apply_testing(settings), generation, references),
-            Update(target, f"{container}-scrub-check", use, scrub_check, generation, references),
+            Update(target, f"{container}-scrub-check", use, scrub_check, generation, references, secret_scan=True),
         )
         if target.lane != "testing":
             return steps
@@ -541,7 +585,8 @@ ODOO
 
     def check_testing_data(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
         files = TESTING_FILES_CHECK if restored else ""
-        return self.shell_for_testing(decisions, files + MODEL_CREDENTIALS + TESTING_CHECK.replace("{restored}", repr(restored)))
+        checks = TESTING_CHECK.replace("{restored}", repr(restored))
+        return self.shell_for_testing(decisions, files + MODEL_CREDENTIALS + checks + DATABASE_SCAN)
 
     def shell_for_testing(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
         rules = setting_rules(self.testing, decisions)

@@ -9,7 +9,8 @@ from odoo.exceptions import AccessError, UserError, ValidationError
 from pydantic import BaseModel, ConfigDict, Field
 
 from launchplane.record import CarriesASecret
-from launchplane.turn_capture import SecretScanUnavailable, check_transcript
+from launchplane.secret_scan import SecretScanUnavailable
+from launchplane.turn_capture import check_transcript
 
 from .controllers import RoutedRequest, json_response
 from .people import has_group

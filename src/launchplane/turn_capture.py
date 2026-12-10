@@ -1,19 +1,18 @@
 import argparse
 import json
 import os
-import subprocess
 import sys
 from contextlib import closing
 from datetime import datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, Final, NamedTuple, cast
+from typing import IO, Any, Final, NamedTuple, cast
 from urllib.parse import urlsplit
 
 from launchplane.record import CarriesASecret
+from launchplane.secret_scan import scan
 
-SECRET_FOUND: Final = 42
 REFUSED_TRANSCRIPT: Final = "The transcript looks like it contains a secret. Record the decision again without it."
 
 
@@ -21,37 +20,14 @@ class CaptureError(ValueError):
     pass
 
 
-class SecretScanUnavailable(RuntimeError):
-    pass
-
-
 def check_transcript(*texts: str) -> None:
-    try:
-        scanned = subprocess.run(  # noqa: S603 the image supplies the fixed scanner binary
-            [
-                "/usr/local/bin/gitleaks",
-                "stdin",
-                "--no-banner",
-                "--ignore-gitleaks-allow",
-                "--redact=100",
-                "--exit-code",
-                str(SECRET_FOUND),
-            ],
-            input="\n".join(texts),
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            cwd="/",
-            env={},
-            timeout=10,
-            check=False,
-        )
-    except OSError, subprocess.TimeoutExpired:
-        raise SecretScanUnavailable from None
-    if scanned.returncode == SECRET_FOUND:
+    data = "\n".join(texts).encode("utf-8")
+
+    def write(stream: IO[bytes]) -> None:
+        stream.write(data)
+
+    if scan(write, timeout=10):
         raise CarriesASecret(REFUSED_TRANSCRIPT)
-    if scanned.returncode:
-        raise SecretScanUnavailable
 
 
 class Entry(NamedTuple):
