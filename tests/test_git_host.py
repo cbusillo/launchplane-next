@@ -155,7 +155,7 @@ def test_merge_lookup_finds_the_matching_base_past_a_newer_run_on_the_same_head(
 
     monkeypatch.setattr("launchplane.git_host.verified_manifest", manifest_for)
     with GitHub(transport=httpx2.MockTransport(respond), http_cache=False) as client:
-        match = MergeHost(client, fixture).tested_change(PUBLISHER, change, commit)
+        match = MergeHost(client, fixture).candidate_publication(PUBLISHER, change, commit)
     assert match is not None and match.commit == commit and match.publication.run == RUN
 
 

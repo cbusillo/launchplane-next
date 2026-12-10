@@ -3,8 +3,10 @@ import re
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from uuid import uuid4
 
 from odoo import api, fields, http, models
+from odoo.exceptions import AccessError
 from psycopg2 import OperationalError
 
 from launchplane.git_host import (
@@ -64,9 +66,9 @@ class MergeReceipt(models.Model):
     review_ended = fields.Datetime()
     approval_requested_by_id = fields.Many2one("res.users", ondelete="restrict")
     declined_by_id = fields.Many2one("res.users", ondelete="restrict")
-    merge_sent = fields.Boolean()
+    merge_attempt = fields.Char()
     _one_in_flight = models.UniqueIndex(
-        "(repository) WHERE finished IS NOT TRUE AND (review_until IS NULL OR approval_requested_by_id IS NOT NULL)"
+        "(repository) WHERE finished IS NOT TRUE AND (review_until IS NULL OR merge_attempt IS NOT NULL)"
     )
 
 
@@ -156,7 +158,7 @@ def in_flight(receipts: MergeReceipt, fixture: MergeFixture) -> MergeReceipt:
             ("finished", "=", False),
             "|",
             ("review_until", "=", False),
-            ("approval_requested_by_id", "!=", False),
+            ("merge_attempt", "!=", False),
         ],
         limit=1,
     )
@@ -315,14 +317,14 @@ def ready_change(host: MergeHost, source: Publisher, change: Change, *, preview:
         return waiting("Checks are pending or failing on this head.", "CI or change author")
     if change.readiness != MergeReadiness.READY or not change.candidate:
         return waiting("The git host is still checking mergeability.", "Git host")
-    return tested_change(host, source, change, preview=preview)
+    return candidate_publication(host, source, change, preview=preview)
 
 
-def tested_change(host: MergeHost, source: Publisher, change: Change, *, preview: bool) -> CheckedChange | Result:
+def candidate_publication(host: MergeHost, source: Publisher, change: Change, *, preview: bool) -> CheckedChange | Result:
     candidate = host.commit(change.candidate)
     if candidate.parents != (change.base, change.head):
         return waiting("Waiting for a test merge of the current base and head.", "Git host")
-    checked = host.tested_change(source, change, candidate, preview=preview)
+    checked = host.candidate_publication(source, change, candidate, preview=preview)
     return checked or waiting("Waiting for a build manifest for this test merge.", "CI")
 
 
@@ -346,18 +348,18 @@ def finish(receipt: MergeReceipt, landed: str = "") -> None:
     receipt.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
 
 
+def unmerged_state(change: Change) -> str:
+    return json.dumps((change.state, change.target, change.default_branch, change.base, change.head, change.candidate))
+
+
 def settle_unmerged(receipt: MergeReceipt, change: Change) -> None:
-    state = json.dumps((change.state, change.target, change.default_branch, change.base, change.head, change.candidate))
+    state = unmerged_state(change)
     now = datetime.now(UTC).replace(tzinfo=None)
     seen = receipt.unmerged_at
     if not seen or receipt.unmerged_state != state:
         receipt.write({"unmerged_at": now, "unmerged_state": state})
     elif now - seen >= MERGE_SETTLE_WAIT:
-        if receipt["approval_requested_by_id"]:
-            receipt.write({"merge_sent": False, "unmerged_at": False, "unmerged_state": False})
-            receipt.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
-        else:
-            finish(receipt)
+        finish(receipt)
 
 
 def attempt(env: api.Environment, host: MergeHost, source: Publisher, number: int, head: str, reason: str) -> Result:
@@ -367,6 +369,9 @@ def attempt(env: api.Environment, host: MergeHost, source: Publisher, number: in
     change = host.change(pending.change if pending else number)
     if pending:
         if not change.merged:
+            if pending.review_until:
+                settle_review_attempt(pending, host.fixture, change)
+                return unknown(f"Launchplane is checking the merge outcome for Change {pending.change}.")
             settle_unmerged(pending, change)
         elif pending.change != number:
             reconcile(host, change, "", pending)
@@ -472,28 +477,43 @@ def approved_change(review: MergeReceipt) -> Change:
     )
 
 
-def mark_review_merge_sent(review: MergeReceipt, fixture: MergeFixture) -> bool:
+def write_review_attempt(review: MergeReceipt, fixture: MergeFixture, expected: str, values: dict[str, object]) -> bool:
     with review.env.registry.cursor() as cursor:
         env = review.env(cr=cursor)
         if not lock_repository(env, fixture.repository_id):
             return False
         receipt = records(env, MergeReceipt).sudo().browse(review.ids[0])
-        if receipt.finished or receipt.merge_sent:
+        if receipt.finished or (receipt.merge_attempt or "") != expected:
             return False
-        receipt.merge_sent = True
+        if values.get("merge_attempt") and (held_review(env, fixture) or in_flight(receipt, fixture)):
+            return False
+        receipt.write(values)
         return True
+
+
+def settle_review_attempt(review: MergeReceipt, fixture: MergeFixture, change: Change) -> bool:
+    attempt = str(review.merge_attempt)
+    state = unmerged_state(change)
+    now = datetime.now(UTC).replace(tzinfo=None)
+    since = review.unmerged_at
+    if not since or review.unmerged_state != state:
+        write_review_attempt(review, fixture, attempt, {"unmerged_at": now, "unmerged_state": state})
+        return False
+    return now - since >= MERGE_SETTLE_WAIT and write_review_attempt(
+        review, fixture, attempt, {"merge_attempt": False, "unmerged_at": False, "unmerged_state": False}
+    )
 
 
 def send_approved_merge(env: api.Environment, fixture: MergeFixture, product: Product, review: MergeReceipt) -> Result:
     change = approved_change(review)
     with fixture_host(fixture, approved_target=change.target) as host:
-        if review.merge_sent:
-            observed = host.change(change.number)
-            if observed.merged:
-                return reconcile(host, observed, change.head, review)
-            settle_unmerged(review, observed)
-            if review.merge_sent:
-                return unknown(f"Merge outcome unknown for Change {change.number}. Read the change again.")
+        observed = host.change(change.number)
+        if observed.merged:
+            return reconcile(host, observed, change.head, review)
+        if review.merge_attempt and not settle_review_attempt(review, fixture, observed):
+            return unknown(f"Merge outcome unknown for Change {change.number}. Read the change again.")
+        env.cr.rollback()
+        review.invalidate_recordset()
         serving = preview_build(env, product, change.number)
         if not serving:
             return waiting("The serving preview could not be confirmed. Retry this approval when it answers.", "Launchplane")
@@ -501,23 +521,37 @@ def send_approved_merge(env: api.Environment, fixture: MergeFixture, product: Pr
             finish(review)
             return waiting("This preview serves a different build. Prepare it for a new review.", "Administrator")
         try:
-            host.confirm_change(change)
-            marked = mark_review_merge_sent(review, fixture)
-            env.cr.rollback()
-            review.invalidate_recordset()
-            if not marked:
-                return waiting("Launchplane is already checking this change's merge.", "Launchplane")
-            host.submit_merge(change)
+            host.check_change(change, observed)
+            host.confirm_base(change)
         except ChangedCandidate as error:
             finish(review)
             return waiting(str(error), "Administrator")
         except MergeRefused as error:
-            review.merge_sent = False
             return waiting(str(error), "Git host")
+        return submit_approved_merge(host, change, review)
+
+
+def submit_approved_merge(host: MergeHost, change: Change, review: MergeReceipt) -> Result:
+    attempt = uuid4().hex
+    if not write_review_attempt(review, host.fixture, "", {"merge_attempt": attempt}):
+        return waiting("Another change is currently ahead of this approved merge.", "Launchplane")
+    review.env.cr.rollback()
+    review.invalidate_recordset()
+    try:
+        host.submit_merge(change)
+    except ChangedCandidate as error:
+        finish(review)
+        return waiting(str(error), "Administrator")
+    except MergeRefused as error:
         observed = host.change(change.number)
-        if not observed.merged:
-            settle_unmerged(review, observed)
-        return reconcile(host, observed, change.head, review, already=False)
+        if observed.merged:
+            return reconcile(host, observed, change.head, review)
+        write_review_attempt(review, host.fixture, attempt, {"merge_attempt": False})
+        return waiting(str(error), "Git host")
+    observed = host.change(change.number)
+    if not observed.merged:
+        settle_review_attempt(review, host.fixture, observed)
+    return reconcile(host, observed, change.head, review, already=False)
 
 
 def approve_client_review(env: api.Environment, number: int, candidate: str, build: str) -> Result:
@@ -536,6 +570,8 @@ def approve_client_review(env: api.Environment, number: int, candidate: str, bui
             return send_approved_merge(journal, fixture, product, review)
     except (MergeRefused, ProductError, Refused) as error:
         return waiting(str(error), "Administrator")
+    except AccessError:
+        return waiting("The serving preview could not be read for this Client.", "Administrator")
     except (GitHostError, inventory.InventoryUnavailable, OperationalError) as error:
         return unknown(str(error))
 

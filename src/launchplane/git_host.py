@@ -559,7 +559,9 @@ class MergeHost:
             raise GitHostError("The git host returned a different revision.")
         return Commit(revision, value["tree"]["sha"], tuple(parent["sha"] for parent in value["parents"]))
 
-    def tested_change(self, source: Publisher, change: Change, candidate: Commit, *, preview: bool = False) -> CheckedChange | None:
+    def candidate_publication(
+        self, source: Publisher, change: Change, candidate: Commit, *, preview: bool = False
+    ) -> CheckedChange | None:
         owner, name = source.repository.split("/", 1)
         runs = self.client.rest.paginate(
             self.client.rest.actions.list_workflow_runs,
@@ -618,15 +620,29 @@ class MergeHost:
         path = f"{self.path}/compare/{change.base}...{change.head}"
         return self.read(path, per_page=1)["status"] in ("ahead", "identical")
 
+    def confirm_base(self, change: Change) -> None:
+        target = quote(change.target, safe="")
+        branch = self.read(f"{self.path}/branches/{target}")
+        if branch["commit"]["sha"] != change.base:
+            raise ChangedCandidate("The default branch moved. Prepare the current candidate before merging.")
+
     def confirm_change(self, change: Change) -> None:
         latest = self.change(change.number, target=change.target)
+        self.check_change(change, latest)
+
+    @staticmethod
+    def check_change(change: Change, latest: Change) -> None:
+        if (latest.target, latest.default_branch) != (change.target, change.target):
+            raise ChangedTarget
         if latest.head != change.head:
-            raise ChangedCandidate("The change's head changed. Prepare the current candidate before merging.")
+            raise ChangedCandidate("Changed head. Prepare the current candidate before merging.")
         if latest.base != change.base:
             raise ChangedCandidate("The default branch moved. Prepare the current candidate before merging.")
         if latest.candidate != change.candidate:
             raise ChangedCandidate("The tested candidate changed. Prepare the current candidate before merging.")
-        if latest.state != "open" or latest.merged or latest.readiness != change.readiness:
+        if latest.state != "open" or latest.merged:
+            raise ChangedCandidate("The reviewed change is no longer open.")
+        if latest.readiness != change.readiness:
             raise MergeRefused("The change's readiness changed. Read the current change before merging.")
 
     def submit_merge(self, change: Change) -> None:
@@ -636,7 +652,7 @@ class MergeHost:
             )
         except RequestFailed as error:
             if error.response.status_code == 409:
-                raise ChangedCandidate("The change's head changed. Prepare the current candidate before merging.") from None
+                raise ChangedCandidate("Changed head. Prepare the current candidate before merging.") from None
             if error.response.status_code in (403, 404, 405, 422):
                 raise MergeRefused("The git host refused the merge. Read the current change and its requirements.") from None
             raise

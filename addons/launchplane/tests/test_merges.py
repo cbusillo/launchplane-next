@@ -67,7 +67,7 @@ class TestMerges(TransactionCase):
         self.host.change.return_value = CHANGE
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (BASE, HEAD))
         self.host.includes_base.return_value = True
-        self.host.tested_change.return_value = CheckedChange(Commit(CANDIDATE, TREE, (BASE, HEAD)), Publication(1, 1, BUILD))
+        self.host.candidate_publication.return_value = CheckedChange(Commit(CANDIDATE, TREE, (BASE, HEAD)), Publication(1, 1, BUILD))
         self.receipts = records(self.env, merges.MergeReceipt)
         self.request = SimpleNamespace(session=SimpleNamespace(uid=self.admin.ids[0]), httprequest=SimpleNamespace(headers={}))
         TestCase.enterContext(self, patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)))
@@ -138,7 +138,7 @@ class TestMerges(TransactionCase):
             self.assertEqual((change.head, change.base, change.candidate), (HEAD, BASE, CANDIDATE))
 
         self.host.submit_merge.side_effect = submit
-        self.host.change.return_value = replace(CHANGE, merged=True, candidate=LANDED)
+        self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         with patch.object(merges, "preview_build", return_value=BUILD):
             result = self._approve(client, review)
@@ -150,7 +150,7 @@ class TestMerges(TransactionCase):
     def test_a_default_branch_move_invalidates_the_review_before_a_write(self) -> None:
         client = self._assign_client()
         review = self._open_review()
-        self.host.confirm_change.side_effect = ChangedCandidate("The default branch moved.")
+        self.host.confirm_base.side_effect = ChangedCandidate("The default branch moved.")
         with patch.object(merges, "preview_build", return_value=BUILD):
             result = self._approve(client, review)
         self.assertEqual(result.next_actor, "Administrator")
@@ -175,14 +175,35 @@ class TestMerges(TransactionCase):
             result = self._approve(client, review)
         self.assertEqual(result.next_actor, "Git host")
         self.assertFalse(review.finished)
-        self.assertFalse(review.merge_sent)
+        self.assertFalse(review.merge_attempt)
         self.host.submit_merge.side_effect = None
-        self.host.change.return_value = replace(CHANGE, merged=True, candidate=LANDED)
+        self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         with patch.object(merges, "preview_build", return_value=BUILD):
             result = self._approve(client, review)
         self.assertEqual(result.outcome, "merged", result.reason)
         self.assertEqual(review["approval_requested_by_id"].id, client)
+
+    def test_a_verified_landing_is_reconciled_even_without_a_pending_send(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self.host.change.return_value = replace(CHANGE, merged=True, candidate=LANDED)
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        result = self._approve(client, review)
+        self.assertEqual(result.outcome, "already_merged", result.reason)
+        self.assertEqual(review.landed, LANDED)
+        self.host.submit_merge.assert_not_called()
+
+    def test_an_observation_from_the_old_attempt_cannot_clear_a_new_send(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        with patch.object(merges, "preview_build", return_value=""):
+            self.assertEqual(self._approve(client, review).next_actor, "Launchplane")
+        self.assertTrue(merges.write_review_attempt(review, FIXTURE, "", {"merge_attempt": "first"}))
+        self.assertTrue(merges.write_review_attempt(review, FIXTURE, "first", {"merge_attempt": False}))
+        self.assertTrue(merges.write_review_attempt(review, FIXTURE, "", {"merge_attempt": "second"}))
+        self.assertFalse(merges.write_review_attempt(review, FIXTURE, "first", {"merge_attempt": False}))
+        self.assertEqual(review.merge_attempt, "second")
 
     def test_an_unanswered_review_releases_the_repository_on_time(self) -> None:
         self._assign_client()
@@ -233,7 +254,7 @@ class TestMerges(TransactionCase):
         self.host.merge.assert_not_called()
 
     def test_build_of_a_different_test_merge_waits_even_if_host_is_green(self) -> None:
-        self.host.tested_change.return_value = None
+        self.host.candidate_publication.return_value = None
         result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
         self.assertEqual(result.status, HTTPStatus.CONFLICT)
         self.assertIn("build manifest for this test merge", result.reason)
