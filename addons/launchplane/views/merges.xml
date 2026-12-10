@@ -6,6 +6,13 @@
     </record>
     <menuitem id="menu_merge_change" parent="menu_launchplane" action="action_merge_change"
               groups="base.group_system,-group_client" sequence="5"/>
+    <record id="action_change_reviews" model="ir.actions.act_url">
+        <field name="name">Preview reviews</field>
+        <field name="url">/change-reviews</field>
+        <field name="target">self</field>
+    </record>
+    <menuitem id="menu_change_reviews" parent="menu_launchplane" action="action_change_reviews"
+              groups="group_client" sequence="5"/>
     <template id="merge_change" name="Merge a change">
         <t t-call="portal.portal_layout">
             <div class="container py-4">
@@ -55,6 +62,7 @@
                 <p t-elif="active">Review the preview and approve when it meets the agreed outcome.</p>
                 <p t-elif="can_retry">Launchplane recorded the approval. Retry the same merge.</p>
                 <p t-elif="review.landed">This change has merged.</p>
+                <p t-elif="review.declined_by_id">The Client declined this preview.</p>
                 <p t-else="">The review ended. An administrator prepares the next review.</p>
                 <p><a t-att-href="link">Open the preview</a></p>
                 <p t-if="not active">The review held the next merge for <t t-out="held_seconds"/> seconds.</p>
@@ -66,6 +74,25 @@
                     <p>Approval lets Launchplane merge this change. Production release is a separate decision.</p>
                     <button class="btn btn-primary" type="submit" t-out="'Retry this merge' if can_retry else 'Approve this preview'"/>
                 </form>
+                <form t-if="active" method="post" t-attf-action="/change-reviews/#{review.id}/decline">
+                    <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                    <button class="btn btn-secondary mt-2" type="submit">Decline this preview</button>
+                </form>
+            </div>
+        </t>
+    </template>
+    <template id="client_change_reviews" name="Preview reviews">
+        <t t-call="portal.portal_layout">
+            <div class="container py-4">
+                <h1>Preview reviews</h1>
+                <p t-if="not reviews">No pending preview reviews.</p>
+                <ul t-else="">
+                    <li t-foreach="reviews" t-as="review">
+                        <a t-attf-href="/change-reviews/#{review.id}">
+                            <t t-out="review.product_id.display_name"/> · Change <t t-out="review.change"/>
+                        </a>
+                    </li>
+                </ul>
             </div>
         </t>
     </template>
