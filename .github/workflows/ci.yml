@@ -34,7 +34,7 @@ jobs:
           ln -s "$GITHUB_WORKSPACE/addons/helpdesk_mgmt_team_portal_scope" ../../.venv/odoo-src/odoo/addons/
       - run: uv run pyright
       - run: uv run pytest
-      - run: uv run python -m tests.watch --local-http
+      - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
       - run: uv run playwright install chromium --only-shell
       - name: Open a failed release on the installed Odoo
         run: uv run python -m tests.home_release_browser
