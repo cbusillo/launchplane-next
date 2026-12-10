@@ -79,7 +79,7 @@ def is_idle_pause(move: MoveRequest) -> bool:
     return bool(move.preview_idle_before and move.work == Work.BEGIN_MAINTENANCE)
 
 
-def check_source_preview_available(env: api.Environment, product: int, lane: str, route: str) -> None:
+def check_source_preview_available(env: api.Environment, product: int, lane: str, route: str | None) -> None:
     if route == BACK_SOON and PREVIEW.fullmatch(lane) and is_idle_pause(latest_preview_move(env, product, lane)):
         raise Refused("Waiting for someone to open the paused preview.")
 
