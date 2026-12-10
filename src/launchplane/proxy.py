@@ -197,9 +197,10 @@ def preview_visits(log: str) -> dict[tuple[str, str], datetime]:
         if not line.startswith("{"):
             continue
         try:
-            decoded = json.loads(line)
+            decoded: object = json.loads(line)
             if not isinstance(decoded, dict):
                 continue
+            # noinspection PyUnnecessaryCast
             entry = cast(dict[str, object], decoded)
             if entry.get(f"request_{PROBE_HEADER}") == "1":
                 continue
