@@ -111,9 +111,8 @@ def retire_host_fixture(path: str) -> None:
     assert ask_and_wait(f"{path}/retire", {})[0] == 200
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_ENROLLED_ATTACH_PROOF"), reason="requires a fresh attachment on enrolled control")
-def test_enrolled_attachment_reports_the_executor_failure_and_recovers(renewal_card: Callable[[int], dict[str, str]]) -> None:
-    on_control("systemctl is-active --quiet launchplane-control-host.service")
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_FRESH_ATTACH_PROOF"), reason="requires a fresh host attachment")
+def test_fresh_attachment_reports_the_executor_failure_and_recovers(renewal_card: Callable[[int], dict[str, str]]) -> None:
     host = int(
         odoo_shell(f"""
 administrator = env.ref('base.user_admin')

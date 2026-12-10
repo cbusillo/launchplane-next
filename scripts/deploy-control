@@ -103,12 +103,22 @@ if [[ -n $watch_slot ]]; then
     project=launchplane-watch-$watch_slot
 fi
 installed=$install_root/deploy/odoo
+if [[ -d $installed/self-state/gate/routes ]]; then
+    echo 'Use the installed offline recovery for this legacy control deployment, or select a Compose bed.' >&2
+    exit 1
+fi
 target=bed
 if [[ $production == 1 ]]; then
     target=production
     if [[ -e $installed/.env ]]; then
         if ! grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$revision" "$installed/.env"; then
             echo 'The production installer needs a fresh guest or its original installed revision.' >&2
+            exit 1
+        fi
+        tag=$(sed -n 's/^LAUNCHPLANE_ODOO_IMAGE=//p' "$installed/.env")
+        if [[ ! $tag =~ ^sha256:[0-9a-f]{64}$ ]] ||
+            [[ $(docker image inspect --format '{{.Id}}' "$tag") != "$tag" ]]; then
+            echo 'Production recovery needs its recorded image ID available locally.' >&2
             exit 1
         fi
     elif docker volume inspect "${project}_database" >/dev/null 2>&1; then
@@ -121,11 +131,14 @@ if [[ $production == 1 ]]; then
             exit 1
         fi
     done
-    if [[ -n $(find "$installed/tls" "$installed/executor-tls" "$installed/private/reader" ! -type d -print 2>/dev/null) ]]; then
+    if [[ ! -e $installed/.env && -n $(find "$installed/tls" "$installed/executor-tls" "$installed/private/reader" ! -type d -print 2>/dev/null) ]]; then
         echo 'Production cannot start with product host or reader credentials already installed.' >&2
         exit 1
     fi
     (umask 022; tar --exclude=tests --exclude='*/tests' -xf - -C "$stage")
+    if [[ -e $installed/.env ]]; then
+        (cd "$installed"; python3 "$stage/deploy/odoo/production/settings.py" "$sign_in" --check-installed)
+    fi
 else
     if [[ -f $installed/.env ]] && grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' "$installed/.env"; then
         echo 'Use the production installer on this guest.' >&2
@@ -143,6 +156,11 @@ if [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainer
     exit 1
 fi
 candidate=$(docker image inspect --format '{{.Id}}' "$tag")
+if [[ $production == 1 && -f $installed/.env ]] &&
+    [[ $candidate != "$(sed -n 's/^LAUNCHPLANE_ODOO_IMAGE=//p' "$installed/.env")" ]]; then
+    echo 'Production recovery cannot change the recorded image.' >&2
+    exit 1
+fi
 docker run --rm --pull never --network none --entrypoint sh "$candidate" -ec \
     'test -r /opt/project/addons/launchplane/__manifest__.py && test -r /opt/project/addons/helpdesk_mgmt_team_portal_scope/__manifest__.py'
 
@@ -156,7 +174,7 @@ fi
 if [[ $production == 0 ]]; then cp -a "$stage/tests" "$install_root/"; fi
 cd "$installed"
 install -d -m 700 private
-if [[ $production == 1 ]]; then
+if [[ $production == 1 && ! -e .env ]]; then
     python3 production/settings.py "$sign_in" "$revision" "$candidate" "$watch_slot"
 fi
 if ! docker volume inspect "${project}_database" >/dev/null 2>&1; then
@@ -240,7 +258,14 @@ if [[ -n $watch_slot ]]; then install_root=/opt/launchplane-watch/$watch_slot; f
 cd "$install_root/deploy/odoo"
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT
-candidate=$(docker image inspect --format '{{.Id}}' "$1")
+if [[ $production == 1 ]]; then
+    recorded=$(sed -n 's/^LAUNCHPLANE_ODOO_IMAGE=//p' .env)
+    [[ $recorded =~ ^sha256:[0-9a-f]{64}$ ]]
+    candidate=$(docker image inspect --format '{{.Id}}' "$recorded")
+    test "$candidate" = "$recorded"
+else
+    candidate=$(docker image inspect --format '{{.Id}}' "$1")
+fi
 if [[ $production == 0 ]]; then
     ./upgrade-offline --guard bash -se <<'BACKUP_CREDENTIALS'
 if [[ -e tls/production ]]; then
@@ -255,47 +280,29 @@ fi
 runs_candidate() {
     [[ -n $1 && $(docker inspect --format '{{.Image}} {{.State.Status}}' "$1") == "$candidate running" ]]
 }
-if [[ -d self-state/gate/routes ]]; then
-    web=$(PYTHONPATH=../../src python3 self/host.py --active)
-    worker=${web/lp-web-/lp-worker-}
-    matches_settings() {
-        local role=$1 container=$2 wanted actual
-        local keys=(LAUNCHPLANE_STORAGE_DATASET ODOO_SERVER_WIDE_MODULES LAUNCHPLANE_FIRST_START_PROBE)
-        wanted=$(docker compose config --format json | python3 -c 'import json, sys; env = json.load(sys.stdin)["services"][sys.argv[1]]["environment"]; print(*(env.get(k, "") for k in sys.argv[2:]), sep="\n")' "$role" "${keys[@]}")
-        actual=$(docker inspect --format '{{json .Config.Env}}' "$container" | python3 -c 'import json, sys; env = dict(v.split("=", 1) for v in json.load(sys.stdin)); print(*(env.get(k, "") for k in sys.argv[1:]), sep="\n")' "${keys[@]}")
-        [[ $wanted == "$actual" ]]
-    }
-    if ! runs_candidate "$web" || ! runs_candidate "$worker" ||
-        ! matches_settings odoo "$web" || ! matches_settings worker "$worker"; then
-        docker tag "$candidate" "launchplane-approved:${candidate#sha256:}"
-        ./upgrade-offline --new "$candidate"
-    fi
-    port=$(docker port lp-control-proxy 8069/tcp)
+web=$(docker compose ps -aq odoo)
+worker=$(docker compose ps -aq worker)
+if [[ $production == 1 && -n $web$worker ]] || { runs_candidate "$web" && runs_candidate "$worker"; }; then
+    LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard docker compose up -d --no-build --pull never --wait odoo worker reader </dev/null
+elif [[ -n $web || -n $worker ]]; then
+    ./upgrade-offline --new "$candidate"
 else
-    web=$(docker compose ps -aq odoo)
-    worker=$(docker compose ps -aq worker)
-    if [[ $production == 1 && -n $web$worker ]] || { runs_candidate "$web" && runs_candidate "$worker"; }; then
-        LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard docker compose up -d --no-build --pull never --wait odoo worker reader </dev/null
-    elif [[ -n $web || -n $worker ]]; then
-        ./upgrade-offline --new "$candidate"
-    else
-        LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard bash -se -- "$production" <<'INITIALIZE'
+    LAUNCHPLANE_ODOO_IMAGE="$candidate" ./upgrade-offline --guard bash -se -- "$production" <<'INITIALIZE'
 test -z "$(docker compose ps -aq odoo worker)"
 docker compose up -d --wait db </dev/null
 docker compose run --rm --pull never --no-deps -T odoo odoo -c /etc/odoo.conf \
-    -d launchplane_odoo -i launchplane --without-demo --no-http --max-cron-threads=0 --stop-after-init </dev/null
+-d launchplane_odoo -i launchplane --without-demo --no-http --max-cron-threads=0 --stop-after-init </dev/null
 if [[ $1 == 0 ]]; then ./retire-prototype; fi
 docker compose up -d --no-build --pull never --wait odoo worker reader </dev/null
 INITIALIZE
-    fi
-    web=$(docker compose ps -q odoo)
-    worker=$(docker compose ps -q worker)
-    port=$(docker compose port odoo 8069)
-    if [[ -z $watch_slot ]]; then
-        install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
-        systemctl daemon-reload
-        systemctl enable launchplane-odoo.service
-    fi
+fi
+web=$(docker compose ps -q odoo)
+worker=$(docker compose ps -q worker)
+port=$(docker compose port odoo 8069)
+if [[ -z $watch_slot ]]; then
+    install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
+    systemctl daemon-reload
+    systemctl enable launchplane-odoo.service
 fi
 port=${port/#0.0.0.0:/127.0.0.1:}
 curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
@@ -341,6 +348,13 @@ if [[ -n ${10} ]]; then install_root=/opt/launchplane-watch/${10}; fi
 mkdir -p "$install_root/deploy/odoo/offline-backups"
 exec 7>"$install_root/deploy/odoo/offline-backups/release.lock"
 flock -x 7
+exec 9>"$install_root/deploy/odoo/offline-backups/upgrade.lock"
+flock -s 9
+if [[ -e $install_root/deploy/odoo/offline-backups/pending ||
+    -e $install_root/deploy/odoo/offline-backups/activating ]]; then
+    echo 'Finish the recorded control upgrade before repeating the production installer.' >&2
+    exit 1
+fi
 bash -c "$1" bash "${@:3}"
 bash -c "$2" bash "$4" "${8}" "${10}"
 BASH

@@ -37,6 +37,10 @@ class GuestBackupError(RuntimeError):
     pass
 
 
+class GuestBackupUnavailable(GuestBackupError):
+    pass
+
+
 class GuestBackupTaskFailed(GuestBackupError):
     pass
 
@@ -129,10 +133,14 @@ class GuestBackup:
                 allow_redirects=False,
                 timeout=REQUEST_TIMEOUT,
             )
-            if not 200 <= response.status_code < 300:
-                raise GuestBackupError(f"Proxmox returned HTTP {response.status_code} while handling {method} {path}.")
+        except requests.RequestException as error:
+            raise GuestBackupUnavailable(f"Could not reach Proxmox while handling {method} {path}.") from error
+        if not 200 <= response.status_code < 300:
+            denied = GuestBackupUnavailable if response.status_code == 429 or response.status_code >= 500 else GuestBackupError
+            raise denied(f"Proxmox returned HTTP {response.status_code} while handling {method} {path}.")
+        try:
             return response.json()["data"]
-        except (requests.RequestException, KeyError, ValueError) as error:
+        except (KeyError, ValueError) as error:
             raise GuestBackupError(f"Could not confirm the Proxmox reply to {method} {path}.") from error
 
     def archives(self) -> list[Archive]:

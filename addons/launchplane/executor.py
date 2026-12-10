@@ -7,7 +7,6 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
-from uuid import UUID
 
 from odoo.tools import config
 
@@ -44,8 +43,7 @@ class CrashWindow:
 
 
 def crash_file() -> Path:
-    slot = UUID(value).hex if (value := os.getenv("LAUNCHPLANE_CONTROL_SLOT")) else "compose"
-    return presence_file().with_name(f"launchplane-executor-{slot}.json")
+    return presence_file().with_name("launchplane-executor-compose.json")
 
 
 def read_window(path: Path) -> CrashWindow:

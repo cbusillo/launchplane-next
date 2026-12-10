@@ -196,18 +196,11 @@ def executor_container() -> str:
 @contextmanager
 def stopped_executor(*, grace: int = 10) -> Generator[str]:
     name = shlex.quote(executor_container())
-    enrolled = on_control("systemctl is-active launchplane-control-host || true").strip() == "active"
-    if enrolled:
-        on_control("systemctl stop launchplane-control-host")
+    on_control(f"docker stop -t {grace:d} {name}")
     try:
-        on_control(f"docker stop -t {grace:d} {name}")
-        try:
-            yield name
-        finally:
-            on_control(f"docker start {name}")
+        yield name
     finally:
-        if enrolled:
-            on_control("systemctl start launchplane-control-host")
+        on_control(f"docker start {name}")
 
 
 def clear_executor_restarts() -> None:
@@ -215,8 +208,7 @@ def clear_executor_restarts() -> None:
         template = '{{range .Mounts}}{{if eq .Destination "/volumes/data"}}{{.Source}}{{end}}{{end}}'
         directory = on_control(f"docker inspect -f {shlex.quote(template)} {worker}").strip()
         assert directory.startswith("/")
-        slot = worker.removeprefix("lp-worker-") if worker.startswith("lp-worker-") else "compose"
-        witness = shlex.quote(f"{directory}/launchplane-executor-{slot}.json")
+        witness = shlex.quote(f"{directory}/launchplane-executor-compose.json")
         on_control(f"unlink {witness} 2>/dev/null || test ! -e {witness}")
     wait_for(lambda: odoo_pid("worker") > 1, seconds=30)
 

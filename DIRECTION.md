@@ -34,6 +34,11 @@ of product (Odoo and plain websites), each through one code path:
 7. **Merge:** land a ready change on the product's default branch.
 8. **Decide:** record a Client's accept or reject of one exact build.
 
+A product is live when its Client uses production for real business. The
+release review says plainly that accepting sends this exact build to
+production, and an admin can hold releases with one switch, without editing a
+record.
+
 Each call says what it did, why it waits, and who acts next. A screen ships
 for each job the API already does. Only the Director's rules decide who may
 accept or merge.
@@ -76,6 +81,10 @@ journey is the next piece of work.
   receiver; regular host backups belong to the host (Q45, Q47, Q48 on
   cbusillo/direction#194)
 - product repositories calling Launchplane or supplying its build settings
+- guessing who must approve: change-impact routing, product-owner policy
+  records, and manager, delegate and waiver roles
+- a GitHub approval standing in for a Client's decision
+- billing and collections inside Launchplane
 
 ## Milestones
 
