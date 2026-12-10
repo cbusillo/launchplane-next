@@ -14,6 +14,7 @@ from launchplane.record import RELEASE_HELD, Gate, RecordError, Refused, Stands,
 from launchplane.secret_boundary import JsonValue
 
 from .backup_work import ProductionStorage
+from .backups import InvitationBackup
 from .boundary import process_secrets
 from .controllers import current, has_browser_session, json_response
 from .description import product_description
@@ -229,7 +230,8 @@ def rollback_proof(
         }
     proof = reading.proof
     if (
-        assignments(env, product) != reading.hosts
+        not isinstance(proof, InvitationBackup)
+        or assignments(env, product) != reading.hosts
         or reading.original != active.generation
         or proof.build != target.build
         or not proof.snapshot.is_from_production(active)

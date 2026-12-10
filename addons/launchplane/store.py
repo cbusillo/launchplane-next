@@ -64,7 +64,16 @@ from launchplane.updating import NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
-from .backups import AcceptedRelease, Backup, InvitationBackup, VerifiedBackup, receipt, verified_backups
+from .backups import (
+    AcceptedRelease,
+    Backup,
+    InvitationBackup,
+    ReleaseInvitation,
+    VerifiedBackup,
+    WebsiteInvitation,
+    receipt,
+    verified_backups,
+)
 from .description import product_description
 from .people import is_director
 from .provenance import resolve
@@ -179,7 +188,7 @@ def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequ
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
     if agent and waiting.filtered(release_bound):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
-    waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
+    waiting.record_end(Stands.REPLACED)
     waiting.flush_recordset(["stands"])
     return waiting
 
@@ -303,8 +312,8 @@ def reopen_preview(env: api.Environment, product: str, product_id: int, source: 
         [("product_id", "=", product_id), ("lane", "=", lane), ("work", "=", Work.RETIRE), ("stands", "=", Stands.WAITING)]
     )
     lock_requests(queued)
-    queued.filtered(lambda row: row.stands == Stands.WAITING and automatic_request(row)).write(
-        {"stands": Stands.CANCELLED, "ended_at": datetime.now(UTC).replace(tzinfo=None), "answer": PutBack().model_dump()}
+    queued.filtered(lambda row: row.stands == Stands.WAITING and automatic_request(row)).record_end(
+        Stands.CANCELLED, {"answer": PutBack().model_dump()}
     )
 
 
@@ -419,18 +428,23 @@ class RequestStore:
     def accepted_values(
         self,
         env: api.Environment,
-        proof: InvitationBackup,
+        proof: ReleaseInvitation,
         description: Product,
     ) -> dict[str, object]:
-        row = self.backup_record(records(env, Backup), proof.registration, proof.snapshot)
-        if not row or row.replica_problem or not self.matches_testing(row, proof):
-            raise Refused("The tested backup could not be confirmed for this acceptance.")
+        if isinstance(proof, WebsiteInvitation) != description.stateless:
+            raise Refused("The product's database configuration changed. Request a new release review.")
+        backup_id, testing_data_set = False, False
+        if isinstance(proof, InvitationBackup):
+            row = self.backup_record(records(env, Backup), proof.registration, proof.snapshot)
+            if not row or row.replica_problem or not self.matches_testing(row, proof):
+                raise Refused("The tested backup could not be confirmed for this acceptance.")
+            backup_id, testing_data_set = row.id, proof.data_set
         lane = records(env, LaneRegistration).search([("product_id", "=", proof.registration), ("name", "=", "production")], limit=1)
         description = description.with_lane_size(lane["settings"] or {})
         return {
-            "accepted_backup_id": row.id,
+            "accepted_backup_id": backup_id,
             "accepted_build": proof.build,
-            "accepted_testing_data_set": proof.data_set,
+            "accepted_testing_data_set": testing_data_set,
             "invited_at": proof.invited_at.astimezone(UTC).replace(tzinfo=None),
             "accepted_description": description.model_dump(mode="json"),
         }
@@ -468,8 +482,8 @@ class RequestStore:
             not review
             or (not review.temporary_hotfix and review.decision != "accept")
             or review["product_id"] != row["product_id"]
-            or not row["accepted_backup_id"]
-            or row["accepted_backup_id"]["product_id"] != row["product_id"]
+            or (review["backup_id"] and not row["accepted_backup_id"])
+            or (row["accepted_backup_id"] and row["accepted_backup_id"]["product_id"] != row["product_id"])
             or review.build != row.accepted_build
             or row.build != row.accepted_build
             or review.invited_at != row.invited_at
@@ -557,7 +571,7 @@ class RequestStore:
 
     @classmethod
     def resolve_release(cls, row: MoveRequest) -> AcceptedRelease | None:
-        if not row or not row["accepted_backup_id"] or not (row["release_review_id"] or row["rollback_to_id"]):
+        if not row or not (row["release_review_id"] or row["rollback_to_id"]):
             return None
         backup: Backup = row["accepted_backup_id"]
         product = row["product_id"]
@@ -568,7 +582,7 @@ class RequestStore:
             raise Refused("The rollback needs a recorded start from the Director.")
         authority: MoveRequest = row["rollback_to_id"] or row
         review = cls.review_binding(authority)
-        if not product or backup["product_id"] != product:
+        if not product or (backup and backup["product_id"] != product):
             raise Refused("The accepted backup belongs to a different product.")
         if original and (
             authority != cls.rollback_target(original)
@@ -578,17 +592,38 @@ class RequestStore:
             or row["release_client_id"] != product["client_id"]
         ):
             raise Refused("The rollback does not match its earlier Client-accepted release.")
-        captured, invited = backup.captured_at, row.invited_at
+        invited = row.invited_at
         if (
-            not isinstance(captured, datetime)
-            or not isinstance(invited, datetime)
-            or not backup.snapshot
-            or not backup.guid
+            not isinstance(invited, datetime)
             or not row.product
             or not row.accepted_build
             or row.build != row.accepted_build
-            or not row.accepted_testing_data_set
+            or not row["accepted_description"]
         ):
+            raise Refused("The accepted release is missing its tested build binding.")
+        description = product_description(row["accepted_description"])
+        invited = invited.replace(tzinfo=UTC)
+        if description.stateless:
+            if backup or row.accepted_testing_data_set or original or review.temporary_hotfix:
+                raise Refused("The website release has unexpected testing data or release authority.")
+            proof: ReleaseInvitation = WebsiteInvitation(product.id, row.product, row.accepted_build, invited)
+        else:
+            proof = cls.accepted_testing_backup(row, backup, product.id, invited)
+        return AcceptedRelease(
+            proof,
+            description,
+            str(original.build if original else review.baseline),
+            bool(row.release_retry or original),
+            review.ids[0],
+            str((original or review["baseline_id"]).generation) if original or review.temporary_hotfix else None,
+            retest=bool(original and cls.client_rejected_hotfix(row)),
+            first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
+        )
+
+    @staticmethod
+    def accepted_testing_backup(row: MoveRequest, backup: Backup, registration: int, invited: datetime) -> InvitationBackup:
+        captured = backup.captured_at
+        if not isinstance(captured, datetime) or not backup.snapshot or not backup.guid or not row.accepted_testing_data_set:
             raise Refused("The accepted release is missing its tested backup binding.")
         snapshot = Snapshot(
             backup.snapshot,
@@ -597,23 +632,8 @@ class RequestStore:
             BackupFacts.model_validate(backup["facts"]),
             received=True,
         )
-        proof = InvitationBackup(
-            product.id,
-            row.product,
-            row.accepted_build,
-            row.accepted_testing_data_set,
-            snapshot,
-            invited.replace(tzinfo=UTC),
-        )
-        return AcceptedRelease(
-            proof,
-            product_description(row["accepted_description"]),
-            str(original.build if original else review.baseline),
-            bool(row.release_retry or original),
-            review.ids[0],
-            str((original or review["baseline_id"]).generation) if original or review.temporary_hotfix else None,
-            retest=bool(original and cls.client_rejected_hotfix(row)),
-            first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
+        return InvitationBackup(
+            registration, str(row.product), str(row.accepted_build), row.accepted_testing_data_set, snapshot, invited
         )
 
     @classmethod
@@ -669,7 +689,7 @@ class RequestStore:
             else:
                 yield self.release_refusal(product, review, rollback_from=row["rollback_of_id"])
 
-    def keep_accepted(self, review: ReleaseReview, proof: InvitationBackup, actor: int) -> MoveRequest:
+    def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
         env = review.env
         product = self.registration(env, proof.product, proof.registration)
         model = records(env, MoveRequest)
@@ -1215,7 +1235,7 @@ class RequestStore:
     @staticmethod
     def wait_for_refresh(request: MoveRequest, now: datetime) -> None:
         if request.cancel_asked_at:
-            request.write({"stands": "cancelled", "ended_at": now, "answer": PutBack().model_dump()})
+            request.record_end(Stands.CANCELLED, {"answer": PutBack().model_dump()}, at=now)
             return
         queued = request.search(
             [
@@ -1227,7 +1247,7 @@ class RequestStore:
             limit=1,
         )
         if queued:
-            request.write({"stands": "replaced", "ended_at": now, "replaced_by_id": queued.id})
+            request.record_end(Stands.REPLACED, {"replaced_by_id": queued.id}, at=now)
             return
         request.stands = Stands.WAITING
 
@@ -1414,14 +1434,14 @@ class RequestStore:
                 return False
             now = datetime.now(UTC).replace(tzinfo=None)
             row.write({"ended": stands.value, "ended_at": now})
-            request.write(
+            request.record_end(
+                stands,
                 {
-                    "stands": stands.value,
                     "answer": self.gate.clean(answer),
                     "error": self.gate.clean(error),
-                    "ended_at": now,
                     "release_verdict": decided.value if Work(request.work).switches_route and decided else None,
-                }
+                },
+                at=now,
             )
             if opening is not None:
                 if request.work == Work.MOVE:
@@ -1437,8 +1457,8 @@ class RequestStore:
                     )
                     if stale:
                         lock_requests(stale)
-                        stale.filtered(lambda other: other.stands == Stands.WAITING).write(
-                            {"stands": Stands.REPLACED.value, "replaced_by_id": request.id, "ended_at": now}
+                        stale.filtered(lambda other: other.stands == Stands.WAITING).record_end(
+                            Stands.REPLACED, {"replaced_by_id": request.id}, at=now
                         )
                 save_opening(request, opening, self)
             if stands == Stands.DONE and decided == Verdict.COMMITTED:
@@ -1531,8 +1551,9 @@ class RequestStore:
                     "retry_at": False,
                 }
                 if row.stands == "waiting":
-                    values.update(stands="cancelled", ended_at=now, answer=PutBack().model_dump())
-                row.write(values)
+                    row.record_end(Stands.CANCELLED, values | {"answer": PutBack().model_dump()}, at=now)
+                else:
+                    row.write(values)
             return as_request(row)
 
     def cancel_asked(self, request: int) -> bool:
@@ -1558,5 +1579,5 @@ class RequestStore:
                 return None
             now = datetime.now(UTC).replace(tzinfo=None)
             unfinished.write({"ended": "interrupted", "ended_at": now})
-            row.write({"stands": "failed", "error": GIVEN_UP, "ended_at": now})
+            row.record_end(Stands.FAILED, {"error": GIVEN_UP}, at=now)
             return as_request(row)
