@@ -167,6 +167,9 @@ def deployed_settings(
     paired = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_DEFAULT_HOST"]))
     docker_address = prepare_paired_host(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"], paired)
     replace_legacy_bed_proxy(scratch)
+    peer = shlex.split(env.get("LAUNCHPLANE_ATTACHED_SCRATCH_SHELL", ""))
+    if peer and peer != scratch:
+        replace_legacy_bed_proxy(peer)
     record_bed_proxmox(control, scratch, env, docker_address)
     storage = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_STORAGE_DATASET"]))
     if not storage:

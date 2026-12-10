@@ -410,14 +410,14 @@ async def public_page_failure(
     root_status: Callable[[], Awaitable[str]] | None = None,
     *,
     attached_address: str | None = None,
-    public_origin: str | None = None,
+    direct_origin: str | None = None,
 ) -> PageFailure | None:
-    origin = public_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
+    origin = direct_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
     scratch = urlsplit(attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     public = public_lane_url(web_address)
     bed_lane = web_address.endswith(".test")
     ingress = origin or (urlunsplit(("https", scratch, "", "", "")) if bed_lane and scratch else None)
-    bed_origin = bed_lane and ingress is not None
+    local_origin = direct_origin is not None or (bed_lane and ingress is not None)
     headers = {"Host": web_address, "Cache-Control": "no-cache"}
     identified = True
     timeout = ClientTimeout(total=None, connect=CHECK_REQUEST_SECONDS, sock_read=CHECK_REQUEST_SECONDS)
@@ -425,7 +425,7 @@ async def public_page_failure(
         async with ClientSession(
             timeout=timeout,
             cookie_jar=CookieJar(unsafe=True),
-            connector=TCPConnector(ssl=not bed_origin),
+            connector=TCPConnector(ssl=not local_origin),
         ) as visitor:
             health_body = None
             if health_path != "/":
@@ -471,7 +471,7 @@ class TraefikProxy:
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     attached_address: str | None = None
-    public_origin: str | None = field(default=None, kw_only=True)
+    direct_origin: str | None = field(default=None, kw_only=True)
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
     # changed, and no longer, so no reading finds a file half put in place by another lane's worker.
     routes_folder: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
@@ -608,7 +608,7 @@ wget -q -O - -T "$1" "$2" | awk '
             path,
             root_status,
             attached_address=self.attached_address,
-            public_origin=self.public_origin,
+            direct_origin=self.direct_origin,
         )
 
     def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]:

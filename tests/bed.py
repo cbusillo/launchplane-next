@@ -368,12 +368,19 @@ def scratch_connection(timeout: float = 5, *, origin: str | None = None) -> http
     return http.client.HTTPConnection(host, url.port, timeout=timeout)
 
 
-def read_page(web_address: str, *, origin: str | None = None, timeout: float = 10) -> tuple[int, bytes]:
+def read_page(
+    web_address: str,
+    path: str = "/",
+    *,
+    origin: str | None = None,
+    timeout: float = 10,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, http.client.HTTPMessage, bytes]:
     connection = scratch_connection(timeout, origin=origin)
     try:
-        connection.request("GET", "/", headers={"Host": web_address})
+        connection.request("GET", path, headers={"Host": web_address} | (headers or {}))
         response = connection.getresponse()
-        return response.status, response.read()
+        return response.status, response.headers, b"" if response.status == 101 else response.read()
     finally:
         connection.close()
 

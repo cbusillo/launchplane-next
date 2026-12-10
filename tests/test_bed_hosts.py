@@ -51,7 +51,7 @@ def peer(cmd: str, *, given: str | None = None) -> str:
 
 
 def visitor(ip: str, lane: str, product: str) -> str:
-    status, body = read_page(f"{lane}.{product}.test", origin=f"https://{ip}", timeout=2)
+    status, _headers, body = read_page(f"{lane}.{product}.test", origin=f"https://{ip}", timeout=2)
     if status != 200:
         raise UnexpectedAnswer(f"{product} answered HTTP {status}.")
     return body.decode()

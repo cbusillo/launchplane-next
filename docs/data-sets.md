@@ -16,7 +16,7 @@ The registered Odoo product holds its description. Launchplane reads it when exe
 
 | Field | Meaning |
 | --- | --- |
-| `health_path` | The path the check requests on port 80. Default `/`. |
+| `health_path` | The path the check requests on the instance and through its routed address. Default `/`. |
 | `database` | The lane runs against a data set whose server is this PostgreSQL image. Leave it out for a product with no data. |
 | `background_service` | The command that runs the product's background service, from the same build as its web part. Leave it out for a product with none. |
 
@@ -91,7 +91,7 @@ Every answer of the API, headers and body, and every line of Launchplane's own l
 A move takes these steps, each only when needed, reading the host again before each one:
 
 1. Make the data set: its network, its volume, its database server with its set-up. Start a stopped server. Wait up to 60 s for the server to accept connections.
-2. Make a login and start the new instance with it, on the data set of the instance receiving visitors, or on the lane's only data set, or on a new one. [A copy](copying.md#a-copy-on-the-host) kept offline is never that data set. A copy that has a database server may be what a release switched to, so it counts: a lane with no instance receiving visitors and two such data sets answers `503` and starts on neither.
+2. Make a login and start the new instance with it, on the data set of the instance receiving visitors, or on the lane's only data set, or on a new one. [A copy](copying.md#standalone-copies) kept offline is never that data set. A copy that has a database server may be what a release switched to, so it counts: a lane with no instance receiving visitors and two such data sets answers `503` and starts on neither.
 3. Check the new instance at the product's health path, then point the web address at it.
 4. Stop the old instance's background service, start the new instance's, and watch it stay up 3 s.
 5. Retire the old instance.
@@ -131,7 +131,7 @@ The data set is deleted once the lane has no background service and no instance 
 
 A data set with two networks, two volumes or two database servers carrying its labels is never deleted: which of them is its data is not known. The rest of the retire is done, then the call answers `503` naming both and deletes nothing of the set. Remove by hand the one that is not its data, then ask again.
 
-A data set that has [a copy](copying.md#a-copy-on-the-host) on the host is not deleted before the copy. The rest of the retire is done, then the call answers `503` naming the copy. Name the copy first.
+A data set that has [a copy](copying.md#standalone-copies) on the host is not deleted before the copy. The rest of the retire is done, then the call answers `503` naming the copy. Name the copy first.
 
 ## The judgement on a lane
 

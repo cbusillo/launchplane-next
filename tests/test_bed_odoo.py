@@ -13,7 +13,6 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from lxml import html
 
 from launchplane.data_set import SET_UP_COMPLETE, SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.host_images import PULL_SECONDS
@@ -325,14 +324,13 @@ with requests.Session() as visitor:
 def outside_product_door() -> Generator[str]:
     host = socket.gethostbyname(bed.SCRATCH_ADDRESS)
     name = f"lp-origin-proof-{uuid.uuid4().hex[:10]}"
-    port = 19443
     config = f"""
 map $http_upgrade $origin_connection {{
     default upgrade;
     '' close;
 }}
 server {{
-    listen 127.0.0.1:{port};
+    listen 8080;
     location / {{
         proxy_pass https://{host};
         proxy_ssl_verify off;
@@ -346,10 +344,12 @@ server {{
     try:
         on_scratch(
             f'set -eu; file=$(mktemp); trap \'rm -f "$file"\' EXIT; cat > "$file"; '
-            f"docker create --network host --name {name} {WEBSITE_A} >/dev/null; "
+            f"docker create --publish 127.0.0.1::8080 --name {name} {WEBSITE_A} >/dev/null; "
             f'docker cp "$file" {name}:/etc/nginx/conf.d/default.conf; docker start {name} >/dev/null',
             given=config,
         )
+        published = on_scratch(f"docker port {name} 8080")
+        port = int(published.partition(":")[2])
         with forward(bed.SCRATCH_SHELL[0], "127.0.0.1", port) as address:
             yield address
     finally:
@@ -357,7 +357,7 @@ server {{
 
 
 def visit_door(origin: str, host: str, path: str, *, upgrade: bool = False) -> tuple[int, http.client.HTTPMessage, bytes]:
-    headers = {"Host": host}
+    headers: dict[str, str] = {}
     if upgrade:
         headers |= {
             "Connection": "Upgrade",
@@ -366,13 +366,7 @@ def visit_door(origin: str, host: str, path: str, *, upgrade: bool = False) -> t
             "Sec-WebSocket-Key": base64.b64encode(uuid.uuid4().bytes).decode(),
             "Origin": f"https://{host}",
         }
-    connection = bed.scratch_connection(origin=origin)
-    try:
-        connection.request("GET", path, headers=headers)
-        response = connection.getresponse()
-        return response.status, response.headers, b"" if response.status == 101 else response.read()
-    finally:
-        connection.close()
+    return bed.read_page(host, path, origin=origin, headers=headers)
 
 
 def prove_product_door(site: str, odoo: str, instance: str) -> None:
@@ -380,23 +374,30 @@ def prove_product_door(site: str, odoo: str, instance: str) -> None:
     web_address = f"testing.{odoo}.test"
     endpoint = "https://identity.example.test/authorize"
     setup = f"""
-env["auth.oauth.provider"].create({{
-    "name": "Fixture sign-in", "body": "Fixture sign-in", "client_id": "fixture-client", "enabled": True,
+providers = env["auth.oauth.provider"]
+name = env["res.users"]._authentik_provider_name()
+provider = providers.search([("name", "=", name)], limit=1)
+values = {{
+    "name": name, "body": "Fixture sign-in", "client_id": "fixture-client", "enabled": True, "scope": "openid profile email",
     "auth_endpoint": {endpoint!r}, "validation_endpoint": "https://identity.example.test/userinfo",
-}})
+}}
+if provider:
+    provider.write(values)
+else:
+    providers.create(values)
 env.cr.commit()
 """
     on_scratch(f"docker exec -i {shlex.quote(instance)} {SERVER} shell --no-http --log-level=error", given=setup)
     with outside_product_door() as door:
         for product, path in ((site, "/"), (odoo, "/web/login")):
             host = f"testing.{product}.test"
-            status, headers, page = visit_door(door, host, path)
+            status, headers, _page = visit_door(door, host, path)
             assert status == 200 and headers.get(INSTANCE_HEADER)
             if product == odoo:
                 assert headers[INSTANCE_HEADER] == instance
-                [sign_in] = [
-                    link for link in html.fromstring(page).xpath("//a/@href") if isinstance(link, str) and link.startswith(endpoint)
-                ]
+                sign_in_status, sign_in_headers, _page = visit_door(door, host, "/authentik/login")
+                sign_in = sign_in_headers["Location"]
+                assert sign_in_status == 303 and sign_in.startswith(endpoint)
                 assert parse_qs(urlsplit(sign_in).query)["redirect_uri"] == [f"https://{web_address}/auth_oauth/signin"]
                 assert visit_door(door, host, "/websocket", upgrade=True)[0] == 101
             assert ask_and_wait(f"/lanes/{product}/testing/maintenance/begin", {})[0] == 200
@@ -419,7 +420,7 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     request.addfinalizer(lambda: retire_first_start(failing))
     print(f"New watch: website at testing.{site}.test and Odoo at testing.{odoo}.test/web/login", flush=True)  # noqa: T201
     assert ask_and_wait(f"/lanes/{site}/testing/move", {"build": WEBSITE_A})[0] == 200
-    status, page = bed.read_page(f"testing.{site}.test")
+    status, _headers, page = bed.read_page(f"testing.{site}.test")
     assert status == 200 and page.decode().strip() == WEBSITE_PAGE
     before = [copy for copy in bed.read_running()["instances"] if copy["product"] == site and copy["lane"] == LANE]
     assert len(before) == 1
@@ -466,7 +467,7 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     hold(f"first-start-refuse?only={failing}")
     status, refused = ask_and_wait(f"/lanes/{failing}/testing/move", {"run": RUN}, UPDATE_DEADLINE_SECONDS)
     assert status == 503 and "The bed refused the final transaction." in refused["error"], refused
-    status, _page = bed.read_page(f"testing.{failing}.test")
+    status, _headers, _page = bed.read_page(f"testing.{failing}.test")
     assert status == 404
     assert all(part["product"] != failing for part in ask("/running")[1]["instances"])
     [preserved] = first_start_pairs(failing)
