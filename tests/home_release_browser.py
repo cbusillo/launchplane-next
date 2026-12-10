@@ -179,6 +179,7 @@ def main() -> None:
     address = compose(command, "port", "odoo", "8069", capture=True)
     password = secrets.token_hex()
     with serve_fixture(command, ODOO / "tls", password) as fixture:
+        # noinspection HttpUrlsUsage
         check_release_home(f"http://{address}", password, fixture)
 
 
