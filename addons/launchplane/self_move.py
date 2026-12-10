@@ -415,6 +415,8 @@ class BedLanes(Lanes):
                 raise RefreshWaiting(refusal, "Control administrator")
             if refusal:
                 raise Stopped(refusal)
+        if not accepted.retest and not accepted.invitation.snapshot.is_from_production(serving):
+            raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
         self.require_release_window(generation)
         check_host_backup()
         proof = self.require_tested_release(

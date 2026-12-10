@@ -486,8 +486,10 @@ class RequestStore:
     def checked_acceptance(cls, previous: MoveRequest, client: models.BaseModel) -> MoveRequest:
         product = previous["product_id"]
         while previous:
-            cls.checked_data(previous)
             target = previous["rollback_to_id"] or previous
+            if not target["release_review_id"]:
+                break
+            cls.checked_data(previous)
             if target != previous:
                 cls.checked_data(target)
             review = cls.review_binding(target)

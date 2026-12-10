@@ -24,6 +24,7 @@ from .release_reviews import (
     review_for,
     valid_text,
 )
+from .reports import Product
 from .requests import MoveRequest, RequestKey, records
 from .reviews import ReleaseReview, existing_decision, review_lock
 from .rollback import admit_rollback, confirm_original, signed_in_director
@@ -38,10 +39,11 @@ def hotfix_reply(row: MoveRequest, *, replayed: bool = False) -> Reply:
     )
 
 
-def replay(env: api.Environment, product: str, build: str, reason: str, digest: str, actor: int) -> MoveRequest:
+def replay(env: api.Environment, product: Product, build: str, reason: str, digest: str, actor: int) -> MoveRequest:
     row: MoveRequest = records(env, RequestKey).search([("digest", "=", digest)], limit=1)["request_id"]
     if row and (
-        row.product != product
+        row["product_id"] != product
+        or row["release_client_id"] != product["client_id"]
         or row.build != build
         or row["asked_by_id"].id != actor
         or not row["release_review_id"].temporary_hotfix
@@ -55,7 +57,7 @@ def start_hotfix(env: api.Environment, name: str, build: str, reason: str, diges
     actor = env.uid
     env = env(su=True)
     product = RequestStore.registration(env, name)
-    if saved := replay(env, name, build, reason, digest, actor):
+    if saved := replay(env, product, build, reason, digest, actor):
         return hotfix_reply(saved, replayed=True)
     if product["releases_held"]:
         raise ReviewNotReady(RELEASE_HELD, "Control administrator")
@@ -73,7 +75,7 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int) -
         review_lock(product)
         lock_lane(env, proof.product, "testing")
         lock_lane(env, proof.product, "production")
-        if row := replay(env, proof.product, proof.build, reason, digest, actor):
+        if row := replay(env, product, proof.build, reason, digest, actor):
             return hotfix_reply(row, replayed=True)
         if product["releases_held"]:
             raise ReviewNotReady(RELEASE_HELD, "Control administrator")
