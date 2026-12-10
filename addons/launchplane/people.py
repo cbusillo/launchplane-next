@@ -62,8 +62,10 @@ def can_read_host(env: api.Environment) -> bool:
     return can_operate(env) or (not has_group(env, "launchplane.group_client") and has_group(env, "launchplane.group_staff"))
 
 
-def can_hold_testing(env: api.Environment) -> bool:
-    return has_group(env, "launchplane.group_staff") or has_group(env, "base.group_system")
+def can_hold_testing(env: api.Environment, *, keep: bool) -> bool:
+    if has_group(env, "launchplane.group_staff") or has_group(env, "base.group_system"):
+        return True
+    return not keep and (has_group(env, "launchplane.group_client") or has_group(env, "launchplane.group_agent"))
 
 
 def visible_products(env: api.Environment) -> set[int] | None:

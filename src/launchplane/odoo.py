@@ -109,7 +109,7 @@ credential = re.compile(settings["credential_pattern"], re.I)
 local_keys = {"database.secret"}
 parameter_problem = any(
     row.key not in local_keys and row.value and values.get(row.key) != row.value
-    and secret_parameter(row.key, row.value, credential)
+    and credential_parameter(row.key, credential)
     for row in parameters.search([])
 )
 
@@ -153,17 +153,6 @@ from odoo.tools import SQL
 
 text_kinds = ("character varying", "character", "text", "json", "jsonb")
 scannable_kinds = (*text_kinds, "bytea")
-url_credential = (
-    r"[A-Za-z][A-Za-z0-9+.-]*://[^/@\\s<>'\\u0022\\\\]+:[^/@\\s<>'\\u0022\\\\]+@|"
-    r"https?://[^/\\s<>'\\u0022\\\\]+/[^\\s<>'\\u0022\\\\]*webhooks?/[^\\s<>'\\u0022\\\\]+|"
-    r"https?://hooks\\.slack\\.com/services/[^\\s<>'\\u0022\\\\]+|"
-    r"(?:[?#&]|&amp;)(?:access_?token|refresh_?token|api_?key|client_?secret|password|token)=[A-Za-z0-9._~%+/-]+"
-)
-credential_shape = (
-    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|"
-    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_live_[A-Za-z0-9]{12,}|"
-    r"[Bb]earer [A-Za-z0-9_.~+/=-]{20,}|" + url_credential + ")"
-)
 endpoint = r"^https?://[^/@\\s?#]+([/?#][^\\s]*)?$"
 nonsecret_parameters = {
     "auth_oauth.authorization_header", "auth_signup.invitation_scope", "auth_signup.reset_password",
@@ -178,8 +167,8 @@ nonsecret_columns = {
     ("payment_provider", "auth_msg", "jsonb"),
 }
 
-def secret_parameter(name, value, credential):
-    return bool(re.search(credential_shape, value, re.I) or (name not in nonsecret_parameters and credential.search(name)))
+def credential_parameter(name, credential):
+    return name not in nonsecret_parameters and credential.search(name) is not None
 
 def stored_columns():
     env.cr.execute('''
@@ -267,16 +256,65 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
             if not unclassified and name.endswith("_endpoint") and mapped.get(pair) == "char":
                 check = SQL("(%s AND %s !~* %s)", check, column, endpoint)
             tests.setdefault(table, []).append(check)
-        if text:
-            value = SQL("encode(%s, 'escape')", column) if kind == "bytea" else SQL("%s::text", column)
-            tests.setdefault(table, []).append(SQL("%s ~* %s", value, credential_shape))
     for table, checks in tests.items():
         env.cr.execute(SQL("SELECT 1 FROM %s WHERE %s LIMIT 1", SQL.identifier(table), SQL(" OR ").join(checks)))
         if env.cr.fetchone():
             blocked.add(model_names.get(table, table))
     if blocked:
         models = ", ".join(sorted(blocked))
-        raise SystemExit(f"A credential-shaped or unclassified value is still stored in {models} on the testing copy.")
+        raise SystemExit(f"A credential field or unclassified column is still populated in {models} on the testing copy.")
+"""
+
+DATABASE_SCAN: Final = r"""
+import sys
+from hashlib import sha256
+from time import monotonic
+
+from psycopg2 import Error
+
+sys.path.insert(0, "/opt")
+from launchplane_secret_scan import COPY_CONFIG, COPY_SCANNER, SecretScanUnavailable, scan_fields
+
+
+def fields_to_scan():
+    allowed_parameters = [SQL("key = %s", "database.secret")]
+    allowed_parameters += [
+        SQL("(key = %s AND encode(sha256(convert_to(value, 'UTF8')), 'hex') = %s)", name, sha256(value.encode()).hexdigest())
+        for name, value in values.items() if value
+    ]
+    for table, name, kind in stored_columns():
+        if kind not in scannable_kinds:
+            continue
+        field = f"{table}.{name}"
+        if not re.fullmatch(r"[a-zA-Z_0-9]+\.[a-zA-Z_0-9]+", field):
+            raise SystemExit("The scanner cannot identify a stored field.")
+        column = SQL.identifier(name)
+        value = SQL("encode(%s, 'escape')", column) if kind == "bytea" else SQL("%s::text", column)
+        within_scope = SQL("%s IS NOT NULL", column)
+        if (table, name) == ("ir_config_parameter", "value"):
+            value = SQL("key || ' = ' || value")
+            within_scope = SQL("%s AND NOT (%s)", within_scope, SQL(" OR ").join(allowed_parameters))
+        yield field, SQL(
+            "COPY (SELECT %s FROM %s WHERE %s) TO STDOUT (FORMAT CSV, DELIMITER %s, QUOTE %s, ESCAPE %s)",
+            value, SQL.identifier(table), within_scope, chr(1), chr(2), chr(3),
+        )
+
+
+def copy_scan_field(query, stream):
+    env.cr.copy_expert(env.cr.mogrify(query).decode(), stream)
+
+
+try:
+    seconds = int(scan_deadline - monotonic())
+    if seconds <= 0:
+        raise SecretScanUnavailable("The testing copy's check used the time available for scanning.")
+    findings = scan_fields(fields_to_scan(), copy_scan_field, binary=COPY_SCANNER, config=COPY_CONFIG, timeout=seconds)
+except (Error, SecretScanUnavailable):
+    raise SystemExit("Could not complete the secret scan on the testing copy.") from None
+for rule, field in findings:
+    print(f"{rule}\t{field}")
+if findings:
+    raise SystemExit("The testing copy contains fields that matched secret scanner rules.")
 """
 
 ANONYMIZATION: Final = """\
@@ -302,6 +340,35 @@ for records, name, pattern in anonymization(rules):
 env.cr.commit()
 """
 
+SCRUB_URLS: Final = r"""
+url_credential = (
+    r"[A-Za-z][A-Za-z0-9+.-]*://[^/@\s<>'\u0022\\]+:[^/@\s<>'\u0022\\]+@|"
+    r"https?://[^/\s<>'\u0022\\]+/[^\s<>'\u0022\\]*webhooks?/[^\s<>'\u0022\\]+|"
+    r"https?://hooks\.slack\.com/services/[^\s<>'\u0022\\]+|"
+    r"(?:[?#&]|&amp;)(?:access_?token|refresh_?token|api_?key|client_?secret|password|token)=[A-Za-z0-9._~%+/-]+"
+    r"|((?:https://(?:[A-Za-z0-9-]+\.)+googleusercontent\.com/docsz/[^\s<>'\u0022\\]*?(?:[?&]|&amp;)key=)"
+    r"|(?:\\?\u0022access_token\\?\u0022\s*:\s*\\?\u0022))[A-Za-z0-9._~%+/-]+"
+)
+credential_shape = (
+    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_live_[A-Za-z0-9]{12,}|"
+    r"[Bb]earer [A-Za-z0-9_.~+/=-]{20,}|" + url_credential + ")"
+)
+
+def scrub_credential_urls(stored):
+    redactions = {}
+    for table, column, kind in stored:
+        if kind in text_kinds:
+            redactions.setdefault(table, []).append((SQL.identifier(column), SQL(kind if kind in ("json", "jsonb") else "text")))
+    for table, fields_to_redact in redactions.items():
+        assignments = SQL(", ").join(
+            SQL("%s = regexp_replace(%s::text, %s, %s, 'gi')::%s", column, column, url_credential, r"\1", kind)
+            for column, kind in fields_to_redact
+        )
+        matches = SQL(" OR ").join(SQL("%s::text ~* %s", column, url_credential) for column, _kind in fields_to_redact)
+        env.cr.execute(SQL("UPDATE %s SET %s WHERE %s", SQL.identifier(table), assignments, matches))
+"""
+
 SCRUB_CREDENTIALS: Final = """\
 import re
 import secrets
@@ -314,7 +381,7 @@ parameters.set_str("database.uuid", database_uuid)
 credential = re.compile(pattern, re.I)
 parameters.search([]).filtered(
     lambda row: row.key != "database.secret"
-    and secret_parameter(row.key, row.value or "", credential)
+    and (credential_parameter(row.key, credential) or re.search(credential_shape, row.value or "", re.I))
 ).unlink()
 stored = stored_columns()
 if retired_columns:
@@ -342,19 +409,11 @@ portal = {env[name]._table for name in env if {"access_url", "access_token"} <= 
 for table in portal:
     if (table, "access_token") in columns:
         env.cr.execute(SQL("UPDATE %s SET access_token = NULL WHERE access_token IS NOT NULL", SQL.identifier(table)))
+if ("bus_bus", "message") in columns:
+    env.cr.execute("DELETE FROM bus_bus")
 if ("mail_guest", "access_token") in columns:
     env.cr.execute("UPDATE mail_guest SET access_token = %s || ':' || replace(gen_random_uuid()::text, '-', '')", (database_uuid,))
-redactions = {}
-for table, column, kind in stored:
-    if kind in text_kinds:
-        redactions.setdefault(table, []).append((SQL.identifier(column), SQL(kind if kind in ("json", "jsonb") else "text")))
-for table, fields_to_redact in redactions.items():
-    assignments = SQL(", ").join(
-        SQL("%s = regexp_replace(%s::text, %s, '', 'gi')::%s", column, column, url_credential, kind)
-        for column, kind in fields_to_redact
-    )
-    matches = SQL(" OR ").join(SQL("%s::text ~* %s", column, url_credential) for column, _kind in fields_to_redact)
-    env.cr.execute(SQL("UPDATE %s SET %s WHERE %s", SQL.identifier(table), assignments, matches))
+scrub_credential_urls(stored)
 if "website.visitor" in env:
     env["website.visitor"].sudo().search([]).unlink()
 env["res.users.apikeys"].sudo().search([])._remove()
@@ -499,7 +558,7 @@ ODOO
             f"{shlex.join(('python3', '-c', SCRUB_FILES, FILES_PATH))}\n{neutralize}\n"
             f"exec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
             f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
-            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
+            f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
         )
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
@@ -523,7 +582,7 @@ ODOO
         scrub_check = self.check_testing_data(settings, restored=restored)
         steps = (
             Update(target, f"{container}-settings", use, self.apply_testing(settings), generation, references),
-            Update(target, f"{container}-scrub-check", use, scrub_check, generation, references),
+            Update(target, f"{container}-scrub-check", use, scrub_check, generation, references, secret_scan=True),
         )
         if target.lane != "testing":
             return steps
@@ -540,8 +599,10 @@ ODOO
         )
 
     def check_testing_data(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
+        clock = "from time import monotonic\nscan_deadline = monotonic() + 840\n"
         files = TESTING_FILES_CHECK if restored else ""
-        return self.shell_for_testing(decisions, files + MODEL_CREDENTIALS + TESTING_CHECK.replace("{restored}", repr(restored)))
+        checks = TESTING_CHECK.replace("{restored}", repr(restored))
+        return self.shell_for_testing(decisions, clock + files + MODEL_CREDENTIALS + checks + DATABASE_SCAN)
 
     def shell_for_testing(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
         rules = setting_rules(self.testing, decisions)

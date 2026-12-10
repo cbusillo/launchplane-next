@@ -15,6 +15,9 @@ class Contact(models.Model):
     external_ids = fields.One2many(groups=CONTACT_ID_GROUPS)
     external_ids_count = fields.Integer(groups=CONTACT_ID_GROUPS)
     launchplane_private_notes = fields.Text(string="Private notes", groups="launchplane.group_director", copy=False)
+    launchplane_release_calendar_id = fields.Many2one(
+        "resource.calendar", string="Business hours for releases", groups="base.group_system", ondelete="restrict", copy=False
+    )
 
     @api.model
     def _get_view(self, view_id: int | None = None, view_type: str = "form", **options: object) -> tuple[Element, models.Model]:

@@ -152,7 +152,14 @@ class MoveRequest(models.Model):
     _inherit = ("mail.thread", "mail.activity.mixin", "launchplane.saved.history")
     _mail_post_access = "read"
     _rec_name = "generation"
-    _diagnostics: ClassVar[tuple[str, ...]] = ("override_reason", "release_changes", "answer", "error", "cancel_refused")
+    _diagnostics: ClassVar[tuple[str, ...]] = (
+        "override_reason",
+        "release_changes",
+        "release_source",
+        "answer",
+        "error",
+        "cancel_refused",
+    )
 
     product = fields.Char(string="Product name", required=True)
     product_id = fields.Many2one("launchplane.product", readonly=True, index=True)
@@ -166,6 +173,8 @@ class MoveRequest(models.Model):
     accepted_backup_id = fields.Many2one("launchplane.backup", readonly=True, ondelete="restrict")
     release_changes = fields.Text(compute="_compute_diagnostics")
     saved_release_changes = fields.Text(groups=".", copy=False)
+    release_source = fields.Char(compute="_compute_diagnostics")
+    saved_release_source = fields.Char(groups=".", copy=False)
     release_asked_by_id = fields.Many2one("res.users", string="Release requested by", readonly=True, ondelete="restrict", copy=False)
     release_client_id = fields.Many2one("res.partner", readonly=True, ondelete="restrict", copy=False)
     release_review_id = fields.Many2one("launchplane.release.review", readonly=True, ondelete="restrict", copy=False)
@@ -298,6 +307,8 @@ class MoveRequest(models.Model):
                     since = row.waiting_since or row["create_date"] or now
                     ahead = previous["attempt_ids"][-1:]["create_date"] if previous and previous["attempt_ids"] else None
                     deadline = max(since, ahead) + window if ahead else since + window
+                    if actor == "Release window" and isinstance(row.retry_at, datetime):
+                        deadline = row.retry_at
             row.wait_reason = reason or False
             row.wait_since = since or False
             row.blocked_by_id = previous or False
@@ -468,6 +479,7 @@ def as_request(row: MoveRequest, *, links: Mapping[str, set[int]] | None = None)
             "delete_data_set",
             "override_reason",
             "release_changes",
+            "release_source",
             "run",
             "generation",
             "stands",

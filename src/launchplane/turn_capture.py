@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any, NamedTuple, cast
 from urllib.parse import urlsplit
 
+from launchplane.secret_scan import REFUSED_TRANSCRIPT
+
 
 class CaptureError(ValueError):
     pass
@@ -157,6 +159,13 @@ def post(base_url: str, token: str, turn: dict[str, str | int]) -> dict[str, int
         )
         with connection.getresponse() as response:
             if response.status != 200:
+                if response.status == 422:
+                    try:
+                        reason = object_value(json.loads(response.read(4096))).get("code")
+                    except ValueError:
+                        reason = None
+                    if reason == "transcript_secret":
+                        raise CaptureError(REFUSED_TRANSCRIPT)
                 raise CaptureError(f"Launchplane refused the turn (HTTP {response.status}).")
             receipt = object_value(json.loads(response.read(4096)))
     expected = sha256(str(turn["text"]).encode()).hexdigest()

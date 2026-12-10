@@ -9,7 +9,7 @@ import pytest
 from docker.errors import APIError
 from requests import Response
 
-from launchplane import job_egress
+from launchplane import container_host, job_egress
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.data_set import RULES_AS_READ, RULES_FILE, login_of
 from launchplane.docker_answers import (
@@ -40,6 +40,8 @@ from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
 from launchplane.product import Product
 from launchplane.proxy import PROXY
+from launchplane.secret_scan import CONFIG, COPY_CONFIG, COPY_MODULE, COPY_SCANNER
+from launchplane.steps import Update
 from launchplane.test_settings import TestEndpoint as Endpoint
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
@@ -292,6 +294,34 @@ def database_made(docker: RecordingDocker) -> ContainerHost:
     host = ContainerHost(docker.as_client(), "test")
     host.create_database("shop", "testing", "d1", DATA_SET_NETWORK, VOLUME, "postgres:18-alpine")
     return host
+
+
+def test_private_scan_installs_its_binary_and_shared_rules_before_start_and_removes_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "scanner"
+    binary.write_bytes(b"fixture executable")
+    monkeypatch.setattr(container_host, "GITLEAKS", binary)
+    docker = RecordingDocker()
+    host = database_made(docker)
+    docker.containers.by_name[DATABASE].answers = [
+        ExecResult(0, json.dumps(RULES_AS_READ).encode()),
+        ExecResult(0, b"[]"),
+        ExecResult(0),
+    ]
+    check = Update(TARGET, f"{WEB}-scrub-check", LINK, ("check",), GENERATION, secret_scan=True)
+
+    assert host.run_once(check).exit_code == 0
+
+    installed = docker.containers.by_name[check.container]
+    files = {
+        str(COPY_SCANNER): binary.read_bytes(),
+        str(COPY_CONFIG): CONFIG.read_bytes(),
+        str(COPY_MODULE): CONFIG.with_name("secret_scan.py").read_bytes(),
+    }
+    assert installed.files == files
+    assert all(installed.calls.index(f"write {name}") < installed.calls.index("start") for name in files)
+    assert installed.removed
 
 
 def given_to(docker: RecordingDocker, holder: str) -> dict[str, str]:

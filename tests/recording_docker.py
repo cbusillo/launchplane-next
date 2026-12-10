@@ -47,10 +47,11 @@ class RecordingContainer:
             raise NotFound(f"Could not find the file {path} in container {self.name}")
         return [tar_of(path.rsplit("/", 1)[1], self.files[path])], {}
 
-    def put_archive(self, folder: str, archive: bytes) -> None:
+    def put_archive(self, folder: str, archive: bytes) -> bool:
         for name, (content, _changed_at) in files_in(archive).items():
             self.calls.append(f"write {folder}/{name}")
             self.files[f"{folder}/{name}"] = content
+        return True
 
     @property
     def attrs(self) -> dict[str, Any]:

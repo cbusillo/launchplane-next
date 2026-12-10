@@ -42,7 +42,7 @@ from launchplane.judge import Judgement, Work, is_loaded_as_written, serving_dat
 from launchplane.plan import Step, own_part_step
 from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
-from launchplane.record import RELEASE_HELD, Asked, Interrupted, Request
+from launchplane.record import RELEASE_HELD, Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.steps import (
@@ -67,7 +67,7 @@ from launchplane.steps import (
 from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Witness
 
-from .backup_work import ProductionStorage, clear_unpublished_copy, production_lanes
+from .backup_work import ProductionStorage, clear_unpublished_copy
 from .backups import AcceptedRelease, InvitationBackup, tested_backup
 from .requests import PREVIEW
 from .store import RequestStore
@@ -416,14 +416,39 @@ class BedLanes(Lanes):
                 raise RefreshWaiting(refusal, "Control administrator")
             if refusal:
                 raise Stopped(refusal)
+        if not accepted.retest and not accepted.invitation.snapshot.is_from_production(serving):
+            raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
+        self.require_release_window(generation)
         check_host_backup()
-        proof = self.require_tested_release(accepted.invitation, retry_generation=generation if accepted.retry else None)
+        proof = self.require_tested_release(
+            accepted.invitation,
+            retry_generation=generation if accepted.retry else None,
+            serving=serving if accepted.retest else None,
+        )
         if not proof.snapshot.is_from_production(serving):
             raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
+        self.require_release_window(generation)
         return proof
 
-    def require_tested_release(self, proof: InvitationBackup, *, retry_generation: str | None = None) -> InvitationBackup:
+    def require_release_window(self, generation: str) -> None:
+        now = datetime.now(UTC)
         try:
+            opening = self.store.release_window(generation, now)
+        except Refused as error:
+            raise RefreshWaiting(str(error), "Control administrator") from error
+        if opening > now:
+            raise RefreshWaiting(f"After hours release waits until {opening.strftime('%Y-%m-%d %H:%M UTC')}.", "Release window")
+
+    def require_tested_release(
+        self,
+        proof: InvitationBackup,
+        *,
+        retry_generation: str | None = None,
+        serving: RunningInstance | None = None,
+    ) -> InvitationBackup:
+        try:
+            if retry_generation and serving is not None and not proof.snapshot.is_from_production(serving):
+                raise RefreshWaiting("Refresh testing to the earlier build on current production data.", "Testing operator")
             self.require_invitation_backup(proof)
             return proof
         except RefreshWaiting as waiting:
@@ -433,7 +458,7 @@ class BedLanes(Lanes):
                 testing = self.testing_for_invitation(proof.product, proof.build)
             except Stopped:
                 raise waiting from None
-        tested, _ = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC))
+        tested, _ = self.tested_proof(testing, proof.registration, proof.build, datetime.now(UTC), production=serving)
         if tested is None:
             raise RefreshWaiting("The refreshed testing copy needs a verified backup.", "Testing operator")
         proof = replace(tested, invited_at=proof.invited_at)
@@ -784,13 +809,9 @@ class BedLanes(Lanes):
 
     @override
     def end_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
-        if lane != "production":
-            return super().end_maintenance(product, lane, witness)
-        connection = ProductionStorage.for_product(self.store, product)
-        if connection is None:
-            raise NeedsOperator("Connect the production host to end its maintenance.")
-        with connection.open(self.scratch) as host:
-            return production_lanes(connection, host, self.store, product).end_maintenance(product, lane, witness)
+        if lane == "production":
+            raise Stopped("Reopen production through the gated release recovery.")
+        return super().end_maintenance(product, lane, witness)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         product = Product()
@@ -834,16 +855,12 @@ class BedLanes(Lanes):
     @contextmanager
     def production_lane(self, product: str, generation: str) -> Generator[Lanes | None]:
         accepted = self.store.accepted_release(generation)
-        reopening = accepted is None and self.store.is_production_reopen(product, generation)
-        if not reopening and (accepted is None or accepted.invitation.product != product):
+        if accepted is None or accepted.invitation.product != product:
             yield None
             return
         connection = ProductionStorage.for_product(self.store, product)
         if connection is None:
             raise NeedsOperator("Connect the production host so Launchplane can confirm the request.")
         with connection.open(self.scratch) as host:
-            if accepted is None:
-                yield production_lanes(connection, host, self.store, product)
-            else:
-                description = accepted.description
-                yield Lanes(host, connection.proxy(host), lambda _product: description)
+            description = accepted.description
+            yield Lanes(host, connection.proxy(host), lambda _product: description)

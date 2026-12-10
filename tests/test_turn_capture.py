@@ -1,10 +1,35 @@
 import json
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
+from typing import IO
 
 import pytest
 
+from launchplane.secret_scan import SecretScanUnavailable, scan
 from launchplane.turn_capture import CaptureError, capture
+
+
+def test_a_missing_scanner_cannot_return_a_clean_result(tmp_path: Path) -> None:
+    def write(stream: IO[bytes]) -> None:
+        stream.write(b"Save this transcript.")
+
+    with pytest.raises(SecretScanUnavailable):
+        scan(write, binary=tmp_path / "missing-scanner", timeout=1)
+
+
+def test_the_scanner_timeout_also_bounds_writing_to_its_input(tmp_path: Path) -> None:
+    binary = tmp_path / "stalled-scanner"
+    binary.write_text("#!/bin/sh\nexec /bin/sleep 20\n")
+    binary.chmod(0o700)
+
+    def write(stream: IO[bytes]) -> None:
+        stream.write(b"message\n" * 200000)
+
+    started = monotonic()
+    with pytest.raises(SecretScanUnavailable):
+        scan(write, binary=binary, timeout=1)
+    assert monotonic() - started < 5
 
 
 def save(path: Path, *rows: dict[str, object]) -> bytes:
