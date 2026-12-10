@@ -265,6 +265,7 @@ class TestReleaseReviews(HttpCase):
         production.read.return_value.lane.return_value.active = active
         description = self.store.description(self.product).model_copy(update={"database": Database(image="postgres:18")})
         with (
+            patch.object(self.env.cr, "rollback"),
             patch.object(release_reviews, "lane_host", return_value=attached),
             patch.object(release_reviews.ProductionStorage, "for_product", return_value=source),
             patch.object(release_reviews, "BedLanes", return_value=observed),
