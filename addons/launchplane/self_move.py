@@ -256,6 +256,8 @@ class BedLanes(Lanes):
                 )
 
             def verify(action: VerifyReleaseBackup) -> None:
+                if not isinstance(proof, InvitationBackup):
+                    raise Stopped("The website release candidate has unexpected testing data.")
                 self.verify_release_testing(action, proof, check_host_backup)
                 if reopened and not action.switching:
                     save_wait(None)
@@ -385,13 +387,8 @@ class BedLanes(Lanes):
         return serving, writes
 
     def verify_release_testing(
-        self, action: VerifyReleaseBackup, proof: ReleaseInvitation, check_host_backup: Callable[[], None]
+        self, action: VerifyReleaseBackup, proof: InvitationBackup, check_host_backup: Callable[[], None]
     ) -> None:
-        if isinstance(proof, WebsiteInvitation):
-            if action.facts.data_set:
-                raise Stopped("Production has a data set. Request a new release review.")
-            check_host_backup()
-            return
         if not proof.snapshot.is_from_production(action.facts):
             raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
         if action.switching:
@@ -423,26 +420,21 @@ class BedLanes(Lanes):
                 raise Stopped(refusal)
         invitation = accepted.invitation
         if isinstance(invitation, WebsiteInvitation):
-            if (
-                serving.data_set is not None
-                or accepted.description.database is not None
-                or accepted.description.run.files is not None
-            ):
+            if serving.data_set is not None:
                 raise Stopped("Production has a data set. Request a new release review.")
         elif not accepted.retest and not invitation.snapshot.is_from_production(serving):
             raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
         self.require_release_window(generation)
         check_host_backup()
-        if isinstance(invitation, WebsiteInvitation):
-            self.require_release_window(generation)
-            return invitation
-        proof = self.require_tested_release(
-            invitation,
-            retry_generation=generation if accepted.retry else None,
-            serving=serving if accepted.retest else None,
-        )
-        if not proof.snapshot.is_from_production(serving):
-            raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
+        proof = invitation
+        if isinstance(invitation, InvitationBackup):
+            proof = self.require_tested_release(
+                invitation,
+                retry_generation=generation if accepted.retry else None,
+                serving=serving if accepted.retest else None,
+            )
+            if not proof.snapshot.is_from_production(serving):
+                raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
         self.require_release_window(generation)
         return proof
 

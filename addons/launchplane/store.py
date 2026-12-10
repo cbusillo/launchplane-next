@@ -431,7 +431,7 @@ class RequestStore:
         proof: ReleaseInvitation,
         description: Product,
     ) -> dict[str, object]:
-        if isinstance(proof, WebsiteInvitation) != (description.database is None and description.run.files is None):
+        if isinstance(proof, WebsiteInvitation) != description.stateless:
             raise Refused("The product's database configuration changed. Request a new release review.")
         backup_id, testing_data_set = False, False
         if isinstance(proof, InvitationBackup):
@@ -593,11 +593,17 @@ class RequestStore:
         ):
             raise Refused("The rollback does not match its earlier Client-accepted release.")
         invited = row.invited_at
-        if not isinstance(invited, datetime) or not row.product or not row.accepted_build or row.build != row.accepted_build:
+        if (
+            not isinstance(invited, datetime)
+            or not row.product
+            or not row.accepted_build
+            or row.build != row.accepted_build
+            or not row["accepted_description"]
+        ):
             raise Refused("The accepted release is missing its tested build binding.")
         description = product_description(row["accepted_description"])
         invited = invited.replace(tzinfo=UTC)
-        if description.database is None and description.run.files is None:
+        if description.stateless:
             if backup or row.accepted_testing_data_set or original or review.temporary_hotfix:
                 raise Refused("The website release has unexpected testing data or release authority.")
             proof: ReleaseInvitation = WebsiteInvitation(product.id, row.product, row.accepted_build, invited)
