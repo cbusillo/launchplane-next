@@ -185,12 +185,7 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(AccessError):
             self.product.with_user(admin).write({"production_use": FIRST_LIVE_RELEASE})
 
-        before = self._testing_request(BUILD)
-        with patch.object(release_reviews, "try_lane_turn", return_value=True):
-            self._finish_testing(before, self.reading)
-        status = before["saved_answer"]["release_review"]
-        self.assertTrue(status["standing_acceptance"])
-        release = records(self.env, MoveRequest).browse(status["request"])
+        release = self._queue_prelaunch_release()
         standing: ReleaseReview = release["release_review_id"]
         self.assertEqual(standing["decided_by_id"], director)
         self.assertFalse(standing["notice_id"])
@@ -203,10 +198,7 @@ class TestReleaseReviews(HttpCase):
         if attempt is None:
             raise AssertionError("The worker could not take the prelaunch release.")
         self.store.end(attempt.attempt, Stands.FAILED, None, "The private check failed.", decided=Verdict.NONE)
-        retried = self._testing_request(BUILD)
-        with patch.object(release_reviews, "try_lane_turn", return_value=True):
-            self._finish_testing(retried, self.reading)
-        retry = records(self.env, MoveRequest).browse(retried["saved_answer"]["release_review"]["request"])
+        retry = self._queue_prelaunch_release()
         self.assertNotEqual(retry, release)
         self._finish_production(retry)
         release = retry
@@ -278,6 +270,14 @@ class TestReleaseReviews(HttpCase):
             self.product.sudo().write({"production_use": FIRST_LIVE_RELEASE})
             checked = release_reviews.observe(self.env, self.product, BUILD)
         self.assertEqual((checked.baseline, checked.proof.build), (BUILD, BUILD))
+
+    def _queue_prelaunch_release(self) -> MoveRequest:
+        requested = self._testing_request(BUILD)
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            self._finish_testing(requested, self.reading)
+        answer = requested["saved_answer"]["release_review"]
+        self.assertTrue(answer["standing_acceptance"])
+        return records(self.env, MoveRequest).browse(answer["request"])
 
     def _finish_production(self, row: MoveRequest, *, data_set: str = "before-live") -> None:
         taken = self.store.take_up(row.ids[0])
@@ -1489,12 +1489,7 @@ class TestReleaseReviews(HttpCase):
         self.product.sudo().write({"production_use": PRELAUNCH})
         self._director()
         records(self.env, ReleaseReview).browse(self.number).write({"production_use": FIRST_LIVE_RELEASE, "decision": "reject"})
-        requested = self._testing_request(BUILD)
-        with patch.object(release_reviews, "try_lane_turn", return_value=True):
-            self._finish_testing(requested, self.reading)
-        answer = requested["saved_answer"]["release_review"]
-        self.assertTrue(answer["standing_acceptance"])
-        release = records(self.env, MoveRequest).browse(answer["request"])
+        release = self._queue_prelaunch_release()
         with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNone(refusal)
 
