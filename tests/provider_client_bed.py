@@ -35,6 +35,15 @@ def source_package(name: str, folder: Path) -> None:
     sys.modules[name] = package
 
 
+def shopify_package(opw: Path) -> str:
+    name = "odoo.addons.shopify_sync"
+    folder = opw / "addons/shopify_sync"
+    source_package(name, folder)
+    source_package(f"{name}.services", folder / "services")
+    source_package(f"{name}.services.shopify", folder / "services/shopify")
+    return f"{name}.services.shopify"
+
+
 def bed_service(name: str, origin: str, account: dict[str, str | bool | int]) -> TestService:
     address = urlsplit(origin)
     assert address.hostname is not None and address.port is not None
@@ -59,9 +68,8 @@ def bed_service(name: str, origin: str, account: dict[str, str | bool | int]) ->
 
 
 def check_shopify(opw: Path, service: TestService, access: FixtureAccess) -> None:
-    package = "fixture_shopify"
-    source_package(package, opw / "addons/shopify_sync/services/shopify/gql")
-    module = importlib.import_module(f"{package}.client")
+    package = shopify_package(opw)
+    module = importlib.import_module(f"{package}.gql.client")
     with module.Client(
         url=f"{service.parameters['fixture.origin']}/admin/api/2026-10/graphql.json", headers={"X-Shopify-Access-Token": access.key}
     ) as client:
@@ -105,11 +113,7 @@ def check_printnode(shared: Path, service: TestService, access: FixtureAccess) -
 
 
 def check_shipstation(opw: Path, service: TestService, access: FixtureAccess) -> None:
-    prefix = "odoo.addons.shopify_sync"
-    folder = opw / "addons/shopify_sync"
-    source_package(prefix, folder)
-    source_package(f"{prefix}.services", folder / "services")
-    source_package(f"{prefix}.services.shopify", folder / "services/shopify")
+    shopify_package(opw)
     module = load_client("fixture_shipstation", opw / "addons/shipstation_connector/services/client.py")
     with patch.object(module, "API_BASE_URL", f"{service.parameters['fixture.origin']}/v2"):
         labels = module.ShipStationClient(access.key).read_labels(datetime(2026, 12, 1, tzinfo=UTC))
@@ -127,6 +131,17 @@ def check_quickbooks(cm: Path, service: TestService, access: FixtureAccess) -> N
         grant = module.refresh_authorization(access.client, access.key, access.refresh, caller)
         company = module.QuickBooksOnline("sandbox", "42", grant["access_token"], caller).read("CompanyInfo", "42")
     assert company["CompanyName"] == service.account["name"]
+
+
+def check_timexpress(cm: Path, host: str, password: str) -> None:
+    service = bed_service("timexpress", f"tcp://{host}:1433", {"badge": "fixture-badge", "employee": "42"})
+    module = load_client("fixture_timexpress", cm / "addons/cm_data_import/services/timexpress.py")
+    target = service.destination
+    client = module.TimeXpressConnection(str(target.address), "fixture_reader", password, target.port)
+    batch = module.read_increment(client, (0, 0))
+    assert batch.badges == [(service.account["badge"], service.account["employee"])]
+    assert {row["source"] for row in batch.punches} == {"timexpress", "timexpress_deleted"}
+    assert module.read_present_punch_ids(client, ["41", "99"]) == {"41"}
 
 
 async def check_authentik(shared: Path, host: str) -> None:
@@ -183,9 +198,14 @@ def main() -> None:
     parser.add_argument("--cm", required=True, type=Path)
     parser.add_argument("--shared", required=True, type=Path)
     parser.add_argument("--host", required=True)
+    parser.add_argument("--timexpress-host")
+    parser.add_argument("--timexpress-password-file", type=Path)
     args = parser.parse_args()
     asyncio.run(bed_http_clients(args.opw, args.cm, args.shared, args.host))
     sys.stdout.write("The six HTTP provider clients passed against the declared bed stand-ins.\n")
+    if args.timexpress_host and args.timexpress_password_file:
+        check_timexpress(args.cm, args.timexpress_host, args.timexpress_password_file.read_text().strip())
+        sys.stdout.write("The TimeXpress client passed against the declared TDS stand-in.\n")
 
 
 if __name__ == "__main__":
