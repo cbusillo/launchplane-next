@@ -36,6 +36,7 @@ class AcceptedRelease:
     retry: bool
     review_id: int = 0
     baseline_generation: str | None = None
+    first_live_release: bool = False
 
 
 @dataclass(frozen=True)

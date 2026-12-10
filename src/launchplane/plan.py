@@ -328,6 +328,7 @@ class Move:
     resume_backup: bool = False
     replacement_data_set: str | None = None
     backup_registration: int | None = None
+    first_live_release: bool = False
     original: Product | None = None
     rollback_verified: bool = False
 

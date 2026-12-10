@@ -566,6 +566,7 @@ class Lanes:
         *,
         recover_first: bool = False,
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
+        first_live_release: bool = False,
         check_host_backup: Callable[[], None] | None = None,
         recover_backup: BackupRefusal | None = None,
         resume_backup: Callable[[], None] | None = None,
@@ -596,6 +597,7 @@ class Lanes:
                 recover_first=recover_first,
                 resume_backup=resume_backup is not None,
                 backup_registration=backup[0] if backup else None,
+                first_live_release=first_live_release,
                 original=original,
                 rollback_verified=writes.verified if writes else False,
             )
