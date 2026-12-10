@@ -124,14 +124,14 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
     if row.public_address or production:
         raise MergeRefused("Products with production cannot use the bed merge fixture.")
     description = RequestStore.description(row)
-    source = description.publisher
+    source = description.publishing_source
     if (
         bool(row.director_standing) != internal
-        or description.odoo
+        or (internal and description.odoo)
         or source is None
         or source.repository.casefold() != fixture.repository.casefold()
     ):
-        raise MergeRefused("This bed workflow needs the registered website fixture and its recorded Client.")
+        raise MergeRefused("This bed workflow needs the registered fixture and its recorded Client.")
     return row, source
 
 
@@ -409,6 +409,34 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
     return succeeded(landed, already=already) if not head or head == landed.parents[1] else waiting("Changed head.", "Change author")
 
 
+def reserve_internal_merge(env: api.Environment, fixture: MergeFixture, change: Change, tree: str, reason: str) -> int | Result:
+    with env.registry.cursor() as guard:
+        if not lock_repository(env(cr=guard), fixture.repository_id):
+            return waiting("Another merge is in progress for this repository.", "Launchplane")
+        with env.registry.cursor() as cursor:
+            journal = env(cr=cursor)
+            if review := held_review(journal, fixture):
+                return waiting_on_review(review)
+            receipts = records(journal, MergeReceipt).sudo()
+            if in_flight(receipts, fixture):
+                return waiting("Another merge is in progress for this repository.", "Launchplane")
+            fixture_source(journal, fixture, fixture.product, internal=True)
+            receipt = receipts.create(
+                {
+                    "repository": str(fixture.repository_id),
+                    "change": change.number,
+                    "target": change.target,
+                    "head": change.head,
+                    "base": change.base,
+                    "tree": tree,
+                    "reason": reason,
+                    "actor_id": env.uid,
+                    "finished": False,
+                }
+            )
+            return receipt.ids[0]
+
+
 def evaluate_attempt(receipts: MergeReceipt, host: MergeHost, source: Publisher, change: Change, head: str, reason: str) -> Result:
     if head and head != change.head:
         return waiting("Changed head. Open the current change before merging.", "Change author")
@@ -417,36 +445,22 @@ def evaluate_attempt(receipts: MergeReceipt, host: MergeHost, source: Publisher,
         return checked
     if not head:
         return Result("ready", "Ready", "Administrator", status=HTTPStatus.OK)
-    if not lock_repository(receipts.env, host.fixture.repository_id):
-        return waiting("Another merge is in progress for this repository.", "Launchplane")
-    if review := held_review(receipts.env, host.fixture):
-        return waiting_on_review(review)
-    if in_flight(receipts, host.fixture):
-        return waiting("Another merge is in progress for this repository.", "Launchplane")
-    fixture_source(receipts.env, host.fixture, host.fixture.product, internal=True)
-    receipt = receipts.create(
-        {
-            "repository": str(host.fixture.repository_id),
-            "change": change.number,
-            "target": change.target,
-            "head": head,
-            "base": change.base,
-            "tree": checked.commit.tree,
-            "reason": reason,
-            "actor_id": receipts.env.uid,
-            "finished": False,
-        }
-    )
-    receipts.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
+    env = receipts.env
+    reserved = reserve_internal_merge(env, host.fixture, change, checked.commit.tree, reason)
+    if isinstance(reserved, Result):
+        return reserved
     try:
         host.merge(change)
     except MergeRefused as error:
-        finish(receipt)
+        with env.registry.cursor() as cursor:
+            finish(records(env(cr=cursor), MergeReceipt).sudo().browse(reserved))
         return waiting(str(error))
     observed = host.change(change.number)
-    if not observed.merged:
-        settle_unmerged(receipt, observed)
-    return reconcile(host, observed, head, receipt, already=False)
+    with env.registry.cursor() as cursor:
+        receipt = records(env(cr=cursor), MergeReceipt).sudo().browse(reserved)
+        if not observed.merged:
+            settle_unmerged(receipt, observed)
+        return reconcile(host, observed, head, receipt, already=False)
 
 
 def run(env: api.Environment, product: str, number: int, head: str = "", reason: str = "") -> Result:

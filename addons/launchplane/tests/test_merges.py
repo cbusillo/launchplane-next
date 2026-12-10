@@ -121,6 +121,25 @@ class TestMerges(TransactionCase):
         self.assertFalse(merges.held_review(self.env, FIXTURE))
         self.assertEqual(admit.call_args.args[-2:], (f"preview-{CHANGE.number}", Publication(1, 1, BUILD)))
 
+    def test_an_odoo_clients_review_uses_the_products_declared_publisher(self) -> None:
+        self._assign_client()
+        self.product["description"] = {
+            "database": {"image": "postgres:16"},
+            "odoo": {
+                "repository": SOURCE.repository,
+                "workflow": SOURCE.workflow,
+                "image": SOURCE.image,
+                "addons_path": ["/odoo/addons"],
+                "modules": ["base"],
+                "attachment": "Fixture",
+                "sha256": "a" * 64,
+            },
+        }
+        self.assertEqual(self._open_review().preview_build, BUILD)
+        self.host.candidate_publication.assert_called_once_with(
+            SOURCE, self.host.change.return_value, self.host.commit.return_value, preview=True
+        )
+
     def test_the_client_approves_the_exact_preview_and_releases_the_hold_before_the_merge(self) -> None:
         client = self._assign_client()
         review = self._open_review()
