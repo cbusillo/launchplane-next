@@ -29,7 +29,7 @@ from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import RequestStore, lock_lane
 
-IDLE_AGE = timedelta(hours=24)
+IDLE_AGE = timedelta(minutes=15)
 VISIT_LOG_LINES = 2000
 _logger = logging.getLogger(__name__)
 
