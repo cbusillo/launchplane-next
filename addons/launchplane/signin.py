@@ -71,7 +71,7 @@ class Users(models.Model):
             if not issuer or url != f"{issuer}jwks/":
                 raise AccessDenied()
         # noinspection PyProtectedMember,PyUnresolvedReferences
-        return cast(object, super()._authentik_published_keys(url))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        return super()._authentik_published_keys(url)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
 
     def _create_user_from_template(self, values: dict[str, Any]) -> models.BaseModel:
         # noinspection PyUnresolvedReferences
@@ -158,8 +158,9 @@ class Users(models.Model):
             if fallback and (fallback == oauth_user["partner_id"] or remove_unused_contact(fallback, oauth_user.ids[0])):
                 oauth_user.sudo().write({"launchplane_fallback_partner_id": False})
         # noinspection PyProtectedMember,PyUnresolvedReferences
-        groups_changed = cast(bool, super()._sync_authentik_groups(oauth_user, validation, provider_id))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        return groups_changed or oauth_user["partner_id"] != previous_contact
+        if super()._sync_authentik_groups(oauth_user, validation, provider_id):  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            return True
+        return oauth_user["partner_id"] != previous_contact
 
     def _link_client(self, user: models.BaseModel, validation: dict[str, Any]) -> None:
         if self.env["launchplane.product"].sudo().search_count([("client_id", "=", user["partner_id"].id)], limit=1):
