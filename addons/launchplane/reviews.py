@@ -36,6 +36,8 @@ class ReleaseReview(models.Model):
         return self.ids == self.search([("product_id", "=", self["product_id"].id)], limit=1).ids
 
     def _was_rejected(self) -> bool:
+        if self.production_use == PRELAUNCH:
+            return False
         return bool(
             self.search_count(
                 [

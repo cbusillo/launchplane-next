@@ -24,7 +24,7 @@ from launchplane.guest_backup import GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verdict
 from launchplane.judge import Work
-from launchplane.product import ProductError
+from launchplane.product import Database, ProductError
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Refused, Stands
 from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
@@ -37,7 +37,7 @@ from ..controllers import current
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_relay import approve_relay, release_asker
-from ..release_reviews import ReleaseReading
+from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
@@ -252,6 +252,31 @@ class TestReleaseReviews(HttpCase):
             self.product.with_user(director).write({"production_use": PRELAUNCH})
         with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNotNone(refusal)
+
+    def test_release_observation_allows_the_current_build_only_for_the_first_live_release(self) -> None:
+        active = self.production_source.model_copy(update={"build": BUILD})
+        attached = Mock(address="tcp://scratch.example", id=0, is_default=True)
+        source = Mock()
+        source.open.return_value = nullcontext(Mock())
+        observed = Mock()
+        observed.testing_for_invitation.return_value.active = active.model_copy(update={"generation": self.reading.testing})
+        observed.tested_proof.return_value = (self.proof, [])
+        production = Mock()
+        production.read.return_value.lane.return_value.active = active
+        description = self.store.description(self.product).model_copy(update={"database": Database(image="postgres:18")})
+        with (
+            patch.object(release_reviews, "lane_host", return_value=attached),
+            patch.object(release_reviews.ProductionStorage, "for_product", return_value=source),
+            patch.object(release_reviews, "BedLanes", return_value=observed),
+            patch.object(release_reviews, "Lanes", return_value=production),
+            patch.object(release_reviews, "TraefikProxy"),
+            patch.object(RequestStore, "description", return_value=description),
+        ):
+            with cast(TestCase, self).assertRaises(ReviewNotReady):
+                release_reviews.observe(self.env, self.product, BUILD)
+            self.product.sudo().write({"production_use": FIRST_LIVE_RELEASE})
+            checked = release_reviews.observe(self.env, self.product, BUILD)
+        self.assertEqual((checked.baseline, checked.proof.build), (BUILD, BUILD))
 
     def _finish_production(self, row: MoveRequest, *, data_set: str = "before-live") -> None:
         taken = self.store.take_up(row.ids[0])
@@ -1440,6 +1465,36 @@ class TestReleaseReviews(HttpCase):
         row = records(self.env, MoveRequest).browse(number)
         self.assertEqual(row["rollback_to_id"], fixture.target)
         with self.store.release_permission(str(row.generation)) as refusal:
+            self.assertIsNone(refusal)
+        self._finish_production(row, data_set="first-fallback")
+        serving = fixture.active.model_copy(update={"build": row.build, "generation": row.generation, "data_set": "first-fallback"})
+        proof = self._rollback_proof(serving, str(fixture.original.build), "second-live")
+        testing = self._testing_request(proof.build, requested=False)
+        testing.stands = Stands.DONE
+        reading = replace(
+            fixture.reading,
+            proof=proof,
+            testing=str(testing.generation),
+            baseline=str(row.build),
+            original=str(row.generation),
+        )
+        with patch.object(release_reviews, "current_production", return_value=serving):
+            later = release_reviews.publish_review(self.env, self.product, reading, "Another live release")
+        later_release = self._checked_release(later, proof, "second-live")
+        self.assertEqual(self.store.rollback_target(later_release), fixture.target)
+        self.assertIsNone(self.store.release_refusal(self.product, fixture.target["release_review_id"], rollback_from=later_release))
+
+    def test_declining_go_live_does_not_reject_an_internal_prelaunch_release(self) -> None:
+        self.product.sudo().write({"production_use": PRELAUNCH})
+        self._director()
+        records(self.env, ReleaseReview).browse(self.number).write({"production_use": FIRST_LIVE_RELEASE, "decision": "reject"})
+        requested = self._testing_request(BUILD)
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            self._finish_testing(requested, self.reading)
+        answer = requested["saved_answer"]["release_review"]
+        self.assertTrue(answer["standing_acceptance"])
+        release = records(self.env, MoveRequest).browse(answer["request"])
+        with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNone(refusal)
 
     def test_rollback_binds_the_historical_acceptance_to_fresh_testing_and_supersedes_only_on_success(self) -> None:

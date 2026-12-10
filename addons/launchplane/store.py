@@ -462,9 +462,13 @@ class RequestStore:
         return review
 
     @staticmethod
-    def is_first_live_fallback(original: MoveRequest | None, review: ReleaseReview) -> bool:
-        return bool(
-            original and review.production_use == PRELAUNCH and original["release_review_id"].production_use == FIRST_LIVE_RELEASE
+    def is_prelaunch_fallback(original: MoveRequest | None, review: ReleaseReview) -> bool:
+        if not original or review.production_use != PRELAUNCH:
+            return False
+        current: ReleaseReview = original["release_review_id"]
+        baseline: MoveRequest = current["baseline_id"]
+        return current.production_use == FIRST_LIVE_RELEASE or bool(
+            baseline["rollback_of_id"] and baseline["rollback_to_id"]["release_review_id"] == review
         )
 
     @classmethod
@@ -489,7 +493,7 @@ class RequestStore:
         if (
             target["product_id"] != original["product_id"]
             or target.build != previous.build
-            or (review["client_id"] != accepted["client_id"] and not cls.is_first_live_fallback(original, accepted))
+            or (review["client_id"] != accepted["client_id"] and not cls.is_prelaunch_fallback(original, accepted))
         ):
             raise Refused("The earlier release is no longer authorized by this product's Client.")
         return target
@@ -565,7 +569,7 @@ class RequestStore:
     def release_refusal(
         cls, product: ProductRecord, review: ReleaseReview, *, rollback_from: MoveRequest | None = None
     ) -> str | None:
-        fallback = cls.is_first_live_fallback(rollback_from, review)
+        fallback = cls.is_prelaunch_fallback(rollback_from, review)
         authority: ReleaseReview = rollback_from["release_review_id"] if fallback and rollback_from else review
         if (product["director_standing"] and product["production_use"] != PRELAUNCH) or product["client_id"] != authority[
             "client_id"

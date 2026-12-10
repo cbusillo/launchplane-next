@@ -592,11 +592,7 @@ def lane_work_wait(blocker: MoveRequest, env: api.Environment) -> ReviewNotReady
 
 
 def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_work: bool = True) -> dict[str, JsonValue] | None:
-    if (
-        review["product_id"]["client_id"] != review["client_id"]
-        or review["product_id"]["director_standing"]
-        or not review._matches_production_use()  # pyright: ignore[reportPrivateUsage]
-    ):
+    if review["product_id"]["client_id"] != review["client_id"] or review["product_id"]["director_standing"]:
         return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
