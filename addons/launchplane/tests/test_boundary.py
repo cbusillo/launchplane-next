@@ -9,15 +9,18 @@ from zipfile import ZipFile
 
 from odoo import api, models
 from odoo.exceptions import AccessError
+from odoo.orm.models import get_public_method  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
-from launchplane.record import CarriesASecret, Gate, Reply
+from launchplane.instance import Verdict
+from launchplane.record import CarriesASecret, Gate, Reply, Stands
 from launchplane.secret_boundary import SECRET_REMOVED
 
 from .. import backups, boundary, inventory, moves, operations
 from .. import requests as request_model
+from .. import store as store_module
 from ..backup_work import ProductionStorage
 from ..boundary import process_secrets
 from ..executor import CRASH_LIMIT, CRASH_WINDOW_SECONDS, Crash, CrashWindow
@@ -65,6 +68,39 @@ class TestSavedOutcome(TransactionCase):
         with patch.object(store, "open_attempt", return_value=nullcontext(attempt)):
             store.complete(attempt.ids[0], event.ids[0], DetailedReply(made=True, detail=WITNESS))
         self.assertEqual(event["outcome"], {"made": True, "detail": SECRET_REMOVED})
+
+    def test_a_committed_request_and_its_attempt_end_together_after_cancellation_was_asked(self) -> None:
+        ended = datetime(2026, 12, 9, 18, tzinfo=UTC)
+        request = self.env["launchplane.request"].create(
+            {
+                "product": "example",
+                "lane": "testing",
+                "work": "moving",
+                "stands": Stands.WORKING,
+                "cancel_asked_at": ended.replace(tzinfo=None),
+            }
+        )
+        attempt = self.env["launchplane.attempt"].create({"request_id": request.id})
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+        answer = {"outcome": "fixture"}
+        with (
+            patch.object(store, "open_attempt", return_value=nullcontext(attempt)),
+            patch.object(store_module, "datetime") as clock,
+        ):
+            self.assertFalse(store.end(attempt.ids[0], Stands.DONE, answer, None))
+            self.assertFalse(request["ended_at"])
+            self.assertFalse(attempt["ended_at"])
+            clock.now.return_value = ended
+            self.assertTrue(store.end(attempt.ids[0], Stands.DONE, answer, None, decided=Verdict.COMMITTED))
+        self.assertEqual(request["stands"], Stands.DONE)
+        self.assertEqual(request["answer"], answer)
+        self.assertEqual(request["release_verdict"], Verdict.COMMITTED)
+        self.assertEqual(request["ended_at"], ended.replace(tzinfo=None))
+        self.assertEqual(attempt["ended_at"], request["ended_at"])
+
+    def test_odoo_rpc_cannot_bypass_request_locks_and_verdict_checks(self) -> None:
+        with cast(TestCase, self).assertRaises(AccessError):
+            get_public_method(self.env["launchplane.request"], "record_end")
 
     def test_release_notes_also_check_secrets_on_the_separate_production_host(self) -> None:
         salt = "11" * 32

@@ -188,7 +188,7 @@ def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequ
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
     if agent and waiting.filtered(release_bound):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
-    waiting.write({"stands": "replaced", "ended_at": datetime.now(UTC).replace(tzinfo=None)})
+    waiting.record_end(Stands.REPLACED)
     waiting.flush_recordset(["stands"])
     return waiting
 
@@ -312,8 +312,8 @@ def reopen_preview(env: api.Environment, product: str, product_id: int, source: 
         [("product_id", "=", product_id), ("lane", "=", lane), ("work", "=", Work.RETIRE), ("stands", "=", Stands.WAITING)]
     )
     lock_requests(queued)
-    queued.filtered(lambda row: row.stands == Stands.WAITING and automatic_request(row)).write(
-        {"stands": Stands.CANCELLED, "ended_at": datetime.now(UTC).replace(tzinfo=None), "answer": PutBack().model_dump()}
+    queued.filtered(lambda row: row.stands == Stands.WAITING and automatic_request(row)).record_end(
+        Stands.CANCELLED, {"answer": PutBack().model_dump()}
     )
 
 
@@ -1235,7 +1235,7 @@ class RequestStore:
     @staticmethod
     def wait_for_refresh(request: MoveRequest, now: datetime) -> None:
         if request.cancel_asked_at:
-            request.write({"stands": "cancelled", "ended_at": now, "answer": PutBack().model_dump()})
+            request.record_end(Stands.CANCELLED, {"answer": PutBack().model_dump()}, at=now)
             return
         queued = request.search(
             [
@@ -1247,7 +1247,7 @@ class RequestStore:
             limit=1,
         )
         if queued:
-            request.write({"stands": "replaced", "ended_at": now, "replaced_by_id": queued.id})
+            request.record_end(Stands.REPLACED, {"replaced_by_id": queued.id}, at=now)
             return
         request.stands = Stands.WAITING
 
@@ -1434,14 +1434,14 @@ class RequestStore:
                 return False
             now = datetime.now(UTC).replace(tzinfo=None)
             row.write({"ended": stands.value, "ended_at": now})
-            request.write(
+            request.record_end(
+                stands,
                 {
-                    "stands": stands.value,
                     "answer": self.gate.clean(answer),
                     "error": self.gate.clean(error),
-                    "ended_at": now,
                     "release_verdict": decided.value if Work(request.work).switches_route and decided else None,
-                }
+                },
+                at=now,
             )
             if opening is not None:
                 if request.work == Work.MOVE:
@@ -1457,8 +1457,8 @@ class RequestStore:
                     )
                     if stale:
                         lock_requests(stale)
-                        stale.filtered(lambda other: other.stands == Stands.WAITING).write(
-                            {"stands": Stands.REPLACED.value, "replaced_by_id": request.id, "ended_at": now}
+                        stale.filtered(lambda other: other.stands == Stands.WAITING).record_end(
+                            Stands.REPLACED, {"replaced_by_id": request.id}, at=now
                         )
                 save_opening(request, opening, self)
             if stands == Stands.DONE and decided == Verdict.COMMITTED:
@@ -1551,8 +1551,9 @@ class RequestStore:
                     "retry_at": False,
                 }
                 if row.stands == "waiting":
-                    values.update(stands="cancelled", ended_at=now, answer=PutBack().model_dump())
-                row.write(values)
+                    row.record_end(Stands.CANCELLED, values | {"answer": PutBack().model_dump()}, at=now)
+                else:
+                    row.write(values)
             return as_request(row)
 
     def cancel_asked(self, request: int) -> bool:
@@ -1578,5 +1579,5 @@ class RequestStore:
                 return None
             now = datetime.now(UTC).replace(tzinfo=None)
             unfinished.write({"ended": "interrupted", "ended_at": now})
-            row.write({"stands": "failed", "error": GIVEN_UP, "ended_at": now})
+            row.record_end(Stands.FAILED, {"error": GIVEN_UP}, at=now)
             return as_request(row)
