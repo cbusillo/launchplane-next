@@ -249,7 +249,7 @@ def admit_accepted(store: RequestStore, review: ReleaseReview, proof: Invitation
     if release_blocker(blockers, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
     replacement = store.keep_accepted(review, proof, actor)
-    pending._record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
+    pending.record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
     return replacement
 
 

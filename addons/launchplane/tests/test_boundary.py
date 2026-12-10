@@ -9,6 +9,7 @@ from zipfile import ZipFile
 
 from odoo import api, models
 from odoo.exceptions import AccessError
+from odoo.orm.models import get_public_method
 from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
@@ -96,6 +97,10 @@ class TestSavedOutcome(TransactionCase):
         self.assertEqual(request["release_verdict"], Verdict.COMMITTED)
         self.assertEqual(request["ended_at"], ended.replace(tzinfo=None))
         self.assertEqual(attempt["ended_at"], request["ended_at"])
+
+    def test_odoo_rpc_cannot_bypass_request_locks_and_verdict_checks(self) -> None:
+        with cast(TestCase, self).assertRaises(AccessError):
+            get_public_method(self.env["launchplane.request"], "record_end")
 
     def test_release_notes_also_check_secrets_on_the_separate_production_host(self) -> None:
         salt = "11" * 32

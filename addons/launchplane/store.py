@@ -179,7 +179,7 @@ def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequ
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
     if agent and waiting.filtered(release_bound):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
-    waiting._record_end(Stands.REPLACED)
+    waiting.record_end(Stands.REPLACED)
     waiting.flush_recordset(["stands"])
     return waiting
 
@@ -303,7 +303,7 @@ def reopen_preview(env: api.Environment, product: str, product_id: int, source: 
         [("product_id", "=", product_id), ("lane", "=", lane), ("work", "=", Work.RETIRE), ("stands", "=", Stands.WAITING)]
     )
     lock_requests(queued)
-    queued.filtered(lambda row: row.stands == Stands.WAITING and automatic_request(row))._record_end(
+    queued.filtered(lambda row: row.stands == Stands.WAITING and automatic_request(row)).record_end(
         Stands.CANCELLED, {"answer": PutBack().model_dump()}
     )
 
@@ -1215,7 +1215,7 @@ class RequestStore:
     @staticmethod
     def wait_for_refresh(request: MoveRequest, now: datetime) -> None:
         if request.cancel_asked_at:
-            request._record_end(Stands.CANCELLED, {"answer": PutBack().model_dump()}, at=now)
+            request.record_end(Stands.CANCELLED, {"answer": PutBack().model_dump()}, at=now)
             return
         queued = request.search(
             [
@@ -1227,7 +1227,7 @@ class RequestStore:
             limit=1,
         )
         if queued:
-            request._record_end(Stands.REPLACED, {"replaced_by_id": queued.id}, at=now)
+            request.record_end(Stands.REPLACED, {"replaced_by_id": queued.id}, at=now)
             return
         request.stands = Stands.WAITING
 
@@ -1414,7 +1414,7 @@ class RequestStore:
                 return False
             now = datetime.now(UTC).replace(tzinfo=None)
             row.write({"ended": stands.value, "ended_at": now})
-            request._record_end(
+            request.record_end(
                 stands,
                 {
                     "answer": self.gate.clean(answer),
@@ -1437,7 +1437,7 @@ class RequestStore:
                     )
                     if stale:
                         lock_requests(stale)
-                        stale.filtered(lambda other: other.stands == Stands.WAITING)._record_end(
+                        stale.filtered(lambda other: other.stands == Stands.WAITING).record_end(
                             Stands.REPLACED, {"replaced_by_id": request.id}, at=now
                         )
                 save_opening(request, opening, self)
@@ -1531,7 +1531,7 @@ class RequestStore:
                     "retry_at": False,
                 }
                 if row.stands == "waiting":
-                    row._record_end(Stands.CANCELLED, values | {"answer": PutBack().model_dump()}, at=now)
+                    row.record_end(Stands.CANCELLED, values | {"answer": PutBack().model_dump()}, at=now)
                 else:
                     row.write(values)
             return as_request(row)
@@ -1559,5 +1559,5 @@ class RequestStore:
                 return None
             now = datetime.now(UTC).replace(tzinfo=None)
             unfinished.write({"ended": "interrupted", "ended_at": now})
-            row._record_end(Stands.FAILED, {"error": GIVEN_UP}, at=now)
+            row.record_end(Stands.FAILED, {"error": GIVEN_UP}, at=now)
             return as_request(row)
