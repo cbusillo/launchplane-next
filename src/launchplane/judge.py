@@ -579,7 +579,7 @@ def serving_instance(lane: LaneReading) -> RunningInstance | None:
     return web[0]
 
 
-def serving_data_set(lane: LaneReading) -> str | Unread | None:
+def serving_data_set(lane: LaneReading, *, stateless: bool = False) -> str | Unread | None:
     route = lane.route
     asked = f"The data set serving {lane.web_address}"
     if not route.proxy_runs:
@@ -591,7 +591,7 @@ def serving_data_set(lane: LaneReading) -> str | Unread | None:
     instance = lane.active
     if route.in_maintenance and route.sends_visitors_to == BACK_SOON:
         instance = serving_instance(lane)
-    if instance is None or instance.is_update or instance.data_set is None:
+    if instance is None or instance.is_update or (instance.data_set is None and not stateless):
         return Unread(asked=asked, why="the loaded route does not identify a data set")
     return instance.data_set
 

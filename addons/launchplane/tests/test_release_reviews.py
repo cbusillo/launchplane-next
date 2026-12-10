@@ -22,7 +22,7 @@ from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
-from launchplane.instance import InstanceState, LaneBuild, RunningInstance, Verdict
+from launchplane.instance import InstanceState, LaneBuild, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import Database
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Refused, Stands
@@ -31,7 +31,7 @@ from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 
 from .. import hotfix, moves, release_reviews, requests, rollback
-from ..backups import AcceptedRelease, InvitationBackup, receipt
+from ..backups import AcceptedRelease, InvitationBackup, WebsiteInvitation, receipt
 from ..boundary import process_secrets
 from ..controllers import current
 from ..moves import cancellation_permission
@@ -76,7 +76,12 @@ class TestReleaseReviews(HttpCase):
         cls.client = cls._user("release-client")
         cls.other = cls._user("release-other")
         cls.product = records(cls.env, Product).create(
-            {"name": "release-fixture", "client_id": cls.client["partner_id"].id, "responsible_id": cls.env.uid}
+            {
+                "name": "release-fixture",
+                "client_id": cls.client["partner_id"].id,
+                "responsible_id": cls.env.uid,
+                "description": {"database": {"image": "postgres:18"}},
+            }
         )
         cls.store = RequestStore(cls.env.registry, Gate(process_secrets))
         rejection = patch.object(release_reviews, "rejection_store", return_value=cls.store)
@@ -502,16 +507,65 @@ class TestReleaseReviews(HttpCase):
         self.assertIn("disabled", page.text)
         self.assertNotIn("Accept starts the production release", page.text)
 
-    def test_stateless_requested_build_reports_why_no_review_can_open(self) -> None:
+    def test_stateless_release_binds_the_tested_build_and_waits_for_the_production_backup(self) -> None:
+        self.product["description"] = {}
         row = self._testing_request(BUILD)
-        taken = self.store.take_up(row.ids[0])
-        if taken is None:
-            raise AssertionError("The testing request was not taken up.")
-        self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED)
-        row.invalidate_recordset()
-        result = row["answer"]["release_review"]
-        self.assertIn("no data set", result["waiting"])
-        self.assertEqual(result["next_actor"], "Release requester")
+        active = self.production_source.model_copy(update={"data_set": None})
+        candidate = active.model_copy(update={"lane": "testing", "build": BUILD, "generation": str(row.generation)})
+        route = LaneRoute(LoadedRoute(candidate.container, RouteStatus.ENABLED), None)
+        testing = LaneReading(self.proof.product, "testing", route, instances=(candidate,))
+        attached = Mock(address="tcp://scratch.example", id=0, is_default=True)
+        storage = Mock()
+        storage.open.return_value = nullcontext(Mock())
+        production = Mock()
+        production.read.return_value.lane.return_value.active = active
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        with (
+            patch.object(self.env.cr, "rollback"),
+            patch.object(release_reviews, "lane_host", return_value=attached),
+            patch.object(release_reviews.ProductionStorage, "for_product", return_value=storage),
+            patch.object(release_reviews, "BedLanes", return_value=lanes),
+            patch.object(release_reviews, "Lanes", return_value=production),
+            patch.object(release_reviews, "TraefikProxy"),
+            patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=testing))),
+            patch.object(lanes, "tested_proof") as restore,
+        ):
+            with TestCase.assertRaises(cast(TestCase, self), Stopped):
+                release_reviews.observe(self.env, self.product, BASELINE)
+            reading = release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+        restore.assert_not_called()
+        self.assertIsInstance(reading.proof, WebsiteInvitation)
+
+        with patch.object(release_reviews, "current_production", return_value=active):
+            self._finish_testing(row, reading)
+        review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
+        self.assertFalse(review["backup_id"])
+        self.assertEqual(review["testing_id"], row)
+        with TestCase.assertRaises(cast(TestCase, self), ReviewNotReady):
+            release_reviews.match_review(review, replace(reading, testing=self.reading.testing))
+        with TestCase.assertRaises(cast(TestCase, self), ReviewNotReady):
+            release_reviews.match_review(review, replace(reading, original=str(row.generation)))
+
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=reading),
+        ):
+            answer = self._post("accept", number=review.ids[0])
+        self.assertEqual(answer.status_code, 202, answer.text)
+        release = records(self.env, MoveRequest).browse(answer.json()["request"])
+        self.assertEqual(release.build, BUILD)
+        self.assertFalse(release["accepted_backup_id"])
+        accepted = self.store.accepted_release(str(release.generation))
+        if accepted is None:
+            raise AssertionError("The accepted website release could not be read.")
+        check = Mock(side_effect=RefreshWaiting("Waiting for its checked PBS backup.", "Launchplane"))
+        with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+            lanes.require_release_start(accepted, active, str(release.generation), check)
+        check.assert_called_once()
+        check.side_effect = None
+        self.assertEqual(lanes.require_release_start(accepted, active, str(release.generation), check), reading.proof)
 
     def test_reassigning_the_client_while_testing_requires_a_new_release_request(self) -> None:
         row = self._testing_request(BUILD)
@@ -1566,7 +1620,7 @@ class TestReleaseReviews(HttpCase):
         now = datetime.now(UTC)
         self.assertEqual(self.store.release_window(str(row.generation), now), now)
         accepted = self.store.accepted_release(str(row.generation))
-        if accepted is None:
+        if accepted is None or not isinstance(accepted.invitation, InvitationBackup):
             raise AssertionError("The rollback did not have a release binding.")
         self.assertTrue(accepted.retest)
         lanes = object.__new__(BedLanes)
@@ -1584,7 +1638,7 @@ class TestReleaseReviews(HttpCase):
         ):
             lanes.require_release_start(accepted, fixture.active, str(row.generation), Mock())
         refreshed = self.store.accepted_release(str(row.generation))
-        if refreshed is None:
+        if refreshed is None or not isinstance(refreshed.invitation, InvitationBackup):
             raise AssertionError("The rollback lost its verified release binding.")
         self.assertTrue(refreshed.invitation.snapshot.is_from_production(fixture.active))
 
@@ -1720,6 +1774,8 @@ class TestReleaseReviews(HttpCase):
             lanes = object.__new__(BedLanes)
             lanes.store = self.store
             guest = Mock()
+            if not isinstance(fixture.reading.proof, InvitationBackup):
+                raise AssertionError("The rollback fixture has no testing restore.")
             guest.checked_archives.return_value = [fixture.reading.proof.snapshot]
             with patch.object(lanes, "production_pbs", return_value=nullcontext(guest)):
                 check = Mock()

@@ -68,7 +68,7 @@ from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Witness
 
 from .backup_work import ProductionStorage, clear_unpublished_copy
-from .backups import AcceptedRelease, InvitationBackup, tested_backup
+from .backups import AcceptedRelease, InvitationBackup, ReleaseInvitation, WebsiteInvitation, tested_backup
 from .requests import PREVIEW
 from .store import RequestStore
 
@@ -135,15 +135,15 @@ class BedLanes(Lanes):
             wait = self.store.invitation_refresh(env, asked, registration)
         raise RefreshWaiting(str(wait["waiting"]), str(wait["next_actor"]))
 
-    def testing_for_invitation(self, product: str, build: str) -> LaneReading:
+    def testing_for_invitation(self, product: str, build: str, *, stateless: bool = False) -> LaneReading:
         testing = self.read(Scope(lane=(product, "testing"), web_addresses=True)).lane(product, "testing")
-        data_set = serving_data_set(testing)
+        data_set = serving_data_set(testing, stateless=stateless)
         if isinstance(data_set, Unread):
             raise RefreshWaiting(str(data_set), "Testing operator")
         if (failure := testing.web_address_failure) and failure.unconfirmed:
             raise RefreshWaiting(failure.why, "Testing operator")
         active = testing.active
-        if active is None or active.build != build or active.other_image or data_set is None or failure:
+        if active is None or active.build != build or active.other_image or (data_set is None) != stateless or failure:
             raise Stopped("The requested build must pass testing before its invitation.")
         return testing
 
@@ -289,7 +289,7 @@ class BedLanes(Lanes):
         target: LaneBuild,
         lane: LaneReading,
         serving: RunningInstance | None,
-        proof: InvitationBackup,
+        proof: ReleaseInvitation,
         witness: Witness,
     ) -> None:
         try:
@@ -385,8 +385,13 @@ class BedLanes(Lanes):
         return serving, writes
 
     def verify_release_testing(
-        self, action: VerifyReleaseBackup, proof: InvitationBackup, check_host_backup: Callable[[], None]
+        self, action: VerifyReleaseBackup, proof: ReleaseInvitation, check_host_backup: Callable[[], None]
     ) -> None:
+        if isinstance(proof, WebsiteInvitation):
+            if action.facts.data_set:
+                raise Stopped("Production has a data set. Request a new release review.")
+            check_host_backup()
+            return
         if not proof.snapshot.is_from_production(action.facts):
             raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
         if action.switching:
@@ -404,7 +409,7 @@ class BedLanes(Lanes):
 
     def require_release_start(
         self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
-    ) -> InvitationBackup:
+    ) -> ReleaseInvitation:
         if (
             serving is None
             or serving.build != accepted.baseline
@@ -416,12 +421,23 @@ class BedLanes(Lanes):
                 raise RefreshWaiting(refusal, "Control administrator")
             if refusal:
                 raise Stopped(refusal)
-        if not accepted.retest and not accepted.invitation.snapshot.is_from_production(serving):
+        invitation = accepted.invitation
+        if isinstance(invitation, WebsiteInvitation):
+            if (
+                serving.data_set is not None
+                or accepted.description.database is not None
+                or accepted.description.run.files is not None
+            ):
+                raise Stopped("Production has a data set. Request a new release review.")
+        elif not accepted.retest and not invitation.snapshot.is_from_production(serving):
             raise Stopped("The checked testing data predates the production release. Refresh testing and request a new review.")
         self.require_release_window(generation)
         check_host_backup()
+        if isinstance(invitation, WebsiteInvitation):
+            self.require_release_window(generation)
+            return invitation
         proof = self.require_tested_release(
-            accepted.invitation,
+            invitation,
             retry_generation=generation if accepted.retry else None,
             serving=serving if accepted.retest else None,
         )
