@@ -120,8 +120,9 @@ class TestDecisions(TransactionCase):
         self.assertEqual(turn.text, " Agree. ")
 
     def test_answer_refuses_a_credential_in_the_recommendation_before_saving_a_turn(self) -> None:
-        self.question.recommendation = f"Authorization: Bearer {invented_token(42)}"
-        question = self.question.with_user(self.director)
+        question = self.questions.create(
+            {"subject": "Pick a name", "recommendation": f"Authorization: Bearer {invented_token(42)}", "step": "41"}
+        ).with_user(self.director)
         with self._session(self.director.id), TestCase.assertRaises(self, UserError):
             question.action_answer("Agree.")
         self.assertFalse(records(self.env, decisions.Turn).sudo().search([("session", "=", str(question.id))]))
