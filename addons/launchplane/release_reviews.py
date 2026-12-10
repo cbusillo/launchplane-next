@@ -624,15 +624,18 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
     if isinstance(proof, InvitationBackup) and proof.snapshot.needs_refresh_at(datetime.now(UTC)):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
     backup: Backup = review["backup_id"]
-    if review["testing_id"].generation != reading.testing:
-        raise ReviewNotReady("The build serving testing changed. Request a new release review.", "Testing operator")
+    same_testing = review["testing_id"].generation == reading.testing
     if isinstance(proof, InvitationBackup):
-        if backup != reading.store.backup_record(backup, proof.registration, proof.snapshot) or not reading.store.matches_testing(
-            backup, proof
+        if (
+            not same_testing
+            or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
+            or not reading.store.matches_testing(backup, proof)
         ):
             raise ReviewNotReady("The checked testing restore changed. Request a new release review.", "Testing operator")
     elif backup:
         raise ReviewNotReady("Testing no longer has the data set in the review. Request a new release review.", "Testing operator")
+    elif not same_testing:
+        raise ReviewNotReady("The build serving testing changed. Request a new release review.", "Testing operator")
     invited = review["invited_at"]
     if not isinstance(invited, datetime):
         raise Refused("The tested backup's review time could not be confirmed.")

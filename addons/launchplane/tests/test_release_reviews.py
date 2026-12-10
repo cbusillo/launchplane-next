@@ -20,7 +20,7 @@ import launchplane.git_host as git_host
 from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError
-from launchplane.guest_backup import GuestBackupTaskFailed
+from launchplane.guest_backup import GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import InstanceState, LaneBuild, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance, Verdict
 from launchplane.judge import Work
@@ -515,6 +515,7 @@ class TestReleaseReviews(HttpCase):
         route = LaneRoute(LoadedRoute(candidate.container, RouteStatus.ENABLED), None)
         testing = LaneReading(self.proof.product, "testing", route, instances=(candidate,))
         attached = Mock(address="tcp://scratch.example", id=0, is_default=True)
+        attached.connect.return_value.secrets_seen.return_value = ()
         storage = Mock()
         storage.open.return_value = nullcontext(Mock())
         production = Mock()
@@ -566,6 +567,27 @@ class TestReleaseReviews(HttpCase):
         check.assert_called_once()
         check.side_effect = None
         self.assertEqual(lanes.require_release_start(accepted, active, str(release.generation), check), reading.proof)
+
+    def test_stateless_production_needs_a_checked_lxc_snapshot_after_the_pbs_backup(self) -> None:
+        active = self.production_source.model_copy(update={"data_set": None})
+        lane = LaneReading(active.product, "production", LaneRoute(None, None))
+        target = LaneBuild(product=active.product, lane="production", build=BUILD, settings_revision=active.settings_revision)
+        proof = WebsiteInvitation(self.proof.registration, active.product, BUILD, self.proof.invited_at)
+        source = Mock()
+        guest = source.open_guest_backup.return_value
+        guest.start_backup.return_value = self.proof.snapshot
+        guest.snapshot.return_value = None
+        guest.check_snapshot.side_effect = GuestBackupError("The fixture snapshot could not be verified.")
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        with (
+            patch.object(self.store, "release_backup_task", return_value=None),
+            TestCase.assertRaises(cast(TestCase, self), RefreshWaiting),
+        ):
+            lanes.check_release_backup(source, target, lane, active, proof, Mock(generation="website-release"))
+        source.lane_storage.assert_not_called()
+        guest.start_backup.assert_called_once()
+        guest.check_snapshot.assert_called_once()
 
     def test_reassigning_the_client_while_testing_requires_a_new_release_request(self) -> None:
         row = self._testing_request(BUILD)
@@ -722,7 +744,8 @@ class TestReleaseReviews(HttpCase):
     @contextmanager
     def _routine_publisher(self) -> Generator[tuple[models.BaseModel, dict[str, str]]]:
         self.product["description"] = {
-            "publisher": {"repository": "owner/site", "workflow": ".github/workflows/build.yml", "image": "ghcr.io/owner/site"}
+            "publisher": {"repository": "owner/site", "workflow": ".github/workflows/build.yml", "image": "ghcr.io/owner/site"},
+            "database": {"image": "postgres:18"},
         }
         # noinspection PyUnnecessaryCast
         agent = cast(models.BaseModel, new_test_user(self.env, login="routine-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]

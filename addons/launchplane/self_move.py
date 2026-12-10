@@ -294,7 +294,7 @@ class BedLanes(Lanes):
     ) -> None:
         try:
             guest = source.open_guest_backup()
-            if guest is not None:
+            if guest is not None and isinstance(proof, InvitationBackup):
                 guest.bind_data_volume(source.lane_storage().filesystem())
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
