@@ -13,7 +13,7 @@ from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.backup import FRESHNESS
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import RunningInstance
+from launchplane.instance import LaneReading, RunningInstance
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
@@ -22,7 +22,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from .backup_work import ProductionStorage
-from .backups import Backup, InvitationBackup
+from .backups import Backup, InvitationBackup, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
 from .controllers import current, has_browser_session, json_response
@@ -43,7 +43,7 @@ CLIENT_CHANGED = "Ask again for a release to the product's current Client."
 @dataclass(frozen=True)
 class ReleaseReading:
     store: RequestStore
-    proof: InvitationBackup
+    proof: ReleaseInvitation
     testing: str
     baseline: str
     original: str
@@ -61,8 +61,10 @@ def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
 
 def observe(env: api.Environment, product: Product, build: str, *, inviting: bool = False) -> ReleaseReading:
     name = str(product.name)
-    if RequestStore.description(product).database is None:
-        raise ReviewNotReady("This product has no data set. Website release reviews are not supported yet.", "Release requester")
+    description = RequestStore.description(product)
+    stateless = description.stateless
+    if not stateless and description.database is None:
+        raise ReviewNotReady("A website with stored files needs testing restore support before release.", "Release requester")
     if not SLUG.fullmatch(name) or not DIGEST.fullmatch(build.rsplit("@", 1)[-1]):
         raise Refused("The release needs a verified immutable image.")
     testing = lane_host(env, name, "testing")
@@ -76,7 +78,7 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
     with closing(host.client):
         store = RequestStore(registry, Gate(host), host_id=testing.id, default=testing.is_default)
         lanes = BedLanes(host, TraefikProxy(host, attached_address=None if testing.is_default else testing.address), store)
-        serving = lanes.testing_for_invitation(name, build)
+        serving = lanes.testing_for_invitation(name, build, stateless=stateless)
         storage = ProductionStorage.for_product(store, name)
         if storage is None:
             raise Refused("Production needs a separate backup source.")
@@ -88,20 +90,36 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             original = production.lane(name, "production").active
             host.read_secrets()
             source.read_secrets()
-        original_build = original.build if original is not None else None
-        if original is None or not isinstance(original_build, str) or not original_build or original.other_image:
+        if original is None or not original.build or original.other_image:
             raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
+        original_build = str(original.build)
         if original_build == build and not first_live:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
-        if inviting:
-            proof = lanes.invitation_backup(name, build, datetime.now(UTC), defer=True, testing=serving, production=original)
-        else:
-            proof, _ = lanes.tested_proof(serving, registration, build, datetime.now(UTC), production=original)
-            if proof is None:
-                raise ReviewNotReady(
-                    "Refresh testing from a fresh, verified backup of the data serving production.", "Testing operator"
-                )
+        proof = invitation_evidence(lanes, serving, original, registration, build, stateless=stateless, inviting=inviting)
         return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts)
+
+
+def invitation_evidence(
+    lanes: BedLanes,
+    testing: LaneReading,
+    production: RunningInstance,
+    registration: int,
+    build: str,
+    *,
+    stateless: bool,
+    inviting: bool,
+) -> ReleaseInvitation:
+    now = datetime.now(UTC)
+    if stateless:
+        if production.data_set is not None:
+            raise ReviewNotReady("Production still has a data set. Verify the product's release configuration.", "Testing operator")
+        return WebsiteInvitation(registration, production.product, build, now)
+    if inviting:
+        return lanes.invitation_backup(production.product, build, now, defer=True, testing=testing, production=production)
+    proof, _ = lanes.tested_proof(testing, registration, build, now, production=production)
+    if proof is None:
+        raise ReviewNotReady("Refresh testing from a fresh, verified backup of the data serving production.", "Testing operator")
+    return proof
 
 
 class ReviewNotReady(Refused):
@@ -161,7 +179,12 @@ def publish_review(
         raise ReviewNotReady(
             "Could not confirm production for this review. Request the review again.", "Testing operator"
         ) from error
-    if current_source.generation != reading.original or not proof.snapshot.is_from_production(current_source):
+    matches_source = (
+        proof.snapshot.is_from_production(current_source)
+        if isinstance(proof, InvitationBackup)
+        else current_source.data_set is None and current_source.build == reading.baseline
+    )
+    if current_source.generation != reading.original or not matches_source:
         raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
     model = records(env, MoveRequest)
     testing = completed(model, product, "testing", reading.testing)
@@ -593,22 +616,28 @@ def save_decision(
         return reply_for(review, admitted=reading is not None)
 
 
-def match_review(review: ReleaseReview, reading: ReleaseReading) -> InvitationBackup:
+def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvitation:
     proof = reading.proof
     product: Product = review["product_id"]
     if reading.baseline != review.baseline or review["baseline_id"].generation != reading.original:
         raise ReviewNotReady("Production changed. Request a new release review.", "Release requester")
     if proof.registration != product.id or proof.build != review.build or assignments(review.env, product) != reading.hosts:
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")
-    if proof.snapshot.needs_refresh_at(datetime.now(UTC)):
+    if isinstance(proof, InvitationBackup) and proof.snapshot.needs_refresh_at(datetime.now(UTC)):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
     backup: Backup = review["backup_id"]
-    if (
-        review["testing_id"].generation != reading.testing
-        or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
-        or not reading.store.matches_testing(backup, proof)
-    ):
-        raise ReviewNotReady("The checked testing restore changed. Request a new release review.", "Testing operator")
+    same_testing = review["testing_id"].generation == reading.testing
+    if isinstance(proof, InvitationBackup):
+        if (
+            not same_testing
+            or backup != reading.store.backup_record(backup, proof.registration, proof.snapshot)
+            or not reading.store.matches_testing(backup, proof)
+        ):
+            raise ReviewNotReady("The checked testing restore changed. Request a new release review.", "Testing operator")
+    elif backup:
+        raise ReviewNotReady("Testing no longer has the data set in the review. Request a new release review.", "Testing operator")
+    elif not same_testing:
+        raise ReviewNotReady("The build serving testing changed. Request a new release review.", "Testing operator")
     invited = review["invited_at"]
     if not isinstance(invited, datetime):
         raise Refused("The tested backup's review time could not be confirmed.")
@@ -616,6 +645,8 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> InvitationBa
 
 
 def check_review_age(review: ReleaseReview) -> None:
+    if not review["backup_id"]:
+        return
     captured = review["backup_id"]["captured_at"]
     if not isinstance(captured, datetime) or captured.replace(tzinfo=UTC) + FRESHNESS < datetime.now(UTC):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
