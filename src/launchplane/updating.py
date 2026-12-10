@@ -373,7 +373,9 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
     if protected and receiving is None:
         return Stop("Production has no serving data to back up before this release.")
     if receiving is None or (
-        receiving.build == move.target.build and (not protected or receiving.settings_revision == move.target.settings_revision)
+        receiving.build == move.target.build
+        and not move.first_live_release
+        and (not protected or receiving.settings_revision == move.target.settings_revision)
     ):
         return plan.decide_move(move, cancel)
     if protected and backup_facts(move, receiving.data_set) is None:

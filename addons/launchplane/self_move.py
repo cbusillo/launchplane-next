@@ -267,6 +267,7 @@ class BedLanes(Lanes):
                     witness.attempt,
                     witness,
                     backup=(proof.registration, verify),
+                    first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
                     recover_backup=recovering,
                     resume_backup=partial(save_wait, wait, resuming=True) if reopened else None,

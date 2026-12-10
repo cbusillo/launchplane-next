@@ -5,6 +5,7 @@
         <field name="arch" type="xml">
             <form><sheet><group><field name="name"/><field name="label"/>
                 <field name="client_id"/><field name="responsible_id"/>
+                <field name="production_use" readonly="production_use == 'live' and id"/>
                 <field name="director_standing"/><field name="releases_held"/>
                 <field name="public_address" groups="base.group_system" placeholder="https://example.com"/>
                 <field name="backup_binding" groups="base.group_system"/>

@@ -29,8 +29,8 @@ from .controllers import current, has_browser_session, json_response
 from .hosts import default_host_record, lane_host
 from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
-from .people import has_group
-from .reports import Product
+from .people import has_group, is_director, production_id
+from .reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, existing_decision, review_lock
 from .self_move import BedLanes, InvitationRefresh
@@ -69,6 +69,7 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
     if testing is None:
         raise Refused("Testing has no attached host.")
     hosts = assignments(env, product)
+    first_live = product["production_use"] == FIRST_LIVE_RELEASE
     registry, registration = env.registry, product.ids[0]
     env.cr.rollback()
     host = testing.connect(process_secrets, reading=True)
@@ -90,7 +91,7 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
         original_build = original.build if original is not None else None
         if original is None or not isinstance(original_build, str) or not original_build or original.other_image:
             raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
-        if original_build == build:
+        if original_build == build and not first_live:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
         if inviting:
             proof = lanes.invitation_backup(name, build, datetime.now(UTC), defer=True, testing=serving, production=original)
@@ -140,6 +141,8 @@ def publish_review(
     intent: MoveRequest | None = None,
 ) -> ReleaseReview:
     proof = reading.proof
+    if product["production_use"] == PRELAUNCH and intent is None:
+        raise Refused("The Director can request the first live release before asking the Client.")
     if product["director_standing"] or not product["client_id"] or assignments(env, product) != reading.hosts:
         raise Refused("The product is no longer ready for a Client review.")
     if not try_lane_turn(env, proof.product, "production"):
@@ -161,7 +164,8 @@ def publish_review(
     asker = intent["release_asked_by_id"].id if intent is not None else env.uid
     relayer = relay_for(intent)
     reviews = records(env, ReleaseReview)
-    domain = fields.Domain("product_id", "=", product.id)
+    production_use = product["production_use"]
+    domain = fields.Domain([("product_id", "=", product.id), ("production_use", "=", production_use)])
     pending = reviews.search(domain, limit=1)
     if intent is not None:
         decided = reviews.search(
@@ -169,6 +173,7 @@ def publish_review(
                 ("product_id", "=", product.id),
                 ("build", "=", proof.build),
                 ("decision", "!=", False),
+                ("production_use", "=", production_use),
                 ("client_id", "=", product["client_id"].id),
             ],
             limit=1,
@@ -192,6 +197,7 @@ def publish_review(
         {
             "product_id": product.id,
             "client_id": product["client_id"].id,
+            "production_use": production_use,
             "asked_by_id": asker,
             "relayed_by_id": relayer,
             "testing_id": testing.id,
@@ -367,11 +373,29 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
         return {"waiting": opening.reason, "next_actor": opening.actor}
     try:
         review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
+        if review.production_use == PRELAUNCH:
+            return release_before_go_live(store, review, opening.reading)
     except ReviewNotReady as error:
         return {"waiting": str(error), "next_actor": error.actor}
     except (Refused, CarriesASecret) as error:
         return {"waiting": str(error), "next_actor": "Release requester"}
     return opened_review(review, intent)
+
+
+def release_before_go_live(store: RequestStore, review: ReleaseReview, reading: ReleaseReading) -> dict[str, JsonValue]:
+    if review.decision:
+        row = review._request()  # pyright: ignore[reportPrivateUsage]
+        return {"standing_acceptance": True, "request": next(iter(row.ids), None)}
+    actor = production_id(review.env, "admin")
+    if not actor or not is_director(review.env(user=actor, su=False)):
+        raise ReviewNotReady("Record the Director's account before releasing prelaunch.", "Control administrator")
+    if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
+        raise ReviewNotReady(refusal, refusal_actor(refusal))
+    with review.env.cr.savepoint():
+        proof = match_review(review, reading)
+        review._save_decision(actor, "accept", "Director's standing acceptance before go-live.")  # pyright: ignore[reportPrivateUsage]
+        row = admit_accepted(store, review, proof, actor)
+    return {"standing_acceptance": True, "request": row.ids[0], "next_actor": "Lane worker"}
 
 
 def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonValue]:
@@ -557,7 +581,11 @@ def lane_work_wait(blocker: MoveRequest, env: api.Environment) -> ReviewNotReady
 
 
 def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_work: bool = True) -> dict[str, JsonValue] | None:
-    if review["product_id"]["client_id"] != review["client_id"] or review["product_id"]["director_standing"]:
+    if (
+        review["product_id"]["client_id"] != review["client_id"]
+        or review["product_id"]["director_standing"]
+        or not review._matches_production_use()  # pyright: ignore[reportPrivateUsage]
+    ):
         return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
@@ -582,7 +610,12 @@ def can_read_invitation(env: api.Environment, review: ReleaseReview) -> bool:
     if env.su or not is_client(env):
         return True
     partner = env.user["partner_id"]
-    return review["client_id"] == partner == review["product_id"]["client_id"] and not review["product_id"]["director_standing"]
+    return (
+        review["client_id"] == partner == review["product_id"]["client_id"]
+        and not review["product_id"]["director_standing"]
+        and review.production_use != PRELAUNCH
+        and review["product_id"]["production_use"] != PRELAUNCH
+    )
 
 
 def refresh_wait(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, JsonValue]:

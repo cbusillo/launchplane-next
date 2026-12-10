@@ -111,10 +111,11 @@ def test_a_release_with_empty_data_requires_the_backup_before_switching() -> Non
     assert moved.data_set is None
 
 
-@pytest.mark.parametrize("same_build", [True, False])
+@pytest.mark.parametrize(("same_build", "first_live_release"), [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("interruption", ["snapshot missing", "status after clone", "status at switch", "held before switch", None])
 def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     same_build: bool,
+    first_live_release: bool,
     interruption: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -126,7 +127,11 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     assert initial.container_receiving_visitors
     old = initial.container_receiving_visitors
     proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": original.settings_revision})
-    chosen = original.model_copy(update={"database": Database(image="postgres:18", address="next-db")}) if same_build else original
+    chosen = (
+        original.model_copy(update={"database": Database(image="postgres:18", address="next-db")})
+        if same_build and not first_live_release
+        else original
+    )
     requested = target.model_copy(
         update={
             "build": target.build if same_build else "website:two",
@@ -178,6 +183,7 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
             1,
             first(),
             backup=(11, verify),
+            first_live_release=first_live_release,
             writes=writes,
             forward=forward,
             check_host_backup=check_host_backup,

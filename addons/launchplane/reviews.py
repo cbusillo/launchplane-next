@@ -4,6 +4,7 @@ from odoo.exceptions import AccessError
 from launchplane.record import RELEASE_HELD, Refused
 
 from .people import has_group
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
 from .requests import MoveRequest, records
 
 
@@ -20,6 +21,7 @@ class ReleaseReview(models.Model):
     testing_id = fields.Many2one("launchplane.request", required=True, ondelete="restrict")
     baseline_id = fields.Many2one("launchplane.request", string="Production request", required=True, ondelete="restrict")
     backup_id = fields.Many2one("launchplane.backup", required=True, ondelete="restrict")
+    production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, readonly=True)  # pyright: ignore[reportArgumentType]
     build = fields.Char(required=True)
     source = fields.Char()
     baseline = fields.Char(required=True)
@@ -54,7 +56,15 @@ class ReleaseReview(models.Model):
             )
         )
 
+    def _matches_production_use(self) -> bool:
+        current = self["product_id"]["production_use"]
+        return self.production_use == current or (
+            self.production_use == FIRST_LIVE_RELEASE and current == LIVE and self.decision == "accept"
+        )
+
     def _refusal(self, *, accepting: bool) -> str | None:
+        if not self._matches_production_use():
+            return "The product's production use changed. Request a new release."
         if not self._is_current():
             return "A newer invitation replaced this release review."
         if not accepting and records(self.env, MoveRequest).search_count(
@@ -64,6 +74,7 @@ class ReleaseReview(models.Model):
                 ("release_review_id", "!=", False),
                 ("rollback_to_id", "!=", False),
                 ("build", "=", self.build),
+                ("release_review_id.production_use", "!=", PRELAUNCH),
                 "|",
                 ("release_switch_sent", "=", True),
                 ("release_verdict", "=", "committed"),
@@ -95,7 +106,13 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
         raise AccessError(env._("Only the product's signed-in Client can decide a release."))  # pyright: ignore[reportUnknownMemberType]
     partner = user["partner_id"].id
     scope = fields.Domain(
-        [("client_id", "=", partner), ("product_id.client_id", "=", partner), ("product_id.director_standing", "=", False)]
+        [
+            ("client_id", "=", partner),
+            ("product_id.client_id", "=", partner),
+            ("product_id.director_standing", "=", False),
+            ("production_use", "!=", PRELAUNCH),
+            ("product_id.production_use", "!=", PRELAUNCH),
+        ]
     )
     return records(env, ReleaseReview).sudo().search(scope)
 

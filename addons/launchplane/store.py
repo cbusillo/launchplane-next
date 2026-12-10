@@ -68,6 +68,7 @@ from .backups import AcceptedRelease, Backup, InvitationBackup, VerifiedBackup, 
 from .description import product_description
 from .people import is_director
 from .provenance import resolve
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH
 from .reports import Product as ProductRecord
 from .requests import (
     PREVIEW,
@@ -138,8 +139,10 @@ def routine_move_wait(env: api.Environment, product: ProductRecord) -> tuple[str
     )
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
-    review = records(env, ReleaseReview).search([("product_id", "=", product.id)], limit=1)
-    if review and not review.decision:
+    review = records(env, ReleaseReview).search(
+        [("product_id", "=", product.id), ("production_use", "=", product.production_use)], limit=1
+    )
+    if product.production_use != PRELAUNCH and review and not review.decision:
         from .release_reviews import review_wait
 
         if waiting := review_wait(review, env, include_lane_work=False):
@@ -549,12 +552,17 @@ class RequestStore:
             bool(row.release_retry or original),
             review.ids[0],
             str(original.generation) if original else None,
+            first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
         )
 
     @staticmethod
     def release_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
         if product["director_standing"] or product["client_id"] != review["client_id"]:
             return "The recorded Client no longer authorizes this release."
+        if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
+            return "The product's production use changed. Request a new release."
+        if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
+            return "Prelaunch production needs the Director's standing acceptance."
         if review._superseded():  # pyright: ignore[reportPrivateUsage]
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
@@ -1277,7 +1285,7 @@ class RequestStore:
 
         build = (answer or {}).get("build")
         opening = plan_opening(self, attempt, build) if stands == Stands.DONE and isinstance(build, str) else None
-        with self.open_attempt(attempt, release_lock=opening is not None) as row:
+        with self.open_attempt(attempt, release_lock=opening is not None or decided == Verdict.COMMITTED) as row:
             request: MoveRequest = row["request_id"]
             if (
                 Work(request.work).switches_route
@@ -1314,9 +1322,22 @@ class RequestStore:
                             {"stands": Stands.REPLACED.value, "replaced_by_id": request.id, "ended_at": now}
                         )
                 save_opening(request, opening, self)
+            if stands == Stands.DONE and decided == Verdict.COMMITTED:
+                self.mark_first_live_release(request)
             if stands == Stands.FAILED and decided == Verdict.NONE and answer:
                 self.retry_interrupted_release(request, answer)
             return True
+
+    @staticmethod
+    def mark_first_live_release(request: MoveRequest) -> None:
+        product = request["product_id"]
+        review: ReleaseReview = request["release_review_id"]
+        if (
+            request.lane == "production"
+            and review.production_use == FIRST_LIVE_RELEASE
+            and product["production_use"] == FIRST_LIVE_RELEASE
+        ):
+            product.write({"production_use": LIVE})
 
     @staticmethod
     def retry_interrupted_release(request: MoveRequest, answer: dict[str, Any]) -> None:

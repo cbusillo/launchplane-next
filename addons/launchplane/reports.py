@@ -3,9 +3,16 @@ from typing import Any, Literal, Self
 from odoo import api, fields, models
 from odoo.exceptions import AccessError, ValidationError
 
+from launchplane.judge import Work
 from launchplane.public_check import public_url
+from launchplane.record import Stands
 
 from .description import Description
+
+PRELAUNCH = "prelaunch"
+FIRST_LIVE_RELEASE = "first_live_release"
+LIVE = "live"
+PRODUCTION_USES = [(PRELAUNCH, "Prelaunch"), (FIRST_LIVE_RELEASE, "First live release"), (LIVE, "Live")]
 
 
 class Product(models.Model):
@@ -19,6 +26,7 @@ class Product(models.Model):
     description = Description()
     sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
     public_address = fields.Char(string="Public production address", groups="base.group_system", copy=False)
+    production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
     director_standing = fields.Boolean(string="Director's standing acceptance", groups="base.group_system", copy=False)
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
@@ -75,7 +83,14 @@ class Product(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        from .people import is_director
+
         vals_list = [self._add_missing_default_values(values) for values in vals_list]
+        if any(values.get("production_use") == FIRST_LIVE_RELEASE for values in vals_list) and not (
+            self.env.su or is_director(self.env)
+        ):
+            # noinspection PyProtectedMember
+            raise AccessError(self.env._("Only the Director can request the first live release."))  # pyright: ignore[reportUnknownMemberType]
         for values in vals_list:
             if not values.get("team_id"):
                 team = self.env["helpdesk.ticket.team"].create({"name": values.get("name"), "user_id": values.get("responsible_id")})
@@ -94,9 +109,36 @@ class Product(models.Model):
         if "team_id" in vals and self.filtered_domain([("team_id", "!=", vals["team_id"])]):
             # noinspection PyProtectedMember
             raise ValidationError(self.env._("Edit the name or owner on this product to update its team."))  # pyright: ignore[reportUnknownMemberType]
-        if {"director_standing", "releases_held"} & vals.keys():
+        if {"director_standing", "releases_held", "production_use"} & vals.keys():
             self["team_id"]._lock_release()  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+        if "production_use" in vals:
+            self._check_production_use_change(vals["production_use"])
         return super().write(vals)
+
+    def _check_production_use_change(self, target: object) -> None:
+        from .people import is_director
+        from .requests import MoveRequest, records
+
+        self.invalidate_recordset(["production_use"])
+        changed = self.filtered(lambda product: product.production_use != target)
+        if not changed or self.env.su:
+            return
+        if not is_director(self.env) or target == LIVE or any(product.production_use == LIVE for product in changed):
+            # noinspection PyProtectedMember
+            message = self.env._("The Director requests the first live release. Launchplane marks Live after it succeeds.")  # pyright: ignore[reportUnknownMemberType]
+            raise AccessError(message)
+        if target == PRELAUNCH and records(self.env, MoveRequest).sudo().search_count(
+            [
+                ("product_id", "in", changed.ids),
+                ("lane", "=", "production"),
+                ("work", "=", Work.MOVE.value),
+                ("release_review_id.production_use", "=", FIRST_LIVE_RELEASE),
+                ("stands", "in", [Stands.WAITING.value, Stands.WORKING.value]),
+            ],
+            limit=1,
+        ):
+            # noinspection PyProtectedMember
+            raise ValidationError(self.env._("Cancel the first live release before returning to Prelaunch."))  # pyright: ignore[reportUnknownMemberType]
 
 
 class Team(models.Model):

@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from odoo import api, fields, http, models
-from odoo.exceptions import AccessError
+from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
@@ -38,7 +38,7 @@ from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_relay import approve_relay, release_asker
 from ..release_reviews import ReleaseReading
-from ..reports import Product
+from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
@@ -175,6 +175,83 @@ class TestReleaseReviews(HttpCase):
                 )
             )
         row.invalidate_recordset()
+
+    def test_prelaunch_releases_use_standing_acceptance_until_the_first_client_accepted_switch(self) -> None:
+        director = self._director()
+        self.product.sudo().write({"production_use": PRELAUNCH})
+        with cast(TestCase, self).assertRaises(AccessError):
+            self.product.with_user(self.client).write({"production_use": FIRST_LIVE_RELEASE})
+
+        before = self._testing_request(BUILD)
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            self._finish_testing(before, self.reading)
+        status = before["saved_answer"]["release_review"]
+        self.assertTrue(status["standing_acceptance"])
+        release = records(self.env, MoveRequest).browse(status["request"])
+        standing: ReleaseReview = release["release_review_id"]
+        self.assertEqual(standing["decided_by_id"], director)
+        self.assertFalse(standing["notice_id"])
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self.assertEqual(self._post("accept", number=standing.ids[0]).status_code, 404)
+        with self.store.release_permission(str(release.generation)) as refusal:
+            self.assertIsNone(refusal)
+        self._finish_production(release)
+        self.assertEqual(self.product.production_use, PRELAUNCH)
+
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        with self.store.release_permission(str(release.generation)) as refusal:
+            self.assertIsNotNone(refusal)
+        self.assertEqual(self.product.production_use, FIRST_LIVE_RELEASE)
+        serving = self.production_source.model_copy(
+            update={"build": BUILD, "generation": release.generation, "data_set": "before-live"}
+        )
+        proof = self._rollback_proof(serving, BUILD, "first-live")
+        reading = replace(self.reading, proof=proof, baseline=BUILD, original=str(release.generation))
+        testing = self._testing_request(BUILD)
+        with (
+            patch.object(release_reviews, "try_lane_turn", return_value=True),
+            patch.object(release_reviews, "current_production", return_value=serving),
+        ):
+            self._finish_testing(testing, reading)
+        reading = replace(reading, testing=str(testing.generation))
+        review = records(self.env, ReleaseReview).browse(testing["saved_answer"]["release_review"]["review"])
+        self.assertTrue(review["notice_id"])
+        self.assertFalse(review.decision)
+        self.assertFalse(review._request())  # pyright: ignore[reportPrivateUsage]
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=reading),
+        ):
+            accepted = self._post("accept", number=review.ids[0])
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        live_release = records(self.env, MoveRequest).browse(accepted.json()["request"])
+        binding = self.store.accepted_release(str(live_release.generation))
+        if binding is None:
+            raise AssertionError("The Client's first live release lost its authority.")
+        self.assertTrue(binding.first_live_release)
+        self.assertEqual(review["decided_by_id"], self.client)
+        with cast(TestCase, self).assertRaises(ValidationError):
+            self.product.with_user(director).write({"production_use": PRELAUNCH})
+        self.assertEqual(self.product.production_use, FIRST_LIVE_RELEASE)
+        self._finish_production(live_release, data_set="live")
+        self.assertEqual(self.product.production_use, LIVE)
+        with self.store.release_permission(str(release.generation)) as refusal:
+            self.assertIsNotNone(refusal)
+
+    def _finish_production(self, row: MoveRequest, *, data_set: str = "before-live") -> None:
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The gated release was not taken up.")
+        self.assertTrue(
+            self.store.end(
+                taken.attempt,
+                Stands.DONE,
+                {"outcome": Outcome.SWITCHED, "build": row.build, "data_set": data_set},
+                None,
+                decided=Verdict.COMMITTED,
+            )
+        )
 
     def test_only_a_requested_passing_testing_move_opens_one_inbox_notice_without_email(self) -> None:
         reviews = records(self.env, ReleaseReview)
