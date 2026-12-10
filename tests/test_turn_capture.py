@@ -1,6 +1,7 @@
 import json
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from typing import IO
 
 import pytest
@@ -25,8 +26,10 @@ def test_the_scanner_timeout_also_bounds_writing_to_its_input(tmp_path: Path) ->
     def write(stream: IO[bytes]) -> None:
         stream.write(b"message\n" * 200000)
 
+    started = monotonic()
     with pytest.raises(SecretScanUnavailable):
         scan(write, binary=binary, timeout=1)
+    assert monotonic() - started < 5
 
 
 def save(path: Path, *rows: dict[str, object]) -> bytes:

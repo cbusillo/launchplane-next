@@ -112,7 +112,7 @@ class TestDecisions(TransactionCase):
     def test_capture_refuses_a_credential_in_either_message_before_saving_a_turn(self) -> None:
         text = f"Authorization: Bearer {invented_token(42)}"
         turns = records(self.env, decisions.Turn).sudo()
-        for message, source in ((text, {}), ("Agree.", {"answered_text": text})):
+        for message, source in ((text, {}), ("Agree.", {"answered_text": text}), ("%PDF-1.7\n" + text, {})):
             with TestCase.assertRaises(self, CarriesASecret):
                 self._capture(message, **source)
         self.assertFalse(turns.search([("session", "=", "sample-session")]))

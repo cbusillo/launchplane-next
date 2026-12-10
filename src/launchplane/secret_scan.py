@@ -44,7 +44,7 @@ class LineCounter:
         return written
 
 
-def scanner_command(binary: Path, config: Path, timeout: int) -> list[str]:
+def scanner_command(binary: Path, config: Path) -> list[str]:
     return [
         str(binary),
         "stdin",
@@ -55,8 +55,6 @@ def scanner_command(binary: Path, config: Path, timeout: int) -> list[str]:
         "--redact=100",
         "--exit-code",
         str(SECRET_FOUND),
-        "--timeout",
-        str(timeout),
     ]
 
 
@@ -66,7 +64,10 @@ def read_findings(report: Path) -> list[Finding]:
         match = REPORT_LINE.fullmatch(row)
         if match is None:
             raise SecretScanUnavailable("The scanner returned invalid finding metadata.")
-        result.append(Finding(match[1], int(match[2])))
+        line = int(match[2]) - 1
+        if line == 0:
+            raise SecretScanUnavailable("The scanner reported a finding outside the submitted text.")
+        result.append(Finding(match[1], line))
     if not result:
         raise SecretScanUnavailable("The scanner found something without reporting its metadata.")
     return result
@@ -85,7 +86,7 @@ def scan(
             report, template = destination / "findings", destination / "template"
             template.write_text(REPORT, encoding="utf-8")
             command = [
-                *scanner_command(binary, config, timeout),
+                *scanner_command(binary, config),
                 "--report-format",
                 "template",
                 "--report-template",
@@ -102,6 +103,8 @@ def scan(
                     if scanner.stdin is None:
                         raise SecretScanUnavailable("Could not open the scanner input.")
                     with scanner.stdin as stream:
+                        # https://github.com/gitleaks/gitleaks/blob/v8.30.1/sources/file.go#L179-L193
+                        stream.write(b"Launchplane input\n")
                         write(stream)
                     status = scanner.wait()
                 finally:
