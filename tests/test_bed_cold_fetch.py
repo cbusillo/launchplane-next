@@ -1,4 +1,3 @@
-import http.client
 import json
 import os
 import re
@@ -49,7 +48,7 @@ class Publication:
         return bed.on_control(shlex.join(cmd), given=Path(__file__).with_name("cold_publisher.py").read_text()).strip()
 
     def visit(self, path: str) -> bytes:
-        connection = http.client.HTTPConnection(bed.SCRATCH_ADDRESS, timeout=10)
+        connection = bed.scratch_connection(timeout=10)
         try:
             connection.request("GET", path, headers={"Host": f"testing.{self.product}.test"})
             response = connection.getresponse()

@@ -37,6 +37,7 @@ SETTINGS: Final = {
     "ODOO_DATA_DIR": FILES_PATH,
     "ODOO_HTTP_INTERFACE": "0.0.0.0",  # noqa: S104 inside its container, on networks with no way out
     "ODOO_HTTP_PORT": "80",
+    "ODOO_PROXY_MODE": "True",
     "ODOO_LIST_DB": "False",
     "ODOO_MAX_CRON_THREADS": "0",
 }
