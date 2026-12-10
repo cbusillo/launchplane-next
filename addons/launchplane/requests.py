@@ -236,6 +236,10 @@ class MoveRequest(models.Model):
     _place = models.UniqueIndex("(product, lane, stands) WHERE stands = 'working' OR (stands = 'waiting' AND work <> 'refreshing')")
     _refresh_place = models.UniqueIndex("(product, lane) WHERE stands = 'waiting' AND work = 'refreshing'")
 
+    def _record_end(self, stands: Stands, vals: dict[str, Any] | None = None, *, at: datetime | None = None) -> None:
+        ended_at = at if at is not None else datetime.now(UTC).replace(tzinfo=None)
+        self.write((vals or {}) | {"stands": stands.value, "ended_at": ended_at})
+
     def _history_request(self) -> MoveRequest:
         return self
 

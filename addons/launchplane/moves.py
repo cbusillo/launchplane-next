@@ -1,7 +1,6 @@
 import re
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from datetime import UTC, datetime
 from http import HTTPStatus
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -250,9 +249,7 @@ def admit_accepted(store: RequestStore, review: ReleaseReview, proof: Invitation
     if release_blocker(blockers, proof.build):
         raise Refused("An operation is already waiting or working on testing or production.")
     replacement = store.keep_accepted(review, proof, actor)
-    pending.write(
-        {"stands": Stands.REPLACED.value, "replaced_by_id": replacement.id, "ended_at": datetime.now(UTC).replace(tzinfo=None)}
-    )
+    pending._record_end(Stands.REPLACED, {"replaced_by_id": replacement.id})
     return replacement
 
 
