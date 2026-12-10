@@ -75,8 +75,8 @@ class Users(models.Model):
 
     def _create_user_from_template(self, values: dict[str, Any]) -> models.BaseModel:
         # noinspection PyUnresolvedReferences
-        internal = bool(self.env.context.get("oauth_use_internal_template"))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-        makes_contact = internal and not values.get("partner_id") and not self.default_get(["partner_id"]).get("partner_id")
+        signup_type = cast(object, self.env.context.get("authentik_signup_user_type"))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        makes_contact = signup_type == "internal" and not values.get("partner_id") and not self.default_get(["partner_id"]).get("partner_id")
         # noinspection PyProtectedMember,PyUnresolvedReferences,PyUnnecessaryCast
         user = cast(models.BaseModel, super()._create_user_from_template(values))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         if makes_contact:
