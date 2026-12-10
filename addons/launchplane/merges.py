@@ -370,7 +370,7 @@ def settle_unmerged(receipt: MergeReceipt, change: Change) -> None:
         finish(receipt)
 
 
-def attempt(env: api.Environment, host: MergeHost, source: Publisher, number: int, head: str, reason: str) -> Result:
+def run_internal_merge(env: api.Environment, host: MergeHost, source: Publisher, number: int, head: str, reason: str) -> Result:
     receipts = records(env, MergeReceipt).sudo()
     repository = [("repository", "=", str(host.fixture.repository_id))]
     pending = in_flight(receipts, host.fixture)
@@ -473,7 +473,7 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
             return waiting_on_review(review)
         require_outside_train(fixture)
         with env.registry.cursor() as journal, fixture_host(fixture) as host:
-            return attempt(env(cr=journal), host, source, number, head, reason)
+            return run_internal_merge(env(cr=journal), host, source, number, head, reason)
     except MergeRefused as error:
         return waiting(str(error))
     except ProductError as error:
