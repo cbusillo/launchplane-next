@@ -33,18 +33,19 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from statistics import quantiles
 from time import monotonic
-from urllib.request import ProxyHandler, Request, build_opener
+from ssl import _create_unverified_context
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 odoo, neighbor = sys.argv[1:]
 deadline = monotonic() + 12
 
 def drive(target):
     product, path = target
-    opener = build_opener(ProxyHandler({}))
+    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=_create_unverified_context()))
     times = []
     while monotonic() < deadline:
         started = monotonic()
-        request = Request("http://127.0.0.1" + path, headers={"Host": product + ".test"})
+        request = Request("https://127.0.0.1" + path, headers={"Host": product + ".test"})
         with opener.open(request, timeout=15) as response:
             assert response.status == 200, response.status
             response.read()
@@ -161,6 +162,7 @@ def sample_product(product: str, path: str) -> float:
     request = shlex.join(
         [
             "curl",
+            "--insecure",
             "--fail",
             "--silent",
             "--show-error",
@@ -172,7 +174,7 @@ def sample_product(product: str, path: str) -> float:
             "%{time_total}",
             "--header",
             f"Host: {LANE}.{product}.test",
-            f"http://127.0.0.1{path}",
+            f"https://127.0.0.1{path}",
         ]
     )
     return float(on_scratch(request))

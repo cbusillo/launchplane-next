@@ -15,7 +15,7 @@ from pathlib import PurePosixPath
 from typing import Final, Protocol
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
-from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar, TCPConnector
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.container_host import AddressCheck, FileRead, HelperContainer, RunCheck
@@ -44,7 +44,7 @@ VOLUME_FOLDER: Final = PurePosixPath("/etc/traefik/launchplane")
 ROUTES_FOLDER: Final = VOLUME_FOLDER / "routes"
 ENTRY_POINT: Final = "web"
 EVENTS_SUFFIX: Final = "-events"
-PROXY_PORT: Final = 80
+PRODUCT_HTTPS_PORT: Final = 443
 # Traefik watches no folder that is missing when it starts, and a new volume has none.
 ROUTES_FOLDER_THEN_TRAEFIK: Final = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
 PROXY: Final = HelperContainer(
@@ -52,13 +52,14 @@ PROXY: Final = HelperContainer(
     image=TRAEFIK_IMAGE,
     command=[
         *ROUTES_FOLDER_THEN_TRAEFIK,
-        f"--entrypoints.{ENTRY_POINT}.address=:{PROXY_PORT}",
+        f"--entrypoints.{ENTRY_POINT}.address=:{PRODUCT_HTTPS_PORT}",
+        f"--entrypoints.{ENTRY_POINT}.http.tls=true",
         "--entrypoints.traefik.address=127.0.0.1:8080",
         "--api.insecure=true",
         f"--providers.file.directory={ROUTES_FOLDER}",
         "--providers.file.watch=true",
     ],
-    ports={80: 80},
+    ports={PRODUCT_HTTPS_PORT: PRODUCT_HTTPS_PORT},
     volumes={"launchplane-proxy-routes": str(VOLUME_FOLDER)},
     quiet_networks=[LANE_NETWORK],
     outside_network="launchplane-proxy-outside",
@@ -70,7 +71,7 @@ BACK_SOON_PAGE: Final = HelperContainer(
     command=[
         "caddy",
         "respond",
-        f"--listen=:{PROXY_PORT}",
+        f"--listen=:{DEFAULT_HTTP_PORT}",
         "--status=503",
         f"--header=Retry-After: {RETRY_AFTER_SECONDS}",
         "--header=Cache-Control: no-store",
@@ -398,7 +399,7 @@ async def compare_health(
 
 
 def public_lane_url(web_address: str) -> str:
-    return urlunsplit(("http", web_address, "/", "", ""))
+    return urlunsplit(("https", web_address, "/", "", ""))
 
 
 async def public_page_failure(
@@ -409,17 +410,23 @@ async def public_page_failure(
     root_status: Callable[[], Awaitable[str]] | None = None,
     *,
     attached_address: str | None = None,
-    public_origin: str | None = None,
+    direct_origin: str | None = None,
 ) -> PageFailure | None:
-    origin = public_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
+    origin = direct_origin or (None if attached_address else os.environ.get("LAUNCHPLANE_PUBLIC_ORIGIN"))
     scratch = urlsplit(attached_address or os.environ.get("LAUNCHPLANE_CONTAINER_HOST", "")).hostname
     public = public_lane_url(web_address)
-    ingress = origin or (urlunsplit(("http", scratch, "", "", "")) if scratch and web_address.endswith(".test") else None)
+    bed_lane = web_address.endswith(".test")
+    ingress = origin or (urlunsplit(("https", scratch, "", "", "")) if bed_lane and scratch else None)
+    local_origin = direct_origin is not None or (bed_lane and ingress is not None)
     headers = {"Host": web_address, "Cache-Control": "no-cache"}
     identified = True
     timeout = ClientTimeout(total=None, connect=CHECK_REQUEST_SECONDS, sock_read=CHECK_REQUEST_SECONDS)
     try:
-        async with ClientSession(timeout=timeout, cookie_jar=CookieJar(unsafe=True)) as visitor:
+        async with ClientSession(
+            timeout=timeout,
+            cookie_jar=CookieJar(unsafe=True),
+            connector=TCPConnector(ssl=not local_origin),
+        ) as visitor:
             health_body = None
             if health_path != "/":
                 health = await routed_health(visitor, ingress or public, headers, container, health_path)
@@ -464,7 +471,7 @@ class TraefikProxy:
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     attached_address: str | None = None
-    public_origin: str | None = field(default=None, kw_only=True)
+    direct_origin: str | None = field(default=None, kw_only=True)
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
     # changed, and no longer, so no reading finds a file half put in place by another lane's worker.
     routes_folder: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
@@ -601,7 +608,7 @@ wget -q -O - -T "$1" "$2" | awk '
             path,
             root_status,
             attached_address=self.attached_address,
-            public_origin=self.public_origin,
+            direct_origin=self.direct_origin,
         )
 
     def check_web_addresses(self, routes: dict[str, tuple[str, int, str]], deadline: float) -> dict[str, PageFailure | None]:

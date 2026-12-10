@@ -81,7 +81,7 @@ LOOKING = (
     ),
 )
 CHANGING = (
-    steps.ConnectTestingSignIn("a", ()),
+    steps.ConnectTestingWebsite("a", ()),
     steps.StartProxy(),
     steps.EditRoute(WEB_ADDRESS, "a", ""),
     steps.CreateDataSetNetwork("site", "testing", "d1"),

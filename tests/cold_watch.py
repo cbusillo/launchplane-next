@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import pytest
 
+from launchplane.proxy import PRODUCT_HTTPS_PORT
 from launchplane.storage import DATA, FOLDER_READER, OVERLAY_IMAGE
 from tests import bed
 
@@ -42,7 +43,7 @@ def stage_credentials(primary: str) -> None:
             subprocess.run([*bed.CONTROL_SHELL, command], stdin=source, check=True)  # noqa: S603
 
 
-def stage_isolated_tls(scratch: str, dataset: str, primary: str) -> None:
+def stage_isolated_tls(scratch: str, primary: str) -> None:
     with TemporaryDirectory() as directory:
         source = Path(directory)
         tool = runpy.run_path("deploy/odoo/host_access.py")
@@ -82,7 +83,7 @@ def odoo_shell(source: str) -> str:
     return bed.on_control(shlex.join(["docker", "exec", "-i", WEB, "sh", "-ec", shell]), given=source).strip()
 
 
-def prepare_control(scratch: str, dataset: str) -> None:
+def prepare_control(scratch: str) -> None:
     primary = shlex.quote(os.environ["LAUNCHPLANE_CONTROL_CONTAINER"])
     user = bed.on_control(f"docker inspect --format '{{{{.Config.User}}}}' {primary}").strip()
     image = bed.on_control(f"docker inspect --format '{{{{.Image}}}}' {primary}").strip()
@@ -96,7 +97,7 @@ def prepare_control(scratch: str, dataset: str) -> None:
     LAUNCHPLANE_STORAGE_DATASET: {json.dumps(str(DATA))}
     LAUNCHPLANE_CONTAINER_HOST: {json.dumps(f"tcp://{scratch}:2477")}
     LAUNCHPLANE_DEFAULT_HOST: {COLD_HOST}
-    LAUNCHPLANE_PUBLIC_ORIGIN: {json.dumps(urlunsplit(("http", f"{scratch}:8845", "", "", "")))}
+    LAUNCHPLANE_PUBLIC_ORIGIN: {json.dumps(urlunsplit(("https", f"{scratch}:8845", "", "", "")))}
 services:
   odoo:
     <<: *watch
@@ -116,7 +117,7 @@ services:
     bed.on_control(f"cd {ROOT} && cat >cold-watch.yaml", given=override)
     bed.on_control(f"{COMPOSE} down --volumes --remove-orphans")
     stage_credentials(primary)
-    stage_isolated_tls(scratch, dataset, primary)
+    stage_isolated_tls(scratch, primary)
 
 
 def fresh_engine(dataset: str) -> None:
@@ -126,7 +127,7 @@ def fresh_engine(dataset: str) -> None:
         f"docker rm -fv {ENGINE} >/dev/null; fi; "
         f"mkdir -m 0700 {shlex.quote(dataset)}; "
         f"docker run -d --name {ENGINE} --label launchplane.proof={PROJECT} --privileged -e DOCKER_TLS_CERTDIR= "
-        f"-p 2477:2376 -p 8845:80 -v {COLD_TLS}:/bed-tls:ro -v {dataset}:{DATA} docker:29-dind dockerd "
+        f"-p 2477:2376 -p 8845:{PRODUCT_HTTPS_PORT} -v {COLD_TLS}:/bed-tls:ro -v {dataset}:{DATA} docker:29-dind dockerd "
         "-H unix:///var/run/docker.sock -H tcp://0.0.0.0:2376 --tlsverify --tlscacert=/bed-tls/ca.pem "
         "--tlscert=/bed-tls/cert.pem --tlskey=/bed-tls/key.pem --bip=10.252.0.1/24 --default-address-pool=base=10.251.0.0/16,size=24"
     )
@@ -166,7 +167,7 @@ def watch(dataset: str) -> int:
     if not control or not os.environ.get("LAUNCHPLANE_SCRATCH_ADDRESS") or os.environ.get("LAUNCHPLANE_TEST_ENGINE"):
         raise ValueError("Supply the assigned control URL, outer scratch address and the two bed shells for the cold watch.")
     scratch = bed.SCRATCH_ADDRESS
-    prepare_control(scratch, dataset)
+    prepare_control(scratch)
     fresh_engine(dataset)
     start_control()
     key_name = f"cold-watch-{uuid4()}"
@@ -184,13 +185,14 @@ def watch(dataset: str) -> int:
             "LAUNCHPLANE_TEST_BEARER": token,
             "LAUNCHPLANE_URL": urlunsplit(("http", f"{control}:8876", "", "", "")),
             "LAUNCHPLANE_SCRATCH_ADDRESS": f"{scratch}:8845",
-            "LAUNCHPLANE_VISITOR_URL": urlunsplit(("http", f"{scratch}:8845", "", "", "")),
+            "LAUNCHPLANE_VISITOR_URL": urlunsplit(("https", f"{scratch}:8845", "", "", "")),
         }
         with pytest.MonkeyPatch.context() as patch:
             for name, value in environment.items():
                 patch.setenv(name, value)
             patch.setattr(bed, "LAUNCHPLANE_URL", environment["LAUNCHPLANE_URL"])
             patch.setattr(bed, "SCRATCH_ADDRESS", environment["LAUNCHPLANE_SCRATCH_ADDRESS"])
+            bed.visitor_origin.cache_clear()
             return pytest.main(["-qs", "--tb=short", "tests/test_bed_cold_fetch.py"])
 
     finally:

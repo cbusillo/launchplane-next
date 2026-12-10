@@ -2,7 +2,7 @@ import http.client
 import json
 import os
 import shlex
-import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -14,17 +14,18 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
 from typing import Any, Literal
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pytest
 
+from launchplane.proxy import PRODUCT_HTTPS_PORT
 from tests.watch import control_data_command
 
 LAUNCHPLANE_URL = os.environ.get("LAUNCHPLANE_URL", "")
 SCRATCH_SHELL = shlex.split(os.environ.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
 SCRATCH_ADDRESS = os.environ.get("LAUNCHPLANE_SCRATCH_ADDRESS", "docker-lp-scratch.shiny")
-SCRATCH_PORT = int(os.environ.get("LAUNCHPLANE_SCRATCH_PORT", "80"))
+SCRATCH_PORT = int(os.environ.get("LAUNCHPLANE_SCRATCH_PORT", str(PRODUCT_HTTPS_PORT)))
 CONTROL_SHELL = shlex.split(os.environ.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
 CONTROL = urlsplit(LAUNCHPLANE_URL)
 CONTROL_ADDRESS, CONTROL_PORT = CONTROL.hostname or "", CONTROL.port or 80
@@ -338,16 +339,50 @@ def settle_fixture_lane(product: str, lane: str) -> None:
 
 
 @cache
-def visitor_address() -> tuple[str, int]:
-    visitor = os.getenv("LAUNCHPLANE_VISITOR_URL")
-    if visitor:
-        url = urlsplit(visitor)
-        return socket.gethostbyname(url.hostname or SCRATCH_ADDRESS), url.port or 80
-    return socket.gethostbyname(SCRATCH_ADDRESS), SCRATCH_PORT
+def visitor_origin() -> str:
+    value = os.getenv("LAUNCHPLANE_VISITOR_URL") or urlunsplit(("https", f"{SCRATCH_ADDRESS}:{SCRATCH_PORT}", "", "", ""))
+    origin = urlsplit(value)
+    if origin.scheme not in ("http", "https") or origin.hostname is None:
+        raise ValueError("Supply an HTTP or HTTPS address for the disposable bed.")
+    return value
 
 
-def scratch_connection(timeout: float = 5) -> http.client.HTTPConnection:
-    return http.client.HTTPConnection(*visitor_address(), timeout=timeout)
+def visitor_url(path: str = "/") -> str:
+    return visitor_origin().rstrip("/") + path
+
+
+def bed_tls() -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def scratch_connection(timeout: float = 5, *, origin: str | None = None) -> http.client.HTTPConnection:
+    url = urlsplit(origin or visitor_origin())
+    host = url.hostname
+    if host is None:
+        raise ValueError("Supply a hostname for the disposable bed.")
+    if url.scheme == "https":
+        return http.client.HTTPSConnection(host, url.port, timeout=timeout, context=bed_tls())
+    return http.client.HTTPConnection(host, url.port, timeout=timeout)
+
+
+def read_page(
+    web_address: str,
+    path: str = "/",
+    *,
+    origin: str | None = None,
+    timeout: float = 10,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, http.client.HTTPMessage, bytes]:
+    connection = scratch_connection(timeout, origin=origin)
+    try:
+        connection.request("GET", path, headers={"Host": web_address} | (headers or {}))
+        response = connection.getresponse()
+        return response.status, response.headers, b"" if response.status == 101 else response.read()
+    finally:
+        connection.close()
 
 
 # The Server header of a whole answer of success to one visit of the web address.

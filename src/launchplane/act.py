@@ -78,7 +78,7 @@ class InstanceHost(Protocol):
     def read_for_move(self, lane: Lane) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
     def database_write_position(self, container: str) -> str: ...
-    def connect_testing_sign_in(self, container: str, endpoints: tuple[TestEndpoint, ...], /) -> None: ...
+    def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...], /) -> None: ...
     def start_instance(self, to: LaneBuild, name: str, use: DataSetUse | None, generation: str | None, by: Witness, /) -> None: ...
     def start_background_service(
         self, target: LaneBuild, instance: str, use: DataSetUse | None, command: list[str], generation: str | None, by: Witness
@@ -268,12 +268,13 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
     ran = host.run_once(action, by)
     if ran.succeeded:
         return None
-    why = f"The update of the data, run in {action.container}, ended with code {ran.exit_code}."
+    job = "testing service check" if action.testing_endpoints else "update of the data"
+    why = f"The {job}, run in {action.container}, ended with code {ran.exit_code}."
     return steps.UpdateRefused(action.container, plan.failure_report(why, "\n".join(ran.output.splitlines()[-LOG_TAIL_LINES:])))
 
 
 TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] = {
-    steps.ConnectTestingSignIn: lambda host, _proxy, step, _by: host.connect_testing_sign_in(step.container, step.endpoints),
+    steps.ConnectTestingWebsite: lambda host, _proxy, step, _by: host.connect_testing_website(step.container, step.endpoints),
     steps.StartProxy: lambda _host, proxy, _step, _by: proxy.start(),
     steps.AwaitRoute: lambda _host, proxy, step, _by: proxy.await_route(
         step.web_address, step.container, enabled=step.enabled, port=step.port, **({"events": True} if step.events else {})

@@ -4,6 +4,9 @@ from unittest import TestCase
 from odoo import models
 from odoo.exceptions import AccessDenied
 from odoo.tests import TransactionCase
+from odoo.tools import SQL
+
+from ..contact_references import reference_fields, reference_tables
 
 
 class TestLateClient(TransactionCase):
@@ -51,6 +54,7 @@ class TestLateClient(TransactionCase):
         self.env["mail.message"].search([("model", "=", "res.partner"), ("res_id", "=", self.old.id)]).unlink()
 
     def test_late_claim_links_same_login_and_removes_unreferenced_fallback_contact(self) -> None:
+        self.env.cr.execute(SQL("LOCK TABLE %s IN SHARE MODE", reference_tables(reference_fields(self.env))))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
         product = self._product(self.email.upper())
         self._release_fixture_references()
         before = self.users.search_count([])

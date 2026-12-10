@@ -52,7 +52,10 @@ BACK_SOON = "503"
 
 
 def site_status() -> str:
-    asked = f"curl --silent --output /dev/null --write-out '%{{http_code}}' --max-time 20 --header 'Host: {WEB_ADDRESS}' http://127.0.0.1/web/login"
+    asked = (
+        "curl --insecure --silent --output /dev/null --write-out '%{http_code}' --max-time 20 "
+        f"--header 'Host: {WEB_ADDRESS}' https://127.0.0.1/web/login"
+    )
     return on_scratch(asked).strip()
 
 
