@@ -1,5 +1,6 @@
 import logging
-from contextlib import closing
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from threading import Event
@@ -26,7 +27,7 @@ from .controllers import current, json_response
 from .hosts import Host, lane_host
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
-from .store import RequestStore, lock_admission
+from .store import RequestStore, lock_lane
 
 IDLE_AGE = timedelta(hours=24)
 VISIT_LOG_LINES = 2000
@@ -68,26 +69,45 @@ def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
     )
 
 
-def latest_idle_pause(env: api.Environment, product: int, lane: str) -> MoveRequest:
-    moves = records(env, MoveRequest)
-    latest = moves.search(
+def latest_preview_move(env: api.Environment, product: int, lane: str) -> MoveRequest:
+    return records(env, MoveRequest).search(
         [("product_id", "=", product), ("lane", "=", lane), ("stands", "=", Stands.DONE)], order="id desc", limit=1
     )
-    return latest if latest.preview_idle_before and latest.work == Work.BEGIN_MAINTENANCE else moves.browse()
+
+
+def is_idle_pause(move: MoveRequest) -> bool:
+    return bool(move.preview_idle_before and move.work == Work.BEGIN_MAINTENANCE)
+
+
+def check_source_preview_available(env: api.Environment, product: int, lane: str, route: str) -> None:
+    if route == BACK_SOON and PREVIEW.fullmatch(lane) and is_idle_pause(latest_preview_move(env, product, lane)):
+        raise Refused("Waiting for someone to open the paused preview.")
+
+
+@contextmanager
+def preview_journal(env: api.Environment, product: str, lane: str) -> Generator[api.Environment]:
+    with env.registry.cursor() as guard:
+        lock_lane(env(cr=guard), product, lane)
+        with env.registry.cursor() as cursor:
+            yield env(cr=cursor)
 
 
 def queue_idle_pause(store: RequestStore, product: str, lane: str, cutoff: datetime) -> None:
     if not PREVIEW.fullmatch(lane):
         raise Refused("Idle pauses apply to numbered previews.")
     asked = Asked(product=product, lane=lane, work=Work.BEGIN_MAINTENANCE)
-    with store.transaction() as env:
-        row = store.registration(env, product)
-        lock_admission(env, row, asked, protect_testing=False)
-        if is_in_review(env, row.ids[0], lane) or latest_idle_pause(env, row.ids[0], lane):
+    with store.transaction() as env, preview_journal(env, product, lane) as journal:
+        row = store.registration(journal, product)
+        product_id = row.ids[0]
+        latest = latest_preview_move(journal, product_id, lane)
+        since = latest.ended_at
+        if is_idle_pause(latest) or (isinstance(since, datetime) and since >= cutoff.replace(tzinfo=None)):
             return
-        if lane_is_working(env, row.ids[0], lane):
+        if is_in_review(journal, product_id, lane) or lane_is_working(journal, product_id, lane):
             return
-        request = store.new_request(env, asked, row, store.description(row), SUPERUSER_ID, None, event=False, agent_move=False)
+        if not preview_product(journal, product, lane):
+            return
+        request = store.new_request(journal, asked, row, store.description(row), SUPERUSER_ID, None, event=False, agent_move=False)
         request.write({"preview_idle_before": cutoff.replace(tzinfo=None), "asked_by": "Preview idle policy"})
 
 
@@ -167,7 +187,7 @@ def preview_state(env: api.Environment, product: Product, lane: str) -> tuple[bo
         return False, False
     reading = RunningAnswer.model_validate_json(snapshot.body)
     paused = any((each.product, each.lane) == key and each.in_maintenance for each in reading.lanes)
-    return bool(snapshot.serving_builds.get(key)), paused and bool(latest_idle_pause(env, product.ids[0], lane))
+    return bool(snapshot.serving_builds.get(key)), paused and is_idle_pause(latest_preview_move(env, product.ids[0], lane))
 
 
 def queue_wake(env: api.Environment, product: Product, lane: str) -> None:
@@ -178,11 +198,11 @@ def queue_wake(env: api.Environment, product: Product, lane: str) -> None:
     if target is None:
         raise Refused("The preview needs its assigned host.")
     asked = Asked(product=name, lane=lane, work=Work.END_MAINTENANCE)
-    with env.registry.cursor() as cursor:
-        journal = env(cr=cursor, su=True)
-        row = RequestStore.registration(journal, name, product.ids[0])
-        lock_admission(journal, row, asked, protect_testing=False)
-        if not latest_idle_pause(journal, row.ids[0], lane) or lane_is_working(journal, row.ids[0], lane):
+    with preview_journal(env(su=True), name, lane) as journal:
+        row = preview_product(journal, name, lane)
+        if row.id != product.id or not is_idle_pause(latest_preview_move(journal, product.ids[0], lane)):
+            return
+        if lane_is_working(journal, product.ids[0], lane):
             return
         store = RequestStore(env.registry, Gate(process_secrets), host_id=target.id, default=target.is_default)
         store.new_request(journal, asked, row, store.description(row), env.uid, None, event=False, agent_move=False)
@@ -190,7 +210,7 @@ def queue_wake(env: api.Environment, product: Product, lane: str) -> None:
 
 class PreviewEntry(http.Controller):
     @http.route("/products/<product>/previews/<int:number>", type="http", auth="user", methods=["GET"])
-    def open_preview(self, product: str, number: int) -> http.Response:
+    def open_preview(self, product: str, number: int, waking: str = "") -> http.Response:
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
             return json_response({"error": "Preview unavailable."}, HTTPStatus.NOT_FOUND)
@@ -200,14 +220,16 @@ class PreviewEntry(http.Controller):
             serving = paused = False
         if serving:
             return http.request.redirect(public_lane_url(web_address_of(product, lane)), local=False)  # pyright: ignore[reportUnknownMemberType]
+        working = lane_is_working(current.env, row.ids[0], lane)
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
             "launchplane.preview_entry",
             {
                 "product": row.display_name,
                 "preview": number,
                 "link": preview_link(product, number),
-                "paused": paused,
-                "working": lane_is_working(current.env, row.ids[0], lane),
+                "paused": paused and not working,
+                "wake_on_visit": not waking,
+                "working": working,
             },
         )
 
@@ -222,4 +244,4 @@ class PreviewEntry(http.Controller):
                 queue_wake(current.env, row, lane)
         except (Refused, ContainerHostError, inventory.InventoryUnavailable) as error:
             return json_response({"waiting": str(error), "next_actor": "Control administrator"}, HTTPStatus.SERVICE_UNAVAILABLE)
-        return http.request.redirect(preview_link(product, number))  # pyright: ignore[reportUnknownMemberType]
+        return http.request.redirect(f"{preview_link(product, number)}?waking=1")  # pyright: ignore[reportUnknownMemberType]

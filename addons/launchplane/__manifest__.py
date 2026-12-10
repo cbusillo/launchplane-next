@@ -20,6 +20,7 @@
     "application": True,
     "assets": {
         "web.assets_backend": ["launchplane/static/src/home/*"],
+        "web.assets_frontend": ["launchplane/static/src/preview_entry.js"],
         "web.assets_unit_tests": ["launchplane/static/tests/home.test.js"],
     },
     "post_load": "install",

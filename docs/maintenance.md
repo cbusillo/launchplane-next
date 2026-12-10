@@ -88,6 +88,12 @@ Every path and every method answers `503` with `Retry-After: 60`, `Cache-Control
 
 Every web part, background service and database server is made with Docker's restart policy `unless-stopped`. Docker starts one again when it crashes or when Docker or the host restarts, unless it was stopped through Docker. So a lane in maintenance stays in maintenance across a restart of Docker or of the host. The proxy and the back soon page have the policy `always`.
 
+## Idle previews
+
+Launchplane can pause a numbered preview after 24 hours without a visit or a recent completed lane move. It uses the visit time from the host proxy and skips a preview when it cannot confirm that time. Health probes are excluded. An open final Client review keeps its preview running. An idle pause uses the same stop path and keeps the preview's data and reservation.
+
+Open a paused preview from Home while signed in. The page asks Launchplane to start the same lane, check it and serve it again. The **Wake the preview** button also works without JavaScript. A preview needs the visit logging configured by the current proxy before it can pause automatically.
+
 ## On the page
 
 - The lane shows `entering maintenance` during entry. Confirmed maintenance shows `in maintenance` and the route write time.

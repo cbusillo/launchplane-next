@@ -181,8 +181,9 @@ def events_rule(web_address: str) -> str:
     return f"Host(`{web_address}`) && PathPrefix(`/websocket`)"
 
 
-def probe_rule(web_address: str) -> str:
-    return f"Host(`{web_address}`) && Header(`{PROBE_HEADER}`, `1`)"
+def probe_rule(web_address: str, events: bool) -> str:
+    host_and_header = f"Host(`{web_address}`) && Header(`{PROBE_HEADER}`, `1`)"
+    return f"{host_and_header} && !PathPrefix(`/websocket`)" if events else host_and_header
 
 
 def preview_at_address(web_address: str) -> tuple[str, str] | None:
@@ -202,9 +203,11 @@ def preview_visits(log: str) -> dict[tuple[str, str], datetime]:
             entry = cast(dict[str, object], decoded)
             if entry.get(f"request_{PROBE_HEADER}") == "1":
                 continue
-            host = str(entry.get("RequestHost", "")).partition(":")[0]
-            lane = preview_at_address(host)
-            at = datetime.fromisoformat(str(entry.get("StartUTC", "")))
+            host, stamp = entry.get("RequestHost"), entry.get("StartUTC")
+            if not isinstance(host, str) or not isinstance(stamp, str):
+                continue
+            lane = preview_at_address(host.partition(":")[0])
+            at = datetime.fromisoformat(stamp)
         except ValueError:
             continue
         if lane and at.tzinfo is not None:
@@ -226,7 +229,7 @@ def route_body(
         http["middlewares"] = {web_address: {"headers": {"customResponseHeaders": {INSTANCE_HEADER: container}}}}
     if visit_log and preview_at_address(web_address):
         routers[web_address + PROBE_SUFFIX] = router | {
-            "rule": probe_rule(web_address),
+            "rule": probe_rule(web_address, events),
             "observability": {"accessLogs": False},
         }
     if events:
@@ -278,18 +281,20 @@ def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
     for address, router in events.items():
         seen[address] = [with_events_route(address, seen.get(address, []), router, routes.services)]
     for address, router in probes.items():
-        check_probe_route(address, seen.get(address, []), router, routes.services)
+        check_probe_route(address, seen.get(address, []), router, routes.services, address in events)
     return {
         web_address: found[0] if len(found) == 1 else Conflicting(f"Where the proxy sends {web_address}", tuple(found))
         for web_address, found in seen.items()
     }
 
 
-def check_probe_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> None:
+def check_probe_route(
+    address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object], events: bool
+) -> None:
     if (
         len(main) != 1
         or not preview_at_address(address)
-        or router.rule != probe_rule(address)
+        or router.rule != probe_rule(address, events)
         or container_behind(router, services) != (main[0].container, main[0].port)
     ):
         raise ProxyError(f"The probe route for {address} does not match its preview.")

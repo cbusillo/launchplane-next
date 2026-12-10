@@ -36,7 +36,7 @@ from .event_intake import admit_event
 from .people import has_group
 from .reports import Product
 from .requests import LaneRegistration, records
-from .store import EventUnchanged, RequestStore, lock_lane
+from .store import EventUnchanged, RequestStore
 
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
 CLIENT_REVIEW_WINDOW = timedelta(minutes=20)
@@ -216,12 +216,11 @@ def record_client_review(
     row, current_source = fixture_source(env, fixture, str(product.name), internal=False)
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
         return waiting("The product or its Client changed. Prepare the preview again.", "Administrator")
-    from .preview_idle import pending_idle_pause
+    from .preview_idle import is_idle_pause, latest_preview_move, pending_idle_pause
 
     lane = f"preview-{change.number}"
-    lock_lane(env, str(row.name), lane)
-    if pending_idle_pause(env, row.ids[0], lane):
-        return waiting("The preview is pausing. Wake it before asking the Client to review.", "Administrator")
+    if pending_idle_pause(env, row.ids[0], lane) or is_idle_pause(latest_preview_move(env, row.ids[0], lane)):
+        return waiting("Open the preview from Home before asking the Client to review.", "Administrator")
     ended_reviews(env, fixture)
     review = receipts.create(
         {
@@ -262,8 +261,10 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         if preview_build(env, row, number) != publication.build:
             admit_event(env.registry, product, row.ids[0], source, f"preview-{number}", publication)
             return waiting("Waiting for the preview to serve the tested candidate.", "Preview worker")
-        with env.registry.cursor() as cursor:
-            return record_client_review(env(cr=cursor), fixture, row, source, change, checked)
+        from .preview_idle import preview_journal
+
+        with preview_journal(env, product, f"preview-{number}") as journal:
+            return record_client_review(journal, fixture, row, source, change, checked)
     except EventUnchanged:
         return waiting("Waiting for the preview to serve the tested candidate.", "Preview worker")
     except (MergeRefused, ProductError, Refused) as error:

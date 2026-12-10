@@ -10,9 +10,9 @@ from odoo.tests import TransactionCase
 
 from launchplane.act import Stopped
 from launchplane.host_secrets import HostSecrets
-from launchplane.instance import ProxySeen, web_address_of
+from launchplane.instance import BACK_SOON, ProxySeen, web_address_of
 from launchplane.judge import Work
-from launchplane.record import Gate, Stands
+from launchplane.record import Gate, Refused, Stands
 from launchplane.telling import Witness
 
 from .. import preview_idle
@@ -80,6 +80,9 @@ class TestPreviewIdle(TransactionCase):
     def test_waking_an_idle_preview_uses_maintenance_without_replacing_the_lane(self) -> None:
         pause = self._request_pause()
         pause.stands = Stands.DONE
+        with cast(TestCase, self).assertRaises(Refused):
+            preview_idle.check_source_preview_available(self.env, self.product.ids[0], self.lane, BACK_SOON)
+
         host = Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"), "")
         with patch.object(preview_idle, "lane_host", return_value=host):
             preview_idle.queue_wake(self.env, self.product, self.lane)
@@ -89,3 +92,9 @@ class TestPreviewIdle(TransactionCase):
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[0].work, Work.END_MAINTENANCE)
         self.assertEqual(requests[0]["lane_id"], pause["lane_id"])
+
+        wake = requests[0]
+        wake.write({"stands": Stands.DONE, "ended_at": datetime.now(UTC).replace(tzinfo=None)})
+        self.assertEqual(self._request_pause(), wake)
+        wake.ended_at = self.cutoff.replace(tzinfo=None) - timedelta(seconds=1)
+        self.assertEqual(self._request_pause().work, Work.BEGIN_MAINTENANCE)

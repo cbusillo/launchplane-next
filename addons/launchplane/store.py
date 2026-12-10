@@ -285,6 +285,9 @@ def check_event(env: api.Environment, product: ProductRecord, asked: Asked, even
     publication = event.publication
     if publication is None or publication.run != asked.run:
         raise Refused("A source event move needs its verified publishing attempt.")
+    from .preview_idle import check_source_preview_available
+
+    check_source_preview_available(env, product.ids[0], asked.lane, observed.route.written)
     serving = observed.active
     if (
         not active
