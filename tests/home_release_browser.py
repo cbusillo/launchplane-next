@@ -1,4 +1,5 @@
 import json
+import os
 import secrets
 import subprocess
 from collections.abc import Generator
@@ -172,6 +173,8 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
 
 
 def main() -> None:
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise RuntimeError("Run the failed-release browser check on the disposable CI Odoo.")
     command = ["docker", "compose", "-f", str(ODOO / "compose.yaml")]
     address = compose(command, "port", "odoo", "8069", capture=True)
     password = secrets.token_hex()

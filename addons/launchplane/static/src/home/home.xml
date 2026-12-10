@@ -68,8 +68,9 @@
                     </span>
                 </span>
             </button>
-            <p t-foreach="row.lanes.filter((cell) => cell.request)" t-as="cell" t-key="cell.column" class="lp_home_request">
-                <span class="lp_home_muted" t-out="cell.column"/>
+            <t t-set="problems" t-value="row.lanes.filter((cell) => cell.request)"/>
+            <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
+                <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
                 <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/>
                 <span class="lp_home_muted"><t t-out="cell.request.actor"/> acts next</span>
             </p>
