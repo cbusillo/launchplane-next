@@ -51,7 +51,7 @@ serving = env["launchplane.request"].create(request | {
 })
 failed = env["launchplane.request"].create(request | {
     "stands": "failed", "build": "fixture-site:failed", "error": reason, "release_original": "fixture-original",
-    "attempt_ids": [Command.create({"ended": "failed"})],
+    "rollback_of_id": serving.id, "attempt_ids": [Command.create({"ended": "failed"})],
 })
 address = web_address_of(*key)
 reading = RunningAnswer(
@@ -158,14 +158,14 @@ def sign_in(context: BrowserContext, origin: str, password: str) -> Page:
 def check_release_home(origin: str, password: str, fixture: dict[str, str | int]) -> None:
     wait_for_odoo(origin)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel="chrome")
+        browser = playwright.chromium.launch()
         page = sign_in(context_for(browser, origin, "desktop"), origin, password)
         page.goto(f"{origin}/odoo/{HOME}")
         row = page.get_by_role("article").filter(has_text=PRODUCT)
         reason = row.get_by_role("link", name=REASON)
         expect(row.get_by_text("Release failed", exact=True)).to_be_visible()
         expect(row.get_by_text(f"{fixture['serving']} still live", exact=True)).to_be_visible()
-        expect(row.get_by_text("Control administrator acts next", exact=True)).to_be_visible()
+        expect(row.get_by_text("Director acts next", exact=True)).to_be_visible()
         expect(reason).to_have_attribute("href", f"/odoo/launchplane-requests/{fixture['failed']}")
         reason.click()
         expect(page.locator(".o_form_view")).to_contain_text(REASON)
@@ -173,7 +173,7 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
 
 
 def main() -> None:
-    if os.environ.get("GITHUB_ACTIONS") != "true":
+    if os.environ.get("GITHUB_ACTIONS") != "true" or not os.environ.get("COMPOSE_PROJECT_NAME"):
         raise RuntimeError("Run the failed-release browser check on the disposable CI Odoo.")
     command = ["docker", "compose", "-f", str(ODOO / "compose.yaml")]
     address = compose(command, "port", "odoo", "8069", capture=True)

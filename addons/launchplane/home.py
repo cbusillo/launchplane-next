@@ -284,7 +284,7 @@ def failed_over_previous(check: LaneCheck | None, last: MoveRequest, serving: Mo
 
 
 def request_problem(label: str, move: MoveRequest) -> Surface:
-    reason = move.wait_reason or move.error or "No reason recorded."
+    reason = move.wait_reason or move.error or "Reason unavailable."
     return Surface(label, reason, move.ids[0], move.next_actor or "Control administrator")
 
 
