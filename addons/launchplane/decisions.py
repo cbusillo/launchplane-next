@@ -9,8 +9,7 @@ from odoo.exceptions import AccessError, UserError, ValidationError
 from pydantic import BaseModel, ConfigDict, Field
 
 from launchplane.record import CarriesASecret
-from launchplane.secret_scan import SecretScanUnavailable
-from launchplane.turn_capture import check_transcript
+from launchplane.secret_scan import REFUSED_TRANSCRIPT, SecretScanUnavailable, transcript_matches
 
 from .controllers import RoutedRequest, json_response
 from .people import has_group
@@ -103,13 +102,19 @@ class Turn(models.Model):
             """
         )
 
+    @api.model_create_multi
+    def create(self, vals_list: list[dict[str, Any]]) -> Self:
+        for values in vals_list:
+            if transcript_matches(str(values.get("text") or ""), str(values.get("answered_text") or "")):
+                raise CarriesASecret(REFUSED_TRANSCRIPT)
+        return super(Turn, self.with_context({})).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
+
     def _capture(self, values: dict[str, object]) -> tuple[Self, bool]:
         data = TurnInput.model_validate(values)
         if datetime.fromisoformat(data.said_at).tzinfo is None:
             raise ValueError("The source timestamp must include its timezone.")
         if any("\0" in value for value in data.model_dump().values() if isinstance(value, str)):
             raise ValueError("The source entry contains a NUL character.")
-        check_transcript(data.text, data.answered_text or "")
         identity = fields.Domain([("harness", "=", data.harness), ("session", "=", data.session), ("entry", "=", data.entry)])
         digest = _hash(data.text)
         if turn := self.search(identity, limit=1):
@@ -191,23 +196,30 @@ class Question(models.Model):
         if not isinstance(answer, str) or not answer.strip() or "\0" in answer:
             # noinspection PyProtectedMember
             raise ValidationError(self.env._("Enter an answer as plain text."))  # pyright: ignore[reportUnknownMemberType]
-        turn = (
-            self.env["launchplane.turn"]
-            .sudo()
-            .create(
-                {
-                    "harness": "launchplane",
-                    "session": str(self.id),
-                    "entry": str(current_id or "first"),
-                    "text": answer,
-                    "text_sha256": _hash(answer),
-                    "said_at": datetime.now(UTC).isoformat(),
-                    "author_id": self.env.uid,
-                    "answered_entry": str(self.id),
-                    "answered_text": f"{self.subject}\n\n{self.recommendation}",
-                }
+        try:
+            turn = (
+                records(self.env, Turn)
+                .sudo()
+                .create(
+                    {
+                        "harness": "launchplane",
+                        "session": str(self.id),
+                        "entry": str(current_id or "first"),
+                        "text": answer,
+                        "text_sha256": _hash(answer),
+                        "said_at": datetime.now(UTC).isoformat(),
+                        "author_id": self.env.uid,
+                        "answered_entry": str(self.id),
+                        "answered_text": f"{self.subject}\n\n{self.recommendation}",
+                    }
+                )
             )
-        )
+        except CarriesASecret as error:
+            raise UserError(str(error)) from None
+        except SecretScanUnavailable:
+            # noinspection PyProtectedMember
+            message = self.env._("The transcript could not be checked for secrets. Retry when the scanner is available.")  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(message) from None
         # noinspection PyProtectedMember
         return records(self.env, Decision)._new_answer(self.ids[0], turn.ids[0], len(answer), current_id)  # pyright: ignore[reportPrivateUsage]
 

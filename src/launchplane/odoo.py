@@ -281,6 +281,8 @@ def check_model_credentials(credential, declarations=None, *, restored=True, par
 
 DATABASE_SCAN: Final = r"""
 import sys
+from hashlib import sha256
+from time import monotonic
 
 from psycopg2 import Error
 
@@ -290,7 +292,10 @@ from launchplane_secret_scan import COPY_CONFIG, COPY_SCANNER, SecretScanUnavail
 
 def fields_to_scan():
     allowed_parameters = [SQL("key = %s", "database.secret")]
-    allowed_parameters += [SQL("(key = %s AND value = %s)", name, value) for name, value in values.items() if value]
+    allowed_parameters += [
+        SQL("(key = %s AND encode(sha256(convert_to(value, 'UTF8')), 'hex') = %s)", name, sha256(value.encode()).hexdigest())
+        for name, value in values.items() if value
+    ]
     for table, name, kind in stored_columns():
         if kind not in scannable_kinds:
             continue
@@ -314,7 +319,10 @@ def copy_scan_field(query, stream):
 
 
 try:
-    findings = scan_fields(fields_to_scan(), copy_scan_field, binary=COPY_SCANNER, config=COPY_CONFIG, timeout=840)
+    seconds = int(scan_deadline - monotonic())
+    if seconds <= 0:
+        raise SecretScanUnavailable("The testing copy's check used the time available for scanning.")
+    findings = scan_fields(fields_to_scan(), copy_scan_field, binary=COPY_SCANNER, config=COPY_CONFIG, timeout=seconds)
 except (Error, SecretScanUnavailable):
     raise SystemExit("Could not complete the secret scan on the testing copy.") from None
 for rule, field in findings:
@@ -584,9 +592,10 @@ ODOO
         )
 
     def check_testing_data(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
+        clock = "from time import monotonic\nscan_deadline = monotonic() + 840\n"
         files = TESTING_FILES_CHECK if restored else ""
         checks = TESTING_CHECK.replace("{restored}", repr(restored))
-        return self.shell_for_testing(decisions, files + MODEL_CREDENTIALS + checks + DATABASE_SCAN)
+        return self.shell_for_testing(decisions, clock + files + MODEL_CREDENTIALS + checks + DATABASE_SCAN)
 
     def shell_for_testing(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
         rules = setting_rules(self.testing, decisions)

@@ -4,6 +4,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Timer
 from typing import IO, Final, NamedTuple
 
 GITLEAKS: Final = Path("/usr/local/bin/gitleaks")
@@ -12,8 +13,10 @@ COPY_SCANNER: Final = Path("/opt/launchplane-gitleaks")
 COPY_CONFIG: Final = Path("/opt/launchplane-gitleaks.toml")
 COPY_MODULE: Final = Path("/opt/launchplane_secret_scan.py")
 SECRET_FOUND: Final = 42
+REFUSED_TRANSCRIPT: Final = "The transcript looks like it contains a secret. Record the decision again without it."
 REPORT: Final = '{{range .}}{{printf "%s\\t%d\\n" .RuleID .StartLine}}{{end}}'
 REPORT_LINE: Final = re.compile(r"([a-zA-Z0-9_-]+)\t([1-9][0-9]*)")
+SCAN_FAILURES: Final = (OSError, UnicodeError)
 
 
 class SecretScanUnavailable(RuntimeError):
@@ -93,22 +96,32 @@ def scan(
             with subprocess.Popen(  # noqa: S603
                 command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=destination, env={}
             ) as scanner:
+                deadline = Timer(timeout, scanner.kill)
+                deadline.start()
                 try:
                     if scanner.stdin is None:
                         raise SecretScanUnavailable("Could not open the scanner input.")
                     with scanner.stdin as stream:
                         write(stream)
-                    status = scanner.wait(timeout=timeout)
+                    status = scanner.wait()
                 finally:
+                    deadline.cancel()
                     if scanner.poll() is None:
                         scanner.kill()
             if status == 0:
                 return []
             if status == SECRET_FOUND:
                 return read_findings(report)
-    except OSError, UnicodeError, subprocess.TimeoutExpired:
+    except SCAN_FAILURES:
         raise SecretScanUnavailable("Could not complete the secret scan.") from None
     raise SecretScanUnavailable("The secret scanner failed.")
+
+
+def transcript_matches(text: str, answered: str) -> bool:
+    def write(stream: IO[bytes]) -> None:
+        stream.write(f"{text}\n{answered}".encode())
+
+    return bool(scan(write, timeout=10))
 
 
 def scan_fields[Source](

@@ -7,27 +7,14 @@ from datetime import datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import IO, Any, Final, NamedTuple, cast
+from typing import Any, NamedTuple, cast
 from urllib.parse import urlsplit
 
-from launchplane.record import CarriesASecret
-from launchplane.secret_scan import scan
-
-REFUSED_TRANSCRIPT: Final = "The transcript looks like it contains a secret. Record the decision again without it."
+from launchplane.secret_scan import REFUSED_TRANSCRIPT
 
 
 class CaptureError(ValueError):
     pass
-
-
-def check_transcript(*texts: str) -> None:
-    data = "\n".join(texts).encode("utf-8")
-
-    def write(stream: IO[bytes]) -> None:
-        stream.write(data)
-
-    if scan(write, timeout=10):
-        raise CarriesASecret(REFUSED_TRANSCRIPT)
 
 
 class Entry(NamedTuple):

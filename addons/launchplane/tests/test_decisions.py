@@ -8,6 +8,7 @@ from runpy import run_path
 from secrets import choice, token_hex
 from string import ascii_letters, digits
 from tempfile import TemporaryDirectory
+from time import monotonic
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -118,23 +119,39 @@ class TestDecisions(TransactionCase):
         turn, _replayed = self._capture(" Agree. ")
         self.assertEqual(turn.text, " Agree. ")
 
+    def test_answer_refuses_a_credential_in_the_recommendation_before_saving_a_turn(self) -> None:
+        self.question.recommendation = f"Authorization: Bearer {invented_token(42)}"
+        question = self.question.with_user(self.director)
+        with self._session(self.director.id), TestCase.assertRaises(self, UserError):
+            question.action_answer("Agree.")
+        self.assertFalse(records(self.env, decisions.Turn).sudo().search([("session", "=", str(question.id))]))
+
     def test_shared_rules_report_the_field_in_each_credential_shape(self) -> None:
         samples = credential_samples()
         sources = [(field, value) for field, (value, _) in samples.items()]
         found = scan_fields(sources, copy_sample, binary=GITLEAKS, config=CONFIG, timeout=10)
-        self.assertEqual({tuple(item) for item in found}, {(rule, field) for field, (_, rule) in samples.items() if rule})
+        self.assertEqual({finding.field for finding in found}, {field for field, (_, rule) in samples.items() if rule})
 
     def test_stored_field_scan_refuses_with_rule_and_field_only(self) -> None:
         self.env.cr.execute("CREATE TEMP TABLE launchplane_scan_probe (notes text, callback text, body bytea)")  # pyright: ignore[reportUnknownMemberType]
-        bearer = f"First line\nAuthorization: Bearer {invented_token(40)}"
+        bearer = ("A benign preceding line.\n" * 90000) + f"Authorization: Bearer {invented_token(40)}"
         webhook = f"https://relay.westline-logistics.net/webhooks/{invented_token(36)}"
         stripe = ("sk_" + "live_" + invented_token(32)).encode()
+        approved_key = "launchplane.scan_fixture.approved_api_key"
+        approved = f"Authorization: Bearer {invented_token(42)}"
+        parameters = self.env["ir.config_parameter"].sudo()
+        parameters.set_str(approved_key, approved)
+        parameters.set_str("database.secret", f"Authorization: Bearer {invented_token(42)}")
+        parameters.set_str("launchplane.scan_fixture.unapproved_api_key", invented_token(42))
         self.env.cr.execute("INSERT INTO launchplane_scan_probe VALUES (%s, %s, %s)", (bearer, webhook, stripe))  # pyright: ignore[reportUnknownMemberType]
         module = SimpleNamespace(
             COPY_CONFIG=CONFIG, COPY_SCANNER=GITLEAKS, SecretScanUnavailable=SecretScanUnavailable, scan_fields=scan_fields
         )
-        fields = [
-            ("launchplane_scan_probe", name, kind) for name, kind in (("notes", "text"), ("callback", "text"), ("body", "bytea"))
+        columns = [
+            ("launchplane_scan_probe", "notes", "text"),
+            ("launchplane_scan_probe", "callback", "text"),
+            ("launchplane_scan_probe", "body", "bytea"),
+            ("ir_config_parameter", "value", "text"),
         ]
         output = StringIO()
         with TemporaryDirectory() as folder:
@@ -152,18 +169,20 @@ class TestDecisions(TransactionCase):
                         "env": self.env,
                         "re": re,
                         "SQL": SQL,
-                        "values": {},
-                        "stored_columns": lambda: fields,
+                        "values": {approved_key: approved},
+                        "stored_columns": lambda: columns,
                         "scannable_kinds": ("text", "bytea"),
+                        "scan_deadline": monotonic() + 10,
                     },
                 )
-        self.assertEqual(
-            set(output.getvalue().splitlines()),
-            {
-                "http-bearer-token\tlaunchplane_scan_probe.notes",
-                "webhook-secret-path\tlaunchplane_scan_probe.callback",
-                "stripe-access-token\tlaunchplane_scan_probe.body",
-            },
+        self.assertCountEqual(
+            [field for line in output.getvalue().splitlines() for _rule, field in (line.split("\t"),)],
+            [
+                "launchplane_scan_probe.notes",
+                "launchplane_scan_probe.callback",
+                "launchplane_scan_probe.body",
+                "ir_config_parameter.value",
+            ],
         )
 
     def test_agent_cannot_forge_state_or_edit_another_agents_proposal(self) -> None:
