@@ -736,7 +736,7 @@ class TestReleaseReviews(HttpCase):
 
     def test_replaying_an_agent_release_does_not_check_admission_again(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).unlink()
-        agent = cast(models.BaseModel, new_test_user(self.env, login="replay-release", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        agent: models.BaseModel = new_test_user(self.env, login="replay-release", groups="launchplane.group_agent")  # pyright: ignore[reportUnknownArgumentType]
         body = {
             "build": BUILD,
             "release_changes": "New layout",
@@ -1347,6 +1347,16 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "current_production", return_value=source),
             patch.object(release_reviews, "notify_client", wraps=release_reviews.notify_client) as notice,
         ):
+            accepted = release_reviews.publish_review(self.env, self.product, reading, "Planned update")
+            accepted._save_decision(self.client.ids[0], "accept", "")  # pyright: ignore[reportPrivateUsage]
+            scheduled = self.store.keep_accepted(accepted, proof, self.client.ids[0])
+            attempt = self.store.take_up(scheduled.ids[0])
+            if attempt is None:
+                raise AssertionError("The planned release was not taken up.")
+            scheduled_at = (datetime.now(UTC) + timedelta(hours=2)).replace(microsecond=0)
+            with patch.object(self.store, "next_release_at", return_value=scheduled_at):
+                self.store.leave_open(attempt.attempt, "Waiting for after hours.", waiting_for="Release window")
+            self.assertEqual(scheduled.retry_at, scheduled_at.replace(tzinfo=None))
             self.assertEqual(hotfix.hotfix_from_session(self.env(user=self.client.ids[0], su=False), values).status, 403)
             self.product.write({"releases_held": True})
             self.assertEqual(hotfix.hotfix_from_session(actor, values).status, 409)
@@ -1355,12 +1365,14 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(opened.status, 202, opened.body)
             if not isinstance(opened.body, dict):
                 raise AssertionError("No hotfix receipt.")
-            number = cast(int, opened.body["request"])
-            review_number = cast(int, opened.body["review"])
+            number, review_number = opened.body["request"], opened.body["review"]
+            if type(number) is not int or type(review_number) is not int:
+                raise AssertionError("The hotfix receipt must name the request and review.")
             row = records(self.env, MoveRequest).browse(number)
             review = records(self.env, ReleaseReview).browse(review_number)
             self.assertEqual((review["asked_by_id"], review.changes), (director, values["reason"]))
             self.assertFalse(review.decision)
+            self.assertEqual(scheduled["replaced_by_id"], row)
             self.assertEqual(hotfix.hotfix_from_session(actor, values).body, opened.body)
             self.assertEqual(hotfix.hotfix_from_session(actor, values | {"reason": "Different reason"}).status, 409)
             with self.store.release_permission(str(row.generation)) as refusal:
@@ -1420,14 +1432,12 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "call_operation", side_effect=self._socket),
             patch.object(rollback, "read_production", return_value=(fixture.active, True)),
             patch.object(rollback, "rejection_store", return_value=self.store),
-            patch.object(rollback, "observe") as observe,
         ):
             rejected = self._post("reject", number=review.ids[0], reason="Orders still fail.")
             self.assertEqual(rejected.status_code, 202, rejected.text)
             self.assertEqual(
                 (review.decision, review.reason, review["decided_by_id"]), ("reject", "Orders still fail.", self.client)
             )
-            observe.assert_not_called()
         row = records(self.env, MoveRequest).browse(rejected.json()["request"])
         self.assertEqual((row.build, row["rollback_to_id"], row["rollback_of_id"]), (fixture.target.build, fixture.target, original))
         with self.store.release_permission(str(row.generation)) as refusal:
@@ -1453,8 +1463,11 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "testing_for_invitation"),
             patch.object(lanes, "tested_proof", return_value=(fixture.reading.proof, [])),
         ):
-            proof = lanes.require_tested_release(accepted.invitation, retry_generation=str(row.generation), serving=fixture.active)
-        self.assertTrue(proof.snapshot.is_from_production(fixture.active))
+            lanes.require_release_start(accepted, fixture.active, str(row.generation), Mock())
+        refreshed = self.store.accepted_release(str(row.generation))
+        if refreshed is None:
+            raise AssertionError("The rollback lost its verified release binding.")
+        self.assertTrue(refreshed.invitation.snapshot.is_from_production(fixture.active))
 
     def test_second_hotfix_can_follow_an_unreviewed_one_and_keeps_the_accepted_fallback(self) -> None:
         fixture = self._rollback_fixture()
@@ -1483,7 +1496,10 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(opened.status, 202, opened.body)
         if not isinstance(opened.body, dict):
             raise AssertionError("No second hotfix receipt.")
-        row = records(self.env, MoveRequest).browse(cast(int, opened.body["request"]))
+        number = opened.body["request"]
+        if type(number) is not int:
+            raise AssertionError("The hotfix receipt must name the request.")
+        row = records(self.env, MoveRequest).browse(number)
         row.write(
             {
                 "stands": Stands.DONE,

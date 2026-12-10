@@ -37,11 +37,7 @@ class ReleaseReview(models.Model):
     decided_at = fields.Datetime()
 
     def _is_current(self) -> bool:
-        candidates = self.search([("product_id", "=", self["product_id"].id), ("client_id", "=", self["client_id"].id)])
-        for row in candidates:
-            if not row.temporary_hotfix or row._can_review_hotfix():
-                return self.ids == row.ids
-        return False
+        return self.ids == current_review(self, self["product_id"], self["client_id"]).ids
 
     def _was_rejected(self) -> bool:
         return bool(
@@ -126,6 +122,14 @@ class ReleaseReview(models.Model):
                 "decided_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
             }
         )
+
+
+def current_review(reviews: ReleaseReview, product: models.BaseModel, client: models.BaseModel) -> ReleaseReview:
+    candidates = reviews.search([("product_id", "=", product.id), ("client_id", "=", client.id)])
+    return next(
+        (row for row in candidates if not row.temporary_hotfix or row._can_review_hotfix()),  # pyright: ignore[reportPrivateUsage]
+        reviews.browse(),
+    )
 
 
 def client_reviews(env: api.Environment) -> ReleaseReview:

@@ -175,7 +175,7 @@ def keep_rollback(
         review = store.review_binding(target)
         pending = release_work(review, lock=True)
         if rejection is not None:
-            pending = pending.filtered(lambda row: row.lane == "production")
+            pending = pending.filtered(lambda request: request.lane == "production")
         if blocker := pending[:1]:
             raise lane_work_wait(blocker, env)
         if not try_lane_turn(env, name, "production"):

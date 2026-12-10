@@ -85,7 +85,7 @@ from .requests import (
     wait_fingerprint,
     with_history,
 )
-from .reviews import RELEASE_REJECTED, ReleaseReview, review_lock
+from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_lock
 from .status import lane_owners
 
 
@@ -130,7 +130,7 @@ def refuse_routine_move(env: api.Environment, product: ProductRecord) -> None:
 
 
 def waits_for_release_window(row: MoveRequest) -> bool:
-    return row.lane == "production" and row.waiting_for == "Release window" and not row["attempt_ids"]
+    return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
 
 def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: MoveRequest | None = None) -> tuple[str, str] | None:
@@ -154,7 +154,7 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     )
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
-    review = records(env, ReleaseReview).search([("product_id", "=", product.id)], limit=1)
+    review = current_review(records(env, ReleaseReview), product, product["client_id"])
     if review and not review.decision and not review.temporary_hotfix:
         from .release_reviews import review_wait
 
@@ -1090,7 +1090,11 @@ class RequestStore:
             history.filtered(lambda a: not a.ended).write(
                 {"ended": "interrupted", "ended_at": datetime.now(UTC).replace(tzinfo=None)}
             )
-            waiting = {"error": False, "waiting_for": False, "waiting_since": False} if not again and row.waiting_for else {}
+            waiting = (
+                {"error": False, "waiting_for": False, "waiting_since": False, "wait_error_digest": False}
+                if waits_for_release_window(row)
+                else {}
+            )
             row.write({"stands": "working", "retry_at": False} | waiting)
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)

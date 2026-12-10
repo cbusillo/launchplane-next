@@ -32,7 +32,7 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group
 from .reports import Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
-from .reviews import ReleaseReview, client_reviews, existing_decision, review_lock
+from .reviews import ReleaseReview, client_reviews, current_review, existing_decision, review_lock
 from .self_move import BedLanes, InvitationRefresh
 from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 
@@ -165,8 +165,7 @@ def publish_review(
     earlier_opener = opener.id if opener and opener != asker else False
     source_link = intent.release_source if intent is not None else False
     reviews = records(env, ReleaseReview)
-    domain = fields.Domain("product_id", "=", product.id)
-    pending = reviews.search(domain, limit=1)
+    pending = current_review(reviews, product, product["client_id"])
     if hotfix_actor is not None:
         reading.store.checked_acceptance(baseline, product["client_id"])
     if intent is not None:
@@ -664,7 +663,7 @@ def live_invitation(row: MoveRequest, saved: dict[str, JsonValue]) -> dict[str, 
 
 
 def decision_state(review: ReleaseReview, env: api.Environment) -> dict[str, JsonValue]:
-    request_row = visible_request(review._request(), env)  # pyright: ignore[reportPrivateUsage]
+    request_row = visible_request(decision_request(review), env)
     return {
         "review": review.ids[0],
         "decision": str(review.decision),
@@ -802,12 +801,7 @@ def release_schedule(review: ReleaseReview) -> str:
 def render_review(*, number: int | None = None, error: str = "", status: int = 200) -> http.Response:
     browser_session()
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
-    shown = [
-        row
-        for row in reviews
-        if ((number is not None and row.decision) or row._is_current())  # pyright: ignore[reportPrivateUsage]
-        and (not row.temporary_hotfix or row.decision or row._can_review_hotfix())  # pyright: ignore[reportPrivateUsage]
-    ]
+    shown = [row for row in reviews if (number is not None and row.decision) or row._is_current()]  # pyright: ignore[reportPrivateUsage]
     readiness = {row.id: shown_status(row) for row in shown if not row.decision}
     refusals = {number: status.get("error") for number, status in readiness.items()}
     actors = {number: status.get("next_actor") for number, status in readiness.items()}
