@@ -4,6 +4,7 @@ from subprocess import CalledProcessError
 import pytest
 
 from tests.bed import needs_test_bed, odoo_exec, odoo_shell
+from tests.odoo_product import TK
 
 pytestmark = needs_test_bed
 
@@ -95,3 +96,67 @@ def test_testing_jobs_can_reach_a_declared_endpoint_but_cannot_connect_to_its_di
     image = next(line.split()[1] for line in dockerfile.read_text().splitlines() if line.startswith("FROM "))
     output = odoo_shell(EGRESS_PROOF.format(image=image), executor=True)
     assert "The declared endpoint answered. Its direct address was unreachable." in output
+
+
+PRIVATE_SOURCE_PROOF = """
+from contextlib import closing
+from time import sleep
+from uuid import uuid4
+
+from launchplane.container_host import ContainerHost
+from launchplane.job_egress import EGRESS_OUTSIDE
+from launchplane.test_settings import TestEndpoint
+
+host = ContainerHost.from_environment()
+name = "testing-private-source-" + uuid4().hex[:10]
+image = IMAGE
+with closing(host.client):
+    host.ensure_network(EGRESS_OUTSIDE, quiet=False)
+    source = host.client.containers.run(
+        image, name=name + "-db", detach=True, network=EGRESS_OUTSIDE,
+        environment={"POSTGRES_PASSWORD": "fixture-admin-password"},
+    )
+    try:
+        setup = (
+            "CREATE ROLE testing_reader LOGIN PASSWORD 'fixture-reader-password'; "
+            "CREATE TABLE witness (value text); INSERT INTO witness VALUES ('fixture-account'); "
+            "GRANT SELECT ON witness TO testing_reader;"
+        )
+        for _ in range(30):
+            ready = source.exec_run(["pg_isready", "-h", "127.0.0.1", "-U", "postgres"])
+            if ready.exit_code == 0:
+                break
+            sleep(0.3)
+        made = source.exec_run(["psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c", setup])
+        assert ready.exit_code == 0 and made.exit_code == 0
+        source.reload()
+        address = source.attrs["NetworkSettings"]["Networks"][EGRESS_OUTSIDE]["IPAddress"]
+        endpoint = TestEndpoint(hostname="private.fixture", port=5432, address=address, private=True)
+        network = host.ensure_testing_egress(name, (endpoint,))
+        command = [
+            "psql", "--no-password", "-d", "postgres", "-At", "-c",
+            "SELECT current_user, value, has_table_privilege(current_user, 'witness', 'INSERT') FROM witness",
+        ]
+        env = {"PGHOST": "private.fixture", "PGUSER": "testing_reader",
+               "PGPASSWORD": "fixture-reader-password", "PGCONNECT_TIMEOUT": "2"}
+        seen = host.client.containers.run(image, command, network=network, environment=env, remove=True)
+        assert seen.decode().strip() == "testing_reader|fixture-account|f"
+        env["PGHOST"] = address
+        host.client.containers.run(
+            image, ["sh", "-ec", 'if psql --no-password -d postgres -At -c "SELECT 1"; then exit 1; fi'],
+            network=network, environment=env, remove=True,
+        )
+        print("The private read-only source answered through its declaration, and the direct address was unreachable.")
+    finally:
+        try:
+            host.retire_instance(name)
+        finally:
+            source.remove(force=True)
+"""
+
+
+def test_the_private_fixture_answers_through_its_route_and_its_direct_address_stays_closed() -> None:
+    assert TK.database is not None
+    proof = PRIVATE_SOURCE_PROOF.replace("image = IMAGE", f"image = {TK.database.image!r}")
+    result = odoo_shell(proof, executor=True)
+    assert "The private read-only source answered through its declaration, and the direct address was unreachable." in result

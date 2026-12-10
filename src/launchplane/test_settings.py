@@ -1,7 +1,7 @@
 import json
 import re
-from ipaddress import IPv4Address
-from typing import Annotated, Final
+from ipaddress import IPv4Address, IPv4Network
+from typing import Annotated, Final, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, model_validator
@@ -14,6 +14,7 @@ SecretName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")]
 HOST_NAME: Final = r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}[a-zA-Z0-9]$"
 SCHEDULED_JOBS: Final = "scheduled_jobs"
 SIGN_IN_PROVIDER: Final = "sign_in_provider"
+PUBLIC_CONNECTION_SETTINGS: Final = frozenset({"shopify.shop_url_key"})
 CREDENTIAL: Final = (
     r"(^|[._-])(?:key|tokens?|secrets?|pass(?:word|wd|phrase)?|pwd|auth(?:token|key|secret)?|session[._-]?id|"
     r"(?:access|refresh)tokens?|clientsecret|secretkey|privkey|"
@@ -21,10 +22,46 @@ CREDENTIAL: Final = (
 )
 
 
+TestingPart = Literal["website", "jobs"]
+PRIVATE_SOURCE_NETWORKS: Final = tuple(
+    IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
+)
+
+
 class TestEndpoint(BaseModel, extra="forbid", frozen=True):
     hostname: str = Field(pattern=HOST_NAME)
-    address: IPv4Address
+    address: IPv4Address | None = Field(default=None, exclude_if=lambda value: value is None)
     port: int = Field(default=443, gt=0, le=65535)
+    private: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def check_private_address(self) -> TestEndpoint:
+        if self.private and (self.address is None or not any(self.address in network for network in PRIVATE_SOURCE_NETWORKS)):
+            raise ValueError("A private testing source needs its private address. Use a hostname for an outside HTTPS service.")
+        return self
+
+
+class TestService(BaseModel, extra="forbid", frozen=True):
+    destination: TestEndpoint
+    parts: tuple[TestingPart, ...] = Field(min_length=1)
+    check_model: ModelName
+    check_method: str = Field(pattern=r"^action_(?:verify|check|test)_[a-z][a-z0-9_]*$")
+    account: dict[FieldName, str | bool | int] = Field(min_length=1)
+    required_records: tuple[XmlId, ...] = ()
+    parameters: dict[SettingName, str] = {}
+    credentials: dict[SettingName, SecretName] = {}
+    jobs: tuple[XmlId, ...] = ()
+
+    @model_validator(mode="after")
+    def check_settings(self) -> TestService:
+        if self.jobs and "jobs" not in self.parts:
+            raise ValueError("Scheduled actions need the jobs part in the testing service declaration.")
+        address = self.destination.address
+        if address is not None and not self.destination.private:
+            raise ValueError("An outside testing service needs just its hostname. Use a fixed address only for a private source.")
+        if any(re.search(CREDENTIAL, name, re.IGNORECASE) for name in self.parameters.keys() - PUBLIC_CONNECTION_SETTINGS):
+            raise ValueError("Name the testing key file under credentials instead of putting a credential in parameters.")
+        return self
 
 
 class TestSignIn(BaseModel, extra="forbid", frozen=True):
@@ -71,6 +108,7 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
     anonymize: dict[ModelName, dict[FieldName, str]] = {}
     safe_fields: dict[ModelName, tuple[FieldName, ...]] = {}
     retired_columns: dict[FieldName, tuple[FieldName, ...]] = {}
+    services: dict[SettingName, TestService] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def parameters_use_references(self) -> TestingPolicy:
@@ -80,8 +118,16 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
         ):
             raise ValueError("Declare testing credentials by private reference.")
         destinations = {(endpoint.hostname.lower(), endpoint.port) for endpoint in self.endpoints}
+        if any(endpoint.address is None or endpoint.private for endpoint in self.endpoints):
+            raise ValueError("A legacy testing endpoint still needs its pinned address. Declare new endpoints under services.")
         if any(not provider.backend_addresses() <= destinations for provider in self.sign_in_providers.values()):
             raise ValueError("Every testing sign-in backend needs an approved network destination.")
+        occupied = set(self.parameters) | set(self.credentials) | {SCHEDULED_JOBS, SIGN_IN_PROVIDER}
+        for name, service in self.services.items():
+            targets = {name, *service.parameters, *service.credentials}
+            if occupied & targets or len(targets) != 1 + len(service.parameters) + len(service.credentials):
+                raise ValueError(f"Testing service {name} repeats a setting. Give each setting one owner.")
+            occupied.update(targets)
         return self
 
     def check(self, decisions: dict[str, object]) -> None:
@@ -92,33 +138,71 @@ class TestingPolicy(BaseModel, extra="forbid", frozen=True):
             elif name == SIGN_IN_PROVIDER:
                 if not isinstance(value, str) or value not in self.sign_in_providers:
                     raise ValueError("Choose a testing sign-in provider approved by the product.")
+            elif type(value) is bool or name in self.services:
+                self.check_service_choice(name, value)
             elif not isinstance(value, str) or value not in (self.parameters | self.credentials).get(name, []):
                 raise ValueError(f"The product does not approve that testing setting for {name}.")
+        self.check_service_routes(decisions)
+
+    def check_service_routes(self, decisions: dict[str, object]) -> None:
+        self.service_endpoints(decisions, "website")
+        if self.service_endpoints(decisions, "jobs") and not self.approved_jobs(decisions):
+            raise ValueError("No scheduled action is enabled. Declare the jobs that need the connection and enable their service.")
+
+    def check_service_choice(self, name: str, value: object) -> None:
+        if name not in self.services:
+            raise ValueError(f"Testing service {name} is undeclared. Add its testing service declaration, then enable it.")
+        if type(value) is not bool:
+            raise ValueError(f"Enable or disable testing service {name} with a yes or no setting.")
+
+    def enabled_services(self, decisions: dict[str, object]) -> dict[str, TestService]:
+        return {name: service for name, service in self.services.items() if decisions.get(name) is True}
+
+    def service_endpoints(self, decisions: dict[str, object], part: TestingPart) -> tuple[TestEndpoint, ...]:
+        ends = tuple(service.destination for service in self.enabled_services(decisions).values() if part in service.parts)
+        legacy = self.sign_in_endpoints(decisions) if part == "website" else self.endpoints if decisions.get(SCHEDULED_JOBS) else ()
+        for number, each in enumerate(ends):
+            conflicts = [other for other in (*legacy, *ends[number + 1 :]) if other.port == each.port]
+            if any(other.hostname.lower() == each.hostname.lower() or each.private or other.private for other in conflicts):
+                raise ValueError(
+                    f"Testing destination {each.hostname} conflicts on port {each.port}. Enable one of those services for this part."
+                )
+        return ends
+
+    def approved_jobs(self, decisions: dict[str, object]) -> tuple[str, ...]:
+        jobs = self.jobs if decisions.get(SCHEDULED_JOBS) else ()
+        return tuple(dict.fromkeys((*jobs, *(job for service in self.enabled_services(decisions).values() for job in service.jobs))))
+
+    def credential_references(self, decisions: dict[str, object]) -> dict[str, str]:
+        values = {name: reference for name in self.credentials if isinstance(reference := decisions.get(name), str)}
+        for service in self.enabled_services(decisions).values():
+            values.update(service.credentials)
+        return values
 
     def credential_variables(self, decisions: dict[str, object]) -> dict[str, str]:
-        return {
-            name: f"LAUNCHPLANE_TEST_SECRET_{number}"
-            for number, name in enumerate(sorted(self.credentials.keys() & decisions.keys()))
-        }
+        names = sorted(self.credential_references(decisions))
+        return {name: f"LAUNCHPLANE_TEST_SECRET_{number}" for number, name in enumerate(names)}
 
     def private_references(self, decisions: dict[str, object]) -> dict[str, str]:
-        references: dict[str, str] = {}
-        for name, variable in self.credential_variables(decisions).items():
-            reference = decisions[name]
-            if not isinstance(reference, str):
-                raise ValueError("Choose the named credential approved by the product.")
-            references[variable] = reference
-        return references
+        self.check(decisions)
+        references = self.credential_references(decisions)
+        return {variable: references[name] for name, variable in self.credential_variables(decisions).items()}
 
     def commands_for(self, decisions: dict[str, object]) -> dict[str, object]:
         self.check(decisions)
         sign_in = decisions.get(SIGN_IN_PROVIDER)
+        parameters = {name: value for name, value in decisions.items() if name in self.parameters}
+        for service in self.enabled_services(decisions).values():
+            parameters.update(service.parameters)
+        remove = set(self.parameters) | set(self.credentials)
+        for service in self.services.values():
+            remove.update(service.parameters, service.credentials)
         return {
-            "remove": sorted(self.parameters.keys() | self.credentials.keys()),
-            "parameters": {name: value for name, value in decisions.items() if name in self.parameters},
+            "remove": sorted(remove),
+            "parameters": parameters,
             "credentials": self.credential_variables(decisions),
             "credential_pattern": CREDENTIAL,
-            "jobs": self.jobs if decisions.get(SCHEDULED_JOBS) else (),
+            "jobs": self.approved_jobs(decisions),
             "sign_in": self.sign_in_providers[sign_in].model_dump() | {"xml_id": sign_in} if isinstance(sign_in, str) else None,
             "anonymize": self.anonymize,
             "safe_fields": self.safe_fields,

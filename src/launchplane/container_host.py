@@ -10,7 +10,6 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
-from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal
@@ -101,7 +100,18 @@ from launchplane.instance import (
     data_volume_name,
     new_password,
 )
-from launchplane.job_egress import EGRESS_OUTSIDE, EGRESS_RULES, EGRESS_STAMP, TRAEFIK_IMAGE, command_for, egress_name, routes_for
+from launchplane.job_egress import (
+    EGRESS_OUTSIDE,
+    EGRESS_RULES,
+    EGRESS_STAMP,
+    TRAEFIK_IMAGE,
+    DestinationUnavailable,
+    command_for,
+    egress_name,
+    egress_revision,
+    readiness_flags,
+    routes_for,
+)
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, RestoreDataSet, Update
 from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_storage_on
@@ -118,6 +128,7 @@ DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
 DATABASE_DEADLINE_SECONDS: Final = 60
 BACKGROUND_SERVICE_DEADLINE_MARGIN_SECONDS: Final = 15
+EGRESS_READY_SECONDS: Final = 10
 POLL_SECONDS: Final = 0.5
 # How long the host waits for what is run once. A command that must end sooner ends itself.
 RUN_ONCE_DEADLINE_SECONDS: Final = 900
@@ -692,20 +703,27 @@ class ContainerHost:
         with attempting(f"Running {update.command[0]} of build {target.build} once in {container}", self.address):
             as_instance = self.instance_options(target, container, use, update.generation, "update")
             if update.setting_secrets:
-                private = self.testing_secrets(target, update.setting_secrets)
+                private = self.read_testing_secrets(target, update.setting_secrets)
                 as_instance = replace(
                     as_instance,
                     environment=as_instance.environment | private,
                     labels=as_instance.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))},
                 )
             once = replace(as_instance, networks={use.network: []}, command=[*update.command], restart=RUNS_ONCE)
-            ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by)
-            exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
-            output = ran.logs(tail=LOG_TAIL_LINES).decode(errors="replace").strip()
-            self.retire_container(container, by)
+            if update.testing_endpoints and target.lane != "testing":
+                raise ContainerHostRefused("A testing connection check needs a testing lane.")
+            try:
+                if update.testing_endpoints:
+                    network = self.ensure_testing_egress(container, update.testing_endpoints)
+                    once = replace(once, networks=once.networks | {network: []})
+                ran = self.run_part(once, use, lambda on: self.logins.make(container, on, by), by)
+                exit_code = ran.wait(timeout=RUN_ONCE_DEADLINE_SECONDS)["StatusCode"]
+                output = ran.logs(tail=LOG_TAIL_LINES).decode(errors="replace").strip()
+            finally:
+                self.retire_instance(container, by)
         return CommandResult(exit_code=exit_code, output=output)
 
-    def testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
+    def read_testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
         if target.lane != "testing":
             raise ContainerHostRefused("Testing credentials belong to the testing lane.")
         base = Path(os.getenv("LAUNCHPLANE_TEST_SETTINGS_DIR", "/run/launchplane/tls/testing-settings")).resolve()
@@ -718,9 +736,11 @@ class ContainerHost:
             try:
                 value = path.read_text().rstrip("\r\n")
             except OSError:
-                raise ContainerHostRefused("An approved testing credential is missing from this lane's private files.") from None
+                raise ContainerHostRefused(
+                    f"Testing credential file {reference} could not be read. Put the named test key in this lane's private files."
+                ) from None
             if not value:
-                raise ContainerHostRefused("An approved testing credential is empty.")
+                raise ContainerHostRefused(f"Testing credential file {reference} is empty. Fill it with the approved test key.")
             values[variable] = value
             self.secrets.note([value])
         return values
@@ -825,11 +845,11 @@ class ContainerHost:
             if target.run.testing_jobs:
                 if target.lane != "testing" or use is None:
                     raise ContainerHostRefused("Odoo scheduled jobs need testing's paired data.")
-                options = self.testing_background_service(target, name, use, generation, command)
+                options = self.options_for_testing_jobs(target, name, use, generation, command)
             marked = replace(options, labels=options.labels | {INSTANCE_LABEL: instance} | stamp_of(generation))
             self.run_part(marked, use, lambda _on: self.logins.given_to(instance), by)
 
-    def testing_background_service(
+    def options_for_testing_jobs(
         self, target: LaneBuild, name: str, use: DataSetUse, generation: str | None, command: list[str]
     ) -> RunOptions:
         options = self.instance_options(target, name, use, generation, "background-service")
@@ -840,30 +860,46 @@ class ContainerHost:
 
     def ensure_testing_egress(self, service: str, approved: tuple[TestEndpoint, ...]) -> str:
         name = egress_name(service)
+        revision = egress_revision(approved)
+        found = self.find_container(name)
+        if found is not None and found.labels.get(EGRESS_STAMP) != revision:
+            raise ContainerHostRefused("The testing connection has different approved destinations. Refresh testing to replace it.")
+        if found is not None and found.status == "running":
+            self.ensure_network(name, quiet=True)
+            self.await_testing_egress(name, approved)
+            return name
+        try:
+            config = routes_for(approved)
+        except DestinationUnavailable as error:
+            raise ContainerHostRefused(str(error)) from error
+        self.images.ensure(TRAEFIK_IMAGE)
         self.ensure_network(name, quiet=True)
         self.ensure_network(EGRESS_OUTSIDE, quiet=False)
-        config = routes_for(approved)
-        revision = sha256(config).hexdigest()
-        command = command_for(approved)
-        found = self.find_container(name)
         if found is None:
-            self.images.ensure(TRAEFIK_IMAGE)
             networks = {EGRESS_OUTSIDE: [], name: [each.hostname for each in approved]}
-            options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command)
+            options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved))
             found = self.create(options)
-        if found.labels.get(EGRESS_STAMP) != revision:
-            raise ContainerHostRefused("The testing connection has different approved destinations.")
-        if found.status != "running":
-            path = PurePosixPath(EGRESS_RULES)
-            found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
-            found.start()
+        path = PurePosixPath(EGRESS_RULES)
+        found.put_archive(str(path.parent), tar_of(path.name, config))  # pyright: ignore[reportUnknownMemberType]
+        found.start()
+        self.await_testing_egress(name, approved)
         return name
 
-    def connect_testing_sign_in(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
-        with attempting(f"Connecting the approved testing sign-in provider to {container}", self.address):
+    def await_testing_egress(self, name: str, approved: tuple[TestEndpoint, ...]) -> None:
+        flags = readiness_flags(approved)
+        if not flags:
+            return
+        deadline = self.clock() + EGRESS_READY_SECONDS
+        while not self.run_in(name, ["traefik", "healthcheck", *flags]).succeeded:
+            if self.clock() >= deadline:
+                raise ContainerHostRefused(f"The testing routes in {name} did not load. Check its proxy log and refresh testing.")
+            self.sleep(POLL_SECONDS)
+
+    def connect_testing_website(self, container: str, approved: tuple[TestEndpoint, ...], /) -> None:
+        with attempting(f"Connecting the approved testing services to {container}", self.address):
             part = self.client.containers.get(container)
             if part.labels.get(LANE_LABEL) != "testing":
-                raise ContainerHostRefused("The testing sign-in connection belongs to testing.")
+                raise ContainerHostRefused("Service connections through this helper belong only to testing. Use a testing lane.")
             network = self.client.networks.get(self.ensure_testing_egress(container, approved))
             if network.name not in part.attrs.get("NetworkSettings", {}).get("Networks", {}):
                 network.connect(part)  # pyright: ignore[reportUnknownMemberType]
