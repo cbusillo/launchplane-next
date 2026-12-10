@@ -57,7 +57,6 @@ def bed_service(name: str, origin: str, account: dict[str, str | bool | int]) ->
                 check_model="res.company",
                 check_method="action_check_fixture_account",
                 account=account,
-                parameters={"fixture.origin": origin},
             )
         }
     )
@@ -67,11 +66,18 @@ def bed_service(name: str, origin: str, account: dict[str, str | bool | int]) ->
     return policy.enabled_services(decisions)[name]
 
 
+def bed_origin(service: TestService) -> str:
+    endpoint = service.destination
+    if endpoint.address is None:
+        raise ValueError("A provider stand-in needs its isolated bed address.")
+    return f"http://{endpoint.address}:{endpoint.port}"
+
+
 def check_shopify(opw: Path, service: TestService, access: FixtureAccess) -> None:
     package = shopify_package(opw)
     module = importlib.import_module(f"{package}.gql.client")
     with module.Client(
-        url=f"{service.parameters['fixture.origin']}/admin/api/2026-10/graphql.json", headers={"X-Shopify-Access-Token": access.key}
+        url=f"{bed_origin(service)}/admin/api/2026-10/graphql.json", headers={"X-Shopify-Access-Token": access.key}
     ) as client:
         identity = client.get_shop_identity().shop
     assert identity.plan.partner_development
@@ -81,7 +87,7 @@ def check_shopify(opw: Path, service: TestService, access: FixtureAccess) -> Non
 def check_ebay(opw: Path, service: TestService, access: FixtureAccess) -> None:
     module = load_client("fixture_ebay", opw / "addons/ebay_connector/services/ebay_client.py")
     client = module.EbayReadClient(module.EbayCredentials("sandbox", access.client, access.key, access.refresh))
-    origin = service.parameters["fixture.origin"]
+    origin = bed_origin(service)
     client.hosts = module.EbayHosts(api=origin, finances=origin)
     transactions = list(client.iter_transactions(datetime(2026, 12, 1, tzinfo=UTC), datetime(2026, 12, 2, tzinfo=UTC)))
     assert [row["transactionId"] for row in transactions] == [service.account["identity"]]
@@ -100,7 +106,7 @@ def check_printnode(shared: Path, service: TestService, access: FixtureAccess) -
         assert isinstance(seconds, (float, int))
         return requests.request(
             method,
-            service.parameters["fixture.origin"] + target.path,
+            bed_origin(service) + target.path,
             auth=auth,
             timeout=seconds,
             allow_redirects=allow_redirects,
@@ -115,14 +121,14 @@ def check_printnode(shared: Path, service: TestService, access: FixtureAccess) -
 def check_shipstation(opw: Path, service: TestService, access: FixtureAccess) -> None:
     shopify_package(opw)
     module = load_client("fixture_shipstation", opw / "addons/shipstation_connector/services/client.py")
-    with patch.object(module, "API_BASE_URL", f"{service.parameters['fixture.origin']}/v2"):
+    with patch.object(module, "API_BASE_URL", f"{bed_origin(service)}/v2"):
         labels = module.ShipStationClient(access.key).read_labels(datetime(2026, 12, 1, tzinfo=UTC))
     assert [label["order_number"] for label in labels] == [service.account["identity"]]
 
 
 def check_quickbooks(cm: Path, service: TestService, access: FixtureAccess) -> None:
     module = load_client("fixture_quickbooks", cm / "addons/cm_custom/models/quickbooks_online.py")
-    origin = service.parameters["fixture.origin"]
+    origin = bed_origin(service)
     with (
         patch.object(module, "TOKEN_URL", f"{origin}/oauth2/v1/tokens/bearer"),
         patch.dict(module.API_HOSTS, {"sandbox": origin}),
@@ -149,16 +155,14 @@ async def check_authentik(shared: Path, host: str) -> None:
     async with authentik_stand_in(issuer, host=host) as (origin, fixture):
         service = bed_service("authentik", origin, {"identity": "fixture-staff"})
         form = {"grant_type": "authorization_code", "client_id": fixture.client, "code": fixture.code}
-        tokens = await asyncio.to_thread(
-            requests.post, f"{service.parameters['fixture.origin']}/application/o/token/", data=form, timeout=3
-        )
+        tokens = await asyncio.to_thread(requests.post, f"{bed_origin(service)}/application/o/token/", data=form, timeout=3)
         tokens.raise_for_status()
         grant = tokens.json()
         module = load_client("fixture_authentik", shared / "authentik_sso/models/id_token.py")
 
         def public_keys(url: str) -> object:
             assert url == f"{issuer}jwks/"
-            response = requests.get(f"{origin}/application/o/staff/jwks/", timeout=3)
+            response = requests.get(f"{bed_origin(service)}/application/o/staff/jwks/", timeout=3)
             response.raise_for_status()
             return response.json()
 
