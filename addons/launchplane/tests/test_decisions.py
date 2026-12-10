@@ -123,7 +123,7 @@ class TestDecisions(TransactionCase):
         question = self.questions.create(
             {"subject": "Pick a name", "recommendation": f"Authorization: Bearer {invented_token(42)}", "step": "41"}
         ).with_user(self.director)
-        with self._session(self.director.id), TestCase.assertRaises(self, UserError):
+        with self._session(self.director.ids[0]), TestCase.assertRaises(self, UserError):
             question.action_answer("Agree.")
         self.assertFalse(records(self.env, decisions.Turn).sudo().search([("session", "=", str(question.id))]))
 
@@ -141,9 +141,15 @@ class TestDecisions(TransactionCase):
         approved_key = "launchplane.scan_fixture.approved_api_key"
         approved = f"Authorization: Bearer {invented_token(42)}"
         parameters = self.env["ir.config_parameter"].sudo()
-        parameters.set_str(approved_key, approved)
-        parameters.set_str("database.secret", f"Authorization: Bearer {invented_token(42)}")
-        parameters.set_str("launchplane.scan_fixture.unapproved_api_key", invented_token(42))
+        parameters.create(
+            [
+                {"key": approved_key, "value": approved},
+                {"key": "launchplane.scan_fixture.unapproved_api_key", "value": invented_token(42)},
+            ]
+        )
+        database_secret = parameters.search([("key", "=", "database.secret")], limit=1)
+        self.assertTrue(database_secret)
+        database_secret.write({"value": f"Authorization: Bearer {invented_token(42)}"})
         self.env.cr.execute("INSERT INTO launchplane_scan_probe VALUES (%s, %s, %s)", (bearer, webhook, stripe))  # pyright: ignore[reportUnknownMemberType]
         module = SimpleNamespace(
             COPY_CONFIG=CONFIG, COPY_SCANNER=GITLEAKS, SecretScanUnavailable=SecretScanUnavailable, scan_fields=scan_fields
