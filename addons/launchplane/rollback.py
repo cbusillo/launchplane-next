@@ -184,7 +184,9 @@ def keep_rollback(
         if target.id != target_id:
             raise Refused("The earlier accepted release changed. Read the current production release.")
         values = rollback_proof(store, env, product, active, target, reading)
-        if (refusal := store.release_refusal(product, review)) and (refusal != RELEASE_HELD or rejection is None):
+        if (refusal := store.release_refusal(product, review, rollback_from=original)) and (
+            refusal != RELEASE_HELD or rejection is None
+        ):
             raise ReviewNotReady(refusal, "Control administrator" if refusal == RELEASE_HELD else "Director")
         if rejection is not None:
             save_hotfix_rejection(store, original, actor, rejection)

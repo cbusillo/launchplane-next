@@ -287,7 +287,7 @@ def instance_from(summary: DockerContainerSummary) -> RunningInstance:
     )
 
 
-def generation_in(labels: dict[str, str], part: str) -> Stamp:
+def generation_in(labels: dict[str, str], part: str) -> Stamp | None:
     stamped = labels.get(GENERATION_LABEL)
     if stamped is None or is_generation(stamped):
         return stamped

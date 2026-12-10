@@ -13,17 +13,11 @@ def steps_on_copy(move: plan.Move, snapshot: Snapshot, use: DataSetUse, odoo: Od
     commands = [("scrub", odoo.scrub), ("restore-check", odoo.check_data([]))]
     if move.product.update and snapshot.facts.build != move.target.build:
         commands.append(("update", move.product.update))
-    settings = move.product.testing_settings
-    references = odoo.testing.private_references(settings)
     before = tuple(
         Update(move.target, f"{move.fresh.container}-{name}", use, command, move.generation) for name, command in commands
     )
-    return before + tuple(
-        Update(move.target, f"{move.fresh.container}-{name}", use, command, move.generation, references)
-        for name, command in (
-            ("settings", odoo.apply_testing(settings)),
-            ("scrub-check", odoo.testing_check(settings, restored=True)),
-        )
+    return before + odoo.prepare_testing(
+        move.target, f"{move.fresh.container}-preview-source", use, move.generation, {}, restored=True
     )
 
 
@@ -43,7 +37,12 @@ def prepare_copy(move: plan.Move, snapshot: Snapshot) -> Action | Stop:
     use = plan.prepared(move.judged, data_set, None, product, move.done, move.generation)
     if not isinstance(use, DataSetUse):
         return use or Stop("The restored data set has no database server.")
-    for step in steps_on_copy(move, snapshot, use, product.odoo):
+    checks = steps_on_copy(move, snapshot, use, product.odoo)
+    if product.testing_settings:
+        checks += product.odoo.prepare_testing(
+            move.target, move.fresh.container, use, move.generation, product.testing_settings, restored=True
+        )
+    for step in checks:
         if step not in move.done:
             return step
     return steps.StartInstance(move.target, move.fresh.container, use, move.generation)

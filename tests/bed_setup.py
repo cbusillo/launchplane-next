@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME
 from launchplane.storage import DATA
 from tests.backup_fixture import DEPLOY, Bed, on_bed
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
@@ -143,6 +144,15 @@ def record_bed_proxmox(control: list[str], scratch: list[str], env: dict[str, st
     write_bed_file(control, f"holds/{BED_REPORT}", report)
 
 
+def replace_legacy_bed_proxy(scratch: list[str]) -> None:
+    names = on_bed(scratch, f'docker ps --all --filter name=^/{PROXY_NAME}$ --format "{{{{.Names}}}}"')
+    if names != PROXY_NAME:
+        return
+    ports = on_bed(scratch, "docker inspect --format '{{json .HostConfig.PortBindings}}' " + PROXY_NAME)
+    if "80/tcp" in (json.loads(ports) or {}):
+        on_bed(scratch, f"docker rm --force {PROXY_NAME}")
+
+
 def deployed_settings(
     control: list[str], scratch: list[str], env: dict[str, str], *, public_fixtures: bool = False
 ) -> dict[str, str]:
@@ -156,6 +166,10 @@ def deployed_settings(
     worker = names["LAUNCHPLANE_WORKER_CONTAINER"]
     paired = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_DEFAULT_HOST"]))
     docker_address = prepare_paired_host(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"], paired)
+    replace_legacy_bed_proxy(scratch)
+    peer = shlex.split(env.get("LAUNCHPLANE_ATTACHED_SCRATCH_SHELL", ""))
+    if peer and peer != scratch:
+        replace_legacy_bed_proxy(peer)
     record_bed_proxmox(control, scratch, env, docker_address)
     storage = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_STORAGE_DATASET"]))
     if not storage:
@@ -163,7 +177,8 @@ def deployed_settings(
     if not public_fixtures:
         prepare_odoo_images(control, scratch, paired)
     url = control_url(env["LAUNCHPLANE_URL"])
-    visitor = env.get("LAUNCHPLANE_VISITOR_URL") or urlunsplit(("http", f"{env['LAUNCHPLANE_SCRATCH_ADDRESS']}:80", "", "", ""))
+    authority = f"{env['LAUNCHPLANE_SCRATCH_ADDRESS']}:{env.get('LAUNCHPLANE_SCRATCH_PORT', str(PRODUCT_HTTPS_PORT))}"
+    visitor = env.get("LAUNCHPLANE_VISITOR_URL") or urlunsplit(("https", authority, "", "", ""))
     return (
         {key: env[key] for key in FIXTURE_SETTINGS if key in env}
         | names

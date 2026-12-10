@@ -274,7 +274,7 @@ def data_set_label_findings(part: str, instance: RunningInstance, of: Judged) ->
 
 
 # A stamp that is not a generation is a fault of the part that carries it, and of nothing else on the host.
-def stamp_findings(subject: str, stamp: Stamp) -> list[Found]:
+def stamp_findings(subject: str, stamp: Stamp | None) -> list[Found]:
     return [Found(Weight.FAULT, subject, Kind.STAMP_UNREAD, str(stamp))] if isinstance(stamp, Unread | Conflicting) else []
 
 
@@ -286,9 +286,9 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
     # An update is on its data set's network alone: nobody is sent to it.
     of_the_lane: set[str] = set() if instance.is_update else {LANE_NETWORK}
     networks = of_the_lane | of.network_names(instance.data_set)
-    sign_in = egress_name(instance.container)
-    if serves and of.lane.lane == "testing" and of.product and of.product.run.sign_in_endpoints and sign_in in instance.networks:
-        networks.add(sign_in)
+    egress = egress_name(instance.container)
+    if serves and of.lane.lane == "testing" and of.product and of.product.run.testing_web_endpoints and egress in instance.networks:
+        networks.add(egress)
     return [
         *([Found(Weight.WRONG, subject, Kind.NO_BUILD, f"{part} does not say which build it is")] if instance.build is None else []),
         *stamp_findings(subject, instance.generation),

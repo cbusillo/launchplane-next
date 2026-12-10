@@ -6,8 +6,9 @@ from typing import Final, Self
 from pydantic import Base64Bytes, BaseModel, Field, model_validator
 
 from launchplane.data_set import DATABASE_NAME
-from launchplane.instance import Run
-from launchplane.test_settings import CREDENTIAL, TestingPolicy, setting_rules
+from launchplane.instance import DataSetUse, LaneBuild, Run
+from launchplane.steps import Update
+from launchplane.test_settings import CREDENTIAL, TestEndpoint, TestingPolicy, TestService, setting_rules
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
@@ -36,6 +37,7 @@ SETTINGS: Final = {
     "ODOO_DATA_DIR": FILES_PATH,
     "ODOO_HTTP_INTERFACE": "0.0.0.0",  # noqa: S104 inside its container, on networks with no way out
     "ODOO_HTTP_PORT": "80",
+    "ODOO_PROXY_MODE": "True",
     "ODOO_LIST_DB": "False",
     "ODOO_MAX_CRON_THREADS": "0",
 }
@@ -140,7 +142,7 @@ if env["ir.cron"].search([]) - autovacuum != approved_test_jobs() - autovacuum:
     raise SystemExit("The enabled scheduled jobs differ from the testing lane's decision.")
 for key in settings["remove"]:
     if parameters.get_str(key, "") != values.get(key, ""):
-        raise SystemExit("A test connection differs from the testing lane's decision.")
+        raise SystemExit(f"Testing setting {key} changed. Check its test value or key file and refresh testing.")
 for records, name, pattern in anonymization(settings["anonymize"]):
     if any((row[name] or "") != pattern.replace("{id}", str(row.id)) for row in records):
         raise SystemExit("The testing copy still contains data covered by its anonymization rules.")
@@ -379,6 +381,47 @@ if provider:
 env.cr.commit()
 """
 
+VERIFY_TEST_SERVICE: Final = """\
+import json
+from contextlib import redirect_stderr, redirect_stdout
+from os import devnull
+from pathlib import Path
+
+{registry}name, model, method, account, required_records = json.loads({proof!r})
+check = getattr(env[model], method, None) if model in env else None
+if not callable(check):
+    raise SystemExit(f"Testing service {{name}} has no connection check. Install the product module that supplies it.")
+for record in required_records:
+    if not env.ref(record, raise_if_not_found=False):
+        raise SystemExit(
+            f"Testing service {{name}} is missing test record {{record}}. Restore that test record and refresh testing."
+        )
+with env.cr.savepoint():
+    try:
+        with Path(devnull).open("w") as hidden, redirect_stdout(hidden), redirect_stderr(hidden):
+            result = check()
+    except Exception as error:
+        raise SystemExit(
+            f"The check for testing service {{name}} failed ({{type(error).__name__}}). Check the test connection and key file."
+        ) from None
+    answer_model = result.get("res_model") if isinstance(result, dict) else None
+    answer_id = result.get("res_id") if isinstance(result, dict) else None
+    if not isinstance(answer_model, str) or answer_model not in env or type(answer_id) is not int or answer_id < 1:
+        raise SystemExit(
+            f"The check for testing service {{name}} returned no result record. Fix the product's {{model}}.{{method}} check."
+        )
+    record = env[answer_model].browse(answer_id).exists()
+    for field in account:
+        if field not in record._fields or record._fields[field].relational:
+            raise SystemExit(
+                f"Testing service {{name}} cannot compare account field {{field}}. Use a text, number, or yes-or-no result field."
+            )
+    matches = len(record) == 1 and all(record[field] == value for field, value in account.items())
+env.cr.rollback()
+if not matches:
+    raise SystemExit(f"Testing service {{name}} answered for another or unknown account. Check its test settings and key file.")
+"""
+
 
 class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
@@ -460,13 +503,47 @@ ODOO
         )
 
     def apply_testing(self, decisions: dict[str, object]) -> tuple[str, ...]:
-        return self.testing_shell(decisions, APPLY_TEST_SETTINGS)
+        return self.shell_for_testing(decisions, APPLY_TEST_SETTINGS)
 
-    def testing_check(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
+    def verify_test_service(self, name: str, service: TestService) -> tuple[str, ...]:
+        proof = json.dumps((name, service.check_model, service.check_method, service.account, service.required_records))
+        script = VERIFY_TEST_SERVICE.format(registry=CHECK_REGISTRY, proof=proof)
+        return "sh", "-c", f"exec {self.shell} --logfile=/dev/null <<'ODOO'\n{script}ODOO\n"
+
+    def service_proofs(self, settings: dict[str, object]) -> tuple[tuple[tuple[str, ...], tuple[TestEndpoint, ...]], ...]:
+        return tuple(
+            (self.verify_test_service(name, service), (service.destination,))
+            for name, service in self.testing.enabled_services(settings).items()
+        )
+
+    def prepare_testing(
+        self, target: LaneBuild, container: str, use: DataSetUse, generation: str, settings: dict[str, object], *, restored: bool
+    ) -> tuple[Update, ...]:
+        references = self.testing.private_references(settings)
+        scrub_check = self.check_testing_data(settings, restored=restored)
+        steps = (
+            Update(target, f"{container}-settings", use, self.apply_testing(settings), generation, references),
+            Update(target, f"{container}-scrub-check", use, scrub_check, generation, references),
+        )
+        if target.lane != "testing":
+            return steps
+        return steps + tuple(
+            Update(
+                target,
+                f"{container}-service-{number}",
+                use,
+                command,
+                generation,
+                testing_endpoints=endpoints,
+            )
+            for number, (command, endpoints) in enumerate(self.service_proofs(settings))
+        )
+
+    def check_testing_data(self, decisions: dict[str, object], *, restored: bool = False) -> tuple[str, ...]:
         files = TESTING_FILES_CHECK if restored else ""
-        return self.testing_shell(decisions, files + MODEL_CREDENTIALS + TESTING_CHECK.replace("{restored}", repr(restored)))
+        return self.shell_for_testing(decisions, files + MODEL_CREDENTIALS + TESTING_CHECK.replace("{restored}", repr(restored)))
 
-    def testing_shell(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
+    def shell_for_testing(self, decisions: dict[str, object], script: str) -> tuple[str, ...]:
         rules = setting_rules(self.testing, decisions)
         return (
             "sh",

@@ -138,6 +138,26 @@ Send the settings to change to `POST /lanes/<product>/testing/settings`. A JSON 
 
 For staff sign-in, declare test OAuth providers under `odoo.testing.sign_in_providers`, keyed by the installed provider's Odoo external ID. Each declaration gives the test client ID, authorization and validation URLs, and optionally a data URL and scope. The validation and data URLs need matching approved HTTPS destinations with their test IP addresses. Set `sign_in_provider` to the approved external ID. The private copy clears copied login tokens and enables only that provider. The testing web part can reach its approved sign-in destinations after switching.
 
+For the testing-access trial, a service declaration combines a destination, the parts that need it, its test settings and a read-only account check. On a disposable product, add a named entry under `odoo.testing.services` and enable it through testing settings, for example `{"store":true}`. Refresh testing to apply it.
+
+```json
+{
+  "destination": {"hostname": "sandbox.example"},
+  "parts": ["website"],
+  "parameters": {"store.mode": "sandbox"},
+  "credentials": {"store.api_key": "store-test"},
+  "check_model": "example.store.check",
+  "check_method": "action_check_connection",
+  "account": {"is_sandbox": true, "account_id": "example-test-account"}
+}
+```
+
+Use the product's read-only Odoo connection check. It opens a result record whose declared fields identify the expected test account. The check runs in a transaction that Launchplane rolls back, so it must leave the commit to its caller. Declare any approved scheduled actions in `jobs` and include the `jobs` part. An outside HTTPS service uses its hostname. For a private data source set `private` to true and give its address and port. Verify the source-side grants for its existing read-only testing login. Only the designated part receives the route. A failed account check keeps the replacement closed. Previews start from the checked copy before testing credentials and jobs are applied.
+
+If a check needs matching Odoo records, list their external IDs in `required_records`. When one is missing from the testing copy, the refresh names the record to restore before it runs the check.
+
+An outside service keeps the addresses resolved when its testing connection starts. Refresh testing if the provider moves the service to other addresses.
+
 Declare product-specific text anonymization under `odoo.testing.anonymize`. For example, `{"res.partner":{"email":"fixture-{id}@example.invalid"}}` replaces stored contact emails, including inactive records. An empty string clears the field. The private copy applies these rules during scrub and checks them again after any update. A new preview inherits the verified copy saved by its product's testing refresh. An existing preview keeps its data.
 
 If an integration stores credentials in its own Odoo model, clear those fields through `odoo.testing.anonymize` or the integration's Odoo neutralization. List known public metadata whose field name resembles a credential under `odoo.testing.safe_fields`, for example `{"x.integration":["x_public_key_label"]}`. The independent check still checks declared fields for credential-shaped values, checks raw database columns, and reports all blocking models. The copy stays closed until it passes. Scrub removes copied passwords, API keys, OAuth tokens, two-factor secrets, trusted devices, IAP accounts and session files. It replaces copied live-chat guest tokens. The filestore stays with the database.
@@ -150,7 +170,11 @@ To ask to release a product, include `"release_changes":"What changed since prod
 
 Set the working-hours calendar and time zone under **Release hours** on the Client’s contact card. All of the Client’s products follow those hours. The review shows the next planned release time. Accept schedules the checked build for after hours by default. Choose **Release now** and enter a reason to start the same gated release immediately. The review retains the Client’s choice, reason and identity.
 
-A normal testing move has no release intent. A passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. Standing acceptance opens no review and this call never promotes.
+A normal testing move has no release intent. A passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
+
+The Director sets **Production use** to **Prelaunch** before real use. A product with a committed Client release continues to require Client acceptance. An explicit prelaunch release uses the Director's standing acceptance and the same production checks. Launchplane records the build and queues the release without asking the Client. Existing registrations default to **Live**. If a hold stopped the request before standing acceptance was recorded, clear it and request the release again.
+
+When the product is ready for real use, the Director selects **First live release** and requests the tested build through the same testing move. The Client must accept that exact build, including when it already serves the prelaunch site. Launchplane marks the product **Live** after the gated release succeeds. Later releases keep requiring the Client's acceptance.
 
 The invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. A stale review names the person who acts next. The acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build. See [The move](#the-move) for the release backup and switch.
 

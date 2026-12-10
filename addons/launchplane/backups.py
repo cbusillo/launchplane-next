@@ -37,6 +37,7 @@ class AcceptedRelease:
     review_id: int = 0
     baseline_generation: str | None = None
     retest: bool = False
+    first_live_release: bool = False
 
 
 @dataclass(frozen=True)

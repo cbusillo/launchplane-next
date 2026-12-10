@@ -1,6 +1,7 @@
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import NoReturn, cast
 
@@ -8,6 +9,7 @@ import pytest
 from docker.errors import APIError
 from requests import Response
 
+from launchplane import job_egress
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.data_set import RULES_AS_READ, RULES_FILE, login_of
 from launchplane.docker_answers import (
@@ -34,9 +36,11 @@ from launchplane.instance import (
     Reading,
     Unread,
 )
+from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
 from launchplane.product import Product
 from launchplane.proxy import PROXY
+from launchplane.test_settings import TestEndpoint as Endpoint
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
 
@@ -59,11 +63,41 @@ def test_a_testing_credential_is_scoped_to_its_lane_and_registered_for_redaction
     private.mkdir(parents=True)
     value = "invented integration credential"
     (private / "approved").write_text(value)
-    assert host.testing_secrets(TARGET, {"SETTING": "approved"}) == {"SETTING": value}
+    assert host.read_testing_secrets(TARGET, {"SETTING": "approved"}) == {"SETTING": value}
     assert value in host.secrets_seen()
     (private / "other").symlink_to(private.parent / "other" / "credential")
     with pytest.raises(ContainerHostRefused, match="outside"):
-        host.testing_secrets(TARGET, {"SETTING": "other"})
+        host.read_testing_secrets(TARGET, {"SETTING": "other"})
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_new_testing_routes_are_loaded_before_the_network_is_returned(private: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    service = "source"
+    address = IPv4Address("10.23.0.10")
+    endpoints = (Endpoint(hostname="source.example", address=address if private else None, private=private),)
+
+    def resolve(_endpoint: Endpoint) -> tuple[IPv4Address, ...]:
+        return (address,)
+
+    monkeypatch.setattr(job_egress, "addresses_for", resolve)
+    name = egress_name(service)
+    proxy = RecordingContainer(name, {EGRESS_STAMP: egress_revision(endpoints)}, [], {})
+    proxy.answers = [ExecResult(1), ExecResult(0)]
+    docker.containers.by_name[name] = proxy
+    sleeps: list[float] = []
+    host = ContainerHost(docker.as_client(), "test", sleep=sleeps.append)
+    check = proxy.exec_run
+
+    def probe(command: list[str]) -> ExecResult:
+        assert proxy.status == "running"
+        return check(command)
+
+    monkeypatch.setattr(proxy, "exec_run", probe)
+
+    assert host.ensure_testing_egress(service, endpoints) == name
+    assert sleeps
+    assert not proxy.answers
 
 
 def network(

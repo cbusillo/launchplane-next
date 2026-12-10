@@ -72,7 +72,7 @@ class ProductionStorage:
         address = urlsplit(self.address).hostname
         if address is None:
             raise ContainerHostRefused("The production backup source has no host name.")
-        return TraefikProxy(host, public_origin=urlunsplit(("http", address, "", "", "")))
+        return TraefikProxy(host, direct_origin=urlunsplit(("https", address, "", "", "")))
 
 
 def clear_unpublished_copy(host: ContainerHost, lane: LaneReading, original: str, generation: str) -> None:

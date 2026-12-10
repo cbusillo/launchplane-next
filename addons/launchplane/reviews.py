@@ -7,6 +7,7 @@ from odoo.exceptions import AccessError
 from launchplane.record import RELEASE_HELD, Refused, Stands
 
 from .people import has_group
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
 from .requests import MoveRequest, records
 
 
@@ -24,6 +25,7 @@ class ReleaseReview(models.Model):
     testing_id = fields.Many2one("launchplane.request", required=True, ondelete="restrict")
     baseline_id = fields.Many2one("launchplane.request", string="Production request", required=True, ondelete="restrict")
     backup_id = fields.Many2one("launchplane.backup", required=True, ondelete="restrict")
+    production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, readonly=True)  # pyright: ignore[reportArgumentType]
     build = fields.Char(required=True)
     source = fields.Char()
     baseline = fields.Char(required=True)
@@ -40,6 +42,8 @@ class ReleaseReview(models.Model):
         return self.ids == current_review(self, self["product_id"], self["client_id"]).ids
 
     def _was_rejected(self) -> bool:
+        if self.production_use == PRELAUNCH:
+            return False
         return bool(
             self.search_count(
                 [
@@ -64,7 +68,15 @@ class ReleaseReview(models.Model):
         row = self._request()
         return row.stands == Stands.DONE and row.release_verdict == "committed" and not self._superseded()
 
+    def _matches_production_use(self) -> bool:
+        current = self["product_id"]["production_use"]
+        return self.production_use == current or (
+            self.production_use == FIRST_LIVE_RELEASE and current == LIVE and self.decision == "accept"
+        )
+
     def _refusal(self, *, accepting: bool) -> str | None:
+        if not self._matches_production_use():
+            return "The product's production use changed. Request a new release."
         if not self._is_current():
             return "A newer invitation replaced this release review."
         if self.temporary_hotfix:
@@ -76,6 +88,9 @@ class ReleaseReview(models.Model):
                 ("release_review_id", "!=", False),
                 ("rollback_to_id", "!=", False),
                 ("build", "=", self.build),
+                "|",
+                ("release_review_id", "=", False),
+                ("release_review_id.production_use", "!=", PRELAUNCH),
                 "|",
                 ("release_switch_sent", "=", True),
                 ("release_verdict", "=", "committed"),
@@ -97,7 +112,7 @@ class ReleaseReview(models.Model):
     def _release_at(self, now: datetime) -> datetime:
         client = self["client_id"].sudo()
         calendar = client["launchplane_release_calendar_id"]
-        if self.temporary_hotfix or self.release_now or not calendar:
+        if self.production_use == PRELAUNCH or self.temporary_hotfix or self.release_now or not calendar:
             return now
         local = now.astimezone(ZoneInfo(client["tz"] or "UTC"))
         horizon = local + timedelta(days=15)
@@ -127,7 +142,7 @@ class ReleaseReview(models.Model):
 def current_review(reviews: ReleaseReview, product: models.BaseModel, client: models.BaseModel) -> ReleaseReview:
     candidates = reviews.search([("product_id", "=", product.id), ("client_id", "=", client.id)])
     return next(
-        (row for row in candidates if not row.temporary_hotfix or row._can_review_hotfix()),  # pyright: ignore[reportPrivateUsage]
+        (row for row in candidates if row._matches_production_use() and (not row.temporary_hotfix or row._can_review_hotfix())),  # pyright: ignore[reportPrivateUsage]
         reviews.browse(),
     )
 
@@ -139,7 +154,13 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
         raise AccessError(env._("Only the product's signed-in Client can decide a release."))  # pyright: ignore[reportUnknownMemberType]
     partner = user["partner_id"].id
     scope = fields.Domain(
-        [("client_id", "=", partner), ("product_id.client_id", "=", partner), ("product_id.director_standing", "=", False)]
+        [
+            ("client_id", "=", partner),
+            ("product_id.client_id", "=", partner),
+            ("product_id.director_standing", "=", False),
+            ("production_use", "!=", PRELAUNCH),
+            ("product_id.production_use", "!=", PRELAUNCH),
+        ]
     )
     return records(env, ReleaseReview).sudo().search(scope)
 

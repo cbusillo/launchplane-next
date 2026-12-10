@@ -280,7 +280,7 @@ def test_the_machine_moves_a_website_but_cannot_start_production(people: dict[st
                 return row.json()["stands"] == "done"
 
             wait_for(done, seconds=120)
-            server = on_scratch(f"curl -fsSI -H 'Host: {lane}.{product}.test' http://127.0.0.1/")
+            server = on_scratch(f"curl -kfsSI -H 'Host: {lane}.{product}.test' https://127.0.0.1/")
             assert f"nginx/{build.split(':')[1].removesuffix('-alpine')}" in server
 
         try:
@@ -308,7 +308,7 @@ def test_a_broken_routed_lane_remains_visible_without_a_serving_build(people: di
         container = shlex.quote(instance["container"])
         try:
             on_scratch(f"docker stop --time 1 {container}")
-            visit = f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Host: {address}' http://127.0.0.1/"
+            visit = f"curl -ksS -o /dev/null -w '%{{http_code}}' -H 'Host: {address}' https://127.0.0.1/"
             wait_for(lambda: on_scratch(visit) == "502", seconds=15)
             stopped = lane_rows()
             on_scratch(f"docker rm {container}")
@@ -468,14 +468,14 @@ def test_a_site_with_a_private_root_serves_the_build_that_passes_its_health_path
     people: dict[str, Any], postgres_website: str
 ) -> None:
     product, lane = people["first"]["login"], "database-watch"
-    visit = f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Host: {lane}.{product}.test'"
+    visit = f"curl -ksS -o /dev/null -w '%{{http_code}}' -H 'Host: {lane}.{product}.test'"
     container = on_scratch(
         f"docker ps -q --filter label=launchplane.product={product} --filter label=launchplane.build={postgres_website}"
     ).strip()
     with signed_in(people["staff"]) as staff, ExitStack() as cleanup:
         cleanup.callback(on_scratch, f"docker exec {container} rm -f /tmp/private-root")
         on_scratch(f"docker exec {container} touch /tmp/private-root")
-        assert [on_scratch(f"{visit} http://127.0.0.1{path}") for path in ("/", "/health")] == ["401", "200"]
+        assert [on_scratch(f"{visit} https://127.0.0.1{path}") for path in ("/", "/health")] == ["401", "200"]
         domain = [["product", "=", product], ["lane", "=", lane]]
         [row] = rpc(staff, "launchplane.lane", "search_read", [domain, ["serving_build"]])["result"]
         assert row["serving_build"] == postgres_website
@@ -517,8 +517,8 @@ def test_a_replacement_description_cannot_change_which_build_staff_see_serving()
             f'products.create({{"name": {product!r}, "description": {{"health_path": "/replacement"}}, '
             f'"client_id": {people["second"]["partner"]:d}, "responsible_id": {people["staff"]["user"]:d}}})\nenv.cr.commit()'
         )
-        visit = f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Host: {lane}.{product}.test'"
-        assert [on_scratch(f"{visit} http://127.0.0.1{p}") for p in ("/", "/health", "/replacement")] == ["401", "200", "404"]
+        visit = f"curl -ksS -o /dev/null -w '%{{http_code}}' -H 'Host: {lane}.{product}.test'"
+        assert [on_scratch(f"{visit} https://127.0.0.1{p}") for p in ("/", "/health", "/replacement")] == ["401", "200", "404"]
         domain = [["product", "=", product], ["lane", "=", lane]]
         [row] = rpc(staff, "launchplane.lane", "search_read", [domain, ["serving_build"]])["result"]
         assert row["serving_build"] == image

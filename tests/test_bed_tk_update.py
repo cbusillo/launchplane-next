@@ -78,8 +78,8 @@ for each row when (new.type = 'opportunity') execute function refuse_the_pipelin
 def sample(path: str) -> str:
     return (
         "first=; for each in $(seq 6000); do "
-        f"code=$(curl --silent --output /dev/null --write-out '%{{http_code}}' --max-time 20 --header 'Host: {WEB_ADDRESS}' "
-        f"http://127.0.0.1{path}); now=$(date +%s.%N); "
+        "code=$(curl --insecure --silent --output /dev/null --write-out '%{http_code}' --max-time 20 "
+        f"--header 'Host: {WEB_ADDRESS}' https://127.0.0.1{path}); now=$(date +%s.%N); "
         'if [ -z "$first" ]; then [ "$code" != 503 ] || first=$now; elif [ "$code" = 200 ]; then echo "$first $now"; exit; fi; '
         f"sleep {SAMPLED_EVERY}; done; "
         'echo "No complete 503-to-200 transition at the visitor proxy (first 503: ${first:-none}, last HTTP: $code)." >&2; exit 1'
@@ -104,8 +104,8 @@ def said(point: str, **observed: Any) -> None:  # noqa: ANN401 whatever was obse
 
 def site_status(path: str = "/web/login", lane: str = LANE) -> str:
     asked = (
-        f"curl --silent --output /dev/null --write-out '%{{http_code}}' --max-time 20 --header 'Host: {lane}.{PRODUCT}.test' "
-        f"http://127.0.0.1{path}"
+        "curl --insecure --silent --output /dev/null --write-out '%{http_code}' --max-time 20 "
+        f"--header 'Host: {lane}.{PRODUCT}.test' https://127.0.0.1{path}"
     )
     return on_scratch(asked).strip()
 
