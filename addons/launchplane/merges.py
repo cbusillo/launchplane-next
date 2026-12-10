@@ -40,6 +40,7 @@ from .store import EventUnchanged, RequestStore
 
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
 CLIENT_REVIEW_WINDOW = timedelta(minutes=20)
+CLEAR_MERGE_ATTEMPT: dict[str, object] = {"merge_attempt": False, "unmerged_at": False, "unmerged_state": False}
 
 
 class MergeReceipt(models.Model):
@@ -245,9 +246,9 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         row, source = fixture_source(env, fixture, product, internal=False)
         if review := held_review(env, fixture):
             return waiting_on_review(review)
-        require_outside_train(fixture)
-        with fixture_host(fixture) as host:
+        with fixture_host(fixture, check_scope=False) as host:
             change = host.change(number)
+            host.target = change.default_branch
             checked = ready_change(host, source, change, preview=True)
         if isinstance(checked, Result):
             return checked
@@ -296,6 +297,15 @@ def authorize_review(env: api.Environment, fixture: MergeFixture, review: MergeR
     return None
 
 
+def update_change_base(host: MergeHost, change: Change, *, preview: bool) -> Result:
+    if not preview:
+        return waiting("The change is behind the default branch.", "Change author")
+    require_outside_train(host.fixture)
+    host.require_fixture_scope()
+    host.update_branch(change)
+    return waiting("The change is being updated with the default branch. The new candidate must pass its checks.", "CI")
+
+
 def ready_change(host: MergeHost, source: Publisher, change: Change, *, preview: bool = False) -> CheckedChange | Result:
     if change.target != host.target:
         return waiting(str(ChangedTarget()), "Change author")
@@ -304,11 +314,9 @@ def ready_change(host: MergeHost, source: Publisher, change: Change, *, preview:
     if change.readiness == MergeReadiness.CONFLICT:
         return waiting("The change has conflicts.", "Change author")
     if change.readiness == MergeReadiness.BEHIND or not host.includes_base(change):
-        if preview:
-            host.update_branch(change)
-            return waiting("The change is being updated with the default branch. The new candidate must pass its checks.", "CI")
-        return waiting("The change is behind the default branch.", "Change author")
-    host.rules(change.base)
+        return update_change_base(host, change, preview=preview)
+    if not preview:
+        host.rules(change.base)
     if change.readiness == MergeReadiness.REQUIREMENTS:
         if host.waiting_for_review(change):
             return waiting("Waiting for required host review.", "Required reviewer")
@@ -499,14 +507,18 @@ def settle_review_attempt(review: MergeReceipt, fixture: MergeFixture, change: C
     if not since or review.unmerged_state != state:
         write_review_attempt(review, fixture, attempt, {"unmerged_at": now, "unmerged_state": state})
         return False
-    return now - since >= MERGE_SETTLE_WAIT and write_review_attempt(
-        review, fixture, attempt, {"merge_attempt": False, "unmerged_at": False, "unmerged_state": False}
-    )
+    return now - since >= MERGE_SETTLE_WAIT and write_review_attempt(review, fixture, attempt, CLEAR_MERGE_ATTEMPT)
+
+
+def end_stale_review(review: MergeReceipt, fixture: MergeFixture, reason: str, *, attempt: str = "") -> Result:
+    if not write_review_attempt(review, fixture, attempt, {"finished": True}):
+        return unknown(f"Launchplane is checking the merge outcome for Change {review.change}.")
+    return waiting(reason, "Administrator")
 
 
 def send_approved_merge(env: api.Environment, fixture: MergeFixture, product: Product, review: MergeReceipt) -> Result:
     change = approved_change(review)
-    with fixture_host(fixture, approved_target=change.target) as host:
+    with fixture_host(fixture) as host:
         observed = host.change(change.number)
         if observed.merged:
             return reconcile(host, observed, change.head, review)
@@ -518,14 +530,13 @@ def send_approved_merge(env: api.Environment, fixture: MergeFixture, product: Pr
         if not serving:
             return waiting("The serving preview could not be confirmed. Retry this approval when it answers.", "Launchplane")
         if serving != review.preview_build:
-            finish(review)
-            return waiting("This preview serves a different build. Prepare it for a new review.", "Administrator")
+            return end_stale_review(review, fixture, "This preview serves a different build. Prepare it for a new review.")
         try:
             host.check_change(change, observed)
-            host.confirm_base(change)
+            require_outside_train(fixture)
+            host.rules(change.base)
         except ChangedCandidate as error:
-            finish(review)
-            return waiting(str(error), "Administrator")
+            return end_stale_review(review, fixture, str(error))
         except MergeRefused as error:
             return waiting(str(error), "Git host")
         return submit_approved_merge(host, change, review)
@@ -533,20 +544,19 @@ def send_approved_merge(env: api.Environment, fixture: MergeFixture, product: Pr
 
 def submit_approved_merge(host: MergeHost, change: Change, review: MergeReceipt) -> Result:
     attempt = uuid4().hex
-    if not write_review_attempt(review, host.fixture, "", {"merge_attempt": attempt}):
+    if not write_review_attempt(review, host.fixture, "", CLEAR_MERGE_ATTEMPT | {"merge_attempt": attempt}):
         return waiting("Another change is currently ahead of this approved merge.", "Launchplane")
     review.env.cr.rollback()
     review.invalidate_recordset()
     try:
         host.submit_merge(change)
     except ChangedCandidate as error:
-        finish(review)
-        return waiting(str(error), "Administrator")
+        return end_stale_review(review, host.fixture, str(error), attempt=attempt)
     except MergeRefused as error:
         observed = host.change(change.number)
         if observed.merged:
             return reconcile(host, observed, change.head, review)
-        write_review_attempt(review, host.fixture, attempt, {"merge_attempt": False})
+        write_review_attempt(review, host.fixture, attempt, CLEAR_MERGE_ATTEMPT)
         return waiting(str(error), "Git host")
     observed = host.change(change.number)
     if not observed.merged:

@@ -444,7 +444,7 @@ def require_outside_train(fixture: MergeFixture) -> None:
 
 
 @contextmanager
-def fixture_host(fixture: MergeFixture, *, approved_target: str = "") -> Generator[MergeHost]:
+def fixture_host(fixture: MergeFixture, *, check_scope: bool = True) -> Generator[MergeHost]:
     try:
         token = (merge_fixture_directory() / "installation-token").read_text().strip()
         if not token:
@@ -454,9 +454,7 @@ def fixture_host(fixture: MergeFixture, *, approved_target: str = "") -> Generat
     try:
         with GitHub(token, timeout=10, http_cache=False, auto_retry=False) as client:
             host = MergeHost(client, fixture)
-            if approved_target:
-                host.target = approved_target
-            else:
+            if check_scope:
                 host.require_fixture_scope()
             yield host
     except GitHubException, AttributeError, KeyError, TypeError, ValueError:
@@ -495,7 +493,7 @@ class MergeHost:
         target = quote(self.target, safe="")
         branch = self.read(f"{self.path}/branches/{target}")
         if branch["commit"]["sha"] != base:
-            raise MergeRefused("The default branch moved. Read the current change before merging.")
+            raise ChangedCandidate("The default branch moved. Read the current change before merging.")
         if branch["protected"] is not True or branch["protection"]["enabled"] is not False:
             raise MergeRefused("A protected default branch with strict up-to-date rules is required.")
         rules = self.read_list(f"{self.path}/rules/branches/{target}", per_page=100)
@@ -619,12 +617,6 @@ class MergeHost:
     def includes_base(self, change: Change) -> bool:
         path = f"{self.path}/compare/{change.base}...{change.head}"
         return self.read(path, per_page=1)["status"] in ("ahead", "identical")
-
-    def confirm_base(self, change: Change) -> None:
-        target = quote(change.target, safe="")
-        branch = self.read(f"{self.path}/branches/{target}")
-        if branch["commit"]["sha"] != change.base:
-            raise ChangedCandidate("The default branch moved. Prepare the current candidate before merging.")
 
     def confirm_change(self, change: Change) -> None:
         latest = self.change(change.number, target=change.target)

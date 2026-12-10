@@ -150,7 +150,7 @@ class TestMerges(TransactionCase):
     def test_a_default_branch_move_invalidates_the_review_before_a_write(self) -> None:
         client = self._assign_client()
         review = self._open_review()
-        self.host.confirm_base.side_effect = ChangedCandidate("The default branch moved.")
+        self.host.rules.side_effect = ChangedCandidate("The default branch moved.")
         with patch.object(merges, "preview_build", return_value=BUILD):
             result = self._approve(client, review)
         self.assertEqual(result.next_actor, "Administrator")
