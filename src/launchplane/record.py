@@ -91,6 +91,7 @@ class Asked(BaseModel, frozen=True):
     # The publishing run a move named. Its `build` is then what that run was verified to have published.
     run: int | None = None
     release_changes: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    release_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
     release_asked_by_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
     # What the caller named, which a key is held to: a run names its build.
@@ -314,7 +315,7 @@ def key_reused(written: Request) -> Refused:
 
 def said(asked: Asked) -> list[JsonValue]:
     values: list[JsonValue] = [asked.product, asked.lane, asked.work.value, asked.build, asked.delete_data_set, asked.run]
-    return [*values, *[value for value in (asked.override_reason, asked.release_changes) if value is not None]]
+    return [*values, *[value for value in (asked.override_reason, asked.release_changes, asked.release_source) if value is not None]]
 
 
 @contextmanager

@@ -23,7 +23,9 @@
                 <section t-foreach="reviews" t-as="row" class="border rounded p-3 mb-3">
                     <h2 class="h4"><span t-field="row.product_id.display_name"/> · Release <t t-out="row.id"/></h2>
                     <p t-if="row.asked_by_id">Requested by <span t-field="row.asked_by_id.name"/></p>
-                    <p t-if="row.relayed_by_id">Relayed by <span t-field="row.relayed_by_id.name"/></p>
+                    <p t-if="row.relayed_by_id">Opened by <span t-field="row.relayed_by_id.name"/></p>
+                    <p>Opened at <time t-field="row.create_date"/></p>
+                    <p t-if="row.source_link"><a t-att-href="row.source_link">Original request</a></p>
                     <h3 class="h6">What changed</h3>
                     <div class="text-break mb-3" t-field="row.changes"/>
                     <p class="text-break">Reviewed build · <code t-out="row.build"/><br/>
@@ -32,17 +34,26 @@
                         <p><span t-field="row.decision"/> by <span t-field="row.decided_by_id.name"/>
                             · <time t-field="row.decided_at"/></p>
                         <p t-if="row.reason" t-field="row.reason"/>
+                        <p t-if="row.release_now">Release now was selected.</p>
                         <a t-if="requests.get(row.id)" t-attf-href="/odoo/launchplane-requests/#{requests[row.id]}">View release request</a>
                     </t>
                     <t t-else="">
                         <p t-if="refusals.get(row.id)" t-out="refusals[row.id]"/>
                         <p t-if="refusals.get(row.id) and actors.get(row.id)">Next: <t t-out="actors[row.id]"/></p>
-                        <p t-if="not refusals.get(row.id)">Accept starts the production release for <span t-field="row.product_id.display_name"/>.</p>
+                        <p t-if="not refusals.get(row.id)">Accept schedules this exact build for production. <t t-out="release_schedules[row.id]"/></p>
                         <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                             <button class="btn btn-primary" name="decision" value="accept"
-                                    t-att-disabled="bool(refusals.get(row.id))">Accept and release</button>
+                                    t-att-disabled="bool(refusals.get(row.id))">Accept for after hours</button>
                         </form>
+                        <details t-if="not refusals.get(row.id)" class="mt-2"><summary>Release now</summary>
+                            <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
+                                <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                                <label t-attf-for="release-now-#{row.id}">Why release now?</label>
+                                <textarea class="form-control mb-2" name="reason" t-attf-id="release-now-#{row.id}" required="required"/>
+                                <button class="btn btn-secondary" name="decision" value="release_now">Accept and release now</button>
+                            </form>
+                        </details>
                         <p t-if="reject_refusals.get(row.id)" t-out="reject_refusals[row.id]"/>
                         <details t-else="" class="mt-2"><summary>Reject</summary>
                             <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">

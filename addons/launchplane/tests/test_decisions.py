@@ -10,6 +10,8 @@ from odoo.tests import Form, TransactionCase
 from psycopg2 import errorcodes, errors
 from werkzeug.datastructures import Headers
 
+from launchplane.record import CarriesASecret
+
 from .. import decisions
 from ..requests import records
 
@@ -67,6 +69,17 @@ class TestDecisions(TransactionCase):
             with self.subTest(source=source), TestCase.assertRaises(self, decisions.ChangedTurn):
                 self._capture(text, **source)
         self.assertEqual(self._capture(text), (turn, True))
+
+    def test_capture_refuses_a_credential_in_either_message_before_saving_a_turn(self) -> None:
+        fixture_value = "ghp_" + "k4B7vJxL9mZ3rQp2WnY6tR5cF8sG1aH0dXzU"
+        text = f"The test credential is {fixture_value}."
+        turns = records(self.env, decisions.Turn).sudo()
+        for message, source in ((text, {}), ("Agree.", {"answered_text": text})):
+            with TestCase.assertRaises(self, CarriesASecret):
+                self._capture(message, **source)
+        self.assertFalse(turns.search([("session", "=", "sample-session")]))
+        turn, _replayed = self._capture(" Agree. ")
+        self.assertEqual(turn.text, " Agree. ")
 
     def test_agent_cannot_forge_state_or_edit_another_agents_proposal(self) -> None:
         values = {"question_id": self.question.id, "reading": "Use the release name"}

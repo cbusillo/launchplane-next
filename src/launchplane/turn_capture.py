@@ -1,18 +1,57 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 from contextlib import closing
 from datetime import datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, Final, NamedTuple, cast
 from urllib.parse import urlsplit
+
+from launchplane.record import CarriesASecret
+
+SECRET_FOUND: Final = 42
+REFUSED_TRANSCRIPT: Final = "The transcript looks like it contains a secret. Record the decision again without it."
 
 
 class CaptureError(ValueError):
     pass
+
+
+class SecretScanUnavailable(RuntimeError):
+    pass
+
+
+def check_transcript(*texts: str) -> None:
+    try:
+        scanned = subprocess.run(  # noqa: S603 the image supplies the fixed scanner binary
+            [
+                "/usr/local/bin/gitleaks",
+                "stdin",
+                "--no-banner",
+                "--ignore-gitleaks-allow",
+                "--redact=100",
+                "--exit-code",
+                str(SECRET_FOUND),
+            ],
+            input="\n".join(texts),
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd="/",
+            env={},
+            timeout=10,
+            check=False,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        raise SecretScanUnavailable from None
+    if scanned.returncode == SECRET_FOUND:
+        raise CarriesASecret(REFUSED_TRANSCRIPT)
+    if scanned.returncode:
+        raise SecretScanUnavailable
 
 
 class Entry(NamedTuple):
@@ -157,6 +196,13 @@ def post(base_url: str, token: str, turn: dict[str, str | int]) -> dict[str, int
         )
         with connection.getresponse() as response:
             if response.status != 200:
+                if response.status == 422:
+                    try:
+                        reason = object_value(json.loads(response.read(4096))).get("code")
+                    except ValueError:
+                        reason = None
+                    if reason == "transcript_secret":
+                        raise CaptureError(REFUSED_TRANSCRIPT)
                 raise CaptureError(f"Launchplane refused the turn (HTTP {response.status}).")
             receipt = object_value(json.loads(response.read(4096)))
     expected = sha256(str(turn["text"]).encode()).hexdigest()

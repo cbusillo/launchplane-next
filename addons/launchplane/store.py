@@ -105,9 +105,13 @@ def try_lane_turn(env: api.Environment, product: str, lane: str) -> bool:
 
 
 def set_testing_hold(env: api.Environment, product: ProductRecord, keep: bool) -> datetime | None:
+    product.check_access("read")
     lock_lane(env, str(product["name"]), "testing")
+    lanes = records(env, LaneRegistration)
+    if not keep:
+        lanes = lanes.sudo()
     # noinspection PyProtectedMember
-    return records(env, LaneRegistration)._set_testing_hold(product["id"], keep)  # pyright: ignore[reportPrivateUsage]
+    return lanes._set_testing_hold(product["id"], keep)  # pyright: ignore[reportPrivateUsage]
 
 
 def lock_testing_admission(env: api.Environment, product: ProductRecord) -> None:
@@ -121,11 +125,13 @@ def refuse_routine_move(env: api.Environment, product: ProductRecord) -> None:
         raise Refused(f"{reason} Next actor: {actor}.")
 
 
-def routine_move_wait(env: api.Environment, product: ProductRecord) -> tuple[str, str] | None:
+def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: MoveRequest | None = None) -> tuple[str, str] | None:
     requests = records(env, MoveRequest)
     active = requests.search(
         [("product_id", "=", product.id), ("lane", "in", ["testing", "production"]), ("stands", "in", ["waiting", "working"])]
     )
+    if current is not None:
+        active -= current
     lock_requests(active)
     blocker = active.filtered(lambda row: row.stands in ("waiting", "working") and release_bound(row))[:1]
     if blocker:
@@ -200,7 +206,13 @@ def event_lane_allowed(asked: Asked) -> bool:
         and (asked.work == Work.MOVE or (preview and asked.work == Work.RETIRE))
         and all(
             value is None
-            for value in (asked.delete_data_set, asked.override_reason, asked.release_changes, asked.release_asked_by_id)
+            for value in (
+                asked.delete_data_set,
+                asked.override_reason,
+                asked.release_changes,
+                asked.release_source,
+                asked.release_asked_by_id,
+            )
         )
         and asked.build is None
         and (asked.run is not None and asked.run > 0 if asked.work == Work.MOVE else asked.run is None)
@@ -594,7 +606,7 @@ class RequestStore:
         lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
         if not lane:
             lane = records(env, LaneRegistration).create({"product_id": product.id, "name": "production"})
-        return model.create(
+        row = model.create(
             self.accepted_values(env, proof, self.description(product))
             | {
                 "product": proof.product,
@@ -610,6 +622,8 @@ class RequestStore:
                 "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
             }
         )
+        self.wait_for_release_hours(row, datetime.now(UTC).replace(tzinfo=None))
+        return row
 
     def bind_retry_backup(self, generation: str, proof: InvitationBackup) -> None:
         with self.transaction() as env:
@@ -733,20 +747,6 @@ class RequestStore:
             row = records(env, MoveRequest).browse(request.id)
             return row.displaced_data_set or None
 
-    def is_production_reopen(self, product: str, generation: str) -> bool:
-        with self.transaction() as env:
-            return bool(
-                records(env, MoveRequest).search_count(
-                    [
-                        ("product", "=", product),
-                        ("lane", "=", "production"),
-                        ("generation", "=", generation),
-                        ("work", "=", Work.END_MAINTENANCE),
-                    ],
-                    limit=1,
-                )
-            )
-
     def prove_preview(self, generation: str, reading: Reading, target: LaneBuild) -> Reading:
         with self.transaction() as env:
             request = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
@@ -860,7 +860,7 @@ class RequestStore:
             if event is None and (previous := self.replay(env, digest, asked, product, by)):
                 return previous
             event_testing = event is not None and asked.lane == "testing"
-            routine = event_testing or (agent and release_client is None and asked.run is not None)
+            routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
             lock_admission(env, product, asked, protect_testing=agent or event_testing)
             if event is not None:
                 product.invalidate_recordset()
@@ -1020,12 +1020,25 @@ class RequestStore:
             if row.agent_move and row.stands == Stands.WAITING:
                 product: ProductRecord = row["product_id"]
                 lock_testing_admission(env, product)
-                waiting_for = routine_move_wait(env, product)
+                waiting_for = routine_move_wait(env, product, current=row)
             lock_requests(row)
             now = datetime.now(UTC).replace(tzinfo=None)
             if row.stands not in ("working", "waiting") or (row.retry_at and row.retry_at > now):
                 return None
             again = row.stands == "working"
+            if not again:
+                try:
+                    if self.wait_for_release_hours(row, now):
+                        return None
+                except Refused as error:
+                    row.write(
+                        {
+                            "error": str(error),
+                            "retry_at": now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN),
+                            "waiting_for": "Control administrator",
+                        }
+                    )
+                    return None
             if not again and row.agent_move:
                 if waiting_for:
                     self.wait_on_routine_move(row, now, *waiting_for)
@@ -1035,9 +1048,39 @@ class RequestStore:
             history.filtered(lambda a: not a.ended).write(
                 {"ended": "interrupted", "ended_at": datetime.now(UTC).replace(tzinfo=None)}
             )
-            row.write({"stands": "working", "retry_at": False})
+            waiting = {"error": False, "waiting_for": False, "waiting_since": False} if not again and row.waiting_for else {}
+            row.write({"stands": "working", "retry_at": False} | waiting)
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)
+
+    @staticmethod
+    def wait_for_release_hours(row: MoveRequest, now: datetime) -> bool:
+        if row["attempt_ids"]:
+            return False
+        release = RequestStore.next_release_at(row, now.replace(tzinfo=UTC))
+        if release <= now.replace(tzinfo=UTC):
+            return False
+        row.write(
+            {
+                "error": f"After hours release waits until {release.strftime('%Y-%m-%d %H:%M UTC')}.",
+                "waiting_for": "Release window",
+                "waiting_since": row.waiting_since or now,
+                "retry_at": release.replace(tzinfo=None),
+            }
+        )
+        return True
+
+    @staticmethod
+    def next_release_at(row: MoveRequest, now: datetime) -> datetime:
+        if row["rollback_of_id"] or not (review := row["release_review_id"]):
+            return now
+        # noinspection PyProtectedMember
+        return review._release_at(now)  # pyright: ignore[reportPrivateUsage]
+
+    def release_window(self, generation: str, now: datetime) -> datetime:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+            return self.next_release_at(row, now)
 
     @staticmethod
     def wait_on_routine_move(row: MoveRequest, now: datetime, reason: str, actor: str) -> None:

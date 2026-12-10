@@ -8,6 +8,9 @@ from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 from pydantic import BaseModel, ConfigDict, Field
 
+from launchplane.record import CarriesASecret
+from launchplane.turn_capture import SecretScanUnavailable, check_transcript
+
 from .controllers import RoutedRequest, json_response
 from .people import has_group
 from .requests import records
@@ -105,6 +108,7 @@ class Turn(models.Model):
             raise ValueError("The source timestamp must include its timezone.")
         if any("\0" in value for value in data.model_dump().values() if isinstance(value, str)):
             raise ValueError("The source entry contains a NUL character.")
+        check_transcript(data.text, data.answered_text or "")
         identity = fields.Domain([("harness", "=", data.harness), ("session", "=", data.session), ("entry", "=", data.entry)])
         digest = _hash(data.text)
         if turn := self.search(identity, limit=1):
@@ -389,6 +393,13 @@ class CaptureController(http.Controller):
             turn, replayed = turns._capture(values)  # pyright: ignore[reportPrivateUsage]
         except ChangedTurn:
             return json_response({"error": "The captured reply or the message it answered has changed."}, HTTPStatus.CONFLICT)
+        except CarriesASecret as error:
+            return json_response({"error": str(error), "code": "transcript_secret"}, HTTPStatus.UNPROCESSABLE_CONTENT)
+        except SecretScanUnavailable:
+            return json_response(
+                {"error": "The transcript could not be checked for secrets. Retry capture when the scanner is available."},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
         except ValueError:
             return json_response({"error": "The transcript entry or its source details are invalid."}, HTTPStatus.BAD_REQUEST)
         return json_response({"id": turn.id, "text_sha256": turn.text_sha256, "replayed": replayed})

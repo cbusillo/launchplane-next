@@ -5,6 +5,12 @@
         <field name="inherit_id" ref="base.view_partner_form"/>
         <field name="arch" type="xml">
             <xpath expr="//page[@name='internal_notes']" position="after">
+                <page name="launchplane_release_hours" string="Release hours" groups="base.group_system">
+                    <group>
+                        <field name="launchplane_release_calendar_id"/>
+                        <field name="tz" invisible="not launchplane_release_calendar_id"/>
+                    </group>
+                </page>
                 <page name="launchplane_private_notes" string="Private notes" groups="launchplane.group_director">
                     <field name="launchplane_private_notes" nolabel="1"/>
                 </page>

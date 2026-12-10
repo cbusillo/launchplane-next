@@ -3,6 +3,7 @@ from collections.abc import Generator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from http import HTTPStatus
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from docker.errors import DockerException
@@ -31,7 +32,6 @@ from .controllers import bearer_get, bearer_post, current, json_response
 from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
 from .people import can_hold_testing, can_operate, is_director
-from .release_relay import approve_relay, release_asker
 from .reports import Product as ProductRecord
 from .requests import MoveRequest, is_routine_lane, records, release_bound, with_history
 from .reviews import ReleaseReview
@@ -140,9 +140,8 @@ def names_build(build: str | None, run: int | None) -> bool:
 def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Response | None:
     if not asked.release_changes:
         return None
-    named = asked.model_copy(update={"release_asked_by_id": asked.release_asked_by_id or env.uid})
     product = RequestStore.registration(env, asked.product).sudo()
-    previous = RequestStore.replay(env(su=True), key_digest(key), named, product, env.uid)
+    previous = RequestStore.replay(env(su=True), key_digest(key), asked, product, env.uid)
     if previous is None:
         return None
     row = records(env, MoveRequest).browse(previous.id)
@@ -152,7 +151,7 @@ def replay_release(env: api.Environment, asked: Asked, key: str) -> http.Respons
     return response
 
 
-def admit_request(env: api.Environment, asked: Asked, key: str, permit: str = "") -> http.Response:
+def admit_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to move this lane.", HTTPStatus.FORBIDDEN)
     if is_control(asked.product, asked.lane):
@@ -161,17 +160,19 @@ def admit_request(env: api.Environment, asked: Asked, key: str, permit: str = ""
         return error_response("Only the administrator can operate this lane.", HTTPStatus.FORBIDDEN)
     if not SLUG.fullmatch(asked.product) or not SLUG.fullmatch(asked.lane):
         return error_response("Name a valid product and lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
-    if asked.lane == "production" and asked.work is not Work.END_MAINTENANCE:
+    if asked.lane == "production":
+        if asked.work is Work.END_MAINTENANCE:
+            return error_response("Reopen production through the gated release recovery.", HTTPStatus.FORBIDDEN)
         return error_response("Production needs an accepted release.", HTTPStatus.FORBIDDEN)
-    return admit_allowed_request(env, asked, key, permit)
+    return admit_allowed_request(env, asked, key)
 
 
-def admit_allowed_request(env: api.Environment, asked: Asked, key: str, permit: str) -> http.Response:
+def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.Response:
     actor = env.user["id"]
     try:
+        asked, release_scope = name_release_request(env, asked)
         if previous := replay_release(env, asked, key):
             return previous
-        asked, release_scope = release_asker(env, asked, permit)
         agent = not env.is_admin()
         if agent and asked.run is not None and release_scope is None and not is_routine_lane(asked.lane):
             return error_response("An agent can admit a publishing run only to testing or a numbered preview.", HTTPStatus.FORBIDDEN)
@@ -194,6 +195,27 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str, permit: 
         return error_response(str(error), HTTPStatus.SERVICE_UNAVAILABLE)
     except RecordError, ContainerHostError, DockerException, OSError:
         return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
+
+
+def name_release_request(env: api.Environment, asked: Asked) -> tuple[Asked, tuple[int, int] | None]:
+    if asked.release_changes is None and asked.release_source is None:
+        return asked, None
+    from .release_reviews import valid_text
+
+    if asked.work is not Work.MOVE or asked.lane != "testing" or not asked.release_changes or not valid_text(asked.release_changes):
+        raise ProductError("A release request needs plain-text changes on its testing move.")
+    if asked.release_source is not None:
+        try:
+            link = urlsplit(asked.release_source)
+        except ValueError as error:
+            raise ProductError("Supply a valid link to the request.") from error
+        if link.scheme not in ("http", "https") or not link.hostname or link.username is not None or link.password is not None:
+            raise ProductError("Use an HTTP or HTTPS request link without sign-in details.")
+    product = RequestStore.registration(env, asked.product).sudo()
+    client = product["client_id"]
+    if not client:
+        raise ProductError("Set the product's Client before opening a release request.")
+    return asked, (product.ids[0], client.ids[0])
 
 
 def release_work(review: ReleaseReview, *, lock: bool = False) -> MoveRequest:
@@ -342,10 +364,11 @@ class Moves(http.Controller):
 
     @bearer_post("/lanes/<product>/testing/hold")
     def hold_testing(self, product: str, keep: object = None, **other: object) -> http.Response:
-        if not can_hold_testing(current.env):
-            return error_response("Only staff can set or clear a testing hold.", HTTPStatus.FORBIDDEN)
         if other or not isinstance(keep, bool):
             return error_response("Say whether testing should keep its current data.", HTTPStatus.UNPROCESSABLE_CONTENT)
+        if not can_hold_testing(current.env, keep=keep):
+            message = "Only staff can set a testing hold." if keep else "This account cannot clear a testing hold."
+            return error_response(message, HTTPStatus.FORBIDDEN)
         if not SLUG.fullmatch(product) or is_control(product, "testing"):
             return error_response("Name a product testing lane.", HTTPStatus.UNPROCESSABLE_CONTENT)
         product_row = records(current.env, ProductRecord).search([("name", "=", product)], limit=1)
@@ -367,18 +390,15 @@ class Moves(http.Controller):
         build: str | None = None,
         run: int | None = None,
         release_changes: object = None,
-        release_asked_by_id: int | None = None,
-        release_relay_permit: object = "",
+        release_source: object = None,
         **other: object,
     ) -> http.Response:
         if other or not names_build(build, run):
             return error_response("Supply one build or one positive publishing run number.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        if (
-            (release_changes is not None and not isinstance(release_changes, str))
-            or (release_asked_by_id is not None and (type(release_asked_by_id) is not int or release_asked_by_id <= 0))
-            or not isinstance(release_relay_permit, str)
+        if (release_changes is not None and not isinstance(release_changes, str)) or (
+            release_source is not None and not isinstance(release_source, str)
         ):
-            return error_response("Supply release changes and the human asker's user number.", HTTPStatus.UNPROCESSABLE_CONTENT)
+            return error_response("Supply release changes and an optional link to the request.", HTTPStatus.UNPROCESSABLE_CONTENT)
         return self._admit(
             Asked(
                 product=product,
@@ -387,32 +407,9 @@ class Moves(http.Controller):
                 build=build,
                 run=run,
                 release_changes=release_changes,
-                release_asked_by_id=release_asked_by_id,
+                release_source=release_source,
             ),
-            release_relay_permit,
         )
-
-    @bearer_post("/lanes/<product>/testing/release-relay")
-    def authorize_release_relay(
-        self, product: str, release_changes: object, agent_id: int, build: str | None = None, run: int | None = None, **other: object
-    ) -> http.Response:
-        if (
-            other
-            or not SLUG.fullmatch(product)
-            or not names_build(build, run)
-            or not isinstance(release_changes, str)
-            or type(agent_id) is not int
-            or agent_id <= 0
-        ):
-            return error_response("Supply the changes, agent user number and build.", HTTPStatus.UNPROCESSABLE_CONTENT)
-        asked = Asked(product=product, lane="testing", work=Work.MOVE, build=build, run=run, release_changes=release_changes)
-        try:
-            permit = approve_relay(current.env, asked, agent_id)
-        except AccessError:
-            return error_response("This account cannot authorize a relay for this product.", HTTPStatus.FORBIDDEN)
-        except ProductError as error:
-            return error_response(str(error), HTTPStatus.UNPROCESSABLE_CONTENT)
-        return json_response({"release_asked_by_id": current.env.uid, "release_relay_permit": permit})
 
     @bearer_post("/lanes/<product>/<lane>/copy")
     def copy(self, product: str, lane: str, **body: object) -> http.Response:
@@ -436,11 +433,11 @@ class Moves(http.Controller):
         return self._admit(Asked(product=product, lane=lane, work=work))
 
     @staticmethod
-    def _admit(asked: Asked, permit: str = "") -> http.Response:
+    def _admit(asked: Asked) -> http.Response:
         key = current.httprequest.headers.get("Idempotency-Key")
         if key is None:
             key = current.httprequest.environ.setdefault("launchplane.admission", str(uuid4()))
-        return admit_request(current.env, asked, key, permit)
+        return admit_request(current.env, asked, key)
 
     @http.route(
         ["/lanes/<path:_operation>", "/requests/<path:_operation>"], type="json2", auth="none", methods=["POST"], save_session=False

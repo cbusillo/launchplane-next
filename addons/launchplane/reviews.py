@@ -1,3 +1,6 @@
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
 from odoo import api, fields, models
 from odoo.exceptions import AccessError
 
@@ -16,6 +19,7 @@ class ReleaseReview(models.Model):
     client_id = fields.Many2one("res.partner", required=True, ondelete="restrict")
     asked_by_id = fields.Many2one("res.users", readonly=True, ondelete="restrict")
     relayed_by_id = fields.Many2one("res.users", readonly=True, ondelete="restrict")
+    source_link = fields.Char(readonly=True, copy=False)
     notice_id = fields.Many2one("mail.message", readonly=True, ondelete="set null")
     testing_id = fields.Many2one("launchplane.request", required=True, ondelete="restrict")
     baseline_id = fields.Many2one("launchplane.request", string="Production request", required=True, ondelete="restrict")
@@ -27,6 +31,7 @@ class ReleaseReview(models.Model):
     invited_at = fields.Datetime(required=True)
     decision = fields.Selection([("accept", "Accepted"), ("reject", "Rejected")])  # pyright: ignore[reportArgumentType]
     reason = fields.Text()
+    release_now = fields.Boolean(readonly=True, copy=False)
     decided_by_id = fields.Many2one("res.users", ondelete="restrict")
     decided_at = fields.Datetime()
 
@@ -82,9 +87,33 @@ class ReleaseReview(models.Model):
     def _request(self) -> MoveRequest:
         return records(self.env, MoveRequest).search([("release_review_id", "=", self.id)], order="id desc", limit=1)
 
-    def _save_decision(self, actor: int, decision: str, reason: str) -> None:
+    def _release_at(self, now: datetime) -> datetime:
+        client = self["client_id"].sudo()
+        calendar = client["launchplane_release_calendar_id"]
+        if self.release_now or not calendar:
+            return now
+        local = now.astimezone(ZoneInfo(client["tz"] or "UTC"))
+        horizon = local + timedelta(days=15)
+        opening = now
+        # noinspection PyProtectedMember
+        intervals = calendar._work_intervals_batch(local, horizon)[False]  # pyright: ignore[reportPrivateUsage]
+        for start, end, _attendance in intervals:
+            if start.astimezone(UTC) > opening:
+                break
+            opening = max(opening, end.astimezone(UTC))
+        if opening >= horizon.astimezone(UTC):
+            raise Refused("The Client calendar has no after-hours release window in the next 15 days.")
+        return opening
+
+    def _save_decision(self, actor: int, decision: str, reason: str, *, release_now: bool = False) -> None:
         self.write(
-            {"decision": decision, "reason": reason, "decided_by_id": actor, "decided_at": fields.Datetime.now()}  # pyright: ignore[reportUnknownMemberType]
+            {
+                "decision": decision,
+                "reason": reason,
+                "release_now": release_now,
+                "decided_by_id": actor,
+                "decided_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
+            }
         )
 
 
@@ -100,10 +129,15 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
     return records(env, ReleaseReview).sudo().search(scope)
 
 
-def existing_decision(review: ReleaseReview, actor: int, decision: str, reason: str) -> bool:
+def existing_decision(review: ReleaseReview, actor: int, decision: str, reason: str, *, release_now: bool = False) -> bool:
     if not review.decision:
         return False
-    if review["decided_by_id"].id != actor or review.decision != decision or (review.reason or "") != reason:
+    if (
+        review["decided_by_id"].id != actor
+        or review.decision != decision
+        or (review.reason or "") != reason
+        or review.release_now != release_now
+    ):
         raise Refused("This release review already has a decision.")
     return True
 

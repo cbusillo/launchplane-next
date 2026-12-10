@@ -2,12 +2,13 @@
 {  # pyright: ignore[reportUnusedExpression]
     "name": "Launchplane",
     "summary": "Operate lanes and discuss product issues with Clients",
-    "version": "20.0.1.21.0",
+    "version": "20.0.1.22.0",
     "author": "Shiny Computers",
     "license": "LGPL-3",
     "depends": [
         "mail",
         "portal",
+        "resource",
         "auth_oauth",
         "authentik_sso",
         "launchplane_theme",
