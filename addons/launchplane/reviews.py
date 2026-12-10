@@ -74,6 +74,8 @@ class ReleaseReview(models.Model):
                 ("release_review_id", "!=", False),
                 ("rollback_to_id", "!=", False),
                 ("build", "=", self.build),
+                "|",
+                ("release_review_id", "=", False),
                 ("release_review_id.production_use", "!=", PRELAUNCH),
                 "|",
                 ("release_switch_sent", "=", True),

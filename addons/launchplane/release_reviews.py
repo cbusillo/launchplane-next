@@ -30,7 +30,7 @@ from .hosts import default_host_record, lane_host
 from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, production_id
-from .reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
+from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, existing_decision, review_lock
 from .self_move import BedLanes, InvitationRefresh
@@ -143,7 +143,11 @@ def publish_review(
     proof = reading.proof
     if product["production_use"] == PRELAUNCH and intent is None:
         raise Refused("The Director can request the first live release before asking the Client.")
-    if product["director_standing"] or not product["client_id"] or assignments(env, product) != reading.hosts:
+    if (
+        (product["director_standing"] and product["production_use"] != PRELAUNCH)
+        or not product["client_id"]
+        or assignments(env, product) != reading.hosts
+    ):
         raise Refused("The product is no longer ready for a Client review.")
     if not try_lane_turn(env, proof.product, "production"):
         raise ReviewNotReady("Production is being changed. Request the review again when it finishes.", "Release requester")
@@ -178,7 +182,7 @@ def publish_review(
             ],
             limit=1,
         )
-        if decided and not decided._superseded():  # pyright: ignore[reportPrivateUsage]
+        if decided and reusable_decision(decided) and not decided._superseded():  # pyright: ignore[reportPrivateUsage]
             return decided
     if (
         pending
@@ -211,6 +215,13 @@ def publish_review(
         }
     )
     return review
+
+
+def reusable_decision(review: ReleaseReview) -> bool:
+    if review.production_use == LIVE or review.decision == "reject":
+        return True
+    move = review._request()  # pyright: ignore[reportPrivateUsage]
+    return move.stands in (Stands.WAITING, Stands.WORKING, Stands.DONE)
 
 
 def relay_for(intent: MoveRequest | None) -> int | bool:
@@ -272,7 +283,7 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
     product: Product = intent["product_id"]
     if not has_current_client(intent):
         return Opening(number, reason=CLIENT_CHANGED, actor="Release requester")
-    if product["director_standing"]:
+    if product["director_standing"] and product["production_use"] != PRELAUNCH:
         return Opening(number, reason="Standing acceptance. No Client review.", actor="Release requester")
     try:
         return Opening(number, observe(intent.env, product, build, inviting=inviting))
@@ -362,7 +373,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     product: Product = intent["product_id"]
     if not has_current_client(intent):
         return {"waiting": CLIENT_CHANGED, "next_actor": "Release requester"}
-    if product["director_standing"]:
+    if product["director_standing"] and product["production_use"] != PRELAUNCH:
         return {"waiting": "Standing acceptance. No Client review.", "next_actor": "Release requester"}
     if opening.refresh is not None:
         try:

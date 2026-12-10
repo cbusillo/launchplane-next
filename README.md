@@ -150,7 +150,7 @@ To ask to release a product, include `"release_changes":"What changed since prod
 
 A normal testing move has no release intent. A passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
 
-Set **Production use** to **Prelaunch** when registering a product before real use. An explicit prelaunch release uses the Director's standing acceptance and the same production checks. Launchplane records the build and queues the release without asking the Client. Existing registrations use **Live**.
+The Director sets **Production use** to **Prelaunch** before real use. A product with a committed Client release continues to require Client acceptance. An explicit prelaunch release uses the Director's standing acceptance and the same production checks. Launchplane records the build and queues the release without asking the Client. Existing registrations default to **Live**. If a hold stopped the request before standing acceptance was recorded, clear it and request the release again.
 
 When the product is ready for real use, the Director selects **First live release** and requests the tested build through the same testing move. The Client must accept that exact build, including when it already serves the prelaunch site. Launchplane marks the product **Live** after the gated release succeeds. Later releases keep requiring the Client's acceptance.
 

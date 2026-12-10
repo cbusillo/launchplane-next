@@ -176,7 +176,7 @@ def keep_rollback(
             or not proof.snapshot.is_from_production(active)
         ):
             raise ReviewNotReady("Production or testing changed. Refresh testing to the earlier build.", "Testing operator")
-        if refusal := store.release_refusal(product, review):
+        if refusal := store.release_refusal(product, review, rollback_from=original):
             raise ReviewNotReady(refusal, "Control administrator" if refusal == RELEASE_HELD else "Director")
         row = records(env, MoveRequest).create(
             store.accepted_values(env, proof, product_description(target["accepted_description"]))

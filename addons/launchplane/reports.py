@@ -86,11 +86,9 @@ class Product(models.Model):
         from .people import is_director
 
         vals_list = [self._add_missing_default_values(values) for values in vals_list]
-        if any(values.get("production_use") == FIRST_LIVE_RELEASE for values in vals_list) and not (
-            self.env.su or is_director(self.env)
-        ):
+        if any(values.get("production_use", LIVE) != LIVE for values in vals_list) and not (self.env.su or is_director(self.env)):
             # noinspection PyProtectedMember
-            raise AccessError(self.env._("Only the Director can request the first live release."))  # pyright: ignore[reportUnknownMemberType]
+            raise AccessError(self.env._("Only the Director can choose Prelaunch or request the first live release."))  # pyright: ignore[reportUnknownMemberType]
         for values in vals_list:
             if not values.get("team_id"):
                 team = self.env["helpdesk.ticket.team"].create({"name": values.get("name"), "user_id": values.get("responsible_id")})
@@ -123,22 +121,32 @@ class Product(models.Model):
         changed = self.filtered(lambda product: product.production_use != target)
         if not changed or self.env.su:
             return
-        if not is_director(self.env) or target == LIVE or any(product.production_use == LIVE for product in changed):
+        if not is_director(self.env) or target == LIVE:
             # noinspection PyProtectedMember
             message = self.env._("The Director requests the first live release. Launchplane marks Live after it succeeds.")  # pyright: ignore[reportUnknownMemberType]
             raise AccessError(message)
+        if target == FIRST_LIVE_RELEASE and any(product.production_use == LIVE for product in changed):
+            # noinspection PyProtectedMember
+            message = self.env._("Choose Prelaunch on an eligible product before requesting its first live release.")  # pyright: ignore[reportUnknownMemberType]
+            raise ValidationError(message)
         if target == PRELAUNCH and records(self.env, MoveRequest).sudo().search_count(
             [
                 ("product_id", "in", changed.ids),
                 ("lane", "=", "production"),
                 ("work", "=", Work.MOVE.value),
-                ("release_review_id.production_use", "=", FIRST_LIVE_RELEASE),
+                ("release_review_id", "!=", False),
+                ("release_review_id.production_use", "!=", PRELAUNCH),
+                "|",
                 ("stands", "in", [Stands.WAITING.value, Stands.WORKING.value]),
+                ("release_verdict", "=", "committed"),
             ],
             limit=1,
         ):
             # noinspection PyProtectedMember
-            raise ValidationError(self.env._("Cancel the first live release before returning to Prelaunch."))  # pyright: ignore[reportUnknownMemberType]
+            message = self.env._(  # pyright: ignore[reportUnknownMemberType]
+                "Cancel pending Client releases before choosing Prelaunch. A committed Client release keeps this gate."
+            )
+            raise ValidationError(message)
 
 
 class Team(models.Model):

@@ -178,9 +178,12 @@ class TestReleaseReviews(HttpCase):
 
     def test_prelaunch_releases_use_standing_acceptance_until_the_first_client_accepted_switch(self) -> None:
         director = self._director()
-        self.product.sudo().write({"production_use": PRELAUNCH})
+        admin = self.env.ref("base.user_admin")
         with cast(TestCase, self).assertRaises(AccessError):
-            self.product.with_user(self.client).write({"production_use": FIRST_LIVE_RELEASE})
+            self.product.with_user(admin).write({"production_use": PRELAUNCH})
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
+        with cast(TestCase, self).assertRaises(AccessError):
+            self.product.with_user(admin).write({"production_use": FIRST_LIVE_RELEASE})
 
         before = self._testing_request(BUILD)
         with patch.object(release_reviews, "try_lane_turn", return_value=True):
@@ -196,13 +199,22 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(self._post("accept", number=standing.ids[0]).status_code, 404)
         with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNone(refusal)
-        self._finish_production(release)
+        attempt = self.store.take_up(release.ids[0])
+        if attempt is None:
+            raise AssertionError("The worker could not take the prelaunch release.")
+        self.store.end(attempt.attempt, Stands.FAILED, None, "The private check failed.", decided=Verdict.NONE)
+        retried = self._testing_request(BUILD)
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            self._finish_testing(retried, self.reading)
+        retry = records(self.env, MoveRequest).browse(retried["saved_answer"]["release_review"]["request"])
+        self.assertNotEqual(retry, release)
+        self._finish_production(retry)
+        release = retry
         self.assertEqual(self.product.production_use, PRELAUNCH)
 
         self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
         with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNotNone(refusal)
-        self.assertEqual(self.product.production_use, FIRST_LIVE_RELEASE)
         serving = self.production_source.model_copy(
             update={"build": BUILD, "generation": release.generation, "data_set": "before-live"}
         )
@@ -236,6 +248,8 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(self.product.production_use, FIRST_LIVE_RELEASE)
         self._finish_production(live_release, data_set="live")
         self.assertEqual(self.product.production_use, LIVE)
+        with cast(TestCase, self).assertRaises(ValidationError):
+            self.product.with_user(director).write({"production_use": PRELAUNCH})
         with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNotNone(refusal)
 
@@ -1404,6 +1418,29 @@ class TestReleaseReviews(HttpCase):
 
     def _rollback_args(self, original: MoveRequest) -> dict[str, JsonValue]:
         return {"product": str(self.product.name), "number": original.ids[0], "key": "undo-B"}
+
+    def test_director_can_roll_back_the_first_live_release_to_its_prelaunch_baseline(self) -> None:
+        fixture = self._rollback_fixture()
+        director = self._director()
+        fixture.target["release_review_id"].write({"production_use": PRELAUNCH, "decided_by_id": director.id})
+        fixture.target.write({"asked_by_id": director.id})
+        fixture.original["release_review_id"].write({"production_use": FIRST_LIVE_RELEASE})
+        with self.store.release_permission(str(fixture.target.generation)) as refusal:
+            self.assertIsNotNone(refusal)
+        actor = self.env(user=director.ids[0], su=False)
+        with (
+            patch.object(rollback, "read_production", return_value=(fixture.active, True)),
+            patch.object(rollback, "observe", return_value=fixture.reading),
+        ):
+            result = rollback.rollback_from_session(actor, self._rollback_args(fixture.original))
+        self.assertEqual(result.status, 202, result.body)
+        number = result.body.get("request") if isinstance(result.body, dict) else None
+        if type(number) is not int:
+            raise AssertionError("No rollback request was queued.")
+        row = records(self.env, MoveRequest).browse(number)
+        self.assertEqual(row["rollback_to_id"], fixture.target)
+        with self.store.release_permission(str(row.generation)) as refusal:
+            self.assertIsNone(refusal)
 
     def test_rollback_binds_the_historical_acceptance_to_fresh_testing_and_supersedes_only_on_success(self) -> None:
         fixture = self._rollback_fixture()
