@@ -7,12 +7,12 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 from importlib.resources import files
 from math import ceil
 from pathlib import PurePosixPath
-from typing import Final, Protocol
+from typing import Final, Protocol, cast
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar, TCPConnector
@@ -25,6 +25,7 @@ from launchplane.instance import (
     BACK_SOON,
     DEFAULT_HTTP_PORT,
     LANE_NETWORK,
+    PREVIEW,
     Conflicting,
     LoadedRoute,
     PageFailure,
@@ -34,6 +35,7 @@ from launchplane.instance import (
     Unread,
     WrittenRoute,
     events_port_for,
+    lane_at_address,
 )
 from launchplane.job_egress import TRAEFIK_IMAGE
 
@@ -45,6 +47,17 @@ ROUTES_FOLDER: Final = VOLUME_FOLDER / "routes"
 ENTRY_POINT: Final = "web"
 EVENTS_SUFFIX: Final = "-events"
 PRODUCT_HTTPS_PORT: Final = 443
+PROBE_HEADER: Final = "X-Launchplane-Probe"
+PREVIEW_ACCESS_LOG: Final = [
+    "--accesslog=true",
+    "--accesslog.format=json",
+    "--accesslog.fields.defaultmode=drop",
+    "--accesslog.fields.headers.defaultmode=drop",
+    "--accesslog.fields.names.StartUTC=keep",
+    "--accesslog.fields.names.RequestHost=keep",
+    f"--accesslog.fields.headers.names.{PROBE_HEADER}=keep",
+    f"--entrypoints.{ENTRY_POINT}.observability.accessLogs=false",
+]
 # Traefik watches no folder that is missing when it starts, and a new volume has none.
 ROUTES_FOLDER_THEN_TRAEFIK: Final = ["sh", "-c", f'mkdir -p {ROUTES_FOLDER} && exec traefik "$@"', "sh"]
 PROXY: Final = HelperContainer(
@@ -58,6 +71,7 @@ PROXY: Final = HelperContainer(
         "--api.insecure=true",
         f"--providers.file.directory={ROUTES_FOLDER}",
         "--providers.file.watch=true",
+        *PREVIEW_ACCESS_LOG,
     ],
     ports={PRODUCT_HTTPS_PORT: PRODUCT_HTTPS_PORT},
     volumes={"launchplane-proxy-routes": str(VOLUME_FOLDER)},
@@ -166,8 +180,39 @@ def events_rule(web_address: str) -> str:
     return f"Host(`{web_address}`) && PathPrefix(`/websocket`)"
 
 
-def route_body(web_address: str, container: str, service: str, port: int, identified: bool, *, events: bool = False) -> str:
+def preview_at_address(web_address: str) -> tuple[str, str] | None:
+    lane = lane_at_address(web_address)
+    return lane if lane and PREVIEW.fullmatch(lane[1]) else None
+
+
+def preview_visits(log: str) -> dict[tuple[str, str], datetime]:
+    visits: dict[tuple[str, str], datetime] = {}
+    for line in log.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            decoded = json.loads(line)
+            if not isinstance(decoded, dict):
+                continue
+            entry = cast(dict[str, object], decoded)
+            if entry.get(f"request_{PROBE_HEADER}") == "1":
+                continue
+            host = str(entry.get("RequestHost", "")).partition(":")[0]
+            lane = preview_at_address(host)
+            at = datetime.fromisoformat(str(entry.get("StartUTC", "")))
+        except ValueError:
+            continue
+        if lane and at.tzinfo is not None:
+            visits[lane] = max(at.astimezone(UTC), visits.get(lane, at))
+    return visits
+
+
+def route_body(
+    web_address: str, container: str, service: str, port: int, identified: bool, *, events: bool = False, visit_log: bool = True
+) -> str:
     router: dict[str, object] = {"rule": f"Host(`{web_address}`)", "entryPoints": [ENTRY_POINT], "service": service}
+    if visit_log and preview_at_address(web_address):
+        router["observability"] = {"accessLogs": True}
     routers = {web_address: router}
     services = {service: {"loadBalancer": {"servers": [{"url": instance_url(container, port)}]}}}
     http: dict[str, object] = {"routers": routers, "services": services}
@@ -247,8 +292,9 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
             shapes.append((True, True))
         for identified, events in shapes:
             if any(
-                body == route_body(web_address, found["container"], service, port, identified, events=events)
+                body == route_body(web_address, found["container"], service, port, identified, events=events, visit_log=visit_log)
                 for service in (generation or web_address, web_address)
+                for visit_log in (True, False)
             ):
                 return WrittenRoute(found["container"], written_at, text, stamp, port, identified, events)
     return Unread(asked=f"The routes file {route_file_of(web_address)}", why="it is not the route Launchplane writes")
@@ -418,7 +464,7 @@ async def public_page_failure(
     bed_lane = web_address.endswith(".test")
     ingress = origin or (urlunsplit(("https", scratch, "", "", "")) if bed_lane and scratch else None)
     local_origin = direct_origin is not None or (bed_lane and ingress is not None)
-    headers = {"Host": web_address, "Cache-Control": "no-cache"}
+    headers = {"Host": web_address, "Cache-Control": "no-cache", PROBE_HEADER: "1"}
     identified = True
     timeout = ClientTimeout(total=None, connect=CHECK_REQUEST_SECONDS, sock_read=CHECK_REQUEST_SECONDS)
     try:

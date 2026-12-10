@@ -1,0 +1,89 @@
+import json
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import cast
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from odoo.tests import TransactionCase
+
+from launchplane.act import Stopped
+from launchplane.host_secrets import HostSecrets
+from launchplane.instance import ProxySeen, web_address_of
+from launchplane.judge import Work
+from launchplane.record import Gate, Stands
+from launchplane.telling import Witness
+
+from .. import preview_idle
+from ..hosts import Host
+from ..reports import Product
+from ..requests import LaneRegistration, MoveRequest, records
+from ..store import RequestStore
+
+
+class TestPreviewIdle(TransactionCase):
+    def setUp(self) -> None:
+        super().setUp()
+        owner = self.env.ref("base.user_admin")
+        self.product = records(self.env, Product).create(
+            {"name": "idle-fixture", "client_id": owner["partner_id"].id, "responsible_id": owner.id, "description": {}}
+        )
+        self.lane = "preview-7"
+        records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": self.lane})
+        self.store = RequestStore(self.env.registry, Gate(HostSecrets()))
+        self.cutoff = datetime.now(UTC) - timedelta(days=1)
+        case = cast(TestCase, self)
+        case.enterContext(patch.object(self.store, "transaction", side_effect=lambda: nullcontext(self.env)))
+
+    def _request_pause(self) -> MoveRequest:
+        preview_idle.queue_idle_pause(self.store, str(self.product.name), self.lane, self.cutoff)
+        return records(self.env, MoveRequest).search(
+            [("product_id", "=", self.product.id), ("lane", "=", self.lane)], order="id desc", limit=1
+        )
+
+    def test_a_preview_in_client_review_is_not_admitted_for_idle_pause(self) -> None:
+        self.env["launchplane.merge.receipt"].create(
+            {
+                "repository": "fixture",
+                "product_id": self.product.id,
+                "change": 7,
+                "base": "base",
+                "head": "head",
+                "tree": "tree",
+                "target": "main",
+                "reason": "Fixture review",
+                "actor_id": self.env.uid,
+                "review_until": datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=2),
+            }
+        )
+        self.assertFalse(self._request_pause())
+
+    def test_a_visit_after_admission_prevents_the_pause_from_starting(self) -> None:
+        pause = self._request_pause()
+        self.assertEqual(pause.work, Work.BEGIN_MAINTENANCE)
+        host, proxy = Mock(), Mock()
+        host.read_log_tail.return_value = json.dumps(
+            {
+                "RequestHost": web_address_of(str(self.product.name), self.lane),
+                "StartUTC": datetime.now(UTC).isoformat(),
+            }
+        )
+        proxy.read.return_value = ProxySeen(True, True)
+        with cast(TestCase, self).assertRaises(Stopped):
+            preview_idle.confirm_idle_pause(
+                self.store, host, proxy, str(self.product.name), self.lane, Witness(generation=str(pause.generation))
+            )
+
+    def test_waking_an_idle_preview_uses_maintenance_without_replacing_the_lane(self) -> None:
+        pause = self._request_pause()
+        pause.stands = Stands.DONE
+        host = Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"), "")
+        with patch.object(preview_idle, "lane_host", return_value=host):
+            preview_idle.queue_wake(self.env, self.product, self.lane)
+        requests = records(self.env, MoveRequest).search(
+            [("product_id", "=", self.product.id), ("lane", "=", self.lane)], order="id desc"
+        )
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0].work, Work.END_MAINTENANCE)
+        self.assertEqual(requests[0]["lane_id"], pause["lane_id"])

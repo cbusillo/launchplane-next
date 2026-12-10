@@ -1,3 +1,4 @@
+import re
 import secrets
 import uuid
 from collections.abc import Iterator, Mapping
@@ -16,6 +17,7 @@ LANE_DOMAIN: Final = "test"
 BACK_SOON: Final = "launchplane-back-soon"
 DEFAULT_HTTP_PORT: Final = 80
 DEFAULT_EVENTS_PORT: Final = 8072
+PREVIEW: Final = re.compile(r"preview-([1-9][0-9]*)")
 
 
 def events_port_for(http_port: int) -> int:

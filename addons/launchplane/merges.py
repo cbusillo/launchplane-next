@@ -36,7 +36,7 @@ from .event_intake import admit_event
 from .people import has_group
 from .reports import Product
 from .requests import LaneRegistration, records
-from .store import EventUnchanged, RequestStore
+from .store import EventUnchanged, RequestStore, lock_lane
 
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
 CLIENT_REVIEW_WINDOW = timedelta(minutes=20)
@@ -216,6 +216,12 @@ def record_client_review(
     row, current_source = fixture_source(env, fixture, str(product.name), internal=False)
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
         return waiting("The product or its Client changed. Prepare the preview again.", "Administrator")
+    from .preview_idle import pending_idle_pause
+
+    lane = f"preview-{change.number}"
+    lock_lane(env, str(row.name), lane)
+    if pending_idle_pause(env, row.ids[0], lane):
+        return waiting("The preview is pausing. Wake it before asking the Client to review.", "Administrator")
     ended_reviews(env, fixture)
     review = receipts.create(
         {

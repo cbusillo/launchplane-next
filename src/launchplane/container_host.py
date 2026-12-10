@@ -1320,12 +1320,12 @@ class ContainerHost:
         with attempting(f"Reading how often Docker started {container} again", self.address):
             return checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}").restart_count
 
-    def read_log_tail(self, container: str) -> str:
+    def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):
             found = self.find_container(container)
             if found is None:
                 return ""
-            return found.logs(tail=LOG_TAIL_LINES).decode(errors="replace")
+            return found.logs(tail=lines).decode(errors="replace")
 
     def ensure_helper(self, helper: HelperContainer) -> None:
         with attempting(f"Starting Launchplane's own container {helper.container}", self.address):

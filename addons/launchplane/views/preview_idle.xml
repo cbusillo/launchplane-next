@@ -1,0 +1,21 @@
+<odoo>
+    <template id="preview_entry" name="Preview">
+        <t t-call="portal.portal_layout">
+            <div class="container py-4">
+                <h1><t t-out="product"/> preview <t t-out="preview"/></h1>
+                <t t-if="paused">
+                    <p>This preview is paused. Its data is saved.</p>
+                    <form method="post" t-attf-action="#{link}/wake">
+                        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                        <button class="btn btn-primary" type="submit">Wake the preview</button>
+                    </form>
+                </t>
+                <t t-else="">
+                    <p t-if="working">The lane worker is preparing the preview.</p>
+                    <p t-else="">Launchplane could not confirm the preview. The control administrator acts next.</p>
+                    <a t-att-href="link">Check again</a>
+                </t>
+            </div>
+        </t>
+    </template>
+</odoo>

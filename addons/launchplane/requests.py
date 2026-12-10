@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -10,6 +9,7 @@ from odoo import api, fields, http, models
 from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link, files_on_unread_messages
 from odoo.exceptions import AccessError, UserError
 
+from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
 from launchplane.judge import Work
 from launchplane.record import Kept, Request, Stands
@@ -38,7 +38,6 @@ def wait_fingerprint(error: str) -> str:
     return sha256(error.encode()).hexdigest()
 
 
-PREVIEW = re.compile(r"preview-([1-9][0-9]*)")
 EXPECTED_WORK_SECONDS = 60
 EXPECTED_WORK_SETTING = "launchplane.expected_work_seconds"
 REQUEST_LINKS = (
@@ -193,6 +192,7 @@ class MoveRequest(models.Model):
     release_switch_sent = fields.Boolean(readonly=True, copy=False)
     release_rollback_verified = fields.Boolean(readonly=True)
     run = fields.Char(string="Publishing run")
+    preview_idle_before = fields.Datetime(readonly=True, copy=False)
     agent_move = fields.Boolean(readonly=True, copy=False)
     work = fields.Selection([(work.value, work.name.replace("_", " ").capitalize()) for work in Work], required=True)  # pyright: ignore[reportArgumentType]
     generation = fields.Char(required=True, default=generate_release)

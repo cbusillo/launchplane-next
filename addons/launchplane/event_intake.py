@@ -228,6 +228,8 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
 
 
 def run_wakes(registry: Registry, stopped: Event) -> None:
+    from .preview_idle import idle_previews
+
     while not stopped.is_set():
         try:
             for wake in pending_wakes(registry):
@@ -245,6 +247,7 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
                     _logger.error("Source event processing failed (%s). The lane worker will continue.", type(error).__name__)
                     reason = "Waiting for the source event to be checked."
                 finish_wake(registry, wake, reason)
+            idle_previews(registry, stopped)
         except OperationalError:
             _logger.warning("Could not read pending source events. The lane worker will retry.")
         stopped.wait(WAKE_INTERVAL)

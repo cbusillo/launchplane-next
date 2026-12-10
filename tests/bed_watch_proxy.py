@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 from launchplane.container_host import ContainerHost
-from launchplane.proxy import PROXY, TraefikProxy
+from launchplane.proxy import PREVIEW_ACCESS_LOG, PROXY, TraefikProxy
 
 FIELDS = ("StartUTC", "Duration", "RouterName", "ServiceName", "ServiceURL", "DownstreamStatus", "RequestCount")
 ACCESS_LOG = [
@@ -17,12 +17,13 @@ ACCESS_LOG = [
 
 def enable() -> None:
     host = ContainerHost.from_environment()
-    watched = replace(PROXY, command=[*PROXY.command, *ACCESS_LOG])
+    legacy = [argument for argument in PROXY.command if argument not in PREVIEW_ACCESS_LOG]
+    watched = replace(PROXY, command=[*legacy, *ACCESS_LOG])
     old = host.find_container(PROXY.container)
     backup_name = f"{PROXY.container}-before-watch"
     backup = host.find_container(backup_name)
     if old is not None and old.attrs["Config"]["Cmd"] != watched.command:
-        if backup is not None or old.attrs["Config"]["Cmd"] != PROXY.command:
+        if backup is not None or old.attrs["Config"]["Cmd"] not in (legacy, PROXY.command):
             raise RuntimeError("Cannot replace an unfamiliar watch-bed proxy. Inspect its settings first.")
         old.rename(backup_name)
         backup = old

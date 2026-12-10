@@ -39,6 +39,7 @@ from .event_intake import oldest_wake
 from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer
+from .preview_idle import latest_idle_pause, preview_link
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
@@ -387,7 +388,15 @@ def product_row(
         lane_data = data if name == "testing" and (check or name in registered) else DataHealth(False, "", "")
         serving = generations.get((product_id, str(active.generation)), fallback) if active else fallback
         surface = lane_surface(check, unread, moves.get(key, fallback), lane_data, failed_over_previous(check, last, serving))
-        cards[name] = lane_card(name, check, surface, serving, repository)
+        card = lane_card(name, check, surface, serving, repository)
+        if (
+            check
+            and check.lane.in_maintenance
+            and (preview := PREVIEW.fullmatch(name))
+            and latest_idle_pause(product.env, product_id, name)
+        ):
+            card = card | {"label": "Paused", "url": preview_link(str(product.name), int(preview[1]))}
+        cards[name] = card
 
     last_production = latest.get((product_id, "production"))
     testing, production = cards.pop("testing"), cards.pop("production")
