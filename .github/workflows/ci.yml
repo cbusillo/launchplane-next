@@ -30,7 +30,7 @@ jobs:
           mkdir -p ../../.venv/odoo-src
           docker compose exec -T odoo tar -C /odoo --exclude=odoo/addons -cf - odoo | tar -C ../../.venv/odoo-src -xf -
           mkdir -p ../../.venv/odoo-src/odoo/addons
-          docker compose exec -T odoo tar -cf - -C /opt/launchplane/addons helpdesk_mgmt/controllers -C /odoo/addons portal/controllers -C /opt/extra_addons authentik_sso/controllers | tar -C ../../.venv/odoo-src/odoo/addons -xf -
+          docker compose exec -T odoo tar -cf - -C /opt/launchplane/addons helpdesk_mgmt/controllers -C /odoo/addons portal/controllers -C /opt/extra_addons authentik_sso/controllers authentik_sso/tests/fixtures | tar -C ../../.venv/odoo-src/odoo/addons -xf -
           ln -s "$GITHUB_WORKSPACE/addons/helpdesk_mgmt_team_portal_scope" ../../.venv/odoo-src/odoo/addons/
       - run: uv run pyright
       - run: uv run pytest
