@@ -86,6 +86,10 @@ class Product(BaseModel, extra="forbid", frozen=True):
         return self.sizing.parts(database=True)[1] if self.sizing and self.database else None
 
     @property
+    def stateless(self) -> bool:
+        return self.database is None and self.run.files is None
+
+    @property
     def publishing_source(self) -> Publisher | None:
         if odoo := self.odoo:
             return Publisher(odoo.repository, odoo.workflow, odoo.image)

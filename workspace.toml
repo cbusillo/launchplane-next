@@ -17,18 +17,23 @@ ref = "b7f9106d674f26bdfc58b264a648cc29b478b326"
 [repos.shared_addons]
 name = "odoo-shared-addons"
 build_context = "shared"
-modules = ["authentik_sso", "authentik_sso_login", "house_standard", "environment_banner", "external_ids", "launchplane_readonly", "test_support"]
+modules = ["authentik_sso_login", "house_standard", "environment_banner", "external_ids", "launchplane_readonly", "test_support"]
+
+[[repos.addons]]
+name = "authentik"
+build_context = "authentik"
+modules = ["authentik_sso"]
 
 [runtime]
 context = "launchplane-next"
 instance = "local"
 database = "launchplane_odoo"
-addons_paths = ["sources/tenant/addons", "sources/shared-addons"]
+addons_paths = ["sources/tenant/addons", "sources/shared-addons", "sources/addons-authentik"]
 
 [ide]
 mode = "tenant_repo"
 focus_paths = ["addons", "src", "tests", "workspace.toml"]
-attached_paths = ["sources/shared-addons"]
+attached_paths = ["sources/shared-addons", "sources/addons-authentik"]
 
 [ide.image_addons]
 compose_file = "deploy/odoo/compose.yaml"

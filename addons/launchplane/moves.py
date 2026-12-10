@@ -26,7 +26,7 @@ from launchplane.sizing import SIZE_SETTING
 from launchplane.telling import Witness
 from launchplane.worker import carried_out
 
-from .backups import InvitationBackup
+from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
 from .controllers import bearer_get, bearer_post, current, json_response
 from .executor import executor_running, executor_stop
@@ -244,7 +244,7 @@ def release_blocker(pending: MoveRequest, build: str) -> MoveRequest:
     )[:1]
 
 
-def admit_accepted(store: RequestStore, review: ReleaseReview, proof: InvitationBackup, actor: int) -> MoveRequest:
+def admit_accepted(store: RequestStore, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
     pending = release_work(review, lock=True)
     blockers = pending.filtered(lambda row: not waits_for_release_window(row)) if review.temporary_hotfix else pending
     if release_blocker(blockers, proof.build):
@@ -297,7 +297,7 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
 def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_session: bool = False) -> str:
     if row["rollback_to_id"]:
         return "" if director_session and is_director(env) else "Only the signed-in Director can cancel a rollback."
-    if row.lane == "production" and (not env.is_admin() or not row["release_review_id"] or not row["accepted_backup_id"]):
+    if row.lane == "production" and (not env.is_admin() or not row["release_review_id"]):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():
         if row.work != Work.MOVE.value or is_control(str(row.product), str(row.lane)) or release_bound(row):
