@@ -14,7 +14,6 @@ from launchplane.record import RELEASE_HELD, Gate, RecordError, Refused, Stands,
 from launchplane.secret_boundary import JsonValue
 
 from .backup_work import ProductionStorage
-from .backups import InvitationBackup
 from .boundary import process_secrets
 from .controllers import current, has_browser_session, json_response
 from .description import product_description
@@ -144,9 +143,7 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
     except RefreshWaiting as error:
         raise ReviewNotReady(str(error), error.actor) from error
     except (Refused, Stopped) as error:
-        raise ReviewNotReady(
-            f"Testing must pass the earlier build on a fresh production copy. {error}", "Testing operator"
-        ) from error
+        raise ReviewNotReady(f"The earlier build must pass testing before rollback. {error}", "Testing operator") from error
     return keep_rollback(reading.store, reading.proof.product, number, target.ids[0], digest, actor, reading)
 
 
@@ -229,14 +226,8 @@ def rollback_proof(
             "accepted_description": target["accepted_description"],
         }
     proof = reading.proof
-    if (
-        not isinstance(proof, InvitationBackup)
-        or assignments(env, product) != reading.hosts
-        or reading.original != active.generation
-        or proof.build != target.build
-        or not proof.snapshot.is_from_production(active)
-    ):
-        raise ReviewNotReady("Production or testing changed. Refresh testing to the earlier build.", "Testing operator")
+    if assignments(env, product) != reading.hosts or proof.build != target.build or not reading.matches_production(active):
+        raise ReviewNotReady("Production or testing changed. Test the earlier build again.", "Testing operator")
     return store.accepted_values(env, proof, product_description(target["accepted_description"]))
 
 

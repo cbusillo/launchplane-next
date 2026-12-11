@@ -49,6 +49,13 @@ class ReleaseReading:
     original: str
     hosts: tuple[int, int]
 
+    def matches_production(self, production: RunningInstance) -> bool:
+        if production.generation != self.original:
+            return False
+        if isinstance(self.proof, InvitationBackup):
+            return self.proof.snapshot.is_from_production(production)
+        return production.data_set is None and production.build == self.baseline
+
 
 def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
     lanes = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "in", ["testing", "production"])])
@@ -179,12 +186,7 @@ def publish_review(
         raise ReviewNotReady(
             "Could not confirm production for this review. Request the review again.", "Testing operator"
         ) from error
-    matches_source = (
-        proof.snapshot.is_from_production(current_source)
-        if isinstance(proof, InvitationBackup)
-        else current_source.data_set is None and current_source.build == reading.baseline
-    )
-    if current_source.generation != reading.original or not matches_source:
+    if not reading.matches_production(current_source):
         raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
     model = records(env, MoveRequest)
     testing = completed(model, product, "testing", reading.testing)

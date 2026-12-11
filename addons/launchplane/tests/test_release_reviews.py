@@ -31,7 +31,7 @@ from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 
 from .. import hotfix, moves, release_reviews, requests, rollback
-from ..backups import AcceptedRelease, InvitationBackup, WebsiteInvitation, receipt
+from ..backups import AcceptedRelease, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
 from ..boundary import process_secrets
 from ..controllers import current
 from ..moves import cancellation_permission
@@ -1475,7 +1475,7 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(Stopped):
             lanes.move(LaneBuild(product=str(self.product.name), lane="production", build=BUILD), str(row.generation), 1)
 
-    def _checked_release(self, review: ReleaseReview, proof: InvitationBackup, data_set: str) -> MoveRequest:
+    def _checked_release(self, review: ReleaseReview, proof: ReleaseInvitation, data_set: str | None) -> MoveRequest:
         review.write({"decision": "accept", "decided_by_id": self.client.id, "decided_at": proof.invited_at.replace(tzinfo=None)})
         row = self.store.keep_accepted(review, proof, self.client.ids[0])
         row.write(
@@ -1537,6 +1537,65 @@ class TestReleaseReviews(HttpCase):
 
     def _rollback_args(self, original: MoveRequest) -> dict[str, JsonValue]:
         return {"product": str(self.product.name), "number": original.ids[0], "key": "undo-B"}
+
+    def test_stateless_rollback_needs_the_tested_earlier_build_and_a_checked_production_backup(self) -> None:
+        self.product["description"] = {}
+        baseline = self.production_source.model_copy(update={"data_set": None})
+        proof = WebsiteInvitation(self.product.id, baseline.product, BUILD, self.proof.invited_at)
+        with patch.object(release_reviews, "current_production", return_value=baseline):
+            first = release_reviews.publish_review(self.env, self.product, replace(self.reading, proof=proof), "First website build")
+        target = self._checked_release(first, proof, None)
+        serving = baseline.model_copy(update={"build": BUILD, "generation": target.generation})
+        testing = self._testing_request(BASELINE, requested=False)
+        testing.stands = Stands.DONE
+        second_proof = replace(proof, build=BASELINE)
+        second_reading = replace(
+            self.reading, proof=second_proof, testing=str(testing.generation), baseline=BUILD, original=str(target.generation)
+        )
+        with patch.object(release_reviews, "current_production", return_value=serving):
+            second = release_reviews.publish_review(self.env, self.product, second_reading, "Second website build")
+        original = self._checked_release(second, second_proof, None)
+
+        director = self._director()
+        actor = self.env(user=director.ids[0], su=False)
+        live = baseline.model_copy(update={"generation": original.generation})
+        wrong = replace(second_reading, baseline=BASELINE, original=str(original.generation))
+        earlier = replace(wrong, proof=proof, testing=self.reading.testing)
+        values = self._rollback_args(original)
+        with (
+            patch.object(rollback, "read_production", return_value=(live, True)) as production,
+            patch.object(rollback, "observe", return_value=wrong) as observe,
+        ):
+            self.assertEqual(rollback.rollback_from_session(actor, values).status, 409)
+            observe.return_value = earlier
+            opened = rollback.rollback_from_session(actor, values)
+            self.assertEqual(opened.status, 202, opened.body)
+            request = records(self.env, MoveRequest).browse(cast(dict[str, int], opened.body)["request"])
+            accepted = self.store.accepted_release(str(request.generation))
+            if accepted is None:
+                raise AssertionError("The release worker could not resolve the website rollback.")
+            self.assertEqual(accepted.invitation, proof)
+            self.assertFalse(request["accepted_backup_id"])
+            self.assertEqual(request["rollback_to_id"], target)
+
+            lanes = object.__new__(BedLanes)
+            lanes.store = self.store
+            backup = Mock(side_effect=RefreshWaiting("Waiting for a checked production backup.", "Launchplane"))
+            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+                lanes.require_release_start(accepted, live, str(request.generation), backup)
+            backup.assert_called_once()
+            backup.side_effect = None
+            self.assertEqual(lanes.require_release_start(accepted, live, str(request.generation), backup), proof)
+
+            taken = self.store.take_up(request.ids[0])
+            if taken is None:
+                raise AssertionError("The release worker could not take the website rollback.")
+            self.store.end(
+                taken.attempt, Stands.DONE, {"outcome": Outcome.SWITCHED, "build": BUILD}, None, decided=Verdict.COMMITTED
+            )
+            self.assertEqual(rollback.rollback_from_session(actor, values).status, 409)
+            production.return_value = (live.model_copy(update={"build": BUILD, "generation": request.generation}), True)
+            self.assertEqual(rollback.rollback_from_session(actor, values).status, 200)
 
     def test_director_hotfix_bypasses_hours_and_waits_to_ask_the_client_until_it_ships(self) -> None:
         first = records(self.env, ReleaseReview).browse(self.number)

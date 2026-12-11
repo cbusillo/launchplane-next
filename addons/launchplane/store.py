@@ -466,7 +466,7 @@ class RequestStore:
         )
 
     @staticmethod
-    def checked_data(row: MoveRequest) -> str:
+    def checked_data(row: MoveRequest) -> str | None:
         answer: dict[str, Any] = row["answer"] or {}
         data_set = answer.get("data_set")
         if (
@@ -476,11 +476,16 @@ class RequestStore:
             or row.release_verdict != Verdict.COMMITTED
             or answer.get("outcome") != Outcome.SWITCHED
             or answer.get("build") != row.build
-            or not isinstance(data_set, str)
-            or not data_set
         ):
             raise Refused("There is no verified production release to roll back to.")
-        return data_set
+        description = row["accepted_description"]
+        if description and product_description(description).stateless:
+            if data_set is not None:
+                raise Refused("The completed website release reported an unexpected data set.")
+            return None
+        if isinstance(data_set, str) and data_set:
+            return data_set
+        raise Refused("The completed production release has no verified data set.")
 
     @staticmethod
     def review_binding(row: MoveRequest) -> ReleaseReview:
@@ -611,7 +616,7 @@ class RequestStore:
         description = product_description(row["accepted_description"])
         invited = invited.replace(tzinfo=UTC)
         if description.stateless:
-            if backup or row.accepted_testing_data_set or original or review.temporary_hotfix:
+            if backup or row.accepted_testing_data_set or review.temporary_hotfix:
                 raise Refused("The website release has unexpected testing data or release authority.")
             proof: ReleaseInvitation = WebsiteInvitation(product.id, row.product, row.accepted_build, invited)
         else:
