@@ -77,10 +77,11 @@ class TestSourceEvents(HttpCase):
                         {"product": product.name, "product_id": product.id, "lane": "preview-7", "work": Work.END_MAINTENANCE}
                     )
                     store = RequestStore(self.env.registry, Gate(HostSecrets()))
-                    taken = store.take_up(wake.ids[0])
-                    if taken is None:
-                        raise AssertionError("The preview wake was not taken up.")
-                    self.assertTrue(store.end(taken.attempt, Stands.DONE, None, None))
+                    with patch.object(store, "transaction", side_effect=lambda: nullcontext(self.env)):
+                        taken = store.take_up(wake.ids[0])
+                        if taken is None:
+                            raise AssertionError("The preview wake was not taken up.")
+                        self.assertTrue(store.end(taken.attempt, Stands.DONE, None, None))
                     event_intake.finish_wake(self.env.registry, second, "The earlier read still saw the pause")
                     [third] = event_intake.pending_wakes(self.env.registry)
                     self.assertEqual(third.repository, second.repository)
