@@ -10,17 +10,21 @@ from unittest.mock import patch
 from odoo.tests import HttpCase, tagged  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.event_hint import EVENT_PATH
+from launchplane.host_secrets import HostSecrets
+from launchplane.judge import Work
+from launchplane.record import Gate, Stands
 
 from .. import event_intake
 from ..reports import Product
-from ..requests import records
+from ..requests import MoveRequest, records
+from ..store import RequestStore
 
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestSourceEvents(HttpCase):
     def test_receiver_strips_key_file_whitespace_keeps_one_wake_and_rejects_unrelated_workflows(self) -> None:
         admin = self.env.ref("base.user_admin")
-        records(self.env, Product).create(
+        product = records(self.env, Product).create(
             {
                 "name": "event-site",
                 "client_id": admin["partner_id"].id,
@@ -68,4 +72,18 @@ class TestSourceEvents(HttpCase):
                     [second] = event_intake.pending_wakes(self.env.registry)
                     event_intake.finish_wake(self.env.registry, first, "")
                     self.assertEqual(event_intake.pending_wakes(self.env.registry), [second])
+                    event_intake.finish_wake(self.env.registry, second, "Waiting for the paused preview")
+                    wake = records(self.env, MoveRequest).create(
+                        {"product": product.name, "product_id": product.id, "lane": "preview-7", "work": Work.END_MAINTENANCE}
+                    )
+                    store = RequestStore(self.env.registry, Gate(HostSecrets()))
+                    with patch.object(store, "transaction", side_effect=lambda: nullcontext(self.env)):
+                        taken = store.take_up(wake.ids[0])
+                        if taken is None:
+                            raise AssertionError("The preview wake was not taken up.")
+                        self.assertTrue(store.end(taken.attempt, Stands.DONE, None, None))
+                    event_intake.finish_wake(self.env.registry, second, "The earlier read still saw the pause")
+                    [third] = event_intake.pending_wakes(self.env.registry)
+                    self.assertEqual(third.repository, second.repository)
+                    self.assertNotEqual(third.version, second.version)
                 self.assertEqual(self.url_open("/requests").status_code, 401)  # pyright: ignore[reportUnknownMemberType]

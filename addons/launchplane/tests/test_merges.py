@@ -26,8 +26,10 @@ from launchplane.git_host import (
 from launchplane.workflow import Publisher
 
 from .. import merges
+from ..preview_idle import preview_link
 from ..reports import Product
 from ..requests import LaneRegistration, records
+from ..store import PreviewPaused
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -121,6 +123,13 @@ class TestMerges(TransactionCase):
         self.assertFalse(merges.held_review(self.env, FIXTURE))
         self.assertEqual(admit.call_args.args[-2:], (f"preview-{CHANGE.number}", Publication(1, 1, BUILD)))
 
+    def test_a_paused_preview_asks_the_administrator_to_open_it(self) -> None:
+        self._assign_client()
+        with patch.object(merges, "preview_build", return_value=""), patch.object(merges, "admit_event", side_effect=PreviewPaused):
+            result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertEqual(result.next_actor, "Administrator")
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+
     def test_an_odoo_clients_review_uses_the_products_declared_publisher(self) -> None:
         self._assign_client()
         self.product["description"] = {
@@ -197,6 +206,9 @@ class TestMerges(TransactionCase):
         self.assertFalse(review.finished)
         self.assertFalse(review.merge_attempt)
         review.review_until = datetime.now(UTC).replace(tzinfo=None)
+        with patch.object(merges.http.request, "render", create=True) as render:
+            merges.show_review(merges.client_review(self.env(user=client, su=False), review.ids[0]))
+        self.assertEqual(render.call_args.args[1]["link"], preview_link(FIXTURE.product, CHANGE.number))
         self.host.submit_merge.side_effect = None
         self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))

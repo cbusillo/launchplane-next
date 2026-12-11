@@ -34,13 +34,15 @@ from . import inventory
 from .controllers import current, json_response
 from .event_intake import admit_event
 from .people import has_group
+from .preview_idle import preview_link
 from .reports import Product
 from .requests import LaneRegistration, records
-from .store import EventUnchanged, RequestStore
+from .store import EventUnchanged, PreviewPaused, RequestStore
 
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
 CLIENT_REVIEW_WINDOW = timedelta(minutes=20)
 CLEAR_MERGE_ATTEMPT: dict[str, object] = {"merge_attempt": False, "unmerged_at": False, "unmerged_state": False}
+OPEN_PREVIEW = "Open the preview from Home before asking the Client to review."
 
 
 class MergeReceipt(models.Model):
@@ -216,6 +218,11 @@ def record_client_review(
     row, current_source = fixture_source(env, fixture, str(product.name), internal=False)
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
         return waiting("The product or its Client changed. Prepare the preview again.", "Administrator")
+    from .preview_idle import is_idle_pause, latest_preview_move, pending_idle_pause
+
+    lane = f"preview-{change.number}"
+    if pending_idle_pause(env, row.ids[0], lane) or is_idle_pause(latest_preview_move(env, row.ids[0], lane)):
+        return waiting(OPEN_PREVIEW, "Administrator")
     ended_reviews(env, fixture)
     review = receipts.create(
         {
@@ -258,8 +265,12 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         if preview_build(env, row, number) != publication.build:
             admit_event(env.registry, product, row.ids[0], source, f"preview-{number}", publication)
             return waiting("Waiting for the preview to serve the tested candidate.", "Preview worker")
-        with env.registry.cursor() as cursor:
-            return record_client_review(env(cr=cursor), fixture, row, source, change, checked)
+        from .preview_idle import preview_journal
+
+        with preview_journal(env, product, f"preview-{number}") as journal:
+            return record_client_review(journal, fixture, row, source, change, checked)
+    except PreviewPaused:
+        return waiting(OPEN_PREVIEW, "Administrator")
     except EventUnchanged:
         return waiting("Waiting for the preview to serve the tested candidate.", "Preview worker")
     except (MergeRefused, ProductError, Refused) as error:
@@ -644,7 +655,11 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
     active = expires > now and not review.review_ended and not review.finished
     ended = min(review.review_ended or now, expires)
     seconds = round(max(0.0, (ended - created).total_seconds()))
-    link = public_lane_url(web_address_of(str(review["product_id"].name), f"preview-{review.change}"))
+    can_retry = bool(review["approval_requested_by_id"] and not review.finished)
+    product = str(review["product_id"].name)
+    link = (
+        preview_link(product, review.change) if can_retry else public_lane_url(web_address_of(product, f"preview-{review.change}"))
+    )
     return http.request.render(  # pyright: ignore[reportUnknownMemberType]
         "launchplane.client_change_review",
         {
@@ -653,7 +668,7 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
             "link": link,
             "held_seconds": seconds,
             "result": result,
-            "can_retry": bool(review["approval_requested_by_id"] and not review.finished),
+            "can_retry": can_retry,
         },
     )
 

@@ -31,7 +31,7 @@ from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import lane_host
 from .reports import Product
-from .requests import PREVIEW, records
+from .requests import PREVIEW, MoveRequest, records
 from .store import EventAdmission, EventUnchanged, RequestStore, reopen_preview, reserved_previews
 
 SECRET = Path("/run/secrets/launchplane-events/webhook")
@@ -147,6 +147,22 @@ def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
                 row.unlink()
 
 
+def revisit_preview_source(request: MoveRequest) -> None:
+    if not PREVIEW.fullmatch(str(request.lane)) or not (product := request["product_id"]):
+        return
+    try:
+        source = RequestStore.description(product).publishing_source
+    except ProductError:
+        _logger.info("Could not read the publisher after waking %s/%s.", request.product, request.lane)
+        return
+    if not source:
+        return
+    lock_wake(request.env, source.repository)
+    wake = records(request.env, SourceWake).search([("repository", "=", source.repository)], limit=1)
+    if wake:
+        wake.write({"version": uuid4().hex, "reason": False})
+
+
 def admit_event(
     registry: Registry, product: str, product_id: int, source: Publisher, lane: str, publication: Publication | None
 ) -> None:
@@ -228,6 +244,9 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
 
 
 def run_wakes(registry: Registry, stopped: Event) -> None:
+    from .preview_idle import CommentReceipts, refresh_idle_previews
+
+    published: CommentReceipts = {}
     while not stopped.is_set():
         try:
             for wake in pending_wakes(registry):
@@ -245,6 +264,7 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
                     _logger.error("Source event processing failed (%s). The lane worker will continue.", type(error).__name__)
                     reason = "Waiting for the source event to be checked."
                 finish_wake(registry, wake, reason)
+            refresh_idle_previews(registry, stopped, published)
         except OperationalError:
             _logger.warning("Could not read pending source events. The lane worker will retry.")
         stopped.wait(WAKE_INTERVAL)

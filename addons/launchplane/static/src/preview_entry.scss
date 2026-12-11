@@ -1,0 +1,19 @@
+body:has(.lp_preview_entry) {
+    @include lp-colors($lp-light);
+    background: var(--lp-page);
+    color: var(--lp-text);
+
+    @media (prefers-color-scheme: dark) {
+        @include lp-colors($lp-dark);
+        color-scheme: dark;
+    }
+
+    #wrapwrap { background: var(--lp-page); }
+    .lp_preview_entry h1 { color: var(--lp-strong); }
+    .lp_preview_entry a { color: var(--lp-link); }
+
+    .lp_preview_entry .btn-primary {
+        @include lp-action;
+        @include lp-primary-action;
+    }
+}

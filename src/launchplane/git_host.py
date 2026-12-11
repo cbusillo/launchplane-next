@@ -8,12 +8,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, Literal, cast
 from urllib.parse import quote
 
 import requests
 from githubkit import AppInstallationAuthStrategy, GitHub
 from githubkit.exception import GitHubException, RequestFailed
+
+# noinspection PyPackageRequirements
+from githubkit_schemas.latest.types import AppPermissionsType  # pyright: ignore[reportMissingTypeStubs]
 
 # noinspection PyPackageRequirements
 from githubkit_schemas.v2026_03_10.models import WorkflowRun  # pyright: ignore[reportMissingTypeStubs]
@@ -44,8 +47,13 @@ class Manifest(BaseModel):
     test_merge: TestMerge | None = None
 
 
-def reader(repository: str, *, events: bool = False) -> GitHub[AppInstallationAuthStrategy]:
+def app_client(repository: str, access: Literal["build", "events", "comment"]) -> GitHub[AppInstallationAuthStrategy]:
     folder = Path(os.environ.get("LAUNCHPLANE_READER_DIRECTORY", "/run/launchplane/reader"))
+    permissions: dict[str, AppPermissionsType] = {
+        "build": {"actions": "read"},
+        "events": {"actions": "read", "pull_requests": "read", "contents": "read"},
+        "comment": {"pull_requests": "write"},
+    }
     try:
         auth = AppInstallationAuthStrategy(
             app_id=int((folder / "app-id").read_text()),
@@ -53,11 +61,43 @@ def reader(repository: str, *, events: bool = False) -> GitHub[AppInstallationAu
             installation_id=int((folder / "installation-id").read_text()),
             repositories=[repository.split("/")[1]],
             # noinspection PyTypeChecker
-            permissions={"actions": "read", "pull_requests": "read", "contents": "read"} if events else {"actions": "read"},
+            permissions=permissions[access],
         )
     except OSError, ValueError:
         raise GitHostError("Could not read the reader App identity. Check its mounted ID files and signing key.") from None
     return GitHub(auth, base_url=os.getenv("LAUNCHPLANE_GIT_HOST"), timeout=20, http_cache=False, auto_retry=False)
+
+
+def reader(repository: str, *, events: bool = False) -> GitHub[AppInstallationAuthStrategy]:
+    return app_client(repository, "events" if events else "build")
+
+
+PREVIEW_COMMENT: Final = "<!-- launchplane-preview -->"
+
+
+def publish_preview_comment(repository: str, number: int, body: str, *, create: bool = True) -> bool:
+    owner, name = repository.split("/")
+    with app_client(repository, "comment") as client:
+        change = client.rest.pulls.get(owner, name, number).parsed_data
+        if (
+            change.number != number
+            or change.state != "open"
+            or change.base.repo.full_name != repository
+            or not change.head.repo
+            or change.head.repo.id != change.base.repo.id
+        ):
+            return False
+        text = f"{PREVIEW_COMMENT}\n{body}"
+        # noinspection PyTypeChecker
+        for comment in client.rest.paginate(client.rest.issues.list_comments, None, owner, name, number, per_page=100):
+            app = comment.performed_via_github_app
+            if app and app.id == client.auth.app_id and comment.body and comment.body.startswith(f"{PREVIEW_COMMENT}\n"):
+                if comment.body != text:
+                    client.rest.issues.update_comment(owner, name, comment.id, data={"body": text})
+                return True
+        if create:
+            client.rest.issues.create_comment(owner, name, number, data={"body": text})
+        return create
 
 
 def matches_preview(run: WorkflowRun, number: int, repository_id: int) -> bool:

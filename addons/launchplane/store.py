@@ -211,6 +211,10 @@ class EventUnchanged(Exception):
     pass
 
 
+class PreviewPaused(EventUnchanged):
+    pass
+
+
 @dataclass(frozen=True)
 class EventAdmission:
     publication: git_host.Publication | None
@@ -285,6 +289,9 @@ def check_event(env: api.Environment, product: ProductRecord, asked: Asked, even
     publication = event.publication
     if publication is None or publication.run != asked.run:
         raise Refused("A source event move needs its verified publishing attempt.")
+    from .preview_idle import check_paused_preview
+
+    check_paused_preview(env, product.ids[0], observed, publication.build)
     serving = observed.active
     if (
         not active
@@ -1420,6 +1427,7 @@ class RequestStore:
     def end(
         self, attempt: int, stands: Stands, answer: dict[str, Any] | None, error: str | None, *, decided: Verdict | None = None
     ) -> bool:
+        from .event_intake import revisit_preview_source
         from .release_reviews import plan_opening, save_opening, tell_hotfix_client
 
         build = (answer or {}).get("build")
@@ -1464,6 +1472,8 @@ class RequestStore:
             if stands == Stands.DONE and decided == Verdict.COMMITTED:
                 tell_hotfix_client(request)
                 self.mark_first_live_release(request)
+            if stands == Stands.DONE and request.work == Work.END_MAINTENANCE:
+                revisit_preview_source(request)
             if stands == Stands.FAILED and decided == Verdict.NONE and answer:
                 self.retry_interrupted_release(request, answer)
             return True

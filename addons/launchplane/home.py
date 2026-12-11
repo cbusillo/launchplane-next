@@ -39,6 +39,7 @@ from .event_intake import oldest_wake
 from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer
+from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
@@ -311,10 +312,19 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
     return Surface("Healthy" if check else "")
 
 
-def lane_card(name: str, check: LaneCheck | None, surface: Surface, serving: MoveRequest, repository: str) -> dict[str, Any]:
+def lane_card(
+    product: Product, name: str, check: LaneCheck | None, surface: Surface, serving: MoveRequest, repository: str
+) -> dict[str, Any]:
     address = check.address if check else None
     match = PREVIEW.fullmatch(name)
     server = check.active if check and check.serving else None
+    url = public_lane_url(address.web_address) if address and address.sends_to_container else ""
+    if match:
+        paused = check and check.lane.in_maintenance and is_idle_pause(latest_preview_move(product.env, product.ids[0], name))
+        if paused and surface.request_id is None and surface.label != "Down":
+            surface = Surface("Paused")
+        if url or paused or surface.label == "Paused":
+            url = preview_link(str(product.name), int(match[1]))
     return {
         "name": f"PR #{match[1]}" if match else name.capitalize(),
         "label": surface.label,
@@ -323,7 +333,7 @@ def lane_card(name: str, check: LaneCheck | None, surface: Surface, serving: Mov
         "checked": check.at.isoformat() if address and address.answers is not None and check else None,
         "observed": check.at.isoformat() if check else None,
         "serving": serving.display_name if serving and server else "",
-        "url": public_lane_url(address.web_address) if address and address.sends_to_container else "",
+        "url": url,
         "pr": f"https://github.com/{repository}/pull/{match[1]}" if match and repository else "",
         "detail": address.error or "" if address else "",
     }
@@ -396,7 +406,7 @@ def product_row(
         serving = generations.get((product_id, str(active.generation)), fallback) if active else fallback
         failed = last if failed_over_previous(check, last, serving) else None
         surface = lane_surface(check, unread, moves.get(key, fallback), lane_data, failed)
-        cards[name] = lane_card(name, check, surface, serving, repository)
+        cards[name] = lane_card(product, name, check, surface, serving, repository)
 
     last_production = latest.get((product_id, "production"))
     testing, production = cards.pop("testing"), cards.pop("production")

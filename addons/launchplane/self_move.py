@@ -107,6 +107,12 @@ class BedLanes(Lanes):
         self.store = store
         self.scratch = host
 
+    def begin_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
+        from .preview_idle import confirm_idle_pause
+
+        confirm_idle_pause(self.store, self.scratch, self.proxy, product, lane, witness)
+        return super().begin_maintenance(product, lane, witness)
+
     def first_start_recorded(self, step: Initialize) -> bool:
         return self.store.first_start_recorded(step)
 
