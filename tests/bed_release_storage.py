@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from shlex import join
 from tarfile import open as open_tar
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from uuid import uuid4
 
 import requests
 
+from launchplane import odoo
 from launchplane.backup import BackupFacts
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostRefused
@@ -129,6 +131,29 @@ def archive_payload() -> bytes:
     return compress(stream.getvalue())
 
 
+def interrupt_neutralization(host: ContainerHost, name: str) -> None:
+    recipe = odoo.Odoo.model_construct(addons_path=["/odoo/addons"])
+    with patch.multiple(odoo, SERVER="sh", FILES_PATH="/files"):
+        scrub = join(recipe.scrub)
+    in_pair(
+        host,
+        name,
+        f"""\
+cd /tmp
+mkdir /files/sessions
+touch /files/sessions/unexpected
+printf '%s\\n' 'kill -TERM "$PPID"' > neutralize
+status=0
+{scrub} || status=$?
+test "$status" -eq 143
+test -f /files/sessions/unexpected || {{
+    echo 'Interrupted database neutralization scrubbed the files again.' >&2
+    exit 1
+}}
+""",
+    )
+
+
 def restore(host: ContainerHost, guest: GuestBackup, facts: BackupFacts) -> None:
     generation = new_generation()
     name = f"refresh-{generation}-1"
@@ -152,6 +177,8 @@ def restore(host: ContainerHost, guest: GuestBackup, facts: BackupFacts) -> None
         assert host.lane_storage().restored_snapshot(name) == checked
         assert_pair(host, name, ORIGINAL)
         assert in_pair(host, name, "test ! -e /files/sessions") == b""
+        interrupt_neutralization(host, name)
+        assert_pair(host, name, ORIGINAL)
     finally:
         host.discard_restores(facts.product, "testing", generation)
     assert all(pair.data_set != name for pair in host.read_for_move((facts.product, "testing")).data_sets)
