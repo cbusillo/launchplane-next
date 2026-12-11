@@ -246,7 +246,9 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         row, source = fixture_source(env, fixture, product, internal=False)
         if review := held_review(env, fixture):
             return waiting_on_review(review)
-        with fixture_host(fixture, check_scope=False) as host:
+        with env.registry.cursor() as journal, fixture_host(fixture, check_scope=False) as host:
+            if pending := settle_prior_review_merge(env(cr=journal), host):
+                return pending
             change = host.change(number)
             host.target = change.default_branch
             checked = ready_change(host, source, change, preview=True)
@@ -524,6 +526,19 @@ def settle_review_attempt(review: MergeReceipt, fixture: MergeFixture, change: C
     return now - since >= MERGE_SETTLE_WAIT and write_review_attempt(review, fixture, attempt, CLEAR_MERGE_ATTEMPT)
 
 
+def settle_prior_review_merge(env: api.Environment, host: MergeHost) -> Result | None:
+    receipt = in_flight(records(env, MergeReceipt).sudo(), host.fixture)
+    if not receipt or not receipt.review_until:
+        return None
+    observed = host.change(receipt.change)
+    if observed.merged:
+        result = reconcile(host, observed, str(receipt.head), receipt)
+        return None if receipt.finished else result
+    if settle_review_attempt(receipt, host.fixture, observed):
+        return None
+    return unknown(f"Launchplane is checking the merge outcome for Change {receipt.change}. Try preparing the next review again.")
+
+
 def end_stale_review(review: MergeReceipt, fixture: MergeFixture, reason: str, *, attempt: str = "") -> Result:
     if not write_review_attempt(review, fixture, attempt, {"finished": True}):
         return unknown(f"Launchplane is checking the merge outcome for Change {review.change}.")
@@ -570,7 +585,8 @@ def submit_approved_merge(host: MergeHost, change: Change, review: MergeReceipt)
         observed = host.change(change.number)
         if observed.merged:
             return reconcile(host, observed, change.head, review)
-        write_review_attempt(review, host.fixture, attempt, CLEAR_MERGE_ATTEMPT)
+        if not write_review_attempt(review, host.fixture, attempt, CLEAR_MERGE_ATTEMPT):
+            return unknown(f"Launchplane is checking the merge outcome for Change {change.number}.")
         return waiting(str(error), "Git host")
     observed = host.change(change.number)
     if not observed.merged:

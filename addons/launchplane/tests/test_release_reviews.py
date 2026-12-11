@@ -567,11 +567,14 @@ class TestReleaseReviews(HttpCase):
         self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
         during = datetime(2026, 12, 7, 12, tzinfo=UTC)
         after = datetime(2026, 12, 7, 17, tzinfo=UTC)
-        self.assertTrue(self.store.wait_for_release_hours(release, during.replace(tzinfo=None)))
         later = f"fixture@sha256:{'c' * 64}"
+        with patch("odoo.addons.launchplane.store.datetime") as clock:
+            clock.now.return_value = during
+            self.assertIsNone(self.store.take_up(release.ids[0]))
         self._testing_request(later).write({"stands": Stands.DONE})
-        self.assertEqual(self.store.release_window(str(release.generation), during), after)
-        self.assertFalse(self.store.wait_for_release_hours(release, after.replace(tzinfo=None)))
+        with patch("odoo.addons.launchplane.store.datetime") as clock:
+            clock.now.return_value = after
+            self.assertIsNotNone(self.store.take_up(release.ids[0]))
         accepted = self.store.accepted_release(str(release.generation))
         if accepted is None:
             raise AssertionError("The accepted website release could not be read.")
