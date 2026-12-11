@@ -2,6 +2,7 @@ import json
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from typing import cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -9,18 +10,30 @@ from unittest.mock import Mock, patch
 from odoo.tests import TransactionCase
 
 from launchplane.act import Stopped
+from launchplane.git_host import Publication
 from launchplane.host_secrets import HostSecrets
-from launchplane.instance import BACK_SOON, InstanceState, ProxySeen, web_address_of
-from launchplane.judge import Condition, Work
-from launchplane.record import Gate, Refused, Stands
-from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
+from launchplane.instance import (
+    BACK_SOON,
+    InstanceState,
+    LaneReading,
+    LaneRoute,
+    LoadedRoute,
+    ProxySeen,
+    RouteStatus,
+    RunningInstance,
+    WrittenRoute,
+    web_address_of,
+)
+from launchplane.judge import Work
+from launchplane.record import Asked, Gate, RecordError, Refused, Stands
 from launchplane.telling import Witness
+from launchplane.workflow import Publisher
 
-from .. import inventory, preview_idle
+from .. import preview_idle
 from ..hosts import Host
 from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
-from ..store import RequestStore
+from ..store import EventAdmission, EventUnchanged, RequestStore, check_event
 
 
 class TestPreviewIdle(TransactionCase):
@@ -78,11 +91,22 @@ class TestPreviewIdle(TransactionCase):
                 self.store, host, proxy, str(self.product.name), self.lane, Witness(generation=str(pause.generation))
             )
 
+    def test_one_unavailable_pause_admission_leaves_other_previews_working(self) -> None:
+        host = Mock()
+        product = str(self.product.name)
+        visit = (self.cutoff - timedelta(minutes=1)).isoformat()
+        lanes = {self.lane, "preview-8"}
+        host.read_log_tail.return_value = "\n".join(
+            json.dumps({"RequestHost": web_address_of(product, lane), "StartUTC": visit}) for lane in sorted(lanes)
+        )
+        with patch.object(preview_idle, "queue_idle_pause", side_effect=[RecordError("Database interruption"), None]) as queue:
+            preview_idle.queue_host_pauses(Event(), host, self.store, {(product, lane) for lane in lanes}, self.cutoff)
+        self.assertEqual({call.args[2] for call in queue.call_args_list}, lanes)
+
     def test_waking_an_idle_preview_uses_maintenance_without_replacing_the_lane(self) -> None:
         pause = self._request_pause()
         pause.stands = Stands.DONE
-        with cast(TestCase, self).assertRaises(Refused):
-            preview_idle.check_source_preview_available(self.env, self.product.ids[0], self.lane, BACK_SOON)
+        self.assertTrue(preview_idle.is_paused_preview(self.env, self.product.ids[0], self.lane))
 
         host = Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"), "")
         with patch.object(preview_idle, "lane_host", return_value=host):
@@ -100,74 +124,53 @@ class TestPreviewIdle(TransactionCase):
         wake.ended_at = self.cutoff.replace(tzinfo=None) - timedelta(seconds=1)
         self.assertEqual(self._request_pause().work, Work.BEGIN_MAINTENANCE)
 
-    def test_the_pr_link_names_the_observed_build_before_pause_and_after_wake(self) -> None:
-        repository = "fixture/idle"
-        image = f"ghcr.io/{repository}"
-        build = f"{image}@sha256:{'a' * 64}"
-        later = f"{image}@sha256:{'b' * 64}"
-        self.product["description"] = {
-            "publisher": {"repository": repository, "workflow": ".github/workflows/build.yml", "image": image}
-        }
+    def test_a_pause_preserves_the_observed_build_and_only_defers_a_new_publication(self) -> None:
+        source = Publisher("fixture/idle", ".github/workflows/build.yml", "example.com/idle")
+        build = f"{source.image}@sha256:{'a' * 64}"
+        later = f"{source.image}@sha256:{'b' * 64}"
         product = str(self.product.name)
-        key = product, self.lane
-        number = int(self.lane.split("-")[1])
+        move = records(self.env, MoveRequest).create(
+            {
+                "product": product,
+                "product_id": self.product.id,
+                "lane": self.lane,
+                "work": Work.MOVE,
+                "run": "1",
+                "stands": Stands.DONE,
+                "ended_at": self.cutoff.replace(tzinfo=None) - timedelta(minutes=1),
+            }
+        )
         pause = self._request_pause()
-        # noinspection PyUnresolvedReferences
-        self.env["ir.config_parameter"].set_str("web.base.url", "https://launchplane.example")  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        host = Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"), "")
+        part = RunningInstance(
+            product=product,
+            lane=self.lane,
+            build=build,
+            container="fixture-web",
+            state=InstanceState.RUNNING,
+            networks=(),
+            generation=str(move.generation),
+        )
+        link = "https://launchplane.example" + preview_idle.preview_link(product, int(self.lane.split("-")[1]))
+        route = LaneRoute(LoadedRoute(part.container, RouteStatus.ENABLED), None)
+        reading = LaneReading(product, self.lane, route, (part,))
+        awake = preview_idle.preview_comment(self.env, self.product.ids[0], source, link, reading)
+        self.assertFalse(awake.paused)
+        self.assertEqual(awake.build, part.build)
 
-        def snapshot(serving: str | None, *, paused: bool = False) -> inventory.Snapshot:
-            stopped = InstanceAnswer(
-                product=product,
-                lane=self.lane,
-                build=build,
-                container="fixture-web",
-                state=InstanceState.STOPPED,
-                networks=(),
-                receives_visitors_for=None,
-            )
-            lane = LaneAnswer(
-                product=product,
-                lane=self.lane,
-                condition=Condition.IN_MAINTENANCE if paused else Condition.GOOD,
-                work=None,
-                a_move_is_at_work=False,
-                in_maintenance=paused,
-                in_maintenance_since=None,
-                findings=[],
-                problems=[],
-                release_under_way=[],
-                left_unfinished=[],
-                parts={},
-            )
-            reading = RunningAnswer(
-                read_at=datetime.now(UTC),
-                instances=[stopped] if paused else [],
-                lanes=[lane],
-                background_services=[],
-                data_sets=[],
-                networks=[],
-                web_addresses=[],
-                requests=[],
-                cancels=[],
-            )
-            return inventory.Snapshot(
-                reading.model_dump_json().encode(), {}, {key: self.product.ids[0]}, {key: serving} if serving else {}, {}, {}
-            )
+        pause.stands = Stands.DONE
+        route = LaneRoute(LoadedRoute(BACK_SOON, RouteStatus.ENABLED), WrittenRoute(BACK_SOON, datetime.now(UTC)))
+        stopped = part.model_copy(update={"state": InstanceState.STOPPED})
+        reading = LaneReading(product, self.lane, route, (stopped,))
+        paused = preview_idle.preview_comment(self.env, self.product.ids[0], source, link, reading)
+        self.assertTrue(paused.paused)
+        self.assertEqual(paused.build, awake.build)
+        asked = Asked(product=product, lane=self.lane, work=Work.MOVE, run=1)
+        with cast(TestCase, self).assertRaises(EventUnchanged):
+            check_event(self.env, self.product, asked, EventAdmission(Publication(1, 1, build), lambda: reading), move.browse())
+        with cast(TestCase, self).assertRaises(Refused):
+            check_event(self.env, self.product, asked, EventAdmission(Publication(1, 1, later), lambda: reading), move.browse())
 
-        with patch.object(inventory, "read_inventory") as observed:
-            observed.return_value = snapshot(build)
-            awake = preview_idle.preview_comments(self.env, host, {key})[repository, number]
-            self.assertIn(f"https://launchplane.example{preview_idle.preview_link(product, number)}", awake)
-            self.assertIn(build.split("@")[1], awake)
-            pause.stands = Stands.DONE
-            observed.return_value = snapshot(None, paused=True)
-            paused = preview_idle.preview_comments(self.env, host, {key})[repository, number]
-            self.assertIn("Paused", paused)
-            self.assertIn(build.split("@")[1], paused)
-            observed.return_value = snapshot(None)
-            self.assertFalse(preview_idle.preview_comments(self.env, host, {key}))
-            observed.return_value = snapshot(later)
-            wake = preview_idle.preview_comments(self.env, host, {key})[repository, number]
-            self.assertIn("Awake", wake)
-            self.assertIn(later.split("@")[1], wake)
+        unavailable = preview_idle.preview_comment(
+            self.env, self.product.ids[0], source, link, LaneReading(product, self.lane, LaneRoute(None, None))
+        )
+        self.assertFalse(unavailable.build)

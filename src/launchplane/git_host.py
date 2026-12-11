@@ -73,7 +73,7 @@ def reader(repository: str, *, events: bool = False) -> GitHub[AppInstallationAu
 PREVIEW_COMMENT = "<!-- launchplane-preview -->"
 
 
-def publish_preview_comment(repository: str, number: int, body: str) -> bool:
+def publish_preview_comment(repository: str, number: int, body: str, *, create: bool = True) -> bool:
     owner, name = repository.split("/")
     with app_client(repository, "comment") as client:
         change = client.rest.pulls.get(owner, name, number).parsed_data
@@ -93,8 +93,9 @@ def publish_preview_comment(repository: str, number: int, body: str) -> bool:
                 if comment.body != text:
                     client.rest.issues.update_comment(owner, name, comment.id, data={"body": text})
                 return True
-        client.rest.issues.create_comment(owner, name, number, data={"body": text})
-        return True
+        if create:
+            client.rest.issues.create_comment(owner, name, number, data={"body": text})
+        return create
 
 
 def matches_preview(run: WorkflowRun, number: int, repository_id: int) -> bool:

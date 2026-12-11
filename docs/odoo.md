@@ -81,7 +81,7 @@ Odoo keeps its existing declaration under `odoo`. Declare the source once. A web
 
 ### Publisher credentials for the addon
 
-Mount the existing read-only reader App identity on the Odoo web process. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Restrict them to the operator and the web process. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A literal move and a known-key replay need no App lookup.
+Mount the existing GitHub App identity used for publishing lookups. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Keep the files private to the operator and the processes that use them. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A literal move and a known-key replay need no App lookup.
 
 ### Merge a change on the bed
 
@@ -236,5 +236,7 @@ How long an interruption is acceptable is not decided (README, open question 2).
 ### Source-control events
 
 On an isolated bed, place the test webhook signing secret in `deploy/odoo/private/events/webhook`. The signed POST to `/git-host/events` admits a repository wake, not a deployment. Completed configured publishing workflows and PR open, update, reopen and close events wake the repository. The lane worker re-reads the actual default branch, open changes and registered previews using the reader's repository-scoped Actions, Pull requests and Contents read access. It uses ordinary verified move requests, or retires a closed preview while retaining its data. Home shows the oldest pending wake's age. Another event during processing remains pending.
+
+The preview comment uses the same App's existing Pull requests write permission on the product repository. That token is scoped to the repository and the comment operation uses the pull request's conversation.
 
 Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting other registered previews until retired. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.

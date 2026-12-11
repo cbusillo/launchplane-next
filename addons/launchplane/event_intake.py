@@ -31,7 +31,7 @@ from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import lane_host
 from .reports import Product
-from .requests import PREVIEW, records
+from .requests import PREVIEW, MoveRequest, records
 from .store import EventAdmission, EventUnchanged, RequestStore, reopen_preview, reserved_previews
 
 SECRET = Path("/run/secrets/launchplane-events/webhook")
@@ -145,6 +145,18 @@ def finish_wake(registry: Registry, wake: Wake, reason: str) -> None:
                 row.write({"reason": reason})
             else:
                 row.unlink()
+
+
+def revisit_preview_source(request: MoveRequest) -> None:
+    if not PREVIEW.fullmatch(str(request.lane)) or not (product := request["product_id"]):
+        return
+    source = RequestStore.description(product).publishing_source
+    if not source:
+        return
+    lock_wake(request.env, source.repository)
+    wake = records(request.env, SourceWake).search([("repository", "=", source.repository)], limit=1)
+    if wake:
+        wake.write({"version": uuid4().hex, "reason": False})
 
 
 def admit_event(
