@@ -95,6 +95,8 @@ For a fixture with a separate Client, open its change and select **Prepare final
 
 Approval ends the review hold before Launchplane checks the current preview and change identities. A changed build, head or base needs a new review. A retry of the same approved candidate uses its existing receipt. Production release is decided separately and still follows the Client's calendar.
 
+During onboarding, set the calendar and time zone under **Release hours** on the product's Client card. Take the hours from the product's Odoo company calendar and cross-check them with staff hours in People. The test bed uses its own fixture calendars.
+
 For private images, provide the executor with `deploy/odoo/private/registry.env` containing `LAUNCHPLANE_REGISTRY` (registry hostname), `LAUNCHPLANE_REGISTRY_USER` and `LAUNCHPLANE_REGISTRY_PASSWORD` (read-only package credential). Recreate the worker after changing that file. The worker sends this login only for a verified publishing run on the matching registry. A cache hit makes no registry request. Before maintenance the worker fetches the image, checks it by digest and logs elapsed pull time. A refused or timed-out pull ends the request while the previous site continues to serve. The cold pull has a 180-second wall-clock deadline.
 
 On the addon, admission and same-key replay answer 202 with a Location. Read that location for the verified run, digest and eventual outcome. The description's optional integer `port` (1–65535, default 80) names the product listener next to `health_path`. The published website in the watch specifies port 3000.

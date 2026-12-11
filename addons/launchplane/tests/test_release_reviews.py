@@ -569,21 +569,6 @@ class TestReleaseReviews(HttpCase):
         after = datetime(2026, 12, 7, 17, tzinfo=UTC)
         self.assertTrue(self.store.wait_for_release_hours(release, during.replace(tzinfo=None)))
         later = f"fixture@sha256:{'c' * 64}"
-        self.env["launchplane.merge.receipt"].sudo().create(
-            {
-                "repository": "fixture/site",
-                "product_id": self.product.id,
-                "change": 42,
-                "target": "main",
-                "head": "d" * 40,
-                "base": "e" * 40,
-                "tree": "f" * 40,
-                "reason": "Later fixture change",
-                "actor_id": self.env.uid,
-                "finished": True,
-                "landed": "a" * 40,
-            }
-        )
         self._testing_request(later).write({"stands": Stands.DONE})
         self.assertEqual(self.store.release_window(str(release.generation), during), after)
         self.assertFalse(self.store.wait_for_release_hours(release, after.replace(tzinfo=None)))

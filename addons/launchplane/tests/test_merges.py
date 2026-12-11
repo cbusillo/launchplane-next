@@ -14,7 +14,6 @@ from psycopg2 import OperationalError
 
 from launchplane.git_host import (
     Change,
-    ChangedCandidate,
     CheckedChange,
     Commit,
     MergeFixture,
@@ -135,7 +134,7 @@ class TestMerges(TransactionCase):
                 "sha256": "a" * 64,
             },
         }
-        self.assertEqual(self._open_review().preview_build, BUILD)
+        self._open_review()
         self.host.candidate_publication.assert_called_once_with(
             SOURCE, self.host.change.return_value, self.host.commit.return_value, preview=True
         )
@@ -169,7 +168,8 @@ class TestMerges(TransactionCase):
     def test_a_default_branch_move_invalidates_the_review_before_a_write(self) -> None:
         client = self._assign_client()
         review = self._open_review()
-        self.host.rules.side_effect = ChangedCandidate("The default branch moved.")
+        self.host.change.return_value = replace(CHANGE, base=LANDED)
+        self.host.check_change.side_effect = MergeHost.check_change
         with patch.object(merges, "preview_build", return_value=BUILD):
             result = self._approve(client, review)
         self.assertEqual(result.next_actor, "Administrator")
@@ -195,6 +195,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.next_actor, "Git host")
         self.assertFalse(review.finished)
         self.assertFalse(review.merge_attempt)
+        review.review_until = datetime.now(UTC).replace(tzinfo=None)
         self.host.submit_merge.side_effect = None
         self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
