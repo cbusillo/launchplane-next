@@ -95,6 +95,8 @@ For a fixture with a separate Client, open its change and select **Prepare final
 
 Approval ends the review hold before Launchplane checks the current preview and change identities. A changed build, head or base needs a new review. A retry of the same approved candidate uses its existing receipt. Production release is decided separately and still follows the Client's calendar.
 
+During onboarding, set the calendar and time zone under **Release hours** on the product's Client card. Take the hours from the product's Odoo company calendar and cross-check them with staff hours in People. The test bed uses its own fixture calendars.
+
 For private images, provide the executor with `deploy/odoo/private/registry.env` containing `LAUNCHPLANE_REGISTRY` (registry hostname), `LAUNCHPLANE_REGISTRY_USER` and `LAUNCHPLANE_REGISTRY_PASSWORD` (read-only package credential). Recreate the worker after changing that file. The worker sends this login only for a verified publishing run on the matching registry. A cache hit makes no registry request. Before maintenance the worker fetches the image, checks it by digest and logs elapsed pull time. A refused or timed-out pull ends the request while the previous site continues to serve. The cold pull has a 180-second wall-clock deadline.
 
 On the addon, admission and same-key replay answer 202 with a Location. Read that location for the verified run, digest and eventual outcome. The description's optional integer `port` (1–65535, default 80) names the product listener next to `health_path`. The published website in the watch specifies port 3000.
@@ -240,3 +242,32 @@ On an isolated bed, place the test webhook signing secret in `deploy/odoo/privat
 The preview comment uses the same App's existing Pull requests write permission on the product repository. That token is scoped to the repository and the comment operation uses the pull request's conversation.
 
 Automatic testing moves wait while staff hold testing. Automatic moves leave existing human and release-bound requests in place. A product has at most five reserved automatic preview slots, counting other registered previews until retired. Fork builds cannot deploy. Failed moves retain the normal request result and retry path; an event never starts a production or control release. A missed delivery is reconciled on the next relevant wake, not by a separate sweep. Real App subscription and signing-secret transfer are not part of the bed step.
+## Automated provider stand-ins
+
+CI checks the HTTP fixtures on local sockets with invented credentials. The bed test runs the product client source from named Git revisions and verifies the returned account or records. Its test-access declarations supply the private fixture destinations and credential references used by those probes. The Authentik probe uses a declared sign-in provider and the shared verifier. The fixture containers share an internal Docker network. Setup pulls the pinned SQL Server test image before running the clients.
+
+Create a private bundle from the product and shared-addon revisions under test. The packer reads tracked files from those commits and includes the Linux TimeXpress driver wheel.
+
+~~~sh
+uv run python -m tests.provider_bundle \
+  --opw /path/to/odoo-tenant-opw OPW_COMMIT \
+  --cm /path/to/odoo-tenant-cm CM_COMMIT \
+  --shared /path/to/odoo-shared-addons SHARED_COMMIT \
+  --output /private/path/provider-fixture.tar.gz
+LAUNCHPLANE_PROVIDER_BUNDLE=/private/path/provider-fixture.tar.gz \
+  uv run pytest tests/test_bed_providers.py -q
+~~~
+
+Use the assigned control bed and its usual [bed settings](what-is-running.md#choosing-the-test-bed). The probe reads Shopify store identity, PrintNode printers, eBay fees and orders, ShipStation labels and shipments, QuickBooks company identity, and TimeXpress punches and badges. The sign-in fixture exchanges an invented authorization code and the shared verifier checks its signed application identity. The PrintNode client handles a rejected key and a timeout, and the ShipStation client recovers from a rate limit.
+
+Staff testing follows the product's recorded sandbox qualifications. [Testing access trial](https://github.com/cbusillo/launchplane-next/issues/203#issuecomment-7569600871)
+
+| Integration | Staff testing account |
+| --- | --- |
+| OPW Shopify | A development store is recorded. |
+| OPW PrintNode | A separate testing account is recorded. |
+| OPW eBay | The vendor has a sandbox. No usable test account was qualified in the trial. |
+| OPW ShipStation | No usable sandbox account is recorded. |
+| CM QuickBooks | A sandbox company was verified. Its key was unavailable to the trial bed. |
+| CM TimeXpress | No sandbox is recorded. The trial confirmed network reachability; the production login still needs verification. |
+| Staff sign-in | The bed uses the shared Authentik test application for staff testing. |

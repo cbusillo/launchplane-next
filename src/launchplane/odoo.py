@@ -555,8 +555,7 @@ ODOO
         return (
             "sh",
             "-ec",
-            f"{shlex.join(('python3', '-c', SCRUB_FILES, FILES_PATH))}\n{neutralize}\n"
-            f"exec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
+            f"{neutralize}\nexec {self.shell} <<'ODOO'\n{CHECK_REGISTRY}pattern = {CREDENTIAL!r}\n"
             f"rules = {self.testing.anonymize!r}\nretired_columns = {self.testing.retired_columns!r}\n"
             f"{ANONYMIZATION}{MODEL_CREDENTIALS}{SCRUB_URLS}{SCRUB_CREDENTIALS}{ANONYMIZE}ODOO\n",
         )

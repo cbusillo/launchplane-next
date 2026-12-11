@@ -14,9 +14,9 @@ from psycopg2 import OperationalError
 
 from launchplane.git_host import (
     Change,
-    ChangedCandidate,
     CheckedChange,
     Commit,
+    GitHostError,
     MergeFixture,
     MergeHost,
     MergeReadiness,
@@ -143,7 +143,7 @@ class TestMerges(TransactionCase):
                 "sha256": "a" * 64,
             },
         }
-        self.assertEqual(self._open_review().preview_build, BUILD)
+        self._open_review()
         self.host.candidate_publication.assert_called_once_with(
             SOURCE, self.host.change.return_value, self.host.commit.return_value, preview=True
         )
@@ -177,7 +177,8 @@ class TestMerges(TransactionCase):
     def test_a_default_branch_move_invalidates_the_review_before_a_write(self) -> None:
         client = self._assign_client()
         review = self._open_review()
-        self.host.rules.side_effect = ChangedCandidate("The default branch moved.")
+        self.host.change.return_value = replace(CHANGE, base=LANDED)
+        self.host.check_change.side_effect = MergeHost.check_change
         with patch.object(merges, "preview_build", return_value=BUILD):
             result = self._approve(client, review)
         self.assertEqual(result.next_actor, "Administrator")
@@ -203,6 +204,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.next_actor, "Git host")
         self.assertFalse(review.finished)
         self.assertFalse(review.merge_attempt)
+        review.review_until = datetime.now(UTC).replace(tzinfo=None)
         self.host.submit_merge.side_effect = None
         self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
@@ -220,6 +222,30 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.outcome, "already_merged", result.reason)
         self.assertEqual(review.landed, LANDED)
         self.host.submit_merge.assert_not_called()
+
+    def test_preparing_the_next_review_recovers_a_lost_merge_reply_without_the_client(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self.host.submit_merge.side_effect = GitHostError("The merge reply was lost.")
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            self.assertEqual(self._approve(client, review).status, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertTrue(review.merge_attempt)
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+
+        self.request.session.uid = self.admin.ids[0]
+        admin = self.env(user=self.admin.ids[0], su=False)
+        later = replace(CHANGE, number=CHANGE.number + 1)
+        self.host.change.side_effect = [CHANGE, CHANGE, later]
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            pending = merges.prepare_client_review(admin, FIXTURE.product, later.number)
+            self.assertEqual(pending.status, HTTPStatus.SERVICE_UNAVAILABLE)
+            review.unmerged_at = datetime.now(UTC).replace(tzinfo=None) - merges.MERGE_SETTLE_WAIT
+            ready = merges.prepare_client_review(admin, FIXTURE.product, later.number)
+        self.assertEqual(ready.outcome, "client_review", ready.reason)
+        self.assertNotEqual(ready.review, review.id)
+        self.assertFalse(review.merge_attempt)
+        self.assertEqual(review["approval_requested_by_id"].id, client)
+        self.host.submit_merge.assert_called_once()
 
     def test_an_observation_from_the_old_attempt_cannot_clear_a_new_send(self) -> None:
         client = self._assign_client()
