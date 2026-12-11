@@ -122,9 +122,11 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
     row = RequestStore.registration(env, product)
     if internal and (
         row.public_address
-        or records(row.env, LaneRegistration).sudo().search_count([("product_id", "=", row.id), ("name", "=", "production")], limit=1)
+        or records(row.env, LaneRegistration)
+        .sudo()
+        .search_count([("product_id", "=", row.id), ("name", "=", "production")], limit=1)
     ):
-        raise MergeRefused("Products with production need final Client review.")
+        raise MergeRefused("Direct merges on the bed require a preview-only product.")
     description = RequestStore.description(row)
     source = description.publishing_source
     if (

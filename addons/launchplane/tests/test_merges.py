@@ -284,14 +284,17 @@ class TestMerges(TransactionCase):
         self.assertNotEqual(current.review, review.id)
         self.assertEqual(review.review_ended, review.review_until)
 
-    def test_internal_merge_refuses_registration_or_address_for_production_before_host_access(self) -> None:
+    def test_internal_merge_requires_preview_only_and_director_standing_before_host_access(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
         self.product.public_address = "https://example.com"
-        self.assertIn("production", merges.run(admin, FIXTURE.product, 42, HEAD, "Internal").reason)
+        self.assertEqual(merges.run(admin, FIXTURE.product, 42, HEAD, "Internal").status, HTTPStatus.CONFLICT)
         self.product.public_address = False
-        records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": "production"})
-        self.assertIn("production", merges.run(admin, FIXTURE.product, 42, HEAD, "Internal").reason)
-        self.host.merge.assert_not_called()
+        production = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": "production"})
+        self.assertEqual(merges.run(admin, FIXTURE.product, 42, HEAD, "Internal").status, HTTPStatus.CONFLICT)
+        production.unlink()
+        self._assign_client()
+        self.assertEqual(merges.run(admin, FIXTURE.product, 42, HEAD, "Internal").status, HTTPStatus.CONFLICT)
+        self.host.change.assert_not_called()
 
     def test_enrolled_fixture_cannot_use_the_second_writer(self) -> None:
         with patch.object(
