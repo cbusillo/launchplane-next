@@ -3,14 +3,26 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from types import SimpleNamespace
+from typing import cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from odoo import fields
+from odoo import fields, models
 from odoo.tests import TransactionCase
+from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import OperationalError
 
-from launchplane.git_host import Change, Commit, MergeFixture, MergeHost, MergeReadiness, MergeRefused, TestMerge
+from launchplane.git_host import (
+    Change,
+    CheckedChange,
+    Commit,
+    GitHostError,
+    MergeFixture,
+    MergeHost,
+    MergeReadiness,
+    MergeRefused,
+    Publication,
+)
 from launchplane.workflow import Publisher
 
 from .. import merges
@@ -23,6 +35,7 @@ CANDIDATE = "c" * 40
 LANDED = "d" * 40
 TREE = "e" * 40
 SOURCE = Publisher("fixture/site", ".github/workflows/publish.yml", "example.com/site")
+BUILD = f"{SOURCE.image}@sha256:{'a' * 64}"
 FIXTURE = MergeFixture.model_validate(
     {
         "product": "merge-site",
@@ -54,7 +67,7 @@ class TestMerges(TransactionCase):
         self.host.change.return_value = CHANGE
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (BASE, HEAD))
         self.host.includes_base.return_value = True
-        self.host.manifest.return_value = TestMerge(commit=CANDIDATE, tree=TREE)
+        self.host.candidate_publication.return_value = CheckedChange(Commit(CANDIDATE, TREE, (BASE, HEAD)), Publication(1, 1, BUILD))
         self.receipts = records(self.env, merges.MergeReceipt)
         self.request = SimpleNamespace(session=SimpleNamespace(uid=self.admin.ids[0]), httprequest=SimpleNamespace(headers={}))
         TestCase.enterContext(self, patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)))
@@ -69,6 +82,193 @@ class TestMerges(TransactionCase):
             context = patch.object(merges, target, value)
             context.start()
             TestCase.addCleanup(self, context.stop)
+
+    def _assign_client(self) -> int:
+        client = cast(
+            models.BaseModel,
+            new_test_user(self.env, login="merge-review-fixture", groups="launchplane.group_client"),
+        )
+        self.product.write({"client_id": client["partner_id"].id, "director_standing": False})
+        TestCase.enterContext(self, patch.object(self.env.cr, "rollback"))
+        return client.ids[0]
+
+    def _open_review(self) -> merges.MergeReceipt:
+        self.request.session.uid = self.admin.ids[0]
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertEqual(result.outcome, "client_review", result.reason)
+        if result.review is None:
+            raise AssertionError("The prepared preview needs a review record.")
+        return self.receipts.browse(result.review)
+
+    def _approve(self, actor: int, review: merges.MergeReceipt, build: str = BUILD) -> merges.Result:
+        self.request.session.uid = actor
+        return merges.approve_client_review(self.env(user=actor, su=False), review.ids[0], CANDIDATE, build)
+
+    def test_ready_review_updates_a_behind_change_before_it_holds_the_repository(self) -> None:
+        self._assign_client()
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertEqual(result.next_actor, "CI")
+        self.host.update_branch.assert_called_once_with(self.host.change.return_value)
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+
+    def test_the_client_reviews_only_after_the_tested_build_reaches_the_preview(self) -> None:
+        self._assign_client()
+        with patch.object(merges, "preview_build", return_value=""), patch.object(merges, "admit_event") as admit:
+            result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertEqual(result.next_actor, "Preview worker")
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+        self.assertEqual(admit.call_args.args[-2:], (f"preview-{CHANGE.number}", Publication(1, 1, BUILD)))
+
+    def test_an_odoo_clients_review_uses_the_products_declared_publisher(self) -> None:
+        self._assign_client()
+        self.product["description"] = {
+            "database": {"image": "postgres:16"},
+            "odoo": {
+                "repository": SOURCE.repository,
+                "workflow": SOURCE.workflow,
+                "image": SOURCE.image,
+                "addons_path": ["/odoo/addons"],
+                "modules": ["base"],
+                "attachment": "Fixture",
+                "sha256": "a" * 64,
+            },
+        }
+        self._open_review()
+        self.host.candidate_publication.assert_called_once_with(
+            SOURCE, self.host.change.return_value, self.host.commit.return_value, preview=True
+        )
+
+    def test_the_client_approves_the_exact_preview_and_releases_the_hold_before_the_merge(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self.assertEqual(review.preview_build, BUILD)
+        self.assertEqual(review.candidate, CANDIDATE)
+        self.assertTrue(merges.held_review(self.env, FIXTURE))
+
+        rejected = self._approve(client, review, f"{SOURCE.image}@sha256:{'b' * 64}")
+        self.assertEqual(rejected.status, HTTPStatus.CONFLICT)
+        self.assertFalse(review["approval_requested_by_id"])
+        self.host.submit_merge.assert_not_called()
+
+        def submit(change: Change) -> None:
+            self.assertFalse(merges.held_review(self.env, FIXTURE))
+            self.assertEqual((change.head, change.base, change.candidate), (HEAD, BASE, CANDIDATE))
+
+        self.host.submit_merge.side_effect = submit
+        self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            result = self._approve(client, review)
+        self.assertEqual(result.outcome, "merged", result.reason)
+        self.assertEqual(review["approval_requested_by_id"].id, client)
+        self.assertEqual(review.landed, LANDED)
+        self.assertTrue(review.review_ended)
+
+    def test_a_default_branch_move_invalidates_the_review_before_a_write(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self.host.change.return_value = replace(CHANGE, base=LANDED)
+        self.host.check_change.side_effect = MergeHost.check_change
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            result = self._approve(client, review)
+        self.assertEqual(result.next_actor, "Administrator")
+        self.assertTrue(review.finished)
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+        self.host.submit_merge.assert_not_called()
+
+    def test_a_new_preview_build_refuses_the_old_invitation(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        with patch.object(merges, "preview_build", return_value=f"{SOURCE.image}@sha256:{'b' * 64}"):
+            result = self._approve(client, review)
+        self.assertEqual(result.next_actor, "Administrator")
+        self.assertTrue(review.finished)
+        self.host.submit_merge.assert_not_called()
+
+    def test_the_same_approved_preview_can_retry_after_git_host_refusal(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self.host.submit_merge.side_effect = MergeRefused("Git host unavailable.")
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            result = self._approve(client, review)
+        self.assertEqual(result.next_actor, "Git host")
+        self.assertFalse(review.finished)
+        self.assertFalse(review.merge_attempt)
+        review.review_until = datetime.now(UTC).replace(tzinfo=None)
+        self.host.submit_merge.side_effect = None
+        self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            result = self._approve(client, review)
+        self.assertEqual(result.outcome, "merged", result.reason)
+        self.assertEqual(review["approval_requested_by_id"].id, client)
+
+    def test_a_verified_landing_is_reconciled_even_without_a_pending_send(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self.host.change.return_value = replace(CHANGE, merged=True, candidate=LANDED)
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        result = self._approve(client, review)
+        self.assertEqual(result.outcome, "already_merged", result.reason)
+        self.assertEqual(review.landed, LANDED)
+        self.host.submit_merge.assert_not_called()
+
+    def test_preparing_the_next_review_recovers_a_lost_merge_reply_without_the_client(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self.host.submit_merge.side_effect = GitHostError("The merge reply was lost.")
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            self.assertEqual(self._approve(client, review).status, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertTrue(review.merge_attempt)
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+
+        self.request.session.uid = self.admin.ids[0]
+        admin = self.env(user=self.admin.ids[0], su=False)
+        later = replace(CHANGE, number=CHANGE.number + 1)
+        self.host.change.side_effect = [CHANGE, CHANGE, later]
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            pending = merges.prepare_client_review(admin, FIXTURE.product, later.number)
+            self.assertEqual(pending.status, HTTPStatus.SERVICE_UNAVAILABLE)
+            review.unmerged_at = datetime.now(UTC).replace(tzinfo=None) - merges.MERGE_SETTLE_WAIT
+            ready = merges.prepare_client_review(admin, FIXTURE.product, later.number)
+        self.assertEqual(ready.outcome, "client_review", ready.reason)
+        self.assertNotEqual(ready.review, review.id)
+        self.assertFalse(review.merge_attempt)
+        self.assertEqual(review["approval_requested_by_id"].id, client)
+        self.host.submit_merge.assert_called_once()
+
+    def test_an_observation_from_the_old_attempt_cannot_clear_a_new_send(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        with patch.object(merges, "preview_build", return_value=""):
+            self.assertEqual(self._approve(client, review).next_actor, "Launchplane")
+        self.assertTrue(merges.write_review_attempt(review, FIXTURE, "", {"merge_attempt": "first"}))
+        self.assertTrue(merges.write_review_attempt(review, FIXTURE, "first", {"merge_attempt": False}))
+        self.assertTrue(merges.write_review_attempt(review, FIXTURE, "", {"merge_attempt": "second"}))
+        self.assertFalse(merges.write_review_attempt(review, FIXTURE, "first", {"merge_attempt": False}))
+        self.assertEqual(review.merge_attempt, "second")
+
+    def test_an_unanswered_review_releases_the_repository_on_time(self) -> None:
+        self._assign_client()
+        review = self._open_review()
+        admin = self.env(user=self.admin.ids[0], su=False)
+        early = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number + 1)
+        self.assertEqual(early.review, review.id)
+        self.host.change.assert_called_once()
+        until = review.review_until
+        if not isinstance(until, datetime):
+            raise AssertionError("The Client review needs an expiration time.")
+        later = until.replace(tzinfo=UTC)
+        self.host.change.return_value = replace(CHANGE, number=CHANGE.number + 1)
+        with patch.object(merges, "datetime") as clock, patch.object(merges, "preview_build", return_value=BUILD):
+            clock.now.return_value = later
+            self.assertFalse(merges.held_review(admin, FIXTURE))
+            current = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number + 1)
+        self.assertEqual(current.outcome, "client_review", current.reason)
+        self.assertNotEqual(current.review, review.id)
+        self.assertEqual(review.review_ended, review.review_until)
 
     def test_live_and_production_registered_products_stop_before_host_access(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
@@ -99,7 +299,7 @@ class TestMerges(TransactionCase):
         self.host.merge.assert_not_called()
 
     def test_build_of_a_different_test_merge_waits_even_if_host_is_green(self) -> None:
-        self.host.manifest.return_value = None
+        self.host.candidate_publication.return_value = None
         result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
         self.assertEqual(result.status, HTTPStatus.CONFLICT)
         self.assertIn("build manifest for this test merge", result.reason)

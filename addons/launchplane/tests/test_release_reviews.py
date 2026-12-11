@@ -558,9 +558,27 @@ class TestReleaseReviews(HttpCase):
         release = records(self.env, MoveRequest).browse(answer.json()["request"])
         self.assertEqual(release.build, BUILD)
         self.assertFalse(release["accepted_backup_id"])
+        calendar = self.env["resource.calendar"].create(
+            {
+                "name": "Fixture business hours",
+                "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
+            }
+        )
+        self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
+        during = datetime(2026, 12, 7, 12, tzinfo=UTC)
+        after = datetime(2026, 12, 7, 17, tzinfo=UTC)
+        later = f"fixture@sha256:{'c' * 64}"
+        with patch("odoo.addons.launchplane.store.datetime") as clock:
+            clock.now.return_value = during
+            self.assertIsNone(self.store.take_up(release.ids[0]))
+        self._testing_request(later).write({"stands": Stands.DONE})
+        with patch("odoo.addons.launchplane.store.datetime") as clock:
+            clock.now.return_value = after
+            self.assertIsNotNone(self.store.take_up(release.ids[0]))
         accepted = self.store.accepted_release(str(release.generation))
         if accepted is None:
             raise AssertionError("The accepted website release could not be read.")
+        self.assertEqual(accepted.invitation.build, BUILD)
         check = Mock(side_effect=RefreshWaiting("Waiting for its checked PBS backup.", "Launchplane"))
         with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
             lanes.require_release_start(accepted, active, str(release.generation), check)
