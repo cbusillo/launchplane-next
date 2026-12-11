@@ -8,6 +8,8 @@ on:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: launchplane-ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.0
@@ -18,6 +20,7 @@ jobs:
         working-directory: deploy/odoo
         run: |
           install -d -m 0700 private
+          install -d -m 0755 tls
           openssl rand -hex 32 > private/postgres-password
           openssl rand -hex 32 > private/odoo-password
           docker compose run --rm -T odoo odoo -c /etc/odoo.conf -i launchplane --without-demo=True --test-tags=/launchplane,/helpdesk_mgmt_team_portal_scope,/authentik_sso:TestAuthentikSignin --stop-after-init
@@ -31,11 +34,10 @@ jobs:
           ln -s "$GITHUB_WORKSPACE/addons/helpdesk_mgmt_team_portal_scope" ../../.venv/odoo-src/odoo/addons/
       - run: uv run pyright
       - run: uv run pytest
-      - run: uv run python -m tests.watch --local-http
-      - name: Capture fixture Home
-        run: |
-          uv run playwright install --with-deps chromium
-          uv run python -m tests.screenshot_view Home --output "$RUNNER_TEMP/launchplane-home"
+      - run: uv run python -m tests.watch --local-http --project "$COMPOSE_PROJECT_NAME"
+      - run: uv run playwright install chromium --only-shell
+      - name: Open a failed release on the installed Odoo
+        run: uv run python -m tests.home_release_browser
 
   publish-production:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
