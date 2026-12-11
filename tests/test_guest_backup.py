@@ -88,6 +88,22 @@ def test_storage_binding_rejects_a_data_mount_skipped_by_pbs(guest: GuestBackup)
         guest.bind_data_volume("pool/data/guest-data")
 
 
+def test_storage_binding_accepts_the_root_of_a_proxmox_linked_clone(guest: GuestBackup) -> None:
+    volume = "bed:basevol-291-disk-0/subvol-301-disk-0"
+    config = {"rootfs": f"{volume},size=200G"}
+    with patch.object(guest, "ask", return_value=config):
+        guest.bind_data_volume("pool/guests/subvol-301-disk-0")
+
+    assert guest.data_volume == ("rootfs", volume)
+
+
+def test_storage_binding_rejects_a_skipped_mount_sharing_the_root_disk_name(guest: GuestBackup) -> None:
+    disk = "subvol-301-disk-0"
+    config = {"rootfs": f"fast:{disk},size=2G", "mp0": f"bulk:{disk},mp=/srv/launchplane/data,backup=0"}
+    with patch.object(guest, "ask", return_value=config), pytest.raises(GuestBackupError):
+        guest.bind_data_volume(f"bulkpool/{disk}")
+
+
 def test_storage_binding_rejects_another_guests_root_even_with_the_same_hostname(guest: GuestBackup) -> None:
     volumes = {"hostname": "fixture", "rootfs": "bed:other-root,size=2G"}
     with patch.object(guest, "ask", return_value=volumes), pytest.raises(GuestBackupError):
