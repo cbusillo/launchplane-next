@@ -211,6 +211,10 @@ class EventUnchanged(Exception):
     pass
 
 
+class PreviewPaused(EventUnchanged):
+    pass
+
+
 @dataclass(frozen=True)
 class EventAdmission:
     publication: git_host.Publication | None

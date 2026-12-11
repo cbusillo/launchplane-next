@@ -174,3 +174,14 @@ class TestPreviewIdle(TransactionCase):
             self.env, self.product.ids[0], source, link, LaneReading(product, self.lane, LaneRoute(None, None))
         )
         self.assertFalse(unavailable.build)
+
+        comments = {(source.repository, 7): paused}
+        receipts: preview_idle.CommentReceipts = {}
+        with (
+            patch.object(preview_idle, "published_build", side_effect=[later, build]),
+            patch.object(preview_idle, "publish_preview_comment", return_value=True) as write,
+        ):
+            preview_idle.send_preview_comments(Event(), receipts, comments)
+            write.assert_not_called()
+            preview_idle.send_preview_comments(Event(), {}, comments)
+            write.assert_called_once()

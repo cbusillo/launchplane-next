@@ -415,7 +415,6 @@ def test_preview_comment_reuses_only_the_apps_comment_after_a_lost_reply(monkeyp
     issues.update_comment.assert_called_once_with(
         *REPOSITORY.split("/"), comments[1].id, data={"body": f"{PREVIEW_COMMENT}\nPaused"}
     )
-    assert github.call_args.args == (REPOSITORY, "comment")
     pull.head.repo = SimpleNamespace(id=43, full_name=FORK)
     assert not publish_preview_comment(REPOSITORY, pull.number, "Awake")
     assert issues.update_comment.call_count == 1

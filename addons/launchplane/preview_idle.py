@@ -8,6 +8,7 @@ from http import HTTPStatus
 from threading import Event
 from typing import cast
 
+from docker.errors import DockerException
 from githubkit.exception import GitHubException
 from odoo import api, http
 from odoo.exceptions import ValidationError as OdooValidationError
@@ -24,7 +25,7 @@ from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading,
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, preview_visits, public_lane_url
-from launchplane.record import Asked, Gate, RecordError, Refused, Stands
+from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.running import RunningAnswer
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
@@ -36,11 +37,12 @@ from .hosts import Host, lane_host
 from .people import Configuration
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
-from .store import EventUnchanged, RequestStore, lock_lane, reserved_previews
+from .store import PreviewPaused, RequestStore, lock_lane, reserved_previews
 
 IDLE_AGE = timedelta(minutes=15)
 VISIT_LOG_LINES = 2000
 _logger = logging.getLogger(__name__)
+type CommentReceipts = dict[tuple[str, int], tuple[str, datetime | None]]
 
 
 @dataclass(frozen=True)
@@ -115,7 +117,7 @@ def check_paused_preview(env: api.Environment, product: int, lane: LaneReading, 
         return
     parts = [part for part in lane.instances if not part.is_update]
     if lane.in_maintenance and len(parts) == 1 and parts[0].build == build and not parts[0].other_image:
-        raise EventUnchanged()
+        raise PreviewPaused()
     raise Refused("Waiting for someone to open the paused preview.")
 
 
@@ -173,7 +175,7 @@ def preview_hosts(registry: Registry) -> list[tuple[Host, set[tuple[str, str]]]]
     return list(groups.values())
 
 
-def idle_previews(registry: Registry, stopped: Event, published: dict[tuple[str, int], str]) -> None:
+def idle_previews(registry: Registry, stopped: Event, published: CommentReceipts) -> None:
     cutoff = datetime.now(UTC) - IDLE_AGE
     comments: dict[tuple[str, int], PreviewComment] = {}
     for target, registered in preview_hosts(registry):
@@ -210,24 +212,34 @@ def queue_host_pauses(
             _logger.info("Could not queue an idle pause for %s/%s. The lane worker will retry.", product, lane)
 
 
-def send_preview_comments(
-    stopped: Event, published: dict[tuple[str, int], str], comments: dict[tuple[str, int], PreviewComment]
-) -> None:
+def send_preview_comments(stopped: Event, published: CommentReceipts, comments: dict[tuple[str, int], PreviewComment]) -> None:
+    from .event_intake import WAKE_RETRY
+
+    now = datetime.now(UTC)
     for key, observed in comments.items():
         if stopped.is_set():
             return
         body = observed.body()
-        if published.get(key) == body:
+        prior, retry_at = published.get(key, ("", None))
+        if prior == body and (retry_at is None or retry_at > now):
             continue
+        published[key] = body, now + WAKE_RETRY
         try:
             if observed.build and published_build(observed.source, observed.run, preview=key[1]) != observed.build:
                 continue
             if publish_preview_comment(*key, body, create=bool(observed.build)):
-                published[key] = body
+                published[key] = body, None
         except GitHostError, GitHubException, ValueError, OSError:
             _logger.warning("Could not update the preview comment for %s#%s. The lane worker will retry.", *key)
     for key in published.keys() - comments.keys():
         del published[key]
+
+
+def refresh_idle_previews(registry: Registry, stopped: Event, published: CommentReceipts) -> None:
+    try:
+        idle_previews(registry, stopped, published)
+    except ContainerHostError, DockerException, ProxyError, OSError, CarriesASecret, OperationalError:
+        _logger.info("Could not refresh idle previews. The lane worker will retry.")
 
 
 def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, product: str, lane: str, witness: Witness) -> None:

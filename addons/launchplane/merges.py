@@ -36,11 +36,12 @@ from .event_intake import admit_event
 from .people import has_group
 from .reports import Product
 from .requests import LaneRegistration, records
-from .store import EventUnchanged, RequestStore
+from .store import EventUnchanged, PreviewPaused, RequestStore
 
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
 CLIENT_REVIEW_WINDOW = timedelta(minutes=20)
 CLEAR_MERGE_ATTEMPT: dict[str, object] = {"merge_attempt": False, "unmerged_at": False, "unmerged_state": False}
+OPEN_PREVIEW = "Open the preview from Home before asking the Client to review."
 
 
 class MergeReceipt(models.Model):
@@ -220,7 +221,7 @@ def record_client_review(
 
     lane = f"preview-{change.number}"
     if pending_idle_pause(env, row.ids[0], lane) or is_idle_pause(latest_preview_move(env, row.ids[0], lane)):
-        return waiting("Open the preview from Home before asking the Client to review.", "Administrator")
+        return waiting(OPEN_PREVIEW, "Administrator")
     ended_reviews(env, fixture)
     review = receipts.create(
         {
@@ -265,6 +266,8 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
 
         with preview_journal(env, product, f"preview-{number}") as journal:
             return record_client_review(journal, fixture, row, source, change, checked)
+    except PreviewPaused:
+        return waiting(OPEN_PREVIEW, "Administrator")
     except EventUnchanged:
         return waiting("Waiting for the preview to serve the tested candidate.", "Preview worker")
     except (MergeRefused, ProductError, Refused) as error:

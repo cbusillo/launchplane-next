@@ -10,11 +10,14 @@ from unittest.mock import patch
 from odoo.tests import HttpCase, tagged  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.event_hint import EVENT_PATH
+from launchplane.host_secrets import HostSecrets
 from launchplane.judge import Work
+from launchplane.record import Gate, Stands
 
 from .. import event_intake
 from ..reports import Product
 from ..requests import MoveRequest, records
+from ..store import RequestStore
 
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
@@ -73,7 +76,11 @@ class TestSourceEvents(HttpCase):
                     wake = records(self.env, MoveRequest).create(
                         {"product": product.name, "product_id": product.id, "lane": "preview-7", "work": Work.END_MAINTENANCE}
                     )
-                    event_intake.revisit_preview_source(wake)
+                    store = RequestStore(self.env.registry, Gate(HostSecrets()))
+                    taken = store.take_up(wake.ids[0])
+                    if taken is None:
+                        raise AssertionError("The preview wake was not taken up.")
+                    self.assertTrue(store.end(taken.attempt, Stands.DONE, None, None))
                     event_intake.finish_wake(self.env.registry, second, "The earlier read still saw the pause")
                     [third] = event_intake.pending_wakes(self.env.registry)
                     self.assertEqual(third.repository, second.repository)
