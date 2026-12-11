@@ -120,11 +120,11 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
     if product != fixture.product:
         raise MergeRefused("Only the bed fixture can be merged here.")
     row = RequestStore.registration(env, product)
-    production = (
-        records(row.env, LaneRegistration).sudo().search_count([("product_id", "=", row.id), ("name", "=", "production")], limit=1)
-    )
-    if row.public_address or production:
-        raise MergeRefused("Products with production cannot use the bed merge fixture.")
+    if internal and (
+        row.public_address
+        or records(row.env, LaneRegistration).sudo().search_count([("product_id", "=", row.id), ("name", "=", "production")], limit=1)
+    ):
+        raise MergeRefused("Products with production need final Client review.")
     description = RequestStore.description(row)
     source = description.publishing_source
     if (

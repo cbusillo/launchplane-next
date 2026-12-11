@@ -149,8 +149,10 @@ class TestMerges(TransactionCase):
             SOURCE, self.host.change.return_value, self.host.commit.return_value, preview=True
         )
 
-    def test_the_client_approves_the_exact_preview_and_releases_the_hold_before_the_merge(self) -> None:
+    def test_the_client_approves_the_exact_preview_of_a_product_with_production(self) -> None:
         client = self._assign_client()
+        self.product.public_address = "https://merge-site.example"
+        records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": "production"})
         review = self._open_review()
         self.assertEqual(review.preview_build, BUILD)
         self.assertEqual(review.candidate, CANDIDATE)
@@ -282,7 +284,7 @@ class TestMerges(TransactionCase):
         self.assertNotEqual(current.review, review.id)
         self.assertEqual(review.review_ended, review.review_until)
 
-    def test_live_and_production_registered_products_stop_before_host_access(self) -> None:
+    def test_internal_merge_refuses_registration_or_address_for_production_before_host_access(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
         self.product.public_address = "https://example.com"
         self.assertIn("production", merges.run(admin, FIXTURE.product, 42, HEAD, "Internal").reason)
