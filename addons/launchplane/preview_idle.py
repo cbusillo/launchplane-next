@@ -1,30 +1,37 @@
 import logging
+import re
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from threading import Event
+from typing import cast
 
+from githubkit.exception import GitHubException
 from odoo import api, http
 from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import OperationalError
+from pydantic import HttpUrl, ValidationError
 
 from launchplane.act import Proxy, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import BACK_SOON, web_address_of
+from launchplane.git_host import GitHostError, publish_preview_comment
+from launchplane.instance import BACK_SOON, InstanceState, web_address_of
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import PROXY_NAME, preview_visits, public_lane_url
 from launchplane.record import Asked, Gate, Refused, Stands
 from launchplane.running import RunningAnswer
 from launchplane.telling import Witness
+from launchplane.workflow import Publisher
 
 from . import inventory
 from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import Host, lane_host
+from .people import Configuration
 from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import RequestStore, lock_lane
@@ -120,7 +127,7 @@ def lane_is_working(env: api.Environment, product: int, lane: str) -> bool:
     )
 
 
-def idle_previews(registry: Registry, stopped: Event) -> None:
+def preview_hosts(registry: Registry) -> list[tuple[Host, set[tuple[str, str]]]]:
     groups: dict[str, tuple[Host, set[tuple[str, str]]]] = {}
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
@@ -132,8 +139,13 @@ def idle_previews(registry: Registry, stopped: Event) -> None:
                     groups.setdefault(host.address, (host, set()))[1].add((product, lane))
             except ContainerHostError:
                 _logger.info("An attached preview host could not be read for idle pauses.")
+    return list(groups.values())
+
+
+def idle_previews(registry: Registry, stopped: Event, published: dict[tuple[str, int], str]) -> None:
     cutoff = datetime.now(UTC) - IDLE_AGE
-    for target, registered in groups.values():
+    comments: dict[tuple[str, int], str] = {}
+    for target, registered in preview_hosts(registry):
         if stopped.is_set():
             return
         try:
@@ -145,6 +157,28 @@ def idle_previews(registry: Registry, stopped: Event) -> None:
                         queue_idle_pause(store, product, lane, cutoff)
         except ContainerHostError, OperationalError, ProductError, Refused:
             _logger.info("A preview host could not confirm its visits. No idle preview was selected there.")
+        try:
+            with registry.cursor() as cursor:
+                env = api.Environment(cursor, SUPERUSER_ID, {})
+                comments.update(preview_comments(env, target, registered))
+        except inventory.InventoryUnavailable, ProductError, ValidationError:
+            _logger.info("Could not read preview builds for pull request comments.")
+    send_preview_comments(stopped, published, comments)
+
+
+def send_preview_comments(stopped: Event, published: dict[tuple[str, int], str], comments: dict[tuple[str, int], str]) -> None:
+    for key, body in comments.items():
+        if stopped.is_set():
+            return
+        if published.get(key) == body:
+            continue
+        try:
+            if publish_preview_comment(*key, body):
+                published[key] = body
+        except GitHostError, GitHubException, ValidationError:
+            _logger.warning("Could not update the preview comment for %s#%s. The lane worker will retry.", *key)
+    for key in published.keys() - comments.keys():
+        del published[key]
 
 
 def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, product: str, lane: str, witness: Witness) -> None:
@@ -170,6 +204,45 @@ def preview_link(product: str, number: int) -> str:
     return f"/products/{product}/previews/{number}"
 
 
+def preview_comments(env: api.Environment, target: Host, registered: set[tuple[str, str]]) -> dict[tuple[str, int], str]:
+    from .event_intake import publisher_for
+
+    rows = records(env, Product).search([("name", "in", sorted({product for product, _ in registered}))])
+    products = {str(row.name): row for row in rows}
+    sources: dict[str, Publisher] = {}
+    for product, row in products.items():
+        source = RequestStore.description(row).publishing_source
+        if source and (configured := publisher_for(env, source.repository)) and configured[0] == row:
+            sources[product] = source
+    if not sources:
+        return {}
+    parameters = cast(Configuration, cast(object, env["ir.config_parameter"].sudo()))
+    base = HttpUrl(parameters.get_str("web.base.url"))
+    if base.username or base.password or base.query or base.fragment:
+        return {}
+    snapshot = inventory.read_inventory(env, {products[name].ids[0] for name in sources}, target)
+    reading = RunningAnswer.model_validate_json(snapshot.body)
+    comments: dict[tuple[str, int], str] = {}
+    for key in sorted(registered):
+        product, lane = key
+        number = PREVIEW.fullmatch(lane)
+        source = sources.get(product)
+        if number is None or source is None or snapshot.lanes.get(key) != products[product].id:
+            continue
+        build = snapshot.serving_builds.get(key)
+        state = "Awake"
+        if build is None and paused_preview(env, reading, products[product].ids[0], key):
+            stopped = [part for part in reading.instances if (part.product, part.lane) == key and not part.is_update]
+            if len(stopped) == 1 and stopped[0].state == InstanceState.STOPPED:
+                build = stopped[0].build
+                state = "Paused"
+        digest = (build or "").removeprefix(f"{source.image}@")
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and build == f"{source.image}@{digest}":
+            link = str(base).rstrip("/") + preview_link(product, int(number[1]))
+            comments[source.repository, int(number[1])] = f"[Open the preview](<{link}>) · {state}\n\nBuild `{digest}`"
+    return comments
+
+
 def preview_product(env: api.Environment, product: str, lane: str) -> Product:
     rows = records(env, Product)
     row = rows.search([("name", "=", product)], limit=1)
@@ -186,8 +259,13 @@ def preview_state(env: api.Environment, product: Product, lane: str) -> tuple[bo
     if snapshot.lanes.get(key) != product.id:
         return False, False
     reading = RunningAnswer.model_validate_json(snapshot.body)
-    paused = any((each.product, each.lane) == key and each.in_maintenance for each in reading.lanes)
-    return bool(snapshot.serving_builds.get(key)), paused and is_idle_pause(latest_preview_move(env, product.ids[0], lane))
+    return bool(snapshot.serving_builds.get(key)), paused_preview(env, reading, product.ids[0], key)
+
+
+def paused_preview(env: api.Environment, reading: RunningAnswer, product_id: int, key: tuple[str, str]) -> bool:
+    return any((each.product, each.lane) == key and each.in_maintenance for each in reading.lanes) and is_idle_pause(
+        latest_preview_move(env, product_id, key[1])
+    )
 
 
 def queue_wake(env: api.Environment, product: Product, lane: str) -> None:

@@ -5,7 +5,9 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NamedTuple
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import httpx2
@@ -16,6 +18,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 from githubkit import GitHub
 
 from launchplane.git_host import (
+    PREVIEW_COMMENT,
     Change,
     Commit,
     GitHostError,
@@ -26,6 +29,7 @@ from launchplane.git_host import (
     NotABuild,
     ProductionBuild,
     main_build,
+    publish_preview_comment,
     reader,
     verified_manifest,
     verify_run,
@@ -380,6 +384,41 @@ def test_reader_signs_in_and_uses_repository_scoped_read_access(tmp_path: Path, 
     with client:
         assert verify_run(client, PUBLISHER, RUN) == build_of(RUN)
     assert len(installations) == 1
+
+
+def test_preview_comment_reuses_only_the_apps_comment_after_a_lost_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = SimpleNamespace(id=17)
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.auth.app_id = app.id
+    repository = SimpleNamespace(id=42, full_name=REPOSITORY)
+    pull = client.rest.pulls.get.return_value.parsed_data
+    pull.number, pull.state, pull.base.repo, pull.head.repo = 7, "open", repository, repository
+    impostor = SimpleNamespace(id=79, body=f"{PREVIEW_COMMENT}\nImpersonated", performed_via_github_app=None)
+    comments = [impostor]
+    client.rest.paginate.return_value = comments
+    issues = client.rest.issues
+    github = MagicMock(return_value=client)
+    monkeypatch.setattr("launchplane.git_host.app_client", github)
+
+    def create_comment(_owner: str, _name: str, _number: int, *, data: dict[str, str]) -> None:
+        comments.append(SimpleNamespace(id=80, body=data["body"], performed_via_github_app=app))
+        raise GitHostError("The reply was lost.")
+
+    issues.create_comment.side_effect = create_comment
+    with pytest.raises(GitHostError):
+        publish_preview_comment(REPOSITORY, pull.number, "Awake")
+    assert publish_preview_comment(REPOSITORY, pull.number, "Awake")
+    issues.create_comment.assert_called_once()
+    issues.update_comment.assert_not_called()
+    assert publish_preview_comment(REPOSITORY, pull.number, "Paused")
+    issues.update_comment.assert_called_once_with(
+        *REPOSITORY.split("/"), comments[1].id, data={"body": f"{PREVIEW_COMMENT}\nPaused"}
+    )
+    assert github.call_args.args == (REPOSITORY, "comment")
+    pull.head.repo = SimpleNamespace(id=43, full_name=FORK)
+    assert not publish_preview_comment(REPOSITORY, pull.number, "Awake")
+    assert issues.update_comment.call_count == 1
 
 
 def test_publication_rechecks_the_exact_repository_head_attempt_and_change(
