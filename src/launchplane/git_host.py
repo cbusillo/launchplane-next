@@ -8,12 +8,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Final, Literal, cast
 from urllib.parse import quote
 
 import requests
 from githubkit import AppInstallationAuthStrategy, GitHub
 from githubkit.exception import GitHubException, RequestFailed
+
+# noinspection PyPackageRequirements
 from githubkit_schemas.latest.types import AppPermissionsType  # pyright: ignore[reportMissingTypeStubs]
 
 # noinspection PyPackageRequirements
@@ -70,7 +72,7 @@ def reader(repository: str, *, events: bool = False) -> GitHub[AppInstallationAu
     return app_client(repository, "events" if events else "build")
 
 
-PREVIEW_COMMENT = "<!-- launchplane-preview -->"
+PREVIEW_COMMENT: Final = "<!-- launchplane-preview -->"
 
 
 def publish_preview_comment(repository: str, number: int, body: str, *, create: bool = True) -> bool:

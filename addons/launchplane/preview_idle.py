@@ -303,9 +303,9 @@ def preview_comments(
 
 def preview_comment(env: api.Environment, product: int, source: Publisher, link: str, lane: LaneReading) -> PreviewComment:
     active, paused = preview_part(env, product, lane)
-    if active is not None and active.build and not active.other_image and isinstance(active.generation, str):
-        digest = active.build.removeprefix(f"{source.image}@")
-        if re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and active.build == f"{source.image}@{digest}":
+    if active is not None and (build := active.build) and not active.other_image and isinstance(active.generation, str):
+        digest = build.removeprefix(f"{source.image}@")
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", digest) and build == f"{source.image}@{digest}":
             move = records(env, MoveRequest).search(
                 [
                     ("product_id", "=", product),
@@ -316,7 +316,7 @@ def preview_comment(env: api.Environment, product: int, source: Publisher, link:
                 limit=1,
             )
             if move.run and str(move.run).isdigit():
-                return PreviewComment(link, source, active.build, int(move.run), paused)
+                return PreviewComment(link, source, build, int(move.run), paused)
     return PreviewComment(link, source)
 
 
