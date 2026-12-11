@@ -33,7 +33,7 @@ from .. import preview_idle
 from ..hosts import Host
 from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
-from ..store import EventAdmission, EventUnchanged, RequestStore, check_event
+from ..store import EventAdmission, PreviewPaused, RequestStore, check_event
 
 
 class TestPreviewIdle(TransactionCase):
@@ -165,7 +165,7 @@ class TestPreviewIdle(TransactionCase):
         self.assertTrue(paused.paused)
         self.assertEqual(paused.build, awake.build)
         asked = Asked(product=product, lane=self.lane, work=Work.MOVE, run=1)
-        with cast(TestCase, self).assertRaises(EventUnchanged):
+        with cast(TestCase, self).assertRaises(PreviewPaused):
             check_event(self.env, self.product, asked, EventAdmission(Publication(1, 1, build), lambda: reading), move.browse())
         with cast(TestCase, self).assertRaises(Refused):
             check_event(self.env, self.product, asked, EventAdmission(Publication(1, 1, later), lambda: reading), move.browse())

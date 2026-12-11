@@ -26,7 +26,7 @@ from launchplane.proxy import public_lane_url
 from launchplane.public_check import Outcome, Result
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
-from .. import decisions, event_intake, home, inventory
+from .. import decisions, event_intake, home, inventory, preview_idle
 from .. import models as lane_models
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
@@ -493,6 +493,43 @@ class TestHome(TransactionCase):
             self._director()
             request.httprequest.headers["Authorization"] = "Bearer fixture"
             self.assertIsNone(self._dashboard()["questions"])
+
+    def test_paused_preview_keeps_its_wake_link_and_shows_a_stuck_wake(self) -> None:
+        product = self._product("idle-preview")
+        number = 7
+        lane = f"preview-{number}"
+        now = datetime.now(UTC)
+        self._move(
+            product, lane=lane, work=Work.BEGIN_MAINTENANCE, preview_idle_before=now.replace(tzinfo=None) - preview_idle.IDLE_AGE
+        )
+        observed = LaneAnswer(
+            product=str(product.name),
+            lane=lane,
+            condition=Condition.GOOD,
+            work=None,
+            a_move_is_at_work=False,
+            in_maintenance=True,
+            in_maintenance_since=now,
+            findings=[],
+            problems=[],
+            release_under_way=[],
+            left_unfinished=[],
+            parts={},
+        )
+        check = home.LaneCheck(observed, None, None, now, serving=False, paused=False)
+        state = home.Observed(checks={(product.ids[0], lane): check})
+        data = lane_models.DataHealth(False, "", "")
+        paused = home.product_row(product, state, {}, {}, {}, {}, data, None)["previews"][0]
+        self.assertEqual(paused["label"], "Paused")
+        self.assertEqual(paused["reason"], "")
+        self.assertEqual(paused["url"], preview_idle.preview_link(str(product.name), number))
+
+        wake = self._move(product, lane=lane, stands="waiting", work=Work.END_MAINTENANCE, error="Worker could not wake preview.")
+        wake.needs_operator = True
+        stuck = home.product_row(product, state, {}, {(product.ids[0], lane): wake}, {}, {}, data, None)["previews"][0]
+        self.assertEqual(stuck["label"], "Stuck")
+        self.assertEqual(stuck["request"]["id"], wake.id)
+        self.assertEqual(stuck["url"], paused["url"])
 
     def test_bad_day_keeps_failed_move_down_site_and_check_age_distinct(self) -> None:
         now = datetime.now(UTC)

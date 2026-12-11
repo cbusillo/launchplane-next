@@ -34,6 +34,7 @@ from . import inventory
 from .controllers import current, json_response
 from .event_intake import admit_event
 from .people import has_group
+from .preview_idle import preview_link
 from .reports import Product
 from .requests import LaneRegistration, records
 from .store import EventUnchanged, PreviewPaused, RequestStore
@@ -654,7 +655,11 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
     active = expires > now and not review.review_ended and not review.finished
     ended = min(review.review_ended or now, expires)
     seconds = round(max(0.0, (ended - created).total_seconds()))
-    link = public_lane_url(web_address_of(str(review["product_id"].name), f"preview-{review.change}"))
+    can_retry = bool(review["approval_requested_by_id"] and not review.finished)
+    product = str(review["product_id"].name)
+    link = (
+        preview_link(product, review.change) if can_retry else public_lane_url(web_address_of(product, f"preview-{review.change}"))
+    )
     return http.request.render(  # pyright: ignore[reportUnknownMemberType]
         "launchplane.client_change_review",
         {
@@ -663,7 +668,7 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
             "link": link,
             "held_seconds": seconds,
             "result": result,
-            "can_retry": bool(review["approval_requested_by_id"] and not review.finished),
+            "can_retry": can_retry,
         },
     )
 

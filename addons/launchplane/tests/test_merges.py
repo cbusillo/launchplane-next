@@ -26,6 +26,7 @@ from launchplane.git_host import (
 from launchplane.workflow import Publisher
 
 from .. import merges
+from ..preview_idle import preview_link
 from ..reports import Product
 from ..requests import LaneRegistration, records
 from ..store import PreviewPaused
@@ -205,6 +206,9 @@ class TestMerges(TransactionCase):
         self.assertFalse(review.finished)
         self.assertFalse(review.merge_attempt)
         review.review_until = datetime.now(UTC).replace(tzinfo=None)
+        with patch.object(merges.http.request, "render", create=True) as render:
+            merges.show_review(merges.client_review(self.env(user=client, su=False), review.ids[0]))
+        self.assertEqual(render.call_args.args[1]["link"], preview_link(FIXTURE.product, CHANGE.number))
         self.host.submit_merge.side_effect = None
         self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
