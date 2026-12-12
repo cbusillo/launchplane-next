@@ -46,7 +46,7 @@ case "$phase:$command" in
         fi
         ;;
     migration:docker)
-        if [[ -f $state/pending && $* == 'compose run '*" -u launchplane,"* ]]; then
+        if [[ -f $state/pending && $* == 'compose run '*" -d launchplane_odoo -u "* ]]; then
             "$real" "$@"
             write_fixture 'changed-by-migration'
             cut
