@@ -415,7 +415,7 @@ MERGE_READINESS = {
     "blocked": MergeReadiness.REQUIREMENTS,
     "unstable": MergeReadiness.CHECKS,
 }
-STRICT_PROTECTION = "A protected default branch with strict up-to-date rules is required."
+STRICT_PROTECTION: Final = "A protected default branch with strict up-to-date rules is required."
 
 
 @dataclass(frozen=True)
