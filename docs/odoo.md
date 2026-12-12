@@ -91,6 +91,8 @@ Bed Compose reads `deploy/odoo/private/merge-fixture/`. Enroll the disposable fi
 
 The fixture publisher's successful change workflow records `"test_merge":{"commit":"<checked-out merge revision>","tree":"<checked-out tree>"}` in its existing attempt's artifact manifest. `source_commit` still identifies the change head. Launchplane selects the run whose manifest identifies the test merge of that head and the current default tip. Launchplane checks the target and base again just before sending the expected-head merge, then reads back the target and resulting commit. GitHub compares only the head during the write. If a retarget races with the write and lands elsewhere, Launchplane names the branch and asks the Owner to act.
 
+Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Classic protection must require pull requests and include administrators.
+
 For a fixture with a separate Client, open its change and select **Prepare final Client review**. Launchplane updates a behind branch, waits for its tested candidate, and sends that build to the numbered preview before opening a review. The Client finds it under **Preview reviews**. The repository holds its next merge for up to 20 minutes while the Client reviews. The receipt records when the hold started and ended. Declining or reaching the deadline frees the next merge.
 
 Approval ends the review hold before Launchplane checks the current preview and change identities. A changed build, head or base needs a new review. A retry of the same approved candidate uses its existing receipt. Production release is decided separately and still follows the Client's calendar.
