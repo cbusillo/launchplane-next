@@ -273,7 +273,7 @@ upgrade_data() {
     touch "$work/migration-started"
     sync -f "$work"
     run_image "$candidate" odoo -c /etc/odoo.conf -d launchplane_odoo \
-        -u launchplane,helpdesk_mgmt_team_portal_scope --no-http --max-cron-threads=0 --stop-after-init
+        -u authentik_sso,launchplane,helpdesk_mgmt_team_portal_scope --no-http --max-cron-threads=0 --stop-after-init
 }
 
 select_compose_image() {
