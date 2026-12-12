@@ -107,6 +107,48 @@ def test_rules_require_strict_checks_and_read_bypass_actors(strict: bool, detail
             host.rules(BASE)
 
 
+@pytest.mark.parametrize(
+    ("strict", "checks", "reviews", "admins", "allowed"),
+    (
+        (True, ["build"], {"required_approving_review_count": 0}, True, True),
+        (False, ["build"], {"required_approving_review_count": 0}, True, False),
+        (True, [], {"required_approving_review_count": 0}, True, False),
+        (True, ["build"], None, True, False),
+        (True, ["build"], {"required_approving_review_count": 0}, False, False),
+        (
+            True,
+            ["build"],
+            {"required_approving_review_count": 0, "bypass_pull_request_allowances": {"apps": [{"slug": "test-app"}]}},
+            True,
+            False,
+        ),
+    ),
+)
+def test_classic_protection_requires_strict_checks_and_no_pull_request_bypass(
+    strict: bool, checks: list[str], reviews: dict[str, object] | None, admins: bool, allowed: bool
+) -> None:
+    answers = {
+        "/branches/main": {"protected": True, "protection": {"enabled": True}, "commit": {"sha": BASE}},
+        "/branches/main/protection": {
+            "required_status_checks": {"strict": strict, "contexts": checks},
+            "required_pull_request_reviews": reviews,
+            "enforce_admins": {"enabled": admins},
+        },
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=answers[request.url.path.removeprefix(REPOSITORY)])
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        host = MergeHost(client, FIXTURE)
+        host.target = "main"
+        if allowed:
+            host.rules(BASE)
+        else:
+            with pytest.raises(MergeRefused):
+                host.rules(BASE)
+
+
 def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories() -> None:
     fixture = {"id": FIXTURE.repository_id, "full_name": FIXTURE.repository, "default_branch": "main"}
     other = {"id": 43, "full_name": "other/site"}

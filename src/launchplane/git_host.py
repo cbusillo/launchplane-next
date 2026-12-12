@@ -415,6 +415,7 @@ MERGE_READINESS = {
     "blocked": MergeReadiness.REQUIREMENTS,
     "unstable": MergeReadiness.CHECKS,
 }
+STRICT_PROTECTION = "A protected default branch with strict up-to-date rules is required."
 
 
 @dataclass(frozen=True)
@@ -531,11 +532,34 @@ class MergeHost:
 
     def rules(self, base: str) -> None:
         target = quote(self.target, safe="")
-        branch = self.read(f"{self.path}/branches/{target}")
+        branch_path = f"{self.path}/branches/{target}"
+        branch = self.read(branch_path)
         if branch["commit"]["sha"] != base:
             raise ChangedCandidate("The default branch moved. Read the current change before merging.")
-        if branch["protected"] is not True or branch["protection"]["enabled"] is not False:
-            raise MergeRefused("A protected default branch with strict up-to-date rules is required.")
+        if branch["protected"] is not True:
+            raise MergeRefused(STRICT_PROTECTION)
+        classic = branch["protection"]["enabled"]
+        if classic is True:
+            self.classic_rules(branch_path)
+            return
+        if classic is not False:
+            raise GitHostError("Could not verify the default branch protection.")
+        self.ruleset_rules(target)
+
+    def classic_rules(self, branch_path: str) -> None:
+        protection = self.read(f"{branch_path}/protection")
+        checks = protection.get("required_status_checks")
+        reviews = protection.get("required_pull_request_reviews")
+        if not checks or checks.get("strict") is not True or not (checks.get("checks") or checks.get("contexts")) or not reviews:
+            raise MergeRefused(STRICT_PROTECTION)
+        admins = protection.get("enforce_admins") or {}
+        bypass = reviews.get("bypass_pull_request_allowances", {})
+        if admins.get("enabled") is not True or any(bypass.get(actor, []) != [] for actor in ("users", "teams", "apps")):
+            raise MergeRefused(
+                "The fixture needs branch protection that includes administrators and has no pull request bypass actors."
+            )
+
+    def ruleset_rules(self, target: str) -> None:
         rules = self.read_list(f"{self.path}/rules/branches/{target}", per_page=100)
         types = {rule["type"] for rule in rules}
         if "pull_request" not in types or not any(
@@ -544,7 +568,7 @@ class MergeHost:
             and rule["parameters"]["required_status_checks"]
             for rule in rules
         ):
-            raise MergeRefused("A protected default branch with strict up-to-date rules is required.")
+            raise MergeRefused(STRICT_PROTECTION)
         entries = self.read_list(f"{self.path}/rulesets", includes_parents="true", per_page=100)
         active = {entry["id"] for entry in entries if entry["enforcement"] == "active"}
         if not {rule["ruleset_id"] for rule in rules} <= active:
