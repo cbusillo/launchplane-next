@@ -552,7 +552,7 @@ class MergeHost:
         reviews = protection.get("required_pull_request_reviews")
         if not checks or checks.get("strict") is not True or not (checks.get("checks") or checks.get("contexts")) or not reviews:
             raise MergeRefused(STRICT_PROTECTION)
-        admins = protection.get("enforce_admins") or {}
+        admins: dict[str, Any] = protection.get("enforce_admins") or {}
         bypass = reviews.get("bypass_pull_request_allowances", {})
         if admins.get("enabled") is not True or any(bypass.get(actor, []) != [] for actor in ("users", "teams", "apps")):
             raise MergeRefused(
