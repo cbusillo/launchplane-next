@@ -22,7 +22,6 @@ from launchplane.git_host import (
     MergeRefused,
     fixture_host,
     merge_fixture,
-    require_outside_train,
 )
 from launchplane.instance import web_address_of
 from launchplane.product import ProductError
@@ -315,7 +314,6 @@ def authorize_review(env: api.Environment, fixture: MergeFixture, review: MergeR
 def update_change_base(host: MergeHost, change: Change, *, preview: bool) -> Result:
     if not preview:
         return waiting("The change is behind the default branch.", "Change author")
-    require_outside_train(host.fixture)
     host.require_fixture_scope()
     host.update_branch(change)
     return waiting("The change is being updated with the default branch. The new candidate must pass its checks.", "CI")
@@ -486,7 +484,6 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
         _, source = fixture_source(env, fixture, product, internal=True)
         if review := held_review(env, fixture):
             return waiting_on_review(review)
-        require_outside_train(fixture)
         with env.registry.cursor() as journal, fixture_host(fixture) as host:
             return run_internal_merge(env(cr=journal), host, source, number, head, reason)
     except MergeRefused as error:
@@ -575,7 +572,6 @@ def send_approved_merge(env: api.Environment, fixture: MergeFixture, product: Pr
             return end_stale_review(review, fixture, "This preview serves a different build. Prepare it for a new review.")
         try:
             host.check_change(change, observed)
-            require_outside_train(fixture)
             host.rules(change.base)
         except ChangedCandidate as error:
             return end_stale_review(review, fixture, str(error))

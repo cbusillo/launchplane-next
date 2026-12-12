@@ -137,7 +137,6 @@ def test_merge_lookup_finds_the_matching_base_past_a_newer_run_on_the_same_head(
             "product": "bed-site",
             "repository": REPOSITORY,
             "repository_id": 42,
-            "train_policy": "https://old.example/v1/work-graph/merge-train/policy",
         }
     )
     base, candidate, tree, other = (letter * 40 for letter in "abcd")

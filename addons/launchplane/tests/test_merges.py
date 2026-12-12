@@ -43,7 +43,6 @@ FIXTURE = MergeFixture.model_validate(
         "product": "merge-site",
         "repository": SOURCE.repository,
         "repository_id": 42,
-        "train_policy": "https://old.example/v1/work-graph/merge-train/policy",
     }
 )
 CHANGE = Change(42, "Internal fix", "main", BASE, HEAD, "open", MergeReadiness.READY, CANDIDATE, False, "main")
@@ -77,7 +76,6 @@ class TestMerges(TransactionCase):
         for target, value in (
             ("merge_fixture", Mock(return_value=FIXTURE)),
             ("fixture_host", Mock(return_value=nullcontext(self.host))),
-            ("require_outside_train", Mock()),
             ("current", self.request),
             ("http", SimpleNamespace(request=self.request)),
         ):
@@ -295,15 +293,6 @@ class TestMerges(TransactionCase):
         self._assign_client()
         self.assertEqual(merges.run(admin, FIXTURE.product, 42, HEAD, "Internal").status, HTTPStatus.CONFLICT)
         self.host.change.assert_not_called()
-
-    def test_enrolled_fixture_cannot_use_the_second_writer(self) -> None:
-        with patch.object(
-            merges, "require_outside_train", side_effect=MergeRefused("The old merge train already handles this repository.")
-        ):
-            result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
-        self.assertEqual(result.status, HTTPStatus.CONFLICT)
-        self.assertIn("old merge train", result.reason)
-        self.host.merge.assert_not_called()
 
     def test_bearer_sudo_and_non_admin_sessions_cannot_merge(self) -> None:
         ordinary = self.env.ref("base.public_user")

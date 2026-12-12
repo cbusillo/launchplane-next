@@ -1,5 +1,4 @@
 from pathlib import Path
-from unittest.mock import patch
 
 import httpx2
 import pytest
@@ -7,13 +6,11 @@ from githubkit import GitHub
 
 from launchplane.git_host import (
     Change,
-    GitHostError,
     MergeFixture,
     MergeHost,
     MergeReadiness,
     MergeRefused,
     merge_fixture,
-    require_outside_train,
 )
 
 FIXTURE = MergeFixture.model_validate(
@@ -21,7 +18,6 @@ FIXTURE = MergeFixture.model_validate(
         "product": "bed-site",
         "repository": "fixture/site",
         "repository_id": 42,
-        "train_policy": "https://old.example/v1/work-graph/merge-train/policy",
     }
 )
 REPOSITORY = f"/repos/{FIXTURE.repository}"
@@ -60,6 +56,13 @@ def test_write_rechecks_the_change_target_and_base_before_sending(target: str, d
     with GitHub(transport=httpx2.MockTransport(respond)) as client, pytest.raises(MergeRefused, match=reason):
         MergeHost(client, FIXTURE).merge(change)
     assert calls == ["GET"]
+
+
+def test_a_bed_reads_its_configured_fixture_without_an_external_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "fixture.json").write_text(FIXTURE.model_dump_json())
+    monkeypatch.setenv("LAUNCHPLANE_MERGE_FIXTURE_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv("PLATFORM_INSTANCE", "bed")
+    assert merge_fixture() == FIXTURE
 
 
 def test_production_refuses_a_configured_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,39 +125,3 @@ def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories()
         pytest.raises(MergeRefused, match="scoped to this fixture repository alone"),
     ):
         MergeHost(client, FIXTURE).require_fixture_scope()
-
-
-@pytest.mark.parametrize(
-    "target",
-    (
-        {"repository": FIXTURE.repository.upper(), "base_branch": "next"},
-        {"repository": "fixture/old-name", "github_token": {"github_app": {"repository_id": FIXTURE.repository_id}}},
-    ),
-)
-def test_old_train_enrollment_covers_other_branches_and_previous_names(tmp_path: Path, target: dict[str, object]) -> None:
-    (tmp_path / "train-reader-token").write_text("fixture token")
-    response = {
-        "record": {
-            "status": "active",
-            "policy": {"policies": [target]},
-        }
-    }
-    with (
-        patch("launchplane.git_host.merge_fixture_directory", return_value=tmp_path),
-        patch("launchplane.git_host.requests.get") as read,
-        pytest.raises(MergeRefused, match="old merge train already handles"),
-    ):
-        read.return_value.status_code = 200
-        read.return_value.json.return_value = response
-        require_outside_train(FIXTURE)
-
-
-def test_an_unreadable_old_train_does_not_certify_exclusion(tmp_path: Path) -> None:
-    (tmp_path / "train-reader-token").write_text("fixture token")
-    with (
-        patch("launchplane.git_host.merge_fixture_directory", return_value=tmp_path),
-        patch("launchplane.git_host.requests.get") as read,
-        pytest.raises(GitHostError, match="complete active policy"),
-    ):
-        read.return_value.status_code = 403
-        require_outside_train(FIXTURE)
