@@ -107,6 +107,47 @@ def test_rules_require_strict_checks_and_read_bypass_actors(strict: bool, detail
             host.rules(BASE)
 
 
+@pytest.mark.parametrize(
+    ("strict", "checks", "requires_pr", "admins", "bypass_actor", "allowed"),
+    (
+        (True, ["build"], True, True, "", True),
+        (False, ["build"], True, True, "", False),
+        (True, [], True, True, "", False),
+        (True, ["build"], False, True, "", False),
+        (True, ["build"], True, False, "", False),
+        (True, ["build"], True, True, "apps", False),
+        (True, ["build"], True, True, "users", False),
+        (True, ["build"], True, True, "teams", False),
+    ),
+)
+def test_classic_protection_requires_strict_checks_and_no_pull_request_bypass(
+    strict: bool, checks: list[str], requires_pr: bool, admins: bool, bypass_actor: str, allowed: bool
+) -> None:
+    reviews: dict[str, object] = {"required_approving_review_count": 0}
+    if bypass_actor:
+        reviews["bypass_pull_request_allowances"] = {bypass_actor: [{"id": 1}]}
+    answers = {
+        "/branches/main": {"protected": True, "protection": {"enabled": True}, "commit": {"sha": BASE}},
+        "/branches/main/protection": {
+            "required_status_checks": {"strict": strict, "contexts": checks},
+            "required_pull_request_reviews": reviews if requires_pr else None,
+            "enforce_admins": {"enabled": admins},
+        },
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=answers[request.url.path.removeprefix(REPOSITORY)])
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        host = MergeHost(client, FIXTURE)
+        host.target = "main"
+        if allowed:
+            host.rules(BASE)
+        else:
+            with pytest.raises(MergeRefused):
+                host.rules(BASE)
+
+
 def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories() -> None:
     fixture = {"id": FIXTURE.repository_id, "full_name": FIXTURE.repository, "default_branch": "main"}
     other = {"id": 43, "full_name": "other/site"}
