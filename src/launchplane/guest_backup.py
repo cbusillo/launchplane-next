@@ -209,18 +209,18 @@ class GuestBackup:
         disk = mounted.partition("[")[0].rsplit("/", 1)[-1]
         volumes: list[tuple[str, str]] = []
         for key, value in config.items():
-            if not isinstance(value, str):
+            if not isinstance(value, str) or (key != "rootfs" and not key.startswith("mp")):
                 continue
+            volume = value.partition(",")[0]
+            if disk and volume.partition(":")[2].rsplit("/", 1)[-1] == disk:
+                volumes.append((key, value))
+        if len(volumes) == 1:
+            [(key, value)] = volumes
             volume, _, options = value.partition(",")
-            if (
-                disk
-                and volume.partition(":")[2] == disk
-                and (key == "rootfs" or (key.startswith("mp") and "backup=1" in options.split(",")))
-            ):
-                volumes.append((key, volume))
-        if len(volumes) != 1:
-            raise GuestBackupError("The running data is not on a backed-up volume of the bound LXC.")
-        self.data_volume = volumes[0]
+            if key == "rootfs" or "backup=1" in options.split(","):
+                self.data_volume = (key, volume)
+                return
+        raise GuestBackupError("The running data is not on a backed-up volume of the bound LXC.")
 
     def heavy_tasks(self) -> list[GuestTask]:
         data = self.ask("GET", f"{self.node}/tasks", source="active")
