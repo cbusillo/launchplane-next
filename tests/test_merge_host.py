@@ -108,30 +108,29 @@ def test_rules_require_strict_checks_and_read_bypass_actors(strict: bool, detail
 
 
 @pytest.mark.parametrize(
-    ("strict", "checks", "reviews", "admins", "allowed"),
+    ("strict", "checks", "requires_pr", "admins", "bypass_actor", "allowed"),
     (
-        (True, ["build"], {"required_approving_review_count": 0}, True, True),
-        (False, ["build"], {"required_approving_review_count": 0}, True, False),
-        (True, [], {"required_approving_review_count": 0}, True, False),
-        (True, ["build"], None, True, False),
-        (True, ["build"], {"required_approving_review_count": 0}, False, False),
-        (
-            True,
-            ["build"],
-            {"required_approving_review_count": 0, "bypass_pull_request_allowances": {"apps": [{"slug": "test-app"}]}},
-            True,
-            False,
-        ),
+        (True, ["build"], True, True, "", True),
+        (False, ["build"], True, True, "", False),
+        (True, [], True, True, "", False),
+        (True, ["build"], False, True, "", False),
+        (True, ["build"], True, False, "", False),
+        (True, ["build"], True, True, "apps", False),
+        (True, ["build"], True, True, "users", False),
+        (True, ["build"], True, True, "teams", False),
     ),
 )
 def test_classic_protection_requires_strict_checks_and_no_pull_request_bypass(
-    strict: bool, checks: list[str], reviews: dict[str, object] | None, admins: bool, allowed: bool
+    strict: bool, checks: list[str], requires_pr: bool, admins: bool, bypass_actor: str, allowed: bool
 ) -> None:
+    reviews: dict[str, object] = {"required_approving_review_count": 0}
+    if bypass_actor:
+        reviews["bypass_pull_request_allowances"] = {bypass_actor: [{"id": 1}]}
     answers = {
         "/branches/main": {"protected": True, "protection": {"enabled": True}, "commit": {"sha": BASE}},
         "/branches/main/protection": {
             "required_status_checks": {"strict": strict, "contexts": checks},
-            "required_pull_request_reviews": reviews,
+            "required_pull_request_reviews": reviews if requires_pr else None,
             "enforce_admins": {"enabled": admins},
         },
     }

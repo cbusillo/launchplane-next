@@ -550,7 +550,7 @@ class MergeHost:
         protection = self.read(f"{branch_path}/protection")
         checks = protection.get("required_status_checks")
         reviews = protection.get("required_pull_request_reviews")
-        if not checks or checks.get("strict") is not True or not (checks.get("checks") or checks.get("contexts")) or not reviews:
+        if not checks or checks.get("strict") is not True or not checks.get("contexts") or not reviews:
             raise MergeRefused(STRICT_PROTECTION)
         admins: dict[str, Any] = protection.get("enforce_admins") or {}
         bypass = reviews.get("bypass_pull_request_allowances", {})
