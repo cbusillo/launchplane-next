@@ -282,6 +282,14 @@ class TestMerges(TransactionCase):
         self.assertNotEqual(current.review, review.id)
         self.assertEqual(review.review_ended, review.review_until)
 
+    def test_a_behind_change_remains_untouched_when_its_fixture_scope_is_refused(self) -> None:
+        self._assign_client()
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.BEHIND)
+        self.host.require_fixture_scope.side_effect = MergeRefused("The installation cannot write this fixture.")
+        result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertEqual(result.status, HTTPStatus.CONFLICT)
+        self.host.update_branch.assert_not_called()
+
     def test_internal_merge_requires_preview_only_and_director_standing_before_host_access(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
         self.product.public_address = "https://example.com"

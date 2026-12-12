@@ -58,10 +58,10 @@ def test_write_rechecks_the_change_target_and_base_before_sending(target: str, d
     assert calls == ["GET"]
 
 
-def test_a_bed_reads_its_configured_fixture_without_an_external_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_bed_reads_its_configured_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "fixture.json").write_text(FIXTURE.model_dump_json())
     monkeypatch.setenv("LAUNCHPLANE_MERGE_FIXTURE_DIRECTORY", str(tmp_path))
-    monkeypatch.setenv("PLATFORM_INSTANCE", "bed")
+    monkeypatch.delenv("PLATFORM_INSTANCE", raising=False)
     assert merge_fixture() == FIXTURE
 
 
@@ -110,18 +110,35 @@ def test_rules_require_strict_checks_and_read_bypass_actors(strict: bool, detail
             host.rules(BASE)
 
 
-def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories() -> None:
-    fixture = {"id": FIXTURE.repository_id, "full_name": FIXTURE.repository, "default_branch": "main"}
-    other = {"id": 43, "full_name": "other/site"}
+@pytest.mark.parametrize(
+    ("names", "identities", "allowed"),
+    (
+        ((FIXTURE.repository.upper(),), (FIXTURE.repository_id,), True),
+        ((FIXTURE.repository,), (FIXTURE.repository_id + 1,), False),
+        (("other/site",), (FIXTURE.repository_id,), False),
+        ((FIXTURE.repository, "other/site"), (FIXTURE.repository_id, FIXTURE.repository_id + 1), False),
+    ),
+)
+def test_fixture_scope_requires_the_only_repository_to_match_by_name_and_id(
+    names: tuple[str, ...], identities: tuple[int, ...], allowed: bool
+) -> None:
+    fixture = {
+        "id": FIXTURE.repository_id,
+        "full_name": FIXTURE.repository,
+        "default_branch": "main",
+        "fork": False,
+        "allow_merge_commit": True,
+    }
+    scope = [{"id": identity, "full_name": name} for name, identity in zip(names, identities, strict=True)]
 
     def respond(request: httpx2.Request) -> httpx2.Response:
-        answer = (
-            {"total_count": 2, "repositories": [fixture, other]} if request.url.path == "/installation/repositories" else fixture
-        )
+        answer = {"total_count": len(scope), "repositories": scope} if request.url.path == "/installation/repositories" else fixture
         return httpx2.Response(200, json=answer)
 
-    with (
-        GitHub(transport=httpx2.MockTransport(respond)) as client,
-        pytest.raises(MergeRefused, match="scoped to this fixture repository alone"),
-    ):
-        MergeHost(client, FIXTURE).require_fixture_scope()
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        host = MergeHost(client, FIXTURE)
+        if allowed:
+            host.require_fixture_scope()
+        else:
+            with pytest.raises(MergeRefused):
+                host.require_fixture_scope()
