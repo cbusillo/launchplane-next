@@ -42,11 +42,13 @@ def test_cleanup_receipt_keeps_the_failed_control_command() -> None:
 def test_verification_does_not_run_while_proxmox_is_writing_an_archive(monkeypatch: pytest.MonkeyPatch) -> None:
     host = object.__new__(BedHost)
     host.guest = 305
+    archives = Mock(return_value=[])
     pbs = Mock()
     monkeypatch.setattr(host, "active_tasks", Mock(return_value=[{"type": "vzdump"}]))
-    monkeypatch.setattr(host, "archives", Mock())
+    monkeypatch.setattr(host, "archives", archives)
     monkeypatch.setattr(host, "pbs_change", pbs)
     host.verify_archives()
+    archives.assert_not_called()
     pbs.assert_not_called()
 
 
