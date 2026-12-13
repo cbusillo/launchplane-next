@@ -11,7 +11,6 @@ from odoo.tests import TransactionCase
 
 from launchplane.act import Stopped
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostRefused
 from launchplane.git_host import Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import (
@@ -27,7 +26,7 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Work
-from launchplane.proxy import route_body, route_text
+from launchplane.proxy import PROXY, route_body, route_text
 from launchplane.record import Asked, Gate, RecordError, Refused, Stands
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
@@ -91,12 +90,15 @@ class TestPreviewIdle(TransactionCase):
         client = Mock()
         host = ContainerHost(client, "fixture")
         proxy = client.containers.get.return_value
-        proxy.attrs = {"Created": now.isoformat()}
+        proxy.attrs = {"Created": now.isoformat(), "Config": {"Cmd": PROXY.command}}
         with cast(TestCase, self).assertRaises(Stopped):
             preview_idle.confirm_quiet_production(host, old)
-        with cast(TestCase, self).assertRaises(ContainerHostRefused):
+        with cast(TestCase, self).assertRaises(Stopped):
             preview_idle.confirm_quiet_production(host, lane)
-        proxy.attrs = {"Created": opened.isoformat()}
+        proxy.attrs = {"Created": opened.isoformat(), "Config": {"Cmd": []}}
+        with cast(TestCase, self).assertRaises(Stopped):
+            preview_idle.confirm_quiet_production(host, lane)
+        proxy.attrs = {"Created": opened.isoformat(), "Config": {"Cmd": PROXY.command}}
         log: list[str] = []
 
         def logs(*, tail: int | None = None, since: datetime | None = None) -> bytes:
@@ -104,6 +106,9 @@ class TestPreviewIdle(TransactionCase):
 
         proxy.logs.side_effect = logs
         preview_idle.confirm_quiet_production(host, lane)
+        recent = WrittenRoute("site", now, written.text)
+        with cast(TestCase, self).assertRaises(Stopped):
+            preview_idle.confirm_quiet_production(host, LaneReading(name, "production", LaneRoute(loaded, recent)))
         log.append(json.dumps({"RequestHost": lane.web_address, "StartUTC": now.isoformat()}))
         log.extend(["unrelated"] * preview_idle.VISIT_LOG_LINES)
         with cast(TestCase, self).assertRaises(Stopped):

@@ -24,7 +24,7 @@ from launchplane.git_host import GitHostError, publish_preview_comment, publishe
 from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, WrittenRoute, web_address_of
 from launchplane.judge import Work, is_loaded_as_written
 from launchplane.product import ProductError
-from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, lane_visits, logs_visits, public_lane_url
+from launchplane.proxy import PREVIEW_ACCESS_LOG, PROXY_NAME, ProxyError, TraefikProxy, lane_visits, logs_visits, public_lane_url
 from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.running import RunningAnswer
 from launchplane.telling import Witness
@@ -272,7 +272,11 @@ def confirm_quiet_production(host: ContainerHost, lane: LaneReading) -> None:
     if not logs_visits(route.file, lane.web_address):
         raise Stopped("Request a new Prelaunch build to enable visit logging before retirement.")
     cutoff = datetime.now(UTC) - IDLE_AGE
-    log = host.read_log_since(PROXY_NAME, max(cutoff, route.file.written_at))
+    if route.file.written_at > cutoff:
+        raise Stopped("Wait for 15 quiet minutes on the current Prelaunch route before retiring production.")
+    log = host.read_log_since(PROXY_NAME, cutoff, PREVIEW_ACCESS_LOG)
+    if log is None:
+        raise Stopped("Check proxy visit logging and wait for 15 minutes of history before retiring production.")
     last = lane_visits(log).get((lane.product, lane.lane))
     if last is not None and last >= cutoff:
         raise Stopped("Wait for 15 quiet minutes after the last Prelaunch visit before retiring production.")
