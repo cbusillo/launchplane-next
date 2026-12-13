@@ -71,11 +71,11 @@ def before_production(products: Product, observed: inventory.Snapshot | None) ->
         return set()
     started = records(candidates.env, MoveRequest).search([("product_id", "in", candidates.ids), ("lane", "=", "production")])
     candidates -= started["product_id"]
+    attached = records(candidates.env, LaneRegistration).search([("product_id", "in", candidates.ids), ("name", "=", "production")])
     if observed is None:
-        attached = records(candidates.env, LaneRegistration).search(
-            [("product_id", "in", candidates.ids), ("name", "=", "production")]
-        )
         return set((candidates - attached["product_id"]).ids)
+    unread = attached.filtered(lambda lane: lane["host_id"].id not in observed.testing)
+    candidates -= unread["product_id"]
     body = json.loads(observed.body)
     if body.get("host_errors"):
         return set()
