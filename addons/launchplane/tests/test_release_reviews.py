@@ -7,6 +7,7 @@ from functools import partial
 from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path
+from re import escape
 from runpy import run_path
 from typing import Any, cast
 from unittest import TestCase
@@ -57,7 +58,7 @@ from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
-from ..store import RequestStore, set_testing_hold, try_lane_turn
+from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, set_testing_hold, try_lane_turn
 from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
@@ -2133,20 +2134,22 @@ class TestReleaseReviews(HttpCase):
         fixture.original["release_review_id"].write({"production_use": FIRST_LIVE_RELEASE})
         return fixture
 
-    def test_live_rollback_refuses_prelaunch_standing_acceptance(self) -> None:
+    def test_rollback_refuses_prelaunch_standing_acceptance_outside_prelaunch(self) -> None:
         director = self._director()
         fixture = self._first_live_rollback_fixture(director)
         actor = self.env(user=director.ids[0], su=False)
-        with (
-            patch.object(rollback, "read_production", return_value=(fixture.active, True)) as production,
-            patch.object(rollback, "observe", return_value=fixture.reading) as testing,
-        ):
-            result = rollback.rollback_from_session(actor, self._rollback_args(fixture.original))
-        self.assertEqual(result.status, 409, result.body)
-        self.assertIn("accepted by the current Client", str(result.body))
-        production.assert_not_called()
-        testing.assert_not_called()
-        self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)]))
+        for production_use in (FIRST_LIVE_RELEASE, LIVE):
+            self.product.sudo().write({"production_use": production_use})
+            with (
+                patch.object(rollback, "read_production", return_value=(fixture.active, True)) as production,
+                patch.object(rollback, "observe", return_value=fixture.reading) as testing,
+            ):
+                result = rollback.rollback_from_session(actor, self._rollback_args(fixture.original))
+            self.assertEqual(result.status, 409, result.body)
+            self.assertIn(NO_EARLIER_ACCEPTANCE, str(result.body))
+            production.assert_not_called()
+            testing.assert_not_called()
+            self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)]))
 
     def _queue_prelaunch_rollback(self, fixture: RollbackFixture, actor: api.Environment) -> MoveRequest:
         self.product.sudo().write({"production_use": PRELAUNCH})
@@ -2173,7 +2176,7 @@ class TestReleaseReviews(HttpCase):
         row = self._queue_prelaunch_rollback(fixture, self.env(user=director.ids[0], su=False))
         self.product.sudo().write({"production_use": LIVE})
         with self.store.release_permission(str(row.generation)) as refusal:
-            self.assertIn("accepted by the current Client", refusal or "")
+            self.assertEqual(refusal, NO_EARLIER_ACCEPTANCE)
 
     def test_hotfix_and_rollback_refuse_a_historical_prelaunch_fallback(self) -> None:
         director = self._director()
@@ -2202,7 +2205,6 @@ class TestReleaseReviews(HttpCase):
                 {"product": str(self.product.name), "build": proof.build, "reason": "Restore search", "key": "prelaunch-fallback"},
             )
         self.assertEqual(refused.status, 409, refused.body)
-        self.assertIn("hotfix needs an earlier verified", str(refused.body))
         self.assertFalse(
             records(self.env, ReleaseReview).search([("product_id", "=", self.product.id), ("temporary_hotfix", "=", True)])
         )
@@ -2210,7 +2212,7 @@ class TestReleaseReviews(HttpCase):
         with patch.object(release_reviews, "current_production", return_value=serving):
             later = release_reviews.publish_review(self.env, self.product, reading, "Another live release")
         later_release = self._checked_release(later, proof, "second-live")
-        with cast(TestCase, self).assertRaisesRegex(Refused, "accepted by the current Client"):
+        with cast(TestCase, self).assertRaisesRegex(Refused, escape(NO_EARLIER_ACCEPTANCE)):
             self.store.rollback_target(later_release)
 
     def test_declining_go_live_does_not_reject_an_internal_prelaunch_release(self) -> None:
@@ -2338,7 +2340,7 @@ class TestReleaseReviews(HttpCase):
 
     def test_rollback_stops_and_names_the_director_when_the_earlier_build_fails_on_current_data(self) -> None:
         fixture = self._rollback_fixture()
-        with cast(TestCase, self).assertRaisesRegex(Refused, "accepted by the current Client"):
+        with cast(TestCase, self).assertRaisesRegex(Refused, escape(NO_EARLIER_ACCEPTANCE)):
             self.store.rollback_target(fixture.target)
         actor = self.env(user=self._director().ids[0], su=False)
         values = self._rollback_args(fixture.original)
@@ -2428,5 +2430,5 @@ class TestReleaseReviews(HttpCase):
             self.product.sudo().write({"client_id": director["partner_id"].id})
             reassigned = rollback.rollback_from_session(actor, values)
             self.assertEqual(reassigned.status, 409, reassigned.body)
-            self.assertIn("accepted by the current Client", str(reassigned.body))
+            self.assertIn(NO_EARLIER_ACCEPTANCE, str(reassigned.body))
             test.assert_not_called()

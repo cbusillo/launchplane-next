@@ -532,7 +532,7 @@ class RequestStore:
             review = cls.review_binding(target)
             if target["product_id"] != product or target.build != previous.build:
                 raise Refused("The earlier release does not match the recorded production build.")
-            if review.production_use == PRELAUNCH and product["production_use"] not in (PRELAUNCH, FIRST_LIVE_RELEASE):
+            if review.production_use == PRELAUNCH and product["production_use"] != PRELAUNCH:
                 break
             if review["client_id"] != client:
                 break
