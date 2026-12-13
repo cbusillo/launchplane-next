@@ -184,6 +184,8 @@ When the product is ready for real use, the Director selects **First live releas
 
 Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in First live release until a production switch succeeds.
 
+To roll back to an earlier Prelaunch release before going live, finish canceling any pending Client release and have the Director set **Production use** back to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
+
 For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. A stale review names the person who acts next. The acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
 
 If the Director is the recorded Client and **Director's standing acceptance** is enabled, request First live release from testing after selecting that production use. Launchplane records that acceptance and uses the same production checks. If staff hold stopped the testing refresh, clear the hold and request the release again.
