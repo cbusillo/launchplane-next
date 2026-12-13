@@ -290,16 +290,12 @@ def has_current_client(intent: MoveRequest) -> bool:
     return bool(intent["release_client_id"] and intent["release_client_id"] == intent["product_id"]["client_id"])
 
 
-def standing_first_live(product: Product) -> bool:
-    return product.production_use == FIRST_LIVE_RELEASE and bool(product["director_standing"])
-
-
 def opening_refusal(intent: MoveRequest, product: Product) -> str | None:
     if not has_current_client(intent):
         return CLIENT_CHANGED
     if product["director_standing"] and product.production_use == LIVE:
         return "Standing acceptance. No Client review."
-    if standing_first_live(product) and intent.release_production_use != FIRST_LIVE_RELEASE:
+    if product.standing_first_live() and intent.release_production_use != FIRST_LIVE_RELEASE:
         return "Request the tested build again for First live release."
     return None
 
@@ -337,7 +333,8 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
         order="id desc",
         limit=1,
     )
-    if standing_first_live(row["product_id"]):
+    product: Product = row["product_id"]
+    if product.standing_first_live():
         invitation = (intent["saved_answer"] or {}).get("release_review", {}) if intent else {}
         if invitation.get("refresh") != row.id:
             return row.browse()
@@ -463,7 +460,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
         return {"waiting": refusal, "next_actor": "Release requester"}
     if opening.refresh is not None:
         try:
-            return store.invitation_refresh(env, opening.refresh, product.ids[0])
+            return store.invitation_refresh(env, opening.refresh, product.ids[0], re_request_release=product.standing_first_live())
         except (Refused, CarriesASecret, ProductError) as error:
             return {"waiting": str(error), "next_actor": "Control administrator"}
     if opening.reading is None:
@@ -471,7 +468,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     try:
         with env.cr.savepoint():
             review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
-            if review.production_use == PRELAUNCH or standing_first_live(product):
+            if review.production_use == PRELAUNCH or product.standing_first_live():
                 return release_with_standing_acceptance(store, review, opening.reading)
     except ReviewNotReady as error:
         return {"waiting": str(error), "next_actor": error.actor}

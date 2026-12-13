@@ -309,7 +309,11 @@ class TestReleaseReviews(HttpCase):
         self.product.with_user(director).write({"production_use": PRELAUNCH, "director_standing": True})
         prelaunch = self._queue_prelaunch_release()
         self._finish_production(prelaunch)
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="First live")
+        early = self.store.admit(asked, self.env.uid, "prelaunch-testing-intent")
         self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        early_row = records(self.env, MoveRequest).browse(early.id)
+        self._finish_testing(early_row, AssertionError("A Prelaunch testing request cannot become a First live release."))
         serving = self.production_source.model_copy(
             update={"build": BUILD, "generation": prelaunch.generation, "data_set": "before-live"}
         )
@@ -318,7 +322,17 @@ class TestReleaseReviews(HttpCase):
 
         self._refresh_without_release_intent()
 
-        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="First live")
+        refresh_asked = Asked(product=asked.product, lane="testing", work=Work.REFRESH, build=BUILD)
+        testing_held = self.store.admit(asked, self.env.uid, "first-live-staff-hold", agent=True)
+        set_testing_hold(self.env, self.product, True)
+        testing_row = records(self.env, MoveRequest).browse(testing_held.id)
+        self._finish_testing(testing_row, InvitationRefresh(refresh_asked))
+        waiting = testing_row["saved_answer"]["release_review"]
+        self.assertEqual(waiting["next_actor"], "Tester")
+        self.assertNotIn("refresh", waiting)
+        set_testing_hold(self.env, self.product, False)
+        self._refresh_without_release_intent()
+
         self.product.with_user(director).write({"releases_held": True})
         with (
             patch.object(release_reviews, "try_lane_turn", return_value=True),
@@ -333,7 +347,12 @@ class TestReleaseReviews(HttpCase):
                     [("product_id", "=", self.product.id), ("production_use", "=", FIRST_LIVE_RELEASE)]
                 )
             )
-            self.product.with_user(director).write({"releases_held": False})
+            self.product.with_user(director).write({"releases_held": False, "director_standing": False})
+            previous = self._testing_request(BUILD)
+            self._finish_testing(previous, reading)
+            prior_review = records(self.env, ReleaseReview).browse(previous["saved_answer"]["release_review"]["review"])
+            self.assertFalse(prior_review.decision)
+            self.product.with_user(director).write({"director_standing": True})
             admitted = self.store.admit(asked, self.env.uid, "first-live-request", agent=True)
             testing = records(self.env, MoveRequest).browse(admitted.id)
             self._finish_testing(

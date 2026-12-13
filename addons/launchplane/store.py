@@ -166,7 +166,13 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
-    if product.production_use != PRELAUNCH and review and not review.decision and not review.temporary_hotfix:
+    if (
+        product.production_use != PRELAUNCH
+        and not product.standing_first_live()
+        and review
+        and not review.decision
+        and not review.temporary_hotfix
+    ):
         from .release_reviews import review_wait
 
         if waiting := review_wait(review, env, include_lane_work=False):
@@ -940,11 +946,14 @@ class RequestStore:
 
         return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
 
-    def invitation_refresh(self, env: api.Environment, asked: Asked, registration: int) -> dict[str, JsonValue]:
+    def invitation_refresh(
+        self, env: api.Environment, asked: Asked, registration: int, *, re_request_release: bool = False
+    ) -> dict[str, JsonValue]:
         lock_lane(env, asked.product, "testing")
         lane = records(env, LaneRegistration).search([("product_id", "=", registration), ("name", "=", "testing")], limit=1)
         if lane.hold_since:
-            return {"waiting": "Staff testing. Clear the hold and request a testing refresh.", "next_actor": "Tester"}
+            resume = "request the release again" if re_request_release else "request a testing refresh"
+            return {"waiting": f"Staff testing. Clear the hold and {resume}.", "next_actor": "Tester"}
         pending = records(env, MoveRequest).search(
             [
                 ("product_id", "=", registration),
