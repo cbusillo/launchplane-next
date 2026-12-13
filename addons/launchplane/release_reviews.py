@@ -33,7 +33,15 @@ from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, production_id
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
-from .reviews import RELEASE_REJECTED, ReleaseReview, client_reviews, current_review, existing_decision, review_lock
+from .reviews import (
+    RELEASE_REJECTED,
+    ReleaseReview,
+    client_reviews,
+    current_review,
+    existing_decision,
+    review_lock,
+    uses_standing_acceptance,
+)
 from .self_move import BedLanes, InvitationRefresh
 from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 
@@ -208,7 +216,7 @@ def publish_review(
     ):
         raise Refused("Request a Prelaunch release from testing. A temporary hotfix needs a Live product.")
     if (
-        (intent is None and is_director_client(product["client_id"]))
+        (intent is None and hotfix_actor is None and is_director_client(product["client_id"]))
         or not product["client_id"]
         or assignments(env, product) != reading.hosts
     ):
@@ -283,9 +291,11 @@ def publish_review(
 
 
 def reusable_decision(review: ReleaseReview) -> bool:
-    if review.production_use == LIVE or review.decision == "reject":
+    if review.decision == "reject" or not uses_standing_acceptance(review):
         return True
     move = review._request()  # pyright: ignore[reportPrivateUsage]
+    if review.production_use == LIVE:
+        return move.stands in (Stands.WAITING, Stands.WORKING)
     if (
         move
         and review.production_use == PRELAUNCH
@@ -484,7 +494,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     try:
         with env.cr.savepoint():
             review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
-            if review.production_use == PRELAUNCH or is_director_client(product["client_id"]):
+            if uses_standing_acceptance(review):
                 return release_with_standing_acceptance(store, review, opening.reading)
     except ReviewNotReady as error:
         return {"waiting": str(error), "next_actor": error.actor}
@@ -724,7 +734,7 @@ def lane_work_wait(blocker: MoveRequest, env: api.Environment) -> ReviewNotReady
 
 
 def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_work: bool = True) -> dict[str, JsonValue] | None:
-    if review["product_id"]["client_id"] != review["client_id"] or is_director_client(review["client_id"]):
+    if review["product_id"]["client_id"] != review["client_id"] or uses_standing_acceptance(review):
         return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
@@ -753,8 +763,7 @@ def can_read_invitation(env: api.Environment, review: ReleaseReview) -> bool:
     partner = env.user["partner_id"]
     return (
         review["client_id"] == partner == review["product_id"]["client_id"]
-        and not is_director_client(review["client_id"])
-        and review.production_use != PRELAUNCH
+        and not uses_standing_acceptance(review)
         and review["product_id"]["production_use"] != PRELAUNCH
     )
 

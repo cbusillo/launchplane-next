@@ -139,6 +139,10 @@ class ReleaseReview(models.Model):
         )
 
 
+def uses_standing_acceptance(review: ReleaseReview) -> bool:
+    return review.production_use == PRELAUNCH or (not review.temporary_hotfix and is_director_client(review["client_id"]))
+
+
 def current_review(reviews: ReleaseReview, product: models.BaseModel, client: models.BaseModel) -> ReleaseReview:
     candidates = reviews.search([("product_id", "=", product.id), ("client_id", "=", client.id)])
     return next(
@@ -152,8 +156,6 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
     if not user["active"] or has_group(env, "launchplane.group_agent"):
         # noinspection PyProtectedMember
         raise AccessError(env._("Only the product's signed-in Client can decide a release."))  # pyright: ignore[reportUnknownMemberType]
-    if is_director_client(user["partner_id"]):
-        return records(env, ReleaseReview).browse()
     partner = user["partner_id"].id
     scope = fields.Domain(
         [
@@ -163,6 +165,8 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
             ("product_id.production_use", "!=", PRELAUNCH),
         ]
     )
+    if is_director_client(user["partner_id"]):
+        scope &= fields.Domain("temporary_hotfix", "=", True)
     return records(env, ReleaseReview).sudo().search(scope)
 
 
