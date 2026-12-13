@@ -9,10 +9,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 from docker.errors import DockerException
 
-from launchplane.act import NeedsOperator
+from launchplane.act import NeedsOperator, RefreshWaiting
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
-from launchplane.instance import LaneReading
+from launchplane.instance import LaneReading, RunningInstance
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
 
@@ -73,6 +73,20 @@ class ProductionStorage:
         if address is None:
             raise ContainerHostRefused("The production backup source has no host name.")
         return TraefikProxy(host, direct_origin=urlunsplit(("https", address, "", "", "")))
+
+
+def current_production(lane: LaneReading, *, stateless: bool) -> RunningInstance:
+    serving = lane.active
+    if (
+        not is_loaded_as_written(lane.route)
+        or serving is None
+        or (serving.data_set is not None if stateless else not serving.data_set)
+        or not serving.build
+        or serving.other_image
+        or not serving.settings_revision
+    ):
+        raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
+    return serving
 
 
 def clear_unpublished_copy(host: ContainerHost, lane: LaneReading, original: str, generation: str) -> None:

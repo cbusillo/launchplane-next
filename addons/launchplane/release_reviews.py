@@ -22,7 +22,7 @@ from launchplane.record import RELEASE_HELD, Asked, CarriesASecret, Gate, Record
 from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
-from .backup_work import ProductionStorage
+from .backup_work import ProductionStorage, current_production
 from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
@@ -34,7 +34,7 @@ from .people import has_group, is_director, is_director_client, production_id
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, client_reviews, current_review, existing_decision, review_lock
-from .self_move import BedLanes, InvitationRefresh, current_production
+from .self_move import BedLanes, InvitationRefresh
 from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 
 REVIEW_LIMIT = 4000

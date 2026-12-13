@@ -40,7 +40,7 @@ from launchplane.instance import (
     data_volume_name,
     web_address_of,
 )
-from launchplane.judge import Judgement, Work, is_loaded_as_written, serving_data_set
+from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.maintenance import next_to_stop
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step
 from launchplane.product import Product, ProductError
@@ -73,7 +73,7 @@ from launchplane.steps import (
 from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Witness
 
-from .backup_work import ProductionStorage, clear_unpublished_copy
+from .backup_work import ProductionStorage, clear_unpublished_copy, current_production
 from .backups import (
     AcceptedRelease,
     FirstProductionInvitation,
@@ -91,20 +91,6 @@ class InvitationRefresh(RefreshWaiting):
     def __init__(self, asked: Asked) -> None:
         super().__init__("Testing needs a verified backup restore before its invitation.", "Lane worker")
         self.asked = asked
-
-
-def current_production(lane: LaneReading, *, stateless: bool) -> RunningInstance:
-    serving = lane.active
-    if (
-        not is_loaded_as_written(lane.route)
-        or serving is None
-        or (serving.data_set is not None if stateless else not serving.data_set)
-        or not serving.build
-        or serving.other_image
-        or not serving.settings_revision
-    ):
-        raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
-    return serving
 
 
 def no_production_data(testing: LaneReading, witness: Witness) -> MoveResult:
