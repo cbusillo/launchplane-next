@@ -72,7 +72,7 @@ def test_package_retry_requires_readback_and_uses_the_last_fixture(
     previous = tmp_path / "previous.jsonl"
     empty: list[str] = []
     remaining: list[str] = [] if settled else ["product"]
-    events: list[dict[str, object]] = [
+    events = [
         {"step": "fixture publishing", "answer": {"commit": "other-revision"}},
         {"step": "teardown", "answer": {"product": "lp-journey-bbbbbbbbbbbb-odoo", "errors": empty}},
         {"step": "guest and backup readback", "answer": {"left": empty}},
