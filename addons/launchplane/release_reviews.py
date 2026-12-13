@@ -29,7 +29,7 @@ from .controllers import current, has_browser_session, json_response
 from .hosts import default_host_record, lane_host
 from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
-from .people import has_group, is_director, production_id
+from .people import has_group, is_director, is_director_client, production_id
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
 from .reviews import ReleaseReview, client_reviews, current_review, existing_decision, review_lock
@@ -207,7 +207,7 @@ def publish_review(
     ):
         raise Refused("Request a Prelaunch release from testing. A temporary hotfix needs a Live product.")
     if (
-        (product["director_standing"] and product["production_use"] != PRELAUNCH)
+        (product["director_standing"] and (intent is None or product["production_use"] == LIVE))
         or not product["client_id"]
         or assignments(env, product) != reading.hosts
     ):
@@ -342,7 +342,7 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
     product: Product = intent["product_id"]
     if not has_current_client(intent):
         return Opening(number, reason=CLIENT_CHANGED, actor="Release requester")
-    if product["director_standing"] and product["production_use"] != PRELAUNCH:
+    if product["director_standing"] and product["production_use"] == LIVE:
         return Opening(number, reason="Standing acceptance. No Client review.", actor="Release requester")
     try:
         return Opening(number, observe(intent.env, product, build, inviting=inviting))
@@ -444,7 +444,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     product: Product = intent["product_id"]
     if not has_current_client(intent):
         return {"waiting": CLIENT_CHANGED, "next_actor": "Release requester"}
-    if product["director_standing"] and product["production_use"] != PRELAUNCH:
+    if product["director_standing"] and product["production_use"] == LIVE:
         return {"waiting": "Standing acceptance. No Client review.", "next_actor": "Release requester"}
     if opening.refresh is not None:
         try:
@@ -455,8 +455,8 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
         return {"waiting": opening.reason, "next_actor": opening.actor}
     try:
         review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
-        if review.production_use == PRELAUNCH:
-            return release_before_go_live(store, review, opening.reading)
+        if review.production_use == PRELAUNCH or (review.production_use == FIRST_LIVE_RELEASE and product["director_standing"]):
+            return release_with_standing_acceptance(store, review, opening.reading)
     except ReviewNotReady as error:
         return {"waiting": str(error), "next_actor": error.actor}
     except (Refused, CarriesASecret) as error:
@@ -464,18 +464,20 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     return opened_review(review, intent)
 
 
-def release_before_go_live(store: RequestStore, review: ReleaseReview, reading: ReleaseReading) -> dict[str, JsonValue]:
+def release_with_standing_acceptance(store: RequestStore, review: ReleaseReview, reading: ReleaseReading) -> dict[str, JsonValue]:
     if review.decision:
         row = review._request()  # pyright: ignore[reportPrivateUsage]
         return {"standing_acceptance": True, "request": next(iter(row.ids), None)}
     actor = production_id(review.env, "admin")
     if not actor or not is_director(review.env(user=actor, su=False)):
-        raise ReviewNotReady("Record the Director's account before releasing prelaunch.", "Control administrator")
+        raise ReviewNotReady("Record the Director's account before releasing under standing acceptance.", "Control administrator")
+    if review.production_use == FIRST_LIVE_RELEASE and not is_director_client(review.env(user=actor, su=False), review["client_id"]):
+        raise ReviewNotReady("Standing acceptance needs the Director as the recorded Client.", "Control administrator")
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         raise ReviewNotReady(refusal, refusal_actor(refusal))
     with review.env.cr.savepoint():
         proof = match_review(review, reading)
-        review._save_decision(actor, "accept", "Director's standing acceptance before go-live.")  # pyright: ignore[reportPrivateUsage]
+        review._save_decision(actor, "accept", "Director's standing acceptance.")  # pyright: ignore[reportPrivateUsage]
         row = admit_accepted(store, review, proof, actor)
     return {"standing_acceptance": True, "request": row.ids[0], "next_actor": "Lane worker"}
 

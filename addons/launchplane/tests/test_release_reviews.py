@@ -302,6 +302,56 @@ class TestReleaseReviews(HttpCase):
         with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNotNone(refusal)
 
+    def test_director_as_client_completes_the_first_live_release_from_testing(self) -> None:
+        director = self._director()
+        director.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
+        self.product.with_user(director).write(
+            {"client_id": director["partner_id"].id, "production_use": PRELAUNCH, "director_standing": True}
+        )
+        prelaunch = self._queue_prelaunch_release()
+        self._finish_production(prelaunch)
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        serving = self.production_source.model_copy(
+            update={"build": BUILD, "generation": prelaunch.generation, "data_set": "before-live"}
+        )
+        proof = self._rollback_proof(serving, BUILD, "first-live")
+        reading = replace(self.reading, proof=proof, baseline=BUILD, original=str(prelaunch.generation))
+
+        unrequested = self._testing_request(BUILD, requested=False)
+        self._finish_testing(unrequested, AssertionError("A routine testing move must not request production."))
+        self.assertFalse(unrequested["saved_answer"].get("release_review"))
+
+        testing = self._testing_request(BUILD)
+        with (
+            patch.object(release_reviews, "try_lane_turn", return_value=True),
+            patch.object(release_reviews, "current_production", return_value=serving),
+        ):
+            self._finish_testing(testing, reading)
+        answer = testing["saved_answer"]["release_review"]
+        self.assertTrue(answer["standing_acceptance"])
+        live_release = records(self.env, MoveRequest).browse(answer["request"])
+        review: ReleaseReview = live_release["release_review_id"]
+        self.assertEqual(review["decided_by_id"], director)
+        self.assertEqual(review["client_id"], director["partner_id"])
+        self.assertFalse(review["notice_id"])
+
+        binding = self.store.accepted_release(str(live_release.generation))
+        if binding is None:
+            raise AssertionError("The First live release lost the Director's acceptance.")
+        self.assertTrue(binding.first_live_release)
+        self.assertEqual(binding.invitation.build, testing.build)
+
+        self.product.with_user(director).write({"releases_held": True})
+        with self.store.release_permission(str(live_release.generation)) as refusal:
+            self.assertEqual(refusal, RELEASE_HELD)
+        self.product.with_user(director).write({"releases_held": False})
+        with self.store.release_permission(str(live_release.generation)) as refusal:
+            self.assertIsNone(refusal)
+
+        self.assertEqual(self.product.production_use, FIRST_LIVE_RELEASE)
+        self._finish_production(live_release, data_set="live")
+        self.assertEqual(self.product.production_use, LIVE)
+
     def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
         director = self._director()
         self.product = records(self.env, Product).create(

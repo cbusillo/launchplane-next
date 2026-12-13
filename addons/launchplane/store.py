@@ -76,7 +76,7 @@ from .backups import (
     verified_backups,
 )
 from .description import product_description
-from .people import is_director
+from .people import is_director, is_director_client
 from .provenance import resolve
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH
 from .reports import Product as ProductRecord
@@ -673,19 +673,27 @@ class RequestStore:
     ) -> str | None:
         fallback = cls.is_prelaunch_fallback(rollback_from, review)
         authority: ReleaseReview = rollback_from["release_review_id"] if fallback and rollback_from else review
-        if (product["director_standing"] and product["production_use"] != PRELAUNCH) or product["client_id"] != authority[
-            "client_id"
-        ]:
+        if product["client_id"] != authority["client_id"] or (product["director_standing"] and authority.production_use == LIVE):
             return "The recorded Client no longer authorizes this release."
         if not authority._matches_production_use():  # pyright: ignore[reportPrivateUsage]
             return "The product's production use changed. Request a new release."
-        if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
-            return "Prelaunch production needs the Director's standing acceptance."
+        if refusal := cls.standing_acceptance_refusal(product, review, authority):
+            return refusal
         if review._superseded():  # pyright: ignore[reportPrivateUsage]
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
         return RELEASE_HELD if product["releases_held"] else None
+
+    @staticmethod
+    def standing_acceptance_refusal(product: ProductRecord, review: ReleaseReview, authority: ReleaseReview) -> str | None:
+        if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
+            return "Prelaunch production needs the Director's standing acceptance."
+        if product["director_standing"] and authority.production_use == FIRST_LIVE_RELEASE:
+            actor = authority.env(user=authority["decided_by_id"].id, su=False)
+            if not is_director_client(actor, authority["client_id"]):
+                return "The First live release needs the Director's standing acceptance as Client."
+        return None
 
     @contextmanager
     def release_permission(self, generation: str) -> Generator[str | None]:
