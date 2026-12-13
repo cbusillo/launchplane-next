@@ -177,7 +177,7 @@ class JourneyAPI:
             raise RuntimeError("The Client decision did not queue the release. See the receipt.")
         return oid(reply.get("request"))
 
-    def rollback(self, product: str, current: int) -> int:
+    def rollback(self, product: str, current: int, *, earlier: int) -> int:
         status, reply = self.post(
             f"/lanes/{product}/production/rollback",
             {"csrf_token": self.csrf(), "number": str(current)},
@@ -185,6 +185,8 @@ class JourneyAPI:
         )
         if status != 202:
             raise RuntimeError("Launchplane did not queue the rollback. See the receipt.")
+        if oid(reply.get("rollback_to")) != earlier:
+            raise RuntimeError("Launchplane did not select the Client-accepted baseline for rollback.")
         return oid(reply.get("request"))
 
     def csrf(self) -> str:

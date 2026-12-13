@@ -52,4 +52,13 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
 
     assert api.accept.call_args_list == [call(21, baseline), call(22, changed)]
     assert api.method_calls.index(call.first_live(product)) < api.method_calls.index(call.accept(21, baseline))
-    api.rollback.assert_called_once_with(product, 13)
+    api.rollback.assert_called_once_with(product, 13, earlier=12)
+
+
+def test_journey_refuses_a_rollback_to_another_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = object.__new__(JourneyAPI)
+    monkeypatch.setattr(api, "csrf", Mock(return_value="fixture"))
+    monkeypatch.setattr(api, "post", Mock(return_value=(202, {"request": 14, "rollback_to": 11})))
+
+    with pytest.raises(RuntimeError, match="Client-accepted baseline"):
+        api.rollback("journey-fixture", 13, earlier=12)

@@ -201,7 +201,7 @@ def exercise(
         witness(api.receipt, name, testing, bed, "testing", expect=(start,))
 
     api.first_live(name)
-    _, original = release_tested(
+    baseline_release, original = release_tested(
         api,
         bed,
         name,
@@ -234,7 +234,7 @@ def exercise(
     move(api, name, "testing", baseline)
     if odoo:
         refresh(api, name, bed)
-    restored = production(api, bed, api.rollback(name, accepted))
+    restored = production(api, bed, api.rollback(name, accepted, earlier=baseline_release))
     page(api.receipt, name, "production", outside, path, start)
     if restored["build"] != original["build"] or (odoo and restored["data_set"] != active["data_set"]):
         raise RuntimeError("The rollback did not return to the earlier build on the current production data.")
