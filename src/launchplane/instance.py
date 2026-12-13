@@ -357,6 +357,20 @@ class LaneReading:
     network_quiet: Mapping[str, bool] = field(default_factory=dict[str, bool])
     web_address_failure: PageFailure | None = None
 
+    def is_unopened(self, generation: str | None = None, *, set_aside: frozenset[str] = frozenset()) -> bool:
+        return (
+            self.route.file is None
+            and self.route.loaded is None
+            and all(
+                generation is not None and part.generation == generation for part in (*self.instances, *self.background_services)
+            )
+            and all(
+                (generation is not None and data.generation == generation)
+                or (data.set_aside and isinstance(data.generation, str) and data.generation in set_aside)
+                for data in self.data_sets
+            )
+        )
+
     @property
     def web_address(self) -> str:
         return web_address_of(self.product, self.lane)

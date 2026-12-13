@@ -11,7 +11,7 @@ from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
 from launchplane.host_backup import BackupRefusal
-from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, Verdict
+from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneBuild, Verdict, web_address_of
 from launchplane.judge import Condition
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import Database, Product
@@ -110,6 +110,103 @@ def test_a_release_with_empty_data_requires_the_backup_before_switching() -> Non
     assert moved.outcome is Outcome.SWITCHED
     assert observed == [original.container_receiving_visitors]
     assert moved.data_set is None
+
+
+def first_database_release_target(product: Product) -> LaneBuild:
+    return BUILD_A.model_copy(
+        update={"lane": "production", "build": "first:release", "published": False, "settings_revision": product.settings_revision}
+    )
+
+
+def test_first_database_release_switches_only_after_the_guest_backup_check() -> None:
+    proxy = PretendProxy(PretendHost())
+    product = Product(database=Database(image="postgres:18"))
+    lanes = lanes_on(proxy, product)
+    target = first_database_release_target(product)
+    address = web_address_of(target.product, target.lane)
+    backup_checked = False
+
+    def check_backup() -> None:
+        assert address not in proxy.loaded
+        if not backup_checked:
+            raise Waiting("The empty guest backup is still being checked.")
+
+    def release() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, lambda _: None),
+            first_production=True,
+            check_host_backup=check_backup,
+            writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+        )
+
+    with pytest.raises(Waiting):
+        release()
+    assert proxy.gate.verdict(address, GENERATION).verdict is Verdict.NONE
+    backup_checked = True
+    moved = release()
+    assert moved.outcome is Outcome.SWITCHED
+    assert moved.data_set
+
+
+@pytest.mark.parametrize("failure", ["private", "cancel", "public", "public after writes"])
+def test_first_database_release_can_restart_after_a_failed_check_without_losing_writes(failure: str) -> None:
+    proxy = PretendProxy(PretendHost())
+    proxy.host.unopened_generations.add(GENERATION)
+    product = Product(database=Database(image="postgres:18"))
+    lanes = lanes_on(proxy, product)
+    target = first_database_release_target(product)
+    address = web_address_of(target.product, target.lane)
+    canceled = False
+
+    def fail(container: str) -> None:
+        nonlocal canceled
+        if failure == "private":
+            proxy.failing.add(container)
+        elif failure == "cancel":
+            canceled = True
+        else:
+            proxy.not_answering[address] = "The public check failed."
+
+    def verify(_position: str) -> None:
+        if failure == "public after writes":
+            raise ContainerHostError("The database changed after the switch.")
+
+    proxy.while_checking = fail
+    writes = ReleaseWriteCheck(lambda _: None, verify)
+    if failure == "public after writes":
+        with pytest.raises(Waiting):
+            lanes.move_with_backup(target, GENERATION, 1, first(), backup=(11, lambda _: None), first_production=True, writes=writes)
+        assert proxy.loaded_to(address) == BACK_SOON
+        assert proxy.host.data_sets
+        return
+
+    def release(witness: Witness) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target, GENERATION, 1, witness, backup=(11, lambda _: None), first_production=True, writes=writes
+        )
+
+    if failure == "cancel":
+        with pytest.raises(Cancelled):
+            release(first(cancel_asked=lambda: canceled))
+    else:
+        result = release(first())
+        if failure == "private":
+            assert result.outcome == Outcome.CHECK_FAILED
+            lanes.fence(target.product, target.lane, GENERATION, 1)
+            lanes.clean_up(target.product, target.lane, GENERATION, 1, first(), logins=True, first_production=True)
+        else:
+            assert result.outcome == Outcome.PUBLIC_CHECK_FAILED
+    assert address not in proxy.loaded and not proxy.host.data_sets
+    proxy.while_checking = lambda _: None
+    proxy.not_answering.clear()
+    restarted = lanes.move_with_backup(
+        target, LATER, 2, Witness(generation=LATER, attempt=2), backup=(11, lambda _: None), first_production=True, writes=writes
+    )
+    assert restarted.outcome == Outcome.SWITCHED
 
 
 @pytest.mark.parametrize(("same_build", "first_live_release"), [(False, False), (True, False), (True, True)])

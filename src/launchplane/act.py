@@ -566,6 +566,8 @@ class Lanes:
         *,
         recover_first: bool = False,
         backup: tuple[int, Callable[[steps.VerifyReleaseBackup], None]] | None = None,
+        first_production: bool = False,
+        first_remainders: frozenset[str] = frozenset(),
         first_live_release: bool = False,
         check_host_backup: Callable[[], None] | None = None,
         recover_backup: BackupRefusal | None = None,
@@ -597,6 +599,8 @@ class Lanes:
                 recover_first=recover_first,
                 resume_backup=resume_backup is not None,
                 backup_registration=backup[0] if backup else None,
+                first_production=first_production,
+                first_remainders=first_remainders,
                 first_live_release=first_live_release,
                 original=original,
                 rollback_verified=writes.verified if writes else False,
@@ -613,7 +617,13 @@ class Lanes:
             return step
 
         take = partial(
-            self.take_release, target, backup[1] if backup else None, writes, forward=forward, check_host_backup=check_host_backup
+            self.take_release,
+            target,
+            backup[1] if backup else None,
+            writes,
+            forward=forward,
+            check_host_backup=check_host_backup,
+            first_production=first_production,
         )
         deferred = next(iter(recovery), None)
 
@@ -715,6 +725,7 @@ class Lanes:
         *,
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
         check_host_backup: Callable[[], None] | None = None,
+        first_production: bool = False,
     ) -> Event:
         self.require_overlay_maintenance(action, target, witness)
         if isinstance(action, steps.OverlayStep) and action.operation == "seal":
@@ -742,7 +753,9 @@ class Lanes:
             return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
             backup_check = None if action.after_merge else check_host_backup
-            return self.switch_with_write_position(action, witness, writes, forward=forward, check_host_backup=backup_check)
+            return self.switch_with_write_position(
+                action, witness, writes, forward=forward, check_host_backup=backup_check, first_production=first_production
+            )
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
 
     def seal_overlay(
@@ -771,6 +784,7 @@ class Lanes:
         *,
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
         check_host_backup: Callable[[], None] | None = None,
+        first_production: bool = False,
     ) -> Event:
         if action.empty_data:
             with forward() if forward else nullcontext() as refusal:
@@ -781,12 +795,16 @@ class Lanes:
         try:
             position = self.host.database_write_position(action.write_database)
         except ContainerHostError as error:
+            if first_production:
+                raise Stopped(str(error)) from error
             return steps.GiveUp(str(error))
         with forward() if forward else nullcontext() as refusal:
-            if refusal:
+            if first_production:
+                self.require_release_close(refusal, check_host_backup)
+            elif refusal:
                 return steps.GiveUp(refusal)
             try:
-                if check_host_backup is not None:
+                if check_host_backup is not None and not first_production:
                     check_host_backup()
             except HostBackupWaiting as error:
                 return steps.BackupDeferred(str(error), error.refusal)
@@ -820,11 +838,23 @@ class Lanes:
 
     # After a move failed with no verdict and its attempt was fenced. It reads nothing of the product's description:
     # what the generation made is known by its stamp.
-    def clean_up(self, product: str, lane: str, generation: str, attempt: int, by: Witness = NOBODY, *, logins: bool) -> list[str]:
+    def clean_up(
+        self,
+        product: str,
+        lane: str,
+        generation: str,
+        attempt: int,
+        by: Witness = NOBODY,
+        *,
+        logins: bool,
+        first_production: bool = False,
+    ) -> list[str]:
         of = (LaneBuild(product=product, lane=lane, build=""), Product(), generation, attempt, by)
         return settle(
             *self.judging(product, lane, self.description_of(product, generation), Work.MOVE),
-            lambda judged, done, _cancel: plan.decide_clean_up(self.release(judged, done, *of), logins=logins),
+            lambda judged, done, _cancel: plan.decide_clean_up(
+                replace(self.release(judged, done, *of), first_production=first_production), logins=logins
+            ),
             self.take,
             by,
         ).logins_not_read

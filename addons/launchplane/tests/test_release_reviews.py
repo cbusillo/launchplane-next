@@ -32,7 +32,7 @@ from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 
 from .. import hotfix, moves, release_reviews, requests, rollback
-from ..backups import AcceptedRelease, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
+from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
 from ..boundary import process_secrets
 from ..controllers import current
 from ..moves import cancellation_permission
@@ -290,6 +290,66 @@ class TestReleaseReviews(HttpCase):
             self.product.with_user(director).write({"production_use": PRELAUNCH})
         with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNotNone(refusal)
+
+    def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
+        director = self._director()
+        self.product = records(self.env, Product).create(
+            {
+                "name": "first-production-fixture",
+                "client_id": self.client["partner_id"].id,
+                "responsible_id": director.id,
+                "description": {"database": {"image": "postgres:18"}},
+                "production_use": PRELAUNCH,
+            }
+        )
+        row = self._testing_request(BUILD)
+        name = str(self.product.name)
+        active = self.production_source.model_copy(update={"build": BUILD, "generation": row.generation, "lane": "testing"})
+        attached = Mock(id=0, is_default=True)
+        attached.connect.return_value.secrets_seen.return_value = ()
+        source = Mock()
+        source.open.return_value = nullcontext(Mock())
+        tested = Mock()
+        tested.testing_for_invitation.return_value.active = active
+        empty = LaneReading(name, "production", LaneRoute(None, None))
+        production = Mock()
+        production.read.return_value.lane.return_value = empty
+        with (
+            patch.object(self.env.cr, "rollback"),
+            patch.object(release_reviews, "lane_host", return_value=attached),
+            patch.object(release_reviews.ProductionStorage, "for_product", return_value=source),
+            patch.object(release_reviews, "BedLanes", return_value=tested),
+            patch.object(release_reviews, "Lanes", return_value=production),
+            patch.object(release_reviews, "TraefikProxy"),
+        ):
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                release_reviews.observe(self.env, self.product, BUILD)
+            production.read.return_value.lane.return_value = replace(empty, instances=(self.production_source,))
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+            production.read.return_value.lane.return_value = empty
+            reading = release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            self._finish_testing(row, reading)
+        released = records(self.env, MoveRequest).browse(row["saved_answer"]["release_review"]["request"])
+        review: ReleaseReview = released["release_review_id"]
+        self.assertEqual(review["decided_by_id"], director)
+        accepted = self.store.accepted_release(str(released.generation))
+        if accepted is None:
+            raise AssertionError("The first production request lost its accepted build.")
+        self.assertIsInstance(accepted.invitation, FirstProductionInvitation)
+        self.assertEqual(accepted.invitation.build, row.build)
+        attempt = self.store.take_up(released.ids[0])
+        if attempt is None:
+            raise AssertionError("The first production request was not taken up.")
+        self.store.end(
+            attempt.attempt,
+            Stands.FAILED,
+            {"outcome": Outcome.PUBLIC_CHECK_FAILED},
+            "A failed public check.",
+            decided=Verdict.COMMITTED,
+        )
+        self.assertIn(str(released.generation), self.store.ended_first_releases(self.product.ids[0]))
 
     def test_release_observation_allows_the_current_build_only_for_the_first_live_release(self) -> None:
         active = self.production_source.model_copy(update={"build": BUILD})
