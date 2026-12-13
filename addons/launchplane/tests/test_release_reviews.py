@@ -324,10 +324,13 @@ class TestReleaseReviews(HttpCase):
 
         refresh_asked = Asked(product=asked.product, lane="testing", work=Work.REFRESH, build=BUILD)
         testing_held = self.store.admit(asked, self.env.uid, "first-live-staff-hold", agent=True)
+        taken = self.store.take_up(testing_held.id)
+        if taken is None:
+            raise AssertionError("The testing request was not taken up.")
         set_testing_hold(self.env, self.product, True)
-        testing_row = records(self.env, MoveRequest).browse(testing_held.id)
-        self._finish_testing(testing_row, InvitationRefresh(refresh_asked))
-        waiting = testing_row["saved_answer"]["release_review"]
+        with patch.object(release_reviews, "observe", side_effect=InvitationRefresh(refresh_asked)):
+            self.assertTrue(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED))
+        waiting = records(self.env, MoveRequest).browse(testing_held.id)["saved_answer"]["release_review"]
         self.assertEqual(waiting["next_actor"], "Tester")
         self.assertNotIn("refresh", waiting)
         set_testing_hold(self.env, self.product, False)
