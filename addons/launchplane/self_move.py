@@ -37,13 +37,14 @@ from launchplane.instance import (
     RunningInstance,
     Unread,
     Verdict,
+    WrittenRoute,
     data_volume_name,
     web_address_of,
 )
 from launchplane.judge import Judgement, Work, is_loaded_as_written, serving_data_set
-from launchplane.plan import Step, own_part_step
+from launchplane.plan import Step, StepBack, decide_retire, own_part_step
 from launchplane.product import Product, ProductError
-from launchplane.proxy import TraefikProxy
+from launchplane.proxy import PROXY_NAME, TraefikProxy, lane_visits
 from launchplane.record import RELEASE_HELD, Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
@@ -60,6 +61,7 @@ from launchplane.steps import (
     Outcome,
     PutBack,
     RestoreDataSet,
+    RetireResult,
     SavePreviewSource,
     Switch,
     Update,
@@ -79,8 +81,8 @@ from .backups import (
     tested_backup,
 )
 from .reports import PRELAUNCH
-from .requests import PREVIEW
-from .store import RequestStore
+from .requests import PREVIEW, MoveRequest, records, with_history
+from .store import RequestStore, retirement_source
 
 
 class InvitationRefresh(RefreshWaiting):
@@ -130,6 +132,82 @@ class BedLanes(Lanes):
         super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
         self.store = store
         self.scratch = host
+
+    def retire(self, product: str, lane: str, delete_data_set: str | None = None, witness: Witness = NOBODY) -> RetireResult:
+        if lane != "production":
+            return super().retire(product, lane, delete_data_set, witness)
+        if delete_data_set is not None:
+            raise Stopped("Production retirement always keeps the data.")
+        try:
+            with self.store.transaction() as env:
+                row = records(env, MoveRequest).search([("generation", "=", witness.generation)], limit=1)
+                if not row or row.work != Work.RETIRE or not row["retire_release_id"] or row.delete_data_set:
+                    raise Refused("A Director retirement request is required.")
+                registered = self.store.registration(env, product, row["product_id"].id)
+                original = retirement_source(registered, row["retire_release_id"].id, row["asked_by_id"].id, row)
+                if row["host_id"].id != self.store.host_id or row["host_id"] != original["lane_id"]["host_id"]:
+                    raise Refused("Production changed hosts. Confirm the current release.")
+                return self.retire_prelaunch(original, row, witness)
+        except (Refused, GuestBackupError) as error:
+            raise Stopped(str(error)) from error
+
+    def retire_prelaunch(self, original: MoveRequest, row: MoveRequest, witness: Witness) -> RetireResult:
+        product = str(original.product)
+        data = self.store.checked_data(original)
+        read, judge = self.judging(product, "production", self.store.description(original["product_id"]), Work.RETIRE)
+        lane = read()
+        pair = lane.data_set(data)
+        if data and (not pair or not isinstance(pair.generation, str) or pair.initializer or pair.other_generations):
+            raise Stopped("Confirm the production data set before retiring it.")
+        if any(not item.set_aside and item != pair for item in lane.data_sets):
+            raise Stopped("Production has other data. Check which copy to keep.")
+        if lane.route.file is not None:
+            self.check_retirement(lane, original, data)
+        elif not any(
+            line.action and line.action.to is None and (line.is_own or line.has_no_answer) for line in with_history(row).events
+        ):
+            raise Stopped("The production route could not be confirmed.")
+
+        def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Step[RetireResult] | StepBack:
+            if judged.lane.route.file is not None and judged.lane.route.installed != lane.route.installed:
+                raise Stopped("The production route changed before retirement.")
+            return decide_retire(judged, None, done, cancel)
+
+        result = settle(read, judge, decide, self.take, witness)
+        if pair and isinstance(pair.generation, str):
+            witness.hold()
+            for database in pair.databases:
+                self.scratch.stop_database(database.container)
+            self.scratch.mark_set_aside(product, "production", pair.data_set, pair.generation)
+            result.set_aside_generation = pair.generation
+        return result
+
+    def check_retirement(self, lane: LaneReading, original: MoveRequest, data: str | None) -> None:
+        from .preview_idle import IDLE_AGE, VISIT_LOG_LINES
+
+        active = lane.active
+        if (
+            not isinstance(lane.route.file, WrittenRoute)
+            or not is_loaded_as_written(lane.route)
+            or not active
+            or active.other_image
+            or (active.generation, active.build, active.data_set) != (original.generation, original.build, data)
+        ):
+            raise Stopped("Production does not match the Prelaunch release being retired.")
+        if data:
+            guest = self.scratch.open_guest_backup()
+            if guest is None:
+                raise Stopped("Connect the production PBS backup before retirement.")
+            guest.bind_data_volume(self.scratch.lane_storage().filesystem())
+            registration = original["product_id"].id
+            copies = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(active)]
+            backup = self.store.eligible_replica(registration, copies)
+            if not backup or backup.needs_refresh_at(datetime.now(UTC)):
+                raise Stopped("Refresh testing to verify a current PBS copy of the production data before retirement.")
+        visits = lane_visits(self.scratch.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES))
+        last = visits.get((lane.product, lane.lane))
+        if not last or not lane.route.file.written_at <= last < datetime.now(UTC) - IDLE_AGE:
+            raise Stopped("Confirm a quiet interval after the last Prelaunch visit before retiring production.")
 
     def begin_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         from .preview_idle import confirm_idle_pause

@@ -27,15 +27,15 @@ from launchplane.worker import carried_out
 
 from .backups import ReleaseInvitation
 from .boundary import history_for_request, process_secrets, read_admission_gate
-from .controllers import bearer_get, bearer_post, current, json_response
+from .controllers import bearer_get, bearer_post, current, has_browser_session, json_response
 from .executor import executor_running, executor_stop
 from .hosts import Host, default_host, host_connection, lane_host
 from .people import can_hold_testing, can_operate, is_director
 from .reports import Product as ProductRecord
-from .requests import MoveRequest, is_routine_lane, records, release_bound, with_history
+from .requests import MoveRequest, RequestKey, as_request, is_routine_lane, records, release_bound, with_history
 from .reviews import ReleaseReview
 from .self_move import BedLanes
-from .store import RequestStore, lock_requests, set_testing_hold, waits_for_release_window
+from .store import RequestStore, lock_request_key, lock_requests, retirement_source, set_testing_hold, waits_for_release_window
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 
@@ -321,7 +321,56 @@ def give_up_operation(env: api.Environment, number: int) -> http.Response:
         return error_response("Could not prove the request is safe to give up.", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
+def admit_retirement(env: api.Environment, name: str, number: int, digest: str) -> MoveRequest:
+    actor = env.uid
+    env = env(su=True)
+    lock_request_key(env, digest)
+    product = RequestStore.registration(env, name)
+    keys = records(env, RequestKey)
+    previous: MoveRequest = keys.search([("digest", "=", digest)], limit=1)["request_id"]
+    if previous:
+        if previous["retire_release_id"].id != number or previous["product_id"] != product or previous["asked_by_id"].id != actor:
+            raise Refused("This key belongs to another request. Use a new key.")
+        return previous
+    release = retirement_source(product, number, actor)
+    lane = release["lane_id"]
+    row = records(env, MoveRequest).create(
+        {
+            "product": name,
+            "product_id": product.id,
+            "lane": "production",
+            "lane_id": lane.id,
+            "host_id": lane["host_id"].id,
+            "work": Work.RETIRE,
+            "retire_release_id": number,
+            "asked_by_id": actor,
+            "asked_by": "Director",
+        }
+    )
+    keys.create({"digest": digest, "request_id": row.id})
+    return row
+
+
 class Moves(http.Controller):
+    @http.route("/lanes/<product>/production/retire", type="http", auth="user", methods=["POST"], csrf=True)
+    def retire_prelaunch(
+        self, product: str, number: str = "", unused: str = "", copies_safe: str = "", **other: object
+    ) -> http.Response:
+        if not has_browser_session() or not is_director(current.env):
+            return error_response("Only the signed-in Director can retire Prelaunch.", HTTPStatus.FORBIDDEN)
+        key = current.httprequest.headers.get("Idempotency-Key")
+        digest = key_digest(key) if key else None
+        if other or not digest or not re.fullmatch("[1-9][0-9]{0,9}", number) or unused != "yes" or copies_safe != "yes":
+            return error_response(
+                "Name the release, supply a key and confirm nobody is using it and everything needed has another copy.",
+                HTTPStatus.UNPROCESSABLE_CONTENT,
+            )
+        try:
+            row = admit_retirement(current.env, product, int(number), digest)
+        except (Refused, ProductError) as error:
+            return error_response(str(error), HTTPStatus.CONFLICT)
+        return located(as_request(row), row.ids[0])
+
     @bearer_post("/lanes/<product>/<lane>/settings")
     def settings(self, product: str, lane: str, **changes: JsonValue) -> http.Response:
         if not can_operate(current.env) or not current.env.is_admin():

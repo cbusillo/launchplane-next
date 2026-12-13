@@ -2,7 +2,7 @@ import json
 from datetime import UTC, datetime
 
 from launchplane.instance import web_address_of
-from launchplane.proxy import PROBE_HEADER, preview_visits, route_body, written_route_from_file
+from launchplane.proxy import PROBE_HEADER, lane_visits, route_body, written_route_from_file
 
 
 def test_preview_idle_time_comes_from_visitors_and_ignores_internal_checks() -> None:
@@ -15,7 +15,7 @@ def test_preview_idle_time_comes_from_visitors_and_ignores_internal_checks() -> 
         {"RequestHost": preview, "StartUTC": "invalid"},
     ]
     log = "\n".join(json.dumps(line) for line in lines)
-    assert preview_visits(log) == {("fixture", "preview-3"): opened}
+    assert lane_visits(log) == {("fixture", "preview-3"): opened, ("fixture", "production"): datetime(2026, 12, 10, 15, tzinfo=UTC)}
 
 
 def test_existing_preview_routes_remain_readable_after_visit_logging_is_added() -> None:

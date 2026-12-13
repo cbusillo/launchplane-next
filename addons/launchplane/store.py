@@ -193,6 +193,40 @@ def is_testing_held(env: api.Environment, product: int) -> bool:
     )
 
 
+def retirement_source(product: ProductRecord, number: int, actor: int, current: MoveRequest | None = None) -> MoveRequest:
+    env = product.env
+    if not actor or not is_director(env(user=actor, su=False)):
+        raise Refused("Retirement needs the signed-in Director.")
+    lock_testing_admission(env, product)
+    lock_lane(env, str(product.name), "production")
+    if product.name == CONTROL_PRODUCT or product.production_use != PRELAUNCH:
+        raise Refused("Only a never-live Prelaunch product can be retired.")
+    requests = records(env, MoveRequest)
+    production = fields.Domain([("product_id", "=", product.id), ("lane", "=", "production")])
+    pending = requests.search(production & fields.Domain("stands", "in", [Stands.WAITING, Stands.WORKING]))
+    if pending != (current or requests.browse()) or is_testing_held(env, product.ids[0]):
+        raise Refused("Finish production work and clear any staff testing hold before retirement.")
+    committed = requests.search(production & fields.Domain("release_verdict", "=", Verdict.COMMITTED), order="id desc")
+    if (
+        not committed
+        or committed[0].id != number
+        or any((row["rollback_to_id"] or row)["release_review_id"].production_use != PRELAUNCH for row in committed)
+    ):
+        raise Refused("Confirm the current release and its uninterrupted Prelaunch history.")
+    release = committed[0]
+    lane = release["lane_id"]
+    if (
+        release.product != product.name
+        or lane["product_id"] != product
+        or lane.name != "production"
+        or not lane["host_id"]
+        or lane.hold_since
+    ):
+        raise Refused("Confirm the attached production lane is free of holds.")
+    RequestStore.checked_data(release)
+    return release
+
+
 def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequest:
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
     if agent and waiting.filtered(release_bound):
@@ -1595,6 +1629,15 @@ class RequestStore:
             return {str(row.generation) for row in rows}
 
     @staticmethod
+    def last_retirement(env: api.Environment, registration: int) -> int:
+        last = records(env, MoveRequest).search(
+            [("product_id", "=", registration), ("retire_release_id", "!=", False), ("stands", "=", Stands.DONE)],
+            order="id desc",
+            limit=1,
+        )
+        return next(iter(last.ids), 0)
+
+    @staticmethod
     def has_completed_production(env: api.Environment, registration: int) -> bool:
         return bool(
             records(env, MoveRequest).search_count(
@@ -1603,13 +1646,23 @@ class RequestStore:
                     ("lane", "=", "production"),
                     ("stands", "=", Stands.DONE),
                     ("release_verdict", "=", Verdict.COMMITTED),
+                    ("id", ">", RequestStore.last_retirement(env, registration)),
                 ],
                 limit=1,
             )
         )
 
     def ended_first_releases(self, registration: int) -> frozenset[str]:
-        return frozenset(self.ended_release_attempts(registration, first_prelaunch=True))
+        ended = self.ended_release_attempts(registration, first_prelaunch=True)
+        with self.transaction() as env:
+            retired = records(env, MoveRequest).search(
+                [("product_id", "=", registration), ("retire_release_id", "!=", False), ("stands", "=", Stands.DONE)]
+            )
+            for row in retired:
+                answer: dict[str, object] = row["saved_answer"] or {}
+                if isinstance(generation := answer.get("set_aside_generation"), str):
+                    ended.add(generation)
+        return frozenset(ended)
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:

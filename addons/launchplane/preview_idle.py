@@ -24,7 +24,7 @@ from launchplane.git_host import GitHostError, publish_preview_comment, publishe
 from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, web_address_of
 from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, preview_visits, public_lane_url
+from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, lane_visits, public_lane_url
 from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.running import RunningAnswer
 from launchplane.telling import Witness
@@ -203,12 +203,12 @@ def queue_host_pauses(
     stopped: Event, host: ContainerHost, store: RequestStore, registered: set[tuple[str, str]], cutoff: datetime
 ) -> None:
     try:
-        visits = preview_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES))
+        visits = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES))
     except ContainerHostError:
         _logger.info("A preview host could not confirm its visits.")
         return
     for (product, lane), visited in visits.items():
-        if (product, lane) not in registered or visited >= cutoff or stopped.is_set():
+        if not PREVIEW.fullmatch(lane) or (product, lane) not in registered or visited >= cutoff or stopped.is_set():
             continue
         try:
             queue_idle_pause(store, product, lane, cutoff)
@@ -260,7 +260,7 @@ def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, p
     route = proxy.read().route_of(address)
     if route.written == BACK_SOON and route.installed_by.partition(" ")[0] == witness.generation:
         return
-    last_visit = preview_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES)).get((product, lane))
+    last_visit = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES)).get((product, lane))
     if last_visit is None or last_visit >= cutoff.replace(tzinfo=UTC):
         raise Stopped("The preview's idle interval could not be confirmed. The pause did not start.")
 

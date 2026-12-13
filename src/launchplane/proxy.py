@@ -189,12 +189,12 @@ def probe_rule(web_address: str, events: bool) -> str:
     return f"{host_and_header} && !PathPrefix(`/websocket`)" if events else host_and_header
 
 
-def preview_at_address(web_address: str) -> tuple[str, str] | None:
+def tracks_visits(web_address: str, *, prelaunch: bool) -> bool:
     lane = lane_at_address(web_address)
-    return lane if lane and PREVIEW.fullmatch(lane[1]) else None
+    return bool(lane and (PREVIEW.fullmatch(lane[1]) or (prelaunch and lane[1] == "production")))
 
 
-def preview_visits(log: str) -> dict[tuple[str, str], datetime]:
+def lane_visits(log: str) -> dict[tuple[str, str], datetime]:
     visits: dict[tuple[str, str], datetime] = {}
     for line in log.splitlines():
         if not line.startswith("{"):
@@ -210,7 +210,7 @@ def preview_visits(log: str) -> dict[tuple[str, str], datetime]:
             host, stamp = entry.get("RequestHost"), entry.get("StartUTC")
             if not isinstance(host, str) or not isinstance(stamp, str):
                 continue
-            lane = preview_at_address(host.partition(":")[0])
+            lane = lane_at_address(host.partition(":")[0])
             at = datetime.fromisoformat(stamp)
         except ValueError:
             continue
@@ -231,7 +231,8 @@ def route_body(
     noindex: bool = False,
 ) -> str:
     router: dict[str, object] = {"rule": f"Host(`{web_address}`)", "entryPoints": [ENTRY_POINT], "service": service}
-    if visit_log and preview_at_address(web_address):
+    log_visits = visit_log and tracks_visits(web_address, prelaunch=noindex and identified and container != BACK_SOON)
+    if log_visits:
         router["observability"] = {"accessLogs": True}
     routers = {web_address: router}
     services = {service: {"loadBalancer": {"servers": [{"url": instance_url(container, port)}]}}}
@@ -242,7 +243,7 @@ def route_body(
         if noindex:
             headers["X-Robots-Tag"] = "noindex"
         http["middlewares"] = {web_address: {"headers": {"customResponseHeaders": headers}}}
-    if visit_log and preview_at_address(web_address):
+    if log_visits:
         routers[web_address + PROBE_SUFFIX] = router | {
             "rule": probe_rule(web_address, events),
             "observability": {"accessLogs": False},
@@ -308,11 +309,11 @@ def check_probe_route(
 ) -> None:
     if (
         len(main) != 1
-        or not preview_at_address(address)
+        or not tracks_visits(address, prelaunch=True)
         or router.rule != probe_rule(address, events)
         or container_behind(router, services) != (main[0].container, main[0].port)
     ):
-        raise ProxyError(f"The probe route for {address} does not match its preview.")
+        raise ProxyError(f"The probe route for {address} does not match its lane.")
 
 
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
