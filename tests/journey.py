@@ -169,6 +169,18 @@ def production(api: JourneyAPI, bed: BedHost, number: int) -> dict[str, Any]:
     return moved
 
 
+def release_tested(
+    api: JourneyAPI, bed: BedHost, name: str, run: int, *, build: str, changes: str, source: str
+) -> tuple[int, dict[str, Any]]:
+    release = api.request_release(name, run, changes, source)
+    review = ticket(api.wait("tested release review", release, storage=bed.verify_archives), "release_review")
+    accepted = api.accept(oid(review.get("review")), build)
+    active = production(api, bed, accepted)
+    if active["build"] != build:
+        raise RuntimeError("The site did not switch to the Client-accepted digest.")
+    return accepted, active
+
+
 def exercise(
     api: JourneyAPI, git: FixtureGit, bed: BedHost, name: str, description: dict[str, Any], source: str, *, odoo: bool
 ) -> None:
@@ -181,12 +193,24 @@ def exercise(
     if not ready.get("standing_acceptance"):
         raise RuntimeError(f"Prelaunch did not queue on standing acceptance: {ready.get('waiting', '')}")
     first = oid(ready["request"])
-    original = production(api, bed, first)
+    prelaunch = production(api, bed, first)
     page(api.receipt, name, "production", outside, path, start)
     if odoo:
-        witness(api.receipt, name, original, bed, "production", write=start)
+        witness(api.receipt, name, prelaunch, bed, "production", write=start)
         testing = refresh(api, name, bed)
         witness(api.receipt, name, testing, bed, "testing", expect=(start,))
+
+    api.first_live(name)
+    _, original = release_tested(
+        api,
+        bed,
+        name,
+        baseline,
+        build=str(prelaunch["build"]),
+        changes="Accept the tested baseline for First live release.",
+        source=source,
+    )
+    page(api.receipt, name, "production", outside, path, start)
 
     change, revision, run = published_change(git, "change", wanted, odoo=odoo)
     candidate = move(api, name, f"preview-{change}", run)
@@ -200,14 +224,10 @@ def exercise(
     page(api.receipt, name, "testing", str(bed.settings["scratch_origin"]), path, wanted)
     if odoo:
         refresh(api, name, bed)
-    api.first_live(name)
-    release = api.request_release(name, tested, "Release the tested website change.", source)
-    tested_review = ticket(api.wait("tested release review", release, storage=bed.verify_archives), "release_review")
-    accepted = api.accept(oid(tested_review.get("review")), str(verified["build"]))
-    active = production(api, bed, accepted)
+    accepted, active = release_tested(
+        api, bed, name, tested, build=str(verified["build"]), changes="Release the tested website change.", source=source
+    )
     page(api.receipt, name, "production", outside, path, wanted)
-    if active["build"] != verified["build"]:
-        raise RuntimeError("The site did not switch to the Client-accepted digest.")
     if odoo:
         witness(api.receipt, name, active, bed, "production", write=wanted, expect=(start,))
 

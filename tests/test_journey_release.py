@@ -1,0 +1,55 @@
+from unittest.mock import Mock, call
+
+import pytest
+
+from tests import journey
+from tests.journey_api import JourneyAPI
+from tests.journey_git import FixtureGit
+from tests.journey_host import BedHost
+
+
+@pytest.mark.parametrize("odoo", [True, False])
+def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytest.MonkeyPatch, odoo: bool) -> None:
+    product, baseline, changed = "journey-fixture", "fixture@baseline", "fixture@change"
+    api = Mock(spec=JourneyAPI)
+    api.receipt = Mock()
+    api.request_release.side_effect = [1, 2, 3]
+    api.wait.side_effect = [
+        {"release_review": {"standing_acceptance": True, "request": 11}},
+        {"release_review": {"review": 21}},
+        {"release_review": {"review": 22}},
+    ]
+    api.prepare_change.return_value = 31
+    api.approve_change.return_value = "landed"
+    api.rollback.return_value = 14
+
+    def accept(_review: int, build: str) -> int:
+        return 12 if build == baseline else 13
+
+    api.accept.side_effect = accept
+    git = Mock(spec=FixtureGit)
+    git.publication.return_value = 103
+    bed = Mock(spec=BedHost)
+    bed.name = "fixture"
+    bed.settings = {"guest_domain": "example.invalid", "scratch_origin": "https://scratch.example.invalid"}
+    moves = {
+        11: {"build": baseline, "data_set": "prelaunch"},
+        12: {"build": baseline, "data_set": "first-live"},
+        13: {"build": changed, "data_set": "latest"},
+        14: {"build": baseline, "data_set": "latest"},
+    }
+
+    def production(_api: JourneyAPI, _bed: BedHost, number: int) -> dict[str, str]:
+        return moves[number]
+
+    monkeypatch.setattr(journey, "production", production)
+    monkeypatch.setattr(journey, "published_change", Mock(side_effect=[(1, "baseline", 101), (2, "change", 102)]))
+    monkeypatch.setattr(journey, "move", Mock(return_value={"build": changed}))
+    for action in ("page", "refresh", "witness", "clear_merge"):
+        monkeypatch.setattr(journey, action, Mock())
+
+    journey.exercise(api, git, bed, product, {"health_path": "/"}, "fixture issue", odoo=odoo)
+
+    assert api.accept.call_args_list == [call(21, baseline), call(22, changed)]
+    assert api.method_calls.index(call.first_live(product)) < api.method_calls.index(call.accept(21, baseline))
+    api.rollback.assert_called_once_with(product, 13)
