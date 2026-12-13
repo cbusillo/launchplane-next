@@ -184,6 +184,8 @@ When the product is ready for real use, the Director selects **First live releas
 
 For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. A stale review names the person who acts next. The acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
 
+If the Director is the recorded Client and **Director's standing acceptance** is enabled, request First live release from testing after selecting that production use. Launchplane records that acceptance and uses the same production checks. If staff hold stopped the testing refresh, clear the hold and request the release again.
+
 A stateless website's review binds the verified testing build and the current production release. Changing either before acceptance requires a new review. Production still requires a checked PBS backup and LXC snapshot before the switch. See [The move](#the-move) for the release checks.
 
 If the release backup becomes unreadable before the merge, Launchplane reopens the original and records the wait. The request can continue after it verifies its PBS backup. A newer accepted review for another build can replace the waiting request once the original is serving.
