@@ -76,7 +76,7 @@ from .backups import (
     verified_backups,
 )
 from .description import product_description
-from .people import is_director
+from .people import is_director, is_director_client
 from .provenance import resolve
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH
 from .reports import Product as ProductRecord
@@ -168,7 +168,13 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
-    if product.production_use != PRELAUNCH and review and not review.decision and not review.temporary_hotfix:
+    if (
+        product.production_use != PRELAUNCH
+        and not product.standing_first_live()
+        and review
+        and not review.decision
+        and not review.temporary_hotfix
+    ):
         from .release_reviews import review_wait
 
         if waiting := review_wait(review, env, include_lane_work=False):
@@ -658,19 +664,29 @@ class RequestStore:
             registration, str(row.product), str(row.accepted_build), row.accepted_testing_data_set, snapshot, invited
         )
 
-    @staticmethod
-    def release_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
-        if (product["director_standing"] and product["production_use"] != PRELAUNCH) or product["client_id"] != review["client_id"]:
+    @classmethod
+    def release_refusal(cls, product: ProductRecord, review: ReleaseReview) -> str | None:
+        if product["client_id"] != review["client_id"] or (product["director_standing"] and review.production_use == LIVE):
             return "The recorded Client no longer authorizes this release."
         if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
             return "The product's production use changed. Request a new release."
-        if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
-            return "Prelaunch production needs the Director's standing acceptance."
+        if refusal := cls.standing_acceptance_refusal(product, review):
+            return refusal
         if review._superseded():  # pyright: ignore[reportPrivateUsage]
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
         return RELEASE_HELD if product["releases_held"] else None
+
+    @staticmethod
+    def standing_acceptance_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
+        if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
+            return "Prelaunch production needs the Director's standing acceptance."
+        if product["director_standing"] and review.production_use == FIRST_LIVE_RELEASE:
+            actor = review.env(user=review["decided_by_id"].id, su=False)
+            if not is_director_client(actor, review["client_id"]):
+                return "The First live release needs the Director's standing acceptance as Client."
+        return None
 
     @contextmanager
     def release_permission(self, generation: str) -> Generator[str | None]:
@@ -917,11 +933,14 @@ class RequestStore:
 
         return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
 
-    def invitation_refresh(self, env: api.Environment, asked: Asked, registration: int) -> dict[str, JsonValue]:
+    def invitation_refresh(
+        self, env: api.Environment, asked: Asked, registration: int, *, re_request_release: bool = False
+    ) -> dict[str, JsonValue]:
         lock_lane(env, asked.product, "testing")
         lane = records(env, LaneRegistration).search([("product_id", "=", registration), ("name", "=", "testing")], limit=1)
         if lane.hold_since:
-            return {"waiting": "Staff testing. Clear the hold and request a testing refresh.", "next_actor": "Tester"}
+            resume = "request the release again" if re_request_release else "request a testing refresh"
+            return {"waiting": f"Staff testing. Clear the hold and {resume}.", "next_actor": "Tester"}
         pending = records(env, MoveRequest).search(
             [
                 ("product_id", "=", registration),
@@ -967,7 +986,7 @@ class RequestStore:
                 return previous
             event_testing = event is not None and asked.lane == "testing"
             routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
-            lock_admission(env, product, asked, protect_testing=agent or event_testing)
+            lock_admission(env, product, asked, protect_testing=agent or event_testing or bool(asked.release_changes))
             if event is not None:
                 product.invalidate_recordset()
             description = self.description(product)
@@ -994,7 +1013,14 @@ class RequestStore:
                     r["product_id"] == product
                     and r.stands in ("working", "waiting")
                     and not r.cancel_asked_at
-                    and (not asked.release_changes or (r["release_client_id"] == product["client_id"] and r["asked_by_id"].id == by))
+                    and (
+                        not asked.release_changes
+                        or (
+                            r["release_client_id"] == product["client_id"]
+                            and r["asked_by_id"].id == by
+                            and r.release_production_use == product.production_use
+                        )
+                    )
                     and as_request(r).asked() == verified
                     and (event is None or r.stands == Stands.WAITING or not any(other.stands == Stands.WAITING for other in active))
                 )
@@ -1050,6 +1076,7 @@ class RequestStore:
                 "host_id": registration["host_id"].id or False,
                 "product_id": product.id,
                 "release_client_id": product["client_id"].id if asked.release_changes else False,
+                "release_production_use": product.production_use if asked.release_changes else False,
                 "applied_settings": sizing if asked.lane != "production" and asked.work == Work.MOVE else {},
             }
         )

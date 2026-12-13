@@ -302,6 +302,97 @@ class TestReleaseReviews(HttpCase):
         with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNotNone(refusal)
 
+    def test_director_as_client_completes_the_first_live_release_from_testing(self) -> None:
+        director = self._director()
+        director.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
+        self.product.sudo().write({"client_id": director["partner_id"].id})
+        self.product.with_user(director).write({"production_use": PRELAUNCH, "director_standing": True})
+        prelaunch = self._queue_prelaunch_release()
+        self._finish_production(prelaunch)
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="First live")
+        early = self.store.admit(asked, self.env.uid, "prelaunch-testing-intent")
+        self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
+        early_row = records(self.env, MoveRequest).browse(early.id)
+        self._finish_testing(early_row, AssertionError("A Prelaunch testing request cannot become a First live release."))
+        serving = self.production_source.model_copy(
+            update={"build": BUILD, "generation": prelaunch.generation, "data_set": "before-live"}
+        )
+        proof = self._rollback_proof(serving, BUILD, "first-live")
+        reading = replace(self.reading, proof=proof, baseline=BUILD, original=str(prelaunch.generation))
+
+        self._refresh_without_release_intent()
+
+        refresh_asked = Asked(product=asked.product, lane="testing", work=Work.REFRESH, build=BUILD)
+        testing_held = self.store.admit(asked, self.env.uid, "first-live-staff-hold", agent=True)
+        taken = self.store.take_up(testing_held.id)
+        if taken is None:
+            raise AssertionError("The testing request was not taken up.")
+        set_testing_hold(self.env, self.product, True)
+        with patch.object(release_reviews, "observe", side_effect=InvitationRefresh(refresh_asked)):
+            self.assertTrue(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.COMMITTED))
+        waiting = records(self.env, MoveRequest).browse(testing_held.id)["saved_answer"]["release_review"]
+        self.assertEqual(waiting["next_actor"], "Tester")
+        self.assertNotIn("refresh", waiting)
+        set_testing_hold(self.env, self.product, False)
+        self._refresh_without_release_intent()
+
+        self.product.with_user(director).write({"releases_held": True})
+        with (
+            patch.object(release_reviews, "try_lane_turn", return_value=True),
+            patch.object(release_reviews, "current_production", return_value=serving),
+        ):
+            held = self.store.admit(asked, self.env.uid, "first-live-held", agent=True)
+            held_row = records(self.env, MoveRequest).browse(held.id)
+            self._finish_testing(held_row, reading)
+            self.assertEqual(held_row["saved_answer"]["release_review"]["waiting"], RELEASE_HELD)
+            self.assertFalse(
+                records(self.env, ReleaseReview).search(
+                    [("product_id", "=", self.product.id), ("production_use", "=", FIRST_LIVE_RELEASE)]
+                )
+            )
+            self.product.with_user(director).write({"releases_held": False, "director_standing": False})
+            previous = self._testing_request(BUILD)
+            self._finish_testing(previous, reading)
+            prior_review = records(self.env, ReleaseReview).browse(previous["saved_answer"]["release_review"]["review"])
+            self.assertFalse(prior_review.decision)
+            self.product.with_user(director).write({"director_standing": True})
+            admitted = self.store.admit(asked, self.env.uid, "first-live-request", agent=True)
+            testing = records(self.env, MoveRequest).browse(admitted.id)
+            self._finish_testing(
+                testing, InvitationRefresh(Asked(product=asked.product, lane="testing", work=Work.REFRESH, build=BUILD))
+            )
+            refresh = records(self.env, MoveRequest).browse(testing["saved_answer"]["release_review"]["refresh"])
+            self._finish_testing(refresh, reading)
+        answer = testing["saved_answer"]["release_review"]
+        self.assertTrue(answer["standing_acceptance"])
+        live_release = records(self.env, MoveRequest).browse(answer["request"])
+        review: ReleaseReview = live_release["release_review_id"]
+        self.assertEqual(review["decided_by_id"], director)
+        self.assertEqual(review["client_id"], director["partner_id"])
+        self.assertFalse(review["notice_id"])
+
+        binding = self.store.accepted_release(str(live_release.generation))
+        if binding is None:
+            raise AssertionError("The First live release lost the Director's acceptance.")
+        self.assertTrue(binding.first_live_release)
+        self.assertEqual(binding.invitation.build, testing.build)
+
+        self.product.with_user(director).write({"releases_held": True})
+        with self.store.release_permission(str(live_release.generation)) as refusal:
+            self.assertEqual(refusal, RELEASE_HELD)
+        self.product.with_user(director).write({"releases_held": False})
+        with self.store.release_permission(str(live_release.generation)) as refusal:
+            self.assertIsNone(refusal)
+
+        self.assertEqual(self.product.production_use, FIRST_LIVE_RELEASE)
+        self._finish_production(live_release, data_set="live")
+        self.assertEqual(self.product.production_use, LIVE)
+
+    def _refresh_without_release_intent(self) -> None:
+        refresh = self._testing_request(BUILD, refresh=True)
+        self._finish_testing(refresh, AssertionError("A routine testing refresh must not request production."))
+        self.assertFalse(refresh["saved_answer"].get("release_review"))
+
     def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
         director = self._director()
         self.product = records(self.env, Product).create(
