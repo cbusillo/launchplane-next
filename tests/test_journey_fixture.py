@@ -5,7 +5,7 @@ from tests.journey import fixture_data
 from tests.pretend_host import GENERATION, PretendHost, PretendProxy, lanes_on
 
 
-def test_a_fresh_journey_preview_initializes_before_starting_odoo() -> None:
+def test_the_journey_odoo_fixture_initializes_an_empty_lane() -> None:
     repository = "owner/lp-journey-odoo"
     product = Product.model_validate(fixture_data(repository, odoo=True))
     preview = LaneBuild(
@@ -15,7 +15,7 @@ def test_a_fresh_journey_preview_initializes_before_starting_odoo() -> None:
         published=True,
     )
     proxy = PretendProxy(PretendHost())
-    result = lanes_on(proxy, product).move(preview, GENERATION, 1, recover_first=True)
+    result = lanes_on(proxy, product).move(preview, GENERATION, 1)
 
     assert result.outcome is Outcome.SWITCHED
     assert proxy.loaded_to(result.web_address) == result.container_receiving_visitors
