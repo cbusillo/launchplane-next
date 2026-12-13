@@ -217,6 +217,37 @@ def ticking(host: ProxyHost, **seconds: Unpack[ProxyTiming]) -> TraefikProxy:
     return TraefikProxy(host, sleep=lambda _: host.load(), clock=lambda: next(clock), **seconds)
 
 
+def robots_header(host: ProxyHost, address: str) -> str | None:
+    route = json.loads(host.files[route_file_of(address)].split("\n", 1)[1])["http"]
+    headers = route["middlewares"][address]["headers"]["customResponseHeaders"]
+    assert all(address in router["middlewares"] for router in route["routers"].values())
+    return headers.get("X-Robots-Tag")
+
+
+@pytest.mark.parametrize("address", [WEB_ADDRESS, "preview-7.site.test"])
+def test_testing_and_preview_stay_out_of_search_after_a_reopen(address: str) -> None:
+    host = ProxyHost({"testing.another.test": "other"})
+    proxy = TraefikProxy(host)
+    proxy.switch(address, GENERATION, 1, "a", events=True)
+    assert robots_header(host, address) == "noindex"
+    assert edit(proxy, address, BACK_SOON) == DONE
+    assert edit(proxy, address, "a") == DONE
+    assert robots_header(host, address) == "noindex"
+
+
+def test_first_live_switch_allows_indexing_but_reopening_prelaunch_does_not() -> None:
+    host = ProxyHost({"testing.another.test": "other"})
+    TraefikProxy(host, prelaunch=True).switch(OTHER, GENERATION, 1, "a")
+    assert robots_header(host, OTHER) == "noindex"
+    assert lane_route(host, OTHER).written == "a"
+    live = TraefikProxy(host, first_live_release=True)
+    live.switch(OTHER, "second", 2, "b")
+    assert robots_header(host, OTHER) is None
+    assert edit(live, OTHER, BACK_SOON) == DONE
+    assert edit(live, OTHER, "a") == DONE
+    assert robots_header(host, OTHER) == "noindex"
+
+
 def test_a_switch_asks_the_gate_to_rename_the_lanes_routes_file_to_the_route_of_its_candidate() -> None:
     host = ProxyHost({WEB_ADDRESS: "a"})
     proxy = TraefikProxy(host)
