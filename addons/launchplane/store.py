@@ -519,7 +519,7 @@ class RequestStore:
         return review
 
     @classmethod
-    def checked_acceptance(cls, previous: MoveRequest) -> MoveRequest:
+    def checked_acceptance(cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
         product = previous["product_id"]
         client = product["client_id"]
         while previous:
@@ -541,7 +541,7 @@ class RequestStore:
             if not review.temporary_hotfix:
                 break
             previous = cls.release_baseline(previous, review)
-        raise Refused(NO_EARLIER_ACCEPTANCE)
+        raise Refused(missing_acceptance)
 
     @staticmethod
     def release_baseline(row: MoveRequest, review: ReleaseReview) -> MoveRequest:
@@ -1467,7 +1467,7 @@ class RequestStore:
         from .release_reviews import plan_opening, save_opening, tell_hotfix_client
 
         build = (answer or {}).get("build")
-        opening = plan_opening(self, attempt, build) if stands == Stands.DONE and isinstance(build, str) else None
+        opening = plan_opening(self, attempt, build, decided) if stands == Stands.DONE and isinstance(build, str) else None
         with self.open_attempt(attempt, release_lock=opening is not None, release_commit=decided == Verdict.COMMITTED) as row:
             request: MoveRequest = row["request_id"]
             if (
@@ -1592,6 +1592,20 @@ class RequestStore:
         with self.transaction() as env:
             rows = records(env, MoveRequest).search(domain)
             return {str(row.generation) for row in rows}
+
+    @staticmethod
+    def has_completed_production(env: api.Environment, registration: int) -> bool:
+        return bool(
+            records(env, MoveRequest).search_count(
+                [
+                    ("product_id", "=", registration),
+                    ("lane", "=", "production"),
+                    ("stands", "=", Stands.DONE),
+                    ("release_verdict", "=", Verdict.COMMITTED),
+                ],
+                limit=1,
+            )
+        )
 
     def ended_first_releases(self, registration: int) -> frozenset[str]:
         return frozenset(self.ended_release_attempts(registration, first_prelaunch=True))

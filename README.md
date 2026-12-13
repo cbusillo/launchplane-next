@@ -178,6 +178,8 @@ The Director sets **Production use** to **Prelaunch** before real use. A product
 
 For a product's first prelaunch release, attach a separate empty production host with its LXC backup binding. Request the release from the tested build. Launchplane checks the empty lane, takes and checks the guest's PBS backup and LXC snapshot, then starts the tested build and checks it before opening the route.
 
+For Odoo, the tested build must serve from a data set whose clean first start completed. A testing refresh on a confirmed empty Prelaunch guest reports that there is no production data to restore. After production has data, testing refresh uses the ordinary checked restore.
+
 When the product is ready for real use, the Director selects **First live release** and requests the tested build through the same testing move. The Client must accept that exact build, including when it already serves the prelaunch site. Launchplane marks the product **Live** after the gated release succeeds. Later releases keep requiring the Client's acceptance.
 
 Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in First live release until a production switch succeeds.
@@ -194,7 +196,7 @@ To ship a temporary hotfix, the signed-in Director posts the exact tested image 
 
 A standalone rollback starts with a new request from the signed-in Director. Launchplane records who started it, and the release worker checks that record before moving production. For a Live product, the earlier release must be verified and accepted by its current Client. Launchplane refuses if there is no such release. A product in Prelaunch can roll back to an earlier verified Prelaunch release. To start, post the production request number as `number` with a CSRF token and an `Idempotency-Key` header to `/lanes/<product>/production/rollback`. Testing must already serve the exact earlier build. For a product with data, testing must use a fresh, checked PBS restore of current production. The worker checks a new PBS backup and LXC snapshot. It checks the earlier build before switching and uses an overlay of today's data for a product with data. If the earlier build fails its checks, the worker stops and names the Director as the next actor. A successful rollback supersedes the undone acceptance. Returning to that build takes a new Client decision. Repeating a completed rollback confirms what serves through the host and public check. The Director can cancel through a signed-in, CSRF-protected POST to `/requests/<number>/rollback/cancel`.
 
-If the public check fails after switching, production goes into maintenance. Launchplane reopens the original only when it can still verify the candidate database's write position from the switch. Otherwise the candidate's data stays available for recovery and the request names the control administrator as next actor.
+If the public check fails after switching, production goes into maintenance. When there is an earlier instance, Launchplane checks it before reopening. For a product with a database, reopening also requires the candidate database's write position from the switch. If that position cannot be verified, the candidate data stays available for recovery and the request names the control administrator as next actor.
 
 The optional `database.address` sets a DNS alias on the new data set's isolated network. An accepted release that changes the alias follows the same backup and check path. The [confirmed settings decision](#decisions-for-the-rebuild) covers same-build changes separately.
 
