@@ -2275,7 +2275,7 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", side_effect=self._socket),
-            patch.object(rollback, "read_production", return_value=(fixture.active, True)),
+            patch.object(rollback, "read_production", return_value=(live, True)),
             patch.object(rollback, "rejection_store", return_value=self.store),
         ):
             rejected = self._post("reject", number=review.ids[0], reason="Orders still fail.")
