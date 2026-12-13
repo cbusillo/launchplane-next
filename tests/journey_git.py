@@ -201,7 +201,8 @@ class FixtureGit:
 
             def finished(path: str = query) -> dict[str, Any] | None:
                 workflow_runs = self.read(path)
-                return workflow_runs if all(run["status"] == "completed" for run in workflow_runs["workflow_runs"]) else None
+                jobs = workflow_runs["workflow_runs"]
+                return workflow_runs if jobs and all(run["status"] == "completed" for run in jobs) else None
 
             found = wait_for("fixture builds before package cleanup", finished)["workflow_runs"]
             runs.extend(oid(run["id"]) for run in found)

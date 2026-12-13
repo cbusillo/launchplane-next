@@ -10,7 +10,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 from uuid import uuid4
 
@@ -222,6 +222,30 @@ def exercise(
         witness(api.receipt, name, restored, bed, "production", expect=(start, wanted))
 
 
+def settle_requests(api: JourneyAPI, name: str) -> None:
+    deadline = monotonic() + 600
+    while monotonic() < deadline:
+        api.guard()
+        response = api.reader.get(f"{LAUNCHPLANE_URL}/requests", timeout=30)
+        response.raise_for_status()
+        pending = [oid(item["id"]) for item in response.json()["unfinished"] if item["product"] == name]
+        if not pending:
+            return
+        for number in pending:
+            cancelled = api.reader.post(f"{LAUNCHPLANE_URL}/requests/{number}/cancel", json={}, timeout=30)
+            if cancelled.status_code == 403:
+                status, _ = api.post(f"/requests/{number}/rollback/cancel", {"csrf_token": api.csrf()})
+            else:
+                status = cancelled.status_code
+            if status == 503:
+                sleep(3)
+                continue
+            if status not in {200, 202, 409}:
+                raise RuntimeError(f"Could not settle the scoped request {number} (HTTP {status}).")
+            request_ended(number, seconds=max(1, deadline - monotonic()))
+    raise RuntimeError("Launchplane still reports unfinished fixture requests.")
+
+
 def retire_lanes(api: JourneyAPI, name: str) -> None:
     from tests.bed import read_running
 
@@ -229,28 +253,8 @@ def retire_lanes(api: JourneyAPI, name: str) -> None:
         result = read_running()
         return None if result.get("host_errors") else result
 
-    def settle_requests() -> None:
-        deadline = monotonic() + 180
-        while monotonic() < deadline:
-            api.guard()
-            response = api.reader.get(f"{LAUNCHPLANE_URL}/requests", timeout=30)
-            response.raise_for_status()
-            pending = [oid(item["id"]) for item in response.json()["unfinished"] if item["product"] == name]
-            if not pending:
-                return
-            for number in pending:
-                cancelled = api.reader.post(f"{LAUNCHPLANE_URL}/requests/{number}/cancel", json={}, timeout=30)
-                if cancelled.status_code == 403:
-                    status, _ = api.post(f"/requests/{number}/rollback/cancel", {"csrf_token": api.csrf()})
-                else:
-                    status = cancelled.status_code
-                if status not in {200, 202, 409}:
-                    raise RuntimeError(f"Could not settle the scoped request {number} (HTTP {status}).")
-                request_ended(number, seconds=120)
-        raise RuntimeError("Launchplane still reports unfinished fixture requests.")
-
     hold_fixture(name)
-    settle_requests()
+    settle_requests(api, name)
     running = wait_for("full scratch inventory before retirement", inventory, seconds=65)
     lanes = {
         str(item["lane"])
@@ -260,7 +264,7 @@ def retire_lanes(api: JourneyAPI, name: str) -> None:
     }
     for lane in sorted(lanes):
         retire_with_its_data(name, lane)
-    settle_requests()
+    settle_requests(api, name)
     final = wait_for("full scratch readback after retirement", inventory, seconds=65)
     left = [
         item

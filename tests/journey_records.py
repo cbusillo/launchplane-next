@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import requests
+
 from tests.bed import CONTROL_SHELL, odoo_directory, odoo_shell, on_control
 from tests.watch import issue_bearer, revoke_bearer
 
@@ -82,6 +84,7 @@ print(json.dumps({"product": product, "host": attachment, "remaining": []}))
 """
 
 INSTALLATION = """
+import json
 import sys
 import requests
 
@@ -109,11 +112,14 @@ with requests.Session() as session:
         raise SystemExit(f"The existing merge App refused this repository-scoped token (HTTP {response.status_code}).")
     token = response.json()["token"]
     scoped = {"Authorization": f"Bearer {token}"}
-    actual = session.get(f"{root}/installation/repositories", headers=scoped, timeout=30, allow_redirects=False)
-    if actual.status_code != 200 or [row["full_name"] for row in actual.json()["repositories"]] != [repository]:
+    try:
+        actual = session.get(f"{root}/installation/repositories", headers=scoped, timeout=30, allow_redirects=False)
+        if actual.status_code != 200 or [row["full_name"] for row in actual.json()["repositories"]] != [repository]:
+            raise RuntimeError("The merge token was not limited to the Journey repository.")
+    except (Exception, KeyboardInterrupt, SystemExit):
         session.delete(f"{root}/installation/token", headers=scoped, timeout=30, allow_redirects=False)
-        raise SystemExit("The merge token was not limited to the Journey repository.")
-    print(token)
+        raise
+    print(json.dumps({"token": token, "revoke": f"{root}/installation/token"}))
 """
 
 REVOKE = """
@@ -171,11 +177,20 @@ def stage_merge(product: str, repo: str, repo_id: int, github: Path) -> None:
     )
     if scoped.returncode:
         raise RuntimeError(scoped.stderr.strip() or "The existing merge App did not mint a scoped token.")
-    on_control(
-        f"cd {directory} && umask 077 && cat > private/merge-fixture/installation-token && "
-        "chown --reference=private/reader/app-id private/merge-fixture/{fixture.json,installation-token}",
-        given=scoped.stdout,
-    )
+    issued = json.loads(scoped.stdout)
+    try:
+        on_control(
+            f"cd {directory} && umask 077 && cat > private/merge-fixture/installation-token && "
+            "chown --reference=private/reader/app-id private/merge-fixture/{fixture.json,installation-token}",
+            given=issued["token"],
+        )
+    except OSError, subprocess.SubprocessError, KeyboardInterrupt, SystemExit:
+        revoked = requests.delete(
+            issued["revoke"], headers={"Authorization": f"Bearer {issued['token']}"}, timeout=30, allow_redirects=False
+        )
+        if revoked.status_code not in (204, 401):
+            raise RuntimeError("Could not revoke the unstaged merge token.") from None
+        raise
 
 
 def clear_merge(product: str) -> None:
