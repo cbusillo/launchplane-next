@@ -208,7 +208,7 @@ def publish_review(
     ):
         raise Refused("Request a Prelaunch release from testing. A temporary hotfix needs a Live product.")
     if (
-        (product["director_standing"] and (intent is None or product["production_use"] == LIVE))
+        (intent is None and is_director_client(product["client_id"]))
         or not product["client_id"]
         or assignments(env, product) != reading.hosts
     ):
@@ -302,10 +302,12 @@ def has_current_client(intent: MoveRequest) -> bool:
 def opening_refusal(intent: MoveRequest, product: Product) -> str | None:
     if not has_current_client(intent):
         return CLIENT_CHANGED
-    if product["director_standing"] and product.production_use == LIVE:
-        return "Standing acceptance. No Client review."
-    if product.standing_first_live() and intent.release_production_use != FIRST_LIVE_RELEASE:
-        return "Request the tested build again for First live release."
+    if (
+        product.production_use != PRELAUNCH
+        and is_director_client(product["client_id"])
+        and intent.release_production_use != product.production_use
+    ):
+        return "Production use changed. Request the tested build again."
     return None
 
 
@@ -343,7 +345,7 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
         limit=1,
     )
     product: Product = row["product_id"]
-    if intent and product.standing_first_live():
+    if intent and is_director_client(product["client_id"]):
         answer: dict[str, JsonValue] = intent["saved_answer"] or {}
         invitation = answer.get("release_review")
         if not isinstance(invitation, dict) or invitation.get("refresh") != row.id:
@@ -472,7 +474,9 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
         return {"waiting": refusal, "next_actor": "Release requester"}
     if opening.refresh is not None:
         try:
-            return store.invitation_refresh(env, opening.refresh, product.ids[0], re_request_release=product.standing_first_live())
+            return store.invitation_refresh(
+                env, opening.refresh, product.ids[0], re_request_release=is_director_client(product["client_id"])
+            )
         except (Refused, CarriesASecret, ProductError) as error:
             return {"waiting": str(error), "next_actor": "Control administrator"}
     if opening.reading is None:
@@ -480,7 +484,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     try:
         with env.cr.savepoint():
             review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
-            if review.production_use == PRELAUNCH or product.standing_first_live():
+            if review.production_use == PRELAUNCH or is_director_client(product["client_id"]):
                 return release_with_standing_acceptance(store, review, opening.reading)
     except ReviewNotReady as error:
         return {"waiting": str(error), "next_actor": error.actor}
@@ -498,8 +502,6 @@ def release_with_standing_acceptance(store: RequestStore, review: ReleaseReview,
     actor = production_id(review.env, "admin")
     if not actor or not is_director(review.env(user=actor, su=False)):
         raise ReviewNotReady("Record the Director's account before releasing under standing acceptance.", "Control administrator")
-    if review.production_use == FIRST_LIVE_RELEASE and not is_director_client(review.env(user=actor, su=False), review["client_id"]):
-        raise ReviewNotReady("Standing acceptance needs the Director as the recorded Client.", "Control administrator")
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         raise ReviewNotReady(refusal, refusal_actor(refusal))
     proof = match_review(review, reading)
@@ -722,7 +724,7 @@ def lane_work_wait(blocker: MoveRequest, env: api.Environment) -> ReviewNotReady
 
 
 def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_work: bool = True) -> dict[str, JsonValue] | None:
-    if review["product_id"]["client_id"] != review["client_id"] or review["product_id"]["director_standing"]:
+    if review["product_id"]["client_id"] != review["client_id"] or is_director_client(review["client_id"]):
         return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
@@ -751,7 +753,7 @@ def can_read_invitation(env: api.Environment, review: ReleaseReview) -> bool:
     partner = env.user["partner_id"]
     return (
         review["client_id"] == partner == review["product_id"]["client_id"]
-        and not review["product_id"]["director_standing"]
+        and not is_director_client(review["client_id"])
         and review.production_use != PRELAUNCH
         and review["product_id"]["production_use"] != PRELAUNCH
     )

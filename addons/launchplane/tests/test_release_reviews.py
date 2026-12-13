@@ -329,11 +329,10 @@ class TestReleaseReviews(HttpCase):
         with self.store.release_permission(str(release.generation)) as refusal:
             self.assertIsNotNone(refusal)
 
-    def test_director_as_client_completes_the_first_live_release_from_testing(self) -> None:
+    def test_director_as_client_releases_the_first_and_next_live_build_from_testing(self) -> None:
         director = self._director()
-        director.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
         self.product.sudo().write({"client_id": director["partner_id"].id})
-        self.product.with_user(director).write({"production_use": PRELAUNCH, "director_standing": True})
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
         prelaunch = self._queue_prelaunch_release()
         self._finish_production(prelaunch)
         asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="First live")
@@ -377,12 +376,7 @@ class TestReleaseReviews(HttpCase):
                     [("product_id", "=", self.product.id), ("production_use", "=", FIRST_LIVE_RELEASE)]
                 )
             )
-            self.product.with_user(director).write({"releases_held": False, "director_standing": False})
-            previous = self._testing_request(BUILD)
-            self._finish_testing(previous, reading)
-            prior_review = records(self.env, ReleaseReview).browse(previous["saved_answer"]["release_review"]["review"])
-            self.assertFalse(prior_review.decision)
-            self.product.with_user(director).write({"director_standing": True})
+            self.product.with_user(director).write({"releases_held": False})
             admitted = self.store.admit(asked, self.env.uid, "first-live-request", agent=True)
             testing = records(self.env, MoveRequest).browse(admitted.id)
             self._finish_testing(
@@ -414,6 +408,28 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(self.product.production_use, FIRST_LIVE_RELEASE)
         self._finish_production(live_release, data_set="live")
         self.assertEqual(self.product.production_use, LIVE)
+
+        self._refresh_without_release_intent()
+        current = serving.model_copy(update={"generation": live_release.generation, "data_set": "live"})
+        next_build = asked.model_copy(update={"build": BASELINE, "release_changes": "Next build"})
+        next_proof = self._rollback_proof(current, BASELINE, "next-live")
+        next_reading = replace(reading, proof=next_proof, original=str(live_release.generation))
+        with (
+            patch.object(release_reviews, "try_lane_turn", return_value=True),
+            patch.object(release_reviews, "current_production", return_value=current),
+        ):
+            requested = self.store.admit(next_build, self.env.uid, "next-live", agent=True)
+            moved = records(self.env, MoveRequest).browse(requested.id)
+            self._finish_testing(moved, next_reading)
+        result = moved["saved_answer"]["release_review"]
+        self.assertTrue(result.get("standing_acceptance"), result)
+        queued = records(self.env, MoveRequest).browse(result["request"])
+        self.assertEqual(queued["release_review_id"]["decided_by_id"], director)
+        self.assertEqual(queued.build, moved.build)
+        self.assertFalse(queued["release_review_id"]["notice_id"])
+        with self.store.release_permission(str(queued.generation)) as refusal:
+            self.assertIsNone(refusal)
+        self._finish_production(queued)
 
     def _refresh_without_release_intent(self) -> None:
         refresh = self._testing_request(BUILD, refresh=True)
@@ -1256,14 +1272,6 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.NONE))
         self.assertFalse(records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("work", "=", Work.REFRESH)]))
 
-    def test_standing_acceptance_skips_observation_and_invitation(self) -> None:
-        self.client.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
-        self.product.write({"director_standing": True})
-        row = self._testing_request(BUILD)
-        self._finish_testing(row, AssertionError("Standing acceptance must not check for an invitation."))
-        self.assertIn("Standing acceptance", row["answer"]["release_review"]["waiting"])
-        self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]).ids, [self.number])
-
     def test_an_agent_opens_the_exact_release_under_their_name(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).unlink()
         with self._routine_publisher() as (agent, headers):
@@ -1870,8 +1878,10 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertIn("New invoice layout", page.text)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-        self.client.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
-        self.product.write({"director_standing": True})
+        director = self._director()
+        self.product.write({"client_id": director["partner_id"].id})
+        records(self.env, ReleaseReview).browse(self.number).write({"client_id": director["partner_id"].id})
+        self._sign_in(director)
         hidden = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertNotIn("New invoice layout", hidden.text)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
         with patch.object(release_reviews, "call_operation", self._socket):

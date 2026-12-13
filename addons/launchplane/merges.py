@@ -32,7 +32,7 @@ from launchplane.workflow import Publisher
 from . import inventory
 from .controllers import current, json_response
 from .event_intake import admit_event
-from .people import has_group
+from .people import has_group, is_director_client
 from .preview_idle import CLIENT_CHANGE, preview_link
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
@@ -127,7 +127,7 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
         if not internal:
             raise MergeRefused("Prelaunch uses standing acceptance. Merge the checked change without a Client review.")
         return row, source
-    if bool(row.director_standing) != internal or (internal and description.odoo):
+    if is_director_client(row["client_id"]) != internal or (internal and description.odoo):
         raise MergeRefused("This bed workflow needs the registered fixture and its recorded Client.")
     if internal and (
         row.public_address

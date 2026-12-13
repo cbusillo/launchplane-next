@@ -6,7 +6,7 @@ from odoo.exceptions import AccessError
 
 from launchplane.record import RELEASE_HELD, Refused, Stands
 
-from .people import has_group
+from .people import has_group, is_director_client
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
 from .requests import MoveRequest, records
 
@@ -152,12 +152,13 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
     if not user["active"] or has_group(env, "launchplane.group_agent"):
         # noinspection PyProtectedMember
         raise AccessError(env._("Only the product's signed-in Client can decide a release."))  # pyright: ignore[reportUnknownMemberType]
+    if is_director_client(user["partner_id"]):
+        return records(env, ReleaseReview).browse()
     partner = user["partner_id"].id
     scope = fields.Domain(
         [
             ("client_id", "=", partner),
             ("product_id.client_id", "=", partner),
-            ("product_id.director_standing", "=", False),
             ("production_use", "!=", PRELAUNCH),
             ("product_id.production_use", "!=", PRELAUNCH),
         ]

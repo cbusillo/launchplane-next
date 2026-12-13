@@ -170,7 +170,7 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
     if (
         product.production_use != PRELAUNCH
-        and not product.standing_first_live()
+        and not is_director_client(product["client_id"])
         and review
         and not review.decision
         and not review.temporary_hotfix
@@ -700,29 +700,21 @@ class RequestStore:
             registration, str(row.product), str(row.accepted_build), row.accepted_testing_data_set, snapshot, invited
         )
 
-    @classmethod
-    def release_refusal(cls, product: ProductRecord, review: ReleaseReview) -> str | None:
-        if product["client_id"] != review["client_id"] or (product["director_standing"] and review.production_use == LIVE):
+    @staticmethod
+    def release_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
+        if product["client_id"] != review["client_id"]:
             return "The recorded Client no longer authorizes this release."
         if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
             return "The product's production use changed. Request a new release."
-        if refusal := cls.standing_acceptance_refusal(product, review):
-            return refusal
+        if (review.production_use == PRELAUNCH or is_director_client(review["client_id"])) and not is_director(
+            review.env(user=review["decided_by_id"].id, su=False)
+        ):
+            return "This release needs the Director's standing acceptance."
         if review._superseded():  # pyright: ignore[reportPrivateUsage]
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
         return RELEASE_HELD if product["releases_held"] else None
-
-    @staticmethod
-    def standing_acceptance_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
-        if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
-            return "Prelaunch production needs the Director's standing acceptance."
-        if product["director_standing"] and review.production_use == FIRST_LIVE_RELEASE:
-            actor = review.env(user=review["decided_by_id"].id, su=False)
-            if not is_director_client(actor, review["client_id"]):
-                return "The First live release needs the Director's standing acceptance as Client."
-        return None
 
     @contextmanager
     def release_permission(self, generation: str) -> Generator[str | None]:
