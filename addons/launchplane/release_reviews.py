@@ -334,9 +334,10 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
         limit=1,
     )
     product: Product = row["product_id"]
-    if product.standing_first_live():
-        invitation = (intent["saved_answer"] or {}).get("release_review", {}) if intent else {}
-        if invitation.get("refresh") != row.id:
+    if intent and product.standing_first_live():
+        answer: dict[str, JsonValue] = intent["saved_answer"] or {}
+        invitation = answer.get("release_review")
+        if not isinstance(invitation, dict) or invitation.get("refresh") != row.id:
             return row.browse()
     return intent
 
