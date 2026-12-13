@@ -23,7 +23,17 @@ from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
-from launchplane.instance import InstanceState, LaneBuild, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance, Verdict
+from launchplane.instance import (
+    InstanceState,
+    LaneBuild,
+    LaneReading,
+    LaneRoute,
+    LoadedRoute,
+    RouteStatus,
+    RunningInstance,
+    Verdict,
+    WrittenRoute,
+)
 from launchplane.judge import Work
 from launchplane.product import Database
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Refused, Stands
@@ -31,13 +41,14 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 
-from .. import hotfix, moves, release_reviews, requests, rollback
+from .. import hotfix, moves, release_reviews, requests, rollback, self_move
 from ..backups import AcceptedRelease, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
 from ..boundary import process_secrets
 from ..controllers import current
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
+from ..release_reviews import current_production as read_current_production
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
@@ -520,27 +531,42 @@ class TestReleaseReviews(HttpCase):
         storage = Mock()
         storage.open.return_value = nullcontext(Mock())
         production = Mock()
-        production.read.return_value.lane.return_value.active = active
+        production_route = LaneRoute(
+            LoadedRoute(active.container, RouteStatus.ENABLED),
+            WrittenRoute(active.container, datetime.now(UTC), "", str(active.generation)),
+        )
+        serving = LaneReading(active.product, "production", production_route, instances=(active,))
+        production.read.return_value.lane.return_value = serving
         lanes = object.__new__(BedLanes)
         lanes.store = self.store
+        lanes.scratch = attached.connect.return_value
         with (
             patch.object(self.env.cr, "rollback"),
             patch.object(release_reviews, "lane_host", return_value=attached),
             patch.object(release_reviews.ProductionStorage, "for_product", return_value=storage),
             patch.object(release_reviews, "BedLanes", return_value=lanes),
             patch.object(release_reviews, "Lanes", return_value=production),
+            patch.object(self_move, "Lanes", return_value=production),
             patch.object(release_reviews, "TraefikProxy"),
+            patch.object(release_reviews, "current_production", read_current_production),
             patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=testing))),
             patch.object(lanes, "tested_proof") as restore,
         ):
             with TestCase.assertRaises(cast(TestCase, self), Stopped):
                 release_reviews.observe(self.env, self.product, BASELINE)
             reading = release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+                lanes.production_for_testing(active.product)
+            self._finish_testing(row, reading)
+            self.assertIn("review", row["answer"]["release_review"], row["answer"])
+            production.read.return_value.lane.return_value = replace(
+                serving, instances=(active.model_copy(update={"data_set": "unexpected"}),)
+            )
+            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+                release_reviews.current_production(self.env, reading)
         restore.assert_not_called()
         self.assertIsInstance(reading.proof, WebsiteInvitation)
 
-        with patch.object(release_reviews, "current_production", return_value=active):
-            self._finish_testing(row, reading)
         review = records(self.env, ReleaseReview).browse(row["answer"]["release_review"]["review"])
         self.assertFalse(review["backup_id"])
         self.assertEqual(review["testing_id"], row)
