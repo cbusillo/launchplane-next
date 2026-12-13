@@ -2074,20 +2074,62 @@ class TestReleaseReviews(HttpCase):
                 headers={"Idempotency-Key": str(values["key"])},
             )
 
-    def test_stateless_rollback_needs_the_tested_earlier_build_and_a_checked_production_backup(self) -> None:
+    def _website_candidate(self) -> tuple[MoveRequest, ReleaseReading]:
         self.product["description"] = {}
         baseline = self.production_source.model_copy(update={"data_set": None})
         proof = WebsiteInvitation(self.product.ids[0], baseline.product, BUILD, self.proof.invited_at)
         with patch.object(release_reviews, "current_production", return_value=baseline):
             first = release_reviews.publish_review(self.env, self.product, replace(self.reading, proof=proof), "First website build")
         target = self._checked_release(first, proof, None)
-        serving = baseline.model_copy(update={"build": BUILD, "generation": target.generation})
         testing = self._testing_request(BASELINE, requested=False)
         testing.stands = Stands.DONE
         second_proof = replace(proof, build=BASELINE)
         second_reading = replace(
             self.reading, proof=second_proof, testing=str(testing.generation), baseline=BUILD, original=str(target.generation)
         )
+        return target, second_reading
+
+    def test_website_hotfix_keeps_the_accepted_fallback_without_a_database_restore(self) -> None:
+        target, reading = self._website_candidate()
+        serving = self.production_source.model_copy(update={"data_set": None, "build": BUILD, "generation": target.generation})
+        actor = self.env(user=self._director().ids[0], su=False)
+        with patch.object(release_reviews, "current_production", return_value=serving):
+            opened = hotfix.keep_hotfix(reading, "Checkout is down", "website-hotfix", actor.uid)
+        self.assertEqual(opened.status, 202)
+        row = records(self.env, MoveRequest).search(
+            [("release_review_id.temporary_hotfix", "=", True), ("product_id", "=", self.product.id)]
+        )
+        accepted = self.store.accepted_release(str(row.generation))
+        if accepted is None:
+            raise AssertionError("The website hotfix did not reach the worker.")
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        backup = Mock()
+        self.assertEqual(lanes.require_release_start(accepted, serving, str(row.generation), backup), reading.proof)
+        backup.assert_called_once()
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The worker could not take the website hotfix.")
+        self.store.end(taken.attempt, Stands.DONE, {"outcome": Outcome.SWITCHED, "build": BASELINE}, None, decided=Verdict.COMMITTED)
+        self._sign_in(self.client)
+        live = serving.model_copy(update={"build": BASELINE, "generation": row.generation})
+        with (
+            patch.object(release_reviews, "call_operation", side_effect=self._socket),
+            patch.object(rollback, "read_production", return_value=(live, True)),
+            patch.object(rollback, "rejection_store", return_value=self.store),
+        ):
+            rejected = self._post("reject", number=row["release_review_id"].id, reason="Orders still fail.")
+        self.assertEqual(rejected.status_code, 202, rejected.text)
+        undo = records(self.env, MoveRequest).browse(rejected.json()["request"])
+        self.assertEqual(undo["rollback_to_id"], target)
+        self.assertIsNotNone(self.store.accepted_release(str(undo.generation)))
+
+    def test_stateless_rollback_needs_the_tested_earlier_build_and_a_checked_production_backup(self) -> None:
+        target, second_reading = self._website_candidate()
+        baseline = self.production_source.model_copy(update={"data_set": None})
+        serving = baseline.model_copy(update={"build": BUILD, "generation": target.generation})
+        second_proof = second_reading.proof
+        proof = replace(second_proof, build=BUILD)
         with patch.object(release_reviews, "current_production", return_value=serving):
             second = release_reviews.publish_review(self.env, self.product, second_reading, "Second website build")
         original = self._checked_release(second, second_proof, None)
