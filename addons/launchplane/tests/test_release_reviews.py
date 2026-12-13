@@ -1928,6 +1928,19 @@ class TestReleaseReviews(HttpCase):
             baseline=str(row.build),
             original=str(row.generation),
         )
+        with (
+            patch.object(hotfix, "observe", return_value=reading),
+            patch.object(release_reviews, "current_production", return_value=serving),
+        ):
+            refused = hotfix.hotfix_from_session(
+                actor,
+                {"product": str(self.product.name), "build": proof.build, "reason": "Restore search", "key": "prelaunch-fallback"},
+            )
+        self.assertEqual(refused.status, 409, refused.body)
+        self.assertFalse(
+            records(self.env, ReleaseReview).search([("product_id", "=", self.product.id), ("temporary_hotfix", "=", True)])
+        )
+
         with patch.object(release_reviews, "current_production", return_value=serving):
             later = release_reviews.publish_review(self.env, self.product, reading, "Another live release")
         later_release = self._checked_release(later, proof, "second-live")
