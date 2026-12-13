@@ -7,6 +7,7 @@ from functools import partial
 from hashlib import sha256
 from http import HTTPStatus
 from pathlib import Path
+from re import escape
 from runpy import run_path
 from typing import Any, cast
 from unittest import TestCase
@@ -57,7 +58,7 @@ from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
-from ..store import RequestStore, set_testing_hold, try_lane_turn
+from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, set_testing_hold, try_lane_turn
 from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
@@ -2126,15 +2127,34 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertEqual(self.store.rollback_target(row), fixture.target)
 
-    def test_director_can_roll_back_the_first_live_release_to_its_prelaunch_baseline(self) -> None:
+    def _first_live_rollback_fixture(self, director: models.BaseModel) -> RollbackFixture:
         fixture = self._rollback_fixture()
-        director = self._director()
         fixture.target["release_review_id"].write({"production_use": PRELAUNCH, "decided_by_id": director.id})
         fixture.target.write({"asked_by_id": director.id})
         fixture.original["release_review_id"].write({"production_use": FIRST_LIVE_RELEASE})
-        with self.store.release_permission(str(fixture.target.generation)) as refusal:
-            self.assertIsNotNone(refusal)
+        return fixture
+
+    def test_rollback_refuses_prelaunch_standing_acceptance_outside_prelaunch(self) -> None:
+        director = self._director()
+        fixture = self._first_live_rollback_fixture(director)
         actor = self.env(user=director.ids[0], su=False)
+        for production_use in (FIRST_LIVE_RELEASE, LIVE):
+            self.product.sudo().write({"production_use": production_use})
+            with (
+                patch.object(rollback, "read_production", return_value=(fixture.active, True)) as production,
+                patch.object(rollback, "observe", return_value=fixture.reading) as testing,
+            ):
+                result = rollback.rollback_from_session(actor, self._rollback_args(fixture.original))
+            self.assertEqual(result.status, 409, result.body)
+            self.assertIn(NO_EARLIER_ACCEPTANCE, str(result.body))
+            production.assert_not_called()
+            testing.assert_not_called()
+            self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)]))
+
+    def _queue_prelaunch_rollback(self, fixture: RollbackFixture, actor: api.Environment) -> MoveRequest:
+        self.product.sudo().write({"production_use": PRELAUNCH})
+        fixture.original["release_review_id"].write({"production_use": PRELAUNCH, "decided_by_id": actor.uid})
+        fixture.original.write({"asked_by_id": actor.uid})
         with (
             patch.object(rollback, "read_production", return_value=(fixture.active, True)),
             patch.object(rollback, "observe", return_value=fixture.reading),
@@ -2148,7 +2168,23 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(row["rollback_to_id"], fixture.target)
         with self.store.release_permission(str(row.generation)) as refusal:
             self.assertIsNone(refusal)
+        return row
+
+    def test_a_queued_prelaunch_fallback_loses_permission_when_the_product_is_live(self) -> None:
+        director = self._director()
+        fixture = self._first_live_rollback_fixture(director)
+        row = self._queue_prelaunch_rollback(fixture, self.env(user=director.ids[0], su=False))
+        self.product.sudo().write({"production_use": LIVE})
+        with self.store.release_permission(str(row.generation)) as refusal:
+            self.assertEqual(refusal, NO_EARLIER_ACCEPTANCE)
+
+    def test_hotfix_and_rollback_refuse_a_historical_prelaunch_fallback(self) -> None:
+        director = self._director()
+        fixture = self._first_live_rollback_fixture(director)
+        actor = self.env(user=director.ids[0], su=False)
+        row = self._queue_prelaunch_rollback(fixture, actor)
         self._finish_production(row, data_set="first-fallback")
+        self.product.sudo().write({"production_use": LIVE})
         serving = fixture.active.model_copy(update={"build": row.build, "generation": row.generation, "data_set": "first-fallback"})
         proof = self._rollback_proof(serving, str(fixture.original.build), "second-live")
         testing = self._testing_request(proof.build, requested=False)
@@ -2176,8 +2212,8 @@ class TestReleaseReviews(HttpCase):
         with patch.object(release_reviews, "current_production", return_value=serving):
             later = release_reviews.publish_review(self.env, self.product, reading, "Another live release")
         later_release = self._checked_release(later, proof, "second-live")
-        self.assertEqual(self.store.rollback_target(later_release), fixture.target)
-        self.assertIsNone(self.store.release_refusal(self.product, fixture.target["release_review_id"], rollback_from=later_release))
+        with cast(TestCase, self).assertRaisesRegex(Refused, escape(NO_EARLIER_ACCEPTANCE)):
+            self.store.rollback_target(later_release)
 
     def test_declining_go_live_does_not_reject_an_internal_prelaunch_release(self) -> None:
         self.product.sudo().write({"production_use": PRELAUNCH})
@@ -2304,7 +2340,7 @@ class TestReleaseReviews(HttpCase):
 
     def test_rollback_stops_and_names_the_director_when_the_earlier_build_fails_on_current_data(self) -> None:
         fixture = self._rollback_fixture()
-        with cast(TestCase, self).assertRaisesRegex(Refused, "no earlier verified Client-accepted release"):
+        with cast(TestCase, self).assertRaisesRegex(Refused, escape(NO_EARLIER_ACCEPTANCE)):
             self.store.rollback_target(fixture.target)
         actor = self.env(user=self._director().ids[0], su=False)
         values = self._rollback_args(fixture.original)
@@ -2390,3 +2426,9 @@ class TestReleaseReviews(HttpCase):
             self.assertNotEqual(body.get("next_actor"), "Testing operator")
             test.assert_not_called()
             self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)]))
+
+            self.product.sudo().write({"client_id": director["partner_id"].id})
+            reassigned = rollback.rollback_from_session(actor, values)
+            self.assertEqual(reassigned.status, 409, reassigned.body)
+            self.assertIn(NO_EARLIER_ACCEPTANCE, str(reassigned.body))
+            test.assert_not_called()

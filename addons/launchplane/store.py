@@ -99,6 +99,8 @@ from .requests import (
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_lock
 from .status import lane_owners
 
+NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the current Client."
+
 
 def lock_request_key(env: api.Environment, digest: str) -> None:
     env.cr.execute("SELECT pg_advisory_xact_lock(1, hashtext(%s))", [digest])  # pyright: ignore[reportUnknownMemberType]
@@ -516,21 +518,10 @@ class RequestStore:
             raise Refused("The production request does not match its Client decision.")
         return review
 
-    @staticmethod
-    def is_prelaunch_fallback(original: MoveRequest | None, review: ReleaseReview) -> bool:
-        if not original or review.production_use != PRELAUNCH:
-            return False
-        current: ReleaseReview = original["release_review_id"]
-        baseline: MoveRequest = current["baseline_id"]
-        return current.production_use == FIRST_LIVE_RELEASE or bool(
-            baseline["rollback_of_id"] and baseline["rollback_to_id"]["release_review_id"] == review
-        )
-
     @classmethod
-    def checked_acceptance(
-        cls, previous: MoveRequest, client: models.BaseModel, *, rollback_from: MoveRequest | None = None
-    ) -> MoveRequest:
+    def checked_acceptance(cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
         product = previous["product_id"]
+        client = product["client_id"]
         while previous:
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
@@ -539,18 +530,18 @@ class RequestStore:
             if target != previous:
                 cls.checked_data(target)
             review = cls.review_binding(target)
-            if (
-                target["product_id"] != product
-                or target.build != previous.build
-                or (review["client_id"] != client and not cls.is_prelaunch_fallback(rollback_from, review))
-            ):
-                raise Refused("The earlier release is no longer authorized by this product's Client.")
+            if target["product_id"] != product or target.build != previous.build:
+                raise Refused("The earlier release does not match the recorded production build.")
+            if review.production_use == PRELAUNCH and product["production_use"] != PRELAUNCH:
+                break
+            if review["client_id"] != client:
+                break
             if review.decision == "accept":
                 return target
             if not review.temporary_hotfix:
                 break
             previous = cls.release_baseline(previous, review)
-        raise Refused("There is no earlier verified Client-accepted release.")
+        raise Refused(missing_acceptance)
 
     @staticmethod
     def release_baseline(row: MoveRequest, review: ReleaseReview) -> MoveRequest:
@@ -562,14 +553,14 @@ class RequestStore:
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
-            raise Refused("There is no earlier verified Client-accepted release.")
+            raise Refused(NO_EARLIER_ACCEPTANCE)
         return previous
 
     @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
         cls.checked_data(original)
         review = cls.review_binding(original)
-        return cls.checked_acceptance(cls.release_baseline(original, review), review["client_id"], rollback_from=original)
+        return cls.checked_acceptance(cls.release_baseline(original, review))
 
     def accepted_release(self, generation: str) -> AcceptedRelease | None:
         with self.transaction() as env:
@@ -674,16 +665,12 @@ class RequestStore:
         )
 
     @classmethod
-    def release_refusal(
-        cls, product: ProductRecord, review: ReleaseReview, *, rollback_from: MoveRequest | None = None
-    ) -> str | None:
-        fallback = cls.is_prelaunch_fallback(rollback_from, review)
-        authority: ReleaseReview = rollback_from["release_review_id"] if fallback and rollback_from else review
-        if product["client_id"] != authority["client_id"] or (product["director_standing"] and authority.production_use == LIVE):
+    def release_refusal(cls, product: ProductRecord, review: ReleaseReview) -> str | None:
+        if product["client_id"] != review["client_id"] or (product["director_standing"] and review.production_use == LIVE):
             return "The recorded Client no longer authorizes this release."
-        if not authority._matches_production_use():  # pyright: ignore[reportPrivateUsage]
+        if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
             return "The product's production use changed. Request a new release."
-        if refusal := cls.standing_acceptance_refusal(product, review, authority):
+        if refusal := cls.standing_acceptance_refusal(product, review):
             return refusal
         if review._superseded():  # pyright: ignore[reportPrivateUsage]
             return "This acceptance was superseded by a rollback."
@@ -692,12 +679,12 @@ class RequestStore:
         return RELEASE_HELD if product["releases_held"] else None
 
     @staticmethod
-    def standing_acceptance_refusal(product: ProductRecord, review: ReleaseReview, authority: ReleaseReview) -> str | None:
+    def standing_acceptance_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
         if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
             return "Prelaunch production needs the Director's standing acceptance."
-        if product["director_standing"] and authority.production_use == FIRST_LIVE_RELEASE:
-            actor = authority.env(user=authority["decided_by_id"].id, su=False)
-            if not is_director_client(actor, authority["client_id"]):
+        if product["director_standing"] and review.production_use == FIRST_LIVE_RELEASE:
+            actor = review.env(user=review["decided_by_id"].id, su=False)
+            if not is_director_client(actor, review["client_id"]):
                 return "The First live release needs the Director's standing acceptance as Client."
         return None
 
@@ -732,7 +719,7 @@ class RequestStore:
             if row.stands == Stands.REPLACED:
                 yield "A newer accepted release replaced this request."
             else:
-                yield self.release_refusal(product, review, rollback_from=row["rollback_of_id"])
+                yield self.release_refusal(product, review)
 
     def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
         env = review.env
