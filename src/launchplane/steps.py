@@ -373,6 +373,12 @@ class StopPart:
 
 
 @dataclass(frozen=True)
+class SetAside:
+    data_set: str
+    generation: str
+
+
+@dataclass(frozen=True)
 class StopDatabase:
     container: str
 
@@ -539,6 +545,7 @@ type Action = (
     | AwaitBackgroundService
     | StopPart
     | StopDatabase
+    | SetAside
     | StartStopped
     | ReadLog
 )

@@ -109,6 +109,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.Update: lambda step: f"update the data of {step.use.data_set} in {step.container}",
     steps.AwaitBackgroundService: lambda step: f"watch the background service {step.container} stay up",
     steps.StopPart: lambda step: f"stop {step.container}",
+    steps.SetAside: lambda step: f"set aside the retired production data set {step.data_set}",
     steps.StopDatabase: lambda step: f"stop the database {step.container}",
     steps.StartStopped: lambda step: f"start {step.container}",
     steps.ReadLog: lambda step: f"read the log of {step.container}",

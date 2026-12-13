@@ -30,7 +30,6 @@ from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
     FirstStartState,
-    InstanceState,
     LaneBuild,
     LaneReading,
     LaneRoute,
@@ -42,6 +41,7 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Judgement, Work, is_loaded_as_written, serving_data_set
+from launchplane.maintenance import next_to_stop
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step
 from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
@@ -64,7 +64,7 @@ from launchplane.steps import (
     RestoreDataSet,
     RetireResult,
     SavePreviewSource,
-    StopDatabase,
+    SetAside,
     Switch,
     Update,
     UpdateRefused,
@@ -137,12 +137,23 @@ def retirement_step(lane: LaneReading, data: str | None, step: Step[RetireResult
         return step
     if not pair or not isinstance(pair.generation, str) or pair.initializer or pair.other_generations:
         raise Stopped("Confirm the production data set before retiring it.")
-    if isinstance(step, Done) and isinstance(step.answer, RetireResult):
-        for database in pair.databases:
-            if database.state != InstanceState.STOPPED:
-                return StopDatabase(database.container)
-        step.answer.set_aside_generation = pair.generation
+    result = step.answer if isinstance(step, Done) and isinstance(step.answer, RetireResult) else None
+    if not pair.set_aside and (result or isinstance(step, Initialize)):
+        return next_to_stop(lane) or SetAside(data, pair.generation)
+    if result:
+        result.set_aside_generation = pair.generation
     return step
+
+
+def removed_production_route(row: MoveRequest) -> bool:
+    attempts = records(row.env, MoveRequest).search(
+        [("retire_release_id", "=", row["retire_release_id"].id), ("host_id", "=", row["host_id"].id)]
+    )
+    return any(
+        line.action is not None and line.action.to is None and (line.is_own or (attempt.ids == row.ids and line.has_no_answer))
+        for attempt in attempts
+        for line in with_history(attempt).events
+    )
 
 
 class BedLanes(Lanes):
@@ -175,9 +186,7 @@ class BedLanes(Lanes):
             registration = original["product_id"].id
             data = self.store.checked_data(original)
             expected = original.generation, original.build, data
-            removed = any(
-                line.action and line.action.to is None and (line.is_own or line.has_no_answer) for line in with_history(row).events
-            )
+            removed = removed_production_route(row)
         read, judge = self.judging(product, lane, self.store.product(product), Work.RETIRE)
         before = read()
         active = before.active
@@ -196,14 +205,12 @@ class BedLanes(Lanes):
             step = decide_retire(judged, None, done, cancel)
             return retirement_step(current, data, step)
 
-        result = settle(read, judge, decide, partial(self.take_retirement, before), witness)
-        if data and result.set_aside_generation:
-            witness.hold()
-            self.scratch.mark_set_aside(product, lane, data, result.set_aside_generation)
-            witness.tell(f"set aside the retired production data set {data}", None)
-        return result
+        return settle(read, judge, decide, partial(self.take_retirement, before), witness)
 
     def take_retirement(self, lane: LaneReading, action: Action, by: Witness) -> HostEvent:
+        if isinstance(action, SetAside):
+            self.scratch.mark_set_aside(lane.product, lane.lane, action.data_set, action.generation)
+            return action
         if not isinstance(action, EditRoute):
             return self.take(action, by)
         from .preview_idle import confirm_quiet_production

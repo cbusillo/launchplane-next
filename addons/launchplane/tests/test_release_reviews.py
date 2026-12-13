@@ -26,7 +26,7 @@ import launchplane.instance as instance
 from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostError, DockerVolumeSummary, data_sets_from
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
 from launchplane.guest_backup import GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
@@ -46,7 +46,7 @@ from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Ref
 from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
-from launchplane.worker import of_every_attempt
+from launchplane.worker import Worker, of_every_attempt
 
 from .. import hotfix, moves, release_reviews, requests, rollback, self_move
 from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
@@ -732,8 +732,20 @@ class TestReleaseReviews(HttpCase):
         host.read_log_tail.return_value = json.dumps({"RequestHost": address, "StartUTC": now.isoformat()})
         with cast(TestCase, self).assertRaises(Stopped):
             retire()
+        host.read_log_tail.return_value = json.dumps({"RequestHost": address, "StartUTC": (now - timedelta(hours=2)).isoformat()})
+        with cast(TestCase, self).assertRaises(Stopped):
+            retire()
+        visit = json.dumps({"RequestHost": address, "StartUTC": (now - timedelta(minutes=30)).isoformat()})
+
+        def hold_while_reading(*_args: object, **_kwargs: object) -> str:
+            set_testing_hold(self.env, self.product, True)
+            return visit
+
+        with patch.object(host, "read_log_tail", side_effect=hold_while_reading), cast(TestCase, self).assertRaises(Stopped):
+            retire()
+        set_testing_hold(self.env, self.product, False)
         proxy.edit.assert_not_called()
-        host.read_log_tail.return_value = json.dumps({"RequestHost": address, "StartUTC": (now - timedelta(minutes=30)).isoformat()})
+        host.read_log_tail.return_value = visit
 
         def remove_route(*_args: object) -> None:
             proxy.read.return_value = instance.ProxySeen(True, True)
@@ -748,20 +760,32 @@ class TestReleaseReviews(HttpCase):
             stopped = database.model_copy(update={"state": InstanceState.STOPPED})
             inventory.data_sets[:] = [data.model_copy(update={"databases": (stopped,)})]
 
-        def mark(name: str, *, labels: dict[str, str]) -> Mock:
+        def mark(volume_name: str, *, labels: dict[str, str]) -> Mock:
             self.assertTrue(inventory.data_sets[0].writers_stopped)
-            volume = DockerVolumeSummary.model_validate({"Name": name, "Labels": labels})
+            volume = DockerVolumeSummary.model_validate({"Name": volume_name, "Labels": labels})
             inventory.data_sets[:] = data_sets_from([], [], [volume], {})
             return Mock(attrs={"Labels": labels})
 
         host.retire_instance.side_effect = remove_instance
-        host.stop_database.side_effect = stop_database
         host.mark_set_aside.side_effect = partial(ContainerHost.mark_set_aside, host)
         host.client.volumes.create.side_effect = mark
-        result = retire()
+        worker = Worker(store, lanes, host)
+        queued = requests.as_request(request)
+        recorded = worker.witness_of(queued, taken.attempt, lambda: True, again=False)
+        host.stop_database.side_effect = ContainerHostRefused("The database is still stopping.")
+        interrupted = worker.ending_of(queued, taken.attempt, recorded, again=False)
+        self.assertEqual(interrupted.stands, Stands.FAILED)
+        store.end(taken.attempt, interrupted.stands, None, interrupted.error)
+        retry = moves.admit_retirement(self.env(user=director), name, release.ids[0], "retry")
+        resumed = store.take_up(retry.ids[0])
+        if not resumed:
+            raise AssertionError("The interrupted retirement could not resume.")
+        host.stop_database.side_effect = stop_database
+        result = lanes.retire(name, "production", witness=Witness(generation=str(retry.generation), attempt=resumed.attempt))
+        proxy.edit.assert_called_once()
         self.assertEqual(result.kept_data_sets, [data.data_set])
         host.delete_data_set.assert_not_called()
-        store.end(taken.attempt, Stands.DONE, result.model_dump(mode="json"), None)
+        store.end(resumed.attempt, Stands.DONE, result.model_dump(mode="json"), None)
         self.assertFalse(store.has_completed_production(self.env, self.product.ids[0]))
         with cast(TestCase, self).assertRaises(Refused):
             moves.admit_retirement(self.env(user=director), name, release.ids[0], "another-key")

@@ -182,7 +182,7 @@ For Odoo, the tested build must serve from a data set whose clean first start co
 
 ### Retire a Prelaunch rehearsal
 
-The signed-in Director can retire a never-live production lane. Confirm with the Client and staff that nobody is using it and that everything needed has another copy. Post the current production request number as `number`, `unused=yes`, `copies_safe=yes` and a CSRF token to `/lanes/<product>/production/retire-prelaunch` with an `Idempotency-Key` header. Poll the returned request. Reuse the key to read the same request.
+The signed-in Director can retire a never-live production lane. Confirm with the Client and staff that nobody is using it and that everything needed has another copy. Post the current production request number as `number`, `unused=yes`, `copies_safe=yes` and a CSRF token to `/lanes/<product>/production/retire-prelaunch` with an `Idempotency-Key` header. Poll the returned request. Reuse the key to read the same request. If the request failed after removing the route, retry with a new key for that release. Launchplane verifies the earlier removal before continuing.
 
 A testing hold, other production work or a committed Client release prevents retirement. The worker checks the serving release and requires a recorded visit on its current route followed by 15 quiet minutes. Prelaunch routes log visit times and hostnames like previews. For an older route without visit logging, request a new Prelaunch build first. If no visit is recorded, open the site once and let it go idle. For a database, refresh testing first to verify a matching PBS backup less than a day old.
 
