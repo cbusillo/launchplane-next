@@ -325,13 +325,16 @@ class TestReleaseReviews(HttpCase):
         active = self.production_source.model_copy(
             update={"product": name, "build": BUILD, "generation": row.generation, "lane": "testing", "data_set": original}
         )
+        database = instance.DataSetDatabase(
+            container="testing-postgresql", state=InstanceState.RUNNING, networks=(), accepts_connections=True
+        )
         data = instance.DataSet(
             product=name,
             lane="testing",
             data_set=str(active.data_set),
             networks=(),
             volumes=(),
-            databases=(),
+            databases=(database,),
             generation=str(row.generation),
             first_start_generation=str(row.generation),
         )
@@ -368,13 +371,14 @@ class TestReleaseReviews(HttpCase):
             production.read.return_value.lane.return_value = empty
             with cast(TestCase, self).assertRaises(ReviewNotReady):
                 release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+            unread = instance.Unread(asked="First-start commit", why="Database connection lost.")
+            testing.return_value = replace(seeded, data_sets=(data.model_copy(update={"commit_seen": unread}),))
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                release_reviews.observe(self.env, self.product, BUILD, inviting=True)
             committed = data.model_copy(update={"commit_seen": True})
             testing.return_value = replace(seeded, data_sets=(committed,))
             release_reviews.observe(self.env, self.product, BUILD, inviting=True)
 
-            database = instance.DataSetDatabase(
-                container="testing-postgresql", state=InstanceState.RUNNING, networks=(), accepts_connections=True
-            )
             copy = data.model_copy(
                 update={
                     "data_set": "updated-testing",

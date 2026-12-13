@@ -180,15 +180,18 @@ class BedLanes(Lanes):
     def testing_initialized(self, testing: LaneReading) -> bool:
         data_set = serving_data_set(testing)
         pair = testing.data_set(data_set) if isinstance(data_set, str) else None
-        if pair is None:
+        if pair is None or pair.set_aside or not (pair.first_start_generation or pair.copy_of):
             return False
+        state = pair.first_start_state()
+        if isinstance(state, Unread):
+            raise RefreshWaiting(str(state), "Testing operator")
+        if len(pair.databases) != 1 or pair.databases[0].accepts_connections is not True:
+            raise RefreshWaiting("Waiting to read the testing database's first-start commit.", "Testing operator")
         if pair.first_start_generation:
-            return pair.generation == pair.first_start_generation and pair.first_start_state() is FirstStartState.COMMITTED
-        if not pair.copy_of or len(pair.databases) != 1 or pair.set_aside:
-            return False
+            return pair.generation == pair.first_start_generation and state is FirstStartState.COMMITTED
         database = pair.databases[0]
         # Older intermediate copies can be retired. The commit in the serving database still names its first-start pair.
-        return bool(database.accepts_connections) and any(
+        return any(
             origin.first_start_generation
             and origin.generation == origin.first_start_generation
             and not origin.set_aside
