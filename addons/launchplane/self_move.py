@@ -177,16 +177,24 @@ class BedLanes(Lanes):
             raise Stopped("The requested build must pass testing before its invitation.")
         return testing
 
-    @staticmethod
-    def require_initialized_testing(testing: LaneReading) -> None:
+    def testing_initialized(self, testing: LaneReading) -> bool:
         data_set = serving_data_set(testing)
         pair = testing.data_set(data_set) if isinstance(data_set, str) else None
-        if (
-            pair is None
-            or pair.generation != pair.first_start_generation
-            or pair.first_start_state() is not FirstStartState.COMMITTED
-        ):
-            raise RefreshWaiting("Testing must prove a clean initialization before the first Prelaunch release.", "Testing operator")
+        if pair is None:
+            return False
+        if pair.first_start_generation:
+            return pair.generation == pair.first_start_generation and pair.first_start_state() is FirstStartState.COMMITTED
+        if not pair.copy_of or len(pair.databases) != 1 or pair.set_aside:
+            return False
+        database = pair.databases[0]
+        # Older intermediate copies can be retired. The commit in the serving database still names its first-start pair.
+        return bool(database.accepts_connections) and any(
+            origin.first_start_generation
+            and origin.generation == origin.first_start_generation
+            and not origin.set_aside
+            and self.scratch.first_start_committed(database.container, origin.data_set) is True
+            for origin in testing.data_sets
+        )
 
     def tested_proof(
         self, testing: LaneReading, registration: int, build: str, at: datetime, *, production: RunningInstance | None = None
@@ -676,16 +684,17 @@ class BedLanes(Lanes):
         reading = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
         active = reading.active
         verdict = self.gate(witness).verdict(reading.web_address, generation).verdict
+        needs_source = verdict is Verdict.NONE and not witness.cancel_asked()
+        if needs_source:
+            self.check_refresh_source(request, description, reading)
+            if self.empty_prelaunch_source(request):
+                return no_production_data(reading, witness)
         if verdict is Verdict.COMMITTED:
             description = self.store.staged_refresh_settings(request, self.store.product(product))
         else:
             self.check_deployment_room(product, lane, description, witness)
             self.scratch.discard_restores(product, lane, generation)
-        replica: Snapshot | None = None
-        if verdict is Verdict.NONE and not witness.cancel_asked():
-            replica = self.refresh_source(request, description, reading, witness)
-            if replica is None:
-                return no_production_data(reading, witness)
+        replica = self.backup_for_refresh(request, witness) if needs_source else None
         target = LaneBuild(
             product=product,
             lane=lane,
@@ -725,14 +734,12 @@ class BedLanes(Lanes):
         if result.outcome == Outcome.SWITCHED:
             self.confirm_refresh(request, result, witness)
 
-    def refresh_source(self, request: Request, description: Product, reading: LaneReading, witness: Witness) -> Snapshot | None:
+    def check_refresh_source(self, request: Request, description: Product, reading: LaneReading) -> None:
         self.check_hold(request, self.store.refresh_hold(request.generation))
         if description.database is None:
             raise Stopped("This product has no testing data to refresh.")
         if description.odoo is None:
             raise Stopped("This product does not declare how to scrub a restored data set.")
-        if self.empty_prelaunch_source(request):
-            return None
         if isinstance(observed := serving_data_set(reading), Unread):
             raise RefreshWaiting(str(observed), "Testing operator")
         if reading.route.in_maintenance:
@@ -740,7 +747,6 @@ class BedLanes(Lanes):
         active = reading.active
         if active is None or not active.build or request.build not in (None, active.build):
             raise RefreshWaiting("Testing needs the requested verified build before its data can be refreshed.", "Testing operator")
-        return self.backup_for_refresh(request, witness)
 
     def empty_prelaunch_source(self, request: Request) -> bool:
         with self.store.transaction() as env:
