@@ -189,15 +189,18 @@ class TestHome(TransactionCase):
             self.assertFalse(production["backup_status"])
             self.assertFalse(production["last_backup"])
 
-    def test_home_distinguishes_prelaunch_until_the_first_live_release_commits(self) -> None:
+    def test_home_distinguishes_prelaunch_from_live_without_changing_site_health(self) -> None:
         product = self._product("rehearsal")
+        product.public_address = "https://example.com"
+        at = datetime.now(UTC).replace(microsecond=0)
+        home.save_public_checks(self.env, home.public_targets(self.env), {product.ids[0]: Result(Outcome.HEALTHY, at=at)})
         labels = dict(PRODUCTION_USES)
         with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Offline")):
             for use in (PRELAUNCH, FIRST_LIVE_RELEASE, LIVE):
                 product.production_use = use
                 row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
                 self.assertEqual(row["stage"], labels[use] if use != LIVE else "")
-                self.assertFalse(row["production"]["label"])
+                self.assertEqual(row["production"]["label"], Outcome.HEALTHY)
 
     def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
         product = self._product(PRODUCT)

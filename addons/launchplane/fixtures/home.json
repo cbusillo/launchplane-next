@@ -23,6 +23,7 @@
         },
         {
             "id": "cm-odoo",
+            "stage": "Prelaunch",
             "name": "Cell Mechanic Odoo",
             "kind": "Odoo",
             "client": "Cell Mechanic",

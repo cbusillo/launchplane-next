@@ -37,8 +37,8 @@
                     <span t-if="row.changed" class="lp_home_dot" t-att-aria-label="this.sinceTitle.replace('Since ', 'Changed since ')"/>
                 </span>
                 <span class="lp_home_identity">
-                    <span>
-                        <strong class="lp_home_ellipsis" t-out="row.name"/>
+                    <span class="overflow-hidden">
+                        <strong class="d-block lp_home_ellipsis" t-out="row.name"/>
                         <small t-if="row.stage" class="d-block lp_home_muted" t-out="row.stage"/>
                     </span>
                     <span class="lp_home_kind">

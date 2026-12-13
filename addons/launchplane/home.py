@@ -427,7 +427,7 @@ def product_row(
         "id": product_id,
         "name": product.display_name,
         "kind": kind,
-        "stage": "" if details.production_use == LIVE else dict(PRODUCTION_USES)[str(details.production_use)],
+        "stage": "" if details.production_use == LIVE else dict(PRODUCTION_USES).get(str(details.production_use), ""),
         "client": product["client_id"].name or "",
         "testing": testing,
         "production": production,
