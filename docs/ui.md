@@ -8,6 +8,7 @@ The home screen is a dashboard, not a to-do list.
 
 - Four number tiles sit at the top: Production state, live and serving count, releases since the person last looked, and releases awaiting approval.
 - Below them, one row per product, in a fixed order. Columns: Preview, Testing, Production (the widest), and Needs you on the right edge. Each row shows the product's kind and Client under its name, and a week of production uptime as a small line.
+- Under the product name, Prelaunch and First live release identify sites still preparing for real use. The production check shows whether the site answers independently.
 - A row opens in place. It shows what needs deciding (a fact line plus buttons), production history, health (uptime, last verified backup, last check), and links.
 - On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
 - Home keeps Odoo's full top bar and app navigation. Products, Releases, Helpdesk, and Hosts are shortcuts in the top bar. Odoo's activity clock carries personal to-dos.
