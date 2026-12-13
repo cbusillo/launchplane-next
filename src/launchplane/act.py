@@ -25,6 +25,7 @@ from launchplane.instance import (
     PageFailure,
     ProxySeen,
     Reading,
+    RunningInstance,
     Unread,
     Verdict,
     WrittenRoute,
@@ -573,6 +574,7 @@ class Lanes:
         recover_backup: BackupRefusal | None = None,
         resume_backup: Callable[[], None] | None = None,
         original: Product | None = None,
+        original_instance: RunningInstance | None = None,
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
     ) -> MoveResult:
@@ -610,6 +612,7 @@ class Lanes:
                 first_remainders=first_remainders,
                 first_live_release=first_live_release,
                 original=original,
+                original_instance=original_instance,
                 rollback_verified=writes.verified if writes else False,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
