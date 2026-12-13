@@ -1323,6 +1323,10 @@ class ContainerHost:
         with attempting(f"Reading how often Docker started {container} again", self.address):
             return checked(DOCKER_CONTAINER_DETAILS, self.describe(container), f"description of {container}").restart_count
 
+    def read_log_since(self, container: str, since: datetime) -> str:
+        with attempting(f"Reading the recent log of {container}", self.address):
+            return self.client.containers.get(container).logs(since=since).decode(errors="replace")
+
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):
             found = self.find_container(container)

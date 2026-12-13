@@ -260,21 +260,19 @@ def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, p
     route = proxy.read().route_of(address)
     if route.written == BACK_SOON and route.installed_by.partition(" ")[0] == witness.generation:
         return
-    if not quiet_since(host, product, lane, cutoff.replace(tzinfo=UTC)):
-        raise Stopped("The preview's idle interval could not be confirmed. The pause did not start.")
-
-
-def quiet_since(host: ContainerHost, product: str, lane: str, cutoff: datetime, *, opened: datetime | None = None) -> bool:
     last = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES)).get((product, lane))
-    return last is not None and last < cutoff and (opened is None or last >= opened)
+    if last is None or last >= cutoff.replace(tzinfo=UTC):
+        raise Stopped("The preview's idle interval could not be confirmed. The pause did not start.")
 
 
 def confirm_quiet_production(host: ContainerHost, lane: LaneReading) -> None:
     route = lane.route
     if not isinstance(route.file, WrittenRoute) or not is_loaded_as_written(route):
         raise Stopped("Confirm the Prelaunch route before retirement.")
-    if not quiet_since(host, lane.product, lane.lane, datetime.now(UTC) - IDLE_AGE, opened=route.file.written_at):
-        raise Stopped("Confirm a quiet interval after the last Prelaunch visit before retiring production.")
+    cutoff = datetime.now(UTC) - IDLE_AGE
+    last = lane_visits(host.read_log_since(PROXY_NAME, cutoff)).get((lane.product, lane.lane))
+    if last is not None and last >= cutoff:
+        raise Stopped("Wait for 15 quiet minutes after the last Prelaunch visit before retiring production.")
 
 
 def preview_link(product: str, number: int) -> str:

@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from odoo.tests import TransactionCase
 
 from launchplane.act import Stopped
+from launchplane.container_host import ContainerHost
 from launchplane.git_host import Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import (
@@ -74,6 +75,25 @@ class TestPreviewIdle(TransactionCase):
             }
         )
         self.assertFalse(self._request_pause())
+
+    def test_an_unvisited_rehearsal_can_retire_but_other_traffic_cannot_hide_a_visit(self) -> None:
+        name = str(self.product.name)
+        now = datetime.now(UTC)
+        route = LaneRoute(LoadedRoute("site", RouteStatus.ENABLED), WrittenRoute("site", now - timedelta(hours=1)))
+        lane = LaneReading(name, "production", route)
+        client = Mock()
+        host = ContainerHost(client, "fixture")
+        log: list[str] = []
+
+        def logs(*, tail: int | None = None, since: datetime | None = None) -> bytes:
+            return "\n".join(log[-tail:] if tail else log).encode()
+
+        client.containers.get.return_value.logs.side_effect = logs
+        preview_idle.confirm_quiet_production(host, lane)
+        log.append(json.dumps({"RequestHost": lane.web_address, "StartUTC": now.isoformat()}))
+        log.extend(["unrelated"] * preview_idle.VISIT_LOG_LINES)
+        with cast(TestCase, self).assertRaises(Stopped):
+            preview_idle.confirm_quiet_production(host, lane)
 
     def test_a_visit_after_admission_prevents_the_pause_from_starting(self) -> None:
         pause = self._request_pause()

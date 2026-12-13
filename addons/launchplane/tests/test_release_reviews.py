@@ -728,26 +728,27 @@ class TestReleaseReviews(HttpCase):
             retire()
         snapshot = self.proof.snapshot
         copies.return_value = [
-            replace(snapshot, name="retirement", facts=snapshot.facts.model_copy(update={"build": BUILD, "data_set": data.data_set}))
+            replace(
+                snapshot,
+                name="retirement",
+                created=snapshot.created - timedelta(days=2),
+                facts=snapshot.facts.model_copy(update={"build": BUILD, "data_set": data.data_set, "generation": active.generation}),
+            )
         ]
         store.record_replica(self.product.ids[0], copies.return_value[0])
-        host.read_log_tail.return_value = json.dumps({"RequestHost": address, "StartUTC": now.isoformat()})
+        host.read_log_since.return_value = json.dumps({"RequestHost": address, "StartUTC": now.isoformat()})
         with cast(TestCase, self).assertRaises(Stopped):
             retire()
-        host.read_log_tail.return_value = json.dumps({"RequestHost": address, "StartUTC": (now - timedelta(hours=2)).isoformat()})
-        with cast(TestCase, self).assertRaises(Stopped):
-            retire()
-        visit = json.dumps({"RequestHost": address, "StartUTC": (now - timedelta(minutes=30)).isoformat()})
 
         def hold_while_reading(*_args: object, **_kwargs: object) -> str:
             set_testing_hold(self.env, self.product, True)
-            return visit
+            return ""
 
-        with patch.object(host, "read_log_tail", side_effect=hold_while_reading), cast(TestCase, self).assertRaises(Stopped):
+        with patch.object(host, "read_log_since", side_effect=hold_while_reading), cast(TestCase, self).assertRaises(Stopped):
             retire()
         set_testing_hold(self.env, self.product, False)
         proxy.edit.assert_not_called()
-        host.read_log_tail.return_value = visit
+        host.read_log_since.return_value = ""
 
         def remove_route(*_args: object) -> None:
             proxy.read.return_value = instance.ProxySeen(True, True)
@@ -777,6 +778,7 @@ class TestReleaseReviews(HttpCase):
         host.stop_database.side_effect = ContainerHostRefused("The database is still stopping.")
         interrupted = worker.ending_of(queued, taken.attempt, recorded, again=False)
         self.assertEqual(interrupted.stands, Stands.FAILED)
+        proxy.edit.assert_called_once()
         store.end(taken.attempt, interrupted.stands, None, interrupted.error)
         retry = moves.admit_retirement(self.env(user=director), name, release.ids[0], "retry")
         resumed = store.take_up(retry.ids[0])
