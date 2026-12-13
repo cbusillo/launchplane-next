@@ -160,7 +160,7 @@ def current_production(env: api.Environment, reading: ReleaseReading) -> Running
     host = target.connect(process_secrets, reading=True)
     with closing(host.client):
         lanes = BedLanes(host, TraefikProxy(host), reading.store)
-        return lanes.production_for_testing(reading.proof.product)
+        return lanes.production_for_testing(reading.proof.product, stateless=isinstance(reading.proof, WebsiteInvitation))
 
 
 def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
