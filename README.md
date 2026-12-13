@@ -178,6 +178,8 @@ The Director sets **Production use** to **Prelaunch** before real use. A product
 
 For a product's first prelaunch release, attach a separate empty production host with its LXC backup binding. Request the release from the tested build. Launchplane checks the empty lane, takes and checks the guest's PBS backup and LXC snapshot, then starts the tested build and checks it before opening the route.
 
+For Odoo, the tested build must serve from a data set whose clean first start completed. A testing refresh on a confirmed empty Prelaunch guest reports that there is no production data to restore. After production has data, testing refresh uses the ordinary checked restore.
+
 When the product is ready for real use, the Director selects **First live release** and requests the tested build through the same testing move. The Client must accept that exact build, including when it already serves the prelaunch site. Launchplane marks the product **Live** after the gated release succeeds. Later releases keep requiring the Client's acceptance.
 
 For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. A stale review names the person who acts next. The acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build.

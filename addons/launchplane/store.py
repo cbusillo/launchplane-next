@@ -1455,7 +1455,7 @@ class RequestStore:
         from .release_reviews import plan_opening, save_opening, tell_hotfix_client
 
         build = (answer or {}).get("build")
-        opening = plan_opening(self, attempt, build) if stands == Stands.DONE and isinstance(build, str) else None
+        opening = plan_opening(self, attempt, build, decided) if stands == Stands.DONE and isinstance(build, str) else None
         with self.open_attempt(attempt, release_lock=opening is not None, release_commit=decided == Verdict.COMMITTED) as row:
             request: MoveRequest = row["request_id"]
             if (
@@ -1580,6 +1580,20 @@ class RequestStore:
         with self.transaction() as env:
             rows = records(env, MoveRequest).search(domain)
             return {str(row.generation) for row in rows}
+
+    @staticmethod
+    def has_completed_production(env: api.Environment, registration: int) -> bool:
+        return bool(
+            records(env, MoveRequest).search_count(
+                [
+                    ("product_id", "=", registration),
+                    ("lane", "=", "production"),
+                    ("stands", "=", Stands.DONE),
+                    ("release_verdict", "=", Verdict.COMMITTED),
+                ],
+                limit=1,
+            )
+        )
 
     def ended_first_releases(self, registration: int) -> frozenset[str]:
         return frozenset(self.ended_release_attempts(registration, first_prelaunch=True))
