@@ -2,7 +2,6 @@ import json
 from pathlib import Path
 from subprocess import CalledProcessError
 from types import SimpleNamespace
-from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -14,22 +13,23 @@ from tests.journey_git import FixtureGit
 from tests.journey_host import BedHost
 
 
-def test_cleanup_refuses_other_guest_with_the_reused_number() -> None:
-    host = SimpleNamespace(
-        owns_guest=True,
-        guest=305,
-        name="lp-tb304-lp-journey-expected-host",
-        pool="fixture-pool",
-        require_booking=Mock(),
-        active_tasks=Mock(return_value=[]),
-        pbs_change=Mock(),
-        remote=Mock(),
-    )
-    host.inventory = Mock(return_value=[{"vmid": host.guest, "name": "another-run", "pool": host.pool, "tags": "lp-throwaway"}])
+def test_cleanup_refuses_other_guest_with_the_reused_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = object.__new__(BedHost)
+    host.owns_guest = True
+    host.guest = 305
+    host.name = "lp-tb304-lp-journey-expected-host"
+    host.pool = "fixture-pool"
+    remote, pbs = Mock(), Mock()
+    foreign = [{"vmid": host.guest, "name": "another-run", "pool": host.pool, "tags": "lp-throwaway"}]
+    monkeypatch.setattr(host, "require_booking", Mock())
+    monkeypatch.setattr(host, "active_tasks", Mock(return_value=[]))
+    monkeypatch.setattr(host, "inventory", Mock(return_value=foreign))
+    monkeypatch.setattr(host, "pbs_change", pbs)
+    monkeypatch.setattr(host, "remote", remote)
     with pytest.raises(RuntimeError):
-        BedHost.remove(cast(BedHost, host))
-    host.pbs_change.assert_not_called()
-    host.remote.assert_not_called()
+        host.remove()
+    pbs.assert_not_called()
+    remote.assert_not_called()
 
 
 def test_cleanup_receipt_keeps_the_failed_control_command() -> None:
@@ -39,27 +39,25 @@ def test_cleanup_receipt_keeps_the_failed_control_command() -> None:
     assert errors and "fixture-control" in errors[0]
 
 
-def test_verification_does_not_run_while_proxmox_is_writing_an_archive() -> None:
-    host = SimpleNamespace(
-        guest=305,
-        active_tasks=lambda: [{"type": "vzdump"}],
-        archives=Mock(),
-        pbs_change=Mock(),
-    )
-    BedHost.verify_archives(cast(BedHost, host))
-    host.pbs_change.assert_not_called()
+def test_verification_does_not_run_while_proxmox_is_writing_an_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = object.__new__(BedHost)
+    host.guest = 305
+    pbs = Mock()
+    monkeypatch.setattr(host, "active_tasks", Mock(return_value=[{"type": "vzdump"}]))
+    monkeypatch.setattr(host, "archives", Mock())
+    monkeypatch.setattr(host, "pbs_change", pbs)
+    host.verify_archives()
+    pbs.assert_not_called()
 
 
 @pytest.mark.parametrize("same_head", [True, False])
-def test_lost_merge_reply_recognizes_only_this_runs_checked_head(same_head: bool) -> None:
-    fixture = SimpleNamespace(
-        changes={3},
-        revisions={"own-head"},
-        read=Mock(
-            return_value={"merged": True, "merge_commit_sha": "landed", "head": {"sha": "own-head" if same_head else "other-head"}}
-        ),
-    )
-    assert FixtureGit.owns_merge(cast(FixtureGit, fixture), "landed") == same_head
+def test_lost_merge_reply_recognizes_only_this_runs_checked_head(same_head: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture = object.__new__(FixtureGit)
+    fixture.changes = {3}
+    fixture.revisions = {"own-head"}
+    result = {"merged": True, "merge_commit_sha": "landed", "head": {"sha": "own-head" if same_head else "other-head"}}
+    monkeypatch.setattr(fixture, "read", Mock(return_value=result))
+    assert fixture.owns_merge("landed") == same_head
     assert ("landed" in fixture.revisions) == same_head
 
 
@@ -70,12 +68,14 @@ def test_package_retry_requires_readback_and_uses_the_last_fixture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     previous = tmp_path / "previous.jsonl"
+    empty: list[str] = []
+    remaining: list[str] = [] if settled else ["product"]
     events: list[tuple[str, dict[str, str | list[str]]]] = [
         ("fixture publishing", {"commit": "other-revision"}),
-        ("teardown", {"product": "lp-journey-bbbbbbbbbbbb-odoo", "errors": []}),
-        ("guest and backup readback", {"left": []}),
-        ("Odoo readback", {"remaining": [] if settled else ["product"]}),
-        ("fixture refs and PR readback", {"branches": []}),
+        ("teardown", {"product": "lp-journey-bbbbbbbbbbbb-odoo", "errors": empty}),
+        ("guest and backup readback", {"left": empty}),
+        ("Odoo readback", {"remaining": remaining}),
+        ("fixture refs and PR readback", {"branches": empty}),
         ("fixture publishing", {"commit": "fixture-revision"}),
         ("teardown", {"product": "lp-journey-aaaaaaaaaaaa-site", "errors": ["package refused"]}),
     ]

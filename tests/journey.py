@@ -53,7 +53,7 @@ def product_files(text: str, *, odoo: bool) -> dict[str, str]:
     body = f"<!doctype html><html><body><h1>{text}</h1></body></html>\n"
     if not odoo:
         return {
-            "Dockerfile": ('FROM busybox:1.37\nCOPY index.html /srv/index.html\nCMD ["httpd", "-f", "-p", "8080", "-h", "/srv"]\n'),
+            "Dockerfile": 'FROM busybox:1.37\nCOPY index.html /srv/index.html\nCMD ["httpd", "-f", "-p", "8080", "-h", "/srv"]\n',
             "index.html": body,
         }
     house = (ROOT / "deploy/odoo/Dockerfile").read_text().splitlines()[0].split()[1]
