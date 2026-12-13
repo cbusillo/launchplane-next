@@ -9,31 +9,38 @@ from tests.journey_api import Receipt
 from tests.journey_host import BedHost
 
 
-def test_guest_dns_waits_for_the_lease_before_looking_up_the_name(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_guest_dns_waits_for_the_matching_reverse_record_before_looking_up_the_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     address = "lp-tb304-fixture-host.shiny"
     guest_ip = "192.0.2.5"
     old_ip = "192.0.2.6"
-    lease_reads = 0
+    address_reads = iter(["[{}]"])
+    lease_read = iter([None, "old-guest.shiny"])
+    reverse_name = None
     forward_reads = iter([old_ip, guest_ip])
+    forward_answers: list[str] = []
 
     def guest_addresses(_bed: BedHost, *_words: str) -> str:
-        return json.dumps([{"addr_info": [{"local": guest_ip}]}])
+        return next(address_reads, json.dumps([{"addr_info": [{"local": guest_ip}]}]))
 
     def reverse_lookup(value: str) -> tuple[str, list[str], list[str]]:
-        nonlocal lease_reads
+        nonlocal reverse_name
         assert value == guest_ip
-        lease_reads += 1
-        if lease_reads == 1:
+        reverse_name = next(lease_read, address)
+        if reverse_name is None:
             raise socket.herror("The lease has no DNS record yet.")
-        return address, [], [guest_ip]
+        return reverse_name, [], [guest_ip]
 
     def forward_lookup(name: str) -> str:
         assert name == address
-        assert lease_reads >= 2, "An early forward lookup caches a negative answer."
-        return next(forward_reads)
+        assert reverse_name == address, "An early forward lookup caches a negative answer."
+        answer = next(forward_reads)
+        forward_answers.append(answer)
+        return answer
 
     def advance(_seconds: float) -> None:
-        assert lease_reads
+        return
 
     bed = BedHost.__new__(BedHost)
     bed.guest = 305
@@ -45,4 +52,4 @@ def test_guest_dns_waits_for_the_lease_before_looking_up_the_name(monkeypatch: p
 
     bed.await_address(address)
 
-    assert lease_reads == 3
+    assert forward_answers == [old_ip, guest_ip]

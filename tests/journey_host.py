@@ -222,20 +222,32 @@ class BedHost:
 
     def await_address(self, address: str) -> None:
         deadline = monotonic() + 120
+        waiting = "eth0 has no IPv4 address"
         while monotonic() < deadline:
             interfaces = json.loads(
                 self.remote("pct", "exec", str(self.guest), "--", "ip", "-j", "-4", "address", "show", "dev", "eth0")
             )
-            addresses = [lease["local"] for interface in interfaces for lease in interface["addr_info"]]
+            addresses = [lease["local"] for interface in interfaces for lease in interface.get("addr_info", [])]
+            waiting = "eth0 has no IPv4 address"
             for guest_ip in addresses:
+                waiting = "the IPv4 address has no reverse DNS name"
                 try:
-                    if socket.gethostbyaddr(guest_ip)[0].rstrip(".") == address and socket.gethostbyname(address) == guest_ip:
-                        self.receipt.record("temporary guest DNS verified", {"hostname": address, "vmid": self.guest})
-                        return
+                    canonical, aliases, _ = socket.gethostbyaddr(guest_ip)
+                    waiting = "the reverse DNS record names another guest"
+                    if address not in {name.rstrip(".").lower() for name in [canonical, *aliases]}:
+                        continue
+                    waiting = "the full hostname has no forward DNS address"
+                    resolved = socket.gethostbyname(address)
                 except socket.herror, socket.gaierror:
                     continue
+                waiting = "the forward DNS address belongs to another guest"
+                if resolved == guest_ip:
+                    self.receipt.record(
+                        "temporary guest DNS verified", {"hostname": address, "vmid": self.guest, "address": guest_ip}
+                    )
+                    return
             sleep(2)
-        raise TimeoutError(f"DNS did not confirm the address of the temporary guest {self.guest} ({address}).")
+        raise TimeoutError(f"DNS did not confirm temporary guest {self.guest} ({address}) because {waiting}.")
 
     def stage_binding(self, marker: str) -> None:
         folder = f"{odoo_directory()}/tls/hosts/{marker}"
