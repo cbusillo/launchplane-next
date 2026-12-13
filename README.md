@@ -188,6 +188,8 @@ A testing hold, other production work or a committed Client release prevents ret
 
 Retirement removes the route and application containers. It stops the database and sets its data aside without deleting it. To rehearse again, request a Prelaunch release from testing. It follows the first release checks and starts with fresh data.
 
+Between rehearsals, Data Sets still lists the retained data. When the assigned host confirms that only the retired data remains offline, Launchplane leaves the site out of the lane and address checks. A missing production route after a new release still reports Down. A public address alone cannot confirm retirement.
+
 ### Go live
 
 When the product is ready for real use, the Director selects **First live release** and requests the tested build through the same testing move. The Client must accept that exact build, including when it already serves the prelaunch site. Launchplane marks the product **Live** after the gated release succeeds. Later releases keep requiring the Client's acceptance.

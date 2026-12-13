@@ -8,7 +8,7 @@ from typing import Any, cast
 
 from cryptography import x509
 from docker.errors import DockerException
-from odoo import api
+from odoo import api, fields
 from odoo.http import request
 from psycopg2 import OperationalError
 from pydantic import BaseModel, ValidationError
@@ -17,9 +17,9 @@ from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, S
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
 from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
 from launchplane.instance import InstanceState, OnHost, Reading, Unread
-from launchplane.judge import Condition, Standing, serving_data_set
+from launchplane.judge import Condition, Kind, Standing, serving_data_set
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Gate, RecordError
+from launchplane.record import Gate, RecordError, Stands
 from launchplane.running import RunningAnswer, running_answer
 from launchplane.secret_boundary import JsonValue, cleaned, cleaned_body
 
@@ -29,6 +29,7 @@ from .hosts import Host, HostRecord, attached_hosts, default_host_record, host_c
 from .operations import OperationsUnavailable, call_operation, is_reader
 from .people import can_read_host, visible_products
 from .provenance import resolve
+from .reports import PRELAUNCH
 from .requests import MoveRequest, records
 from .status import Owners, lane_owners, part_generations, part_owner
 from .store import RequestStore
@@ -385,14 +386,14 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
             )
             status = lanes.read_status(select=select, deadline=deadline, describe_lane=lambda product, lane: settings[product, lane])
             inventory_time_left(deadline, "preparing the inventory answer")
-            body = running_answer(status).model_dump_json().encode()
+            registrations = lane_owners(status.reading, owners)
+            body = site_inventory(status, registrations, store).model_dump_json().encode()
         except RecordError as error:
             raise InventoryUnavailable("Launchplane cannot check which products you can see.") from error
         except (ContainerHostError, ProxyError, Stopped) as error:
             message = cleaned(str(error), host.secrets_seen()) if products is None else "Could not read your products from the host."
             raise InventoryUnavailable(message) from error
         builds = serving_builds(status, host.secrets_seen())
-        registrations = lane_owners(status.reading, owners)
         testing_data_sets: dict[str, str | Unread] = {}
         testing_owners: dict[str, int] = {}
         for judged in status.lanes:
@@ -422,6 +423,52 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
             dict.fromkeys(registrations, status.reading.read_at),
             production_subjects(status, registrations, target.storage_root) if products is None else {},
         )
+
+
+def retirement_hosts(env: api.Environment, products: list[int]) -> dict[int, int | None]:
+    requests = records(env(su=True), MoveRequest)
+    latest = cast(
+        list[tuple[int, int]],
+        requests.read_group(  # pyright: ignore[reportUnknownMemberType]
+            fields.Domain([("product_id", "in", products), ("lane", "=", "production")]),
+            groupby=["product_id"],
+            aggregates=["id:max"],
+        ),
+    )
+    rows = requests.browse([number for _, number in latest])
+    # A product with other production history must stay distinct from one that never started.
+    return {
+        row["product_id"].id: row["host_id"].id
+        if row["retire_release_id"] and row.stands == Stands.DONE and row["product_id"].production_use == PRELAUNCH
+        else None
+        for row in rows
+    }
+
+
+def site_inventory(status: Status, owners: dict[tuple[str, str], int | None], store: RequestStore) -> RunningAnswer:
+    answer = running_answer(status)
+    candidates = {
+        owner: lane
+        for check in status.lanes
+        if (lane := check.lane).lane == "production"
+        and (owner := owners.get((lane.product, lane.lane)))
+        and not check.work
+        and all(finding.kind == Kind.NO_VISITORS for finding in check.findings)
+        and lane.data_sets
+        and all(data.set_aside and data.writers_stopped and not data.other_generations for data in lane.data_sets)
+    }
+    if not candidates or not store.host_id:
+        return answer
+    with store.transaction() as env:
+        history = retirement_hosts(env, list(candidates))
+        for number, lane in candidates.items():
+            if history.get(number) != store.host_id:
+                continue
+            if not lane.is_unopened(set_aside=store.retired_generations(env(su=True), number)):
+                continue
+            answer.lanes = [row for row in answer.lanes if (row.product, row.lane) != (lane.product, lane.lane)]
+            answer.web_addresses = [row for row in answer.web_addresses if row.web_address != lane.web_address]
+    return answer
 
 
 def production_subjects(status: Status, owners: dict[tuple[str, str], int | None], root: str) -> dict[int, str]:

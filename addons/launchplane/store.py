@@ -1604,31 +1604,6 @@ class RequestStore:
         )
         request.replaced_by_id = row
 
-    def ended_release_attempts(self, registration: int, *, first_prelaunch: bool = False) -> set[str]:
-        domain = fields.Domain("product_id", "=", registration)
-        if first_prelaunch:
-            domain &= fields.Domain(
-                [
-                    ("lane", "=", "production"),
-                    ("release_review_id.production_use", "=", PRELAUNCH),
-                    ("release_review_id.baseline_id", "=", False),
-                    ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value]),
-                ]
-            )
-        else:
-            domain &= fields.Domain(
-                [
-                    "|",
-                    ("release_review_id", "!=", False),
-                    ("rollback_to_id", "!=", False),
-                    ("release_verdict", "!=", Verdict.COMMITTED.value),
-                    ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value, Stands.REPLACED.value]),
-                ]
-            )
-        with self.transaction() as env:
-            rows = records(env, MoveRequest).search(domain)
-            return {str(row.generation) for row in rows}
-
     @staticmethod
     def last_retirement(env: api.Environment, registration: int) -> int:
         last = records(env, MoveRequest).search(
@@ -1654,16 +1629,29 @@ class RequestStore:
         )
 
     def ended_first_releases(self, registration: int) -> frozenset[str]:
-        ended = self.ended_release_attempts(registration, first_prelaunch=True)
         with self.transaction() as env:
-            retired = records(env, MoveRequest).search(
-                [("product_id", "=", registration), ("retire_release_id", "!=", False), ("stands", "=", Stands.DONE)]
+            failed = records(env, MoveRequest).search(
+                [
+                    ("product_id", "=", registration),
+                    ("lane", "=", "production"),
+                    ("release_review_id.production_use", "=", PRELAUNCH),
+                    ("release_review_id.baseline_id", "=", False),
+                    ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value]),
+                ]
             )
-            for row in retired:
-                answer: dict[str, object] = row["saved_answer"] or {}
-                if isinstance(generation := answer.get("set_aside_generation"), str):
-                    ended.add(generation)
-        return frozenset(ended)
+            return self.retired_generations(env, registration) | frozenset(str(row.generation) for row in failed)
+
+    @staticmethod
+    def retired_generations(env: api.Environment, registration: int) -> frozenset[str]:
+        retired = records(env, MoveRequest).search(
+            [("product_id", "=", registration), ("retire_release_id", "!=", False), ("stands", "=", Stands.DONE)]
+        )
+        generations: set[str] = set()
+        for row in retired:
+            answer: dict[str, object] = row["saved_answer"] or {}
+            if isinstance(generation := answer.get("set_aside_generation"), str):
+                generations.add(generation)
+        return frozenset(generations)
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:

@@ -65,22 +65,30 @@ class DataHealth:
     before_production: bool = False
 
 
-def before_production(products: Product, observed: inventory.Snapshot | None) -> set[int]:
-    candidates = products.sudo().filtered(lambda row: row.production_use == PRELAUNCH and not row.public_address)
+def before_production(products: Product, observed: inventory.Snapshot | None, backed_up: set[int]) -> set[int]:
+    candidates = products.sudo().filtered(lambda row: row.production_use == PRELAUNCH)
     if not candidates:
         return set()
-    started = records(candidates.env, MoveRequest).search([("product_id", "in", candidates.ids), ("lane", "=", "production")])
-    candidates -= started["product_id"]
+    history = inventory.retirement_hosts(candidates.env, candidates.ids)
     attached = records(candidates.env, LaneRegistration).search([("product_id", "in", candidates.ids), ("name", "=", "production")])
+    hosts = {lane["product_id"].id: lane["host_id"].id for lane in attached}
+    initial = set(candidates.ids) - history.keys() - backed_up
+    empty = {row.ids[0] for row in candidates if not row.public_address and row.ids[0] in initial} - hosts.keys()
     if observed is None:
-        return set((candidates - attached["product_id"]).ids)
-    unread = attached.filtered(lambda lane: lane["host_id"].id not in observed.testing)
-    candidates -= unread["product_id"]
+        return empty
     body = json.loads(observed.body)
     if body.get("host_errors"):
         return set()
     found = {lane["product"] for lane in body["lanes"] if lane["lane"] == "production"}
-    return {row.ids[0] for row in candidates if row.name not in found and row.ids[0] not in observed.production_subjects}
+    for number, host in hosts.items():
+        checked = observed.testing.get(host)
+        if checked and checked.proxy_runs and (number in initial or history.get(number) == host):
+            empty.add(number)
+    return {
+        row.ids[0]
+        for row in candidates
+        if row.ids[0] in empty and row.name not in found and row.ids[0] not in observed.production_subjects
+    }
 
 
 def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[int, DataHealth]:
@@ -104,7 +112,7 @@ def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[
         [("product_id", "in", product_ids), ("name", "=", "testing"), ("hold_since", "!=", False)]
     )
     holds: set[int] = set(held["product_id"].ids)
-    empty = before_production(products, observed) - set(receipts["product_id"].ids)
+    empty = before_production(products, observed, set(receipts["product_id"].ids))
     result: dict[int, DataHealth] = {}
     for product in products:
         key = product.ids[0]

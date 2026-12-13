@@ -49,6 +49,8 @@ from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
 from .. import hotfix, moves, release_reviews, requests, rollback, self_move
+from .. import inventory as monitor
+from .. import models as lane_models
 from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
 from ..boundary import process_secrets
 from ..controllers import current
@@ -791,6 +793,19 @@ class TestReleaseReviews(HttpCase):
             moves.admit_retirement(self.env(user=director), name, release.ids[0], "another-key")
         empty = LaneReading(name, "production", LaneRoute(None, None), data_sets=tuple(inventory.data_sets))
         self.assertTrue(empty.is_unopened(set_aside=store.ended_first_releases(self.product.ids[0])))
+        target = Host(retry["host_id"].id, "fixture", "tcp://fixture.example:2376", Path())
+        host.secrets_seen.return_value = frozenset()
+
+        def observe_host() -> monitor.Snapshot:
+            with patch.object(Host, "connect", return_value=host), patch.object(monitor, "TraefikProxy", return_value=proxy):
+                return monitor.inventory_once(self.env, None, target)
+
+        self._check_retired_inventory(observe_host())
+        self.product.write({"production_use": LIVE})
+        live = observe_host()
+        self.assertEqual(monitor.summarize_host(live, "", "", "").condition, "Down")
+        self.assertFalse(lane_models.data_health(self.product, live)[self.product.ids[0]].before_production)
+        self.product.write({"production_use": PRELAUNCH})
         proof = FirstProductionInvitation(self.product.ids[0], name, BUILD, now)
         reading = ReleaseReading(self.store, proof, "", "", "", release_reviews.assignments(self.env, self.product))
         testing = self._testing_request(BUILD)
@@ -798,7 +813,20 @@ class TestReleaseReviews(HttpCase):
             self._finish_testing(testing, reading)
         next_release = testing["saved_answer"]["release_review"]["request"]
         self.assertNotEqual(next_release, release.id)
-        self.assertEqual(records(self.env, MoveRequest).browse(next_release).stands, Stands.WAITING)
+        queued_release = records(self.env, MoveRequest).browse(next_release)
+        self.assertEqual(queued_release.stands, Stands.WAITING)
+        self._finish_production(queued_release)
+        self.assertEqual(monitor.summarize_host(observe_host(), "", "", "").condition, "Down")
+
+    def _check_retired_inventory(self, checked: monitor.Snapshot) -> None:
+        body = json.loads(checked.body)
+        self.assertTrue(body["data_sets"])
+        self.assertFalse(body["web_addresses"])
+        self.assertFalse(body["lanes"])
+        self.assertNotEqual(monitor.summarize_host(checked, "", "", "").condition, "Down")
+        product = self.product.ids[0]
+        self.assertTrue(lane_models.data_health(self.product, checked)[product].before_production)
+        self.assertFalse(lane_models.data_health(self.product, None)[product].before_production)
 
     def _finish_production(self, row: MoveRequest, *, data_set: str = "before-live") -> None:
         taken = self.store.take_up(row.ids[0])
