@@ -87,7 +87,9 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
     with closing(host.client):
         store = RequestStore(registry, Gate(host), host_id=testing.id, default=testing.is_default)
         lanes = BedLanes(host, TraefikProxy(host, attached_address=None if testing.is_default else testing.address), store)
-        serving = lanes.testing_for_invitation(name, build, stateless=stateless)
+        serving = lanes.testing_for_invitation(
+            name, build, stateless=stateless, wait_for_start=first_production and description.odoo is not None
+        )
         storage = ProductionStorage.for_product(store, name)
         if storage is None:
             raise Refused("Production needs a separate backup source.")

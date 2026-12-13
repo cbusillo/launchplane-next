@@ -361,8 +361,9 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "BedLanes", return_value=tested),
             patch.object(release_reviews, "Lanes", return_value=production),
             patch.object(release_reviews, "TraefikProxy"),
-            patch.object(tested, "testing_for_invitation", return_value=seeded) as testing,
+            patch.object(tested, "read") as testing,
         ):
+            testing.return_value.lane.return_value = seeded
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 release_reviews.observe(self.env, self.product, BUILD)
             production.read.return_value.lane.return_value = replace(empty, instances=(self.production_source,))
@@ -371,12 +372,17 @@ class TestReleaseReviews(HttpCase):
             production.read.return_value.lane.return_value = empty
             with cast(TestCase, self).assertRaises(ReviewNotReady):
                 release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+            down = instance.PageFailure(instance.PageState.DOWN, "The testing database is restarting.")
+            testing.return_value.lane.return_value = replace(seeded, web_address_failure=down)
+            opening = release_reviews.read_opening(row, BUILD, inviting=True)
+            self.assertTrue(opening.retry)
+
             unread = instance.Unread(asked="First-start commit", why="Database connection lost.")
-            testing.return_value = replace(seeded, data_sets=(data.model_copy(update={"commit_seen": unread}),))
+            testing.return_value.lane.return_value = replace(seeded, data_sets=(data.model_copy(update={"commit_seen": unread}),))
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 release_reviews.observe(self.env, self.product, BUILD, inviting=True)
             committed = data.model_copy(update={"commit_seen": True})
-            testing.return_value = replace(seeded, data_sets=(committed,))
+            testing.return_value.lane.return_value = replace(seeded, data_sets=(committed,))
             release_reviews.observe(self.env, self.product, BUILD, inviting=True)
 
             copy = data.model_copy(
@@ -387,7 +393,7 @@ class TestReleaseReviews(HttpCase):
                     "databases": (database,),
                 }
             )
-            testing.return_value = replace(
+            testing.return_value.lane.return_value = replace(
                 seeded, instances=(active.model_copy(update={"data_set": copy.data_set}),), data_sets=(committed, copy)
             )
             tested.scratch.first_start_committed.return_value = False
@@ -463,7 +469,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual((result.outcome, result.build, result.data_set), (Outcome.UNCHANGED, BUILD, active.data_set))
             capacity.assert_not_called()
             backup.assert_not_called()
-            lanes.scratch.discard_restores.assert_not_called()
+            lanes.scratch.discard_restores.assert_called_once_with(name, "testing", request.generation)
 
             production.read.return_value.lane.return_value = replace(empty, instances=(self.production_source,))
             self.assertFalse(lanes.empty_prelaunch_source(request))

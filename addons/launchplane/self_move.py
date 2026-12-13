@@ -33,6 +33,7 @@ from launchplane.instance import (
     LaneBuild,
     LaneReading,
     LaneRoute,
+    PageState,
     RunningInstance,
     Unread,
     Verdict,
@@ -165,15 +166,19 @@ class BedLanes(Lanes):
         raise RefreshWaiting(str(wait["waiting"]), str(wait["next_actor"]))
 
     # noinspection PytestFixtureUninjectedReferenceInspection
-    def testing_for_invitation(self, product: str, build: str, *, stateless: bool = False) -> LaneReading:
+    def testing_for_invitation(
+        self, product: str, build: str, *, stateless: bool = False, wait_for_start: bool = False
+    ) -> LaneReading:
         testing = self.read(Scope(lane=(product, "testing"), web_addresses=True)).lane(product, "testing")
         data_set = serving_data_set(testing, stateless=stateless)
         if isinstance(data_set, Unread):
             raise RefreshWaiting(str(data_set), "Testing operator")
-        if (failure := testing.web_address_failure) and failure.unconfirmed:
-            raise RefreshWaiting(failure.why, "Testing operator")
         active = testing.active
-        if active is None or active.build != build or active.other_image or (data_set is None) != stateless or failure:
+        build_matches = active is not None and active.build == build and not active.other_image and (data_set is None) == stateless
+        failure = testing.web_address_failure
+        if failure and (failure.unconfirmed or (build_matches and wait_for_start and failure.state is PageState.DOWN)):
+            raise RefreshWaiting(failure.why, "Testing operator")
+        if not build_matches or failure:
             raise Stopped("The requested build must pass testing before its invitation.")
         return testing
 
@@ -687,6 +692,8 @@ class BedLanes(Lanes):
         reading = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
         active = reading.active
         verdict = self.gate(witness).verdict(reading.web_address, generation).verdict
+        if verdict is not Verdict.COMMITTED:
+            self.scratch.discard_restores(product, lane, generation)
         needs_source = verdict is Verdict.NONE and not witness.cancel_asked()
         if needs_source:
             self.check_refresh_source(request, description, reading)
@@ -696,7 +703,6 @@ class BedLanes(Lanes):
             description = self.store.staged_refresh_settings(request, self.store.product(product))
         else:
             self.check_deployment_room(product, lane, description, witness)
-            self.scratch.discard_restores(product, lane, generation)
         replica = self.backup_for_refresh(request, witness) if needs_source else None
         target = LaneBuild(
             product=product,
