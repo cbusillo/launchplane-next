@@ -262,6 +262,8 @@ class TestReleaseReviews(HttpCase):
             self.product.with_user(admin).write({"production_use": FIRST_LIVE_RELEASE})
 
         release = self._queue_prelaunch_release()
+        initial = self.store.accepted_release(str(release.generation))
+        self.assertTrue(initial and initial.prelaunch)
         standing: ReleaseReview = release["release_review_id"]
         self.assertEqual(standing["decided_by_id"], director)
         self.assertFalse(standing["notice_id"])
@@ -310,6 +312,7 @@ class TestReleaseReviews(HttpCase):
         if binding is None:
             raise AssertionError("The Client's first live release lost its authority.")
         self.assertTrue(binding.first_live_release)
+        self.assertFalse(binding.prelaunch)
         self.assertEqual(review["decided_by_id"], self.client)
         with cast(TestCase, self).assertRaises(ValidationError):
             self.product.with_user(director).write({"production_use": PRELAUNCH})

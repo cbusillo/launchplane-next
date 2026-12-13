@@ -290,7 +290,8 @@ class BedLanes(Lanes):
         first_remainders: frozenset[str] = self.store.ended_first_releases(proof.registration) if first else frozenset()
         with connection.open(self.scratch) as source:
             description = accepted.description
-            production = Lanes(source, connection.proxy(source), lambda _product: description)
+            proxy = replace(connection.proxy(source), prelaunch=accepted.prelaunch, first_live_release=accepted.first_live_release)
+            production = Lanes(source, proxy, lambda _product: description)
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
