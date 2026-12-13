@@ -228,7 +228,9 @@ def publish_review(
     production_use = product["production_use"]
     pending = current_review(reviews, product, product["client_id"])
     if hotfix_actor is not None:
-        reading.store.checked_acceptance(baseline, product["client_id"])
+        fallback = reading.store.checked_acceptance(baseline, product["client_id"])
+        if fallback["release_review_id"].production_use == PRELAUNCH:
+            raise Refused("A temporary hotfix needs an earlier verified Client-accepted release.")
     if intent is not None:
         decided = reviews.search(
             [
