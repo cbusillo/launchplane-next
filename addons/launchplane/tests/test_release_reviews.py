@@ -1917,7 +1917,9 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)]))
 
     def _queue_prelaunch_rollback(self, fixture: RollbackFixture, actor: api.Environment) -> MoveRequest:
-        self.product.sudo().write({"production_use": FIRST_LIVE_RELEASE})
+        self.product.sudo().write({"production_use": PRELAUNCH})
+        fixture.original["release_review_id"].write({"production_use": PRELAUNCH, "decided_by_id": actor.uid})
+        fixture.original.write({"asked_by_id": actor.uid})
         with (
             patch.object(rollback, "read_production", return_value=(fixture.active, True)),
             patch.object(rollback, "observe", return_value=fixture.reading),
