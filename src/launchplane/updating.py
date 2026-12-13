@@ -274,6 +274,13 @@ def old_copy_step(move: Move) -> steps.DeleteDataSet | None:
 def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     route = move.lane.route
     protected = move.target.lane == "production" and move.backup_registration is not None
+    if move.first_production and route.file is None:
+        if move.lane.is_unopened(set_aside=move.first_remainders | {move.generation}):
+            return Done(
+                move.answer(outcome=Outcome.PUBLIC_CHECK_FAILED, error="The first release did not pass. Production is closed.")
+            )
+        if route.sends_visitors_to == BACK_SOON and not move.lane.instances:
+            return steps.AwaitRoute(move.lane.web_address, None)
     if protected and route.installed_by.partition(" ")[0] == move.generation and route.written != move.gate.candidate:
         return finish_release_rollback(move)
     step = plan.decide_move(move, cancel)
@@ -295,18 +302,53 @@ def finish_release_rollback(move: Move) -> Decided:
             port=port,
             events=isinstance(route.file, WrittenRoute) and route.file.events,
         )
+    if not move.first_production and move.product.stateless and (refusal := website_recovery_refusal(move)):
+        return refusal
     if not route.in_maintenance:
         original = lane.active
         if original is None or original.generation == move.generation:
             return Wait("The original instance is not confirmed on the public route.")
+        preserved_data = "" if move.product.stateless else " No database writes were dropped."
         return Done(
             move.answer(
                 outcome=Outcome.PUBLIC_CHECK_FAILED,
-                error="The public check failed. No database writes were dropped. The original instance is back in service.",
+                error=f"The public check failed.{preserved_data} The original instance is back in service.",
             )
         )
-    if not move.rollback_verified:
+    if move.first_production:
+        return undo_first_release(move)
+    if not move.product.stateless and not move.rollback_verified:
         return verify_rollback(move)
+    return reopen_original(move)
+
+
+def website_recovery_refusal(move: Move) -> steps.OperatorWait | None:
+    previous = move.original_instance
+    original = move.instance(previous.container) if previous is not None else None
+    if (
+        move.original is None
+        or not move.original.stateless
+        or previous is None
+        or original is None
+        or not original.build
+        or original.other_image
+        or original.is_update
+        or not isinstance(original.generation, str)
+        or original.generation == move.generation
+        or (original.build, original.generation, original.settings_revision)
+        != (previous.build, previous.generation, previous.settings_revision)
+        or (not move.lane.route.in_maintenance and move.lane.active != original)
+    ):
+        return steps.OperatorWait("The earlier website could not be confirmed for recovery.")
+    if move.lane.data_sets or any(
+        part.data_set is not None or part.mounts for part in (*move.lane.instances, *move.lane.background_services)
+    ):
+        return steps.OperatorWait("The website lane still has storage. Verify production before reopening it.")
+    return None
+
+
+def reopen_original(move: Move) -> Decided:
+    lane = move.lane
     if move.original is None:
         return steps.OperatorWait("Production is in maintenance. The original instance could not be identified.")
     own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
@@ -320,12 +362,24 @@ def finish_release_rollback(move: Move) -> Decided:
     return copying.bring_back(frozen)
 
 
+def undo_first_release(move: Move) -> Decided:
+    lane = move.lane
+    own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
+    if move.product.database is not None and not move.rollback_verified:
+        return verify_rollback(move)
+    if own:
+        return steps.Retire(own[0].container)
+    return plan.discard_first_data(move, after_switch=True) or steps.EditRoute(
+        lane.web_address, None, lane.route.installed, was=BACK_SOON
+    )
+
+
 def verify_rollback(move: Move) -> Decided:
     lane = move.lane
     own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
     if running := next((part for part in own if part.state is not InstanceState.STOPPED), None):
         return steps.StopPart(running.container)
-    if move.original is None:
+    if move.original is None and not move.first_production:
         return steps.OperatorWait("Production is in maintenance. The original instance could not be identified.")
     candidate = move.instance(move.gate.candidate)
     copy = lane.data_set(candidate.data_set) if candidate else None
@@ -360,7 +414,7 @@ def decide(move: Move, cancel: steps.Cancel | None = None, inspect: Callable[[Da
     if move.gate.verdict is Verdict.COMMITTED:
         return finish_step(move, cancel)
     protected = move.backup_registration is not None and move.product.database is not None
-    if not protected and not move.product.update:
+    if move.first_production or (not protected and not move.product.update):
         return plan.decide_move(move, cancel)
     if (step := plan.loading_step(move.judged)) is not None:
         return step

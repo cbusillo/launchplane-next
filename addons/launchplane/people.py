@@ -54,6 +54,10 @@ def is_director(env: api.Environment) -> bool:
     return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
 
 
+def is_director_client(env: api.Environment, client: models.BaseModel) -> bool:
+    return is_director(env) and env.user["partner_id"] == client
+
+
 def can_operate(env: api.Environment) -> bool:
     return not has_group(env, "launchplane.group_client") and (env.is_admin() or has_group(env, "launchplane.group_agent"))
 

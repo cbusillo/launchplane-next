@@ -5,11 +5,11 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 from pydantic import ValidationError
 
-from launchplane.act import Lanes, Stopped
+from launchplane.act import Lanes, ReleaseWriteCheck, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.data_set import FIRST_SET_UP_SCRIPT, SET_UP_COMPLETE, SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
-from launchplane.instance import InstanceState, new_generation
+from launchplane.instance import InstanceState, new_generation, web_address_of
 from launchplane.judge import Work
 from launchplane.product import Product
 from launchplane.record import Event, Kept, Request, Stands
@@ -385,6 +385,46 @@ def test_retire_keeping_partial_volumes_never_initializes_them_on_a_later_move(m
     assert kept.set_aside and not kept.commit_seen
     assert f"initialize {original.data_set}" not in proxy.host.actions
     assert (kept.volumes, kept.files) == (original.volumes, original.files)
+
+
+@pytest.mark.parametrize("same_request", [False, True])
+def test_first_production_leaves_a_failed_odoo_pair_and_starts_fresh(same_request: bool) -> None:
+    proxy = Given().proxy()
+    proxy.host.unopened_generations.add(GENERATION)
+    product = first_start_product()
+    lanes = lanes_on(proxy, product)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    old_generation = GENERATION if same_request else EARLIER
+    old = D1.model_copy(
+        update={"lane": target.lane, "generation": old_generation, "first_start_generation": old_generation, "set_aside": "marker"}
+    )
+    proxy.host.data_sets[old.data_set] = old
+    witness = Witness(generation=GENERATION, attempt=1)
+    writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
+    if same_request:
+        address = web_address_of(target.product, target.lane)
+        proxy.not_answering[address] = "The production page refused the check."
+        refused = lanes.move_with_backup(
+            target, GENERATION, 1, witness, backup=(1, lambda _: None), first_production=True, writes=writes
+        )
+        assert refused.outcome == Outcome.PUBLIC_CHECK_FAILED and address not in proxy.loaded
+        proxy.not_answering.clear()
+    else:
+        with pytest.raises(Stopped):
+            lanes.move_with_backup(target, GENERATION, 1, witness, backup=(1, lambda _: None), first_production=True, writes=writes)
+    new = new_generation()
+    moved = lanes.move_with_backup(
+        target,
+        new,
+        2,
+        Witness(generation=new, attempt=2),
+        backup=(1, lambda _: None),
+        first_production=True,
+        first_remainders=frozenset({old_generation}),
+        writes=writes,
+    )
+    assert moved.outcome == Outcome.SWITCHED and moved.data_set != old.data_set
+    assert proxy.host.data_sets[old.data_set] == old
 
 
 @pytest.mark.parametrize("files", [False, True], ids=["database-volume", "both-volumes"])

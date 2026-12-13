@@ -40,6 +40,9 @@ class Product(models.Model):
     )
     _unique_team = models.Constraint("UNIQUE(team_id)", "A Helpdesk team can represent only one product.")
 
+    def standing_first_live(self) -> bool:
+        return self.production_use == FIRST_LIVE_RELEASE and bool(self.director_standing)
+
     @api.constrains("director_standing")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _check_standing(self) -> None:
         directors = self.env.ref("launchplane.group_director").sudo()["user_ids"]["partner_id"]

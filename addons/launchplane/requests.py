@@ -175,6 +175,7 @@ class MoveRequest(models.Model):
     release_source = fields.Char(compute="_compute_diagnostics")
     saved_release_source = fields.Char(groups=".", copy=False)
     release_asked_by_id = fields.Many2one("res.users", string="Release requested by", readonly=True, ondelete="restrict", copy=False)
+    release_production_use = fields.Char(readonly=True, copy=False, groups=".")
     release_client_id = fields.Many2one("res.partner", readonly=True, ondelete="restrict", copy=False)
     release_review_id = fields.Many2one("launchplane.release.review", readonly=True, ondelete="restrict", copy=False)
     rollback_of_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)

@@ -67,6 +67,7 @@ from launchplane.workflow import Publisher
 from .backups import (
     AcceptedRelease,
     Backup,
+    FirstProductionInvitation,
     InvitationBackup,
     ReleaseInvitation,
     VerifiedBackup,
@@ -75,7 +76,7 @@ from .backups import (
     verified_backups,
 )
 from .description import product_description
-from .people import is_director
+from .people import is_director, is_director_client
 from .provenance import resolve
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH
 from .reports import Product as ProductRecord
@@ -97,6 +98,8 @@ from .requests import (
 )
 from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_lock
 from .status import lane_owners
+
+NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the current Client."
 
 
 def lock_request_key(env: api.Environment, digest: str) -> None:
@@ -165,7 +168,13 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
-    if product.production_use != PRELAUNCH and review and not review.decision and not review.temporary_hotfix:
+    if (
+        product.production_use != PRELAUNCH
+        and not product.standing_first_live()
+        and review
+        and not review.decision
+        and not review.temporary_hotfix
+    ):
         from .release_reviews import review_wait
 
         if waiting := review_wait(review, env, include_lane_work=False):
@@ -438,7 +447,7 @@ class RequestStore:
         proof: ReleaseInvitation,
         description: Product,
     ) -> dict[str, object]:
-        if isinstance(proof, WebsiteInvitation) != description.stateless:
+        if not isinstance(proof, FirstProductionInvitation) and isinstance(proof, WebsiteInvitation) != description.stateless:
             raise Refused("The product's database configuration changed. Request a new release review.")
         backup_id, testing_data_set = False, False
         if isinstance(proof, InvitationBackup):
@@ -509,21 +518,10 @@ class RequestStore:
             raise Refused("The production request does not match its Client decision.")
         return review
 
-    @staticmethod
-    def is_prelaunch_fallback(original: MoveRequest | None, review: ReleaseReview) -> bool:
-        if not original or review.production_use != PRELAUNCH:
-            return False
-        current: ReleaseReview = original["release_review_id"]
-        baseline: MoveRequest = current["baseline_id"]
-        return current.production_use == FIRST_LIVE_RELEASE or bool(
-            baseline["rollback_of_id"] and baseline["rollback_to_id"]["release_review_id"] == review
-        )
-
     @classmethod
-    def checked_acceptance(
-        cls, previous: MoveRequest, client: models.BaseModel, *, rollback_from: MoveRequest | None = None
-    ) -> MoveRequest:
+    def checked_acceptance(cls, previous: MoveRequest, *, missing_acceptance: str = NO_EARLIER_ACCEPTANCE) -> MoveRequest:
         product = previous["product_id"]
+        client = product["client_id"]
         while previous:
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
@@ -532,18 +530,18 @@ class RequestStore:
             if target != previous:
                 cls.checked_data(target)
             review = cls.review_binding(target)
-            if (
-                target["product_id"] != product
-                or target.build != previous.build
-                or (review["client_id"] != client and not cls.is_prelaunch_fallback(rollback_from, review))
-            ):
-                raise Refused("The earlier release is no longer authorized by this product's Client.")
+            if target["product_id"] != product or target.build != previous.build:
+                raise Refused("The earlier release does not match the recorded production build.")
+            if review.production_use == PRELAUNCH and product["production_use"] != PRELAUNCH:
+                break
+            if review["client_id"] != client:
+                break
             if review.decision == "accept":
                 return target
             if not review.temporary_hotfix:
                 break
             previous = cls.release_baseline(previous, review)
-        raise Refused("There is no earlier verified Client-accepted release.")
+        raise Refused(missing_acceptance)
 
     @staticmethod
     def release_baseline(row: MoveRequest, review: ReleaseReview) -> MoveRequest:
@@ -555,14 +553,14 @@ class RequestStore:
             or previous.build != review.baseline
             or previous.ids[0] >= row.ids[0]
         ):
-            raise Refused("There is no earlier verified Client-accepted release.")
+            raise Refused(NO_EARLIER_ACCEPTANCE)
         return previous
 
     @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
         cls.checked_data(original)
         review = cls.review_binding(original)
-        return cls.checked_acceptance(cls.release_baseline(original, review), review["client_id"], rollback_from=original)
+        return cls.checked_acceptance(cls.release_baseline(original, review))
 
     def accepted_release(self, generation: str) -> AcceptedRelease | None:
         with self.transaction() as env:
@@ -615,22 +613,40 @@ class RequestStore:
             raise Refused("The accepted release is missing its tested build binding.")
         description = product_description(row["accepted_description"])
         invited = invited.replace(tzinfo=UTC)
-        if description.stateless:
-            if backup or row.accepted_testing_data_set or review.temporary_hotfix:
-                raise Refused("The website release has unexpected testing data or release authority.")
-            proof: ReleaseInvitation = WebsiteInvitation(product.id, row.product, row.accepted_build, invited)
-        else:
-            proof = cls.accepted_testing_backup(row, backup, product.id, invited)
+        proof = cls.release_proof(row, review, description, invited)
         return AcceptedRelease(
             proof,
             description,
-            str(original.build if original else review.baseline),
+            str(original.build if original else review.baseline or ""),
             bool(row.release_retry or original),
             review.ids[0],
             str((original or review["baseline_id"]).generation) if original or review.temporary_hotfix else None,
             retest=bool(original and cls.client_rejected_hotfix(row)),
             first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
         )
+
+    @classmethod
+    def release_proof(cls, row: MoveRequest, review: ReleaseReview, description: Product, invited: datetime) -> ReleaseInvitation:
+        registration = row["product_id"].id
+        product, build = str(row.product), str(row.accepted_build)
+        backup: Backup = row["accepted_backup_id"]
+        if not row["rollback_of_id"] and not review["baseline_id"]:
+            if (
+                review.baseline
+                or review.production_use != PRELAUNCH
+                or backup
+                or row.accepted_testing_data_set
+                or review.temporary_hotfix
+            ):
+                raise Refused("An empty production lane needs a first Prelaunch release.")
+            return FirstProductionInvitation(registration, product, build, invited)
+        if description.stateless:
+            if backup or row.accepted_testing_data_set or review.temporary_hotfix:
+                raise Refused("The website release has unexpected testing data or release authority.")
+            return WebsiteInvitation(registration, product, build, invited)
+        if not backup and not review["baseline_id"] and cls.client_rejected_hotfix(row):
+            return FirstProductionInvitation(registration, product, build, invited)
+        return cls.accepted_testing_backup(row, backup, registration, invited)
 
     @staticmethod
     def accepted_testing_backup(row: MoveRequest, backup: Backup, registration: int, invited: datetime) -> InvitationBackup:
@@ -649,24 +665,28 @@ class RequestStore:
         )
 
     @classmethod
-    def release_refusal(
-        cls, product: ProductRecord, review: ReleaseReview, *, rollback_from: MoveRequest | None = None
-    ) -> str | None:
-        fallback = cls.is_prelaunch_fallback(rollback_from, review)
-        authority: ReleaseReview = rollback_from["release_review_id"] if fallback and rollback_from else review
-        if (product["director_standing"] and product["production_use"] != PRELAUNCH) or product["client_id"] != authority[
-            "client_id"
-        ]:
+    def release_refusal(cls, product: ProductRecord, review: ReleaseReview) -> str | None:
+        if product["client_id"] != review["client_id"] or (product["director_standing"] and review.production_use == LIVE):
             return "The recorded Client no longer authorizes this release."
-        if not authority._matches_production_use():  # pyright: ignore[reportPrivateUsage]
+        if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
             return "The product's production use changed. Request a new release."
-        if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
-            return "Prelaunch production needs the Director's standing acceptance."
+        if refusal := cls.standing_acceptance_refusal(product, review):
+            return refusal
         if review._superseded():  # pyright: ignore[reportPrivateUsage]
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
         return RELEASE_HELD if product["releases_held"] else None
+
+    @staticmethod
+    def standing_acceptance_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
+        if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
+            return "Prelaunch production needs the Director's standing acceptance."
+        if product["director_standing"] and review.production_use == FIRST_LIVE_RELEASE:
+            actor = review.env(user=review["decided_by_id"].id, su=False)
+            if not is_director_client(actor, review["client_id"]):
+                return "The First live release needs the Director's standing acceptance as Client."
+        return None
 
     @contextmanager
     def release_permission(self, generation: str) -> Generator[str | None]:
@@ -699,7 +719,7 @@ class RequestStore:
             if row.stands == Stands.REPLACED:
                 yield "A newer accepted release replaced this request."
             else:
-                yield self.release_refusal(product, review, rollback_from=row["rollback_of_id"])
+                yield self.release_refusal(product, review)
 
     def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
         env = review.env
@@ -913,11 +933,14 @@ class RequestStore:
 
         return self.keep(asked, by, digest, build, source, verified_product_id, release_client=release_client, agent=agent)
 
-    def invitation_refresh(self, env: api.Environment, asked: Asked, registration: int) -> dict[str, JsonValue]:
+    def invitation_refresh(
+        self, env: api.Environment, asked: Asked, registration: int, *, re_request_release: bool = False
+    ) -> dict[str, JsonValue]:
         lock_lane(env, asked.product, "testing")
         lane = records(env, LaneRegistration).search([("product_id", "=", registration), ("name", "=", "testing")], limit=1)
         if lane.hold_since:
-            return {"waiting": "Staff testing. Clear the hold and request a testing refresh.", "next_actor": "Tester"}
+            resume = "request the release again" if re_request_release else "request a testing refresh"
+            return {"waiting": f"Staff testing. Clear the hold and {resume}.", "next_actor": "Tester"}
         pending = records(env, MoveRequest).search(
             [
                 ("product_id", "=", registration),
@@ -963,7 +986,7 @@ class RequestStore:
                 return previous
             event_testing = event is not None and asked.lane == "testing"
             routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
-            lock_admission(env, product, asked, protect_testing=agent or event_testing)
+            lock_admission(env, product, asked, protect_testing=agent or event_testing or bool(asked.release_changes))
             if event is not None:
                 product.invalidate_recordset()
             description = self.description(product)
@@ -990,7 +1013,14 @@ class RequestStore:
                     r["product_id"] == product
                     and r.stands in ("working", "waiting")
                     and not r.cancel_asked_at
-                    and (not asked.release_changes or (r["release_client_id"] == product["client_id"] and r["asked_by_id"].id == by))
+                    and (
+                        not asked.release_changes
+                        or (
+                            r["release_client_id"] == product["client_id"]
+                            and r["asked_by_id"].id == by
+                            and r.release_production_use == product.production_use
+                        )
+                    )
                     and as_request(r).asked() == verified
                     and (event is None or r.stands == Stands.WAITING or not any(other.stands == Stands.WAITING for other in active))
                 )
@@ -1046,6 +1076,7 @@ class RequestStore:
                 "host_id": registration["host_id"].id or False,
                 "product_id": product.id,
                 "release_client_id": product["client_id"].id if asked.release_changes else False,
+                "release_production_use": product.production_use if asked.release_changes else False,
                 "applied_settings": sizing if asked.lane != "production" and asked.work == Work.MOVE else {},
             }
         )
@@ -1436,7 +1467,7 @@ class RequestStore:
         from .release_reviews import plan_opening, save_opening, tell_hotfix_client
 
         build = (answer or {}).get("build")
-        opening = plan_opening(self, attempt, build) if stands == Stands.DONE and isinstance(build, str) else None
+        opening = plan_opening(self, attempt, build, decided) if stands == Stands.DONE and isinstance(build, str) else None
         with self.open_attempt(attempt, release_lock=opening is not None, release_commit=decided == Verdict.COMMITTED) as row:
             request: MoveRequest = row["request_id"]
             if (
@@ -1537,11 +1568,20 @@ class RequestStore:
         )
         request.replaced_by_id = row
 
-    def ended_release_attempts(self, registration: int) -> set[str]:
-        with self.transaction() as env:
-            rows = records(env, MoveRequest).search(
+    def ended_release_attempts(self, registration: int, *, first_prelaunch: bool = False) -> set[str]:
+        domain = fields.Domain("product_id", "=", registration)
+        if first_prelaunch:
+            domain &= fields.Domain(
                 [
-                    ("product_id", "=", registration),
+                    ("lane", "=", "production"),
+                    ("release_review_id.production_use", "=", PRELAUNCH),
+                    ("release_review_id.baseline_id", "=", False),
+                    ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value]),
+                ]
+            )
+        else:
+            domain &= fields.Domain(
+                [
                     "|",
                     ("release_review_id", "!=", False),
                     ("rollback_to_id", "!=", False),
@@ -1549,7 +1589,26 @@ class RequestStore:
                     ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value, Stands.REPLACED.value]),
                 ]
             )
+        with self.transaction() as env:
+            rows = records(env, MoveRequest).search(domain)
             return {str(row.generation) for row in rows}
+
+    @staticmethod
+    def has_completed_production(env: api.Environment, registration: int) -> bool:
+        return bool(
+            records(env, MoveRequest).search_count(
+                [
+                    ("product_id", "=", registration),
+                    ("lane", "=", "production"),
+                    ("stands", "=", Stands.DONE),
+                    ("release_verdict", "=", Verdict.COMMITTED),
+                ],
+                limit=1,
+            )
+        )
+
+    def ended_first_releases(self, registration: int) -> frozenset[str]:
+        return frozenset(self.ended_release_attempts(registration, first_prelaunch=True))
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:

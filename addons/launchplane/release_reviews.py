@@ -13,8 +13,9 @@ from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.backup import FRESHNESS
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import LaneReading, RunningInstance
+from launchplane.instance import LaneReading, RunningInstance, Verdict
 from launchplane.judge import Work
+from launchplane.odoo import Odoo
 from launchplane.product import ProductError
 from launchplane.proxy import TraefikProxy
 from launchplane.record import RELEASE_HELD, Asked, CarriesASecret, Gate, RecordError, Refused, Stands
@@ -22,17 +23,17 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from .backup_work import ProductionStorage
-from .backups import Backup, InvitationBackup, ReleaseInvitation, WebsiteInvitation
+from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
 from .controllers import current, has_browser_session, json_response
 from .hosts import default_host_record, lane_host
 from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
-from .people import has_group, is_director, production_id
+from .people import has_group, is_director, is_director_client, production_id
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
-from .reviews import ReleaseReview, client_reviews, current_review, existing_decision, review_lock
+from .reviews import RELEASE_REJECTED, ReleaseReview, client_reviews, current_review, existing_decision, review_lock
 from .self_move import BedLanes, InvitationRefresh
 from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 
@@ -78,14 +79,17 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
     if testing is None:
         raise Refused("Testing has no attached host.")
     hosts = assignments(env, product)
-    first_live = product["production_use"] == FIRST_LIVE_RELEASE
+    use = product["production_use"]
+    first_production = inviting and use == PRELAUNCH
     registry, registration = env.registry, product.ids[0]
     env.cr.rollback()
     host = testing.connect(process_secrets, reading=True)
     with closing(host.client):
         store = RequestStore(registry, Gate(host), host_id=testing.id, default=testing.is_default)
         lanes = BedLanes(host, TraefikProxy(host, attached_address=None if testing.is_default else testing.address), store)
-        serving = lanes.testing_for_invitation(name, build, stateless=stateless)
+        serving = lanes.testing_for_invitation(
+            name, build, stateless=stateless, wait_for_start=first_production and description.odoo is not None
+        )
         storage = ProductionStorage.for_product(store, name)
         if storage is None:
             raise Refused("Production needs a separate backup source.")
@@ -94,16 +98,30 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             raise Refused("The serving testing move could not be confirmed.")
         with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
-            original = production.lane(name, "production").active
+            lane = production.lane(name, "production")
+            original = lane.active
             host.read_secrets()
             source.read_secrets()
+        if first_production and lane.is_unopened(set_aside=store.ended_first_releases(registration)):
+            check_prelaunch_testing(lanes, description.odoo, serving)
+            proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
+            return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
         if original is None or not original.build or original.other_image:
             raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
         original_build = str(original.build)
-        if original_build == build and not first_live:
+        if original_build == build and use != FIRST_LIVE_RELEASE:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
         proof = invitation_evidence(lanes, serving, original, registration, build, stateless=stateless, inviting=inviting)
         return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts)
+
+
+def check_prelaunch_testing(lanes: BedLanes, odoo: Odoo | None, testing: LaneReading) -> None:
+    if odoo is None:
+        return
+    if odoo.first_start is None:
+        raise ReviewNotReady("Configure Odoo first start before releasing to an empty guest.", "Product maintainer")
+    if not lanes.testing_initialized(testing):
+        raise ReviewNotReady("Deploy testing from a clean Odoo first start before opening production.", "Testing operator")
 
 
 def invitation_evidence(
@@ -155,7 +173,24 @@ def current_production(env: api.Environment, reading: ReleaseReading) -> Running
     host = target.connect(process_secrets, reading=True)
     with closing(host.client):
         lanes = BedLanes(host, TraefikProxy(host), reading.store)
-        return lanes.production_for_testing(reading.proof.product)
+        return lanes.production_for_testing(reading.proof.product, stateless=isinstance(reading.proof, WebsiteInvitation))
+
+
+def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
+    model = records(env, MoveRequest)
+    if isinstance(reading.proof, FirstProductionInvitation):
+        if hotfix or product["production_use"] != PRELAUNCH or reading.store.has_completed_production(env, product.ids[0]):
+            raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
+        return model.browse()
+    try:
+        current_source = current_production(env, reading)
+    except (RefreshWaiting, ContainerHostError, DockerException, OSError) as error:
+        raise ReviewNotReady(
+            "Could not confirm production for this review. Request the review again.", "Testing operator"
+        ) from error
+    if not reading.matches_production(current_source):
+        raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
+    return completed(model, product, "production", reading.original)
 
 
 def publish_review(
@@ -173,24 +208,16 @@ def publish_review(
     ):
         raise Refused("Request a Prelaunch release from testing. A temporary hotfix needs a Live product.")
     if (
-        (product["director_standing"] and product["production_use"] != PRELAUNCH)
+        (product["director_standing"] and (intent is None or product["production_use"] == LIVE))
         or not product["client_id"]
         or assignments(env, product) != reading.hosts
     ):
         raise Refused("The product is no longer ready for a Client review.")
     if not try_lane_turn(env, proof.product, "production"):
         raise ReviewNotReady("Production is being changed. Request the review again when it finishes.", "Release requester")
-    try:
-        current_source = current_production(env, reading)
-    except (RefreshWaiting, ContainerHostError, DockerException, OSError) as error:
-        raise ReviewNotReady(
-            "Could not confirm production for this review. Request the review again.", "Testing operator"
-        ) from error
-    if not reading.matches_production(current_source):
-        raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
     model = records(env, MoveRequest)
     testing = completed(model, product, "testing", reading.testing)
-    baseline = completed(model, product, "production", reading.original)
+    baseline = review_baseline(env, product, reading, hotfix_actor is not None)
     description = reading.store.description(product)
     values = reading.store.accepted_values(env, proof, description)
     reading.store.gate.refuse(changes)
@@ -202,7 +229,9 @@ def publish_review(
     production_use = product["production_use"]
     pending = current_review(reviews, product, product["client_id"])
     if hotfix_actor is not None:
-        reading.store.checked_acceptance(baseline, product["client_id"])
+        reading.store.checked_acceptance(
+            baseline, missing_acceptance="A temporary hotfix needs an earlier verified Client-accepted release."
+        )
     if intent is not None:
         decided = reviews.search(
             [
@@ -222,7 +251,7 @@ def publish_review(
         and not pending.temporary_hotfix
         and not pending.decision
         and pending.build == proof.build
-        and pending.baseline == reading.baseline
+        and (pending.baseline or "") == reading.baseline
         and pending["client_id"] == product["client_id"]
         and pending["testing_id"] == testing
         and pending["baseline_id"] == baseline
@@ -264,6 +293,16 @@ def has_current_client(intent: MoveRequest) -> bool:
     return bool(intent["release_client_id"] and intent["release_client_id"] == intent["product_id"]["client_id"])
 
 
+def opening_refusal(intent: MoveRequest, product: Product) -> str | None:
+    if not has_current_client(intent):
+        return CLIENT_CHANGED
+    if product["director_standing"] and product.production_use == LIVE:
+        return "Standing acceptance. No Client review."
+    if product.standing_first_live() and intent.release_production_use != FIRST_LIVE_RELEASE:
+        return "Request the tested build again for First live release."
+    return None
+
+
 @dataclass(frozen=True)
 class Opening:
     intent: int
@@ -285,7 +324,7 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
         )
     if row.work != Work.REFRESH:
         return row.browse()
-    return row.search(
+    intent = row.search(
         [
             ("product_id", "=", row["product_id"].id),
             ("lane", "=", "testing"),
@@ -297,13 +336,22 @@ def requested_release(row: MoveRequest, build: str) -> MoveRequest:
         order="id desc",
         limit=1,
     )
+    product: Product = row["product_id"]
+    if intent and product.standing_first_live():
+        answer: dict[str, JsonValue] = intent["saved_answer"] or {}
+        invitation = answer.get("release_review")
+        if not isinstance(invitation, dict) or invitation.get("refresh") != row.id:
+            return row.browse()
+    return intent
 
 
-def plan_opening(store: RequestStore, attempt: int, build: str) -> Opening | None:
+def plan_opening(store: RequestStore, attempt: int, build: str, decided: Verdict | None) -> Opening | None:
     with store.transaction() as env:
         attempt_row = records(env, AttemptRecord).browse(attempt)
         row: MoveRequest = attempt_row["request_id"]
         if attempt_row.ended or row.stands != Stands.WORKING or row.cancel_asked_at:
+            return None
+        if row.work == Work.REFRESH and decided is not Verdict.COMMITTED:
             return None
         intent = requested_release(row, build)
         if not intent:
@@ -314,10 +362,8 @@ def plan_opening(store: RequestStore, attempt: int, build: str) -> Opening | Non
 def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
     number = intent.ids[0]
     product: Product = intent["product_id"]
-    if not has_current_client(intent):
-        return Opening(number, reason=CLIENT_CHANGED, actor="Release requester")
-    if product["director_standing"] and product["production_use"] != PRELAUNCH:
-        return Opening(number, reason="Standing acceptance. No Client review.", actor="Release requester")
+    if refusal := opening_refusal(intent, product):
+        return Opening(number, reason=refusal, actor="Release requester")
     try:
         return Opening(number, observe(intent.env, product, build, inviting=inviting))
     except InvitationRefresh as error:
@@ -416,21 +462,20 @@ def tell_hotfix_client(row: MoveRequest) -> None:
 def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -> dict[str, JsonValue]:
     env = intent.env
     product: Product = intent["product_id"]
-    if not has_current_client(intent):
-        return {"waiting": CLIENT_CHANGED, "next_actor": "Release requester"}
-    if product["director_standing"] and product["production_use"] != PRELAUNCH:
-        return {"waiting": "Standing acceptance. No Client review.", "next_actor": "Release requester"}
+    if refusal := opening_refusal(intent, product):
+        return {"waiting": refusal, "next_actor": "Release requester"}
     if opening.refresh is not None:
         try:
-            return store.invitation_refresh(env, opening.refresh, product.ids[0])
+            return store.invitation_refresh(env, opening.refresh, product.ids[0], re_request_release=product.standing_first_live())
         except (Refused, CarriesASecret, ProductError) as error:
             return {"waiting": str(error), "next_actor": "Control administrator"}
     if opening.reading is None:
         return {"waiting": opening.reason, "next_actor": opening.actor}
     try:
-        review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
-        if review.production_use == PRELAUNCH:
-            return release_before_go_live(store, review, opening.reading)
+        with env.cr.savepoint():
+            review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
+            if review.production_use == PRELAUNCH or product.standing_first_live():
+                return release_with_standing_acceptance(store, review, opening.reading)
     except ReviewNotReady as error:
         return {"waiting": str(error), "next_actor": error.actor}
     except (Refused, CarriesASecret) as error:
@@ -438,19 +483,22 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     return opened_review(review, intent)
 
 
-def release_before_go_live(store: RequestStore, review: ReleaseReview, reading: ReleaseReading) -> dict[str, JsonValue]:
-    if review.decision:
+def release_with_standing_acceptance(store: RequestStore, review: ReleaseReview, reading: ReleaseReading) -> dict[str, JsonValue]:
+    if review.decision == "reject":
+        raise ReviewNotReady(RELEASE_REJECTED, "Release requester")
+    if review.decision == "accept":
         row = review._request()  # pyright: ignore[reportPrivateUsage]
         return {"standing_acceptance": True, "request": next(iter(row.ids), None)}
     actor = production_id(review.env, "admin")
     if not actor or not is_director(review.env(user=actor, su=False)):
-        raise ReviewNotReady("Record the Director's account before releasing prelaunch.", "Control administrator")
+        raise ReviewNotReady("Record the Director's account before releasing under standing acceptance.", "Control administrator")
+    if review.production_use == FIRST_LIVE_RELEASE and not is_director_client(review.env(user=actor, su=False), review["client_id"]):
+        raise ReviewNotReady("Standing acceptance needs the Director as the recorded Client.", "Control administrator")
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         raise ReviewNotReady(refusal, refusal_actor(refusal))
-    with review.env.cr.savepoint():
-        proof = match_review(review, reading)
-        review._save_decision(actor, "accept", "Director's standing acceptance before go-live.")  # pyright: ignore[reportPrivateUsage]
-        row = admit_accepted(store, review, proof, actor)
+    proof = match_review(review, reading)
+    review._save_decision(actor, "accept", "Director's standing acceptance.")  # pyright: ignore[reportPrivateUsage]
+    row = admit_accepted(store, review, proof, actor)
     return {"standing_acceptance": True, "request": row.ids[0], "next_actor": "Lane worker"}
 
 
@@ -621,7 +669,7 @@ def save_decision(
 def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvitation:
     proof = reading.proof
     product: Product = review["product_id"]
-    if reading.baseline != review.baseline or review["baseline_id"].generation != reading.original:
+    if reading.baseline != (review.baseline or "") or (review["baseline_id"].generation or "") != reading.original:
         raise ReviewNotReady("Production changed. Request a new release review.", "Release requester")
     if proof.registration != product.id or proof.build != review.build or assignments(review.env, product) != reading.hosts:
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")
