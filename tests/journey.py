@@ -67,13 +67,17 @@ def product_files(text: str, *, odoo: bool) -> dict[str, str]:
     }
 
 
-def page(receipt: Receipt, name: str, lane: str, origin: str, path: str, expected: str) -> None:
+def page(receipt: Receipt, name: str, lane: str, origin: str, path: str, expected: str, *, live: bool = False) -> None:
     started = monotonic()
     address = web_address_of(name, lane)
 
     def check() -> int | None:
-        code, _, body = read_page(address, path, origin=origin)
-        return code if code == 200 and expected.encode() in body else None
+        code, headers, body = read_page(address, path, origin=origin)
+        if code != 200 or expected.encode() not in body:
+            return None
+        if ("noindex" in headers.get_all("X-Robots-Tag", [])) == live:
+            raise RuntimeError(f"Search indexing does not match the release at {address}.")
+        return code
 
     status = wait_for(f"{lane} page", check, seconds=30)
     receipt.record("served page", {"lane": lane, "address": address, "status": status, "marker": expected}, started=started)
@@ -210,7 +214,7 @@ def exercise(
         changes="Accept the tested baseline for First live release.",
         source=source,
     )
-    page(api.receipt, name, "production", outside, path, start)
+    page(api.receipt, name, "production", outside, path, start, live=True)
 
     change, revision, run = published_change(git, "change", wanted, odoo=odoo)
     candidate = move(api, name, f"preview-{change}", run)
@@ -227,7 +231,7 @@ def exercise(
     accepted, active = release_tested(
         api, bed, name, tested, build=str(verified["build"]), changes="Release the tested website change.", source=source
     )
-    page(api.receipt, name, "production", outside, path, wanted)
+    page(api.receipt, name, "production", outside, path, wanted, live=True)
     if odoo:
         witness(api.receipt, name, active, bed, "production", write=wanted, expect=(start,))
 
@@ -235,7 +239,7 @@ def exercise(
     if odoo:
         refresh(api, name, bed)
     restored = production(api, bed, api.rollback(name, accepted, earlier=baseline_release))
-    page(api.receipt, name, "production", outside, path, start)
+    page(api.receipt, name, "production", outside, path, start, live=True)
     if restored["build"] != original["build"] or (odoo and restored["data_set"] != active["data_set"]):
         raise RuntimeError("The rollback did not return to the earlier build on the current production data.")
     if odoo:
