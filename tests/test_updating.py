@@ -324,7 +324,11 @@ def test_failed_website_public_check_reopens_only_the_checked_previous_instance(
     old = initial.container_receiving_visitors
     assert old is not None
     candidate = Product(health_path="/candidate")
-    lanes.read_product = lambda _: candidate
+
+    def description(_name: str) -> Product:
+        return candidate
+
+    lanes.read_product = description
     target = target.model_copy(update={"build": "website:two", "settings_revision": candidate.settings_revision})
     checked: list[str] = []
     interrupted = False
