@@ -801,6 +801,9 @@ class TestReleaseReviews(HttpCase):
                 return monitor.inventory_once(self.env, None, target)
 
         self._check_retired_inventory(observe_host())
+        proxy.read.return_value = instance.ProxySeen(False, False)
+        self.assertEqual(monitor.summarize_host(observe_host(), "", "", "").condition, "Down")
+        proxy.read.return_value = instance.ProxySeen(True, True)
         self.product.write({"production_use": LIVE})
         live = observe_host()
         self.assertEqual(monitor.summarize_host(live, "", "", "").condition, "Down")
@@ -815,6 +818,7 @@ class TestReleaseReviews(HttpCase):
         self.assertNotEqual(next_release, release.id)
         queued_release = records(self.env, MoveRequest).browse(next_release)
         self.assertEqual(queued_release.stands, Stands.WAITING)
+        self._check_retired_inventory(observe_host())
         self._finish_production(queued_release)
         self.assertEqual(monitor.summarize_host(observe_host(), "", "", "").condition, "Down")
 

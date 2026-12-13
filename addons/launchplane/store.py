@@ -1614,7 +1614,19 @@ class RequestStore:
         return next(iter(last.ids), 0)
 
     @staticmethod
-    def has_completed_production(env: api.Environment, registration: int) -> bool:
+    def retired_on(env: api.Environment, registration: int, host: int) -> bool:
+        number = RequestStore.last_retirement(env, registration)
+        if not number:
+            return False
+        retirement = records(env, MoveRequest).browse(number)
+        return (
+            retirement["host_id"].id == host
+            and retirement["product_id"].production_use == PRELAUNCH
+            and not RequestStore.has_completed_production(env, registration, after=number)
+        )
+
+    @staticmethod
+    def has_completed_production(env: api.Environment, registration: int, *, after: int | None = None) -> bool:
         return bool(
             records(env, MoveRequest).search_count(
                 [
@@ -1622,7 +1634,7 @@ class RequestStore:
                     ("lane", "=", "production"),
                     ("stands", "=", Stands.DONE),
                     ("release_verdict", "=", Verdict.COMMITTED),
-                    ("id", ">", RequestStore.last_retirement(env, registration)),
+                    ("id", ">", RequestStore.last_retirement(env, registration) if after is None else after),
                 ],
                 limit=1,
             )

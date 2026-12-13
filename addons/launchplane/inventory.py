@@ -8,7 +8,7 @@ from typing import Any, cast
 
 from cryptography import x509
 from docker.errors import DockerException
-from odoo import api, fields
+from odoo import api
 from odoo.http import request
 from psycopg2 import OperationalError
 from pydantic import BaseModel, ValidationError
@@ -16,10 +16,10 @@ from pydantic import BaseModel, ValidationError
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
 from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
-from launchplane.instance import InstanceState, OnHost, Reading, Unread
+from launchplane.instance import InstanceState, LaneReading, OnHost, Reading, Unread
 from launchplane.judge import Condition, Kind, Standing, serving_data_set
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import Gate, RecordError, Stands
+from launchplane.record import Gate, RecordError
 from launchplane.running import RunningAnswer, running_answer
 from launchplane.secret_boundary import JsonValue, cleaned, cleaned_body
 
@@ -29,7 +29,6 @@ from .hosts import Host, HostRecord, attached_hosts, default_host_record, host_c
 from .operations import OperationsUnavailable, call_operation, is_reader
 from .people import can_read_host, visible_products
 from .provenance import resolve
-from .reports import PRELAUNCH
 from .requests import MoveRequest, records
 from .status import Owners, lane_owners, part_generations, part_owner
 from .store import RequestStore
@@ -425,46 +424,34 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
         )
 
 
-def retirement_hosts(env: api.Environment, products: list[int]) -> dict[int, int | None]:
-    requests = records(env(su=True), MoveRequest)
-    latest = cast(
-        list[tuple[int, int]],
-        requests.read_group(  # pyright: ignore[reportUnknownMemberType]
-            fields.Domain([("product_id", "in", products), ("lane", "=", "production")]),
-            groupby=["product_id"],
-            aggregates=["id:max"],
-        ),
-    )
-    rows = requests.browse([number for _, number in latest])
-    # A product with other production history must stay distinct from one that never started.
-    return {
-        row["product_id"].id: row["host_id"].id
-        if row["retire_release_id"] and row.stands == Stands.DONE and row["product_id"].production_use == PRELAUNCH
-        else None
-        for row in rows
-    }
+def offline_rehearsals(status: Status, owners: dict[tuple[str, str], int | None]) -> dict[int, LaneReading]:
+    candidates: dict[int, LaneReading] = {}
+    for check in status.lanes:
+        lane = check.lane
+        if lane.lane != "production" or not lane.data_sets:
+            continue
+        if any(finding.kind != Kind.NO_VISITORS for finding in check.findings):
+            continue
+        owner = owners.get((lane.product, lane.lane))
+        if owner and all(
+            data.set_aside and data.writers_stopped and not data.other_generations and not data.storage_error
+            for data in lane.data_sets
+        ):
+            candidates[owner] = lane
+    return candidates
 
 
 def site_inventory(status: Status, owners: dict[tuple[str, str], int | None], store: RequestStore) -> RunningAnswer:
     answer = running_answer(status)
-    candidates = {
-        owner: lane
-        for check in status.lanes
-        if (lane := check.lane).lane == "production"
-        and (owner := owners.get((lane.product, lane.lane)))
-        and not check.work
-        and all(finding.kind == Kind.NO_VISITORS for finding in check.findings)
-        and lane.data_sets
-        and all(data.set_aside and data.writers_stopped and not data.other_generations for data in lane.data_sets)
-    }
+    candidates = offline_rehearsals(status, owners)
     if not candidates or not store.host_id:
         return answer
     with store.transaction() as env:
-        history = retirement_hosts(env, list(candidates))
+        reader = env(su=True)
         for number, lane in candidates.items():
-            if history.get(number) != store.host_id:
+            if not store.retired_on(reader, number, store.host_id):
                 continue
-            if not lane.is_unopened(set_aside=store.retired_generations(env(su=True), number)):
+            if not lane.is_unopened(set_aside=store.retired_generations(reader, number)):
                 continue
             answer.lanes = [row for row in answer.lanes if (row.product, row.lane) != (lane.product, lane.lane)]
             answer.web_addresses = [row for row in answer.web_addresses if row.web_address != lane.web_address]

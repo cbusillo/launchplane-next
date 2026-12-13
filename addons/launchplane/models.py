@@ -16,6 +16,7 @@ from .people import visible_products
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, MoveRequest, records
 from .status import owner
+from .store import RequestStore
 
 
 def read_inventory(env: api.Environment) -> dict[str, Any]:
@@ -69,26 +70,24 @@ def before_production(products: Product, observed: inventory.Snapshot | None, ba
     candidates = products.sudo().filtered(lambda row: row.production_use == PRELAUNCH)
     if not candidates:
         return set()
-    history = inventory.retirement_hosts(candidates.env, candidates.ids)
+    started = records(candidates.env, MoveRequest).search([("product_id", "in", candidates.ids), ("lane", "=", "production")])
     attached = records(candidates.env, LaneRegistration).search([("product_id", "in", candidates.ids), ("name", "=", "production")])
     hosts = {lane["product_id"].id: lane["host_id"].id for lane in attached}
-    initial = set(candidates.ids) - history.keys() - backed_up
-    empty = {row.ids[0] for row in candidates if not row.public_address and row.ids[0] in initial} - hosts.keys()
+    initial = {row.ids[0] for row in candidates if not row.public_address} - set(started["product_id"].ids) - backed_up
+    empty = initial - hosts.keys()
     if observed is None:
         return empty
     body = json.loads(observed.body)
     if body.get("host_errors"):
         return set()
     found = {lane["product"] for lane in body["lanes"] if lane["lane"] == "production"}
-    for number, host in hosts.items():
+    absent = {row.ids[0] for row in candidates if row.name not in found} - observed.production_subjects.keys()
+    for number in absent & hosts.keys():
+        host = hosts[number]
         checked = observed.testing.get(host)
-        if checked and checked.proxy_runs and (number in initial or history.get(number) == host):
+        if checked and checked.proxy_runs and (number in initial or RequestStore.retired_on(candidates.env, number, host)):
             empty.add(number)
-    return {
-        row.ids[0]
-        for row in candidates
-        if row.ids[0] in empty and row.name not in found and row.ids[0] not in observed.production_subjects
-    }
+    return empty & absent
 
 
 def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[int, DataHealth]:
