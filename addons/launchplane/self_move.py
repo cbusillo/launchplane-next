@@ -93,6 +93,20 @@ class InvitationRefresh(RefreshWaiting):
         self.asked = asked
 
 
+def current_production(lane: LaneReading, *, stateless: bool) -> RunningInstance:
+    serving = lane.active
+    if (
+        not is_loaded_as_written(lane.route)
+        or serving is None
+        or (serving.data_set is not None if stateless else not serving.data_set)
+        or not serving.build
+        or serving.other_image
+        or not serving.settings_revision
+    ):
+        raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
+    return serving
+
+
 def no_production_data(testing: LaneReading, witness: Witness) -> MoveResult:
     active = testing.active
     witness.tell("check for production data · Prelaunch production has no data to restore.", None)
@@ -358,17 +372,7 @@ class BedLanes(Lanes):
                 .read(Scope(lane=(product, "production"), storage=False))
                 .lane(product, "production")
             )
-            serving = lane.active
-            if (
-                not is_loaded_as_written(lane.route)
-                or serving is None
-                or (serving.data_set is not None if stateless else not serving.data_set)
-                or not serving.build
-                or serving.other_image
-                or not serving.settings_revision
-            ):
-                raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
-            return serving
+            return current_production(lane, stateless=stateless)
 
     def accepted_move(
         self,

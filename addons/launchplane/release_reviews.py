@@ -34,7 +34,7 @@ from .people import has_group, is_director, is_director_client, production_id
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
 from .reviews import RELEASE_REJECTED, ReleaseReview, client_reviews, current_review, existing_decision, review_lock
-from .self_move import BedLanes, InvitationRefresh
+from .self_move import BedLanes, InvitationRefresh, current_production
 from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 
 REVIEW_LIMIT = 4000
@@ -49,13 +49,6 @@ class ReleaseReading:
     baseline: str
     original: str
     hosts: tuple[int, int]
-
-    def matches_production(self, production: RunningInstance) -> bool:
-        if production.generation != self.original:
-            return False
-        if isinstance(self.proof, InvitationBackup):
-            return self.proof.snapshot.is_from_production(production)
-        return production.data_set is None and production.build == self.baseline
 
 
 def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
@@ -99,15 +92,13 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
         with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
             lane = production.lane(name, "production")
-            original = lane.active
             host.read_secrets()
             source.read_secrets()
         if first_production and lane.is_unopened(set_aside=store.ended_first_releases(registration)):
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
-        if original is None or not original.build or original.other_image:
-            raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
+        original = current_production(lane, stateless=stateless)
         original_build = str(original.build)
         if original_build == build and use != FIRST_LIVE_RELEASE:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
@@ -166,14 +157,14 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
         return review.ids[0]
 
 
-def current_production(env: api.Environment, reading: ReleaseReading) -> RunningInstance:
-    target = lane_host(env, reading.proof.product, "testing")
-    if target is None:
-        raise ReviewNotReady("Testing has no attached host.", "Testing operator")
-    host = target.connect(process_secrets, reading=True)
-    with closing(host.client):
-        lanes = BedLanes(host, TraefikProxy(host), reading.store)
-        return lanes.production_for_testing(reading.proof.product, stateless=isinstance(reading.proof, WebsiteInvitation))
+def check_original(row: MoveRequest, generation: str, build: str) -> None:
+    registration = row["product_id"].ids[0]
+    if (
+        (row.generation, row.build) != (generation, build)
+        or RequestStore.has_completed_production(row.env, registration, after=row.ids[0])
+        or RequestStore.last_retirement(row.env, registration) > row.ids[0]
+    ):
+        raise ReviewNotReady("Production changed. Check the current release and retry.", "Release requester")
 
 
 def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
@@ -182,15 +173,9 @@ def review_baseline(env: api.Environment, product: Product, reading: ReleaseRead
         if hotfix or product["production_use"] != PRELAUNCH or reading.store.has_completed_production(env, product.ids[0]):
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
         return model.browse()
-    try:
-        current_source = current_production(env, reading)
-    except (RefreshWaiting, ContainerHostError, DockerException, OSError) as error:
-        raise ReviewNotReady(
-            "Could not confirm production for this review. Request the review again.", "Testing operator"
-        ) from error
-    if not reading.matches_production(current_source):
-        raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
-    return completed(model, product, "production", reading.original)
+    baseline = completed(model, product, "production", reading.original)
+    check_original(baseline, reading.original, reading.baseline)
+    return baseline
 
 
 def publish_review(
