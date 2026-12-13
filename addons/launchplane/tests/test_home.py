@@ -30,7 +30,7 @@ from .. import decisions, event_intake, home, inventory, preview_idle
 from .. import models as lane_models
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
-from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES, Product
+from ..reports import Product
 from ..requests import MoveRequest, records
 
 
@@ -190,6 +190,8 @@ class TestHome(TransactionCase):
             self.assertFalse(production["last_backup"])
 
     def test_home_distinguishes_prelaunch_from_live_without_changing_site_health(self) -> None:
+        from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
+
         product = self._product("rehearsal")
         product.public_address = "https://example.com"
         at = datetime.now(UTC).replace(microsecond=0)
