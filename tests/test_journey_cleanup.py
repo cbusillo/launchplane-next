@@ -70,16 +70,16 @@ def test_package_retry_requires_readback_and_uses_the_last_fixture(
     previous = tmp_path / "previous.jsonl"
     empty: list[str] = []
     remaining: list[str] = [] if settled else ["product"]
-    events: list[tuple[str, dict[str, str | list[str]]]] = [
-        ("fixture publishing", {"commit": "other-revision"}),
-        ("teardown", {"product": "lp-journey-bbbbbbbbbbbb-odoo", "errors": empty}),
-        ("guest and backup readback", {"left": empty}),
-        ("Odoo readback", {"remaining": remaining}),
-        ("fixture refs and PR readback", {"branches": empty}),
-        ("fixture publishing", {"commit": "fixture-revision"}),
-        ("teardown", {"product": "lp-journey-aaaaaaaaaaaa-site", "errors": ["package refused"]}),
+    events: list[dict[str, object]] = [
+        {"step": "fixture publishing", "answer": {"commit": "other-revision"}},
+        {"step": "teardown", "answer": {"product": "lp-journey-bbbbbbbbbbbb-odoo", "errors": empty}},
+        {"step": "guest and backup readback", "answer": {"left": empty}},
+        {"step": "Odoo readback", "answer": {"remaining": remaining}},
+        {"step": "fixture refs and PR readback", "answer": {"branches": empty}},
+        {"step": "fixture publishing", "answer": {"commit": "fixture-revision"}},
+        {"step": "teardown", "answer": {"product": "lp-journey-aaaaaaaaaaaa-site", "errors": ["package refused"]}},
     ]
-    previous.write_text("".join(json.dumps({"step": step, "answer": answer}) + "\n" for step, answer in events))
+    previous.write_text("".join(json.dumps(event) + "\n" for event in events))
     fixture = SimpleNamespace(revisions=set[str](), remove_package=Mock())
     prepare = Mock(return_value=fixture)
     monkeypatch.setattr(journey, "FixtureGit", prepare)

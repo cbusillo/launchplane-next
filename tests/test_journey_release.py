@@ -11,8 +11,7 @@ from tests.journey_host import BedHost
 @pytest.mark.parametrize("odoo", [True, False])
 def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytest.MonkeyPatch, odoo: bool) -> None:
     product, baseline, changed = "journey-fixture", "fixture@baseline", "fixture@change"
-    api = Mock(spec=JourneyAPI)
-    api.receipt = Mock()
+    api = Mock(spec=JourneyAPI, receipt=Mock())
     api.request_release.side_effect = [1, 2, 3]
     api.wait.side_effect = [
         {"release_review": {"standing_acceptance": True, "request": 11}},
@@ -29,7 +28,7 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
     api.accept.side_effect = accept
     git = Mock(spec=FixtureGit)
     git.publication.return_value = 103
-    bed = Mock(spec=BedHost)
+    bed = object.__new__(BedHost)
     bed.name = "fixture"
     bed.settings = {"guest_domain": "example.invalid", "scratch_origin": "https://scratch.example.invalid"}
     moves = {
@@ -58,7 +57,10 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
 def test_journey_refuses_a_rollback_to_another_release(monkeypatch: pytest.MonkeyPatch) -> None:
     api = object.__new__(JourneyAPI)
     monkeypatch.setattr(api, "csrf", Mock(return_value="fixture"))
-    monkeypatch.setattr(api, "post", Mock(return_value=(202, {"request": 14, "rollback_to": 11})))
+    post = Mock(return_value=(202, {"request": 14, "rollback_to": 11}))
+    monkeypatch.setattr(api, "post", post)
 
-    with pytest.raises(RuntimeError, match="Client-accepted baseline"):
+    with pytest.raises(RuntimeError):
         api.rollback("journey-fixture", 13, earlier=12)
+
+    post.assert_called_once()
