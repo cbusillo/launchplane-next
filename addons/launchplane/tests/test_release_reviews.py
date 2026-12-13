@@ -305,9 +305,8 @@ class TestReleaseReviews(HttpCase):
     def test_director_as_client_completes_the_first_live_release_from_testing(self) -> None:
         director = self._director()
         director.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
-        self.product.with_user(director).write(
-            {"client_id": director["partner_id"].id, "production_use": PRELAUNCH, "director_standing": True}
-        )
+        self.product.sudo().write({"client_id": director["partner_id"].id})
+        self.product.with_user(director).write({"production_use": PRELAUNCH, "director_standing": True})
         prelaunch = self._queue_prelaunch_release()
         self._finish_production(prelaunch)
         self.product.with_user(director).write({"production_use": FIRST_LIVE_RELEASE})
@@ -317,16 +316,31 @@ class TestReleaseReviews(HttpCase):
         proof = self._rollback_proof(serving, BUILD, "first-live")
         reading = replace(self.reading, proof=proof, baseline=BUILD, original=str(prelaunch.generation))
 
-        unrequested = self._testing_request(BUILD, requested=False)
-        self._finish_testing(unrequested, AssertionError("A routine testing move must not request production."))
-        self.assertFalse(unrequested["saved_answer"].get("release_review"))
+        self._refresh_without_release_intent()
 
-        testing = self._testing_request(BUILD)
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="First live")
+        self.product.with_user(director).write({"releases_held": True})
         with (
             patch.object(release_reviews, "try_lane_turn", return_value=True),
             patch.object(release_reviews, "current_production", return_value=serving),
         ):
-            self._finish_testing(testing, reading)
+            held = self.store.admit(asked, self.env.uid, "first-live-held", agent=True)
+            held_row = records(self.env, MoveRequest).browse(held.id)
+            self._finish_testing(held_row, reading)
+            self.assertEqual(held_row["saved_answer"]["release_review"]["waiting"], RELEASE_HELD)
+            self.assertFalse(
+                records(self.env, ReleaseReview).search(
+                    [("product_id", "=", self.product.id), ("production_use", "=", FIRST_LIVE_RELEASE)]
+                )
+            )
+            self.product.with_user(director).write({"releases_held": False})
+            admitted = self.store.admit(asked, self.env.uid, "first-live-request", agent=True)
+            testing = records(self.env, MoveRequest).browse(admitted.id)
+            self._finish_testing(
+                testing, InvitationRefresh(Asked(product=asked.product, lane="testing", work=Work.REFRESH, build=BUILD))
+            )
+            refresh = records(self.env, MoveRequest).browse(testing["saved_answer"]["release_review"]["refresh"])
+            self._finish_testing(refresh, reading)
         answer = testing["saved_answer"]["release_review"]
         self.assertTrue(answer["standing_acceptance"])
         live_release = records(self.env, MoveRequest).browse(answer["request"])
@@ -351,6 +365,11 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(self.product.production_use, FIRST_LIVE_RELEASE)
         self._finish_production(live_release, data_set="live")
         self.assertEqual(self.product.production_use, LIVE)
+
+    def _refresh_without_release_intent(self) -> None:
+        refresh = self._testing_request(BUILD, refresh=True)
+        self._finish_testing(refresh, AssertionError("A routine testing refresh must not request production."))
+        self.assertFalse(refresh["saved_answer"].get("release_review"))
 
     def test_empty_production_queues_only_an_explicit_prelaunch_release_of_the_tested_build(self) -> None:
         director = self._director()

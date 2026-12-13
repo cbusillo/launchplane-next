@@ -990,7 +990,7 @@ class RequestStore:
                 return previous
             event_testing = event is not None and asked.lane == "testing"
             routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
-            lock_admission(env, product, asked, protect_testing=agent or event_testing)
+            lock_admission(env, product, asked, protect_testing=agent or event_testing or bool(asked.release_changes))
             if event is not None:
                 product.invalidate_recordset()
             description = self.description(product)
@@ -1017,7 +1017,14 @@ class RequestStore:
                     r["product_id"] == product
                     and r.stands in ("working", "waiting")
                     and not r.cancel_asked_at
-                    and (not asked.release_changes or (r["release_client_id"] == product["client_id"] and r["asked_by_id"].id == by))
+                    and (
+                        not asked.release_changes
+                        or (
+                            r["release_client_id"] == product["client_id"]
+                            and r["asked_by_id"].id == by
+                            and r.release_production_use == product.production_use
+                        )
+                    )
                     and as_request(r).asked() == verified
                     and (event is None or r.stands == Stands.WAITING or not any(other.stands == Stands.WAITING for other in active))
                 )
@@ -1073,6 +1080,7 @@ class RequestStore:
                 "host_id": registration["host_id"].id or False,
                 "product_id": product.id,
                 "release_client_id": product["client_id"].id if asked.release_changes else False,
+                "release_production_use": product.production_use if asked.release_changes else False,
                 "applied_settings": sizing if asked.lane != "production" and asked.work == Work.MOVE else {},
             }
         )
