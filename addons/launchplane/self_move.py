@@ -247,7 +247,7 @@ class BedLanes(Lanes):
         if not production_id or not testing_id or production_id == testing_id:
             raise RefreshWaiting("Testing and production must identify separate Docker hosts.", "Storage operator")
 
-    def production_for_testing(self, product: str) -> RunningInstance:
+    def production_for_testing(self, product: str, *, stateless: bool = False) -> RunningInstance:
         connection = ProductionStorage.for_product(self.store, product)
         if connection is None:
             raise RefreshWaiting("Connect the production host to confirm the testing data source.", "Storage operator")
@@ -261,7 +261,7 @@ class BedLanes(Lanes):
             if (
                 not is_loaded_as_written(lane.route)
                 or serving is None
-                or not serving.data_set
+                or (serving.data_set is not None if stateless else not serving.data_set)
                 or not serving.build
                 or serving.other_image
                 or not serving.settings_revision
@@ -349,6 +349,13 @@ class BedLanes(Lanes):
                     recover_backup=recovering,
                     resume_backup=partial(save_wait, wait, resuming=True) if reopened else None,
                     original=original,
+                    original_instance=(
+                        serving
+                        if serving is not None
+                        and serving.build == accepted.baseline
+                        and accepted.baseline_generation in (None, serving.generation)
+                        else None
+                    ),
                     writes=writes,
                     forward=partial(self.store.release_permission, witness.generation),
                 )

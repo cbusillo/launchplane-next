@@ -173,7 +173,7 @@ def current_production(env: api.Environment, reading: ReleaseReading) -> Running
     host = target.connect(process_secrets, reading=True)
     with closing(host.client):
         lanes = BedLanes(host, TraefikProxy(host), reading.store)
-        return lanes.production_for_testing(reading.proof.product)
+        return lanes.production_for_testing(reading.proof.product, stateless=isinstance(reading.proof, WebsiteInvitation))
 
 
 def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
@@ -229,7 +229,9 @@ def publish_review(
     production_use = product["production_use"]
     pending = current_review(reviews, product, product["client_id"])
     if hotfix_actor is not None:
-        reading.store.checked_acceptance(baseline, product["client_id"])
+        fallback = reading.store.checked_acceptance(baseline, product["client_id"])
+        if fallback["release_review_id"].production_use == PRELAUNCH:
+            raise Refused("A temporary hotfix needs an earlier verified Client-accepted release.")
     if intent is not None:
         decided = reviews.search(
             [

@@ -334,6 +334,7 @@ class Move:
     first_live_release: bool = False
     original: Product | None = None
     rollback_verified: bool = False
+    original_instance: RunningInstance | None = None
 
     @property
     def lane(self) -> LaneReading:
@@ -595,7 +596,8 @@ def prepare(move: Move) -> Step[MoveResult] | CannotPutBack:
         return switch_or_check(move, candidate)
     receiving = move.instance(lane.route.written)
     if (
-        receiving is not None
+        not move.first_live_release
+        and receiving is not None
         and is_fit(move.judged, receiving, move.target)
         and isinstance(lane.route.file, WrittenRoute)
         and lane.route.file.identified
