@@ -352,7 +352,7 @@ def admit_retirement(env: api.Environment, name: str, number: int, digest: str) 
 
 
 class Moves(http.Controller):
-    @http.route("/lanes/<product>/production/retire", type="http", auth="user", methods=["POST"], csrf=True)
+    @http.route("/lanes/<product>/production/retire-prelaunch", type="http", auth="user", methods=["POST"], csrf=True)
     def retire_prelaunch(
         self, product: str, number: str = "", unused: str = "", copies_safe: str = "", **other: object
     ) -> http.Response:

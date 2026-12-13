@@ -209,6 +209,7 @@ def retirement_source(product: ProductRecord, number: int, actor: int, current: 
     committed = requests.search(production & fields.Domain("release_verdict", "=", Verdict.COMMITTED), order="id desc")
     if (
         not committed
+        or number < RequestStore.last_retirement(env, product.ids[0])
         or committed[0].id != number
         or any((row["rollback_to_id"] or row)["release_review_id"].production_use != PRELAUNCH for row in committed)
     ):

@@ -25,7 +25,8 @@ import launchplane.git_host as git_host
 import launchplane.instance as instance
 from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
-from launchplane.docker_answers import ContainerHostError
+from launchplane.container_host import ContainerHost
+from launchplane.docker_answers import ContainerHostError, DockerVolumeSummary, data_sets_from
 from launchplane.guest_backup import GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
@@ -636,7 +637,7 @@ class TestReleaseReviews(HttpCase):
 
     def _retire(self, release: MoveRequest, **values: str) -> Response:
         return self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            f"/lanes/{self.product.name}/production/retire",
+            f"/lanes/{self.product.name}/production/retire-prelaunch",
             data={"number": str(release.id), "unused": "yes", "copies_safe": "yes", "csrf_token": self.csrf_token(), **values},
             headers={"Idempotency-Key": "retire-fixture"},
         )
@@ -701,6 +702,7 @@ class TestReleaseReviews(HttpCase):
         active = self.production_source.model_copy(
             update={"build": BUILD, "generation": release.generation, "data_set": "before-live"}
         )
+        database = instance.DataSetDatabase(container="postgres", state=InstanceState.RUNNING, networks=(), accepts_connections=True)
         data = instance.DataSet(
             product=name,
             lane="production",
@@ -708,7 +710,7 @@ class TestReleaseReviews(HttpCase):
             generation=str(release.generation),
             networks=(),
             volumes=("db",),
-            databases=(),
+            databases=(database,),
         )
         inventory = instance.OnHost([active], [], [data])
         host.read.return_value = inventory
@@ -741,15 +743,29 @@ class TestReleaseReviews(HttpCase):
         def remove_instance(_container: str, _by: Witness) -> None:
             inventory.instances.clear()
 
+        def stop_database(container: str) -> None:
+            self.assertEqual(container, database.container)
+            stopped = database.model_copy(update={"state": InstanceState.STOPPED})
+            inventory.data_sets[:] = [data.model_copy(update={"databases": (stopped,)})]
+
+        def mark(name: str, *, labels: dict[str, str]) -> Mock:
+            self.assertTrue(inventory.data_sets[0].writers_stopped)
+            volume = DockerVolumeSummary.model_validate({"Name": name, "Labels": labels})
+            inventory.data_sets[:] = data_sets_from([], [], [volume], {})
+            return Mock(attrs={"Labels": labels})
+
         host.retire_instance.side_effect = remove_instance
+        host.stop_database.side_effect = stop_database
+        host.mark_set_aside.side_effect = partial(ContainerHost.mark_set_aside, host)
+        host.client.volumes.create.side_effect = mark
         result = retire()
         self.assertEqual(result.kept_data_sets, [data.data_set])
         host.delete_data_set.assert_not_called()
-        host.mark_set_aside.assert_called_once_with(name, "production", data.data_set, release.generation)
         store.end(taken.attempt, Stands.DONE, result.model_dump(mode="json"), None)
         self.assertFalse(store.has_completed_production(self.env, self.product.ids[0]))
-        previous = data.model_copy(update={"set_aside": "kept"})
-        empty = LaneReading(name, "production", LaneRoute(None, None), data_sets=(previous,))
+        with cast(TestCase, self).assertRaises(Refused):
+            moves.admit_retirement(self.env(user=director), name, release.ids[0], "another-key")
+        empty = LaneReading(name, "production", LaneRoute(None, None), data_sets=tuple(inventory.data_sets))
         self.assertTrue(empty.is_unopened(set_aside=store.ended_first_releases(self.product.ids[0])))
         proof = FirstProductionInvitation(self.product.ids[0], name, BUILD, now)
         reading = ReleaseReading(self.store, proof, "", "", "", release_reviews.assignments(self.env, self.product))

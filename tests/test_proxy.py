@@ -25,8 +25,10 @@ from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateError
 from launchplane.instance import BACK_SOON, Conflicting, LaneRoute, LoadedRoute, RouteStatus, Unread, Verdict, WrittenRoute
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import (
+    FROM_ROUTES_FILE,
     INSTANCE_HEADER,
     LOADED_ROUTES_URL,
+    PROBE_SUFFIX,
     PROXY_NAME,
     ROUTES_FOLDER,
     VOLUME_FOLDER,
@@ -240,9 +242,11 @@ def test_first_live_switch_allows_indexing_but_reopening_prelaunch_does_not() ->
     TraefikProxy(host, prelaunch=True).switch(OTHER, GENERATION, 1, "a")
     assert robots_header(host, OTHER) == "noindex"
     assert lane_route(host, OTHER).written == "a"
+    assert OTHER + PROBE_SUFFIX + FROM_ROUTES_FILE in json.loads(host.loaded)["routers"]
     live = TraefikProxy(host, first_live_release=True)
     live.switch(OTHER, "second", 2, "b")
     assert robots_header(host, OTHER) is None
+    assert OTHER + PROBE_SUFFIX + FROM_ROUTES_FILE not in json.loads(host.loaded)["routers"]
     assert edit(live, OTHER, BACK_SOON) == DONE
     assert edit(live, OTHER, "a") == DONE
     assert robots_header(host, OTHER) == "noindex"
