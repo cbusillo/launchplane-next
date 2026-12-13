@@ -13,7 +13,7 @@ from launchplane.judge import Work
 from . import inventory
 from .backups import Backup, BackupHealth, live_backups
 from .people import visible_products
-from .reports import Product
+from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, MoveRequest, records
 from .status import owner
 
@@ -62,6 +62,25 @@ class DataHealth:
     held: bool
     status: str
     backup_age: str
+    before_production: bool = False
+
+
+def before_production(products: Product, observed: inventory.Snapshot | None) -> set[int]:
+    candidates = products.sudo().filtered(lambda row: row.production_use == PRELAUNCH and not row.public_address)
+    if not candidates:
+        return set()
+    started = records(candidates.env, MoveRequest).search([("product_id", "in", candidates.ids), ("lane", "=", "production")])
+    candidates -= started["product_id"]
+    if observed is None:
+        attached = records(candidates.env, LaneRegistration).search(
+            [("product_id", "in", candidates.ids), ("name", "=", "production")]
+        )
+        return set((candidates - attached["product_id"]).ids)
+    body = json.loads(observed.body)
+    if body.get("host_errors"):
+        return set()
+    found = {lane["product"] for lane in body["lanes"] if lane["lane"] == "production"}
+    return {row.ids[0] for row in candidates if row.name not in found and row.ids[0] not in observed.production_subjects}
 
 
 def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[int, DataHealth]:
@@ -85,9 +104,13 @@ def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[
         [("product_id", "in", product_ids), ("name", "=", "testing"), ("hold_since", "!=", False)]
     )
     holds: set[int] = set(held["product_id"].ids)
+    empty = before_production(products, observed) - set(receipts["product_id"].ids)
     result: dict[int, DataHealth] = {}
     for product in products:
         key = product.ids[0]
+        if key in empty:
+            result[key] = DataHealth(key in holds, "", "", before_production=True)
+            continue
         health = live.get(key, BackupHealth(verified=[], testing_replica_missing=False))
         if health is None or (observed is None and product["description"] and product["description"].get("database")):
             result[key] = DataHealth(key in holds, "Backup unread", "")

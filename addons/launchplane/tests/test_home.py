@@ -30,8 +30,8 @@ from .. import decisions, event_intake, home, inventory, preview_idle
 from .. import models as lane_models
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
-from ..reports import Product
-from ..requests import MoveRequest, records
+from ..reports import PRELAUNCH, Product
+from ..requests import LaneRegistration, MoveRequest, records
 
 
 class TestHome(TransactionCase):
@@ -163,6 +163,20 @@ class TestHome(TransactionCase):
             publication.write_text(status.model_copy(update={"subject": "tank/next"}).model_dump_json())
             row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
             self.assertEqual(row["backup_status"], "")
+
+    def test_empty_prelaunch_has_no_backup_warning_until_production_exists(self) -> None:
+        product = self._product("new-site")
+        product.write({"production_use": PRELAUNCH, "description": {"database": {"image": "postgres:16"}}})
+        records(self.env, LaneRegistration).create({"product_id": product.id, "name": "testing"})
+        empty = inventory.read_hosts(self.env, set())
+        with patch.object(inventory, "read_snapshot", return_value=empty):
+            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertFalse(row["backup_status"])
+            self.assertFalse(row["testing"]["label"])
+            self._move(product)
+            row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+            self.assertEqual(row["backup_status"], "Backup unread")
+            self.assertEqual(row["testing"]["label"], "Backup overdue")
 
     def test_verified_testing_copy_does_not_prove_the_host_backup(self) -> None:
         product = self._product("unbound-backup")
