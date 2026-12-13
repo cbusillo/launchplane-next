@@ -67,6 +67,7 @@ from launchplane.workflow import Publisher
 from .backups import (
     AcceptedRelease,
     Backup,
+    FirstProductionInvitation,
     InvitationBackup,
     ReleaseInvitation,
     VerifiedBackup,
@@ -438,7 +439,7 @@ class RequestStore:
         proof: ReleaseInvitation,
         description: Product,
     ) -> dict[str, object]:
-        if isinstance(proof, WebsiteInvitation) != description.stateless:
+        if not isinstance(proof, FirstProductionInvitation) and isinstance(proof, WebsiteInvitation) != description.stateless:
             raise Refused("The product's database configuration changed. Request a new release review.")
         backup_id, testing_data_set = False, False
         if isinstance(proof, InvitationBackup):
@@ -615,22 +616,40 @@ class RequestStore:
             raise Refused("The accepted release is missing its tested build binding.")
         description = product_description(row["accepted_description"])
         invited = invited.replace(tzinfo=UTC)
-        if description.stateless:
-            if backup or row.accepted_testing_data_set or review.temporary_hotfix:
-                raise Refused("The website release has unexpected testing data or release authority.")
-            proof: ReleaseInvitation = WebsiteInvitation(product.id, row.product, row.accepted_build, invited)
-        else:
-            proof = cls.accepted_testing_backup(row, backup, product.id, invited)
+        proof = cls.release_proof(row, review, description, invited)
         return AcceptedRelease(
             proof,
             description,
-            str(original.build if original else review.baseline),
+            str(original.build if original else review.baseline or ""),
             bool(row.release_retry or original),
             review.ids[0],
             str((original or review["baseline_id"]).generation) if original or review.temporary_hotfix else None,
             retest=bool(original and cls.client_rejected_hotfix(row)),
             first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
         )
+
+    @classmethod
+    def release_proof(cls, row: MoveRequest, review: ReleaseReview, description: Product, invited: datetime) -> ReleaseInvitation:
+        registration = row["product_id"].id
+        product, build = str(row.product), str(row.accepted_build)
+        backup: Backup = row["accepted_backup_id"]
+        if not row["rollback_of_id"] and not review["baseline_id"]:
+            if (
+                review.baseline
+                or review.production_use != PRELAUNCH
+                or backup
+                or row.accepted_testing_data_set
+                or review.temporary_hotfix
+            ):
+                raise Refused("An empty production lane needs a first Prelaunch release.")
+            return FirstProductionInvitation(registration, product, build, invited)
+        if description.stateless:
+            if backup or row.accepted_testing_data_set or review.temporary_hotfix:
+                raise Refused("The website release has unexpected testing data or release authority.")
+            return WebsiteInvitation(registration, product, build, invited)
+        if not backup and not review["baseline_id"] and cls.client_rejected_hotfix(row):
+            return FirstProductionInvitation(registration, product, build, invited)
+        return cls.accepted_testing_backup(row, backup, registration, invited)
 
     @staticmethod
     def accepted_testing_backup(row: MoveRequest, backup: Backup, registration: int, invited: datetime) -> InvitationBackup:
@@ -1537,11 +1556,20 @@ class RequestStore:
         )
         request.replaced_by_id = row
 
-    def ended_release_attempts(self, registration: int) -> set[str]:
-        with self.transaction() as env:
-            rows = records(env, MoveRequest).search(
+    def ended_release_attempts(self, registration: int, *, first_prelaunch: bool = False) -> set[str]:
+        domain = fields.Domain("product_id", "=", registration)
+        if first_prelaunch:
+            domain &= fields.Domain(
                 [
-                    ("product_id", "=", registration),
+                    ("lane", "=", "production"),
+                    ("release_review_id.production_use", "=", PRELAUNCH),
+                    ("release_review_id.baseline_id", "=", False),
+                    ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value]),
+                ]
+            )
+        else:
+            domain &= fields.Domain(
+                [
                     "|",
                     ("release_review_id", "!=", False),
                     ("rollback_to_id", "!=", False),
@@ -1549,7 +1577,12 @@ class RequestStore:
                     ("stands", "in", [Stands.FAILED.value, Stands.CANCELLED.value, Stands.REPLACED.value]),
                 ]
             )
+        with self.transaction() as env:
+            rows = records(env, MoveRequest).search(domain)
             return {str(row.generation) for row in rows}
+
+    def ended_first_releases(self, registration: int) -> frozenset[str]:
+        return frozenset(self.ended_release_attempts(registration, first_prelaunch=True))
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:

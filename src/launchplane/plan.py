@@ -40,6 +40,7 @@ from launchplane.steps import (
     CreateDataSetNetwork,
     CreateDataSetVolume,
     DeleteDataSet,
+    DeletionRefused,
     Discard,
     Discarded,
     Done,
@@ -328,6 +329,8 @@ class Move:
     resume_backup: bool = False
     replacement_data_set: str | None = None
     backup_registration: int | None = None
+    first_production: bool = False
+    first_remainders: frozenset[str] = frozenset()
     first_live_release: bool = False
     original: Product | None = None
     rollback_verified: bool = False
@@ -728,19 +731,45 @@ def own_part_step(move: Move, *, repairs: bool) -> Action | Stop | CannotPutBack
     return discard(move, min(own, key=lambda each: (isinstance(each, RunningInstance), each.container))) if own else None
 
 
+def discard_first_data(move: Move, *, after_switch: bool = False) -> Action | Wait | None:
+    if move.lane.instances or move.lane.background_services:
+        return Wait("The first release's data still has web or background containers. It was kept.") if after_switch else None
+    route = move.lane.route
+    ours = route.in_maintenance and route.installed_by.partition(" ")[0] == move.generation
+    if (route.file is not None or route.loaded is not None) and not ours:
+        return Wait("The production route is still present. The first release's data was kept.") if after_switch else None
+    for data in move.lane.data_sets:
+        if data.set_aside:
+            continue
+        if data.generation != move.generation or any(owner not in {move.generation, None} for owner in data.other_generations):
+            if after_switch:
+                return Wait("A data set outside this first release was found. It was kept.")
+            continue
+        if any(isinstance(event, DeletionRefused) and event.container == data.data_set for event in move.done):
+            return Wait("The first release's data could not be removed. It was kept.")
+        return DeleteDataSet(data, automatic=True)
+    return None
+
+
 # After a move failed with no verdict and its attempt is fenced: the instance it made goes, and each login read as unheld.
 def decide_clean_up(move: Move, *, logins: bool) -> Step[Result] | CannotPutBack:
     if move.gate.verdict is not Verdict.NONE:
         return Wait(f"The gate answers {move.gate.verdict} for this release, so nothing of it was cleaned up.")
-    return own_part_step(move, repairs=False) or (login_step(move.judged, move.done) if logins else None) or Done(Result())
+    if step := own_part_step(move, repairs=move.first_production):
+        return step
+    if move.first_production:
+        return discard_first_data(move) or Done(Result())
+    return (login_step(move.judged, move.done) if logins else None) or Done(Result())
 
 
-# A cancel won. What the generation made goes. Data stays.
+# A cancel won. Remove its instances and keep data that could have been in use.
 def put_lane_back(move: Move) -> Step[PutBack] | CannotPutBack:
     if (step := own_part_step(move, repairs=True)) is not None:
         return step
     if not any(isinstance(event, Abandon) for event in move.done):
         return Abandon(move.lane.web_address, move.generation)
+    if move.first_production:
+        return discard_first_data(move) or put_back_or_what_is_left(move.judged, move.generation)
     selected = move.selected_data_set(move.fresh.data_set)
     if isinstance(selected, str) and (resolution := resolve_first_start(move.lane.data_set(selected), move.target, selected=True)):
         return resolution
@@ -756,6 +785,8 @@ def decide_move(move: Move, cancel: Cancel | None = None) -> Step[MoveResult] | 
         return put_lane_back(move)
     if move.gate.verdict is Verdict.COMMITTED:
         return TooLate(too_late_to_cancel(move.lane.web_address)) if asked else finish_committed(move)
+    if move.first_production and not move.lane.is_unopened(move.generation, set_aside=move.first_remainders):
+        return Stop("Production gained a route or data outside this first release.")
     if asked:
         return Abandon(move.lane.web_address, move.generation) if move.lane.route.proxy_runs else StartProxy()
     return prepare(move)

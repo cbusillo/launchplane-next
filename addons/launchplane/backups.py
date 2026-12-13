@@ -36,7 +36,15 @@ class WebsiteInvitation:
     invited_at: datetime
 
 
-type ReleaseInvitation = InvitationBackup | WebsiteInvitation
+@dataclass(frozen=True)
+class FirstProductionInvitation:
+    registration: int
+    product: str
+    build: str
+    invited_at: datetime
+
+
+type ReleaseInvitation = InvitationBackup | WebsiteInvitation | FirstProductionInvitation
 
 
 @dataclass(frozen=True)
@@ -49,6 +57,10 @@ class AcceptedRelease:
     baseline_generation: str | None = None
     retest: bool = False
     first_live_release: bool = False
+
+    @property
+    def first_production(self) -> bool:
+        return not self.baseline and isinstance(self.invitation, FirstProductionInvitation)
 
 
 @dataclass(frozen=True)

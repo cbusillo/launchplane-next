@@ -23,12 +23,12 @@ class ReleaseReview(models.Model):
     source_link = fields.Char(readonly=True, copy=False)
     notice_id = fields.Many2one("mail.message", readonly=True, ondelete="set null")
     testing_id = fields.Many2one("launchplane.request", required=True, ondelete="restrict")
-    baseline_id = fields.Many2one("launchplane.request", string="Production request", required=True, ondelete="restrict")
+    baseline_id = fields.Many2one("launchplane.request", string="Production request", ondelete="restrict")
     backup_id = fields.Many2one("launchplane.backup", ondelete="restrict")
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, readonly=True)  # pyright: ignore[reportArgumentType]
     build = fields.Char(required=True)
     source = fields.Char()
-    baseline = fields.Char(required=True)
+    baseline = fields.Char()
     changes = fields.Text(required=True)
     invited_at = fields.Datetime(required=True)
     decision = fields.Selection([("accept", "Accepted"), ("reject", "Rejected")])  # pyright: ignore[reportArgumentType]
