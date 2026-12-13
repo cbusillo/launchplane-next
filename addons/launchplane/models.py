@@ -81,19 +81,19 @@ def before_production(products: Product, observed: inventory.Snapshot | None, ba
     hosts.update({lane["product_id"].id: lane["host_id"].id or default for lane in attached})
     completed = moves.filtered(lambda move: move.stands == Stands.DONE or move.release_verdict == Verdict.COMMITTED)
     initial = {row.ids[0] for row in candidates if not row.public_address} - set(completed["product_id"].ids) - backed_up
-    empty = initial - hosts.keys()
     if observed is None:
-        return empty
+        return initial - hosts.keys()
     body = json.loads(observed.body)
     found = {lane["product"] for lane in body["lanes"] if lane["lane"] == "production"}
     stored = {data["product"] for data in body["data_sets"] if data["lane"] == "production"}
+    checked = {number for number, reading in observed.testing.items() if reading.proxy_runs}
     initial -= {row.ids[0] for row in candidates if row.name in stored}
-    empty &= initial
+    initial -= {move["product_id"].id for move in moves if move["host_id"] and move["host_id"].id not in checked}
+    empty = initial - hosts.keys()
     absent = {row.ids[0] for row in candidates if row.name not in found} - observed.production_subjects.keys()
     for number in absent & hosts.keys():
         host = hosts[number]
-        checked = observed.testing.get(host)
-        if checked and checked.proxy_runs and (number in initial or RequestStore.retired_on(candidates.env, number, host)):
+        if host in checked and (number in initial or RequestStore.retired_on(candidates.env, number, host)):
             empty.add(number)
     return empty & absent
 

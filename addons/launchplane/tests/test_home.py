@@ -22,7 +22,7 @@ from werkzeug.datastructures import Headers
 import launchplane.host_backup as host_backup
 from launchplane.control_release import PRODUCT
 from launchplane.host_backup import BackupStatus
-from launchplane.instance import InstanceState, web_address_of
+from launchplane.instance import DataSet, InstanceState, web_address_of
 from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import Outcome, Result
@@ -188,13 +188,13 @@ class TestHome(TransactionCase):
             self.assertEqual(row["backup_status"], "Backup unread")
             self.assertEqual(row["testing"]["label"], "Backup overdue")
 
-    def _external_host(self) -> models.BaseModel:
+    def _external_host(self, name: str = "external-host") -> models.BaseModel:
         with TemporaryDirectory() as root, patch.dict(os.environ, {"LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS": root}):
-            prepared = Path(root) / "hosts" / "external-host"
+            prepared = Path(root) / "hosts" / name
             prepared.mkdir(parents=True)
-            (prepared / "address").write_text("tcp://external.test:2376")
+            (prepared / "address").write_text(f"tcp://{name}.test:2376")
             (prepared / "current").symlink_to("fixture")
-            return self.env["launchplane.host"].create({"name": "external-host"})
+            return self.env["launchplane.host"].create({"name": name})
 
     def test_failed_first_move_suppresses_warnings_only_on_a_confirmed_empty_host(self) -> None:
         product = self._product("failed-start")
@@ -226,15 +226,16 @@ class TestHome(TransactionCase):
             lane.unlink()
             with patch.dict(os.environ, {"LAUNCHPLANE_DEFAULT_HOST": str(host["name"])}):
                 self.assertFalse(warning())
-                stored = {
-                    "product": product.name,
-                    "lane": "production",
-                    "data_set": "orphan",
-                    "networks": [],
-                    "volumes": ["db"],
-                    "databases": [],
-                }
-                remaining = replace(empty, body=json.dumps(json.loads(empty.body) | {"data_sets": [stored]}).encode())
+                former = self._external_host("former-host")
+                move.write({"host_id": former.id})
+                self.assertTrue(warning())
+                empty.testing[former.ids[0]] = checked
+                self.assertFalse(warning())
+                stored = DataSet(
+                    product=str(product.name), lane="production", data_set="orphan", networks=(), volumes=("db",), databases=()
+                )
+                answer = RunningAnswer.model_validate_json(empty.body)
+                remaining = replace(empty, body=answer.model_copy(update={"data_sets": [stored]}).model_dump_json().encode())
                 with patch.object(inventory, "read_snapshot", return_value=remaining):
                     self.assertTrue(warning())
                 move.write({"release_verdict": "committed"})
