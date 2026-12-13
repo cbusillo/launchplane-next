@@ -11,6 +11,7 @@ from odoo.tests import TransactionCase
 
 from launchplane.act import Stopped
 from launchplane.container_host import ContainerHost
+from launchplane.docker_answers import ContainerHostRefused
 from launchplane.git_host import Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.instance import (
@@ -26,6 +27,7 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Work
+from launchplane.proxy import route_body, route_text
 from launchplane.record import Asked, Gate, RecordError, Refused, Stands
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
@@ -79,16 +81,28 @@ class TestPreviewIdle(TransactionCase):
     def test_an_unvisited_rehearsal_can_retire_but_other_traffic_cannot_hide_a_visit(self) -> None:
         name = str(self.product.name)
         now = datetime.now(UTC)
-        route = LaneRoute(LoadedRoute("site", RouteStatus.ENABLED), WrittenRoute("site", now - timedelta(hours=1)))
-        lane = LaneReading(name, "production", route)
+        address = web_address_of(name, "production")
+        opened = now - timedelta(hours=1)
+        loaded = LoadedRoute("site", RouteStatus.ENABLED)
+        legacy = route_body(address, "site", address, 80, True, visit_log=False, noindex=True)
+        old = LaneReading(name, "production", LaneRoute(loaded, WrittenRoute("site", opened, legacy)))
+        written = WrittenRoute("site", opened, route_text(address, "site", prelaunch=True))
+        lane = LaneReading(name, "production", LaneRoute(loaded, written))
         client = Mock()
         host = ContainerHost(client, "fixture")
+        proxy = client.containers.get.return_value
+        proxy.attrs = {"Created": now.isoformat()}
+        with cast(TestCase, self).assertRaises(Stopped):
+            preview_idle.confirm_quiet_production(host, old)
+        with cast(TestCase, self).assertRaises(ContainerHostRefused):
+            preview_idle.confirm_quiet_production(host, lane)
+        proxy.attrs = {"Created": opened.isoformat()}
         log: list[str] = []
 
         def logs(*, tail: int | None = None, since: datetime | None = None) -> bytes:
-            return "\n".join(log[-tail:] if tail else log).encode()
+            return "\n".join(log[-tail:] if tail else log).encode() if since is None or since <= now else b""
 
-        client.containers.get.return_value.logs.side_effect = logs
+        proxy.logs.side_effect = logs
         preview_idle.confirm_quiet_production(host, lane)
         log.append(json.dumps({"RequestHost": lane.web_address, "StartUTC": now.isoformat()}))
         log.extend(["unrelated"] * preview_idle.VISIT_LOG_LINES)

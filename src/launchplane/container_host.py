@@ -1325,7 +1325,10 @@ class ContainerHost:
 
     def read_log_since(self, container: str, since: datetime) -> str:
         with attempting(f"Reading the recent log of {container}", self.address):
-            return self.client.containers.get(container).logs(since=since).decode(errors="replace")
+            found = self.client.containers.get(container)
+            if datetime.fromisoformat(found.attrs["Created"]) > since:
+                raise ContainerHostRefused(f"{container} was replaced. Wait for a full quiet interval before retrying retirement.")
+            return found.logs(since=since).decode(errors="replace")
 
     def read_log_tail(self, container: str, *, lines: int = LOG_TAIL_LINES) -> str:
         with attempting(f"Reading the log of {container}", self.address):

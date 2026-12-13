@@ -42,6 +42,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.product import Database
+from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Refused, Stands
 from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
@@ -719,7 +720,11 @@ class TestReleaseReviews(HttpCase):
         proxy.read.return_value = instance.ProxySeen(
             True,
             True,
-            {address: WrittenRoute(active.container, now - timedelta(hours=1), "fixture")},
+            {
+                address: WrittenRoute(
+                    active.container, now - timedelta(hours=1), route_text(address, active.container, prelaunch=True)
+                )
+            },
             {address: LoadedRoute(active.container, RouteStatus.ENABLED)},
         )
         copies = host.open_guest_backup.return_value.checked_archives
@@ -732,7 +737,7 @@ class TestReleaseReviews(HttpCase):
                 snapshot,
                 name="retirement",
                 created=snapshot.created - timedelta(days=2),
-                facts=snapshot.facts.model_copy(update={"build": BUILD, "data_set": data.data_set, "generation": active.generation}),
+                facts=snapshot.facts.model_copy(update={"build": BUILD, "data_set": data.data_set}),
             )
         ]
         store.record_replica(self.product.ids[0], copies.return_value[0])
