@@ -312,8 +312,8 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     assert (proxy.loaded_to(initial.web_address) == old) == bool(reason)
 
 
-@pytest.mark.parametrize("earlier_bound", [True, False])
-def test_failed_website_public_check_reopens_only_the_checked_previous_instance(earlier_bound: bool) -> None:
+@pytest.mark.parametrize("fallback", ["verified", "unbound", "storage", "interrupted"])
+def test_failed_website_public_check_reopens_only_the_checked_previous_instance(fallback: str) -> None:
     proxy = PretendProxy(PretendHost())
     original = Product(health_path="/earlier")
     lanes = lanes_on(proxy, original)
@@ -327,37 +327,53 @@ def test_failed_website_public_check_reopens_only_the_checked_previous_instance(
     lanes.read_product = lambda _: candidate
     target = target.model_copy(update={"build": "website:two", "settings_revision": candidate.settings_revision})
     checked: list[str] = []
+    interrupted = False
 
     def fail_candidate_public(container: str) -> None:
+        nonlocal interrupted
         checked.append(container)
         if container == old:
             assert proxy.loaded_to(initial.web_address) == BACK_SOON
+            if fallback == "interrupted" and not interrupted:
+                interrupted = True
+                raise LaunchplaneKilled
             del proxy.not_answering[initial.web_address]
         else:
             proxy.not_answering[initial.web_address] = "The candidate's public check failed."
+            if fallback == "storage":
+                proxy.host.data_sets["unknown"] = DataSet(
+                    product=target.product, lane=target.lane, data_set="unknown", networks=(), volumes=(), databases=()
+                )
 
     proxy.while_checking = fail_candidate_public
-    bound = proxy.host.instances[old] if earlier_bound else None
+    bound = None if fallback == "unbound" else proxy.host.instances[old]
 
-    def release() -> steps.MoveResult:
+    def release(attempt: int = 1) -> steps.MoveResult:
         return lanes.move_with_backup(
             target,
             GENERATION,
-            1,
-            first(),
+            attempt,
+            first(attempt),
             backup=(11, lambda _: pytest.fail("A stateless website has no database snapshot.")),
             original=original,
             original_instance=bound,
         )
 
-    if not earlier_bound:
+    if fallback in {"unbound", "storage"}:
         with pytest.raises(NeedsOperator):
             release()
         assert proxy.loaded_to(initial.web_address) == BACK_SOON
         assert old not in checked
+        assert proxy.gate.verdict(initial.web_address, GENERATION).verdict is Verdict.COMMITTED
         return
 
-    result = release()
+    if fallback == "interrupted":
+        with pytest.raises(LaunchplaneKilled):
+            release()
+        assert proxy.loaded_to(initial.web_address) == BACK_SOON
+        assert proxy.host.instances.keys() == {old}
+
+    result = release(2 if interrupted else 1)
     assert result.outcome == Outcome.PUBLIC_CHECK_FAILED
     assert checked[-1] == old
     assert proxy.loaded_to(initial.web_address) == old
