@@ -334,6 +334,7 @@ class Move:
     first_live_release: bool = False
     original: Product | None = None
     rollback_verified: bool = False
+    original_instance: RunningInstance | None = None
 
     @property
     def lane(self) -> LaneReading:

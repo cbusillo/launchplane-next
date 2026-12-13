@@ -5,7 +5,7 @@ import pytest
 from docker.errors import APIError
 
 from launchplane import refreshing, steps, updating
-from launchplane.act import Cancelled, HostBackupWaiting, Lanes, ReleaseWriteCheck, Stopped, Waiting
+from launchplane.act import Cancelled, HostBackupWaiting, Lanes, NeedsOperator, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
@@ -310,6 +310,58 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     assert reason in (result.error or "")
     assert (result.data_set == initial.data_set) == bool(reason)
     assert (proxy.loaded_to(initial.web_address) == old) == bool(reason)
+
+
+@pytest.mark.parametrize("earlier_bound", [True, False])
+def test_failed_website_public_check_reopens_only_the_checked_previous_instance(earlier_bound: bool) -> None:
+    proxy = PretendProxy(PretendHost())
+    original = Product(health_path="/earlier")
+    lanes = lanes_on(proxy, original)
+    target = BUILD_A.model_copy(
+        update={"lane": "production", "build": "website:one", "published": False, "settings_revision": original.settings_revision}
+    )
+    initial = lanes.move(target, EARLIER, 1)
+    old = initial.container_receiving_visitors
+    assert old is not None
+    candidate = Product(health_path="/candidate")
+    lanes.read_product = lambda _: candidate
+    target = target.model_copy(update={"build": "website:two", "settings_revision": candidate.settings_revision})
+    checked: list[str] = []
+
+    def fail_candidate_public(container: str) -> None:
+        checked.append(container)
+        if container == old:
+            assert proxy.loaded_to(initial.web_address) == BACK_SOON
+            del proxy.not_answering[initial.web_address]
+        else:
+            proxy.not_answering[initial.web_address] = "The candidate's public check failed."
+
+    proxy.while_checking = fail_candidate_public
+    bound = proxy.host.instances[old] if earlier_bound else None
+
+    def release() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, lambda _: pytest.fail("A stateless website has no database snapshot.")),
+            original=original,
+            original_instance=bound,
+        )
+
+    if not earlier_bound:
+        with pytest.raises(NeedsOperator):
+            release()
+        assert proxy.loaded_to(initial.web_address) == BACK_SOON
+        assert old not in checked
+        return
+
+    result = release()
+    assert result.outcome == Outcome.PUBLIC_CHECK_FAILED
+    assert checked[-1] == old
+    assert proxy.loaded_to(initial.web_address) == old
+    assert proxy.host.instances.keys() == {old}
 
 
 def test_a_production_candidate_with_a_failed_websocket_check_never_gets_the_route(monkeypatch: pytest.MonkeyPatch) -> None:

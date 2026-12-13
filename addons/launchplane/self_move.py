@@ -306,6 +306,13 @@ class BedLanes(Lanes):
                     recover_backup=recovering,
                     resume_backup=partial(save_wait, wait, resuming=True) if reopened else None,
                     original=original,
+                    original_instance=(
+                        serving
+                        if serving is not None
+                        and serving.build == accepted.baseline
+                        and accepted.baseline_generation in (None, serving.generation)
+                        else None
+                    ),
                     writes=writes,
                     forward=partial(self.store.release_permission, witness.generation),
                 )
