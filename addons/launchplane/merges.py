@@ -33,8 +33,8 @@ from . import inventory
 from .controllers import current, json_response
 from .event_intake import admit_event
 from .people import has_group
-from .preview_idle import preview_link
-from .reports import Product
+from .preview_idle import CLIENT_CHANGE, preview_link
+from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
 from .store import EventUnchanged, PreviewPaused, RequestStore
 
@@ -119,6 +119,16 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
     if product != fixture.product:
         raise MergeRefused("Only the bed fixture can be merged here.")
     row = RequestStore.registration(env, product)
+    description = RequestStore.description(row)
+    source = description.publishing_source
+    if source is None or source.repository.casefold() != fixture.repository.casefold():
+        raise MergeRefused("This bed workflow needs the registered fixture's publisher.")
+    if row.production_use == PRELAUNCH:
+        if not internal:
+            raise MergeRefused("Prelaunch uses standing acceptance. Merge the checked change without a Client review.")
+        return row, source
+    if bool(row.director_standing) != internal or (internal and description.odoo):
+        raise MergeRefused("This bed workflow needs the registered fixture and its recorded Client.")
     if internal and (
         row.public_address
         or records(row.env, LaneRegistration)
@@ -126,15 +136,6 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
         .search_count([("product_id", "=", row.id), ("name", "=", "production")], limit=1)
     ):
         raise MergeRefused("Direct merges on the bed require a preview-only product.")
-    description = RequestStore.description(row)
-    source = description.publishing_source
-    if (
-        bool(row.director_standing) != internal
-        or (internal and description.odoo)
-        or source is None
-        or source.repository.casefold() != fixture.repository.casefold()
-    ):
-        raise MergeRefused("This bed workflow needs the registered fixture and its recorded Client.")
     return row, source
 
 
@@ -146,6 +147,7 @@ def held_review(env: api.Environment, fixture: MergeFixture) -> MergeReceipt:
         .search(
             [
                 ("repository", "=", str(fixture.repository_id)),
+                CLIENT_CHANGE,
                 ("review_until", ">", now),
                 ("review_ended", "=", False),
                 ("finished", "=", False),
@@ -287,7 +289,14 @@ def client_review(env: api.Environment, number: int | None = None) -> MergeRecei
     if not env.user["active"] or not has_group(env, "launchplane.group_client") or has_group(env, "launchplane.group_agent"):
         return receipts.browse()
     partner = env.user["partner_id"].id
-    scope = fields.Domain([("review_until", "!=", False), ("client_id", "=", partner), ("product_id.client_id", "=", partner)])
+    scope = fields.Domain(
+        [
+            ("review_until", "!=", False),
+            ("client_id", "=", partner),
+            ("product_id.client_id", "=", partner),
+            CLIENT_CHANGE,
+        ]
+    )
     if number is not None:
         scope &= fields.Domain("id", "=", number)
     return receipts.search(scope, order="id desc")
@@ -433,7 +442,9 @@ def reserve_internal_merge(env: api.Environment, fixture: MergeFixture, change: 
             receipts = records(journal, MergeReceipt).sudo()
             if in_flight(receipts, fixture):
                 return waiting("Another merge is in progress for this repository.", "Launchplane")
-            fixture_source(journal, fixture, fixture.product, internal=True)
+            product, _ = fixture_source(journal, fixture, fixture.product, internal=True)
+            if not product.try_lock_for_update(allow_referencing=True):
+                return waiting("The product is changing. Check the change again.")
             receipt = receipts.create(
                 {
                     "repository": str(fixture.repository_id),
@@ -538,13 +549,17 @@ def settle_review_attempt(review: MergeReceipt, fixture: MergeFixture, change: C
 
 def settle_prior_review_merge(env: api.Environment, host: MergeHost) -> Result | None:
     receipt = in_flight(records(env, MergeReceipt).sudo(), host.fixture)
-    if not receipt or not receipt.review_until:
+    if not receipt:
         return None
     observed = host.change(receipt.change)
     if observed.merged:
         result = reconcile(host, observed, str(receipt.head), receipt)
         return None if receipt.finished else result
-    if settle_review_attempt(receipt, host.fixture, observed):
+    if not receipt.review_until:
+        settle_unmerged(receipt, observed)
+        if receipt.finished:
+            return None
+    elif settle_review_attempt(receipt, host.fixture, observed):
         return None
     return unknown(f"Launchplane is checking the merge outcome for Change {receipt.change}. Try preparing the next review again.")
 
