@@ -29,6 +29,7 @@ from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupT
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
+    FirstStartState,
     LaneBuild,
     LaneReading,
     LaneRoute,
@@ -76,6 +77,7 @@ from .backups import (
     WebsiteInvitation,
     tested_backup,
 )
+from .reports import PRELAUNCH
 from .requests import PREVIEW
 from .store import RequestStore
 
@@ -84,6 +86,20 @@ class InvitationRefresh(RefreshWaiting):
     def __init__(self, asked: Asked) -> None:
         super().__init__("Testing needs a verified backup restore before its invitation.", "Lane worker")
         self.asked = asked
+
+
+def no_production_data(testing: LaneReading, witness: Witness) -> MoveResult:
+    active = testing.active
+    witness.tell("Prelaunch production has no data to restore.", None)
+    return MoveResult(
+        product=testing.product,
+        lane=testing.lane,
+        build=(active.build if active else None) or "",
+        web_address=testing.web_address,
+        outcome=Outcome.UNCHANGED,
+        container_receiving_visitors=active.container if active else None,
+        data_set=active.data_set if active else None,
+    )
 
 
 def release_backup_check(check: Callable[[], None], record_wait: Callable[[BackupRefusal], None]) -> Callable[..., None]:
@@ -160,6 +176,17 @@ class BedLanes(Lanes):
         if active is None or active.build != build or active.other_image or (data_set is None) != stateless or failure:
             raise Stopped("The requested build must pass testing before its invitation.")
         return testing
+
+    @staticmethod
+    def require_initialized_testing(testing: LaneReading) -> None:
+        data_set = serving_data_set(testing)
+        pair = testing.data_set(data_set) if isinstance(data_set, str) else None
+        if (
+            pair is None
+            or pair.generation != pair.first_start_generation
+            or pair.first_start_state() is not FirstStartState.COMMITTED
+        ):
+            raise RefreshWaiting("Testing must prove a clean initialization before the first Prelaunch release.", "Testing operator")
 
     def tested_proof(
         self, testing: LaneReading, registration: int, build: str, at: datetime, *, production: RunningInstance | None = None
@@ -657,6 +684,8 @@ class BedLanes(Lanes):
         replica: Snapshot | None = None
         if verdict is Verdict.NONE and not witness.cancel_asked():
             replica = self.refresh_source(request, description, reading, witness)
+            if replica is None:
+                return no_production_data(reading, witness)
         target = LaneBuild(
             product=product,
             lane=lane,
@@ -687,18 +716,23 @@ class BedLanes(Lanes):
                 removed = self.scratch.discard_restores(product, lane, generation)
                 if cancelled is not None:
                     cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
+        self.check_refreshed_route(request, result, witness)
+        return result
+
+    def check_refreshed_route(self, request: Request, result: MoveResult, witness: Witness) -> None:
         if result.outcome == Outcome.PUBLIC_CHECK_FAILED:
             raise NeedsOperator(result.error or "Testing's new route has not yet passed its public check.")
         if result.outcome == Outcome.SWITCHED:
             self.confirm_refresh(request, result, witness)
-        return result
 
-    def refresh_source(self, request: Request, description: Product, reading: LaneReading, witness: Witness) -> Snapshot:
+    def refresh_source(self, request: Request, description: Product, reading: LaneReading, witness: Witness) -> Snapshot | None:
         self.check_hold(request, self.store.refresh_hold(request.generation))
         if description.database is None:
             raise Stopped("This product has no testing data to refresh.")
         if description.odoo is None:
             raise Stopped("This product does not declare how to scrub a restored data set.")
+        if self.empty_prelaunch_source(request):
+            return None
         if isinstance(observed := serving_data_set(reading), Unread):
             raise RefreshWaiting(str(observed), "Testing operator")
         if reading.route.in_maintenance:
@@ -707,6 +741,26 @@ class BedLanes(Lanes):
         if active is None or not active.build or request.build not in (None, active.build):
             raise RefreshWaiting("Testing needs the requested verified build before its data can be refreshed.", "Testing operator")
         return self.backup_for_refresh(request, witness)
+
+    def empty_prelaunch_source(self, request: Request) -> bool:
+        with self.store.transaction() as env:
+            product = self.store.registration(env, request.product, request.product_id)
+            if product["production_use"] != PRELAUNCH or self.store.has_completed_production(env, product.ids[0]):
+                return False
+            registration = product.ids[0]
+        storage = ProductionStorage.for_product(self.store, request.product)
+        if storage is None:
+            return False
+        with storage.open(self.scratch, reading=True) as source:
+            lane = (
+                Lanes(source, storage.proxy(source), self.store.product)
+                .read(Scope(lane=(request.product, "production"), storage=False))
+                .lane(request.product, "production")
+            )
+            if not lane.is_unopened(set_aside=self.store.ended_first_releases(registration)):
+                return False
+            self.require_separate_production(source)
+            return True
 
     def finish_displaced(self, request: Request, result: MoveResult, witness: Witness) -> None:
         name = self.store.displaced_data(request)

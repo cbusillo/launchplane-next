@@ -100,6 +100,8 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             host.read_secrets()
             source.read_secrets()
         if first_production and lane.is_unopened(set_aside=store.ended_first_releases(registration)):
+            if description.odoo is not None:
+                lanes.require_initialized_testing(serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
         if original is None or not original.build or original.other_image:
@@ -166,19 +168,7 @@ def current_production(env: api.Environment, reading: ReleaseReading) -> Running
 def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
     model = records(env, MoveRequest)
     if isinstance(reading.proof, FirstProductionInvitation):
-        if (
-            hotfix
-            or product["production_use"] != PRELAUNCH
-            or model.search_count(
-                [
-                    ("product_id", "=", product.id),
-                    ("lane", "=", "production"),
-                    ("stands", "=", Stands.DONE),
-                    ("release_verdict", "=", "committed"),
-                ],
-                limit=1,
-            )
-        ):
+        if hotfix or product["production_use"] != PRELAUNCH or reading.store.has_completed_production(env, product.ids[0]):
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
         return model.browse()
     try:

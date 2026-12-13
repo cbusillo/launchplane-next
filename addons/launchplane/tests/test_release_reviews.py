@@ -18,6 +18,7 @@ from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVari
 from requests import Response
 
 import launchplane.git_host as git_host
+import launchplane.instance as instance
 from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError
@@ -31,7 +32,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 
-from .. import hotfix, moves, release_reviews, requests, rollback
+from .. import hotfix, moves, release_reviews, requests, rollback, self_move
 from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
 from ..boundary import process_secrets
 from ..controllers import current
@@ -47,6 +48,18 @@ from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
 BASELINE = f"fixture@sha256:{'b' * 64}"
+ODOO_DESCRIPTION = {
+    "database": {"image": "postgres:18"},
+    "odoo": {
+        "repository": "owner/site",
+        "workflow": ".github/workflows/build.yml",
+        "image": "fixture",
+        "addons_path": ["/odoo/addons"],
+        "modules": ["website"],
+        "attachment": "testing",
+        "sha256": "a" * 64,
+    },
+}
 
 
 @contextmanager
@@ -298,19 +311,35 @@ class TestReleaseReviews(HttpCase):
                 "name": "first-production-fixture",
                 "client_id": self.client["partner_id"].id,
                 "responsible_id": director.id,
-                "description": {"database": {"image": "postgres:18"}},
+                "description": ODOO_DESCRIPTION,
                 "production_use": PRELAUNCH,
             }
         )
         row = self._testing_request(BUILD)
         name = str(self.product.name)
         active = self.production_source.model_copy(update={"build": BUILD, "generation": row.generation, "lane": "testing"})
+        data = instance.DataSet(
+            product=name,
+            lane="testing",
+            data_set=str(active.data_set),
+            networks=(),
+            volumes=(),
+            databases=(),
+            generation=str(row.generation),
+            first_start_generation=str(row.generation),
+        )
+        seeded = LaneReading(
+            name,
+            "testing",
+            LaneRoute(LoadedRoute(active.container, RouteStatus.ENABLED), None),
+            instances=(active,),
+            data_sets=(data,),
+        )
         attached = Mock(id=0, is_default=True)
         attached.connect.return_value.secrets_seen.return_value = ()
         source = Mock()
         source.open.return_value = nullcontext(Mock())
-        tested = Mock()
-        tested.testing_for_invitation.return_value.active = active
+        tested = object.__new__(BedLanes)
         empty = LaneReading(name, "production", LaneRoute(None, None))
         production = Mock()
         production.read.return_value.lane.return_value = empty
@@ -321,6 +350,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "BedLanes", return_value=tested),
             patch.object(release_reviews, "Lanes", return_value=production),
             patch.object(release_reviews, "TraefikProxy"),
+            patch.object(tested, "testing_for_invitation", return_value=seeded) as testing,
         ):
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 release_reviews.observe(self.env, self.product, BUILD)
@@ -328,6 +358,9 @@ class TestReleaseReviews(HttpCase):
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 release_reviews.observe(self.env, self.product, BUILD, inviting=True)
             production.read.return_value.lane.return_value = empty
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+            testing.return_value = replace(seeded, data_sets=(data.model_copy(update={"commit_seen": True}),))
             reading = release_reviews.observe(self.env, self.product, BUILD, inviting=True)
         with patch.object(release_reviews, "try_lane_turn", return_value=True):
             self._finish_testing(row, reading)
@@ -350,6 +383,39 @@ class TestReleaseReviews(HttpCase):
             decided=Verdict.COMMITTED,
         )
         self.assertIn(str(released.generation), self.store.ended_first_releases(self.product.ids[0]))
+
+    def test_refresh_keeps_testing_when_prelaunch_production_has_no_data(self) -> None:
+        self.product.sudo().write({"production_use": PRELAUNCH, "description": ODOO_DESCRIPTION})
+        name = str(self.product.name)
+        request = self.store.admit(Asked(product=name, lane="testing", work=Work.REFRESH), self.env.uid, "empty-refresh")
+        description = self.store.description(self.product)
+        empty = LaneReading(name, "production", LaneRoute(None, None))
+        active = self.production_source.model_copy(update={"lane": "testing"})
+        testing = LaneReading(
+            name, "testing", LaneRoute(LoadedRoute(active.container, RouteStatus.ENABLED), None), instances=(active,)
+        )
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        lanes.scratch = Mock()
+        lanes.scratch.system_information.return_value = {"ID": "testing"}
+        host = Mock()
+        host.system_information.return_value = {"ID": "production"}
+        storage = Mock()
+        storage.open.return_value = nullcontext(host)
+        production = Mock()
+        production.read.return_value.lane.return_value = empty
+        with (
+            patch.object(self_move.ProductionStorage, "for_product", return_value=storage),
+            patch.object(self_move, "Lanes", return_value=production),
+            patch.object(lanes, "backup_for_refresh", return_value=self.proof.snapshot) as backup,
+        ):
+            self.assertIsNone(lanes.refresh_source(request, description, testing, NOBODY))
+            backup.assert_not_called()
+            production.read.return_value.lane.return_value = replace(empty, instances=(self.production_source,))
+            self.assertEqual(lanes.refresh_source(request, description, testing, NOBODY), self.proof.snapshot)
+            production.read.side_effect = ContainerHostError("Could not read production.")
+            with cast(TestCase, self).assertRaises(ContainerHostError):
+                lanes.refresh_source(request, description, testing, NOBODY)
 
     def test_release_observation_allows_the_current_build_only_for_the_first_live_release(self) -> None:
         active = self.production_source.model_copy(update={"build": BUILD})

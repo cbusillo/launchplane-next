@@ -1581,6 +1581,20 @@ class RequestStore:
             rows = records(env, MoveRequest).search(domain)
             return {str(row.generation) for row in rows}
 
+    @staticmethod
+    def has_completed_production(env: api.Environment, registration: int) -> bool:
+        return bool(
+            records(env, MoveRequest).search_count(
+                [
+                    ("product_id", "=", registration),
+                    ("lane", "=", "production"),
+                    ("stands", "=", Stands.DONE),
+                    ("release_verdict", "=", Verdict.COMMITTED),
+                ],
+                limit=1,
+            )
+        )
+
     def ended_first_releases(self, registration: int) -> frozenset[str]:
         return frozenset(self.ended_release_attempts(registration, first_prelaunch=True))
 
