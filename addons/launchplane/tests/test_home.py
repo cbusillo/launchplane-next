@@ -30,7 +30,7 @@ from .. import decisions, event_intake, home, inventory, preview_idle
 from .. import models as lane_models
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
-from ..reports import Product
+from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES, Product
 from ..requests import MoveRequest, records
 
 
@@ -188,6 +188,16 @@ class TestHome(TransactionCase):
             self.assertEqual((testing["backup_status"], testing["last_backup"]), ("Backup overdue", "3 min ago"))
             self.assertFalse(production["backup_status"])
             self.assertFalse(production["last_backup"])
+
+    def test_home_distinguishes_prelaunch_until_the_first_live_release_commits(self) -> None:
+        product = self._product("rehearsal")
+        labels = dict(PRODUCTION_USES)
+        with patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Offline")):
+            for use in (PRELAUNCH, FIRST_LIVE_RELEASE, LIVE):
+                product.production_use = use
+                row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
+                self.assertEqual(row["stage"], labels[use] if use != LIVE else "")
+                self.assertFalse(row["production"]["label"])
 
     def test_initial_registration_survives_missing_inventory_without_claiming_health(self) -> None:
         product = self._product(PRODUCT)

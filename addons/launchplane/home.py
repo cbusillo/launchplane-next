@@ -40,7 +40,7 @@ from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
-from .reports import Product
+from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 
 type LaneKey = tuple[int, str]
@@ -427,6 +427,7 @@ def product_row(
         "id": product_id,
         "name": product.display_name,
         "kind": kind,
+        "stage": "" if details.production_use == LIVE else dict(PRODUCTION_USES)[str(details.production_use)],
         "client": product["client_id"].name or "",
         "testing": testing,
         "production": production,
