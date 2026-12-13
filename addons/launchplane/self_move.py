@@ -358,7 +358,10 @@ class BedLanes(Lanes):
                 .read(Scope(lane=(product, "production"), storage=False))
                 .lane(product, "production")
             )
-            return current_production(lane, stateless=stateless)
+            serving = current_production(lane)
+            if not serving.settings_revision or (serving.data_set is not None if stateless else not serving.data_set):
+                raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
+            return serving
 
     def accepted_move(
         self,

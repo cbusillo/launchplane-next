@@ -7,13 +7,13 @@ from odoo import api, http
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import RunningInstance
-from launchplane.judge import Work, is_loaded_as_written
+from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
 from launchplane.record import RELEASE_HELD, Gate, RecordError, Refused, Stands, key_digest
 from launchplane.secret_boundary import JsonValue
 
-from .backup_work import ProductionStorage
+from .backup_work import ProductionStorage, current_production
 from .boundary import process_secrets
 from .controllers import current, has_browser_session, json_response
 from .description import product_description
@@ -33,7 +33,7 @@ from .release_reviews import (
 )
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
-from .reviews import review_lock
+from .reviews import ReleaseReview, review_lock
 from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
 
 
@@ -52,10 +52,12 @@ def read_production(env: api.Environment, product: Product) -> tuple[RunningInst
             lanes = Lanes(production, source.proxy(production), lambda _name: RequestStore.description(product))
             reading = lanes.read(Scope(lane=(name, "production"), storage=False, web_addresses=True))
             lane = reading.lane(name, "production")
-            active = lane.active
-            if not is_loaded_as_written(lane.route) or not active or active.other_image or not active.build:
-                raise Refused("The current production release could not be confirmed.")
-            return active, lane.web_address in reading.web_address_failures and lane.web_address_failure is None
+            return current_production(lane), lane.web_address in reading.web_address_failures and lane.web_address_failure is None
+
+
+def observe_hotfix(env: api.Environment, review: ReleaseReview) -> tuple[RequestStore, RunningInstance]:
+    active, _ = read_production(env(su=True), review["product_id"])
+    return rejection_store(env, review), active
 
 
 def rollback_reply(row: MoveRequest) -> Reply:
@@ -140,9 +142,8 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
         generation, build = reading.original, reading.baseline
     else:
         reading = None
-        active, _ = read_production(env, product)
+        store, active = observe_hotfix(env, original["release_review_id"])
         generation, build = str(active.generation), str(active.build)
-        store = rejection_store(env, original["release_review_id"])
     request = keep_rollback(store, name, number, target.ids[0], digest, actor, reading, generation, build, rejection=rejection)
     with store.transaction() as transaction:
         return rollback_reply(records(transaction, MoveRequest).browse(request))
@@ -192,7 +193,7 @@ def keep_rollback(
             raise lane_work_wait(blocker, env)
         if not try_lane_turn(env, name, "production"):
             raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
-        check_original(original, generation, build)
+        check_original(original, generation, build, "Director" if rejection is None else "Client")
         if target.id != target_id:
             raise Refused("The earlier accepted release changed. Read the current production release.")
         values = rollback_proof(store, env, product, target, reading)
@@ -271,7 +272,7 @@ def rollback_from_session(env: api.Environment, values: dict[str, JsonValue]) ->
         return Reply(status=422, body={"error": "Supply an Idempotency-Key."})
     try:
         return admit_rollback(env, name, number, digest, env.uid)
-    except ReviewNotReady as error:
+    except (ReviewNotReady, RefreshWaiting) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
     except Refused as error:
         return Reply(status=409, body={"error": str(error), "next_actor": "Director"})

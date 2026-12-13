@@ -1057,8 +1057,9 @@ class TestReleaseReviews(HttpCase):
             production.read.return_value.lane.return_value = replace(
                 serving, instances=(active.model_copy(update={"data_set": "unexpected"}),)
             )
-            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+            with TestCase.assertRaises(cast(TestCase, self), ReviewNotReady) as unavailable:
                 release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+            self.assertEqual(unavailable.exception.actor, "Testing operator")
         restore.assert_not_called()
         self.assertIsInstance(reading.proof, WebsiteInvitation)
 
@@ -1615,7 +1616,7 @@ class TestReleaseReviews(HttpCase):
         with patch.object(release_reviews, "notify_client") as notice:
             self._finish_testing(row, self.reading)
         notice.assert_not_called()
-        self.assertIn("Production changed", row["answer"]["release_review"]["waiting"])
+        self.assertEqual(row["answer"]["release_review"]["next_actor"], "Release requester")
         self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]).ids, [self.number])
 
     def test_review_transaction_turn_conflicts_with_worker_production_turn(self) -> None:
@@ -2068,13 +2069,15 @@ class TestReleaseReviews(HttpCase):
         proof = WebsiteInvitation(self.product.ids[0], baseline.product, BUILD, self.proof.invited_at)
         first = release_reviews.publish_review(self.env, self.product, replace(self.reading, proof=proof), "First website build")
         target = self._checked_release(first, proof, None)
+        serving = baseline.model_copy(update={"build": BUILD, "generation": target.generation})
         testing = self._testing_request(BASELINE, requested=False)
         testing.stands = Stands.DONE
         second_proof = replace(proof, build=BASELINE)
         second_reading = replace(
             self.reading, proof=second_proof, testing=str(testing.generation), baseline=BUILD, original=str(target.generation)
         )
-        second = release_reviews.publish_review(self.env, self.product, second_reading, "Second website build")
+        with patch.object(release_reviews, "current_production", return_value=serving):
+            second = release_reviews.publish_review(self.env, self.product, second_reading, "Second website build")
         original = self._checked_release(second, second_proof, None)
 
         self._sign_in(self._director())
@@ -2216,8 +2219,14 @@ class TestReleaseReviews(HttpCase):
                 with (
                     patch.object(hotfix, "review_lock", wraps=hotfix.review_lock) as locked,
                     patch.object(rollback, "read_production", side_effect=confirm) as read,
-                    patch.object(hotfix, "rejection_store", return_value=self.store),
+                    patch.object(rollback, "rejection_store", return_value=self.store),
                 ):
+                    with patch.object(RequestStore, "has_completed_production", return_value=True):
+                        stale = self._post("accept", number=review_number)
+                    self.assertEqual(stale.status_code, 409, stale.text)
+                    self.assertFalse(review.decision)
+                    locked.reset_mock()
+                    read.reset_mock()
                     self.assertEqual(self._post("accept", number=review_number).status_code, 200)
                     read.assert_called_once()
             self.assertEqual(review["decided_by_id"], self.client)
@@ -2421,8 +2430,12 @@ class TestReleaseReviews(HttpCase):
 
         with (
             patch.object(rollback, "read_production", return_value=(fixture.active, True)) as live,
-            patch.object(rollback, "observe", return_value=fixture.reading),
+            patch.object(rollback, "observe", return_value=replace(fixture.reading, original="displaced")) as observed,
         ):
+            stale = self._post_rollback(fixture.original)
+            self.assertEqual(stale.status_code, 409, stale.text)
+            self.assertEqual(stale.json()["next_actor"], "Director")
+            observed.return_value = fixture.reading
             result = self._post_rollback(fixture.original)
             self.assertEqual(result.status_code, 202, result.text)
             live.assert_not_called()

@@ -10,7 +10,6 @@ from launchplane.product import ProductError
 from launchplane.record import RELEASE_HELD, CarriesASecret, RecordError, Refused, key_digest
 from launchplane.secret_boundary import JsonValue
 
-from . import rollback
 from .backups import WebsiteInvitation
 from .controllers import current, json_response
 from .moves import SLUG, admit_accepted
@@ -22,7 +21,6 @@ from .release_reviews import (
     check_original,
     observe,
     publish_review,
-    rejection_store,
     reply_for,
     review_for,
     valid_text,
@@ -30,6 +28,7 @@ from .release_reviews import (
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
 from .reviews import ReleaseReview, existing_decision, review_lock
+from .rollback import admit_rollback, observe_hotfix, signed_in_director
 from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
 
 
@@ -102,10 +101,9 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
     row = check_client_decision(review, accepting=decision == "accept")
     if decision == "reject":
         digest = sha256(f"hotfix-rejection:{review.id}".encode()).hexdigest()
-        return rollback.admit_rollback(env, product, row.ids[0], digest, env.uid, rejection=reason)
+        return admit_rollback(env, product, row.ids[0], digest, env.uid, rejection=reason)
     actor, number = env.uid, review.ids[0]
-    active, _ = rollback.read_production(env(su=True), review["product_id"])
-    store = rejection_store(env, review)
+    store, active = observe_hotfix(env, review)
     with store.transaction() as transaction:
         client = transaction(user=actor, su=False)
         review = review_for(client, number)
@@ -117,7 +115,7 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
         lock_lane(transaction, product, "production")
         if not try_lane_turn(transaction, product, "production"):
             raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
-        check_original(row, str(active.generation), str(active.build))
+        check_original(row, str(active.generation), str(active.build), "Client")
         review._save_decision(actor, decision, reason)  # pyright: ignore[reportPrivateUsage]
         return reply_for(review)
 
@@ -153,7 +151,7 @@ def hotfix_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
 class Hotfixes(http.Controller):
     @http.route("/lanes/<product>/production/hotfix", type="http", auth="user", methods=["POST"], csrf=True)
     def hotfix(self, product: str, build: str = "", reason: str = "", **other: object) -> http.Response:
-        if not rollback.signed_in_director():
+        if not signed_in_director():
             return json_response({"error": "Only the signed-in Director can start a hotfix."}, HTTPStatus.FORBIDDEN)
         if other:
             return json_response({"error": "Supply the tested build and hotfix reason."}, HTTPStatus.UNPROCESSABLE_CONTENT)

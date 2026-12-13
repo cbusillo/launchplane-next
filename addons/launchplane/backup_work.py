@@ -75,16 +75,9 @@ class ProductionStorage:
         return TraefikProxy(host, direct_origin=urlunsplit(("https", address, "", "", "")))
 
 
-def current_production(lane: LaneReading, *, stateless: bool) -> RunningInstance:
+def current_production(lane: LaneReading) -> RunningInstance:
     serving = lane.active
-    if (
-        not is_loaded_as_written(lane.route)
-        or serving is None
-        or (serving.data_set is not None if stateless else not serving.data_set)
-        or not serving.build
-        or serving.other_image
-        or not serving.settings_revision
-    ):
+    if not is_loaded_as_written(lane.route) or serving is None or not serving.build or serving.other_image:
         raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
     return serving
 

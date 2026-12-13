@@ -98,7 +98,9 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
-        original = current_production(lane, stateless=stateless)
+        original = current_production(lane)
+        if inviting and not original.settings_revision:
+            raise ReviewNotReady("Confirm the settings serving production before release.", "Production operator")
         original_build = str(original.build)
         if original_build == build and use != FIRST_LIVE_RELEASE:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
@@ -157,14 +159,14 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
         return review.ids[0]
 
 
-def check_original(row: MoveRequest, generation: str, build: str) -> None:
+def check_original(row: MoveRequest, generation: str, build: str, actor: str) -> None:
     registration = row["product_id"].ids[0]
     if (
         (row.generation, row.build) != (generation, build)
         or RequestStore.has_completed_production(row.env, registration, after=row.ids[0])
         or RequestStore.last_retirement(row.env, registration) > row.ids[0]
     ):
-        raise ReviewNotReady("Production changed. Check the current release and retry.", "Release requester")
+        raise ReviewNotReady("Production changed. Check the current release and retry.", actor)
 
 
 def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
@@ -174,7 +176,7 @@ def review_baseline(env: api.Environment, product: Product, reading: ReleaseRead
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
         return model.browse()
     baseline = completed(model, product, "production", reading.original)
-    check_original(baseline, reading.original, reading.baseline)
+    check_original(baseline, reading.original, reading.baseline, "Director" if hotfix else "Release requester")
     return baseline
 
 
@@ -849,7 +851,7 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
         return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
     except NotFound as error:
         return Reply(status=404, body={"error": error.description})
-    except ReviewNotReady as error:
+    except (ReviewNotReady, RefreshWaiting) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
     except (Refused, Stopped) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": "Testing operator"})
@@ -872,7 +874,7 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         return decide(env, number, "accept" if release_now else decision, reason, release_now=release_now)
     except NotFound as error:
         return Reply(status=404, body={"error": error.description})
-    except ReviewNotReady as error:
+    except (ReviewNotReady, RefreshWaiting) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
     except Refused as error:
         return Reply(status=409, body={"error": str(error)})
