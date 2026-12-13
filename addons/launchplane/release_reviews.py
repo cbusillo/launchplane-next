@@ -286,6 +286,12 @@ def reusable_decision(review: ReleaseReview) -> bool:
     if review.production_use == LIVE or review.decision == "reject":
         return True
     move = review._request()  # pyright: ignore[reportPrivateUsage]
+    if (
+        move
+        and review.production_use == PRELAUNCH
+        and move.ids[0] < RequestStore.last_retirement(review.env, review["product_id"].id)
+    ):
+        return False
     return move.stands in (Stands.WAITING, Stands.WORKING, Stands.DONE)
 
 

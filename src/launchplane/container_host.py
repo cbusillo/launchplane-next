@@ -825,10 +825,13 @@ class ContainerHost:
         return result.output.strip() == "t"
 
     def set_aside(self, step: Initialize) -> None:
-        pair = step.found.data_set
-        labels = data_set_labels(step.target.product, step.target.lane, pair) | stamp_of(step.found.first_start_generation)
+        self.mark_set_aside(step.target.product, step.target.lane, step.found.data_set, step.found.first_start_generation)
+
+    def mark_set_aside(self, product: str, lane: str, pair: str, generation: str | None) -> None:
+        labels = data_set_labels(product, lane, pair) | stamp_of(generation)
         labels[PART_LABEL] = "set-aside"
-        marker = self.client.volumes.create(f"launchplane-data-{pair}-set-aside", labels=labels)
+        with attempting(f"Setting aside the data set {pair}", self.address):
+            marker = self.client.volumes.create(f"launchplane-data-{pair}-set-aside", labels=labels)
         if not labels.items() <= (marker.attrs.get("Labels") or {}).items():
             raise ContainerHostError(f"The set-aside marker of {pair} has conflicting labels. Its data was left alone.")
 

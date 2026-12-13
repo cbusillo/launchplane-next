@@ -126,6 +126,7 @@ CHANGING = (
     steps.Update(BUILD_A, "a", DataSetUse("d1", "network", "database"), ("update",)),
     steps.StartDatabase("database"),
     steps.DeleteDataSet(D1),
+    steps.SetAside(D1.data_set, GENERATION),
     steps.StartInstance(BUILD_A, "a"),
     steps.StartBackgroundService(BUILD_A, "a", None, ()),
     steps.Retire("a"),

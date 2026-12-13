@@ -1,3 +1,4 @@
+import json
 from base64 import b64encode
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
@@ -24,7 +25,8 @@ import launchplane.git_host as git_host
 import launchplane.instance as instance
 from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
-from launchplane.docker_answers import ContainerHostError
+from launchplane.container_host import ContainerHost
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
 from launchplane.guest_backup import GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
@@ -44,12 +46,13 @@ from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Ref
 from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
-from launchplane.worker import of_every_attempt
+from launchplane.worker import Worker, of_every_attempt
 
 from .. import hotfix, moves, release_reviews, requests, rollback, self_move
 from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
 from ..boundary import process_secrets
 from ..controllers import current
+from ..hosts import Host
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
@@ -631,6 +634,171 @@ class TestReleaseReviews(HttpCase):
         answer = requested["saved_answer"]["release_review"]
         self.assertTrue(answer["standing_acceptance"])
         return records(self.env, MoveRequest).browse(answer["request"])
+
+    def _retire(self, release: MoveRequest, **values: str) -> Response:
+        return self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            f"/lanes/{self.product.name}/production/retire-prelaunch",
+            data={"number": str(release.id), "unused": "yes", "copies_safe": "yes", "csrf_token": self.csrf_token(), **values},
+            headers={"Idempotency-Key": "retire-fixture"},
+        )
+
+    def test_retirement_needs_the_director_and_an_unused_prelaunch_release(self) -> None:
+        director = self._director()
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
+        release = self._served_rehearsal()
+        self._sign_in(self.client)
+        self.assertEqual(self._retire(release).status_code, 403)
+        self._sign_in(director)
+        self.assertEqual(self._retire(release, unused="no").status_code, 422)
+        self.assertEqual(self._retire(release, copies_safe="no").status_code, 422)
+        self.assertEqual(self._retire(release, delete_data_set="before-live").status_code, 422)
+        self.product.write({"production_use": FIRST_LIVE_RELEASE})
+        self.assertEqual(self._retire(release).status_code, 409)
+        self.product.write({"production_use": PRELAUNCH})
+        set_testing_hold(self.env, self.product, True)
+        self.assertEqual(self._retire(release).status_code, 409)
+        set_testing_hold(self.env, self.product, False)
+        review = release["release_review_id"]
+        review.write({"production_use": FIRST_LIVE_RELEASE})
+        self.assertEqual(self._retire(release).status_code, 409)
+        review.write({"production_use": PRELAUNCH})
+        response = self._retire(release)
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(response.headers["Location"], self._retire(release).headers["Location"])
+
+    def _served_rehearsal(self) -> MoveRequest:
+        release = self._queue_prelaunch_release()
+        self._finish_production(release)
+        with patch.object(Host, "prepared") as prepared:
+            prepared.return_value.name = "retire-fixture"
+            prepared.return_value.address = "tcp://fixture.example:2376"
+            host = self.env["launchplane.host"].create({"name": "retire-fixture"})
+        release["lane_id"].write({"host_id": host.id})
+        return release
+
+    def test_retirement_rechecks_use_and_backup_then_keeps_the_data_for_a_new_rehearsal(self) -> None:
+        director = self._director()
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
+        release = self._served_rehearsal()
+        name = str(self.product.name)
+        request = moves.admit_retirement(self.env(user=director), name, release.ids[0], "fixture")
+        store = RequestStore(self.env.registry, Gate(process_secrets), host_id=request["host_id"].id)
+        taken = store.take_up(request.ids[0])
+        if not taken:
+            raise AssertionError("The retirement did not reach the worker.")
+        host, proxy = Mock(), Mock()
+        lanes = BedLanes(host, proxy, store)
+        retire = partial(
+            lanes.retire, name, "production", witness=Witness(generation=str(request.generation), attempt=taken.attempt)
+        )
+        self.product.write({"production_use": LIVE})
+        with cast(TestCase, self).assertRaises(Stopped):
+            retire()
+        self.product.write({"production_use": PRELAUNCH})
+        with cast(TestCase, self).assertRaises(Stopped):
+            retire("before-live")
+        now = datetime.now(UTC)
+        address = instance.web_address_of(name, "production")
+        active = self.production_source.model_copy(
+            update={"build": BUILD, "generation": release.generation, "data_set": "before-live"}
+        )
+        database = instance.DataSetDatabase(container="postgres", state=InstanceState.RUNNING, networks=(), accepts_connections=True)
+        data = instance.DataSet(
+            product=name,
+            lane="production",
+            data_set="before-live",
+            generation=str(release.generation),
+            networks=(),
+            volumes=("db",),
+            databases=(database,),
+        )
+        inventory = instance.OnHost([active], [], [data])
+        host.read.return_value = inventory
+        proxy.read.return_value = instance.ProxySeen(
+            True,
+            True,
+            {address: WrittenRoute(active.container, now - timedelta(hours=1), "fixture")},
+            {address: LoadedRoute(active.container, RouteStatus.ENABLED)},
+        )
+        copies = host.open_guest_backup.return_value.checked_archives
+        copies.return_value = []
+        with cast(TestCase, self).assertRaises(Stopped):
+            retire()
+        snapshot = self.proof.snapshot
+        copies.return_value = [
+            replace(snapshot, name="retirement", facts=snapshot.facts.model_copy(update={"build": BUILD, "data_set": data.data_set}))
+        ]
+        store.record_replica(self.product.ids[0], copies.return_value[0])
+        host.read_log_tail.return_value = json.dumps({"RequestHost": address, "StartUTC": now.isoformat()})
+        with cast(TestCase, self).assertRaises(Stopped):
+            retire()
+        host.read_log_tail.return_value = json.dumps({"RequestHost": address, "StartUTC": (now - timedelta(hours=2)).isoformat()})
+        with cast(TestCase, self).assertRaises(Stopped):
+            retire()
+        visit = json.dumps({"RequestHost": address, "StartUTC": (now - timedelta(minutes=30)).isoformat()})
+
+        def hold_while_reading(*_args: object, **_kwargs: object) -> str:
+            set_testing_hold(self.env, self.product, True)
+            return visit
+
+        with patch.object(host, "read_log_tail", side_effect=hold_while_reading), cast(TestCase, self).assertRaises(Stopped):
+            retire()
+        set_testing_hold(self.env, self.product, False)
+        proxy.edit.assert_not_called()
+        host.read_log_tail.return_value = visit
+
+        def remove_route(*_args: object) -> None:
+            proxy.read.return_value = instance.ProxySeen(True, True)
+
+        proxy.edit.side_effect = remove_route
+
+        def remove_instance(_container: str, _by: Witness) -> None:
+            inventory.instances.clear()
+
+        def stop_database(container: str) -> None:
+            self.assertEqual(container, database.container)
+            stopped = database.model_copy(update={"state": InstanceState.STOPPED})
+            inventory.data_sets[:] = [data.model_copy(update={"databases": (stopped,)})]
+
+        def mark(volume_name: str, *, labels: dict[str, str]) -> Mock:
+            self.assertTrue(inventory.data_sets[0].writers_stopped)
+            volume = DockerVolumeSummary.model_validate({"Name": volume_name, "Labels": labels})
+            inventory.data_sets[:] = data_sets_from([], [], [volume], {})
+            return Mock(attrs={"Labels": labels})
+
+        host.retire_instance.side_effect = remove_instance
+        host.mark_set_aside.side_effect = partial(ContainerHost.mark_set_aside, host)
+        host.client.volumes.create.side_effect = mark
+        worker = Worker(store, lanes, host)
+        queued = requests.as_request(request)
+        recorded = worker.witness_of(queued, taken.attempt, lambda: True, again=False)
+        host.stop_database.side_effect = ContainerHostRefused("The database is still stopping.")
+        interrupted = worker.ending_of(queued, taken.attempt, recorded, again=False)
+        self.assertEqual(interrupted.stands, Stands.FAILED)
+        store.end(taken.attempt, interrupted.stands, None, interrupted.error)
+        retry = moves.admit_retirement(self.env(user=director), name, release.ids[0], "retry")
+        resumed = store.take_up(retry.ids[0])
+        if not resumed:
+            raise AssertionError("The interrupted retirement could not resume.")
+        host.stop_database.side_effect = stop_database
+        result = lanes.retire(name, "production", witness=Witness(generation=str(retry.generation), attempt=resumed.attempt))
+        proxy.edit.assert_called_once()
+        self.assertEqual(result.kept_data_sets, [data.data_set])
+        host.delete_data_set.assert_not_called()
+        store.end(resumed.attempt, Stands.DONE, result.model_dump(mode="json"), None)
+        self.assertFalse(store.has_completed_production(self.env, self.product.ids[0]))
+        with cast(TestCase, self).assertRaises(Refused):
+            moves.admit_retirement(self.env(user=director), name, release.ids[0], "another-key")
+        empty = LaneReading(name, "production", LaneRoute(None, None), data_sets=tuple(inventory.data_sets))
+        self.assertTrue(empty.is_unopened(set_aside=store.ended_first_releases(self.product.ids[0])))
+        proof = FirstProductionInvitation(self.product.ids[0], name, BUILD, now)
+        reading = ReleaseReading(self.store, proof, "", "", "", release_reviews.assignments(self.env, self.product))
+        testing = self._testing_request(BUILD)
+        with patch.object(release_reviews, "try_lane_turn", return_value=True):
+            self._finish_testing(testing, reading)
+        next_release = testing["saved_answer"]["release_review"]["request"]
+        self.assertNotEqual(next_release, release.id)
+        self.assertEqual(records(self.env, MoveRequest).browse(next_release).stands, Stands.WAITING)
 
     def _finish_production(self, row: MoveRequest, *, data_set: str = "before-live") -> None:
         taken = self.store.take_up(row.ids[0])
