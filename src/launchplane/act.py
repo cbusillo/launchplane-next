@@ -25,6 +25,7 @@ from launchplane.instance import (
     PageFailure,
     ProxySeen,
     Reading,
+    RunningInstance,
     Unread,
     Verdict,
     WrittenRoute,
@@ -573,13 +574,21 @@ class Lanes:
         recover_backup: BackupRefusal | None = None,
         resume_backup: Callable[[], None] | None = None,
         original: Product | None = None,
+        original_instance: RunningInstance | None = None,
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], AbstractContextManager[str | None]] | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         if backup is not None and target.settings_revision != product.settings_revision:
             raise Stopped("The accepted release settings no longer match the requested settings.")
-        self.check_deployment_room(target.product, target.lane, product, witness, build=target.build, protected=backup is not None)
+        self.check_deployment_room(
+            target.product,
+            target.lane,
+            product,
+            witness,
+            build=None if first_live_release else target.build,
+            protected=backup is not None,
+        )
         of = (
             target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),
             product,
@@ -603,6 +612,7 @@ class Lanes:
                 first_remainders=first_remainders,
                 first_live_release=first_live_release,
                 original=original,
+                original_instance=original_instance,
                 rollback_verified=writes.verified if writes else False,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)

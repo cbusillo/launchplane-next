@@ -302,20 +302,53 @@ def finish_release_rollback(move: Move) -> Decided:
             port=port,
             events=isinstance(route.file, WrittenRoute) and route.file.events,
         )
+    if not move.first_production and move.product.stateless and (refusal := website_recovery_refusal(move)):
+        return refusal
     if not route.in_maintenance:
         original = lane.active
         if original is None or original.generation == move.generation:
             return Wait("The original instance is not confirmed on the public route.")
+        preserved_data = "" if move.product.stateless else " No database writes were dropped."
         return Done(
             move.answer(
                 outcome=Outcome.PUBLIC_CHECK_FAILED,
-                error="The public check failed. No database writes were dropped. The original instance is back in service.",
+                error=f"The public check failed.{preserved_data} The original instance is back in service.",
             )
         )
     if move.first_production:
         return undo_first_release(move)
-    if not move.rollback_verified:
+    if not move.product.stateless and not move.rollback_verified:
         return verify_rollback(move)
+    return reopen_original(move)
+
+
+def website_recovery_refusal(move: Move) -> steps.OperatorWait | None:
+    previous = move.original_instance
+    original = move.instance(previous.container) if previous is not None else None
+    if (
+        move.original is None
+        or not move.original.stateless
+        or previous is None
+        or original is None
+        or not original.build
+        or original.other_image
+        or original.is_update
+        or not isinstance(original.generation, str)
+        or original.generation == move.generation
+        or (original.build, original.generation, original.settings_revision)
+        != (previous.build, previous.generation, previous.settings_revision)
+        or (not move.lane.route.in_maintenance and move.lane.active != original)
+    ):
+        return steps.OperatorWait("The earlier website could not be confirmed for recovery.")
+    if move.lane.data_sets or any(
+        part.data_set is not None or part.mounts for part in (*move.lane.instances, *move.lane.background_services)
+    ):
+        return steps.OperatorWait("The website lane still has storage. Verify production before reopening it.")
+    return None
+
+
+def reopen_original(move: Move) -> Decided:
+    lane = move.lane
     if move.original is None:
         return steps.OperatorWait("Production is in maintenance. The original instance could not be identified.")
     own = [part for part in (*lane.background_services, *lane.instances) if part.generation == move.generation]
