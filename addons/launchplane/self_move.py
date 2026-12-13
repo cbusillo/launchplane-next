@@ -91,7 +91,7 @@ class InvitationRefresh(RefreshWaiting):
 
 def no_production_data(testing: LaneReading, witness: Witness) -> MoveResult:
     active = testing.active
-    witness.tell("Prelaunch production has no data to restore.", None)
+    witness.tell("check for production data · Prelaunch production has no data to restore.", None)
     return MoveResult(
         product=testing.product,
         lane=testing.lane,

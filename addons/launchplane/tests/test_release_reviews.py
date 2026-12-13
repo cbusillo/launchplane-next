@@ -33,6 +33,7 @@ from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Ref
 from launchplane.secret_boundary import JsonValue
 from launchplane.steps import Outcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
+from launchplane.worker import of_every_attempt
 
 from .. import hotfix, moves, release_reviews, requests, rollback, self_move
 from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
@@ -465,7 +466,12 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "backup_for_refresh") as backup,
         ):
             read.return_value.lane.return_value = testing
-            result = lanes.refresh(request, 1)
+            witness = Witness(tell=partial(self.store.note, refresh_attempt.attempt))
+            result = lanes.refresh(request, 1, witness)
+            history = self.store.read(request.id)
+            if history is None:
+                raise AssertionError("The refresh history was lost.")
+            result = of_every_attempt(result, history)
             self.assertEqual((result.outcome, result.build, result.data_set), (Outcome.UNCHANGED, BUILD, active.data_set))
             capacity.assert_not_called()
             backup.assert_not_called()
