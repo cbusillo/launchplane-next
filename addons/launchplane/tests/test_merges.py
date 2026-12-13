@@ -163,10 +163,10 @@ class TestMerges(TransactionCase):
         self.host.change.side_effect = None
         self.product.production_use = FIRST_LIVE_RELEASE
         self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Before launch").status, HTTPStatus.CONFLICT)
-        review = self._open_review()
+        self._open_review()
         self.product.production_use = PRELAUNCH
         self.assertFalse(merges.held_review(self.env, FIXTURE))
-        self.assertTrue(review.finished)
+        self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number).outcome, "ready")
 
     def test_first_live_review_reconciles_a_lost_prelaunch_merge_reply(self) -> None:
         self._assign_client()
@@ -194,10 +194,6 @@ class TestMerges(TransactionCase):
         self.product.production_use = PRELAUNCH
         self.assertFalse(merges.client_review(self.env(user=client, su=False)))
         self.assertTrue(merges.in_flight(self.receipts, FIXTURE))
-        self.assertFalse(merges.settle_review_attempt(review, FIXTURE, CHANGE))
-        review.unmerged_at = datetime.now(UTC).replace(tzinfo=None) - merges.MERGE_SETTLE_WAIT
-        self.assertTrue(merges.settle_review_attempt(review, FIXTURE, CHANGE))
-        self.assertTrue(review.finished)
 
     def test_the_client_approves_the_exact_preview_of_a_product_with_production(self) -> None:
         client = self._assign_client()

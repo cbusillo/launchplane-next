@@ -35,7 +35,7 @@ from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import Host, lane_host
 from .people import Configuration
-from .reports import Product
+from .reports import PRELAUNCH, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import PreviewPaused, RequestStore, lock_lane, reserved_previews
 
@@ -63,6 +63,9 @@ class PreviewComment:
         )
 
 
+CLIENT_CHANGE = ("product_id.production_use", "!=", PRELAUNCH)
+
+
 def is_in_review(env: api.Environment, product: int, lane: str) -> bool:
     change = PREVIEW.fullmatch(lane)
     if not change:
@@ -75,6 +78,7 @@ def is_in_review(env: api.Environment, product: int, lane: str) -> bool:
             [
                 ("product_id", "=", product),
                 ("change", "=", int(change[1])),
+                CLIENT_CHANGE,
                 ("review_until", ">", now),
                 ("review_ended", "=", False),
                 ("finished", "=", False),

@@ -33,7 +33,7 @@ from . import inventory
 from .controllers import current, json_response
 from .event_intake import admit_event
 from .people import has_group
-from .preview_idle import preview_link
+from .preview_idle import CLIENT_CHANGE, preview_link
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
 from .store import EventUnchanged, PreviewPaused, RequestStore
@@ -147,6 +147,7 @@ def held_review(env: api.Environment, fixture: MergeFixture) -> MergeReceipt:
         .search(
             [
                 ("repository", "=", str(fixture.repository_id)),
+                CLIENT_CHANGE,
                 ("review_until", ">", now),
                 ("review_ended", "=", False),
                 ("finished", "=", False),
@@ -293,7 +294,7 @@ def client_review(env: api.Environment, number: int | None = None) -> MergeRecei
             ("review_until", "!=", False),
             ("client_id", "=", partner),
             ("product_id.client_id", "=", partner),
-            ("product_id.production_use", "!=", PRELAUNCH),
+            CLIENT_CHANGE,
         ]
     )
     if number is not None:
@@ -441,7 +442,9 @@ def reserve_internal_merge(env: api.Environment, fixture: MergeFixture, change: 
             receipts = records(journal, MergeReceipt).sudo()
             if in_flight(receipts, fixture):
                 return waiting("Another merge is in progress for this repository.", "Launchplane")
-            fixture_source(journal, fixture, fixture.product, internal=True)
+            product, _ = fixture_source(journal, fixture, fixture.product, internal=True)
+            if not product.try_lock_for_update(allow_referencing=True):
+                return waiting("The product is changing. Check the change again.")
             receipt = receipts.create(
                 {
                     "repository": str(fixture.repository_id),
@@ -529,8 +532,6 @@ def write_review_attempt(review: MergeReceipt, fixture: MergeFixture, expected: 
             return False
         if values.get("merge_attempt") and (held_review(env, fixture) or in_flight(receipt, fixture)):
             return False
-        if values.get("merge_attempt") is False and receipt["product_id"].production_use == PRELAUNCH:
-            values = values | {"finished": True}
         receipt.write(values)
         return True
 

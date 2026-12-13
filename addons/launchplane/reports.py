@@ -1,4 +1,3 @@
-from datetime import UTC, datetime
 from typing import Any, Literal, Self
 
 from odoo import api, fields, models
@@ -115,17 +114,7 @@ class Product(models.Model):
             self["team_id"]._lock_release()  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         if "production_use" in vals:
             self._check_production_use_change(vals["production_use"])
-        result = super().write(vals)
-        if vals.get("production_use") == PRELAUNCH:
-            self.env["launchplane.merge.receipt"].sudo().search(
-                [
-                    ("product_id", "in", self.ids),
-                    ("review_until", "!=", False),
-                    ("finished", "=", False),
-                    ("merge_attempt", "=", False),
-                ]
-            ).write({"finished": True, "review_ended": datetime.now(UTC).replace(tzinfo=None)})
-        return result
+        return super().write(vals)
 
     def _check_production_use_change(self, target: object) -> None:
         from .people import is_director
