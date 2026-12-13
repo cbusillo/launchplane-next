@@ -259,7 +259,7 @@ body:has(.lp_home) .lp_home_nav { display: flex; }
         .lp_home_spark, .lp_home_kind, .lp_home_changed, .lp_home_question_count { display: none; }
         .lp_home_summary { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--lp-muted); }
         .lp_home_summary strong { color: var(--lp-strong); }
-        .lp_home_phone { display: grid; gap: 8px; }
+        .lp_home_phone { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 
         .lp_home_phone h2 {
             margin: 0;
