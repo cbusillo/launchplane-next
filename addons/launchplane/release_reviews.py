@@ -22,7 +22,7 @@ from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
 from .backup_work import ProductionStorage
-from .backups import Backup, InvitationBackup, ReleaseInvitation, WebsiteInvitation
+from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
 from .controllers import current, has_browser_session, json_response
@@ -78,7 +78,8 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
     if testing is None:
         raise Refused("Testing has no attached host.")
     hosts = assignments(env, product)
-    first_live = product["production_use"] == FIRST_LIVE_RELEASE
+    use = product["production_use"]
+    first_production = inviting and use == PRELAUNCH
     registry, registration = env.registry, product.ids[0]
     env.cr.rollback()
     host = testing.connect(process_secrets, reading=True)
@@ -94,13 +95,17 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             raise Refused("The serving testing move could not be confirmed.")
         with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
-            original = production.lane(name, "production").active
+            lane = production.lane(name, "production")
+            original = lane.active
             host.read_secrets()
             source.read_secrets()
+        if first_production and lane.is_unopened(set_aside=store.ended_first_releases(registration)):
+            proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
+            return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
         if original is None or not original.build or original.other_image:
             raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
         original_build = str(original.build)
-        if original_build == build and not first_live:
+        if original_build == build and use != FIRST_LIVE_RELEASE:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
         proof = invitation_evidence(lanes, serving, original, registration, build, stateless=stateless, inviting=inviting)
         return ReleaseReading(store, proof, str(active.generation), original_build, str(original.generation), hosts)
@@ -158,6 +163,35 @@ def current_production(env: api.Environment, reading: ReleaseReading) -> Running
         return lanes.production_for_testing(reading.proof.product)
 
 
+def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
+    model = records(env, MoveRequest)
+    if isinstance(reading.proof, FirstProductionInvitation):
+        if (
+            hotfix
+            or product["production_use"] != PRELAUNCH
+            or model.search_count(
+                [
+                    ("product_id", "=", product.id),
+                    ("lane", "=", "production"),
+                    ("stands", "=", Stands.DONE),
+                    ("release_verdict", "=", "committed"),
+                ],
+                limit=1,
+            )
+        ):
+            raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
+        return model.browse()
+    try:
+        current_source = current_production(env, reading)
+    except (RefreshWaiting, ContainerHostError, DockerException, OSError) as error:
+        raise ReviewNotReady(
+            "Could not confirm production for this review. Request the review again.", "Testing operator"
+        ) from error
+    if not reading.matches_production(current_source):
+        raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
+    return completed(model, product, "production", reading.original)
+
+
 def publish_review(
     env: api.Environment,
     product: Product,
@@ -180,17 +214,9 @@ def publish_review(
         raise Refused("The product is no longer ready for a Client review.")
     if not try_lane_turn(env, proof.product, "production"):
         raise ReviewNotReady("Production is being changed. Request the review again when it finishes.", "Release requester")
-    try:
-        current_source = current_production(env, reading)
-    except (RefreshWaiting, ContainerHostError, DockerException, OSError) as error:
-        raise ReviewNotReady(
-            "Could not confirm production for this review. Request the review again.", "Testing operator"
-        ) from error
-    if not reading.matches_production(current_source):
-        raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
     model = records(env, MoveRequest)
     testing = completed(model, product, "testing", reading.testing)
-    baseline = completed(model, product, "production", reading.original)
+    baseline = review_baseline(env, product, reading, hotfix_actor is not None)
     description = reading.store.description(product)
     values = reading.store.accepted_values(env, proof, description)
     reading.store.gate.refuse(changes)
@@ -222,7 +248,7 @@ def publish_review(
         and not pending.temporary_hotfix
         and not pending.decision
         and pending.build == proof.build
-        and pending.baseline == reading.baseline
+        and (pending.baseline or "") == reading.baseline
         and pending["client_id"] == product["client_id"]
         and pending["testing_id"] == testing
         and pending["baseline_id"] == baseline
@@ -621,7 +647,7 @@ def save_decision(
 def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvitation:
     proof = reading.proof
     product: Product = review["product_id"]
-    if reading.baseline != review.baseline or review["baseline_id"].generation != reading.original:
+    if reading.baseline != (review.baseline or "") or (review["baseline_id"].generation or "") != reading.original:
         raise ReviewNotReady("Production changed. Request a new release review.", "Release requester")
     if proof.registration != product.id or proof.build != review.build or assignments(review.env, product) != reading.hosts:
         raise ReviewNotReady("The build or tested backup changed. A new release review is needed.", "Testing operator")

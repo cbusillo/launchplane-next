@@ -83,6 +83,7 @@ class PretendHost:
         self.instances: dict[str, RunningInstance] = {}
         self.background_services: dict[str, RunningBackgroundService] = {}
         self.data_sets: dict[str, DataSet] = {}
+        self.unopened_generations: set[str] = set()
         self.networks: dict[str, bool] = {LANE_NETWORK: True}
         self.actions: list[str] = []
         self.lanes_read: list[Lane | None] = []
@@ -381,7 +382,7 @@ class PretendHost:
         self.record(f"await {container}")
 
     def delete_data_set(self, found: DataSet, *, automatic: bool = False) -> None:
-        assert not automatic or found.release_copy
+        assert not automatic or found.release_copy or found.generation in self.unopened_generations
         del self.data_sets[found.data_set]
         self.record(f"delete {found.data_set}")
 
