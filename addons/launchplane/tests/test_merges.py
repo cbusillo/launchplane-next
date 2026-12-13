@@ -168,6 +168,37 @@ class TestMerges(TransactionCase):
         self.assertFalse(merges.held_review(self.env, FIXTURE))
         self.assertTrue(review.finished)
 
+    def test_first_live_review_reconciles_a_lost_prelaunch_merge_reply(self) -> None:
+        self._assign_client()
+        admin = self.env(user=self.admin.ids[0], su=False)
+        self.product.production_use = PRELAUNCH
+        self.host.merge.side_effect = GitHostError("Lost reply.")
+        self.assertEqual(
+            merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Before launch").status, HTTPStatus.SERVICE_UNAVAILABLE
+        )
+        receipt = merges.in_flight(self.receipts, FIXTURE)
+        self.product.production_use = FIRST_LIVE_RELEASE
+        later = replace(CHANGE, number=CHANGE.number + 1)
+        self.host.change.side_effect = [replace(CHANGE, merged=True, candidate=LANDED), later]
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            self.assertIsNotNone(merges.prepare_client_review(admin, FIXTURE.product, later.number).review)
+        self.assertEqual(receipt.landed, LANDED)
+
+    def test_an_unsettled_client_send_cannot_offer_a_retry_in_prelaunch(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        self.host.submit_merge.side_effect = GitHostError("Lost reply.")
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            self.assertEqual(self._approve(client, review).status, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.product.production_use = PRELAUNCH
+        self.assertFalse(merges.client_review(self.env(user=client, su=False)))
+        self.assertTrue(merges.in_flight(self.receipts, FIXTURE))
+        self.assertFalse(merges.settle_review_attempt(review, FIXTURE, CHANGE))
+        review.unmerged_at = datetime.now(UTC).replace(tzinfo=None) - merges.MERGE_SETTLE_WAIT
+        self.assertTrue(merges.settle_review_attempt(review, FIXTURE, CHANGE))
+        self.assertTrue(review.finished)
+
     def test_the_client_approves_the_exact_preview_of_a_product_with_production(self) -> None:
         client = self._assign_client()
         self.product.public_address = "https://merge-site.example"

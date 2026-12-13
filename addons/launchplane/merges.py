@@ -288,7 +288,14 @@ def client_review(env: api.Environment, number: int | None = None) -> MergeRecei
     if not env.user["active"] or not has_group(env, "launchplane.group_client") or has_group(env, "launchplane.group_agent"):
         return receipts.browse()
     partner = env.user["partner_id"].id
-    scope = fields.Domain([("review_until", "!=", False), ("client_id", "=", partner), ("product_id.client_id", "=", partner)])
+    scope = fields.Domain(
+        [
+            ("review_until", "!=", False),
+            ("client_id", "=", partner),
+            ("product_id.client_id", "=", partner),
+            ("product_id.production_use", "!=", PRELAUNCH),
+        ]
+    )
     if number is not None:
         scope &= fields.Domain("id", "=", number)
     return receipts.search(scope, order="id desc")
@@ -522,6 +529,8 @@ def write_review_attempt(review: MergeReceipt, fixture: MergeFixture, expected: 
             return False
         if values.get("merge_attempt") and (held_review(env, fixture) or in_flight(receipt, fixture)):
             return False
+        if values.get("merge_attempt") is False and receipt["product_id"].production_use == PRELAUNCH:
+            values = values | {"finished": True}
         receipt.write(values)
         return True
 
@@ -539,13 +548,17 @@ def settle_review_attempt(review: MergeReceipt, fixture: MergeFixture, change: C
 
 def settle_prior_review_merge(env: api.Environment, host: MergeHost) -> Result | None:
     receipt = in_flight(records(env, MergeReceipt).sudo(), host.fixture)
-    if not receipt or not receipt.review_until:
+    if not receipt:
         return None
     observed = host.change(receipt.change)
     if observed.merged:
         result = reconcile(host, observed, str(receipt.head), receipt)
         return None if receipt.finished else result
-    if settle_review_attempt(receipt, host.fixture, observed):
+    if not receipt.review_until:
+        settle_unmerged(receipt, observed)
+        if receipt.finished:
+            return None
+    elif settle_review_attempt(receipt, host.fixture, observed):
         return None
     return unknown(f"Launchplane is checking the merge outcome for Change {receipt.change}. Try preparing the next review again.")
 
