@@ -17,7 +17,7 @@ def test_guest_dns_waits_for_the_matching_reverse_record_before_looking_up_the_n
     old_ip = "192.0.2.6"
     address_reads = iter(["[{}]"])
     lease_read = iter([None, "old-guest.shiny"])
-    reverse_name = None
+    reverse_answers: list[str | None] = []
     forward_reads = iter([old_ip, guest_ip])
     forward_answers: list[str] = []
 
@@ -25,16 +25,16 @@ def test_guest_dns_waits_for_the_matching_reverse_record_before_looking_up_the_n
         return next(address_reads, json.dumps([{"addr_info": [{"local": guest_ip}]}]))
 
     def reverse_lookup(value: str) -> tuple[str, list[str], list[str]]:
-        nonlocal reverse_name
         assert value == guest_ip
         reverse_name = next(lease_read, address)
+        reverse_answers.append(reverse_name)
         if reverse_name is None:
             raise socket.herror("The lease has no DNS record yet.")
         return reverse_name, [], [guest_ip]
 
     def forward_lookup(name: str) -> str:
         assert name == address
-        assert reverse_name == address, "An early forward lookup caches a negative answer."
+        assert reverse_answers and reverse_answers[-1] == address, "An early forward lookup caches a negative answer."
         answer = next(forward_reads)
         forward_answers.append(answer)
         return answer
