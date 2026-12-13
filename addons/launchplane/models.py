@@ -75,16 +75,20 @@ def before_production(products: Product, observed: inventory.Snapshot | None, ba
         return set()
     moves = records(candidates.env, MoveRequest).search([("product_id", "in", candidates.ids), ("lane", "=", "production")])
     attached = records(candidates.env, LaneRegistration).search([("product_id", "in", candidates.ids), ("name", "=", "production")])
-    default = default_host_record(candidates.env)
-    hosts = {row.ids[0]: row["host_id"].id for row in candidates if row["host_id"]}
-    hosts.update({lane["product_id"].id: (lane["host_id"] or default).id for lane in attached})
+    default = next(iter(default_host_record(candidates.env).ids), 0)
+    attempted = set(moves["product_id"].ids)
+    hosts = {row.ids[0]: row["host_id"].id or default for row in candidates if row["host_id"] or row.id in attempted}
+    hosts.update({lane["product_id"].id: lane["host_id"].id or default for lane in attached})
     completed = moves.filtered(lambda move: move.stands == Stands.DONE or move.release_verdict == Verdict.COMMITTED)
     initial = {row.ids[0] for row in candidates if not row.public_address} - set(completed["product_id"].ids) - backed_up
-    empty = initial - hosts.keys() - set(moves["product_id"].ids)
+    empty = initial - hosts.keys()
     if observed is None:
         return empty
     body = json.loads(observed.body)
     found = {lane["product"] for lane in body["lanes"] if lane["lane"] == "production"}
+    stored = {data["product"] for data in body["data_sets"] if data["lane"] == "production"}
+    initial -= {row.ids[0] for row in candidates if row.name in stored}
+    empty &= initial
     absent = {row.ids[0] for row in candidates if row.name not in found} - observed.production_subjects.keys()
     for number in absent & hosts.keys():
         host = hosts[number]

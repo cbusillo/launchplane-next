@@ -200,7 +200,7 @@ class TestHome(TransactionCase):
         product = self._product("failed-start")
         product.write({"production_use": reports.PRELAUNCH, "description": {"database": {"image": "postgres:16"}}})
         host = self._external_host()
-        records(self.env, LaneRegistration).create({"product_id": product.id, "name": "production", "host_id": host.id})
+        lane = records(self.env, LaneRegistration).create({"product_id": product.id, "name": "production", "host_id": host.id})
         move = self._move(product, stands="failed")
         empty = inventory.read_hosts(self.env, set())
         checked = inventory.TestingObservation(data_sets={}, owners={}, proxy_runs=True)
@@ -220,8 +220,25 @@ class TestHome(TransactionCase):
             self.assertTrue(warning())
             empty.testing[host.ids[0]] = checked
             checked.proxy_runs = True
-            move.write({"stands": "done", "release_verdict": "committed"})
+            empty.production_subjects[product.ids[0]] = "serving"
             self.assertTrue(warning())
+            empty.production_subjects.clear()
+            lane.unlink()
+            with patch.dict(os.environ, {"LAUNCHPLANE_DEFAULT_HOST": str(host["name"])}):
+                self.assertFalse(warning())
+                stored = {
+                    "product": product.name,
+                    "lane": "production",
+                    "data_set": "orphan",
+                    "networks": [],
+                    "volumes": ["db"],
+                    "databases": [],
+                }
+                remaining = replace(empty, body=json.dumps(json.loads(empty.body) | {"data_sets": [stored]}).encode())
+                with patch.object(inventory, "read_snapshot", return_value=remaining):
+                    self.assertTrue(warning())
+                move.write({"release_verdict": "committed"})
+                self.assertTrue(warning())
 
     def test_verified_testing_copy_does_not_prove_the_host_backup(self) -> None:
         product = self._product("unbound-backup")
