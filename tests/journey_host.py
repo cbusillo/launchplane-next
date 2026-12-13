@@ -223,15 +223,19 @@ class BedHost:
     def await_address(self, address: str) -> None:
         deadline = monotonic() + 120
         while monotonic() < deadline:
-            local = self.remote("pct", "exec", str(self.guest), "--", "hostname", "-I").split()
-            try:
-                if socket.gethostbyname(address) in local:
-                    return
-            except socket.gaierror:
-                sleep(2)
-                continue
+            interfaces = json.loads(
+                self.remote("pct", "exec", str(self.guest), "--", "ip", "-j", "-4", "address", "show", "dev", "eth0")
+            )
+            addresses = [lease["local"] for interface in interfaces for lease in interface["addr_info"]]
+            for guest_ip in addresses:
+                try:
+                    if socket.gethostbyaddr(guest_ip)[0].rstrip(".") == address and socket.gethostbyname(address) == guest_ip:
+                        self.receipt.record("temporary guest DNS verified", {"hostname": address, "vmid": self.guest})
+                        return
+                except socket.herror, socket.gaierror:
+                    continue
             sleep(2)
-        raise TimeoutError("The temporary guest's address did not resolve to that guest.")
+        raise TimeoutError(f"DNS did not confirm the address of the temporary guest {self.guest} ({address}).")
 
     def stage_binding(self, marker: str) -> None:
         folder = f"{odoo_directory()}/tls/hosts/{marker}"
