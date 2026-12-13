@@ -2111,18 +2111,15 @@ class TestReleaseReviews(HttpCase):
         if taken is None:
             raise AssertionError("The worker could not take the website hotfix.")
         self.store.end(taken.attempt, Stands.DONE, {"outcome": Outcome.SWITCHED, "build": BASELINE}, None, decided=Verdict.COMMITTED)
-        self._sign_in(self.client)
         live = serving.model_copy(update={"build": BASELINE, "generation": row.generation})
-        with (
-            patch.object(release_reviews, "call_operation", side_effect=self._socket),
-            patch.object(rollback, "read_production", return_value=(live, True)),
-            patch.object(rollback, "rejection_store", return_value=self.store),
-        ):
-            rejected = self._post("reject", number=row["release_review_id"].id, reason="Orders still fail.")
-        self.assertEqual(rejected.status_code, 202, rejected.text)
-        undo = records(self.env, MoveRequest).browse(rejected.json()["request"])
+        undo = self._reject_hotfix(row["release_review_id"], live)
         self.assertEqual(undo["rollback_to_id"], target)
-        self.assertIsNotNone(self.store.accepted_release(str(undo.generation)))
+        fallback = self.store.accepted_release(str(undo.generation))
+        if fallback is None:
+            raise AssertionError("The worker could not read the rejected website hotfix's fallback.")
+        check = Mock()
+        self.assertEqual(lanes.require_release_start(fallback, live, str(undo.generation), check).build, target.build)
+        check.assert_called_once()
 
     def test_stateless_rollback_needs_the_tested_earlier_build_and_a_checked_production_backup(self) -> None:
         target, second_reading = self._website_candidate()
@@ -2274,6 +2271,20 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(review["decided_by_id"], self.client)
             self.assertEqual(row.search_count([("release_review_id", "=", review_number)]), 1)
 
+    def _reject_hotfix(self, review: ReleaseReview, live: RunningInstance) -> MoveRequest:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", side_effect=self._socket),
+            patch.object(rollback, "read_production", return_value=(fixture.active, True)),
+            patch.object(rollback, "rejection_store", return_value=self.store),
+        ):
+            rejected = self._post("reject", number=review.ids[0], reason="Orders still fail.")
+            self.assertEqual(rejected.status_code, 202, rejected.text)
+            self.assertEqual(
+                (review.decision, review.reason, review["decided_by_id"]), ("reject", "Orders still fail.", self.client)
+            )
+        return records(self.env, MoveRequest).browse(rejected.json()["request"])
+
     def test_client_rejecting_a_hotfix_queues_the_earlier_accepted_build_without_another_director_decision(self) -> None:
         fixture = self._rollback_fixture()
         director = self._director()
@@ -2290,18 +2301,7 @@ class TestReleaseReviews(HttpCase):
             }
         )
         original.write({"asked_by_id": director.id})
-        self._sign_in(self.client)
-        with (
-            patch.object(release_reviews, "call_operation", side_effect=self._socket),
-            patch.object(rollback, "read_production", return_value=(fixture.active, True)),
-            patch.object(rollback, "rejection_store", return_value=self.store),
-        ):
-            rejected = self._post("reject", number=review.ids[0], reason="Orders still fail.")
-            self.assertEqual(rejected.status_code, 202, rejected.text)
-            self.assertEqual(
-                (review.decision, review.reason, review["decided_by_id"]), ("reject", "Orders still fail.", self.client)
-            )
-        row = records(self.env, MoveRequest).browse(rejected.json()["request"])
+        row = self._reject_hotfix(review, fixture.active)
         self.assertEqual((row.build, row["rollback_to_id"], row["rollback_of_id"]), (fixture.target.build, fixture.target, original))
         with self.store.release_permission(str(row.generation)) as refusal:
             self.assertIsNone(refusal)
