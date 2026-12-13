@@ -16,8 +16,8 @@ from pydantic import BaseModel, ValidationError
 from launchplane.act import INVENTORY_SECONDS, LaneDescription, Lanes, Status, Stopped
 from launchplane.docker_answers import ContainerHostError, inventory_time_left
 from launchplane.host_tls import RENEW_BEFORE, RENEWAL_STALE, server_certificate
-from launchplane.instance import InstanceState, OnHost, Reading, Unread
-from launchplane.judge import Condition, Standing, serving_data_set
+from launchplane.instance import InstanceState, LaneReading, OnHost, Reading, Unread
+from launchplane.judge import Condition, Kind, Standing, serving_data_set
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
 from launchplane.running import RunningAnswer, running_answer
@@ -385,14 +385,14 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
             )
             status = lanes.read_status(select=select, deadline=deadline, describe_lane=lambda product, lane: settings[product, lane])
             inventory_time_left(deadline, "preparing the inventory answer")
-            body = running_answer(status).model_dump_json().encode()
+            registrations = lane_owners(status.reading, owners)
+            body = site_inventory(status, registrations, store).model_dump_json().encode()
         except RecordError as error:
             raise InventoryUnavailable("Launchplane cannot check which products you can see.") from error
         except (ContainerHostError, ProxyError, Stopped) as error:
             message = cleaned(str(error), host.secrets_seen()) if products is None else "Could not read your products from the host."
             raise InventoryUnavailable(message) from error
         builds = serving_builds(status, host.secrets_seen())
-        registrations = lane_owners(status.reading, owners)
         testing_data_sets: dict[str, str | Unread] = {}
         testing_owners: dict[str, int] = {}
         for judged in status.lanes:
@@ -422,6 +422,40 @@ def inventory_once(env: api.Environment, products: set[int] | None, target: Host
             dict.fromkeys(registrations, status.reading.read_at),
             production_subjects(status, registrations, target.storage_root) if products is None else {},
         )
+
+
+def offline_rehearsals(status: Status, owners: dict[tuple[str, str], int | None]) -> dict[int, LaneReading]:
+    candidates: dict[int, LaneReading] = {}
+    for check in status.lanes:
+        lane = check.lane
+        if lane.lane != "production" or not lane.data_sets:
+            continue
+        if any(finding.kind != Kind.NO_VISITORS for finding in check.findings):
+            continue
+        owner = owners.get((lane.product, lane.lane))
+        if owner and all(
+            data.set_aside and data.writers_stopped and not data.other_generations and not data.storage_error
+            for data in lane.data_sets
+        ):
+            candidates[owner] = lane
+    return candidates
+
+
+def site_inventory(status: Status, owners: dict[tuple[str, str], int | None], store: RequestStore) -> RunningAnswer:
+    answer = running_answer(status)
+    candidates = offline_rehearsals(status, owners)
+    if not candidates or not store.host_id:
+        return answer
+    with store.transaction() as env:
+        reader = env(su=True)
+        for number, lane in candidates.items():
+            if not store.retired_on(reader, number, store.host_id):
+                continue
+            if not lane.is_unopened(set_aside=store.retired_generations(reader, number)):
+                continue
+            answer.lanes = [row for row in answer.lanes if (row.product, row.lane) != (lane.product, lane.lane)]
+            answer.web_addresses = [row for row in answer.web_addresses if row.web_address != lane.web_address]
+    return answer
 
 
 def production_subjects(status: Status, owners: dict[tuple[str, str], int | None], root: str) -> dict[int, str]:
