@@ -171,9 +171,12 @@ def route_text(
     port: int = DEFAULT_HTTP_PORT,
     *,
     identified: bool = True,
+    prelaunch: bool = False,
     events: bool = False,
 ) -> str:
-    route = route_body(web_address, container, generation or web_address, port, identified, events=events)
+    lane = lane_at_address(web_address)
+    noindex = prelaunch or lane is None or lane[1] != "production"
+    route = route_body(web_address, container, generation or web_address, port, identified, events=events, noindex=noindex)
     return f"# {generation} {attempt}\n{route}" if generation else route
 
 
@@ -217,7 +220,15 @@ def preview_visits(log: str) -> dict[tuple[str, str], datetime]:
 
 
 def route_body(
-    web_address: str, container: str, service: str, port: int, identified: bool, *, events: bool = False, visit_log: bool = True
+    web_address: str,
+    container: str,
+    service: str,
+    port: int,
+    identified: bool,
+    *,
+    events: bool = False,
+    visit_log: bool = True,
+    noindex: bool = False,
 ) -> str:
     router: dict[str, object] = {"rule": f"Host(`{web_address}`)", "entryPoints": [ENTRY_POINT], "service": service}
     if visit_log and preview_at_address(web_address):
@@ -227,7 +238,10 @@ def route_body(
     http: dict[str, object] = {"routers": routers, "services": services}
     if identified and container != BACK_SOON:
         router["middlewares"] = [web_address]
-        http["middlewares"] = {web_address: {"headers": {"customResponseHeaders": {INSTANCE_HEADER: container}}}}
+        headers = {INSTANCE_HEADER: container}
+        if noindex:
+            headers["X-Robots-Tag"] = "noindex"
+        http["middlewares"] = {web_address: {"headers": {"customResponseHeaders": headers}}}
     if visit_log and preview_at_address(web_address):
         routers[web_address + PROBE_SUFFIX] = router | {
             "rule": probe_rule(web_address, events),
@@ -324,7 +338,17 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
             shapes.append((True, True))
         for identified, events in shapes:
             if any(
-                body == route_body(web_address, found["container"], service, port, identified, events=events, visit_log=visit_log)
+                body
+                == route_body(
+                    web_address,
+                    found["container"],
+                    service,
+                    port,
+                    identified,
+                    events=events,
+                    visit_log=visit_log,
+                    noindex='"X-Robots-Tag"' in body,
+                )
                 for service in (generation or web_address, web_address)
                 for visit_log in (True, False)
             ):
@@ -550,6 +574,8 @@ class TraefikProxy:
     clock: Callable[[], float] = time.monotonic
     attached_address: str | None = None
     direct_origin: str | None = field(default=None, kw_only=True)
+    prelaunch: bool = field(default=False, kw_only=True)
+    first_live_release: bool = field(default=False, kw_only=True)
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
     # changed, and no longer, so no reading finds a file half put in place by another lane's worker.
     routes_folder: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
@@ -616,7 +642,7 @@ class TraefikProxy:
     def switch(
         self, web_address: str, generation: str, attempt: int, candidate: str, port: int = DEFAULT_HTTP_PORT, *, events: bool = False
     ) -> Answer:
-        text = route_text(web_address, candidate, generation, attempt, port, events=events)
+        text = route_text(web_address, candidate, generation, attempt, port, events=events, prelaunch=self.prelaunch)
         return self.gate.switch(web_address, generation, attempt, candidate, text, route_file_of(web_address))
 
     def edit(
@@ -632,7 +658,13 @@ class TraefikProxy:
     ) -> str:
         if container == BACK_SOON:
             self.host.ensure_helper(BACK_SOON_PAGE)
-        text = "" if container is None else route_text(web_address, container, generation, attempt, port, events=events)
+        text = (
+            ""
+            if container is None
+            else route_text(
+                web_address, container, generation, attempt, port, events=events, prelaunch=self.prelaunch or self.first_live_release
+            )
+        )
         return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address))
 
     def request_instance(

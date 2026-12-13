@@ -57,6 +57,7 @@ class AcceptedRelease:
     baseline_generation: str | None = None
     retest: bool = False
     first_live_release: bool = False
+    prelaunch: bool = False
 
     @property
     def first_production(self) -> bool:
