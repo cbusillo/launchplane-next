@@ -209,6 +209,45 @@ def test_first_database_release_can_restart_after_a_failed_check_without_losing_
     assert restarted.outcome == Outcome.SWITCHED
 
 
+@pytest.mark.parametrize("first_live_release", [False, True])
+def test_same_website_build_switches_only_for_first_live_release(first_live_release: bool) -> None:
+    proxy = PretendProxy(PretendHost())
+    website = Product()
+    lanes = lanes_on(proxy, website)
+    target = BUILD_A.model_copy(
+        update={"lane": "production", "build": "website:one", "published": False, "settings_revision": website.settings_revision}
+    )
+    initial = lanes.move(target, EARLIER, 1)
+    old = initial.container_receiving_visitors
+    assert old is not None
+    checked: list[str] = []
+    proxy.while_checking = checked.append
+
+    def check_backup() -> None:
+        assert checked and checked[-1] != old
+        assert proxy.loaded_to(initial.web_address) == old
+
+    backup = Mock(side_effect=check_backup)
+    result = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        first(),
+        backup=(11, lambda _: pytest.fail("A stateless release requires no database snapshot.")),
+        check_host_backup=backup,
+        first_live_release=first_live_release,
+    )
+    if first_live_release:
+        backup.assert_called_once()
+        assert result.outcome == Outcome.SWITCHED
+        assert result.container_receiving_visitors == checked[-1]
+        assert proxy.gate.verdict(initial.web_address, GENERATION).verdict is Verdict.COMMITTED
+    else:
+        backup.assert_not_called()
+        assert result.outcome == Outcome.UNCHANGED
+        assert proxy.loaded_to(initial.web_address) == old
+
+
 @pytest.mark.parametrize(("same_build", "first_live_release"), [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("interruption", ["snapshot missing", "status after clone", "status at switch", "held before switch", None])
 def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(

@@ -581,7 +581,14 @@ class Lanes:
         product = self.operation_product(target.product, generation)
         if backup is not None and target.settings_revision != product.settings_revision:
             raise Stopped("The accepted release settings no longer match the requested settings.")
-        self.check_deployment_room(target.product, target.lane, product, witness, build=target.build, protected=backup is not None)
+        self.check_deployment_room(
+            target.product,
+            target.lane,
+            product,
+            witness,
+            build=None if first_live_release else target.build,
+            protected=backup is not None,
+        )
         of = (
             target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),
             product,
