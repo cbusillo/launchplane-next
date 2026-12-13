@@ -34,7 +34,7 @@ from .controllers import current, json_response
 from .event_intake import admit_event
 from .people import has_group
 from .preview_idle import preview_link
-from .reports import Product
+from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
 from .store import EventUnchanged, PreviewPaused, RequestStore
 
@@ -119,6 +119,16 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
     if product != fixture.product:
         raise MergeRefused("Only the bed fixture can be merged here.")
     row = RequestStore.registration(env, product)
+    description = RequestStore.description(row)
+    source = description.publishing_source
+    if source is None or source.repository.casefold() != fixture.repository.casefold():
+        raise MergeRefused("This bed workflow needs the registered fixture's publisher.")
+    if row.production_use == PRELAUNCH:
+        if not internal:
+            raise MergeRefused("Prelaunch uses standing acceptance. Merge the checked change without a Client review.")
+        return row, source
+    if bool(row.director_standing) != internal or (internal and description.odoo):
+        raise MergeRefused("This bed workflow needs the registered fixture and its recorded Client.")
     if internal and (
         row.public_address
         or records(row.env, LaneRegistration)
@@ -126,15 +136,6 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
         .search_count([("product_id", "=", row.id), ("name", "=", "production")], limit=1)
     ):
         raise MergeRefused("Direct merges on the bed require a preview-only product.")
-    description = RequestStore.description(row)
-    source = description.publishing_source
-    if (
-        bool(row.director_standing) != internal
-        or (internal and description.odoo)
-        or source is None
-        or source.repository.casefold() != fixture.repository.casefold()
-    ):
-        raise MergeRefused("This bed workflow needs the registered fixture and its recorded Client.")
     return row, source
 
 

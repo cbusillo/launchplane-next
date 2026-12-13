@@ -27,7 +27,7 @@ from launchplane.workflow import Publisher
 
 from .. import merges
 from ..preview_idle import preview_link
-from ..reports import Product
+from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
 from ..requests import LaneRegistration, records
 from ..store import PreviewPaused
 
@@ -146,6 +146,27 @@ class TestMerges(TransactionCase):
         self.host.candidate_publication.assert_called_once_with(
             SOURCE, self.host.change.return_value, self.host.commit.return_value, preview=True
         )
+
+    def test_prelaunch_merges_without_a_client_hold_only_until_first_live_release(self) -> None:
+        self._assign_client()
+        admin = self.env(user=self.admin.ids[0], su=False)
+        self.product.public_address = "https://merge-site.example"
+        records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": "production"})
+        self.product.production_use = PRELAUNCH
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            result = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
+        self.assertIsNone(result.review)
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+        self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Before launch").landed, LANDED)
+        self.host.change.side_effect = None
+        self.product.production_use = FIRST_LIVE_RELEASE
+        self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Before launch").status, HTTPStatus.CONFLICT)
+        review = self._open_review()
+        self.product.production_use = PRELAUNCH
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+        self.assertTrue(review.finished)
 
     def test_the_client_approves_the_exact_preview_of_a_product_with_production(self) -> None:
         client = self._assign_client()
