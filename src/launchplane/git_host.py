@@ -1,4 +1,6 @@
+import hashlib
 import io
+import json
 import os
 import re
 import sys
@@ -657,15 +659,40 @@ class MergeHost:
             raise missing
         return None
 
-    def update_branch(self, change: Change) -> None:
+    def preview(self, source: Publisher, change: Change) -> Publication | None:
+        return EventSource(self.client, source, self.fixture.repository_id).publication(change.head, change.number)
+
+    def merge_base(self, change: Change) -> str:
+        comparison = self.read(f"{self.path}/compare/{change.base}...{change.head}", per_page=1)
+        base = comparison["merge_base_commit"]["sha"]
+        if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+            raise GitHostError("The git host could not identify where this change started.")
+        return base
+
+    def files(self, revision: str) -> dict[str, tuple[str, str]]:
+        tree = self.commit(revision).tree
+        result = self.read(f"{self.path}/git/trees/{tree}", recursive=1)
+        if result["sha"] != tree or result["truncated"] is not False:
+            raise GitHostError("The git host did not return the complete file tree.")
+        files: dict[str, tuple[str, str]] = {}
+        for entry in result["tree"]:
+            if entry["type"] == "tree":
+                continue
+            path, mode, sha = entry["path"], entry["mode"], entry["sha"]
+            if not path or path in files or not mode or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise GitHostError("The git host did not identify every file in the change.")
+            files[path] = (mode, sha)
+        return files
+
+    def contribution(self, base: str, head: str) -> str:
         try:
-            self.client.request(  # pyright: ignore[reportUnknownMemberType]
-                "PUT", f"{self.path}/pulls/{change.number}/update-branch", json={"expected_head_sha": change.head}
-            )
-        except RequestFailed as error:
-            if error.response.status_code in (403, 404, 409, 422):
-                raise MergeRefused("The git host could not update this change. Read the current head and default branch.") from None
-            raise
+            before, after = self.files(base), self.files(head)
+        except GitHostError, GitHubException, KeyError, TypeError, ValueError:
+            return ""
+        changed = {
+            name: (before.get(name), after.get(name)) for name in before.keys() | after.keys() if before.get(name) != after.get(name)
+        }
+        return hashlib.sha256(json.dumps(changed, sort_keys=True).encode()).hexdigest()
 
     def landed(self, change: Change) -> Commit | None:
         if not change.merged or change.target != change.default_branch or not change.candidate:

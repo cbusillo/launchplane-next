@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -244,3 +245,43 @@ def test_cleanup_only_removes_the_landed_tip_in_its_own_repository(source: int, 
         host = MergeHost(client, FIXTURE)
         host.delete_branch(host.change(1), head)
     assert tip == ("0" * 40 if deleted else "c" * 40 if moved else head)
+
+
+def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
+    head, newer, rebased = "b" * 40, "c" * 40, "d" * 40
+    trees = {revision: str(index) * 40 for index, revision in enumerate((BASE, head, newer, rebased), 1)}
+
+    def blob(path: str, content: bytes, mode: str = "100644") -> dict[str, str]:
+        return {"path": path, "type": "blob", "mode": mode, "sha": hashlib.sha256(content).hexdigest()[:40]}
+
+    before = blob("file", b"original")
+    after = blob("file", b"new\n")
+    unrelated = blob("other", b"main")
+    files = {BASE: [before], head: [after], newer: [before, unrelated], rebased: [after, unrelated]}
+    truncated = False
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        revision = request.url.path.split("/")[-1]
+        if revision in trees:
+            return httpx2.Response(200, json={"sha": revision, "tree": {"sha": trees[revision]}, "parents": []})
+        rows = next(files[key] for key, tree in trees.items() if tree == revision)
+        return httpx2.Response(200, json={"sha": revision, "truncated": truncated, "tree": rows})
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        host = MergeHost(client, FIXTURE)
+        reviewed = host.contribution(BASE, head)
+        assert reviewed and host.contribution(newer, rebased) == reviewed
+        for changed in (
+            blob("file", b"new \n"),
+            blob("file", b"new\0"),
+            blob("file", b"new\n", "100755"),
+            blob("renamed", b"new\n"),
+            blob("file", b"original"),
+        ):
+            files[rebased] = [changed, unrelated]
+            assert host.contribution(newer, rebased) != reviewed
+        files[rebased] = [after, unrelated]
+        files[newer] = [blob("file", b"other original"), unrelated]
+        assert host.contribution(newer, rebased) != reviewed
+        truncated = True
+        assert not host.contribution(newer, rebased)

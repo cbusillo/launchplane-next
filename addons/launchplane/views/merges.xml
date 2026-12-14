@@ -33,17 +33,17 @@
                         <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                         <input type="hidden" name="head" t-att-value="result.head"/>
                         <input type="hidden" name="screen" value="1"/>
-                        <label for="reason">Reason this change is internal</label>
-                        <textarea id="reason" name="reason" class="form-control" required="required" maxlength="2000"/>
+                        <label t-if="not result.review" for="reason">Reason this change is internal</label>
+                        <textarea t-if="not result.review" id="reason" name="reason" class="form-control" required="required" maxlength="2000"/>
                         <button class="btn btn-primary mt-2" type="submit">Merge change</button>
                     </form>
-                    <form t-if="result.outcome not in ('client_review', 'merged', 'already_merged')" method="post"
+                    <form t-if="result.outcome not in ('ready', 'approved', 'merged', 'already_merged')" method="post"
                           t-attf-action="/products/#{product}/changes/#{change}/review">
                         <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                         <input type="hidden" name="screen" value="1"/>
                         <button class="btn btn-primary mt-2" type="submit">Prepare final Client review</button>
                     </form>
-                    <a t-if="result.review" t-attf-href="/change-reviews/#{result.review}">Client review link</a>
+                    <a t-if="result.outcome == 'client_review'" t-attf-href="/change-reviews/#{result.review}">Client review link</a>
                     <details t-if="result.head or result.landed">
                         <summary>Revisions</summary>
                         <p t-if="result.head" t-out="result.head"/>
@@ -60,22 +60,23 @@
                 <h1>Review change <t t-out="review.change"/></h1>
                 <p t-if="result"><strong t-out="result.reason"/><t t-if="result.next_actor"> · <t t-out="result.next_actor"/></t></p>
                 <p t-elif="active">Review the preview and approve when it meets the agreed outcome.</p>
-                <p t-elif="can_retry">Launchplane recorded the approval. Retry the same merge.</p>
                 <p t-elif="review.landed">This change has merged.</p>
+                <p t-elif="review.approved_by_id and not review.finished">Change approved. An administrator handles the merge.</p>
                 <p t-elif="review.declined_by_id">The Client declined this preview.</p>
                 <p t-else="">The review ended. An administrator prepares the next review.</p>
                 <p><a t-att-href="link">Open the preview</a></p>
-                <p t-if="not active">The review held the next merge for <t t-out="held_seconds"/> seconds.</p>
-                <form t-if="active or can_retry" method="post" t-attf-action="/change-reviews/#{review.id}/approve">
+                <form t-if="active" method="post" t-attf-action="/change-reviews/#{review.id}/approve">
                     <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                    <input type="hidden" name="candidate" t-att-value="review.candidate"/>
+                    <input type="hidden" name="head" t-att-value="review.head"/>
                     <input type="hidden" name="build" t-att-value="review.preview_build"/>
                     <input type="hidden" name="screen" value="1"/>
-                    <p>Approval lets Launchplane merge this change. Production release is a separate decision.</p>
-                    <button class="btn btn-primary" type="submit" t-out="'Retry this merge' if can_retry else 'Approve this preview'"/>
+                    <p>Approval holds while this change stays the same. Releasing to production is a separate decision.</p>
+                    <button class="btn btn-primary" type="submit">Approve this change</button>
                 </form>
                 <form t-if="active" method="post" t-attf-action="/change-reviews/#{review.id}/decline">
                     <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                    <input type="hidden" name="head" t-att-value="review.head"/>
+                    <input type="hidden" name="build" t-att-value="review.preview_build"/>
                     <button class="btn btn-secondary mt-2" type="submit">Decline this preview</button>
                 </form>
             </div>
