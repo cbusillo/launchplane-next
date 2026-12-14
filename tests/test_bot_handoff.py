@@ -175,9 +175,8 @@ def test_interruption_after_candidate_writes_never_replays_stale_testing_files()
     transfer.reset_mock()
     _, sent = previous_handoff(Mock(events=notes))
     resume = Witness(previous_stops=("previous", "candidate"), state_sent=sent)
-    previous = lanes.previous_writer("bot", resume)
-    assert previous is not None
-    assert previous == testing.host.instances["previous"]
+    previous = testing.host.instances["previous"]
+    assert lanes.previous_writer("bot", resume) == previous
     lanes.pause_writer("bot", "production", resume)
     transfer.assert_not_called()
     lanes.resume_writer(previous, BOT, resume)
@@ -200,3 +199,21 @@ def test_destination_only_files_stop_the_transfer_before_any_write() -> None:
     with pytest.raises(Stopped):
         transfer_state("bot", source, target)
     writer.put_archive.assert_not_called()
+
+
+def test_a_new_request_cannot_restart_from_stale_state_after_both_bots_exit() -> None:
+    from contextlib import nullcontext
+
+    from launchplane.bot_handoff import check_idle_state
+    from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
+    from launchplane.docker_answers import tar_of
+
+    source, target = Mock(spec=ContainerHost), Mock(spec=ContainerHost)
+    source.client = Mock()
+    for host, content in ((source, b"new"), (target, b"old")):
+        reader = Mock()
+        reader.get_archive.return_value = iter([tar_of(BOT_CHECKPOINT.name, content)]), {}
+        host.bot_files.return_value = nullcontext(reader)
+    with pytest.raises(Stopped):
+        check_idle_state("bot", source, target)
+    reader.put_archive.assert_not_called()

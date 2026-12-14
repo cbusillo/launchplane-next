@@ -404,7 +404,7 @@ Launchplane must release its own web and worker build on a test bed through the 
 10. Testing serves until the replacement passes. The switch may sign testers out and lose unsaved work. Existing previews keep their edits. New previews copy refreshed testing. A hold has no timer. A testing override records who and why and keeps the displaced data. Chris, November 28, 2026, “agree”. [Testing and previews](https://github.com/cbusillo/direction/issues/194#issuecomment-7243871875)
 11. An administrator attaches a host. Launchplane proves and switches to the replacement certificate while the existing one is valid. A person acts on renewal failure. Chris, November 28, 2026, “yes”. [Host attachment and renewal](https://github.com/cbusillo/direction/issues/194#issuecomment-7243676901)
 
-12. A [single-instance handoff](https://github.com/cbusillo/launchplane-next/issues/275#issuecomment-7684890951) pauses the other lanes, including testing. Keep the testing and preview lanes on one host. A product declaring `single_instance: true` needs a private heartbeat path. A handoff checks that the previous writer has stopped and waits for a recent Discord acknowledgement and completed catch-up. If the candidate fails, the earlier build must pass the same check on current state before recovery counts. Failed checks stay visible. An outside writer must be retired separately before connecting a previously managed account.
+12. A [single-instance handoff](https://github.com/cbusillo/launchplane-next/issues/275#issuecomment-7684890951) pauses the other lanes, including testing. Keep those lanes on one host. A product declaring `single_instance: true` needs a private heartbeat path. A handoff checks that the previous writer has stopped and waits for a recent Discord acknowledgement and completed catch-up. If the candidate fails, the earlier build must pass the same check on current state before recovery counts. Failed checks stay visible. An outside writer must be retired separately before connecting a previously managed account.
 
 ### Single-instance testing inputs
 
@@ -412,7 +412,7 @@ Testing and numbered previews use one testing identity from `LAUNCHPLANE_TEST_SE
 
 The proxy keeps single-instance routes on its loopback listener. Only the worker checks the private heartbeat.
 
-The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. Only an executor started with `--rehearsal` with both Journey guests verified as throwaways can hand the test bot to a separate release guest. The worker checks both host identities, waits for the active bot to exit and transfers its stopped state in memory. Releases still require the existing acceptance, snapshot and PBS checks. The backup covers the release guest before handoff. It does not include newer testing state. If the destination has extra files the transfer stops before writing. This does not enroll a live Discord bot.
+The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. The throwaway Journey is the only exception to the one-host setup. Its `--rehearsal` worker can hand the testing identity to a separate verified throwaway guest. Acceptance, the snapshot and the PBS check still apply. Backups cover the release guest before handoff, excluding newer testing state. If both bots have stopped with different files and no handoff in progress, keep both copies and use a fresh isolated bed. Never use the live bot here.
 
 ## Open, and who settles it
 

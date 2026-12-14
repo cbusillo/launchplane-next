@@ -316,7 +316,7 @@ class Worker:
             self.record.refuse_cancel(request.id, why)
 
         kept = self.record.read(request.id) if again else None
-        stopped, sent = previous_handoff(kept)
+        stopped, state_sent = previous_handoff(kept)
         look = self.reading_back(kept, attempt) if kept else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
         return Witness(
@@ -330,7 +330,7 @@ class Worker:
             write=written,
             wait_for_read=wait_for_read,
             previous_stops=stopped,
-            state_sent=sent,
+            state_sent=state_sent,
             capacity_checks=(
                 frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
                 if kept

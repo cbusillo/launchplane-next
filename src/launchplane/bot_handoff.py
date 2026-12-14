@@ -5,14 +5,14 @@ from collections.abc import Callable, Iterator
 from pathlib import PurePosixPath
 from typing import override
 
-from docker.errors import DockerException
+from docker.errors import DockerException, NotFound
 from pydantic import TypeAdapter
 
 from launchplane.act import Decide, InstanceHost, Lanes, ProductReader, Proxy, Stopped, Take, fresh_names
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.guest_backup import GuestBinding
-from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, RunningInstance
+from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, RunningInstance, rehearsal_volume
 from launchplane.product import Product
 from launchplane.steps import FreshNames, MoveResult
 from launchplane.telling import STATE_RETURNED, STATE_SENT, Witness
@@ -56,7 +56,11 @@ class Rehearsal(Lanes):
             return super().pause_writer(name, lane, by)
         remote = active or self.displaced
         if remote is None:
-            return super().pause_writer(name, lane, by)
+            current = super().pause_writer(name, lane, by)
+            if not current:
+                by.hold()
+                check_idle_state(name, self.peer.host, self.host)
+            return current
         if (
             remote.lane == "production"
             and lane != "production"
@@ -161,15 +165,34 @@ def contents(archive: bytes) -> dict[str, bytes]:
         return result
 
 
+def read_state(product: str, host: ContainerHost, *, idle: bool = False) -> bytes:
+    volume = host.bot_volume(product, host.rehearsal_inputs(product))
+    with host.bot_files(volume) as reader:
+        chunks, _ = reader.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
+        return bot_state(chunks, require_checkpoint=not idle)
+
+
+def check_idle_state(product: str, peer: InstanceHost, target: InstanceHost) -> None:
+    if not isinstance(peer, ContainerHost) or not isinstance(target, ContainerHost):
+        raise Stopped("Confirm both Docker hosts before restarting a rehearsal.")
+    try:
+        try:
+            peer.client.volumes.get(rehearsal_volume(product))
+        except NotFound:
+            return
+        files = contents(read_state(product, peer, idle=True))
+        if files and files != contents(read_state(product, target, idle=True)):
+            raise Stopped("Both bots stopped with different state. Keep both volumes and use a fresh rehearsal bed.")
+    except DockerException, tarfile.TarError, OSError:
+        raise Stopped("Cannot compare the stopped bots. Both copies were left alone.") from None
+
+
 def transfer_state(product: str, source: InstanceHost, target: InstanceHost) -> None:
     if not isinstance(source, ContainerHost) or not isinstance(target, ContainerHost):
         raise Stopped("Both Docker hosts must be available before moving a bot.")
     try:
-        previous = source.bot_volume(product, source.rehearsal_inputs(product))
+        saved = read_state(product, source)
         destination = target.bot_volume(product, target.rehearsal_inputs(product))
-        with source.bot_files(previous) as reader:
-            chunks, _ = reader.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
-            saved = bot_state(chunks)
         with target.bot_files(destination, writing=True) as writer:
             before, _ = writer.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
             files = contents(saved)
