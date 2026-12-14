@@ -36,7 +36,7 @@ class RecordingContainer:
     # Which of start, stop and remove Docker refuses for it.
     refuses: set[str] = field(default_factory=set[str])
     restart_count: int = 0
-    mounts: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    mounts: list[dict[str, str | bool]] = field(default_factory=list[dict[str, str | bool]])
 
     def sent(self, command: str, call: str) -> None:
         self.calls.append(call)

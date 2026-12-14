@@ -686,7 +686,6 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
         return volume
 
     volumes.create.side_effect = create_volume
-    monkeypatch.setattr(host.images, "ensure", Mock())
     host.prepare_build(target)
     assert all(value not in str(volumes.get.return_value.attrs) for value in inputs.values())
     host.prepare_build(preview)
