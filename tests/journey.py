@@ -287,7 +287,7 @@ def retire_lanes(api: JourneyAPI, name: str) -> None:
         if item["product"] == name and item.get("lane") != "production"
     }
     for lane in sorted(lanes):
-        retire_with_its_data(name, lane)
+        retire_with_its_data(name, lane, running=running)
     settle_requests(api, name)
     final = wait_for("full scratch readback after retirement", inventory, seconds=65)
     left = [

@@ -6,11 +6,29 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests import journey
+from tests import bed, bed_odoo, journey
 from tests.journey import cleanup_call, retry_package_cleanup
 from tests.journey_api import Receipt
 from tests.journey_git import FixtureGit
 from tests.journey_host import BedHost
+
+
+def test_teardown_retires_the_data_set_even_if_the_next_inventory_is_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+    product = "fixture"
+    data = {"product": product, "lane": "testing", "data_set": "original", "copy_of": None}
+    before = {"instances": [], "data_sets": [data]}
+    reads = Mock(side_effect=[before, {"host_errors": {"scratch": "timeout"}, "data_sets": []}, {"instances": [], "data_sets": []}])
+    monkeypatch.setattr(bed, "read_running", reads)
+    monkeypatch.setattr(bed_odoo, "read_running", reads)
+    monkeypatch.setattr(journey, "hold_fixture", Mock())
+    monkeypatch.setattr(journey, "settle_requests", Mock())
+    monkeypatch.setattr("tests.journey_git.sleep", Mock())
+    retire = Mock(return_value=(200, {}))
+    monkeypatch.setattr(bed_odoo, "retire", retire)
+
+    journey.retire_lanes(Mock(), product)
+
+    retire.assert_called_once_with(product, "testing", data["data_set"])
 
 
 def test_cleanup_refuses_other_guest_with_the_reused_number(monkeypatch: pytest.MonkeyPatch) -> None:
