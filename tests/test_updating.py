@@ -472,24 +472,43 @@ def test_a_switch_is_recorded_even_if_the_host_never_replies(monkeypatch: pytest
         lanes.switch_with_write_position(action, first(), writes)
 
 
+def restored_lane(monkeypatch: pytest.MonkeyPatch, source: str = "refresh-1") -> tuple[Lanes, PretendProxy, str]:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, TK_UPDATING)
+    names = lanes.name_fresh
+    lanes.name_fresh = Mock(return_value=FreshNames(names(BUILD_A).container, source))
+    lanes.move(BUILD_A, EARLIER, 1)
+    lanes.name_fresh = names
+    host = ContainerHost(Mock(), "scratch")
+    storage = Mock()
+    storage.overlay.return_value = "plain"
+    storage.restored_snapshot.side_effect = {source: Mock()}.get
+    host.storage = storage
+    monkeypatch.setattr(host, "volumes_match", Mock(return_value=True))
+
+    def inspect(pair: DataSet) -> DataSet:
+        found = proxy.host.data_sets[pair.data_set]
+        return host.read_folder_data(found, {}) if found.copy_of and found.storage_ready else found
+
+    monkeypatch.setattr(proxy.host, "inspect_data", inspect)
+    return lanes, proxy, proxy.written[WEB_ADDRESS]
+
+
+@pytest.mark.parametrize("source", ["refresh-1", "preview-1"])
 def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_check_fails(
     monkeypatch: pytest.MonkeyPatch,
+    source: str,
 ) -> None:
-    lanes, proxy, old = serving()
-    inspect = proxy.host.inspect_data
+    lanes, proxy, old = restored_lane(monkeypatch, source)
     run_once = proxy.host.run_once
     assert TK_UPDATING.odoo is not None
     expected_check = TK_UPDATING.odoo.check_testing_data({})
-
-    def restored(pair: DataSet) -> DataSet:
-        return inspect(pair).model_copy(update={"testing_copy": True})
 
     def check(update: Update, by: Witness) -> CommandResult:
         if update.command == expected_check:
             return CommandResult(exit_code=1, output="A live credential was found.")
         return run_once(update, by)
 
-    monkeypatch.setattr(proxy.host, "inspect_data", restored)
     monkeypatch.setattr(proxy.host, "run_once", check)
     result = lanes.move(BUILD_B, GENERATION, 1, first())
     assert result.outcome == Outcome.NOT_UPDATED
@@ -560,14 +579,10 @@ def test_a_plain_move_does_not_start_an_instance_with_unchecked_services() -> No
 def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
     monkeypatch: pytest.MonkeyPatch, account_matches: bool
 ) -> None:
-    lanes, proxy, old = serving()
+    lanes, proxy, old = restored_lane(monkeypatch)
     selected = selected_testing_service()
-    inspect = proxy.host.inspect_data
     run_once = proxy.host.run_once
     saw_account_check: list[str] = []
-
-    def restored(pair: DataSet) -> DataSet:
-        return inspect(pair).model_copy(update={"testing_copy": True})
 
     def read_product(_name: str) -> Product:
         return selected
@@ -581,7 +596,6 @@ def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
                 return CommandResult(exit_code=1, output="The store answered for the wrong test account.")
         return run_once(update, by)
 
-    monkeypatch.setattr(proxy.host, "inspect_data", restored)
     monkeypatch.setattr(proxy.host, "run_once", check)
     lanes.read_product = read_product
     result = lanes.move(BUILD_B, GENERATION, 1, first())
