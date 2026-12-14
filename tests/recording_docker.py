@@ -36,6 +36,7 @@ class RecordingContainer:
     # Which of start, stop and remove Docker refuses for it.
     refuses: set[str] = field(default_factory=set[str])
     restart_count: int = 0
+    mounts: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
     def sent(self, command: str, call: str) -> None:
         self.calls.append(call)
@@ -56,7 +57,13 @@ class RecordingContainer:
     @property
     def attrs(self) -> dict[str, Any]:
         state = {"Running": True, "Restarting": False, "Paused": False, "StartedAt": STARTED, "ExitCode": 0}
-        return {"Name": f"/{self.name}", "Config": {"Env": self.environment}, "State": state, "RestartCount": self.restart_count}
+        return {
+            "Mounts": self.mounts,
+            "Name": f"/{self.name}",
+            "Config": {"Env": self.environment},
+            "State": state,
+            "RestartCount": self.restart_count,
+        }
 
     @property
     def listed(self) -> dict[str, Any]:
@@ -66,7 +73,7 @@ class RecordingContainer:
             "State": self.status,
             "Labels": self.labels,
             "NetworkSettings": {"Networks": {}},
-            "Mounts": [],
+            "Mounts": self.mounts,
         }
 
     def logs(self, tail: int) -> bytes:

@@ -1306,7 +1306,15 @@ class ContainerHost:
             if TESTING_STATE in found.labels:
                 product = found.labels[TESTING_STATE]
                 private = self.rehearsal_inputs(product)
-                self.bot_volume(product, private)
+                volume = self.bot_volume(product, private)
+                match found.attrs.get("Mounts"):
+                    case [{"Type": "volume", "Name": name, "Destination": destination, "RW": True}] if (name, destination) == (
+                        volume,
+                        BOT_STATE,
+                    ):
+                        private["DISCORD_BLUE_STATE_DIR"] = BOT_STATE
+                    case _:
+                        raise ContainerHostRefused(f"Cannot confirm the testing state mount on {container}. Check its volume.")
                 environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "testing identity").config.environment or []
                 if any(variable_value(environment, key) != value for key, value in private.items()):
                     raise ContainerHostRefused(f"{container} has stale testing settings. Replace it with the approved build.")

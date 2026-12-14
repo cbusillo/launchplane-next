@@ -640,23 +640,43 @@ def test_a_container_listed_and_not_described_is_an_error_not_one_that_holds_no_
         logins_held(Listed(container_summaries([container("shop-testing-1", "web", [])]), {}))
 
 
-def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def rehearsal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ContainerHost, LaneBuild]:
     monkeypatch.setenv("LAUNCHPLANE_TEST_SETTINGS_DIR", str(tmp_path))
-    docker = RecordingDocker()
-    host = ContainerHost(docker.as_client(), "test")
+    host = ContainerHost(RecordingDocker().as_client(), "test")
     private = tmp_path / TARGET.product / TARGET.lane
     private.mkdir(parents=True)
     bot = Product(single_instance=True, health_path="/health")
     target = TARGET.model_copy(update={"published": True, "run": bot.run, "build": f"ghcr.io/test/shop@sha256:{'a' * 64}"})
     for variable in container_host.BOT_INPUTS:
         (private / variable).write_text(f"invented-{variable}")
+    return host, target
+
+
+def test_bot_inputs_refuse_unpublished_builds_other_lanes_and_incomplete_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, target = rehearsal(tmp_path, monkeypatch)
+    private = tmp_path / target.product / target.lane
+    for lane in ("production", "../testing"):
+        with pytest.raises(ContainerHostRefused):
+            host.bot_inputs(target.model_copy(update={"lane": lane}))
+    with pytest.raises(ContainerHostRefused):
+        host.bot_inputs(target.model_copy(update={"published": False}))
+    (private / "AGENT_SESSION_TOKEN").unlink()
+    with pytest.raises(ContainerHostRefused):
+        host.bot_inputs(target)
+
+
+def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host, target = rehearsal(tmp_path, monkeypatch)
+    private = tmp_path / target.product / target.lane
     inputs = host.bot_inputs(target)
     assert inputs["DISCORD_TOKEN"] == (private / "DISCORD_TOKEN").read_text()
     assert set(inputs.values()) <= host.secrets_seen()
     preview = target.model_copy(update={"lane": "preview-42"})
     assert host.bot_inputs(preview) == inputs
     volumes = Mock()
-    monkeypatch.setattr(docker, "volumes", volumes, raising=False)
+    monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
     volumes.get.side_effect = NotFound("empty host")
 
     def create_volume(name: str, driver: str, labels: dict[str, str]) -> Mock:
@@ -675,10 +695,15 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
     assert options.volumes == {volumes.get.return_value.attrs["Name"]: target.run.files}
     assert options.environment["DISCORD_BLUE_STATE_DIR"] == target.run.files
     assert "test-egress" in options.networks
-    earlier = docker.containers.create(
-        options.image, None, name=options.container, labels=options.labels, environment=options.environment
+    earlier = RecordingContainer(
+        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
     )
-    earlier.status = "exited"
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=earlier))
+    with pytest.raises(ContainerHostRefused):
+        host.start_part(earlier.name)
+    earlier.mounts = [
+        {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
+    ]
     for key in ("DISCORD_TOKEN", "DISCORD_BLUE_GUILD_ID"):
         (private / key).write_text("different-private-value")
         with pytest.raises(ContainerHostRefused) as refusal:
@@ -688,17 +713,9 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
             host.start_part(earlier.name)
         assert not earlier.calls
         (private / key).write_text(inputs[key])
-    earlier.environment = []
+    earlier.environment = [f"{key}={value}" for key, value in inputs.items()]
     with pytest.raises(ContainerHostRefused):
         host.start_part(earlier.name)
-    earlier.environment = [f"{key}={value}" for key, value in inputs.items()]
+    earlier.environment = [f"{key}={value}" for key, value in options.environment.items()]
     host.start_part(earlier.name)
     assert earlier.status == "running"
-    for lane in ("production", "../testing"):
-        with pytest.raises(ContainerHostRefused):
-            host.bot_inputs(target.model_copy(update={"lane": lane}))
-    with pytest.raises(ContainerHostRefused):
-        host.bot_inputs(target.model_copy(update={"published": False}))
-    (private / "AGENT_SESSION_TOKEN").unlink()
-    with pytest.raises(ContainerHostRefused):
-        host.bot_inputs(target)
