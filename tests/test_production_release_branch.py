@@ -65,6 +65,16 @@ def test_only_the_passed_main_commit_reaches_the_release(tmp_path: Path, monkeyp
     }.items():
         monkeypatch.setenv(key, value)
     executable(scripts / "flock", "")
+    executable(scripts / "install", "")
+    executable(scripts / "systemctl", "")
+    (runner / "serving-revision").write_text(serving)
+    production = install / "deploy/odoo/production"
+    production.mkdir()
+    (production / "git-host.py").touch()
+    (production / "host_files.py").touch()
+    (production / "quiet.yaml").touch()
+    shutil.copy2(RELEASE, production / "release")
+    executable(production.parent / "upgrade-offline", "exit 1")
     executable(
         scripts / "docker",
         """
