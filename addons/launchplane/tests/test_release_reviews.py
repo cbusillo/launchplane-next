@@ -205,20 +205,23 @@ class TestReleaseReviews(HttpCase):
         ):
             scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertEqual(scheduled.status_code, 200)
-            self.assertNotIn("You should know", scheduled.text)
+            self.assertFalse(document_fromstring(scheduled.content).findall(".//section/aside"))
             contact.write({"launchplane_release_calendar_id": False})
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             review = document_fromstring(page.content)
             (notice,) = review.findall(".//section/aside")
             self.assertIn("You should know", notice.text_content())
             self.assertIn("business hours", notice.text_content())
-            self.assertIn("immediately", notice.text_content())
             (link,) = notice.findall(".//a")
             self.assertEqual(link.get("href"), f"/odoo/res.partner/{contact.id}")
             (button,) = review.findall(".//section/form/button[@value='accept']")
-            self.assertLess(page.text.index("You should know"), page.text.index('value="accept"'))
+            self.assertEqual(notice.getnext(), button.getparent())
             self.assertNotIn("disabled", button.attrib)
-            self.assertEqual(self._post("accept").status_code, 202)
+            accepted = self._post("accept")
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        row = records(self.env, MoveRequest).browse(accepted.json()["request"])
+        now = datetime.now(UTC)
+        self.assertEqual(self.store.release_window(str(row.generation), now), now)
 
     def test_client_hours_follow_the_calendar_timezone_and_keep_the_request_waiting(self) -> None:
         calendar = self.env["resource.calendar"].create(
@@ -1076,7 +1079,7 @@ class TestReleaseReviews(HttpCase):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
         self.assertIn("Next: Lane worker", page.text)
         self.assertIn("disabled", page.text)
-        self.assertNotIn("Accept starts the production release", page.text)
+        self.assertNotIn("You should know", page.text)
 
     def test_stateless_release_binds_the_tested_build_and_waits_for_the_production_backup(self) -> None:
         self.product["description"] = {}
