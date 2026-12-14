@@ -394,7 +394,7 @@ One command, with nobody touching anything:
 
 The first step is the one exception to the finish line: it proves the tools. Ruff, the type checker, the tests, CI and inspection each catch a deliberate mistake and pass its fix.
 
-Before booking the two-fixture Journey, check current Live product placement against the host inventory. Use only a host with no guest serving a Live Client product outside the [approved exception](https://github.com/cbusillo/launchplane-next/issues/235#issuecomment-7675926552). A proxy forwarding traffic elsewhere does not host the product. Book one throwaway pair outside the nightly suite and record it on the Journey issue. Do not run load generators.
+Before booking the two-fixture Journey, compare Launchplane’s Live production lanes with the [guest registry](https://github.com/cbusillo/shiny-infra-ops/blob/main/docs/reference/containers.md) and current Proxmox inventory. Stop if a guest serves a Live Client product outside the [approved exception](https://github.com/cbusillo/launchplane-next/issues/235#issuecomment-7675926552). Follow the [bed limits](https://github.com/cbusillo/launchplane-next/issues/235#issuecomment-7634666100) and record one available pair on the Journey issue outside the nightly suite.
 
 Set the assigned `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_URL`. Run `uv run python -m tests.journey --preflight BED_CONFIG RECEIPT.jsonl` before the first pass. Then run the same command with a new receipt path and without `--preflight`. The command holds the nightly bed lock, runs Odoo first and the plain website second, and records each move and cleanup readback.
 

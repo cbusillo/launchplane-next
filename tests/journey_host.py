@@ -17,6 +17,7 @@ from tests.journey_api import Receipt
 
 RANGE = range(300, 400)
 TAG = "lp-throwaway"
+TEMPLATE_TAG = "lp-template"
 LOCK = "/run/lock/lp-throwaway-beds.lock"
 
 
@@ -129,7 +130,7 @@ class BedHost:
             if TAG not in (row.get("tags") or "").split(";") or row.get("pool") != self.pool or row.get("status") != "running":
                 raise RuntimeError("The booked control and scratch must be running tagged beds in the scoped pool.")
         template = guests.get(self.template, {})
-        if not template.get("template") or "lp-template" not in (template.get("tags") or "").split(";"):
+        if not template.get("template") or TEMPLATE_TAG not in (template.get("tags") or "").split(";"):
             raise RuntimeError("The assigned scratch template did not identify itself.")
         pbs = guests.get(self.pbs, {})
         if pbs.get("name") != self.settings["pbs_name"] or pbs.get("status") != "running":
