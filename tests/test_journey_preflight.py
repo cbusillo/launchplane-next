@@ -6,16 +6,19 @@ import pytest
 from tests.journey_host import TAG, TEMPLATE_TAG, BedHost
 
 
-def test_preflight_allows_an_unrelated_guest_but_refuses_an_occupied_spare() -> None:
-    host = Mock(spec=BedHost, node="bed", cc=300, scratch=301, guest=305, template=290, pbs=200, pool="beds")
+def test_preflight_allows_an_unrelated_guest_but_refuses_an_occupied_spare(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = object.__new__(BedHost)
+    host.node, host.pool = "bed", "beds"
+    host.cc, host.scratch, host.guest = 300, 301, 305
+    host.template, host.pbs = 290, 200
     host.settings = {"pbs_name": "backup"}
     host.storage, host.datastore, host.namespace = "store", "backups", "fixtures"
+    host.receipt = Mock()
     store = {"type": "pbs", "datastore": host.datastore, "namespace": host.namespace}
 
     def remote(command: str, *_words: str) -> str:
         return {"hostname": host.node, "pvesh": json.dumps(store)}[command]
 
-    host.remote.side_effect = remote
     running = {"node": host.node, "status": "running"}
     guests = [
         dict(running, vmid=host.cc, pool=host.pool, tags=TAG),
@@ -24,12 +27,15 @@ def test_preflight_allows_an_unrelated_guest_but_refuses_an_occupied_spare() -> 
         {"node": host.node, "vmid": host.template, "template": True, "tags": TEMPLATE_TAG, "status": "stopped"},
         dict(running, vmid=450),
     ]
-    host.inventory.return_value = guests
-    host.archives.return_value = host.active_tasks.return_value = []
-    host.receipt = Mock()
+    wrappers = Mock()
+    monkeypatch.setattr(host, "remote", remote)
+    monkeypatch.setattr(host, "inventory", Mock(return_value=guests))
+    monkeypatch.setattr(host, "archives", Mock(return_value=[]))
+    monkeypatch.setattr(host, "active_tasks", Mock(return_value=[]))
+    monkeypatch.setattr(host, "confirm_wrappers", wrappers)
 
-    BedHost.preflight(host)
-    host.confirm_wrappers.assert_called_once()
+    host.preflight()
+    wrappers.assert_called_once()
     guests.append(dict(running, vmid=host.guest))
     with pytest.raises(RuntimeError):
-        BedHost.preflight(host)
+        host.preflight()
