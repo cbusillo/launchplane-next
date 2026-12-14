@@ -239,18 +239,17 @@ def test_pruning_requires_the_recorded_release_and_leaves_other_snapshots_alone(
     releases = {item.generation: ReleaseWindow(item.release_build or "", 30, 50) for item in (old, foreign, replaced, pending)}
     missing = rows.pop(1)
     busy = True
-    running = True
+    statuses = [
+        {"status": "running"},
+        {"type": "vzdelsnapshot", "id": str(guest.vmid), "status": "stopped", "exitstatus": "OK"},
+    ]
     deleted: list[str] = []
 
     def reply(method: str, path: str, **_fields: str | int) -> object:
-        nonlocal running
         if path == f"{guest.node}/tasks":
             return [{"type": "vzdump"}] if busy else []
         if path.endswith("/status"):
-            if running:
-                running = False
-                return {"status": "running"}
-            return {"type": "vzdelsnapshot", "id": str(guest.vmid), "status": "stopped", "exitstatus": "OK"}
+            return statuses.pop(0)
         if path.endswith("/snapshot"):
             return rows.copy()
         if method == "DELETE":
@@ -270,7 +269,7 @@ def test_pruning_requires_the_recorded_release_and_leaves_other_snapshots_alone(
         busy = False
         with pytest.raises(GuestBackupUnavailable):
             guest.prune_snapshots(facts.product, 11, new.generation, releases)
-        assert not running
+        assert not statuses
         rows.remove(changing)
         assert guest.prune_snapshots(facts.product, 11, new.generation, releases)
     assert deleted == [f"{guest.guest}/snapshot/lp-{old.generation}"]
