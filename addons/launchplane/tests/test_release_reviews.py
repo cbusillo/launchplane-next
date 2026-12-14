@@ -24,7 +24,7 @@ from requests import Response
 
 import launchplane.git_host as git_host
 import launchplane.instance as instance
-from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped, Waiting
+from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -761,7 +761,7 @@ class TestReleaseReviews(HttpCase):
         copies.return_value = []
         backup = host.open_guest_backup.return_value.start_backup
         backup.return_value = None
-        with cast(TestCase, self).assertRaises(Waiting):
+        with cast(TestCase, self).assertRaises(RefreshWaiting):
             retire()
         backup.assert_called_once()
         proxy.edit.assert_not_called()
@@ -775,11 +775,11 @@ class TestReleaseReviews(HttpCase):
             )
         ]
         host.read_log_since.return_value = json.dumps({"RequestHost": address, "StartUTC": now.isoformat()})
-        with cast(TestCase, self).assertRaises(Waiting):
+        with cast(TestCase, self).assertRaises(RefreshWaiting):
             retire()
         leftover = data.model_copy(update={"data_set": "failed", "copy_of": data.data_set, "release_copy": True, "databases": ()})
         inventory.data_sets.append(leftover)
-        with cast(TestCase, self).assertRaises(Waiting):
+        with cast(TestCase, self).assertRaises(RefreshWaiting):
             retire()
         offline = data.model_copy(update={"set_aside": "retained", "databases": ()})
         retired = LaneReading(name, "production", LaneRoute(None, None), data_sets=(offline, leftover))
@@ -795,7 +795,7 @@ class TestReleaseReviews(HttpCase):
             )
             with TestCase.assertRaises(cast(TestCase, self), Stopped) as blocked:
                 retire()
-            self.assertNotIsInstance(blocked.exception, Waiting)
+            self.assertNotIsInstance(blocked.exception, RefreshWaiting)
         inventory.data_sets.pop()
 
         def hold_while_reading(*_args: object, **_kwargs: object) -> str:
