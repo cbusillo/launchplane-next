@@ -1139,11 +1139,17 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The accepted website release could not be read.")
         self.assertEqual(accepted.invitation.build, BUILD)
         check = Mock(side_effect=RefreshWaiting("Waiting for its checked PBS backup.", "Launchplane"))
-        with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
-            lanes.require_release_start(accepted, active, str(release.generation), check)
-        check.assert_called_once()
-        check.side_effect = None
-        self.assertEqual(lanes.require_release_start(accepted, active, str(release.generation), check), reading.proof)
+        with patch.object(self_move, "datetime") as executor_clock:
+            executor_clock.now.return_value = during
+            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+                lanes.require_release_start(accepted, active, str(release.generation), check)
+            check.assert_not_called()
+            executor_clock.now.return_value = after
+            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+                lanes.require_release_start(accepted, active, str(release.generation), check)
+            check.assert_called_once()
+            check.side_effect = None
+            self.assertEqual(lanes.require_release_start(accepted, active, str(release.generation), check), reading.proof)
 
     def test_stateless_production_needs_a_checked_lxc_snapshot_after_the_pbs_backup(self) -> None:
         active = self.production_source.model_copy(update={"data_set": None})
