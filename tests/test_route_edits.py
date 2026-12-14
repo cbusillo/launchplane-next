@@ -23,9 +23,10 @@ def test_a_change_the_gate_did_not_make_is_told_as_refused_and_the_lane_is_read_
         port: int = 80,
         *,
         events: bool = False,
+        private: bool = False,
     ) -> str:
         proxy.edit = edit
-        return edit(web_address, generation, attempt, f"{read}, as it no longer is", container, port, events=events)
+        return edit(web_address, generation, attempt, f"{read}, as it no longer is", container, port, events=events, private=private)
 
     proxy.edit = not_the_route_read_once
     answer = lanes_on(proxy).begin_maintenance("site", "testing", Witness(write=write))

@@ -162,7 +162,11 @@ def builds_of(lane: Lane) -> list[str]:
 
 
 def data_sets_of(lane: Lane) -> list[str]:
-    return [each["data_set"] for each in read_running()["data_sets"] if (each["product"], each["lane"]) == (lane.product, lane.lane)]
+    return [
+        each["data_set"]
+        for each in read_running(complete=True)["data_sets"]
+        if (each["product"], each["lane"]) == (lane.product, lane.lane)
+    ]
 
 
 # The gate itself, asked from the test as Launchplane asks it. Asking changes nothing.

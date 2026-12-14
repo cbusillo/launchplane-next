@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from launchplane.data_set import DATA_PATH
 from launchplane.instance import (
     BACK_SOON,
+    BOT_STATE,
     LANE_NETWORK,
     Conflicting,
     DataSet,
@@ -28,6 +29,7 @@ from launchplane.instance import (
     Stamp,
     Unread,
     WrittenRoute,
+    rehearsal_volume,
     web_address_of,
 )
 from launchplane.job_egress import egress_name
@@ -121,6 +123,7 @@ class Standing(StrEnum):
 
 
 class Condition(StrEnum):
+    PAUSED = "paused"
     GOOD = "good"
     IN_MAINTENANCE = "in maintenance"
     ENTERING_MAINTENANCE = "entering maintenance"
@@ -205,6 +208,8 @@ class Judged:
 
     # Where the product keeps files: its data set's files volume, mounted in the instance.
     def files_mounts(self, data_set: str | None) -> tuple[Mount, ...]:
+        if self.product and self.product.single_instance:
+            return (Mount(source=rehearsal_volume(self.lane.product), path=BOT_STATE),)
         found, path = self.lane.data_set(data_set), None if self.product is None else self.product.run.files
         return () if found is None or path is None else tuple(Mount(source=volume, path=path) for volume in found.files)
 
@@ -287,7 +292,9 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
     of_the_lane: set[str] = set() if instance.is_update else {LANE_NETWORK}
     networks = of_the_lane | of.network_names(instance.data_set)
     egress = egress_name(instance.container)
-    if serves and of.lane.lane == "testing" and of.product and of.product.run.testing_web_endpoints and egress in instance.networks:
+    if (of.product and of.product.single_instance) or (
+        serves and of.lane.lane == "testing" and of.product and of.product.run.testing_web_endpoints and egress in instance.networks
+    ):
         networks.add(egress)
     return [
         *([Found(Weight.WRONG, subject, Kind.NO_BUILD, f"{part} does not say which build it is")] if instance.build is None else []),
@@ -503,10 +510,11 @@ def is_loaded_as_written(route: LaneRoute) -> bool:
     if not route.proxy_runs or isinstance(route.file, Unread):
         return False
     if isinstance(route.loaded, LoadedRoute) and isinstance(route.file, WrittenRoute):
-        return (route.loaded.container, route.loaded.port, route.loaded.events) == (
+        return (route.loaded.container, route.loaded.port, route.loaded.events, route.loaded.private) == (
             route.file.container,
             route.file.port,
             route.file.events,
+            route.file.private,
         )
     return (route.loaded.container if isinstance(route.loaded, LoadedRoute) else route.loaded) == route.written
 
@@ -558,12 +566,17 @@ def proxy_findings(lane: LaneReading) -> list[Found]:
     ]
 
 
-def route_findings(lane: LaneReading) -> list[Found]:
+def route_findings(lane: LaneReading, *, private: bool = False) -> list[Found]:
     page = f"The back soon page's container {BACK_SOON} is not running, so the web address answers the proxy's own error"
     page_down = lane.route.in_maintenance and not lane.route.back_soon_runs
     active, failure = lane.active, lane.web_address_failure
     file = lane.route.file
+    findings: list[Found] = []
+    if private and active and isinstance(file, WrittenRoute) and not file.private:
+        reason = "The bot has a web route. Move it again to make the route private."
+        findings.append(Found(Weight.WRONG, active.container, Kind.MISPLACED, reason))
     return [
+        *findings,
         *([Found(Weight.FAULT, lane.web_address, Kind.ROUTE_UNREAD, str(file))] if isinstance(file, Unread) else []),
         *proxy_findings(lane),
         *([Found(Weight.FAULT, BACK_SOON, Kind.BACK_SOON_STOPPED, page)] if page_down else []),
@@ -605,7 +618,7 @@ def everything_found(lane: LaneReading, product: Product | ProductError, work: W
     others = sorted((instance for instance in lane.instances if instance.container != served), key=lambda each: each.container)
     return [
         *([Found(Weight.UNREAD, lane.product, Kind.UNREAD, str(product))] if described_product is None else []),
-        *route_findings(lane),
+        *route_findings(lane, private=bool(described_product and described_product.single_instance)),
         *([] if of.serving is None else instance_findings(of.serving, of)),
         *[finding for found in lane.data_sets if found.data_set == used for finding in data_set_findings(found, of)],
         *background_service_findings(of),

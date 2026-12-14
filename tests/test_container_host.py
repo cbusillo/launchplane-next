@@ -4,9 +4,10 @@ from datetime import UTC, datetime
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import NoReturn, cast
+from unittest.mock import Mock
 
 import pytest
-from docker.errors import APIError
+from docker.errors import APIError, NotFound
 from requests import Response
 
 from launchplane import container_host, job_egress
@@ -637,3 +638,143 @@ def test_a_description_of_unexpected_shape_is_an_error_that_repeats_nothing_dock
 def test_a_container_listed_and_not_described_is_an_error_not_one_that_holds_no_login() -> None:
     with pytest.raises(ContainerHostError, match="did not describe it"):
         logins_held(Listed(container_summaries([container("shop-testing-1", "web", [])]), {}))
+
+
+def rehearsal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ContainerHost, LaneBuild]:
+    monkeypatch.setenv("LAUNCHPLANE_TEST_SETTINGS_DIR", str(tmp_path))
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    private = tmp_path / TARGET.product / TARGET.lane
+    private.mkdir(parents=True)
+    bot = Product(single_instance=True, health_path="/health")
+    target = TARGET.model_copy(update={"published": True, "run": bot.run, "build": f"ghcr.io/test/shop@sha256:{'a' * 64}"})
+    for variable in container_host.BOT_INPUTS:
+        (private / variable).write_text(f"invented-{variable}")
+    return host, target
+
+
+def test_bot_inputs_refuse_unpublished_builds_other_lanes_and_incomplete_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, target = rehearsal(tmp_path, monkeypatch)
+    private = tmp_path / target.product / target.lane
+    for lane in ("production", "../testing"):
+        with pytest.raises(ContainerHostRefused):
+            host.bot_inputs(target.model_copy(update={"lane": lane}))
+    with pytest.raises(ContainerHostRefused):
+        host.bot_inputs(target.model_copy(update={"published": False}))
+    (private / "AGENT_SESSION_TOKEN").unlink()
+    with pytest.raises(ContainerHostRefused):
+        host.bot_inputs(target)
+
+
+def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host, target = rehearsal(tmp_path, monkeypatch)
+    private = tmp_path / target.product / target.lane
+    inputs = host.bot_inputs(target)
+    assert inputs["DISCORD_TOKEN"] == (private / "DISCORD_TOKEN").read_text()
+    assert set(inputs.values()) <= host.secrets_seen()
+    preview = target.model_copy(update={"lane": "preview-42"})
+    assert host.bot_inputs(preview) == inputs
+    volumes = Mock()
+    monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
+    volumes.get.side_effect = NotFound("empty host")
+
+    def create_volume(name: str, driver: str, labels: dict[str, str]) -> Mock:
+        volume = Mock(attrs={"Name": name, "Labels": labels, "Driver": driver})
+        volumes.get.side_effect = None
+        volumes.get.return_value = volume
+        return volume
+
+    volumes.create.side_effect = create_volume
+    host.prepare_build(target)
+    assert all(value not in str(volumes.get.return_value.attrs) for value in inputs.values())
+    host.prepare_build(preview)
+    monkeypatch.setattr(host, "bot_checkpoint", Mock(return_value=None))
+    monkeypatch.setattr(host, "ensure_testing_egress", Mock(return_value="test-egress"))
+    options = host.bot_options(preview, host.instance_options(preview, "earlier", None, None))
+    assert options.volumes == {volumes.get.return_value.attrs["Name"]: target.run.files}
+    assert options.environment["DISCORD_BLUE_STATE_DIR"] == target.run.files
+    assert "test-egress" in options.networks
+    earlier = RecordingContainer(
+        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
+    )
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=earlier))
+    with pytest.raises(ContainerHostRefused):
+        host.start_part(earlier.name)
+    earlier.mounts = [
+        {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
+    ]
+    for key in ("DISCORD_TOKEN", "DISCORD_BLUE_GUILD_ID"):
+        (private / key).write_text("different-private-value")
+        with pytest.raises(ContainerHostRefused) as refusal:
+            host.prepare_build(preview)
+        assert "different-private-value" not in str(refusal.value)
+        with pytest.raises(ContainerHostRefused):
+            host.start_part(earlier.name)
+        assert not earlier.calls
+        (private / key).write_text(inputs[key])
+    bridge = private / "AGENT_SESSION_TOKEN"
+    bridge.write_text("rotated-bridge")
+    host.prepare_build(preview)
+    with pytest.raises(ContainerHostRefused):
+        host.start_part(earlier.name)
+    assert not earlier.calls
+    bridge.write_text(inputs[bridge.name])
+    earlier.environment = [f"{key}={value}" for key, value in inputs.items()]
+    with pytest.raises(ContainerHostRefused):
+        host.start_part(earlier.name)
+    earlier.environment = [f"{key}={value}" for key, value in options.environment.items()]
+    host.start_part(earlier.name)
+    assert earlier.status == "running"
+
+
+@pytest.mark.parametrize(
+    "gateway",
+    [
+        "ws://gateway-east.discord.gg",
+        "wss://gateway-east.discord.gg.example",
+        "wss://example@discord.gg",
+        "wss://gateway-east.discord.gg:22",
+        "wss://other.discord.gg",
+        "wss://127.0.0.1",
+    ],
+)
+def test_a_saved_session_cannot_open_an_unrelated_destination(gateway: str) -> None:
+    assert container_host.bot_endpoints(json.dumps({"gateway": gateway}).encode()) == container_host.bot_endpoints(None)
+
+
+def test_new_preview_uses_the_saved_region_even_after_the_old_container_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, target = rehearsal(tmp_path, monkeypatch)
+    region = Endpoint(hostname="gateway-us-east1-d.discord.gg")
+    saved = json.dumps({"gateway": f"wss://{region.hostname}/?v=10&encoding=json"}).encode()
+    reader = RecordingContainer("reader", {}, [], {str(container_host.BOT_CHECKPOINT): saved})
+    monkeypatch.setattr(host.client.containers, "create", Mock(return_value=reader))
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
+    connect = Mock(return_value="test-egress")
+    monkeypatch.setattr(host, "ensure_testing_egress", connect)
+    preview = target.model_copy(update={"lane": "preview-42"})
+    host.bot_options(preview, host.instance_options(preview, "next", None, None))
+    assert reader.removed and reader.status == "created"
+    assert set(connect.call_args.args[1]) - set(container_host.bot_endpoints(None)) == {region}
+
+
+def test_recovery_replaces_the_stopped_bots_outdated_gateway_but_never_a_running_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    checkpoint = json.dumps({"gateway": "wss://gateway-us-east1-d.discord.gg"}).encode()
+    bot = RecordingContainer("bot", {container_host.TESTING_STATE: "shop"}, [], {}, status="running")
+    helper = RecordingContainer(egress_name(bot.name), {EGRESS_STAMP: egress_revision(container_host.bot_endpoints(None))}, [], {})
+    docker.containers.by_name.update({bot.name: bot, helper.name: helper})
+    checkpoint_reader = Mock(return_value=checkpoint)
+    monkeypatch.setattr(host, "bot_checkpoint", checkpoint_reader)
+    monkeypatch.setattr(container_host, "routes_for", Mock(return_value=b"{}"))
+    monkeypatch.setattr(host, "await_testing_egress", Mock())
+    with pytest.raises(ContainerHostRefused):
+        host.bot_egress("shop", "private", bot.name)
+    assert not helper.removed and not checkpoint_reader.called
+    bot.status = "exited"
+    host.bot_egress("shop", "private", bot.name)
+    assert helper.removed
+    assert docker.containers.get(helper.name).labels[EGRESS_STAMP] == egress_revision(container_host.bot_endpoints(checkpoint))

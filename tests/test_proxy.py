@@ -676,3 +676,41 @@ def test_an_existing_route_without_an_instance_header_can_be_read_and_upgraded()
     route = lane_route(host)
     assert route.sends_visitors_to == "old"
     assert isinstance(route.file, WrittenRoute) and not route.file.identified
+
+
+@pytest.mark.parametrize(("reason", "handover"), [("stale", "caught_up"), ("recent_ack", "failed"), ("recent_ack", "unreplayed")])
+def test_a_running_process_does_not_prove_a_fresh_heartbeat_and_completed_handoff(reason: str, handover: str) -> None:
+    host = ProxyHost({})
+    discord: dict[str, object] = {"status": "ok", "gateway": {"reason": reason}, "handover": {"status": handover}}
+    host.run_in = lambda container, command: CommandResult(0, json.dumps({"status": "ok", "components": {"discord": discord}}))
+    proxy = TraefikProxy(host)
+    with pytest.raises(CheckFailed):
+        proxy.heartbeat("candidate", "/health", 8787, wait=False, planned=True)
+    if handover == "unreplayed":
+        proxy.heartbeat("candidate", "/health", 8787, wait=False)
+    discord.update(gateway={"reason": "recent_ack"}, handover={"status": "caught_up"})
+    proxy.heartbeat("candidate", "/health", 8787, wait=False)
+
+
+def test_a_private_route_round_trips_and_a_public_listener_cannot_satisfy_the_wait() -> None:
+    address = "preview-440.site.test"
+    host = ProxyHost({WEB_ADDRESS: "unrelated"})
+    proxy = TraefikProxy(host)
+    proxy.switch(address, GENERATION, 1, "bot", private=True)
+
+    def assert_private() -> None:
+        route = proxy.read().route_of(address)
+        assert route.written == "bot" and is_loaded_as_written(route)
+        assert isinstance(route.loaded, LoadedRoute) and route.loaded.private
+
+    assert_private()
+    proxy.edit(address, "closing", 2, proxy.read().route_of(address).installed, BACK_SOON)
+    proxy.edit(address, "opening", 3, proxy.read().route_of(address).installed, "bot", private=True)
+    assert_private()
+
+    exposed = ProxyHost({address: "bot"})
+    host.loaded = exposed.loaded
+    assert not is_loaded_as_written(proxy.read().route_of(address))
+    host.loads_on_write = False
+    with pytest.raises(ProxyError):
+        TraefikProxy(host, load_deadline_seconds=0).await_route(address, "bot", private=True)

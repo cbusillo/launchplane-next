@@ -19,7 +19,7 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
         {"release_review": {"review": 22}},
     ]
     api.prepare_change.return_value = 31
-    api.approve_change.return_value = "landed"
+    api.merge_change.return_value = "landed"
     api.rollback.return_value = 14
 
     def accept(_review: int, build: str) -> int:
@@ -49,6 +49,9 @@ def test_journey_rolls_back_to_a_baseline_the_client_accepted(monkeypatch: pytes
 
     journey.exercise(api, git, bed, product, {"health_path": "/"}, "fixture issue", odoo=odoo)
 
+    assert api.method_calls.index(call.approve_change(31, changed, "change")) < api.method_calls.index(
+        call.merge_change(product, 2, "change")
+    )
     assert api.accept.call_args_list == [call(21, baseline), call(22, changed)]
     assert api.method_calls.index(call.first_live(product)) < api.method_calls.index(call.accept(21, baseline))
     api.rollback.assert_called_once_with(product, 13, earlier=12)

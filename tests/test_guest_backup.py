@@ -1,12 +1,13 @@
 import base64
 from pathlib import Path
 from runpy import run_path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
 
 from launchplane.backup import BackupFacts
+from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import tar_of
 from launchplane.guest_backup import (
     RELEASE_NOTES,
@@ -14,8 +15,11 @@ from launchplane.guest_backup import (
     GuestBackupError,
     GuestBackupTaskFailed,
     GuestBackupUnavailable,
+    GuestTask,
+    ReleaseWindow,
     tar_chunks,
 )
+from launchplane.steps import OverlayStep
 
 
 @pytest.fixture
@@ -71,7 +75,7 @@ def test_backup_waits_for_an_active_host_storage_job(guest: GuestBackup, facts: 
 def test_snapshot_with_pending_state_cannot_authorize_a_fold(guest: GuestBackup, facts: BackupFacts) -> None:
     volumes = {"rootfs": "bed:owned-data,size=2G"}
     snapshot = volumes | {"description": facts.model_dump_json(), "snapstate": "prepare"}
-    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupError):
+    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupUnavailable):
         guest.check_snapshot("candidate", facts)
 
 
@@ -210,3 +214,94 @@ def test_a_final_pbs_task_without_its_exact_archive_requires_a_new_request(
     ended = {"type": "vzdump", "id": str(guest.vmid), "status": "stopped", "exitstatus": exit_status}
     with patch.object(guest, "ask", side_effect=[ended, []]), pytest.raises(GuestBackupTaskFailed, match="new request"):
         guest.check_backup("UPID:fixture", facts)
+
+
+def test_pruning_requires_the_recorded_release_and_leaves_other_snapshots_alone(guest: GuestBackup, facts: BackupFacts) -> None:
+    from launchplane.instance import new_generation
+
+    def release() -> BackupFacts:
+        return facts.model_copy(update={"registration": 11, "generation": new_generation(), "release_settings": "candidate"})
+
+    old, new, pin, foreign, replaced, unknown, pending = [release() for _ in range(7)]
+    rows: list[dict[str, str | int]] = [
+        {
+            "name": f"lp-{entry.generation}",
+            "description": entry.model_dump_json(),
+            "snaptime": 42,
+        }
+        for entry in (old, new, pin, foreign, replaced, unknown, pending)
+    ]
+    rows[3]["description"] = foreign.model_copy(update={"registration": 12}).model_dump_json()
+    rows[4]["snaptime"] = 100
+    changing = rows[6]
+    changing["snapstate"] = "prepare"
+    rows.extend([{"name": "lp-manual"}, {"name": "operator", "description": old.model_dump_json()}, {"name": "current"}])
+    releases = {item.generation: ReleaseWindow(item.release_build or "", 30, 50) for item in (old, foreign, replaced, pending)}
+    missing = rows.pop(1)
+    busy = True
+    statuses = [
+        {"status": "running"},
+        {"type": "vzdelsnapshot", "id": str(guest.vmid), "status": "stopped", "exitstatus": "OK"},
+    ]
+    deleted: list[str] = []
+
+    def reply(method: str, path: str, **_fields: str | int) -> object:
+        if path == f"{guest.node}/tasks":
+            return [{"type": "vzdump"}] if busy else []
+        if path.endswith("/status"):
+            return statuses.pop(0)
+        if path.endswith("/snapshot"):
+            return rows.copy()
+        if method == "DELETE":
+            deleted.append(path)
+            rows.pop(0)
+            return "UPID:delete"
+        if path.endswith("/config"):
+            return rows[0] | {"rootfs": "bed:guest-root,size=2G"}
+        raise AssertionError(path)
+
+    with patch.object(guest, "ask", side_effect=reply):
+        with pytest.raises(GuestBackupError):
+            guest.prune_snapshots(facts.product, 11, new.generation, releases)
+        rows.append(missing)
+        assert not guest.prune_snapshots(facts.product, 11, new.generation, releases)
+        assert not deleted
+        busy = False
+        with pytest.raises(GuestBackupUnavailable):
+            guest.prune_snapshots(facts.product, 11, new.generation, releases)
+        assert not statuses
+        rows.remove(changing)
+        assert guest.prune_snapshots(facts.product, 11, new.generation, releases)
+    assert deleted == [f"{guest.guest}/snapshot/lp-{old.generation}"]
+
+
+@pytest.mark.parametrize("lane", ["testing", "preview-9"])
+def test_disposable_overlay_seals_both_parts_without_a_guest_backup(facts: BackupFacts, lane: str) -> None:
+    host = ContainerHost(Mock(), "scratch")
+    storage = Mock()
+    host.storage = storage
+    step = OverlayStep("seal", facts.data_set, "copy", facts.model_copy(update={"lane": lane}))
+    with patch.object(host, "require_idle_storage"), patch.object(host, "open_guest_backup") as guest:
+        host.overlay_step(step)
+    guest.assert_not_called()
+    assert [call.args[3] for call in storage.overlay.call_args_list if call.args[0] == "seal"] == ["database", "files"]
+
+
+def test_seal_waits_for_storage_and_checks_the_snapshot_before_merging(facts: BackupFacts) -> None:
+    guest = Mock()
+    guest.heavy_tasks.side_effect = [[GuestTask(type="vzclone", id="other")], GuestBackupUnavailable("Try again"), [], []]
+    guest.task.return_value = GuestTask(status="running")
+    host = ContainerHost(Mock(), "bed")
+    host.guest_backup = guest
+    storage = Mock()
+    host.storage = storage
+    step = OverlayStep("seal", facts.data_set, "copy", facts)
+    guest.snapshot.side_effect = ["UPID:snapshot", None]
+    with patch.object(host, "require_idle_storage"):
+        for _ in range(3):
+            with pytest.raises(GuestBackupUnavailable):
+                host.overlay_step(step)
+            storage.overlay.assert_not_called()
+        host.overlay_step(step)
+    guest.check_snapshot.assert_called_once()
+    storage.overlay.assert_called()
