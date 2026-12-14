@@ -216,10 +216,8 @@ class BedLanes(Lanes):
         from .preview_idle import confirm_quiet_production
 
         confirm_quiet_production(self.scratch, lane)
-        with self.retirement_permission(lane.product, by.generation) as (original, _):
-            if not lane.active or original.generation != lane.active.generation:
-                raise Stopped("Production changed before retirement.")
-        return self.take(action, by)
+        with self.retirement_permission(lane.product, by.generation):
+            return self.take(action, by)
 
     def require_retirement_copy(self, registration: int, active: RunningInstance, lane: LaneReading, by: Witness) -> None:
         try:

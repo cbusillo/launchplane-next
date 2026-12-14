@@ -785,6 +785,17 @@ class TestReleaseReviews(HttpCase):
         retired = LaneReading(name, "production", LaneRoute(None, None), data_sets=(offline, leftover))
         self.assertFalse(retired.is_unopened())
         self.assertTrue(retired.is_unopened(set_aside=frozenset({str(release.generation)})))
+        backup.assert_called_once()
+        for unsafe in ({"copy_of": "other"}, {"overlay_state": "mounted"}, {"overlay_state": "sealed"}):
+            inventory.data_sets[-1] = leftover.model_copy(update=unsafe)
+            self.assertFalse(
+                replace(retired, data_sets=(offline, inventory.data_sets[-1])).is_unopened(
+                    set_aside=frozenset({str(release.generation)})
+                )
+            )
+            with TestCase.assertRaises(cast(TestCase, self), Stopped) as blocked:
+                retire()
+            self.assertNotIsInstance(blocked.exception, Waiting)
         inventory.data_sets.pop()
 
         def hold_while_reading(*_args: object, **_kwargs: object) -> str:
