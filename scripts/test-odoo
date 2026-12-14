@@ -8,7 +8,8 @@ set --
 
 # CI reuses the installed database for its HTTP and browser checks.
 if [[ ${GITHUB_ACTIONS:-} != true ]]; then
-    unset COMPOSE_FILE COMPOSE_ENV_FILES
+    unset COMPOSE_FILE COMPOSE_ENV_FILES LAUNCHPLANE_CONTAINER_HOST LAUNCHPLANE_DEFAULT_HOST
+    unset LAUNCHPLANE_STORAGE_DATASET LAUNCHPLANE_PUBLIC_ORIGIN
     COMPOSE_PROJECT_NAME="lp-test-$(openssl rand -hex 12)"
     export COMPOSE_PROJECT_NAME LAUNCHPLANE_BUILD_TARGET=bed
     export LAUNCHPLANE_ODOO_IMAGE=${ODOO_TEST_IMAGE:-$COMPOSE_PROJECT_NAME-odoo}
@@ -26,9 +27,11 @@ if [[ ${GITHUB_ACTIONS:-} != true ]]; then
     cp "$root"/deploy/odoo/{compose.yaml,database.sql,odoo.conf} .
     trap cleanup EXIT
     if [[ -n ${ODOO_TEST_IMAGE:-} ]]; then
+        echo "Using dependencies from $ODOO_TEST_IMAGE. Rebuild it after changing dependency or image pins."
         docker image inspect "$ODOO_TEST_IMAGE" >/dev/null
         set -- --pull never -v "$root/addons:/opt/project/addons:ro" -v "$root/src:/opt/project/src:ro"
     else
+        export DOCKER_DEFAULT_PLATFORM=linux/amd64
         docker compose --env-file /dev/null -f "$root/deploy/odoo/compose.yaml" build odoo
     fi
 fi
