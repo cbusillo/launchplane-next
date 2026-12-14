@@ -93,7 +93,11 @@ The fixture publisher's successful change workflow records `"test_merge":{"commi
 
 Merge reads the default branch's classic branch protection when enabled and its rulesets otherwise. Classic protection must require pull requests and include administrators.
 
-For a fixture with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Prepare final Client review**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review. The Client opens **Preview reviews** and can return through **Open the preview** even after an idle pause.
+For a fixture with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Prepare final Client review**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
+
+Put a plain description of the change and what to look at under `## Client test notes` in the pull request. **What changed** reads that section each time the review opens, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
+
+The Client opens **Preview reviews** and can return through **Open the preview** even after an idle pause.
 
 Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. A decline leaves the change without approval. An administrator can prepare the current preview again.
 

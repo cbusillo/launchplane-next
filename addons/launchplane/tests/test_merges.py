@@ -9,8 +9,9 @@ from typing import cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from lxml import html
 from odoo import models
-from odoo.tests import TransactionCase
+from odoo.tests import HttpCase, TransactionCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import OperationalError
 
@@ -198,7 +199,7 @@ class TestMerges(TransactionCase):
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
         self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number).outcome, "ready")
 
-    def test_other_changes_can_merge_while_a_review_waits_with_its_wake_link(self) -> None:
+    def test_other_changes_can_merge_while_a_review_waits(self) -> None:
         client = self._assign_client()
         first = self._open_review()
         self.assertEqual(self._open_review(), first)
@@ -215,9 +216,6 @@ class TestMerges(TransactionCase):
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.assertEqual(merges.run(admin, FIXTURE.product, later.number, HEAD).landed, LANDED)
         self.assertFalse(first.finished)
-        with patch.object(merges.http.request, "render", create=True) as render:
-            merges.show_review(first)
-        self.assertEqual(render.call_args.args[1]["link"], preview_link(FIXTURE.product, CHANGE.number))
 
     def test_stale_tabs_and_unreadable_or_replaced_builds_cannot_approve(self) -> None:
         client = self._assign_client()
@@ -470,3 +468,59 @@ class TestMerges(TransactionCase):
         self.assertEqual(retry.reason, result.reason)
         self.host.delete_branch.assert_not_called()
         self.host.merge.assert_called_once_with(CHANGE)
+
+
+class TestPreviewReview(HttpCase):
+    def test_review_shows_only_the_current_client_note_and_works_without_it(self) -> None:
+        login = "preview-client"
+        client = cast(models.BaseModel, new_test_user(self.env, login=login, groups="launchplane.group_client"))
+        partner = client["partner_id"].id
+        product = records(self.env, Product).create({"name": FIXTURE.product, "client_id": partner, "responsible_id": self.env.uid})
+        review = records(self.env, merges.MergeReceipt).create(
+            {
+                "repository": str(FIXTURE.repository_id),
+                "product_id": product.id,
+                "client_id": partner,
+                "change": CHANGE.number,
+                "target": CHANGE.target,
+                "head": HEAD,
+                "base": BASE,
+                "preview_build": BUILD,
+                "reason": "Review",
+                "actor_id": self.env.uid,
+                "finished": False,
+            }
+        )
+        path = f"/change-reviews/{review.id}"
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        host = MergeHost(Mock(), FIXTURE)
+        pull: dict[str, object] = {"number": CHANGE.number, "base": {"repo": {"id": FIXTURE.repository_id}}, "head": {"sha": HEAD}}
+        with (
+            patch.object(merges, "merge_fixture", return_value=FIXTURE),
+            patch.object(merges, "fixture_host", return_value=nullcontext(host)),
+            patch.object(host, "read", return_value=pull) as read,
+        ):
+            note = "Open the order <details>."
+            pull["body"] = f"Internal summary\n## Client test notes\n`{note}`\n## Engineering\nInternal checks"
+            page = self._page(path)
+            self.assertIn(note, page.text_content())
+            self.assertNotIn("Internal summary", page.text_content())
+            self.assertNotIn("Internal checks", page.text_content())
+            self.assertIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in page.iter("a")])
+            updated = "Check the new total."
+            pull["body"] = f"## Client test notes\n{updated}"
+            self.assertIn(updated, self._page(path).text_content())
+            pull["head"] = {"sha": LANDED}
+            self.assertNotIn(updated, self._page(path).text_content())
+            pull["head"] = {"sha": HEAD}
+            pull["body"] = None
+            missing = self._page(path)
+            self.assertTrue(missing.findtext(".//section/p"))
+            read.side_effect = GitHostError("Host unavailable")
+            for fallback in (missing, self._page(path)):
+                actions = [form.action for form in fallback.forms]
+                self.assertIn(f"{path}/approve", actions)
+                self.assertIn(f"{path}/decline", actions)
+
+    def _page(self, path: str) -> html.HtmlElement:
+        return html.fromstring(self.url_open(path).content)  # pyright: ignore[reportUnknownMemberType]

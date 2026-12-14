@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 
+from markdown_it import MarkdownIt
+from markdown_it.tree import SyntaxTreeNode
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
 from psycopg2 import OperationalError
@@ -566,11 +568,40 @@ def show_change(product: str = "", change: int = 0, result: Result | None = None
     return http.request.render("launchplane.merge_change", {"product": product, "change": change, "result": result})  # pyright: ignore[reportUnknownMemberType]
 
 
+def client_note(body: str) -> str:
+    reading = False
+    lines: list[str] = []
+    for block in SyntaxTreeNode(MarkdownIt().parse(body)).children:
+        if block.tag in ("h1", "h2"):
+            if reading:
+                break
+            reading = block.tag == "h2" and block[0].content.casefold() == "client test notes"
+        elif reading:
+            for node in block.walk():
+                if node.type in ("inline", "softbreak", "hardbreak"):
+                    lines.append("\n")
+                elif node.type in ("text", "code_inline"):
+                    lines.append(node.content)
+    return "".join(lines).strip()
+
+
+def review_note(review: MergeReceipt) -> str | None:
+    try:
+        fixture = merge_fixture()
+        if review.repository != str(fixture.repository_id) or review["product_id"].name != fixture.product:
+            return None
+        with fixture_host(fixture, check_scope=False) as host:
+            return client_note(host.review_body(review.change, str(review.head)))
+    except GitHostError:
+        return None
+
+
 def show_review(review: MergeReceipt, result: Result | None = None) -> http.Response:
     return http.request.render(  # pyright: ignore[reportUnknownMemberType]
         "launchplane.client_change_review",
         {
             "review": review,
+            "note": review_note(review),
             "active": not review.finished and not review["approved_by_id"],
             "link": preview_link(str(review["product_id"].name), review.change),
             "result": result,

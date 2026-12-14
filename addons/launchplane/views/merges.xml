@@ -64,6 +64,12 @@
                 <p t-elif="review.approved_by_id and not review.finished">Change approved. An administrator handles the merge.</p>
                 <p t-elif="review.declined_by_id">The Client declined this preview.</p>
                 <p t-else="">The review ended. An administrator prepares the next review.</p>
+                <section class="mb-3">
+                    <h2 class="h5">What changed</h2>
+                    <p t-if="note" class="text-break" style="white-space: pre-line" t-out="note"/>
+                    <p t-elif="note is None">The change note is unavailable for this preview.</p>
+                    <p t-else="">No change note was provided.</p>
+                </section>
                 <p><a t-att-href="link">Open the preview</a></p>
                 <form t-if="active" method="post" t-attf-action="/change-reviews/#{review.id}/approve">
                     <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
