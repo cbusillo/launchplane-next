@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -10,6 +9,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
+from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneBuild, Verdict, web_address_of
 from launchplane.judge import Condition
@@ -40,12 +40,16 @@ UPDATE = "timeout 600 /odoo/odoo-bin --update tk_website --stop-after-init --no-
 
 
 # One lane of TK on its first build, serving, whose releases update a module.
-def serving() -> tuple[Lanes, PretendProxy, str]:
+def serving(target: LaneBuild = BUILD_A, source: str | None = None) -> tuple[Lanes, PretendProxy, str]:
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, TK_UPDATING)
-    lanes.move(BUILD_A, EARLIER, 1)
+    names = lanes.name_fresh
+    if source:
+        lanes.name_fresh = Mock(return_value=FreshNames(names(target).container, source))
+    lanes.move(target, EARLIER, 1)
+    lanes.name_fresh = names
     proxy.host.actions.clear()
-    return lanes, proxy, proxy.written[WEB_ADDRESS]
+    return lanes, proxy, proxy.written[web_address_of(target.product, target.lane)]
 
 
 @pytest.mark.parametrize("refuse", [None, "overlay", "seal", "plain"])
@@ -62,8 +66,11 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
 
     monkeypatch.setattr(proxy.host, "clone_data_set", make_overlay)
     operation = proxy.host.overlay_step
+    wait = Mock()
 
     def fold(step: steps.OverlayStep) -> None:
+        if not refuse and step.operation == "seal" and not wait.called:
+            raise GuestBackupUnavailable("Busy host")
         if refuse == "seal" and step.operation == "seal":
             raise ContainerHostRefused("The snapshot was refused.")
         operation(step)
@@ -80,7 +87,9 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
                 proxy.failing.add(container)
 
     proxy.while_checking = checked
-    result = lanes.move(BUILD_B, GENERATION, 1, first())
+    result = lanes.move(BUILD_B, GENERATION, 1, first(wait_for_read=wait))
+    if not refuse:
+        wait.assert_called_once()
 
     assert result.data_set == original
     expected = {None: Outcome.SWITCHED, "overlay": Outcome.CHECK_FAILED, "seal": Outcome.NOT_UPDATED, "plain": Outcome.CHECK_FAILED}
@@ -91,6 +100,15 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
         assert checks[1][0] == original
     assert all(route == BACK_SOON for _, route in checks)
     assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
+
+
+def test_persistent_snapshot_wait_defers_the_backup_for_recovery() -> None:
+    step = steps.OverlayStep("seal", "original", "copy")
+    busy = Mock(side_effect=GuestBackupUnavailable("Snapshot pending"))
+    wait = Mock()
+    result = Lanes.try_release_step(busy, step, first(wait_for_read=wait))
+    assert isinstance(result, steps.BackupDeferred)
+    wait.assert_called_once()
 
 
 def test_a_release_with_empty_data_requires_the_backup_before_switching() -> None:
@@ -303,11 +321,10 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     lanes.read_product = description
     writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
 
-    def forward() -> nullcontext[str | None]:
-        hold = (
+    def forward() -> str | None:
+        return (
             "Releases are paused." if interruption == "held before switch" and any(check.switching for check in verified) else None
         )
-        return nullcontext(hold)
 
     def check_host_backup() -> None:
         if interruption == "status at switch" and any(check.switching for check in verified):
@@ -466,35 +483,52 @@ def test_a_switch_is_recorded_even_if_the_host_never_replies(monkeypatch: pytest
         raise ContainerHostError("The connection dropped during the switch.")
 
     monkeypatch.setattr(lanes, "take_behind_back_soon", lose_reply)
-    refused = lanes.switch_with_write_position(action, first(), writes, forward=lambda: nullcontext("Releases are paused."))
+    refused = lanes.switch_with_write_position(action, first(), writes, forward=lambda: "Releases are paused.")
     assert isinstance(refused, steps.GiveUp) and not sent
+    blocked = ReleaseWriteCheck(lambda _: "The Client rejected this build.", lambda _: None)
+    assert isinstance(lanes.switch_with_write_position(action, first(), blocked), steps.GiveUp)
     with pytest.raises(ContainerHostError, match="connection dropped"):
         lanes.switch_with_write_position(action, first(), writes)
 
 
+def restored_lane(monkeypatch: pytest.MonkeyPatch, lane: str = "testing") -> tuple[Lanes, PretendProxy, str]:
+    source = "refresh-1" if lane == "testing" else "preview-1"
+    lanes, proxy, old = serving(BUILD_A.model_copy(update={"lane": lane}), source)
+    host = ContainerHost(Mock(), "scratch")
+    storage = Mock()
+    storage.overlay.return_value = "plain"
+    storage.restored_snapshot.side_effect = {source: Mock()}.get
+    host.storage = storage
+    monkeypatch.setattr(host, "volumes_match", Mock(return_value=True))
+
+    def inspect(pair: DataSet) -> DataSet:
+        found = proxy.host.data_sets[pair.data_set]
+        return host.read_folder_data(found, {}) if found.copy_of and found.storage_ready else found
+
+    monkeypatch.setattr(proxy.host, "inspect_data", inspect)
+    return lanes, proxy, old
+
+
+@pytest.mark.parametrize("lane", ["testing", "preview-1"])
 def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_check_fails(
     monkeypatch: pytest.MonkeyPatch,
+    lane: str,
 ) -> None:
-    lanes, proxy, old = serving()
-    inspect = proxy.host.inspect_data
+    lanes, proxy, old = restored_lane(monkeypatch, lane)
     run_once = proxy.host.run_once
     assert TK_UPDATING.odoo is not None
     expected_check = TK_UPDATING.odoo.check_testing_data({})
-
-    def restored(pair: DataSet) -> DataSet:
-        return inspect(pair).model_copy(update={"testing_copy": True})
 
     def check(update: Update, by: Witness) -> CommandResult:
         if update.command == expected_check:
             return CommandResult(exit_code=1, output="A live credential was found.")
         return run_once(update, by)
 
-    monkeypatch.setattr(proxy.host, "inspect_data", restored)
     monkeypatch.setattr(proxy.host, "run_once", check)
-    result = lanes.move(BUILD_B, GENERATION, 1, first())
+    result = lanes.move(BUILD_B.model_copy(update={"lane": lane}), GENERATION, 1, first())
     assert result.outcome == Outcome.NOT_UPDATED
     assert result.error and "A live credential was found." in result.error
-    assert proxy.loaded_to(WEB_ADDRESS) == old
+    assert proxy.loaded_to(web_address_of(BUILD_B.product, lane)) == old
 
 
 def selected_testing_service() -> Product:
@@ -560,14 +594,10 @@ def test_a_plain_move_does_not_start_an_instance_with_unchecked_services() -> No
 def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
     monkeypatch: pytest.MonkeyPatch, account_matches: bool
 ) -> None:
-    lanes, proxy, old = serving()
+    lanes, proxy, old = restored_lane(monkeypatch)
     selected = selected_testing_service()
-    inspect = proxy.host.inspect_data
     run_once = proxy.host.run_once
     saw_account_check: list[str] = []
-
-    def restored(pair: DataSet) -> DataSet:
-        return inspect(pair).model_copy(update={"testing_copy": True})
 
     def read_product(_name: str) -> Product:
         return selected
@@ -581,7 +611,6 @@ def test_a_rebuilt_testing_lane_opens_only_when_its_service_check_passes(
                 return CommandResult(exit_code=1, output="The store answered for the wrong test account.")
         return run_once(update, by)
 
-    monkeypatch.setattr(proxy.host, "inspect_data", restored)
     monkeypatch.setattr(proxy.host, "run_once", check)
     lanes.read_product = read_product
     result = lanes.move(BUILD_B, GENERATION, 1, first())

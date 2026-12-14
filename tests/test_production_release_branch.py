@@ -65,6 +65,16 @@ def test_only_the_passed_main_commit_reaches_the_release(tmp_path: Path, monkeyp
     }.items():
         monkeypatch.setenv(key, value)
     executable(scripts / "flock", "")
+    executable(scripts / "install", "")
+    executable(scripts / "systemctl", "")
+    (runner / "serving-revision").write_text(serving)
+    production = install / "deploy/odoo/production"
+    production.mkdir()
+    (production / "git-host.py").touch()
+    (production / "host_files.py").touch()
+    (production / "quiet.yaml").touch()
+    shutil.copy2(RELEASE, production / "release")
+    executable(production.parent / "upgrade-offline", "exit 1")
     executable(
         scripts / "docker",
         """
@@ -103,6 +113,7 @@ if [[ ${SIGN_IN_INTERRUPTED:-} ]]; then
     exit 75
 fi
 printf '%s\n' "$3" > "$SELECTED"
+printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIRECTORY/.env"
 """,
     )
 
@@ -144,8 +155,11 @@ printf '%s\n' "$3" > "$SELECTED"
     assert (runner.parent / "recovered").exists()
     assert not selected.exists() and not list(runner.parent.glob("*refused"))
     monkeypatch.delenv("SIGN_IN_INTERRUPTED")
+    executable(production.parent / "upgrade-offline", 'touch "$SELECTED.new"')
     (runner.parent / "public-lookup").unlink()
     subprocess.run([release], check=True)  # noqa: S603
     assert visits.read_text().splitlines() == [passed, passed, passed, passed]
     assert selected.read_text().strip() == passed
     assert git(remote, "rev-parse", "main") == tip
+    subprocess.run([runner / "upgrade-offline"], check=True)  # noqa: S603
+    assert selected.with_suffix(".new").exists()

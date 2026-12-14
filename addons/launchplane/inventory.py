@@ -435,7 +435,7 @@ def offline_rehearsals(status: Status, owners: dict[tuple[str, str], int | None]
             continue
         owner = owners.get((lane.product, lane.lane))
         if owner and all(
-            data.set_aside and data.writers_stopped and not data.other_generations and not data.storage_error
+            (data.set_aside or data.release_copy) and data.writers_stopped and not data.other_generations and not data.storage_error
             for data in lane.data_sets
         ):
             candidates[owner] = lane

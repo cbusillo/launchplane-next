@@ -96,6 +96,29 @@ The nightly-qualified build is Launchplane's only ordinary self-release. Use the
 
 From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
 
+Before qualifying the first build that needs the new Authentik fields, have the release operator check the installed runner from the clean checkout proven on the bed. On the guest, confirm that `systemctl show launchplane-production-release.service -p ExecStart` runs `/opt/launchplane-odoo/production-release`. Run these read-only checks as root while the service is idle.
+
+```sh
+(
+    set -eu
+    site=/opt/launchplane-odoo
+    installed=$site/deploy/odoo
+    runner=$installed/offline-backups/runner
+    test ! -e "$installed/offline-backups/pending"
+    test ! -e "$installed/offline-backups/activating"
+    cmp deploy/odoo/production/release "$site/production-release"
+    cmp deploy/odoo/upgrade-offline "$runner/upgrade-offline"
+    cmp deploy/odoo/production/host_files.py "$runner/host_files.py"
+    cmp deploy/odoo/production/quiet.yaml "$runner/quiet.yaml"
+    cmp src/launchplane/git_host.py "$runner/git-host.py"
+    test -x "$runner/upgrade-offline"
+    test -d "$runner/previous/production"
+    grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$(cat "$runner/serving-revision")" "$installed/.env"
+)
+```
+
+If a check fails, leave qualification on hold. Finish any pending recovery first. At the approved release, rerun `sudo ./scripts/enable-production-release` from that checkout and repeat the checks before qualification. The timer keeps the enabled tools until a different revision serves, including across failed releases. The nightly release still performs the migration and checks the paired archive.
+
 The timer reads the nightly `bed-suite-passed` branch anonymously to find the main commit that passed the full bed suite. Newer main commits wait for another pass. The candidate must still be on main and descend from the serving revision. The timer polls the public Actions API at most every five minutes. On a verified new build it pulls the image and archives the host files from the same commit. When the control PBS binding is installed, the serving executor takes and checks a fresh PBS backup and LXC snapshot of both mounted data volumes before closing the site. While the host is busy the site stays open and the timer retries. A failed backup check leaves the site open and reports that the release needs a person. The release makes its verified offline recovery archive, updates Odoo and the sign-in setup, and checks the web and worker before opening. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
 
 Prepare the control binding on the bed with `executor-tls/control/guest.json` and `proxmox-ca.pem` and the assigned bed credential. The binding identifies the Proxmox origin, node, storage, VM ID and hostname. The existing production path stays in place until the Director approves the live binding and credential after TK testing is in place. [Control LXC backup decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
@@ -184,7 +207,7 @@ For Odoo, the tested build must serve from a data set whose clean first start co
 
 The signed-in Director can retire a never-live production lane. Confirm with the Client and staff that nobody is using it and that everything needed has another copy. Post the current production request number as `number`, `unused=yes`, `copies_safe=yes` and a CSRF token to `/lanes/<product>/production/retire-prelaunch` with an `Idempotency-Key` header. Poll the returned request. Reuse the key to read the same request. If the request failed after removing the route, retry with a new key for that release. Launchplane verifies the earlier removal before continuing.
 
-A testing hold, other production work or a committed Client release prevents retirement. The worker checks the serving release and refuses retirement if the site received a visit in the last 15 minutes. An unvisited rehearsal can retire once its route and proxy cover that interval. For an older route without visit logging, request a new Prelaunch build first. If the proxy lacks visit logging, have the host operator update the proxy before retrying. For a database, a checked PBS copy must match the production data, build and settings. Its age does not block retirement because the original data stays on the host. Refresh testing if a matching copy is missing.
+A testing hold, other production work or a committed Client release prevents retirement. The worker checks the serving release and waits for 15 quiet minutes after a visit before retiring it. An unvisited rehearsal can retire once its route and proxy cover that interval. For an older route without visit logging, request a new Prelaunch build first. If the proxy lacks visit logging, have the host operator update the proxy before retrying. For a database, a checked PBS copy must match the production data, build and settings. Its age does not block retirement because the original data stays on the host. If a matching checked copy is missing, retirement requests a backup and waits for PBS verification without replacing testing. If continued visits keep the request waiting, cancel it before requesting another production move.
 
 Retirement removes the route and application containers. It stops the database and sets its data aside without deleting it. To rehearse again, request a Prelaunch release from testing. It follows the first release checks and starts with fresh data.
 
@@ -271,6 +294,7 @@ Transcript capture uses Gitleaks to check both the exact reply and the message i
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** a product is Live when its Client uses production for real business. A Live site is the production lane of a Live product.
 - **Prelaunch:** a product whose production lane exists but whose Client does not yet run their business on it. Its production is not Live.
+- **Preview approval:** the Client approves a change on its pull request preview. Approval holds across updates to the default branch while the change itself stays the same. See [review and merge](docs/odoo.md#merge-a-change-on-the-bed).
 - **Acceptance:** a Client's recorded yes to one exact build. A retry of that release can reuse the acceptance.
 - **Release:** changes which build runs on production. Needs acceptance.
 - **Setting:** something that differs between lanes of the same build: addresses, secrets, sizes. A settings change keeps the same build, goes through the same move, and needs no acceptance. Anything that changes what the product does belongs in the build.

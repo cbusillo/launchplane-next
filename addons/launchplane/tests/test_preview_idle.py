@@ -59,7 +59,7 @@ class TestPreviewIdle(TransactionCase):
             [("product_id", "=", self.product.id), ("lane", "=", self.lane)], order="id desc", limit=1
         )
 
-    def test_a_preview_in_client_review_is_not_admitted_for_idle_pause(self) -> None:
+    def test_an_open_review_does_not_keep_an_abandoned_preview_awake(self) -> None:
         self.env["launchplane.merge.receipt"].create(
             {
                 "repository": "fixture",
@@ -67,15 +67,15 @@ class TestPreviewIdle(TransactionCase):
                 "change": 7,
                 "base": "base",
                 "head": "head",
-                "tree": "tree",
+                "client_id": self.product["client_id"].id,
                 "target": "main",
                 "reason": "Fixture review",
                 "actor_id": self.env.uid,
-                "review_until": datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=2),
+                "preview_build": "fixture-build",
                 "finished": False,
             }
         )
-        self.assertFalse(self._request_pause())
+        self.assertTrue(self._request_pause())
 
     def test_an_unvisited_rehearsal_can_retire_but_other_traffic_cannot_hide_a_visit(self) -> None:
         name = str(self.product.name)

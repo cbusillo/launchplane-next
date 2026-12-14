@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import re
@@ -6,6 +7,7 @@ import zipfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -396,7 +398,7 @@ class MergeReadiness(StrEnum):
     UNKNOWN = "unknown"
 
 
-MERGE_READINESS = {
+MERGE_READINESS: Final = {
     "clean": MergeReadiness.READY,
     "dirty": MergeReadiness.CONFLICT,
     "behind": MergeReadiness.BEHIND,
@@ -418,6 +420,7 @@ class Change:
     candidate: str
     merged: bool
     default_branch: str
+    branch: str = ""
 
 
 @dataclass(frozen=True)
@@ -464,12 +467,36 @@ def fixture_host(fixture: MergeFixture, *, check_scope: bool = True) -> Generato
         raise GitHostError("Could not verify the merge with the git host.") from None
 
 
+type File = tuple[str, str]
+type Edit = tuple[File | None, File | None]
+
+
+def same_text_edits(old: list[bytes], reviewed: list[bytes], new: list[bytes], current: list[bytes]) -> bool:
+    if any(b"\0" in line for lines in (old, reviewed, new, current) for line in lines):
+        return False
+    original = [op for op in SequenceMatcher(None, old, reviewed).get_opcodes() if op[0] != "equal"]
+    updated = [op for op in SequenceMatcher(None, new, current).get_opcodes() if op[0] != "equal"]
+    if len(original) != len(updated):
+        return False
+    shared = SequenceMatcher(None, old, new).get_matching_blocks()
+    for (_, start, end, left, right), (_, offset, stop, first, last) in zip(original, updated, strict=True):
+        if old[start:end] != new[offset:stop] or reviewed[left:right] != current[first:last]:
+            return False
+        if not any(
+            block.size and block.a <= start and end <= block.a + block.size and start - block.a == offset - block.b
+            for block in shared
+        ):
+            return False
+    return True
+
+
 class MergeHost:
     def __init__(self, client: GitHub[Any], fixture: MergeFixture) -> None:
         self.client = client
         self.fixture = fixture
         self.path = f"/repos/{fixture.repository}"
         self.target = ""
+        self.repository_node = ""
 
     def require_fixture_scope(self) -> None:
         scope = self.read("/installation/repositories", per_page=2)
@@ -481,6 +508,7 @@ class MergeHost:
         if repository["fork"] or not repository["allow_merge_commit"]:
             raise MergeRefused("The fixture must allow merge commits on its own repository.")
         self.target = str(repository["default_branch"])
+        self.repository_node = repository["node_id"]
 
     def read(self, path: str, **params: str | int) -> dict[str, Any]:
         return self.client.request("GET", path, params=params).json()  # pyright: ignore[reportUnknownMemberType]
@@ -575,7 +603,38 @@ class MergeHost:
             value["merge_commit_sha"] or "",
             value["merged"],
             base["repo"]["default_branch"],
+            head.get("ref", "") if state != "foreign" else "",
         )
+
+    def delete_branch(self, change: Change, landed_head: str) -> None:
+        if not change.merged or not change.branch or change.branch == change.default_branch or change.head != landed_head:
+            return
+        try:
+            if not self.repository_node:
+                self.require_fixture_scope()
+            if change.branch != self.target:
+                self.delete_tip(change.branch, landed_head)
+        except GitHubException, AttributeError, KeyError, TypeError, ValueError:
+            raise GitHostError("Could not confirm removal of the merged branch.") from None
+
+    def delete_tip(self, branch: str, landed_head: str) -> None:
+        update = {"name": f"refs/heads/{branch}", "beforeOid": landed_head, "afterOid": "0" * 40}
+        try:
+            self.client.graphql(
+                "mutation ($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }",
+                {"input": {"repositoryId": self.repository_node, "refUpdates": [update]}},
+            )
+        except GitHubException:
+            if self.branch_tip(branch) == landed_head:
+                raise GitHostError("The git host kept the merged branch.") from None
+
+    def branch_tip(self, branch: str) -> str:
+        try:
+            return str(self.read(f"{self.path}/git/ref/heads/{quote(branch, safe='')}")["object"]["sha"])
+        except RequestFailed as error:
+            if error.response.status_code == 404:
+                return ""
+            raise
 
     def commit(self, revision: str) -> Commit:
         value = self.read(f"{self.path}/git/commits/{revision}")
@@ -623,15 +682,79 @@ class MergeHost:
             raise missing
         return None
 
-    def update_branch(self, change: Change) -> None:
+    def preview(self, source: Publisher, change: Change) -> Publication | None:
+        return EventSource(self.client, source, self.fixture.repository_id).publication(change.head, change.number)
+
+    def checks_passed(self, change: Change) -> bool:
+        owner, name = self.fixture.repository.split("/", 1)
+        commit = self.client.graphql(
+            """query ($owner: String!, $name: String!, $head: GitObjectID!) {
+                repository(owner: $owner, name: $name) {
+                    object(oid: $head) { ... on Commit { statusCheckRollup { state } } }
+                }
+            }""",
+            {"owner": owner, "name": name, "head": change.head},
+        )["repository"]["object"]
+        checks: dict[str, Any] | None = commit["statusCheckRollup"] if commit else None
+        return checks is not None and checks["state"] == "SUCCESS"
+
+    def merge_base(self, change: Change) -> str:
+        comparison = self.read(f"{self.path}/compare/{change.base}...{change.head}", per_page=1)
+        base = comparison["merge_base_commit"]["sha"]
+        if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+            raise GitHostError("The git host could not identify where this change started.")
+        return base
+
+    def files(self, revision: str) -> dict[str, File]:
+        tree = self.commit(revision).tree
+        result = self.read(f"{self.path}/git/trees/{tree}", recursive=1)
+        if result["sha"] != tree or result["truncated"] is not False:
+            raise GitHostError("The git host did not return the complete file tree.")
+        files: dict[str, File] = {}
+        for entry in result["tree"]:
+            if entry["type"] == "tree":
+                continue
+            path, mode, sha = entry["path"], entry["mode"], entry["sha"]
+            if not path or path in files or not mode or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise GitHostError("The git host did not identify every file in the change.")
+            files[path] = (mode, sha)
+        return files
+
+    def contribution(self, base: str, head: str) -> dict[str, Edit]:
+        before, after = self.files(base), self.files(head)
+        return {
+            name: (before.get(name), after.get(name)) for name in before.keys() | after.keys() if before.get(name) != after.get(name)
+        }
+
+    def lines(self, sha: str) -> list[bytes]:
+        blob = self.read(f"{self.path}/git/blobs/{sha}")
+        if blob["sha"] != sha or blob["encoding"] != "base64":
+            raise GitHostError("The git host could not identify the file contents.")
+        content = base64.b64decode("".join(blob["content"].split()), validate=True)
+        if len(content) != blob["size"]:
+            raise GitHostError("The git host returned incomplete file contents.")
+        return content.splitlines(keepends=True)
+
+    def same_edit(self, original: Edit, updated: Edit) -> bool:
+        if original == updated:
+            return True
+        old, reviewed = original
+        new, current = updated
+        if old is None or reviewed is None or new is None or current is None:
+            return False
+        if (old[0], reviewed[0]) != (new[0], current[0]) or not old[0].startswith("100"):
+            return False
+        return same_text_edits(self.lines(old[1]), self.lines(reviewed[1]), self.lines(new[1]), self.lines(current[1]))
+
+    def same_change(self, base: str, head: str, current_base: str, current_head: str) -> bool:
+        if (base, head) == (current_base, current_head):
+            return True
         try:
-            self.client.request(  # pyright: ignore[reportUnknownMemberType]
-                "PUT", f"{self.path}/pulls/{change.number}/update-branch", json={"expected_head_sha": change.head}
-            )
-        except RequestFailed as error:
-            if error.response.status_code in (403, 404, 409, 422):
-                raise MergeRefused("The git host could not update this change. Read the current head and default branch.") from None
-            raise
+            original = self.contribution(base, head)
+            updated = self.contribution(current_base, current_head)
+            return original.keys() == updated.keys() and all(self.same_edit(edit, updated[name]) for name, edit in original.items())
+        except GitHostError, GitHubException, AttributeError, KeyError, TypeError, ValueError:
+            return False
 
     def landed(self, change: Change) -> Commit | None:
         if not change.merged or change.target != change.default_branch or not change.candidate:
@@ -639,10 +762,6 @@ class MergeHost:
         landed = self.commit(change.candidate)
         path = f"{self.path}/compare/{landed.revision}...{quote(change.target, safe='')}"
         return landed if self.read(path, per_page=1)["status"] in ("ahead", "identical") else None
-
-    def includes_base(self, change: Change) -> bool:
-        path = f"{self.path}/compare/{change.base}...{change.head}"
-        return self.read(path, per_page=1)["status"] in ("ahead", "identical")
 
     def confirm_change(self, change: Change) -> None:
         latest = self.change(change.number, target=change.target)
