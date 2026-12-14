@@ -27,6 +27,9 @@ recover() {
 }
 
 install_units() {
+    if [[ -f $runner/serving-revision ]] && grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$(<"$runner/serving-revision")" .env; then
+        return
+    fi
     if [[ ! -f production/git-host.py ]]; then return; fi
     local unit target changed=false
     for unit in production/launchplane-production-release.{service,timer}; do
