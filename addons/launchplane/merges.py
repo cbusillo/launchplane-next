@@ -133,6 +133,7 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
 
 
 def merge_receipts(env: api.Environment) -> MergeReceipt:
+    # noinspection PyTypeChecker
     return records(env(su=True), MergeReceipt)
 
 
@@ -316,7 +317,7 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
 def ready_change(host: MergeHost, source: Publisher, change: Change, *, client: bool) -> CheckedChange | Result:
     if wait := check_readiness(host, change, preview=False):
         return wait
-    if not host.includes_base(change):
+    if host.merge_base(change) != change.base:
         return waiting("The change is behind the default branch.", "Change author")
     host.rules(change.base)
     candidate = host.commit(change.candidate)
@@ -342,8 +343,6 @@ def landed_change(host: MergeHost, change: Change, head: str, receipt: MergeRece
 
 
 def finish(receipt: MergeReceipt, landed: str = "") -> None:
-    if landed and receipt["review_id"]:
-        receipt["review_id"].write({"finished": True, "landed": landed})
     receipt.write({"finished": True, "landed": landed})
     receipt.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
 
@@ -395,10 +394,12 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
     landed = landed_change(host, change, expected, receipt)
     if isinstance(landed, Result):
         if receipt and not receipt.finished and landed.status == HTTPStatus.CONFLICT:
-            finish(receipt)
+            finish(receipt, landed.landed)
         return landed
     result = succeeded(landed, already=already)
     if receipt and not receipt.landed:
+        if receipt["review_id"]:
+            receipt["review_id"].write({"finished": True, "landed": landed.revision})
         finish(receipt, landed.revision)
         try:
             host.delete_branch(change, landed.parents[1])
@@ -494,7 +495,7 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
         row = RequestStore.registration(env, product)
         internal = row.production_use == PRELAUNCH or is_director_client(row["client_id"])
         row, source = fixture_source(env, fixture, product, internal=internal)
-        review = records(env, MergeReceipt).browse()
+        review = merge_receipts(env)
         if internal and head and not reason:
             return waiting("Give the reason this change is internal.")
         if not internal:

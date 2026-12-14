@@ -763,10 +763,6 @@ class MergeHost:
         path = f"{self.path}/compare/{landed.revision}...{quote(change.target, safe='')}"
         return landed if self.read(path, per_page=1)["status"] in ("ahead", "identical") else None
 
-    def includes_base(self, change: Change) -> bool:
-        path = f"{self.path}/compare/{change.base}...{change.head}"
-        return self.read(path, per_page=1)["status"] in ("ahead", "identical")
-
     def confirm_change(self, change: Change) -> None:
         latest = self.change(change.number, target=change.target)
         self.check_change(change, latest)

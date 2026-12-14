@@ -297,3 +297,9 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
         assert host.same_change(BASE, head, newer, rebased)
         truncated = True
         assert not host.same_change(BASE, head, newer, rebased)
+        truncated = False
+        files[BASE] = [blob("file", b"A\nB\nA\n")]
+        files[head] = [blob("file", b"C\nB\nA\n")]
+        files[newer] = [blob("file", b"A\nB\nA\nD\n")]
+        files[rebased] = [blob("file", b"A\nB\nC\nD\n")]
+        assert not host.same_change(BASE, head, newer, rebased)

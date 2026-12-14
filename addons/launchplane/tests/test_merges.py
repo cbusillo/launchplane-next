@@ -68,7 +68,6 @@ class TestMerges(TransactionCase):
         self.host.fixture = FIXTURE
         self.host.change.return_value = CHANGE
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (BASE, HEAD))
-        self.host.includes_base.return_value = True
         self.host.preview.return_value = Publication(1, 1, BUILD)
         self.host.merge_base.return_value = BASE
         self.host.same_change.return_value = True
@@ -254,6 +253,7 @@ class TestMerges(TransactionCase):
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
         new = replace(CHANGE, base="1" * 40, head="2" * 40)
         self.host.change.return_value = new
+        self.host.merge_base.return_value = new.base
         self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
         self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
         self.host.merge.assert_not_called()
@@ -274,6 +274,7 @@ class TestMerges(TransactionCase):
         prior = self._approved()
         new = replace(CHANGE, head="2" * 40)
         self.host.change.return_value = new
+        self.host.merge_base.return_value = new.base
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (BASE, new.head))
         self.host.same_change.return_value = False
         self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
@@ -331,7 +332,7 @@ class TestMerges(TransactionCase):
         self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
             "UPDATE launchplane_merge_receipt SET merge_attempt = %s WHERE id = %s", ["uncertain", attempt.id]
         )
-        migration = Path(__file__).resolve().parents[1] / "upgrades/20.0.1.27.0/pre-preview.py"
+        [migration] = Path(__file__).resolve().parents[1].glob("upgrades/*/pre-preview.py")
         run_path(str(migration))["migrate"](self.env.cr, "")
         self.env.invalidate_all()
         self.assertTrue(invitation.finished)
