@@ -20,12 +20,12 @@ def test_preflight_allows_an_unrelated_guest_but_refuses_an_occupied_spare(monke
         return {"hostname": host.node, "pvesh": json.dumps(store)}[command]
 
     running = {"node": host.node, "status": "running"}
-    guests = [
-        dict(running, vmid=host.cc, pool=host.pool, tags=TAG),
-        dict(running, vmid=host.scratch, pool=host.pool, tags=TAG),
-        dict(running, vmid=host.pbs, name=host.settings["pbs_name"]),
+    guests: list[dict[str, object]] = [
+        {**running, "vmid": host.cc, "pool": host.pool, "tags": TAG},
+        {**running, "vmid": host.scratch, "pool": host.pool, "tags": TAG},
+        {**running, "vmid": host.pbs, "name": host.settings["pbs_name"]},
         {"node": host.node, "vmid": host.template, "template": True, "tags": TEMPLATE_TAG, "status": "stopped"},
-        dict(running, vmid=450),
+        {**running, "vmid": 450},
     ]
     wrappers = Mock()
     monkeypatch.setattr(host, "remote", remote)
@@ -36,6 +36,6 @@ def test_preflight_allows_an_unrelated_guest_but_refuses_an_occupied_spare(monke
 
     host.preflight()
     wrappers.assert_called_once()
-    guests.append(dict(running, vmid=host.guest))
+    guests.append({**running, "vmid": host.guest})
     with pytest.raises(RuntimeError):
         host.preflight()
