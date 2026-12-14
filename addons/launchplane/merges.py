@@ -151,6 +151,7 @@ def held_review(env: api.Environment, fixture: MergeFixture) -> MergeReceipt:
                 ("repository", "=", str(fixture.repository_id)),
                 CLIENT_CHANGE,
                 ("review_until", ">", now),
+                ("approval_requested_by_id", "=", False),
                 ("review_ended", "=", False),
                 ("finished", "=", False),
             ],
@@ -165,11 +166,23 @@ def in_flight(receipts: MergeReceipt, fixture: MergeFixture) -> MergeReceipt:
             ("repository", "=", str(fixture.repository_id)),
             ("finished", "=", False),
             "|",
+            "|",
             ("review_until", "=", False),
             ("merge_attempt", "!=", False),
+            "&",
+            "&",
+            ("approval_requested_by_id", "!=", False),
+            ("review_ended", "=", False),
+            ("review_until", ">", datetime.now(UTC).replace(tzinfo=None)),
         ],
         limit=1,
     )
+
+
+def waiting_for_approved_merge(receipt: MergeReceipt) -> Result | None:
+    if receipt and receipt.review_until and not receipt.merge_attempt:
+        return waiting(f"Retry the approval of Change {receipt.change} when the preview and git host answer.", "Client")
+    return None
 
 
 def lock_repository(env: api.Environment, repository: int | str) -> bool:
@@ -195,6 +208,7 @@ def ended_reviews(env: api.Environment, fixture: MergeFixture) -> None:
             [
                 ("repository", "=", str(fixture.repository_id)),
                 ("review_until", "<=", now),
+                ("approval_requested_by_id", "=", False),
                 ("review_ended", "=", False),
                 ("finished", "=", False),
             ]
@@ -317,7 +331,7 @@ def authorize_review(env: api.Environment, fixture: MergeFixture, review: MergeR
     if not review["approval_requested_by_id"]:
         if held_review(env, fixture) != review:
             return waiting("The review time ended. Prepare the current preview again.", "Administrator")
-        review.write({"approval_requested_by_id": env.uid, "review_ended": datetime.now(UTC).replace(tzinfo=None)})
+        review.write({"approval_requested_by_id": env.uid})
     env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
     return None
 
@@ -398,6 +412,8 @@ def run_internal_merge(env: api.Environment, host: MergeHost, source: Publisher,
     receipts = records(env, MergeReceipt).sudo()
     repository = [("repository", "=", str(host.fixture.repository_id))]
     pending = in_flight(receipts, host.fixture)
+    if waiting_for_client := waiting_for_approved_merge(pending):
+        return waiting_for_client
     change = host.change(pending.change if pending else number)
     if pending:
         if not change.merged:
@@ -548,8 +564,12 @@ def write_review_attempt(review: MergeReceipt, fixture: MergeFixture, expected: 
         receipt = records(env, MergeReceipt).sudo().browse(review.ids[0])
         if receipt.finished or (receipt.merge_attempt or "") != expected:
             return False
-        if values.get("merge_attempt") and (held_review(env, fixture) or in_flight(receipt, fixture)):
-            return False
+        if values.get("merge_attempt"):
+            pending = in_flight(receipt, fixture)
+            if held_review(env, fixture) or (pending and pending != receipt):
+                return False
+        if not receipt.review_ended and (values.get("merge_attempt") or values.get("finished")):
+            values = {**values, "review_ended": datetime.now(UTC).replace(tzinfo=None)}
         receipt.write(values)
         return True
 
@@ -569,6 +589,8 @@ def settle_prior_review_merge(env: api.Environment, host: MergeHost) -> Result |
     receipt = in_flight(records(env, MergeReceipt).sudo(), host.fixture)
     if not receipt:
         return None
+    if waiting_for_client := waiting_for_approved_merge(receipt):
+        return waiting_for_client
     observed = host.change(receipt.change)
     if observed.merged:
         result = reconcile(host, observed, str(receipt.head), receipt)
@@ -627,7 +649,7 @@ def submit_approved_merge(host: MergeHost, change: Change, review: MergeReceipt)
         observed = host.change(change.number)
         if observed.merged:
             return reconcile(host, observed, change.head, review)
-        if not write_review_attempt(review, host.fixture, attempt, CLEAR_MERGE_ATTEMPT):
+        if not write_review_attempt(review, host.fixture, attempt, CLEAR_MERGE_ATTEMPT | {"review_ended": False}):
             return unknown(f"Launchplane is checking the merge outcome for Change {change.number}.")
         return waiting(str(error), "Git host")
     observed = host.change(change.number)
@@ -668,7 +690,7 @@ def decline_client_review(env: api.Environment, number: int) -> Result:
             return waiting("Another change is being handled for this repository.", "Launchplane")
         review.invalidate_recordset()
         now = datetime.now(UTC).replace(tzinfo=None)
-        if not review.review_until or review.review_until <= now or review.review_ended or review.finished:
+        if not review.review_until or review.review_until <= now or review["approval_requested_by_id"] or review.finished:
             return waiting("The review ended. Prepare the preview again.", "Administrator")
         review.write({"declined_by_id": env.uid, "review_ended": now, "finished": True})
         return Result("declined", "The Client declined this preview.", "Change author", status=HTTPStatus.OK)
@@ -683,7 +705,7 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
     created, expires = review["create_date"], review.review_until
     if not isinstance(created, datetime) or not isinstance(expires, datetime):
         return json_response({"error": "This preview review has no time window."}, HTTPStatus.CONFLICT)
-    active = expires > now and not review.review_ended and not review.finished
+    active = expires > now and not review["approval_requested_by_id"] and not review.finished
     ended = min(review.review_ended or now, expires)
     seconds = round(max(0.0, (ended - created).total_seconds()))
     can_retry = bool(review["approval_requested_by_id"] and not review.finished)

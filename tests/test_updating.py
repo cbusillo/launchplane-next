@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -10,6 +9,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
+from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneBuild, Verdict, web_address_of
 from launchplane.judge import Condition
@@ -66,8 +66,11 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
 
     monkeypatch.setattr(proxy.host, "clone_data_set", make_overlay)
     operation = proxy.host.overlay_step
+    wait = Mock()
 
     def fold(step: steps.OverlayStep) -> None:
+        if not refuse and step.operation == "seal" and not wait.called:
+            raise GuestBackupUnavailable("Busy host")
         if refuse == "seal" and step.operation == "seal":
             raise ContainerHostRefused("The snapshot was refused.")
         operation(step)
@@ -84,7 +87,9 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
                 proxy.failing.add(container)
 
     proxy.while_checking = checked
-    result = lanes.move(BUILD_B, GENERATION, 1, first())
+    result = lanes.move(BUILD_B, GENERATION, 1, first(wait_for_read=wait))
+    if not refuse:
+        wait.assert_called_once()
 
     assert result.data_set == original
     expected = {None: Outcome.SWITCHED, "overlay": Outcome.CHECK_FAILED, "seal": Outcome.NOT_UPDATED, "plain": Outcome.CHECK_FAILED}
@@ -95,6 +100,15 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
         assert checks[1][0] == original
     assert all(route == BACK_SOON for _, route in checks)
     assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
+
+
+def test_persistent_snapshot_wait_defers_the_backup_for_recovery() -> None:
+    step = steps.OverlayStep("seal", "original", "copy")
+    busy = Mock(side_effect=GuestBackupUnavailable("Snapshot pending"))
+    wait = Mock()
+    result = Lanes.try_release_step(busy, step, first(wait_for_read=wait))
+    assert isinstance(result, steps.BackupDeferred)
+    wait.assert_called_once()
 
 
 def test_a_release_with_empty_data_requires_the_backup_before_switching() -> None:
@@ -307,11 +321,10 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     lanes.read_product = description
     writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
 
-    def forward() -> nullcontext[str | None]:
-        hold = (
+    def forward() -> str | None:
+        return (
             "Releases are paused." if interruption == "held before switch" and any(check.switching for check in verified) else None
         )
-        return nullcontext(hold)
 
     def check_host_backup() -> None:
         if interruption == "status at switch" and any(check.switching for check in verified):
@@ -470,8 +483,10 @@ def test_a_switch_is_recorded_even_if_the_host_never_replies(monkeypatch: pytest
         raise ContainerHostError("The connection dropped during the switch.")
 
     monkeypatch.setattr(lanes, "take_behind_back_soon", lose_reply)
-    refused = lanes.switch_with_write_position(action, first(), writes, forward=lambda: nullcontext("Releases are paused."))
+    refused = lanes.switch_with_write_position(action, first(), writes, forward=lambda: "Releases are paused.")
     assert isinstance(refused, steps.GiveUp) and not sent
+    blocked = ReleaseWriteCheck(lambda _: "The Client rejected this build.", lambda _: None)
+    assert isinstance(lanes.switch_with_write_position(action, first(), blocked), steps.GiveUp)
     with pytest.raises(ContainerHostError, match="connection dropped"):
         lanes.switch_with_write_position(action, first(), writes)
 
