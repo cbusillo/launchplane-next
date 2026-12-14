@@ -551,7 +551,7 @@ def write_review_attempt(review: MergeReceipt, fixture: MergeFixture, expected: 
             if held_review(env, fixture) or (pending and pending != receipt):
                 return False
         if not receipt.review_ended and (values.get("merge_attempt") or values.get("finished")):
-            values = values | {"review_ended": datetime.now(UTC).replace(tzinfo=None)}
+            values = {**values, "review_ended": datetime.now(UTC).replace(tzinfo=None)}
         receipt.write(values)
         return True
 
