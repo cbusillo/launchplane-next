@@ -76,7 +76,7 @@ from .backups import (
     verified_backups,
 )
 from .description import product_description
-from .people import is_director, is_director_client
+from .people import is_director
 from .provenance import resolve
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH
 from .reports import Product as ProductRecord
@@ -96,7 +96,7 @@ from .requests import (
     wait_fingerprint,
     with_history,
 )
-from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_lock
+from .reviews import RELEASE_REJECTED, ReleaseReview, current_review, review_lock, uses_standing_acceptance
 from .status import lane_owners
 
 NO_EARLIER_ACCEPTANCE = "There is no earlier verified release accepted by the current Client."
@@ -168,13 +168,7 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
-    if (
-        product.production_use != PRELAUNCH
-        and not product.standing_first_live()
-        and review
-        and not review.decision
-        and not review.temporary_hotfix
-    ):
+    if review and not uses_standing_acceptance(review) and not review.decision and not review.temporary_hotfix:
         from .release_reviews import review_wait
 
         if waiting := review_wait(review, env, include_lane_work=False):
@@ -700,29 +694,19 @@ class RequestStore:
             registration, str(row.product), str(row.accepted_build), row.accepted_testing_data_set, snapshot, invited
         )
 
-    @classmethod
-    def release_refusal(cls, product: ProductRecord, review: ReleaseReview) -> str | None:
-        if product["client_id"] != review["client_id"] or (product["director_standing"] and review.production_use == LIVE):
+    @staticmethod
+    def release_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
+        if product["client_id"] != review["client_id"]:
             return "The recorded Client no longer authorizes this release."
         if not review._matches_production_use():  # pyright: ignore[reportPrivateUsage]
             return "The product's production use changed. Request a new release."
-        if refusal := cls.standing_acceptance_refusal(product, review):
-            return refusal
+        if uses_standing_acceptance(review) and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
+            return "This release needs the Director's standing acceptance."
         if review._superseded():  # pyright: ignore[reportPrivateUsage]
             return "This acceptance was superseded by a rollback."
         if review._was_rejected():  # pyright: ignore[reportPrivateUsage]
             return RELEASE_REJECTED
         return RELEASE_HELD if product["releases_held"] else None
-
-    @staticmethod
-    def standing_acceptance_refusal(product: ProductRecord, review: ReleaseReview) -> str | None:
-        if review.production_use == PRELAUNCH and not is_director(review.env(user=review["decided_by_id"].id, su=False)):
-            return "Prelaunch production needs the Director's standing acceptance."
-        if product["director_standing"] and review.production_use == FIRST_LIVE_RELEASE:
-            actor = review.env(user=review["decided_by_id"].id, su=False)
-            if not is_director_client(actor, review["client_id"]):
-                return "The First live release needs the Director's standing acceptance as Client."
-        return None
 
     @contextmanager
     def release_permission(self, generation: str) -> Generator[str | None]:

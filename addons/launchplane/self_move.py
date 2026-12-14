@@ -40,7 +40,7 @@ from launchplane.instance import (
     data_volume_name,
     web_address_of,
 )
-from launchplane.judge import Judgement, Work, is_loaded_as_written, serving_data_set
+from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.maintenance import next_to_stop
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step
 from launchplane.product import Product, ProductError
@@ -73,7 +73,7 @@ from launchplane.steps import (
 from launchplane.steps import Event as HostEvent
 from launchplane.telling import NOBODY, Witness
 
-from .backup_work import ProductionStorage, clear_unpublished_copy
+from .backup_work import ProductionStorage, clear_unpublished_copy, current_production
 from .backups import (
     AcceptedRelease,
     FirstProductionInvitation,
@@ -228,9 +228,8 @@ class BedLanes(Lanes):
             copies = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(active)]
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise Stopped(f"Could not verify the production backup for retirement. {error}") from error
-        backup = self.store.eligible_replica(registration, copies)
-        if not backup or backup.needs_refresh_at(datetime.now(UTC)):
-            raise Stopped("Refresh testing to verify a current PBS copy of the production data before retirement.")
+        if not self.store.eligible_replica(registration, copies):
+            raise Stopped("Refresh testing to verify a matching PBS copy of the production data before retirement.")
 
     def begin_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         from .preview_idle import confirm_idle_pause
@@ -348,7 +347,7 @@ class BedLanes(Lanes):
         if not production_id or not testing_id or production_id == testing_id:
             raise RefreshWaiting("Testing and production must identify separate Docker hosts.", "Storage operator")
 
-    def production_for_testing(self, product: str, *, stateless: bool = False) -> RunningInstance:
+    def production_for_testing(self, product: str) -> RunningInstance:
         connection = ProductionStorage.for_product(self.store, product)
         if connection is None:
             raise RefreshWaiting("Connect the production host to confirm the testing data source.", "Storage operator")
@@ -358,15 +357,8 @@ class BedLanes(Lanes):
                 .read(Scope(lane=(product, "production"), storage=False))
                 .lane(product, "production")
             )
-            serving = lane.active
-            if (
-                not is_loaded_as_written(lane.route)
-                or serving is None
-                or (serving.data_set is not None if stateless else not serving.data_set)
-                or not serving.build
-                or serving.other_image
-                or not serving.settings_revision
-            ):
+            serving = current_production(lane)
+            if not serving.settings_revision or not serving.data_set:
                 raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
             return serving
 

@@ -24,7 +24,7 @@ from launchplane.git_host import GitHostError, publish_preview_comment, publishe
 from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, WrittenRoute, web_address_of
 from launchplane.judge import Work, is_loaded_as_written
 from launchplane.product import ProductError
-from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, lane_visits, public_lane_url
+from launchplane.proxy import PREVIEW_ACCESS_LOG, PROXY_NAME, ProxyError, TraefikProxy, lane_visits, logs_visits, public_lane_url
 from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.running import RunningAnswer
 from launchplane.telling import Witness
@@ -260,21 +260,26 @@ def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, p
     route = proxy.read().route_of(address)
     if route.written == BACK_SOON and route.installed_by.partition(" ")[0] == witness.generation:
         return
-    if not quiet_since(host, product, lane, cutoff.replace(tzinfo=UTC)):
-        raise Stopped("The preview's idle interval could not be confirmed. The pause did not start.")
-
-
-def quiet_since(host: ContainerHost, product: str, lane: str, cutoff: datetime, *, opened: datetime | None = None) -> bool:
     last = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES)).get((product, lane))
-    return last is not None and last < cutoff and (opened is None or last >= opened)
+    if last is None or last >= cutoff.replace(tzinfo=UTC):
+        raise Stopped("The preview's idle interval could not be confirmed. The pause did not start.")
 
 
 def confirm_quiet_production(host: ContainerHost, lane: LaneReading) -> None:
     route = lane.route
     if not isinstance(route.file, WrittenRoute) or not is_loaded_as_written(route):
         raise Stopped("Confirm the Prelaunch route before retirement.")
-    if not quiet_since(host, lane.product, lane.lane, datetime.now(UTC) - IDLE_AGE, opened=route.file.written_at):
-        raise Stopped("Confirm a quiet interval after the last Prelaunch visit before retiring production.")
+    if not logs_visits(route.file, lane.web_address):
+        raise Stopped("Request a new Prelaunch build to enable visit logging before retirement.")
+    cutoff = datetime.now(UTC) - IDLE_AGE
+    if route.file.written_at > cutoff:
+        raise Stopped("Wait for 15 quiet minutes on the current Prelaunch route before retiring production.")
+    log = host.read_log_since(PROXY_NAME, cutoff, PREVIEW_ACCESS_LOG)
+    if log is None:
+        raise Stopped("Check proxy visit logging and wait for 15 minutes of history before retiring production.")
+    last = lane_visits(log).get((lane.product, lane.lane))
+    if last is not None and last >= cutoff:
+        raise Stopped("Wait for 15 quiet minutes after the last Prelaunch visit before retiring production.")
 
 
 def preview_link(product: str, number: int) -> str:
