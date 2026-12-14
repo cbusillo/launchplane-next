@@ -129,6 +129,8 @@ DATABASE_CHECKS_AT_ONCE: Final = 6
 ADDRESS_CHECK_RESERVE_SECONDS: Final = 5
 ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
+BOT_GRACE_SECONDS: Final = 120
+TESTING_STATE: Final = "launchplane.testing-state"
 DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
 DATABASE_DEADLINE_SECONDS: Final = 60
@@ -722,7 +724,7 @@ class ContainerHost:
 
     def bot_volume(self, product: str) -> str:
         name = rehearsal_volume(product)
-        labels = {"launchplane.testing-state": product}
+        labels = {TESTING_STATE: product}
         try:
             volume = self.client.volumes.get(name)
         except NotFound:
@@ -737,7 +739,7 @@ class ContainerHost:
         egress = self.ensure_testing_egress(options.container, target.run.testing_web_endpoints)
         return replace(
             options,
-            labels=options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private))},
+            labels=options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
             volumes={volume: BOT_STATE},
             environment=private | {"DISCORD_BLUE_STATE_DIR": BOT_STATE},
             networks=options.networks | {egress: []},
@@ -1305,7 +1307,7 @@ class ContainerHost:
             found = self.find_container(container)
             if found is not None:
                 with sent(by, "stop", container, already=found.status in STOPPED):
-                    found.stop(timeout=grace_seconds)
+                    found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else grace_seconds)
 
     def await_database(self, container: str) -> None:
         started = self.clock()
@@ -1343,7 +1345,7 @@ class ContainerHost:
             by.sending("remove", container)(Said.ALREADY, None)
             return
         with sent(by, "stop", container, already=found.status in STOPPED):
-            found.stop(timeout=RETIRE_GRACE_SECONDS)
+            found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else RETIRE_GRACE_SECONDS)
         with sent(by, "remove", container):
             found.remove()
 

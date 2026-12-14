@@ -564,6 +564,7 @@ def test_single_instance_checks_the_next_lane_only_after_the_previous_writer_sto
     assert result.outcome == Outcome.SWITCHED
     assert proxy.host.instances["other"].state is InstanceState.RUNNING
     assert f"check {result.container_receiving_visitors}/health" in proxy.host.actions
+    assert proxy.planned == [result.container_receiving_visitors]
 
 
 def test_unconfirmed_stop_blocks_the_next_connection() -> None:

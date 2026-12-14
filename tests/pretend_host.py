@@ -513,6 +513,7 @@ class PretendProxy:
         # While held, a written route stays unloaded and the proxy goes on sending visitors where it did.
         self.holds_delivery = False
         self.failing: set[str] = set()
+        self.planned: list[str] = []
         self.failing_its_kind: set[str] = set()
         self.not_answering: dict[str, str] = {}
         self.asked: list[tuple[str, str]] = []
@@ -623,6 +624,8 @@ class PretendProxy:
         return self.gate.switch(web_address, generation, attempt, candidate)
 
     def heartbeat(self, container: str, path: str, port: int, *, wait: bool, planned: bool = False) -> None:
+        if planned:
+            self.planned.append(container)
         if wait:
             self.check_instance(container, path, port=port)
 

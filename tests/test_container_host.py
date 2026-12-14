@@ -660,7 +660,16 @@ def test_bot_inputs_are_private_to_the_requested_lane_and_missing_settings_block
     inputs = host.bot_inputs(target)
     assert inputs["DISCORD_TOKEN"] == (private / "DISCORD_TOKEN").read_text()
     assert set(inputs.values()) <= host.secrets_seen()
-    for lane in ("preview-42", "production", "../testing"):
+    preview = target.model_copy(update={"lane": "preview-42"})
+    with pytest.raises(ContainerHostRefused):
+        host.bot_inputs(preview)
+    for lane in ("preview-42", "production"):
+        folder = private.parent / lane
+        folder.mkdir()
+        for variable in inputs:
+            (folder / variable).write_text(f"invented-{lane}-{variable}")
+    assert host.bot_inputs(preview)["DISCORD_TOKEN"] != inputs["DISCORD_TOKEN"]
+    for lane in ("production", "../testing"):
         with pytest.raises(ContainerHostRefused):
             host.bot_inputs(target.model_copy(update={"lane": lane}))
     with pytest.raises(ContainerHostRefused):
