@@ -26,7 +26,7 @@ Follow [DIRECTION.md](DIRECTION.md) and the order it gives. [README.md](README.m
 14. The README lists what is open and who settles it. Where it says measure, measure on the test bed and report the numbers. Do not build past a question that is Chris's.
 15. Hand off one pull request per step to the role that publishes builders' work. That role uses the repository's merge path after CI passes and the watch in step 11 is complete. Never push to the main branch directly.
 16. Before a step ends, run `./scripts/inspect` and fix what it finds. If it cannot give an answer, say so in your report and carry on.
-    For Odoo tests, set `ODOO_DEVKIT_REPO` and `ODOO_SHARED_ADDONS_REPO` to the pinned sources and `ADDON_TEST_OUTPUT` to an absolute task-evidence directory. From the repository root run `bash -euo pipefail -c "$(jq -er .qualityGate.test.addonOdoo .github/github.json)"`. Report any runner failure with its evidence instead of building a substitute harness.
+    For Odoo tests, use `qualityGate.test.addonOdoo` in `.github/github.json` with the same pinned sources as CI and an absolute `ADDON_TEST_OUTPUT` in task evidence. Report runner failures instead of improvising a harness.
 17. The checker reads your work after each step and reports to Chris. You do not wait for it and it does not approve you. What it finds reaches you through Chris.
 18. With each step, report lines added and removed.
 19. Use a maintained library or client before writing your own. Do not write a protocol, a parser or a client that a maintained one already provides.

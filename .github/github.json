@@ -4,7 +4,7 @@
       "prepare": "devkit_source=$(uv run --no-project --python 3.13 python -c 'import tomllib; devkit = tomllib.load(open(\"workspace.toml\", \"rb\"))[\"repos\"][\"devkit\"]; print(\"git+https://github.com/\" + devkit[\"repository\"] + \".git@\" + devkit[\"ref\"])') && uvx --python 3.13 --from \"$devkit_source\" platform workspace prepare-ide"
     },
     "test": {
-      "addonOdoo": "uv --directory \"${ODOO_DEVKIT_REPO:-../odoo-devkit}\" run --locked python -m odoo_devkit.addon_ci --tenant \"$PWD\" --addons-root \"${ADDON_TEST_ROOT:-$PWD/addons}\" --support-root \"${ODOO_SHARED_ADDONS_REPO:-$PWD/../odoo-shared-addons}\" --output \"${ADDON_TEST_OUTPUT:?Set ADDON_TEST_OUTPUT to an absolute task-evidence directory}\""
+      "addonOdoo": "uv --directory \"${ODOO_DEVKIT_REPO:-../odoo-devkit}\" run --locked python -m odoo_devkit.addon_ci --tenant \"$PWD\" --addons-root \"${ADDON_TEST_ROOT:-$PWD/addons}\" --support-root \"${ODOO_SHARED_ADDONS_REPO:?Set ODOO_SHARED_ADDONS_REPO to the shared addons with the Compose sign-in revision}\" --output \"${ADDON_TEST_OUTPUT:?Set ADDON_TEST_OUTPUT to an absolute task-evidence directory}\""
     }
   }
 }
