@@ -158,6 +158,17 @@ class DataSet(BaseModel, frozen=True):
     def writers_stopped(self) -> bool:
         return not self.initializer and all(database.state == InstanceState.STOPPED for database in self.databases)
 
+    def is_offline_release_copy(self, source: str | None) -> bool:
+        return bool(
+            source
+            and self.release_copy
+            and self.copy_of == source
+            and self.writers_stopped
+            and not self.other_generations
+            and not self.storage_error
+            and self.overlay_state not in ("mounted", "sealed")
+        )
+
     def first_start_state(self, *, selected: bool = False) -> FirstStartState | Unread | None:
         if self.set_aside:
             return FirstStartState.SET_ASIDE
@@ -375,6 +386,11 @@ class LaneReading:
     web_address_failure: PageFailure | None = None
 
     def is_unopened(self, generation: str | None = None, *, set_aside: frozenset[str] = frozenset()) -> bool:
+        kept = {
+            item.data_set
+            for item in self.data_sets
+            if item.set_aside and isinstance(item.generation, str) and item.generation in set_aside
+        }
         return (
             self.route.file is None
             and self.route.loaded is None
@@ -383,7 +399,8 @@ class LaneReading:
             )
             and all(
                 (generation is not None and data.generation == generation)
-                or (data.set_aside and isinstance(data.generation, str) and data.generation in set_aside)
+                or data.data_set in kept
+                or (data.copy_of in kept and data.is_offline_release_copy(data.copy_of))
                 for data in self.data_sets
             )
         )

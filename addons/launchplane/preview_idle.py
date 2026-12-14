@@ -17,7 +17,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
 from pydantic import HttpUrl, ValidationError
 
-from launchplane.act import Proxy, Stopped
+from launchplane.act import Proxy, RefreshWaiting, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, publish_preview_comment, published_build
@@ -35,7 +35,7 @@ from .boundary import process_secrets
 from .controllers import current, json_response
 from .hosts import Host, lane_host
 from .people import Configuration
-from .reports import PRELAUNCH, Product
+from .reports import Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .store import PreviewPaused, RequestStore, lock_lane, reserved_previews
 
@@ -61,31 +61,6 @@ class PreviewComment:
             if self.build
             else f"{link} · Preview unavailable"
         )
-
-
-CLIENT_CHANGE = ("product_id.production_use", "!=", PRELAUNCH)
-
-
-def is_in_review(env: api.Environment, product: int, lane: str) -> bool:
-    change = PREVIEW.fullmatch(lane)
-    if not change:
-        return False
-    now = datetime.now(UTC).replace(tzinfo=None)
-    return bool(
-        env["launchplane.merge.receipt"]
-        .sudo()
-        .search_count(
-            [
-                ("product_id", "=", product),
-                ("change", "=", int(change[1])),
-                CLIENT_CHANGE,
-                ("review_until", ">", now),
-                ("review_ended", "=", False),
-                ("finished", "=", False),
-            ],
-            limit=1,
-        )
-    )
 
 
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
@@ -144,7 +119,7 @@ def queue_idle_pause(store: RequestStore, product: str, lane: str, cutoff: datet
         since = latest.ended_at
         if is_idle_pause(latest) or (isinstance(since, datetime) and since >= cutoff.replace(tzinfo=None)):
             return
-        if is_in_review(journal, product_id, lane) or lane_is_working(journal, product_id, lane):
+        if lane_is_working(journal, product_id, lane):
             return
         if not preview_product(journal, product, lane):
             return
@@ -254,8 +229,6 @@ def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, p
         cutoff = request.preview_idle_before
         if not isinstance(cutoff, datetime):
             return
-        if is_in_review(env, request["product_id"].id, lane):
-            raise Stopped("The Client is reviewing this preview. The idle pause did not start.")
     address = web_address_of(product, lane)
     route = proxy.read().route_of(address)
     if route.written == BACK_SOON and route.installed_by.partition(" ")[0] == witness.generation:
@@ -273,13 +246,17 @@ def confirm_quiet_production(host: ContainerHost, lane: LaneReading) -> None:
         raise Stopped("Request a new Prelaunch build to enable visit logging before retirement.")
     cutoff = datetime.now(UTC) - IDLE_AGE
     if route.file.written_at > cutoff:
-        raise Stopped("Wait for 15 quiet minutes on the current Prelaunch route before retiring production.")
+        raise RefreshWaiting(
+            "Waiting for 15 quiet minutes on the current Prelaunch route before retiring production.", "Launchplane"
+        )
     log = host.read_log_since(PROXY_NAME, cutoff, PREVIEW_ACCESS_LOG)
     if log is None:
         raise Stopped("Check proxy visit logging and wait for 15 minutes of history before retiring production.")
     last = lane_visits(log).get((lane.product, lane.lane))
     if last is not None and last >= cutoff:
-        raise Stopped("Wait for 15 quiet minutes after the last Prelaunch visit before retiring production.")
+        raise RefreshWaiting(
+            "Waiting for 15 quiet minutes after the last Prelaunch visit before retiring production.", "Launchplane"
+        )
 
 
 def preview_link(product: str, number: int) -> str:
