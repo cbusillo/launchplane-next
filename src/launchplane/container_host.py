@@ -23,6 +23,7 @@ from docker.tls import TLSConfig
 from docker.types import EndpointConfig
 from pydantic import ValidationError
 
+from launchplane.backup import BackupFacts
 from launchplane.data_set import (
     CLIENT_PASSWORD_VARIABLE,
     DATA_PATH,
@@ -81,7 +82,7 @@ from launchplane.docker_answers import (
     tar_of,
 )
 from launchplane.docker_sizing import HostCapacity, charged_for, configured_limit, observed_limit
-from launchplane.guest_backup import GuestBackup, GuestBackupError
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupUnavailable
 from launchplane.host_images import HostImages
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
@@ -525,18 +526,16 @@ class ContainerHost:
 
     def read_folder_data(self, data: DataSet, options: dict[str, dict[str, str] | None]) -> DataSet:
         storage = self.lane_storage()
+        source = data.copy_of or data.data_set
+        restored = source.startswith(("refresh-", "preview-")) and storage.restored_snapshot(source) is not None
         if data.copy_of is None:
-            owner = storage.owner(data.data_set)
-            restored = storage.restored_snapshot(data.data_set) if data.data_set.startswith(("refresh-", "preview-")) else None
-            return data.model_copy(
-                update={
-                    "storage_ready": owner == f"{data.product}/{data.lane}" and self.volumes_match(data, options),
-                    "testing_copy": restored is not None,
-                }
-            )
-        state = storage.overlay("state", data.copy_of, data.data_set).strip()
+            ready = storage.owner(source) == f"{data.product}/{data.lane}"
+            state = None
+        else:
+            state = storage.overlay("state", source, data.data_set).strip()
+            ready = state in ("mounted", "plain")
         return data.model_copy(
-            update={"storage_ready": state in ("mounted", "plain") and self.volumes_match(data, options), "overlay_state": state}
+            update={"storage_ready": ready and self.volumes_match(data, options), "overlay_state": state, "testing_copy": restored}
         )
 
     # A build that names a digest is the image the host has for that digest, whatever the instance's label says.
@@ -1111,25 +1110,31 @@ class ContainerHost:
         if facts is None or facts.data_set != step.source:
             raise ContainerHostRefused("Could not identify the data to snapshot before the merge.")
         snapshot = f"lp-{facts.generation}"
+        if facts.lane == "production":
+            self.require_merge_snapshot(snapshot, facts)
+        for part in ("database", "files") if facts.files else ("database",):
+            storage.overlay("seal", step.source, step.destination, part, snapshot)
+        storage.overlay("seal-all", step.source, step.destination, snapshot)
+
+    def require_merge_snapshot(self, snapshot: str, facts: BackupFacts) -> None:
+        storage = self.lane_storage()
         try:
             guest = self.open_guest_backup()
             if guest is None:
                 raise ContainerHostRefused("Could not identify the LXC to snapshot before the merge.")
             guest.bind_data_volume(storage.filesystem())
             if guest.heavy_tasks():
-                raise ContainerHostRefused("The overlay is waiting for the host's storage jobs to finish.")
-            if facts.lane == "production" and guest.release_archive(facts) is None:
+                raise GuestBackupUnavailable("Launchplane is waiting for storage jobs to finish before the release snapshot.")
+            if guest.release_archive(facts) is None:
                 raise ContainerHostRefused("Could not confirm the release's PBS backup before the merge.")
             job = guest.snapshot(snapshot, facts)
-            until = self.clock() + 10
-            while job is not None and self.clock() < until and guest.task(job).status != "stopped":
-                self.sleep(0.1)
+            if job is not None and guest.task(job).status != "stopped":
+                raise GuestBackupUnavailable("Launchplane is waiting for the release snapshot to finish.")
             guest.check_snapshot(snapshot, facts, job)
+        except GuestBackupUnavailable:
+            raise
         except (GuestBackupError, OSError) as error:
             raise ContainerHostRefused(str(error)) from error
-        for part in ("database", "files") if facts.files else ("database",):
-            storage.overlay("seal", step.source, step.destination, part, snapshot)
-        storage.overlay("seal-all", step.source, step.destination, snapshot)
 
     def restore_data_set(self, restore: RestoreDataSet, guest: GuestBackup | None = None) -> None:
         if restore.snapshot.facts.product != restore.product:

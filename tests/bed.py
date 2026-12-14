@@ -290,7 +290,7 @@ class UnexpectedAnswer(Exception):
     pass
 
 
-def read_running() -> dict[str, Any]:
+def read_running(*, complete: bool = False) -> dict[str, Any]:
     deadline = time.monotonic() + 60
     problem = "The read deadline expired."
     while (remaining := deadline - time.monotonic()) > 0:
@@ -299,10 +299,10 @@ def read_running() -> dict[str, Any]:
         except (TimeoutError, urllib.error.URLError) as error:
             problem = str(error)
         else:
-            if status == 200:
+            if status == 200 and not (complete and body.get("host_errors")):
                 return body
-            assert status == 503, body
-            problem = str(body)
+            assert status in (200, 503), body
+            problem = str(body["host_errors"] if status == 200 else body)
         time.sleep(0.1)
     raise AssertionError(f"Could not read the bed inventory: {problem}")
 

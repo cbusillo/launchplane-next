@@ -712,6 +712,13 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
             host.start_part(earlier.name)
         assert not earlier.calls
         (private / key).write_text(inputs[key])
+    bridge = private / "AGENT_SESSION_TOKEN"
+    bridge.write_text("rotated-bridge")
+    host.prepare_build(preview)
+    with pytest.raises(ContainerHostRefused):
+        host.start_part(earlier.name)
+    assert not earlier.calls
+    bridge.write_text(inputs[bridge.name])
     earlier.environment = [f"{key}={value}" for key, value in inputs.items()]
     with pytest.raises(ContainerHostRefused):
         host.start_part(earlier.name)
