@@ -757,8 +757,10 @@ class BedLanes(Lanes):
                 return self.take(action, by)
             with self.store.turn(target.product, "testing") as held:
                 if held is None or self.testing_source(target.product) != source or not held():
-                    raise Waiting("Testing is changing. The preview will retry from the current checked copy.")
+                    raise RefreshWaiting("Testing is changing. The preview will retry from the current checked copy.", "Launchplane")
                 self.scratch.restore_data_set(action)
+                if not held():
+                    raise RefreshWaiting("Testing changed during the copy. The preview will retry.", "Launchplane")
                 return action
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)

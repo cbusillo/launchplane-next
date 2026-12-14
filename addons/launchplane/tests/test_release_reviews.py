@@ -1630,14 +1630,17 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(self.store, "turn", turn),
             patch.object(lanes, "operation_product", return_value=Mock(settings_revision="revision")),
-            patch.object(lanes, "testing_source", return_value=source),
+            patch.object(lanes, "testing_source", return_value=source) as read_source,
             patch.object(lanes, "check_deployment_room"),
             patch.object(lanes, "take", side_effect=taking),
             patch.object(self_move, "settle", exercise),
         ):
             lanes.new_preview(target, "generation", 1, NOBODY)
+            self.assertEqual(outside, [False, False])
+            read_source.side_effect = [source, replace(source, guid="new")]
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.new_preview(target, "generation", 2, NOBODY)
         self.assertEqual(copied, [True])
-        self.assertEqual(outside, [False, False])
 
     def test_refresh_switch_rechecks_the_source_while_holding_production_turn(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "overlap")
