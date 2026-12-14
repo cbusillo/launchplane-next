@@ -332,17 +332,30 @@ class BedHost:
     def remove(self) -> None:
         if not self.owns_guest:
             return
-        self.require_booking()
+        deadline = monotonic() + 900
+        while True:
+            self.require_booking()
+            self.wait_for_storage()
+            if self.remove_unlocked_guest():
+                return
+            if monotonic() >= deadline:
+                raise RuntimeError("PBS still holds the fixture snapshot lock. Retry cleanup of the guest and remaining backups.")
+            sleep(5)
+
+    def wait_for_storage(self) -> None:
         deadline = monotonic() + 120
         while any(task.get("type") in HEAVY_TASKS for task in self.active_tasks()):
             if monotonic() >= deadline:
                 raise RuntimeError("Storage work is still active. The guest and its archive were kept.")
             sleep(3)
+
+    def remove_unlocked_guest(self) -> bool:
+        self.require_booking()
         matches = [row for row in self.inventory() if row["vmid"] == self.guest]
         if not matches and not self.archives():
             self.owns_guest = False
             self.receipt.record("guest and backup readback", {"guest": self.guest, "left": []})
-            return
+            return True
         if len(matches) != 1 or (
             matches[0].get("name") != self.name or matches[0].get("pool") != self.pool or matches[0].get("template")
         ):
@@ -350,7 +363,12 @@ class BedHost:
         if TAG not in (matches[0].get("tags") or "").split(";"):
             self.remote("pct", "set", str(self.guest), "--tags", TAG)
         for row in self.archives():
-            self.pbs_change("delete", "snapshots", int(row["ctime"]))
+            try:
+                self.pbs_change("delete", "snapshots", int(row["ctime"]))
+            except RuntimeError as error:
+                if "unable to acquire snapshot lock" not in str(error):
+                    raise
+                return False
         if matches[0]["status"] == "running":
             self.remote("pct", "shutdown", str(self.guest), "--timeout", "30", "--forceStop", "1")
         self.remote("pct", "destroy", str(self.guest))
@@ -360,3 +378,4 @@ class BedHost:
         self.owns_guest = False
         self.checked.clear()
         self.started.clear()
+        return True

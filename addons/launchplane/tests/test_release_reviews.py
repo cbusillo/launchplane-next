@@ -10,11 +10,13 @@ from http import HTTPStatus
 from pathlib import Path
 from re import escape
 from runpy import run_path
+from threading import Event
 from time import monotonic, sleep
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from lxml.html import document_fromstring
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
@@ -64,6 +66,7 @@ from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
+from ..snapshot_retention import prune_snapshots
 from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, set_testing_hold, try_lane_turn
 from .test_boundary import reader_key
 
@@ -193,6 +196,34 @@ class TestReleaseReviews(HttpCase):
             "release_client_id": self.product["client_id"].id if requested and not refresh else False,
         }
         return records(self.env, MoveRequest).create(values)
+
+    def test_missing_hours_notice_follows_the_contact_and_leaves_accept_available(self) -> None:
+        contact = self.client["partner_id"]
+        contact.write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertEqual(scheduled.status_code, 200)
+            self.assertFalse(document_fromstring(scheduled.content).findall(".//section/aside"))
+            contact.write({"launchplane_release_calendar_id": False})
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            review = document_fromstring(page.content)
+            (notice,) = review.findall(".//section/aside")
+            self.assertIn("You should know", notice.text_content())
+            self.assertIn("business hours", notice.text_content())
+            (link,) = notice.findall(".//a")
+            self.assertEqual(link.get("href"), f"/odoo/res.partner/{contact.id}")
+            (button,) = review.findall(".//section/form/button[@value='accept']")
+            self.assertEqual(notice.getnext(), button.getparent())
+            self.assertNotIn("disabled", button.attrib)
+            accepted = self._post("accept")
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        row = records(self.env, MoveRequest).browse(accepted.json()["request"])
+        now = datetime.now(UTC)
+        self.assertEqual(self.store.release_window(str(row.generation), now), now)
 
     def test_client_hours_follow_the_calendar_timezone_and_keep_the_request_waiting(self) -> None:
         calendar = self.env["resource.calendar"].create(
@@ -1066,7 +1097,7 @@ class TestReleaseReviews(HttpCase):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
         self.assertIn("Next: Lane worker", page.text)
         self.assertIn("disabled", page.text)
-        self.assertNotIn("Accept starts the production release", page.text)
+        self.assertNotIn("You should know", page.text)
 
     def test_stateless_release_binds_the_tested_build_and_waits_for_the_production_backup(self) -> None:
         self.product["description"] = {}
@@ -2175,6 +2206,68 @@ class TestReleaseReviews(HttpCase):
         return RollbackFixture(
             original, target, replace(reading, proof=earlier, baseline=BASELINE, original=str(original.generation)), active
         )
+
+    def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
+        fixture = self._rollback_fixture()
+        failed = fixture.original
+        failed.record_end(Stands.FAILED, {"answer": {"outcome": Outcome.PUBLIC_CHECK_FAILED}})
+        fixture.target.record_end(Stands.DONE)
+        self.env.flush_all()
+        RequestStore.replace_release(failed)
+        retry: MoveRequest = failed["replaced_by_id"]
+        with patch.object(Host, "prepared") as prepared:
+            target = prepared.return_value
+            target.name = "snapshot-fixture"
+            target.address = "tcp://fixture.example:2376"
+            host = self.env["launchplane.host"].create({"name": target.name})
+            retry["lane_id"].write({"host_id": host.id})
+            guest = target.connect.return_value.open_guest_backup.return_value
+            finished: dict[int, str] = {}
+
+            def sweep() -> None:
+                self.env.flush_all()
+                prune_snapshots(self.env.registry, Event(), finished)
+
+            sweep()
+            target.connect.assert_not_called()
+            retry.record_end(
+                Stands.DONE,
+                {
+                    "answer": {"outcome": Outcome.SWITCHED, "build": retry.build, "data_set": "changed-data"},
+                    "release_verdict": Verdict.COMMITTED,
+                },
+            )
+            review = retry["release_review_id"]
+            review.write({"temporary_hotfix": True, "decision": False})
+            sweep()
+            target.connect.assert_not_called()
+            review.write({"decision": "accept"})
+            guest.prune_snapshots.side_effect = [GuestBackupError("offline"), True]
+            sweep()
+            sweep()
+            self.assertEqual(guest.prune_snapshots.call_count, 2)
+            product, registration, generation, older = guest.prune_snapshots.call_args.args
+            self.assertEqual((product, registration, generation), (self.product.name, self.product.id, retry.generation))
+            self.assertEqual(set(older), {failed.generation})
+            sweep()
+            self.assertEqual(guest.prune_snapshots.call_count, 2)
+            records(self.env, MoveRequest).create(
+                {
+                    "product": product,
+                    "product_id": registration,
+                    "lane": "production",
+                    "lane_id": retry["lane_id"].id,
+                    "work": Work.MOVE,
+                    "rollback_of_id": retry.id,
+                    "rollback_to_id": fixture.target.id,
+                    "build": fixture.target.build,
+                    "stands": Stands.WORKING,
+                }
+            )
+            finished.clear()
+            target.connect.reset_mock()
+            sweep()
+            target.connect.assert_not_called()
 
     def _director(self) -> models.BaseModel:
         # noinspection PyUnnecessaryCast
