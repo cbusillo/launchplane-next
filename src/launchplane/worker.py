@@ -168,6 +168,16 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
 
 # Several threads each take the oldest request of a lane none of them is on, so a lane has one worker and its requests
 # run in the order they came, while different lanes are worked at once.
+def previous_stops(kept: Kept | None) -> tuple[str, ...]:
+    stops: list[str] = []
+    if kept:
+        for event in kept.events:
+            command = event.command
+            if command is not None and command.verb == "stop" and (event.is_own or event.has_no_answer):
+                stops.append(command.container)
+    return tuple(stops)
+
+
 class Worker:
     def __init__(self, record: WorkerRecord, lanes: Carries, secrets: Secrets, sleep: Callable[[float], None] = time.sleep) -> None:
         self.sleep = sleep
@@ -305,13 +315,7 @@ class Worker:
             look=look,
             write=written,
             wait_for_read=wait_for_read,
-            previous_stops=tuple(
-                stopped.container
-                for event in kept.events
-                if (stopped := event.command) and stopped.verb == "stop" and (event.is_own or event.has_no_answer)
-            )
-            if kept
-            else (),
+            previous_stops=previous_stops(kept),
             capacity_checks=(
                 frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
                 if kept
