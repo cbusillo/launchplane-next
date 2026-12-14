@@ -718,3 +718,46 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
     earlier.environment = [f"{key}={value}" for key, value in options.environment.items()]
     host.start_part(earlier.name)
     assert earlier.status == "running"
+
+
+@pytest.mark.parametrize(
+    "gateway",
+    [
+        "ws://gateway-east.discord.gg",
+        "wss://gateway-east.discord.gg.example",
+        "wss://example@discord.gg",
+        "wss://gateway-east.discord.gg:22",
+        "wss://other.discord.gg",
+        "wss://127.0.0.1",
+    ],
+)
+def test_a_saved_session_cannot_open_an_unrelated_destination(gateway: str) -> None:
+    assert container_host.bot_endpoints(json.dumps({"gateway": gateway}).encode()) == container_host.bot_endpoints(None)
+
+
+def test_the_successor_can_use_only_the_regional_gateway_in_the_latest_session() -> None:
+    first = Endpoint(hostname="gateway-us-east1-c.discord.gg")
+    second = Endpoint(hostname="gateway-us-east1-d.discord.gg")
+    for service in (first, second):
+        saved = json.dumps({"gateway": f"wss://{service.hostname}/"}).encode()
+        assert set(container_host.bot_endpoints(saved)) - set(container_host.bot_endpoints(None)) == {service}
+
+
+def test_recovery_replaces_the_stopped_bots_outdated_gateway_but_never_a_running_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    checkpoint = json.dumps({"gateway": "wss://gateway-us-east1-d.discord.gg"}).encode()
+    bot = RecordingContainer("bot", {container_host.TESTING_STATE: "shop"}, [], {}, status="running")
+    bot.files[f"{container_host.BOT_STATE}/.discord-blue-handover.json"] = checkpoint
+    bot.mounts = [{"Name": "private", "Destination": container_host.BOT_STATE}]
+    helper = RecordingContainer(egress_name(bot.name), {EGRESS_STAMP: egress_revision(container_host.bot_endpoints(None))}, [], {})
+    docker.containers.by_name.update({bot.name: bot, helper.name: helper})
+    connect = Mock(return_value=helper.name)
+    monkeypatch.setattr(host, "ensure_testing_egress", connect)
+    with pytest.raises(ContainerHostRefused):
+        host.bot_egress("shop", "private", bot.name)
+    assert not helper.removed and not connect.called
+    bot.status = "exited"
+    host.bot_egress("shop", "private", bot.name)
+    assert helper.removed
+    connect.assert_called_once_with(bot.name, container_host.bot_endpoints(checkpoint))
