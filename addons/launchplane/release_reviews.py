@@ -17,12 +17,12 @@ from launchplane.instance import LaneReading, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.odoo import Odoo
 from launchplane.product import ProductError
-from launchplane.proxy import TraefikProxy
+from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import RELEASE_HELD, Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
-from .backup_work import ProductionStorage
+from .backup_work import ProductionStorage, current_production
 from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
@@ -57,13 +57,6 @@ class ReleaseReading:
     baseline: str
     original: str
     hosts: tuple[int, int]
-
-    def matches_production(self, production: RunningInstance) -> bool:
-        if production.generation != self.original:
-            return False
-        if isinstance(self.proof, InvitationBackup):
-            return self.proof.snapshot.is_from_production(production)
-        return production.data_set is None and production.build == self.baseline
 
 
 def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
@@ -107,15 +100,15 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
         with storage.open(host, reading=True) as source:
             production = Lanes(source, storage.proxy(source), store.product).read(Scope(lane=(name, "production"), storage=False))
             lane = production.lane(name, "production")
-            original = lane.active
             host.read_secrets()
             source.read_secrets()
         if first_production and lane.is_unopened(set_aside=store.ended_first_releases(registration)):
             check_prelaunch_testing(lanes, description.odoo, serving)
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
-        if original is None or not original.build or original.other_image:
-            raise RefreshWaiting("The build serving production could not be confirmed.", "Testing operator")
+        original = current_production(lane)
+        if not original.settings_revision:
+            raise ReviewNotReady("Confirm the settings serving production before release.", "Production operator")
         original_build = str(original.build)
         if original_build == build and use != FIRST_LIVE_RELEASE:
             raise ReviewNotReady("Production already serves this build.", "Release requester")
@@ -174,14 +167,14 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
         return review.ids[0]
 
 
-def current_production(env: api.Environment, reading: ReleaseReading) -> RunningInstance:
-    target = lane_host(env, reading.proof.product, "testing")
-    if target is None:
-        raise ReviewNotReady("Testing has no attached host.", "Testing operator")
-    host = target.connect(process_secrets, reading=True)
-    with closing(host.client):
-        lanes = BedLanes(host, TraefikProxy(host), reading.store)
-        return lanes.production_for_testing(reading.proof.product, stateless=isinstance(reading.proof, WebsiteInvitation))
+def check_original(row: MoveRequest, generation: str, build: str, actor: str) -> None:
+    registration = row["product_id"].ids[0]
+    if (
+        (row.generation, row.build) != (generation, build)
+        or RequestStore.has_completed_production(row.env, registration, after=row.ids[0])
+        or RequestStore.last_retirement(row.env, registration) > row.ids[0]
+    ):
+        raise ReviewNotReady("Production changed. Check the current release and retry.", actor)
 
 
 def review_baseline(env: api.Environment, product: Product, reading: ReleaseReading, hotfix: bool) -> MoveRequest:
@@ -190,15 +183,9 @@ def review_baseline(env: api.Environment, product: Product, reading: ReleaseRead
         if hotfix or product["production_use"] != PRELAUNCH or reading.store.has_completed_production(env, product.ids[0]):
             raise ReviewNotReady("Production already has a release. Confirm the serving build.", "Production operator")
         return model.browse()
-    try:
-        current_source = current_production(env, reading)
-    except (RefreshWaiting, ContainerHostError, DockerException, OSError) as error:
-        raise ReviewNotReady(
-            "Could not confirm production for this review. Request the review again.", "Testing operator"
-        ) from error
-    if not reading.matches_production(current_source):
-        raise ReviewNotReady("Production changed. Refresh testing before requesting a release review.", "Testing operator")
-    return completed(model, product, "production", reading.original)
+    baseline = completed(model, product, "production", reading.original)
+    check_original(baseline, reading.original, reading.baseline, "Director" if hotfix else "Release requester")
+    return baseline
 
 
 def publish_review(
@@ -390,7 +377,7 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
         return Opening(number, reason=str(error), actor=error.actor, retry=isinstance(error, RefreshWaiting))
     except (Refused, Stopped, ProductError) as error:
         return Opening(number, reason=str(error), actor="Release requester")
-    except DockerException, ContainerHostError, OSError:
+    except DockerException, ContainerHostError, ProxyError, OSError:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
 
 
@@ -875,11 +862,11 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
         return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
     except NotFound as error:
         return Reply(status=404, body={"error": error.description})
-    except ReviewNotReady as error:
+    except (ReviewNotReady, RefreshWaiting) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
     except (Refused, Stopped) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": "Testing operator"})
-    except RecordError, ContainerHostError, DockerException, OSError, ProductError:
+    except RecordError, ContainerHostError, DockerException, ProxyError, OSError, ProductError:
         return Reply(status=503, body={"error": "Could not confirm the release.", "next_actor": "Testing operator"})
 
 
@@ -898,7 +885,7 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         return decide(env, number, "accept" if release_now else decision, reason, release_now=release_now)
     except NotFound as error:
         return Reply(status=404, body={"error": error.description})
-    except ReviewNotReady as error:
+    except (ReviewNotReady, RefreshWaiting) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
     except Refused as error:
         return Reply(status=409, body={"error": str(error)})
@@ -906,7 +893,7 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         return Reply(status=422, body={"error": str(error)})
     except Stopped as error:
         return Reply(status=409, body={"error": str(error)})
-    except RecordError, ContainerHostError, DockerException, OSError:
+    except RecordError, ContainerHostError, DockerException, ProxyError, OSError:
         return Reply(status=503, body={"error": "Could not confirm the release. Retry this review."})
 
 
