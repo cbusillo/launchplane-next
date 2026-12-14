@@ -17,6 +17,7 @@ from launchplane.act import (
     ReleaseWriteCheck,
     Scope,
     Stopped,
+    Take,
     Waiting,
     settle,
 )
@@ -746,11 +747,6 @@ class BedLanes(Lanes):
         self.check_deployment_room(target.product, target.lane, product, witness)
         self.scratch.discard_restores(target.product, target.lane, generation)
         prepared = target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision})
-        fresh = FreshNames(self.name_fresh(prepared).container, f"preview-{generation}-{attempt}")
-
-        def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Decision:
-            move = self.release(judged, done, prepared, product, generation, attempt, witness, fresh=fresh)
-            return decide_refresh(move, cancel, source)
 
         def take(action: Action, by: Witness) -> HostEvent:
             if not isinstance(action, RestoreDataSet):
@@ -762,6 +758,25 @@ class BedLanes(Lanes):
                 if not held():
                     raise RefreshWaiting("Testing changed during the copy. The preview will retry.", "Launchplane")
                 return action
+
+        return self.restore_copy(prepared, product, generation, attempt, witness, source, take)
+
+    def restore_copy(
+        self,
+        target: LaneBuild,
+        product: Product,
+        generation: str,
+        attempt: int,
+        witness: Witness,
+        source: Snapshot | None,
+        take: Take,
+    ) -> MoveResult:
+        prefix = "refresh" if target.lane == "testing" else "preview"
+        fresh = FreshNames(self.name_fresh(target).container, f"{prefix}-{generation}-{attempt}")
+
+        def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Decision:
+            move = self.release(judged, done, target, product, generation, attempt, witness, fresh=fresh)
+            return decide_refresh(move, cancel, source)
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
@@ -812,20 +827,10 @@ class BedLanes(Lanes):
             published=True,
             settings_revision=description.settings_revision,
         )
-        fresh = FreshNames(self.name_fresh(target).container, f"refresh-{generation}-{attempt}")
-
-        def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Decision:
-            move = self.release(judged, done, target, description, generation, attempt, witness, fresh=fresh)
-            return decide_refresh(move, cancel, replica)
-
         cancelled = None
         try:
-            result = settle(
-                *self.judging(product, lane, description, Work.REFRESH),
-                decide,
-                partial(self.take_refresh, request, replica, description.lane_settings()),
-                witness,
-            )
+            take = partial(self.take_refresh, request, replica, description.lane_settings())
+            result = self.restore_copy(target, description, generation, attempt, witness, replica, take)
         except Cancelled as error:
             cancelled = error
             raise
