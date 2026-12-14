@@ -1,7 +1,6 @@
 import json
 import logging
 import re
-from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -12,6 +11,7 @@ from odoo.exceptions import AccessError
 from psycopg2 import OperationalError
 
 from launchplane.docker_answers import ContainerHostError
+from launchplane.event_hint import WakeHint
 from launchplane.git_host import (
     Change,
     ChangedCandidate,
@@ -34,12 +34,12 @@ from launchplane.workflow import Publisher
 
 from . import hosts, inventory
 from .controllers import current, json_response
-from .event_intake import admit_event
+from .event_intake import keep_wake
 from .people import has_group, is_director_client, visible_products
-from .preview_idle import CLIENT_CHANGE, preview_link
+from .preview_idle import CLIENT_CHANGE, is_paused_preview, pending_idle_pause, preview_link
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
-from .store import EventUnchanged, PreviewPaused, RequestStore
+from .store import RequestStore
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
@@ -218,6 +218,11 @@ def preview_build(env: api.Environment, product: Product, number: int) -> str | 
     return snapshot.serving_builds.get(lane, "") if snapshot.lanes.get(lane) == product.id else ""
 
 
+def needs_open_preview(env: api.Environment, product: Product, number: int) -> bool:
+    lane = f"preview-{number}"
+    return pending_idle_pause(env, product.ids[0], lane) or is_paused_preview(env, product.ids[0], lane)
+
+
 def record_client_review(
     env: api.Environment, fixture: MergeFixture, product: Product, source: Publisher, change: Change, checked: CheckedChange
 ) -> Result:
@@ -231,10 +236,7 @@ def record_client_review(
     row, current_source = fixture_source(env, fixture, str(product.name), internal=False)
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
         return waiting("The product or its Client changed. Prepare the preview again.", "Administrator")
-    from .preview_idle import is_idle_pause, latest_preview_move, pending_idle_pause
-
-    lane = f"preview-{change.number}"
-    if pending_idle_pause(env, row.ids[0], lane) or is_idle_pause(latest_preview_move(env, row.ids[0], lane)):
+    if needs_open_preview(env, row, change.number):
         return waiting(OPEN_PREVIEW, "Administrator")
     ended_reviews(env, fixture)
     review = receipts.create(
@@ -258,6 +260,14 @@ def record_client_review(
     return waiting_on_review(review)
 
 
+def request_preview(env: api.Environment, row: Product, source: Publisher, fixture: MergeFixture, number: int) -> Result:
+    if needs_open_preview(env, row, number):
+        return waiting(OPEN_PREVIEW, "Administrator")
+    if not keep_wake(env(su=True), WakeHint(source.repository, fixture.repository_id, source.workflow)):
+        return waiting("Check that the preview repository has one registered product.")
+    return waiting("Waiting for the preview to serve the tested candidate.", "Preview worker")
+
+
 def prepare_client_review(env: api.Environment, product: str, number: int) -> Result:
     if not admin_session(env):
         return Result("refused", "Only a signed-in administrator can ask for final preview review.", status=HTTPStatus.FORBIDDEN)
@@ -279,15 +289,11 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         if serving is None:
             return waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
         if serving != publication.build:
-            with suppress(EventUnchanged):
-                admit_event(env.registry, product, row.ids[0], source, f"preview-{number}", publication)
-            return waiting("Waiting for the preview to serve the tested candidate.", "Preview worker")
+            return request_preview(env, row, source, fixture, number)
         from .preview_idle import preview_journal
 
         with preview_journal(env, product, f"preview-{number}") as journal:
             return record_client_review(journal, fixture, row, source, change, checked)
-    except PreviewPaused:
-        return waiting(OPEN_PREVIEW, "Administrator")
     except (MergeRefused, ProductError, Refused) as error:
         return waiting(str(error))
     except (GitHostError, inventory.InventoryUnavailable, OperationalError) as error:

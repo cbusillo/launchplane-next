@@ -26,10 +26,10 @@ from launchplane.git_host import (
 from launchplane.workflow import Publisher
 
 from .. import hosts, inventory, merges
+from ..event_intake import pending_wakes
 from ..preview_idle import preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
 from ..requests import LaneRegistration, records
-from ..store import PreviewPaused
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -115,31 +115,33 @@ class TestMerges(TransactionCase):
     def test_an_unreadable_preview_does_not_request_another_deployment(self) -> None:
         self._assign_client()
         admin = self.env(user=self.admin.ids[0], su=False)
-        partial = inventory.Snapshot(b"{}", {}, {}, {}, {}, {})
+        target = Mock()
         with (
-            patch.object(inventory, "read_snapshot", return_value=partial),
-            patch.object(hosts, "lane_host", return_value=Mock()),
-            patch.object(inventory, "read_from_host", side_effect=inventory.InventoryUnavailable("Preview unavailable")),
-            patch.object(merges, "admit_event") as admit,
+            patch.object(hosts, "lane_host", return_value=target) as assigned,
+            patch.object(inventory, "read_from_host", side_effect=inventory.InventoryUnavailable("Preview unavailable")) as read,
         ):
             result = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
-        admit.assert_not_called()
+        assigned.assert_called_once_with(admin, FIXTURE.product, f"preview-{CHANGE.number}")
+        self.assertIs(read.call_args.args[-1], target)
+        self.assertFalse(pending_wakes(self.env.registry))
         self.assertEqual(result.next_actor, "Launchplane")
         self.assertFalse(merges.held_review(admin, FIXTURE))
 
     def test_the_client_reviews_only_after_the_tested_build_reaches_the_preview(self) -> None:
         self._assign_client()
-        with patch.object(merges, "preview_build", return_value=""), patch.object(merges, "admit_event") as admit:
+        with patch.object(merges, "preview_build", return_value="other-build"):
             result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
         self.assertEqual(result.next_actor, "Preview worker")
         self.assertFalse(merges.held_review(self.env, FIXTURE))
-        self.assertEqual(admit.call_args.args[-2:], (f"preview-{CHANGE.number}", Publication(1, 1, BUILD)))
+        [wake] = pending_wakes(self.env.registry)
+        self.assertEqual((wake.repository, wake.repository_id), (SOURCE.repository, FIXTURE.repository_id))
 
     def test_a_paused_preview_asks_the_administrator_to_open_it(self) -> None:
         self._assign_client()
-        with patch.object(merges, "preview_build", return_value=""), patch.object(merges, "admit_event", side_effect=PreviewPaused):
+        with patch.object(merges, "preview_build", return_value=""), patch.object(merges, "is_paused_preview", return_value=True):
             result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
         self.assertEqual(result.next_actor, "Administrator")
+        self.assertFalse(pending_wakes(self.env.registry))
         self.assertFalse(merges.held_review(self.env, FIXTURE))
 
     def test_an_odoo_clients_review_uses_the_products_declared_publisher(self) -> None:
