@@ -638,8 +638,27 @@ class TestHome(TransactionCase):
             parts={},
         )
         check = home.LaneCheck(observed, None, None, datetime.now(UTC), serving=False, paused=True)
-        state = home.Observed(checks={(product.ids[0], lane): check})
+        address = WebAddressJudged(
+            web_address=web_address_of(str(product.name), "testing"),
+            product=str(product.name),
+            lane="testing",
+            sends_to_container="fixture",
+            answers=True,
+            shows_back_soon_page=False,
+            error=None,
+            says="",
+            standing=Standing.GOOD,
+        )
+        testing = replace(
+            check,
+            address=address,
+            lane=observed.model_copy(update={"lane": "testing", "condition": Condition.GOOD}),
+            serving=True,
+            paused=False,
+        )
+        state = home.Observed(checks={(product.ids[0], lane): check, (product.ids[0], "testing"): testing})
         row = home.product_row(product, state, {}, {}, {}, {}, lane_models.DataHealth(False, "", ""), None)
+        self.assertFalse(row["testing"]["url"])
         self.assertFalse(row["previews"][0]["url"])
         self.assertFalse(preview_idle.preview_product(self.env, str(product.name), lane))
 

@@ -549,7 +549,7 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, *, a
             return waiting("This review has ended. Open the current review.", "Client")
         serving = preview_build(env, review["product_id"].with_env(env), review.change)
         if not serving:
-            return waiting("Open the preview and try again when it is ready.", "Client")
+            return waiting("Try again when the preview is ready.", "Client")
         if serving != build:
             return waiting("The preview changed. Prepare the current preview again.")
         with env.registry.cursor() as cursor:

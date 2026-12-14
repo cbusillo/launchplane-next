@@ -319,8 +319,8 @@ def lane_card(
     address = check.address if check else None
     match = PREVIEW.fullmatch(name)
     server = check.active if check and check.serving else None
-    url = public_lane_url(address.web_address) if address and address.sends_to_container else ""
-    if match:
+    url = public_lane_url(address.web_address) if not private and address and address.sends_to_container else ""
+    if match and not private:
         paused = check and check.lane.in_maintenance and is_idle_pause(latest_preview_move(product.env, product.ids[0], name))
         if paused and surface.request_id is None and surface.label != "Down":
             surface = Surface("Paused")
@@ -334,7 +334,7 @@ def lane_card(
         "checked": check.at.isoformat() if address and address.answers is not None and check else None,
         "observed": check.at.isoformat() if check else None,
         "serving": serving.display_name if serving and server else "",
-        "url": "" if private else url,
+        "url": url,
         "pr": f"https://github.com/{repository}/pull/{match[1]}" if match and repository else "",
         "detail": address.error or "" if address else "",
     }
