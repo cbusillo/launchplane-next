@@ -15,11 +15,14 @@ of product (Odoo and plain websites), each through one code path:
 
 1. **Build:** verify that a published image came from the product's own
    repository and commit. Launchplane never builds or supplies build inputs.
-2. **Preview:** serve a pull request's build on its own preview lane.
+2. **Preview:** serve a pull request's build on its own preview lane,
+   with a plain note of what changed so the Client knows what to look at.
 3. **Deploy:** move a build onto the testing lane.
 4. **Promote:** move an accepted build to production, with rollback.
    The accepted build passes its checks on plain files before the site
-   opens. Each product's database stays in its own LXC.
+   opens. The product's tests and Launchplane's checks prove a release
+   works, so no person has to check everything. A break they missed gets
+   a test. Each product's database stays in its own LXC.
 5. **Back up:** before every release, take a snapshot and a PBS backup of
    the product's LXC, and check both. The host runs the regular scheduled
    backups; Launchplane leaves them alone.
@@ -32,7 +35,9 @@ of product (Odoo and plain websites), each through one code path:
    - Production data is never replaced with an old snapshot or backup
      unless the Director decides it.
 7. **Merge:** land a ready change on the product's default branch.
-8. **Decide:** record a Client's accept or reject of one exact build.
+8. **Decide:** record a Client's approval of a change on its preview,
+   which holds until the change itself changes, and a Client's accept or
+   reject of one exact build.
 
 A product is live when its Client uses production for real business. The
 release review says plainly that accepting sends this exact build to
