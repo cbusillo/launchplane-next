@@ -760,13 +760,13 @@ def test_recovery_replaces_the_stopped_bots_outdated_gateway_but_never_a_running
     bot = RecordingContainer("bot", {container_host.TESTING_STATE: "shop"}, [], {}, status="running")
     helper = RecordingContainer(egress_name(bot.name), {EGRESS_STAMP: egress_revision(container_host.bot_endpoints(None))}, [], {})
     docker.containers.by_name.update({bot.name: bot, helper.name: helper})
-    read = Mock(return_value=checkpoint)
-    monkeypatch.setattr(host, "bot_checkpoint", read)
+    checkpoint_reader = Mock(return_value=checkpoint)
+    monkeypatch.setattr(host, "bot_checkpoint", checkpoint_reader)
     monkeypatch.setattr(container_host, "routes_for", Mock(return_value=b"{}"))
     monkeypatch.setattr(host, "await_testing_egress", Mock())
     with pytest.raises(ContainerHostRefused):
         host.bot_egress("shop", "private", bot.name)
-    assert not helper.removed and not read.called
+    assert not helper.removed and not checkpoint_reader.called
     bot.status = "exited"
     host.bot_egress("shop", "private", bot.name)
     assert helper.removed
