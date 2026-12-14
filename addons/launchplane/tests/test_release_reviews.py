@@ -1187,8 +1187,12 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The accepted website release could not be read.")
         self.assertEqual(accepted.invitation.build, BUILD)
         check = Mock(side_effect=RefreshWaiting("Waiting for its checked PBS backup.", "Launchplane"))
-        with patch("odoo.addons.launchplane.self_move.datetime") as clock:
-            clock.now.return_value = after
+        with patch.object(self_move, "datetime") as executor_clock:
+            executor_clock.now.return_value = during
+            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+                lanes.require_release_start(accepted, active, str(release.generation), check)
+            check.assert_not_called()
+            executor_clock.now.return_value = after
             with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
                 lanes.require_release_start(accepted, active, str(release.generation), check)
             check.assert_called_once()
