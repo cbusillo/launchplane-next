@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../deploy/odoo"
+tags=${1:?Supply Odoo test tags, for example /launchplane:TestHome}
+
+# CI reuses the installed database for its HTTP and browser checks.
+if [[ ${GITHUB_ACTIONS:-} != true ]]; then
+    unset COMPOSE_FILE COMPOSE_ENV_FILES
+    COMPOSE_PROJECT_NAME="lp-test-$(openssl rand -hex 12)"
+    export COMPOSE_PROJECT_NAME LAUNCHPLANE_BUILD_TARGET=bed
+    export LAUNCHPLANE_ODOO_IMAGE=${ODOO_TEST_IMAGE:-$COMPOSE_PROJECT_NAME-odoo}
+    source_dir=$PWD
+    scratch=$(mktemp -d)
+    cleanup() {
+        local result=0
+        docker compose down --volumes || result=$?
+        rm -rf "$scratch"
+        if [[ -z ${ODOO_TEST_IMAGE:-} ]] && docker image inspect "$LAUNCHPLANE_ODOO_IMAGE" >/dev/null 2>&1; then
+            docker image rm "$LAUNCHPLANE_ODOO_IMAGE"
+        fi
+        return "$result"
+    }
+    cp compose.yaml database.sql odoo.conf "$scratch/"
+    cd "$scratch"
+    trap cleanup EXIT
+    if [[ -n ${ODOO_TEST_IMAGE:-} ]]; then
+        docker image inspect "$ODOO_TEST_IMAGE" >/dev/null
+    else
+        docker compose --env-file /dev/null -f "$source_dir/compose.yaml" build odoo
+    fi
+fi
+
+mkdir -m 0700 private
+mkdir -m 0755 tls
+openssl rand -hex 32 > private/postgres-password
+openssl rand -hex 32 > private/odoo-password
+docker compose run --rm -T odoo odoo -c /etc/odoo.conf -i launchplane --without-demo=True \
+    --test-tags="$tags" --stop-after-init 2>&1 | tee private/test.log
+grep -Eq 'odoo.tests.result: 0 failed, 0 error\(s\) of [1-9][0-9]* tests' private/test.log || {
+    echo "No passing Odoo test summary for $tags. Check the test tags and the log above." >&2
+    exit 1
+}
