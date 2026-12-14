@@ -77,6 +77,7 @@
                     <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                     <input type="hidden" name="head" t-att-value="review.head"/>
                     <input type="hidden" name="build" t-att-value="review.preview_build"/>
+                    <input type="hidden" name="screen" value="1"/>
                     <button class="btn btn-secondary mt-2" type="submit">Decline this preview</button>
                 </form>
             </div>

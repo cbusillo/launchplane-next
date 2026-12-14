@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -251,8 +252,12 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
     head, newer, rebased = "b" * 40, "c" * 40, "d" * 40
     trees = {revision: str(index) * 40 for index, revision in enumerate((BASE, head, newer, rebased), 1)}
 
+    contents: dict[str, bytes] = {}
+
     def blob(path: str, content: bytes, mode: str = "100644") -> dict[str, str]:
-        return {"path": path, "type": "blob", "mode": mode, "sha": hashlib.sha256(content).hexdigest()[:40]}
+        sha = hashlib.sha256(content).hexdigest()[:40]
+        contents[sha] = content
+        return {"path": path, "type": "blob", "mode": mode, "sha": sha}
 
     before = blob("file", b"original")
     after = blob("file", b"new\n")
@@ -262,6 +267,11 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         revision = request.url.path.split("/")[-1]
+        if revision in contents:
+            data = contents[revision]
+            return httpx2.Response(
+                200, json={"sha": revision, "content": base64.b64encode(data).decode(), "encoding": "base64", "size": len(data)}
+            )
         if revision in trees:
             return httpx2.Response(200, json={"sha": revision, "tree": {"sha": trees[revision]}, "parents": []})
         rows = next(files[key] for key, tree in trees.items() if tree == revision)
@@ -269,8 +279,7 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
 
     with GitHub(transport=httpx2.MockTransport(respond)) as client:
         host = MergeHost(client, FIXTURE)
-        reviewed = host.contribution(BASE, head)
-        assert reviewed and host.contribution(newer, rebased) == reviewed
+        assert host.same_change(BASE, head, newer, rebased)
         for changed in (
             blob("file", b"new \n"),
             blob("file", b"new\0"),
@@ -279,9 +288,12 @@ def test_only_the_prs_own_file_changes_survive_a_base_update() -> None:
             blob("file", b"original"),
         ):
             files[rebased] = [changed, unrelated]
-            assert host.contribution(newer, rebased) != reviewed
+            assert not host.same_change(BASE, head, newer, rebased)
         files[rebased] = [after, unrelated]
         files[newer] = [blob("file", b"other original"), unrelated]
-        assert host.contribution(newer, rebased) != reviewed
+        assert not host.same_change(BASE, head, newer, rebased)
+        files[newer] = [blob("file", b"header\noriginal"), unrelated]
+        files[rebased] = [blob("file", b"header\nnew\n"), unrelated]
+        assert host.same_change(BASE, head, newer, rebased)
         truncated = True
-        assert not host.contribution(newer, rebased)
+        assert not host.same_change(BASE, head, newer, rebased)

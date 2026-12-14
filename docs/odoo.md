@@ -97,7 +97,9 @@ For a fixture with a separate Client, wait for the change’s CI to pass and wei
 
 Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. A decline leaves the change without approval. An administrator can prepare the current preview again.
 
-An administrator refreshes the change and selects **Merge change**. If the branch is behind, the author brings it up to date and CI checks the new head. Launchplane compares each version against its own merge base using the before and after Git file identities and modes. Changes to other files on the default branch leave approval intact. A difference, including whitespace or binary content, or an unverified comparison requires a fresh review. Changes elsewhere in a touched file can also require review because the file identities differ. Retrying a merge uses the same approval and checks the current test merge. Production still requires acceptance of one exact build and follows the Client’s calendar.
+An administrator refreshes the change and selects **Merge change**. If the branch is behind, the author brings it up to date and CI checks the new head. Launchplane compares each version against its own merge base. It checks Git file identities and modes. When the default branch also edits a text file in the change, Launchplane checks whether the same edits still apply to the corresponding lines. A difference, including whitespace or binary content, or an unverified comparison requires a fresh review. Retrying a merge uses the same approval and checks the current test merge. Production still requires acceptance of one exact build and follows the Client’s calendar.
+
+After upgrading, prepare any unanswered reviews from the timed review screen again. Launchplane retains pending merge attempts for recovery.
 
 During onboarding, set the calendar and time zone under **Release hours** on the product's Client card. Take the hours from the product's Odoo company calendar and cross-check them with staff hours in People. The test bed uses its own fixture calendars.
 

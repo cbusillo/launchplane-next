@@ -61,7 +61,6 @@ class MergeReceipt(models.Model):
     product_id = fields.Many2one("launchplane.product", ondelete="restrict")
     client_id = fields.Many2one("res.partner", ondelete="restrict")
     preview_build = fields.Char()
-    contribution = fields.Char()
     approved_by_id = fields.Many2one("res.users", ondelete="restrict")
     declined_by_id = fields.Many2one("res.users", ondelete="restrict")
     review_id = fields.Many2one("launchplane.merge.receipt", ondelete="restrict")
@@ -133,6 +132,10 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
     return row, source
 
 
+def merge_receipts(env: api.Environment) -> MergeReceipt:
+    return records(env(su=True), MergeReceipt)
+
+
 def in_flight(receipts: MergeReceipt, fixture: MergeFixture) -> MergeReceipt:
     return receipts.search(
         [("repository", "=", str(fixture.repository_id)), ("finished", "=", False), ("tree", "!=", False)], limit=1
@@ -140,21 +143,8 @@ def in_flight(receipts: MergeReceipt, fixture: MergeFixture) -> MergeReceipt:
 
 
 def current_review(env: api.Environment, fixture: MergeFixture, number: int) -> MergeReceipt:
-    return (
-        records(env, MergeReceipt)
-        .sudo()
-        .search(
-            [
-                ("repository", "=", str(fixture.repository_id)),
-                ("change", "=", number),
-                ("tree", "=", False),
-                "|",
-                ("finished", "=", False),
-                ("landed", "!=", False),
-            ],
-            order="id desc",
-            limit=1,
-        )
+    return merge_receipts(env).search(
+        [("repository", "=", str(fixture.repository_id)), ("change", "=", number), ("tree", "=", False)], order="id desc", limit=1
     )
 
 
@@ -176,10 +166,8 @@ def approved(review: MergeReceipt) -> Result:
     return Result("approved", "The Client approved this change.", "Administrator", status=HTTPStatus.OK, review=review.ids[0])
 
 
-def matches_review(review: MergeReceipt, change: Change, base: str, contribution: str) -> bool:
-    return review.target == change.target and (
-        (review.base, review.head) == (base, change.head) or bool(contribution and review.contribution == contribution)
-    )
+def matches_review(host: MergeHost, review: MergeReceipt, change: Change, base: str) -> bool:
+    return review.target == change.target and host.same_change(str(review.base), str(review.head), base, change.head)
 
 
 def preview_build(env: api.Environment, product: Product, number: int) -> str | None:
@@ -206,41 +194,37 @@ def record_client_review(
     source: Publisher,
     change: Change,
     base: str,
-    contribution: str,
+    existing: MergeReceipt,
+    unchanged: bool,
     build: str,
 ) -> Result:
     row, current_source = fixture_source(env, fixture, str(product.name), internal=False)
     if (row.id, row["client_id"].id, current_source) != (product.id, product["client_id"].id, source):
         return waiting("The product or its Client changed. Prepare the preview again.")
     review = current_review(env, fixture, change.number)
-    if review:
-        if (review["product_id"], review["client_id"]) == (row, row["client_id"]) and matches_review(
-            review, change, base, contribution
-        ):
+    if review != existing:
+        return waiting("The review changed. Refresh the change before asking again.")
+    if review and not review.finished:
+        if (review["product_id"], review["client_id"]) == (row, row["client_id"]) and unchanged:
             if review["approved_by_id"]:
                 return approved(review)
             if (review.head, review.preview_build) == (change.head, build):
                 return waiting_on_review(review)
         review.write({"finished": True})
-    review = (
-        records(env, MergeReceipt)
-        .sudo()
-        .create(
-            {
-                "repository": str(fixture.repository_id),
-                "product_id": row.id,
-                "client_id": row["client_id"].id,
-                "change": change.number,
-                "target": change.target,
-                "head": change.head,
-                "base": base,
-                "contribution": contribution,
-                "preview_build": build,
-                "reason": "Review the tested preview before merging.",
-                "actor_id": env.uid,
-                "finished": False,
-            }
-        )
+    review = merge_receipts(env).create(
+        {
+            "repository": str(fixture.repository_id),
+            "product_id": row.id,
+            "client_id": row["client_id"].id,
+            "change": change.number,
+            "target": change.target,
+            "head": change.head,
+            "base": base,
+            "preview_build": build,
+            "reason": "Review the tested preview before merging.",
+            "actor_id": env.uid,
+            "finished": False,
+        }
     )
     return waiting_on_review(review)
 
@@ -267,7 +251,8 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
             if not publication:
                 return waiting("Waiting for a verified build of this change.", "CI")
             base = host.merge_base(change)
-            contribution = host.contribution(base, change.head)
+            existing = current_review(env, fixture, number)
+            unchanged = bool(existing and not existing.finished and matches_review(host, existing, change, base))
         serving = preview_build(env, row, number)
         if serving is None:
             return waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
@@ -277,7 +262,9 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
             if not lock_repository(env(cr=guard), fixture.repository_id):
                 return waiting("Another change is being prepared. Retry the preview.", "Launchplane")
             with env.registry.cursor() as cursor:
-                return record_client_review(env(cr=cursor), fixture, row, source, change, base, contribution, publication.build)
+                return record_client_review(
+                    env(cr=cursor), fixture, row, source, change, base, existing, unchanged, publication.build
+                )
     except (MergeRefused, ProductError, Refused) as error:
         return waiting(str(error))
     except (GitHostError, inventory.InventoryUnavailable, OperationalError) as error:
@@ -285,7 +272,7 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
 
 
 def client_review(env: api.Environment, number: int | None = None) -> MergeReceipt:
-    receipts = records(env, MergeReceipt).sudo()
+    receipts = merge_receipts(env)
     if env.su or current.session.uid != env.uid or "Authorization" in current.httprequest.headers:
         return receipts.browse()
     if not env.user["active"] or not has_group(env, "launchplane.group_client") or has_group(env, "launchplane.group_agent"):
@@ -312,7 +299,9 @@ def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result
     if change.readiness == MergeReadiness.CONFLICT:
         return waiting("The change has conflicts.", "Change author")
     if change.readiness == MergeReadiness.BEHIND:
-        return None if preview else waiting("The change is behind the default branch.", "Change author")
+        if not preview:
+            return waiting("The change is behind the default branch.", "Change author")
+        return None if host.checks_passed(change) else waiting("Waiting for checks on this head.", "CI or change author")
     if change.readiness == MergeReadiness.REQUIREMENTS:
         if host.waiting_for_review(change):
             return waiting("Waiting for required host review.", "Required reviewer")
@@ -352,8 +341,8 @@ def landed_change(host: MergeHost, change: Change, head: str, receipt: MergeRece
     return landed
 
 
-def finish(receipt: MergeReceipt, landed: str = "", *, verified: bool = False) -> None:
-    if verified and receipt["review_id"]:
+def finish(receipt: MergeReceipt, landed: str = "") -> None:
+    if landed and receipt["review_id"]:
         receipt["review_id"].write({"finished": True, "landed": landed})
     receipt.write({"finished": True, "landed": landed})
     receipt.env.cr.commit()  # pyright: ignore[reportUnknownMemberType]
@@ -376,7 +365,7 @@ def settle_unmerged(receipt: MergeReceipt, change: Change) -> None:
 def run_merge(
     env: api.Environment, host: MergeHost, source: Publisher, number: int, head: str, reason: str, review: MergeReceipt
 ) -> Result:
-    receipts = records(env, MergeReceipt).sudo()
+    receipts = merge_receipts(env)
     repository = [("repository", "=", str(host.fixture.repository_id))]
     pending = in_flight(receipts, host.fixture)
     change = host.change(pending.change if pending else number)
@@ -392,9 +381,9 @@ def run_merge(
             pending = receipts.browse()
     if change.merged:
         if not pending and change.candidate:
-            pending = receipts.search(
-                [*repository, ("change", "=", number), ("tree", "!=", False), ("landed", "=", change.candidate)], limit=1
-            )
+            pending = receipts.search([*repository, ("change", "=", number), ("tree", "!=", False)], order="id desc", limit=1)
+        if review and not pending:
+            return waiting("The change merged without a recorded test tree. Check the landing.")
         result = reconcile(host, change, head, pending)
     else:
         result = evaluate_attempt(receipts, host, source, change, head, reason, review)
@@ -406,11 +395,11 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
     landed = landed_change(host, change, expected, receipt)
     if isinstance(landed, Result):
         if receipt and not receipt.finished and landed.status == HTTPStatus.CONFLICT:
-            finish(receipt, change.candidate)
+            finish(receipt)
         return landed
     result = succeeded(landed, already=already)
-    if receipt and not receipt.finished:
-        finish(receipt, landed.revision, verified=True)
+    if receipt and not receipt.landed:
+        finish(receipt, landed.revision)
         try:
             host.delete_branch(change, landed.parents[1])
         except GitHostError:
@@ -435,7 +424,7 @@ def reserve_merge(
             return waiting("Another merge is in progress for this repository.", "Launchplane")
         with env.registry.cursor() as cursor:
             journal = env(cr=cursor)
-            receipts = records(journal, MergeReceipt).sudo()
+            receipts = merge_receipts(journal)
             if in_flight(receipts, fixture):
                 return waiting("Another merge is in progress for this repository.", "Launchplane")
             product, current_source = fixture_source(journal, fixture, fixture.product, internal=not review)
@@ -474,10 +463,7 @@ def evaluate_attempt(
     if isinstance(checked, Result):
         return checked
     if review:
-        contribution = (
-            "" if (review.base, review.head) == (change.base, change.head) else host.contribution(change.base, change.head)
-        )
-        if not matches_review(review, change, change.base, contribution):
+        if not matches_review(host, review, change, change.base):
             return waiting("The approved change differs or could not be compared. Prepare a new preview review.")
         reason = "The Client approved this change."
     if not head:
@@ -490,11 +476,11 @@ def evaluate_attempt(
         host.merge(change)
     except MergeRefused as error:
         with env.registry.cursor() as cursor:
-            finish(records(env(cr=cursor), MergeReceipt).sudo().browse(reserved))
+            finish(merge_receipts(env(cr=cursor)).browse(reserved))
         return waiting(str(error))
     observed = host.change(change.number)
     with env.registry.cursor() as cursor:
-        receipt = records(env(cr=cursor), MergeReceipt).sudo().browse(reserved)
+        receipt = merge_receipts(env(cr=cursor)).browse(reserved)
         if not observed.merged:
             settle_unmerged(receipt, observed)
         return reconcile(host, observed, head, receipt, already=False)
@@ -513,7 +499,11 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
             return waiting("Give the reason this change is internal.")
         if not internal:
             review = current_review(env, fixture, number)
-            if not review or (review["product_id"], review["client_id"]) != (row, row["client_id"]):
+            if (
+                not review
+                or (review.finished and not review.landed)
+                or (review["product_id"], review["client_id"]) != (row, row["client_id"])
+            ):
                 return waiting("Prepare this change for Client review.")
             if not review["approved_by_id"]:
                 return waiting_on_review(review)
@@ -587,6 +577,14 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
     )
 
 
+def review_response(number: int, screen: str, result: Result) -> http.Response:
+    if screen and result.status == HTTPStatus.OK:
+        return http.request.redirect(f"/change-reviews/{number}")  # pyright: ignore[reportUnknownMemberType]
+    if screen and (review := client_review(current.env, number)):
+        return show_review(review, result)
+    return json_response(asdict(result), result.status)
+
+
 class Changes(http.Controller):
     @http.route("/products/changes", type="http", auth="user", methods=["GET"])
     def open_change(self, product: str = "", number: str = "", **_other: str) -> http.Response:
@@ -608,6 +606,8 @@ class Changes(http.Controller):
         if not 0 < change < 10**9:
             return json_response({"error": "Name a change to review."}, HTTPStatus.UNPROCESSABLE_ENTITY)
         result = prepare_client_review(current.env, product, change)
+        if screen and result.outcome == "approved":
+            return self.detail(product, change)
         if screen and result.status != HTTPStatus.FORBIDDEN:
             return show_change(product, change, result)
         return json_response(asdict(result), result.status)
@@ -627,20 +627,12 @@ class Changes(http.Controller):
     @http.route("/change-reviews/<int:number>/approve", type="http", auth="user", methods=["POST"], csrf=True)
     def approve(self, number: int, head: str = "", build: str = "", screen: str = "", **_other: str) -> http.Response:
         result = decide_review(current.env, number, head, build, approve=True)
-        if screen and result.status == HTTPStatus.OK:
-            return http.request.redirect(f"/change-reviews/{number}")  # pyright: ignore[reportUnknownMemberType]
-        if screen and (review := client_review(current.env, number)):
-            return show_review(review, result)
-        return json_response(asdict(result), result.status)
+        return review_response(number, screen, result)
 
     @http.route("/change-reviews/<int:number>/decline", type="http", auth="user", methods=["POST"], csrf=True)
-    def decline(self, number: int, head: str = "", build: str = "", **_other: str) -> http.Response:
+    def decline(self, number: int, head: str = "", build: str = "", screen: str = "", **_other: str) -> http.Response:
         result = decide_review(current.env, number, head, build, approve=False)
-        if result.status == HTTPStatus.OK:
-            return http.request.redirect(f"/change-reviews/{number}")  # pyright: ignore[reportUnknownMemberType]
-        if review := client_review(current.env, number):
-            return show_review(review, result)
-        return json_response(asdict(result), result.status)
+        return review_response(number, screen, result)
 
     @http.route("/products/<product>/changes/<int:change>/merge", type="http", auth="user", methods=["POST"], csrf=True)
     def merge(self, product: str, change: int, head: str = "", reason: str = "", screen: str = "", **_other: str) -> http.Response:

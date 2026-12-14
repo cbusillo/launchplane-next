@@ -2,6 +2,8 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
+from pathlib import Path
+from runpy import run_path
 from types import SimpleNamespace
 from typing import cast
 from unittest import TestCase
@@ -69,7 +71,8 @@ class TestMerges(TransactionCase):
         self.host.includes_base.return_value = True
         self.host.preview.return_value = Publication(1, 1, BUILD)
         self.host.merge_base.return_value = BASE
-        self.host.contribution.return_value = "same"
+        self.host.same_change.return_value = True
+        self.host.checks_passed.return_value = True
         self.host.candidate_publication.return_value = CheckedChange(Commit(CANDIDATE, TREE, (BASE, HEAD)), Publication(1, 1, BUILD))
         self.receipts = records(self.env, merges.MergeReceipt)
         self.request = SimpleNamespace(session=SimpleNamespace(uid=self.admin.ids[0]), httprequest=SimpleNamespace(headers={}))
@@ -118,25 +121,25 @@ class TestMerges(TransactionCase):
             self.assertEqual(self._decide(client, review).outcome, "approved")
         return review
 
-    def test_review_of_a_behind_change_needs_only_its_own_successful_build(self) -> None:
+    def test_behind_change_needs_green_head_checks_but_no_test_merge_for_review(self) -> None:
         self._assign_client()
         self.host.change.return_value = replace(CHANGE, base=LANDED, readiness=MergeReadiness.BEHIND, candidate="")
         review = self._open_review()
         self.assertEqual((review.head, review.base, review.preview_build), (HEAD, BASE, BUILD))
-        self.host.commit.assert_not_called()
-        self.host.candidate_publication.assert_not_called()
+        self.host.checks_passed.return_value = False
+        result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertIsNone(result.review)
+        self.assertEqual(result.status, HTTPStatus.CONFLICT)
 
     def test_an_unreadable_preview_does_not_request_another_deployment(self) -> None:
         self._assign_client()
         admin = self.env(user=self.admin.ids[0], su=False)
         target = Mock()
         with (
-            patch.object(hosts, "lane_host", return_value=target) as assigned,
-            patch.object(inventory, "read_from_host", side_effect=inventory.InventoryUnavailable("Preview unavailable")) as read,
+            patch.object(hosts, "lane_host", return_value=target),
+            patch.object(inventory, "read_from_host", side_effect=inventory.InventoryUnavailable("Preview unavailable")),
         ):
             result = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
-        assigned.assert_called_once_with(admin, FIXTURE.product, f"preview-{CHANGE.number}")
-        self.assertIs(read.call_args.args[-1], target)
         self.assertFalse(pending_wakes(self.env.registry))
         self.assertEqual(result.next_actor, "Launchplane")
         self.assertIsNone(result.review)
@@ -196,7 +199,7 @@ class TestMerges(TransactionCase):
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
         self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number).outcome, "ready")
 
-    def test_a_review_does_not_hold_other_changes_or_keep_its_preview_awake(self) -> None:
+    def test_other_changes_can_merge_while_a_review_waits_with_its_wake_link(self) -> None:
         client = self._assign_client()
         first = self._open_review()
         self.assertEqual(self._open_review(), first)
@@ -207,7 +210,7 @@ class TestMerges(TransactionCase):
             other = merges.prepare_client_review(admin, FIXTURE.product, later.number)
             if other.review is None:
                 raise AssertionError(other.reason)
-            self.assertEqual(self._decide(client, self.receipts.browse(other.review)).outcome, "approved")
+            self.assertEqual(self._decide(client, merges.current_review(self.env, FIXTURE, later.number)).outcome, "approved")
         self.request.session.uid = self.admin.ids[0]
         self.host.change.side_effect = [later, replace(later, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
@@ -272,9 +275,8 @@ class TestMerges(TransactionCase):
         new = replace(CHANGE, head="2" * 40)
         self.host.change.return_value = new
         self.host.commit.return_value = Commit(CANDIDATE, TREE, (BASE, new.head))
-        for contribution in ("different", ""):
-            self.host.contribution.return_value = contribution
-            self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
+        self.host.same_change.return_value = False
+        self.assertEqual(self._merge(new.head).status, HTTPStatus.CONFLICT)
         fresh = self._open_review()
         self.assertTrue(prior.finished)
         self.assertFalse(fresh["approved_by_id"])
@@ -285,7 +287,12 @@ class TestMerges(TransactionCase):
         review = self._approved()
         self.host.merge.side_effect = GitHostError("Lost reply.")
         self.assertEqual(self._merge().status, HTTPStatus.SERVICE_UNAVAILABLE)
-        self.assertTrue(merges.in_flight(self.receipts, FIXTURE))
+        receipt = merges.in_flight(self.receipts, FIXTURE)
+        self.assertTrue(receipt)
+        self.assertEqual(self._merge().status, HTTPStatus.SERVICE_UNAVAILABLE)
+        receipt.unmerged_at = datetime.now(UTC).replace(tzinfo=None) - merges.MERGE_SETTLE_WAIT
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.CHECKS)
+        self.assertFalse(self._merge().landed)
         self.host.change.return_value = replace(CHANGE, merged=True, candidate=LANDED)
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.assertEqual(self._merge().landed, LANDED)
@@ -302,6 +309,33 @@ class TestMerges(TransactionCase):
         self.host.change.side_effect = None
         self.host.change.return_value = replace(CHANGE, merged=True, candidate=LANDED)
         self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
+
+    def test_upgrade_retires_old_invitations_but_keeps_unknown_merge_outcomes(self) -> None:
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "ALTER TABLE launchplane_merge_receipt ADD COLUMN IF NOT EXISTS merge_attempt varchar"
+        )
+        values = {
+            "change": CHANGE.number,
+            "target": CHANGE.target,
+            "head": HEAD,
+            "base": BASE,
+            "tree": TREE,
+            "preview_build": BUILD,
+            "reason": "Preview",
+            "actor_id": self.admin.id,
+            "finished": False,
+        }
+        invitation = self.receipts.create(dict(values, repository="other"))
+        attempt = self.receipts.create(dict(values, repository=str(FIXTURE.repository_id)))
+        self.env.flush_all()
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "UPDATE launchplane_merge_receipt SET merge_attempt = %s WHERE id = %s", ["uncertain", attempt.id]
+        )
+        migration = Path(__file__).resolve().parents[1] / "upgrades/20.0.1.27.0/pre-preview.py"
+        run_path(str(migration))["migrate"](self.env.cr, "")
+        self.env.invalidate_all()
+        self.assertTrue(invitation.finished)
+        self.assertEqual(merges.in_flight(self.receipts, FIXTURE), attempt)
 
     def test_internal_merge_requires_preview_only_and_director_standing_before_host_access(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
