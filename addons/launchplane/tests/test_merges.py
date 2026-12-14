@@ -418,7 +418,8 @@ class TestMerges(TransactionCase):
         self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
         self.host.delete_branch.side_effect = GitHostError("Branch cleanup refused.")
-        result = merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Internal documentation")
+        with self.assertLogs(merges.__name__, level="WARNING"):
+            result = merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Internal documentation")
         self.assertEqual(result.outcome, "merged")
         self.assertEqual(result.landed, LANDED)
         self.assertTrue(result.next_actor)
