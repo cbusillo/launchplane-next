@@ -4,9 +4,10 @@ from datetime import UTC, datetime
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import NoReturn, cast
+from unittest.mock import Mock
 
 import pytest
-from docker.errors import APIError
+from docker.errors import APIError, NotFound
 from requests import Response
 
 from launchplane import container_host, job_egress
@@ -647,37 +648,50 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
     private.mkdir(parents=True)
     bot = Product(single_instance=True, health_path="/health")
     target = TARGET.model_copy(update={"published": True, "run": bot.run, "build": f"ghcr.io/test/shop@sha256:{'a' * 64}"})
-    for variable in (
-        "DISCORD_BLUE_GUILD_ID",
-        "DISCORD_BLUE_BOT_CHANNEL_ID",
-        "DISCORD_BLUE_SPAWNED_CHANNEL_ID",
-        "DISCORD_BLUE_AUTO_JOIN_USER_IDS",
-        "DISCORD_TOKEN",
-        "AGENT_SESSION_TOKEN",
-    ):
+    for variable in container_host.BOT_INPUTS:
         (private / variable).write_text(f"invented-{variable}")
     inputs = host.bot_inputs(target)
     assert inputs["DISCORD_TOKEN"] == (private / "DISCORD_TOKEN").read_text()
     assert set(inputs.values()) <= host.secrets_seen()
     preview = target.model_copy(update={"lane": "preview-42"})
     assert host.bot_inputs(preview) == inputs
-    earlier = RecordingContainer(
-        "earlier",
-        {container_host.TESTING_STATE: target.product},
-        [f"{name}={value}" for name, value in inputs.items()],
-        {},
-        status="exited",
+    volumes = Mock()
+    monkeypatch.setattr(docker, "volumes", volumes, raising=False)
+    volumes.get.side_effect = NotFound("empty host")
+
+    def create_volume(name: str, driver: str, labels: dict[str, str]) -> Mock:
+        volume = Mock(attrs={"Name": name, "Labels": labels, "Driver": driver})
+        volumes.get.side_effect = None
+        volumes.get.return_value = volume
+        return volume
+
+    volumes.create.side_effect = create_volume
+    monkeypatch.setattr(host.images, "ensure", Mock())
+    host.prepare_build(target)
+    assert all(value not in str(volumes.get.return_value.attrs) for value in inputs.values())
+    host.prepare_build(preview)
+    monkeypatch.setattr(host, "ensure_testing_egress", Mock(return_value="test-egress"))
+    options = host.bot_options(preview, host.instance_options(preview, "earlier", None, None))
+    assert options.volumes == {volumes.get.return_value.attrs["Name"]: target.run.files}
+    assert options.environment["DISCORD_BLUE_STATE_DIR"] == target.run.files
+    assert "test-egress" in options.networks
+    earlier = docker.containers.create(
+        options.image, None, name=options.container, labels=options.labels, environment=options.environment
     )
-    docker.containers.by_name[earlier.name] = earlier
+    earlier.status = "exited"
     for key in ("DISCORD_TOKEN", "DISCORD_BLUE_GUILD_ID"):
         (private / key).write_text("different-private-value")
         with pytest.raises(ContainerHostRefused) as refusal:
-            host.bot_inputs(preview)
+            host.prepare_build(preview)
         assert "different-private-value" not in str(refusal.value)
         with pytest.raises(ContainerHostRefused):
             host.start_part(earlier.name)
         assert not earlier.calls
         (private / key).write_text(inputs[key])
+    earlier.environment = []
+    with pytest.raises(ContainerHostRefused):
+        host.start_part(earlier.name)
+    earlier.environment = [f"{key}={value}" for key, value in inputs.items()]
     host.start_part(earlier.name)
     assert earlier.status == "running"
     for lane in ("production", "../testing"):

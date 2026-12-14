@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -131,6 +132,14 @@ ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
 BOT_GRACE_SECONDS: Final = 120
 TESTING_STATE: Final = "launchplane.testing-state"
+BOT_INPUTS: Final = (
+    "DISCORD_BLUE_GUILD_ID",
+    "DISCORD_BLUE_BOT_CHANNEL_ID",
+    "DISCORD_BLUE_SPAWNED_CHANNEL_ID",
+    "DISCORD_BLUE_AUTO_JOIN_USER_IDS",
+    "DISCORD_TOKEN",
+    "AGENT_SESSION_TOKEN",
+)
 DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
 DATABASE_DEADLINE_SECONDS: Final = 60
@@ -704,8 +713,7 @@ class ContainerHost:
     def prepare_build(self, target: LaneBuild) -> None:
         self.images.ensure(target.build, published=target.published)
         if target.run.files == BOT_STATE:
-            self.bot_inputs(target)
-            self.bot_volume(target.product)
+            self.bot_volume(target.product, self.bot_inputs(target), create=True)
 
     def bot_inputs(self, target: LaneBuild) -> dict[str, str]:
         if not target.published or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", target.build):
@@ -715,45 +723,35 @@ class ContainerHost:
         return self.rehearsal_inputs(target.product)
 
     def rehearsal_inputs(self, product: str) -> dict[str, str]:
-        fields = (
-            "DISCORD_BLUE_GUILD_ID",
-            "DISCORD_BLUE_BOT_CHANNEL_ID",
-            "DISCORD_BLUE_SPAWNED_CHANNEL_ID",
-            "DISCORD_BLUE_AUTO_JOIN_USER_IDS",
-            "DISCORD_TOKEN",
-            "AGENT_SESSION_TOKEN",
-        )
-        private = self.read_private_inputs(product, "testing", {key: key for key in fields})
-        with attempting(f"Checking the testing identity for {product}", self.address):
-            copies = self.client.containers.list(all=True, filters={"label": f"{TESTING_STATE}={product}"})
-            for copy in copies:
-                environment = checked(DOCKER_CONTAINER_DETAILS, copy.attrs, "testing identity").config.environment or []
-                if any(variable_value(environment, key) != private[key] for key in ("DISCORD_TOKEN", "DISCORD_BLUE_GUILD_ID")):
-                    raise ContainerHostRefused(
-                        f"{copy.name} uses a different bot or server. Restore the matching testing settings before handoff."
-                    )
-        return private
+        return self.read_private_inputs(product, "testing", {key: key for key in BOT_INPUTS})
 
-    def bot_volume(self, product: str) -> str:
+    def bot_volume(self, product: str, private: dict[str, str], *, create: bool = False) -> str:
         name = rehearsal_volume(product)
-        labels = {TESTING_STATE: product}
+        binding = hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256")
+        labels = {TESTING_STATE: product, "launchplane.testing-binding": binding.hex()}
         try:
             volume = self.client.volumes.get(name)
         except NotFound:
+            if not create:
+                raise ContainerHostRefused(
+                    f"Testing state {name} is missing. Check the original volume before restarting."
+                ) from None
             volume = self.client.volumes.create(name, driver="local", labels=labels)
         if volume.attrs.get("Labels") != labels or volume.attrs.get("Driver") != "local" or volume.attrs.get("Options"):
-            raise ContainerHostRefused(f"Cannot confirm that {name} is this product's private testing state.")
+            raise ContainerHostRefused(
+                f"Cannot match {name} to this testing bot and server. Check the settings or use a fresh isolated bed."
+            )
         return name
 
     def bot_options(self, target: LaneBuild, options: RunOptions) -> RunOptions:
         private = self.bot_inputs(target)
-        volume = self.bot_volume(target.product)
+        volume = self.bot_volume(target.product, private)
         egress = self.ensure_testing_egress(options.container, target.run.testing_web_endpoints)
         return replace(
             options,
             labels=options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
             volumes={volume: BOT_STATE},
-            environment=private | {"DISCORD_BLUE_STATE_DIR": BOT_STATE},
+            environment=options.environment | private | {"DISCORD_BLUE_STATE_DIR": BOT_STATE},
             networks=options.networks | {egress: []},
         )
 
@@ -1306,7 +1304,12 @@ class ContainerHost:
         with attempting(f"Starting {container}", self.address):
             found = self.client.containers.get(container)
             if TESTING_STATE in found.labels:
-                self.rehearsal_inputs(found.labels[TESTING_STATE])
+                product = found.labels[TESTING_STATE]
+                private = self.rehearsal_inputs(product)
+                self.bot_volume(product, private)
+                environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "testing identity").config.environment or []
+                if any(variable_value(environment, key) != value for key, value in private.items()):
+                    raise ContainerHostRefused(f"{container} has stale testing settings. Replace it with the approved build.")
             with sent(by, "start", container, already=found.status == "running"):
                 found.start()
 
