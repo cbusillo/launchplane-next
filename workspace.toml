@@ -5,6 +5,10 @@ tenant = "launchplane-next"
 name = "launchplane-next"
 python = "3.14"
 
+[build]
+odoo_version = "20.0"
+base_devtools_image = "ghcr.io/cbusillo/odoo-docker@sha256:59805b3d874e0d8950d412e34afd4b980810773f0361d135c02ada735102d9e9"
+
 [repos.tenant]
 name = "launchplane-next"
 path = "."

@@ -6,6 +6,66 @@ on:
     branches: [main]
 
 jobs:
+  addon-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: launchplane-next
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.0
+      - name: Read the Devkit pin
+        working-directory: launchplane-next
+        id: pins
+        run: |
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import tomllib
+          from pathlib import Path
+
+          devkit = tomllib.loads(Path("workspace.toml").read_text())["repos"]["devkit"]
+          print(f"repository={devkit['repository']}")
+          print(f"ref={devkit['ref']}")
+          PYTHON
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.pins.outputs.repository }}
+          ref: ${{ steps.pins.outputs.ref }}
+          path: odoo-devkit
+          persist-credentials: false
+      - name: Read the shared addon revisions used by the product build
+        id: addons
+        run: |
+          uv --directory odoo-devkit run --locked python - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          from pathlib import Path
+
+          from odoo_devkit.manifest import load_workspace_manifest
+
+          manifest = load_workspace_manifest(Path("../launchplane-next/workspace.toml").resolve())
+          for repo in (manifest.shared_addons_repo, *manifest.addon_repos):
+              print(f"{repo.build_context}={repo.ref}")
+          PYTHON
+      - uses: actions/checkout@v7
+        with:
+          repository: cbusillo/odoo-shared-addons
+          ref: ${{ steps.addons.outputs.shared }}
+          path: odoo-shared-addons
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the pinned sign-in addon
+        working-directory: odoo-shared-addons
+        env:
+          AUTHENTIK_REF: ${{ steps.addons.outputs.authentik }}
+        run: git restore --source="${AUTHENTIK_REF:?}" --staged --worktree -- authentik_sso
+      - uses: ./odoo-devkit/.github/actions/addon-tests
+        with:
+          tenant: launchplane-next
+          addons-root: launchplane-next/addons
+          support-root: odoo-shared-addons
+          command-metadata: launchplane-next/.github/github.json
+          output: ${{ runner.temp }}/addon-tests
+
   checks:
     runs-on: ubuntu-latest
     env:
