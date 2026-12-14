@@ -740,31 +740,28 @@ class BedLanes(Lanes):
         product = self.operation_product(target.product, generation)
         if product.odoo is None:
             return None
-        with self.store.turn(target.product, "testing") as held:
-            if held is None:
-                raise Waiting("Testing is changing. The preview will use its data after that move finishes.")
-            holds_turn: Callable[[], bool] = held
-            source = self.testing_source(target.product)
-            if source is None:
-                return None
-            self.check_deployment_room(target.product, target.lane, product, witness)
-            self.scratch.discard_restores(target.product, target.lane, generation)
-            prepared = target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision})
-            fresh = FreshNames(self.name_fresh(prepared).container, f"preview-{generation}-{attempt}")
+        source = self.testing_source(target.product)
+        if source is None:
+            return None
+        self.check_deployment_room(target.product, target.lane, product, witness)
+        self.scratch.discard_restores(target.product, target.lane, generation)
+        prepared = target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision})
+        fresh = FreshNames(self.name_fresh(prepared).container, f"preview-{generation}-{attempt}")
 
-            def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Decision:
-                if not holds_turn():
-                    raise Waiting("The preview lost its turn to read testing data.")
-                move = self.release(judged, done, prepared, product, generation, attempt, witness, fresh=fresh)
-                return decide_refresh(move, cancel, source)
+        def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Decision:
+            move = self.release(judged, done, prepared, product, generation, attempt, witness, fresh=fresh)
+            return decide_refresh(move, cancel, source)
 
-            def take(action: Action, by: Witness) -> HostEvent:
-                if isinstance(action, RestoreDataSet):
-                    self.scratch.restore_data_set(action)
-                    return action
+        def take(action: Action, by: Witness) -> HostEvent:
+            if not isinstance(action, RestoreDataSet):
                 return self.take(action, by)
+            with self.store.turn(target.product, "testing") as held:
+                if held is None or self.testing_source(target.product) != source or not held():
+                    raise Waiting("Testing is changing. The preview will retry from the current checked copy.")
+                self.scratch.restore_data_set(action)
+                return action
 
-            return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
+        return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
     def testing_source(self, product: str) -> Snapshot | None:
         from .hosts import lane_host

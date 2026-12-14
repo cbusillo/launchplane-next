@@ -24,7 +24,7 @@ from requests import Response
 
 import launchplane.git_host as git_host
 import launchplane.instance as instance
-from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
+from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped, Take
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -46,7 +46,7 @@ from launchplane.product import Database
 from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Refused, Stands
 from launchplane.secret_boundary import JsonValue
-from launchplane.steps import Outcome, Switch, Switched
+from launchplane.steps import Outcome, PrepareBuild, RestoreDataSet, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
@@ -1593,6 +1593,51 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
         ):
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), fresh)
+
+    def test_preview_holds_testing_only_while_copying_its_files(self) -> None:
+        host = Mock()
+        lanes = BedLanes(host, Mock(), self.store)
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        source = self.proof.snapshot
+        restore = RestoreDataSet(source, target.product, target.lane, "preview-copy", "generation")
+        busy = False
+
+        @contextmanager
+        def turn(_product: str, _lane: str) -> Generator[Held]:
+            nonlocal busy
+            busy = True
+            try:
+                yield lambda: busy
+            finally:
+                busy = False
+
+        def exercise(_read: object, _judge: object, _decide: object, take: Take, _witness: Witness) -> Mock:
+            take(PrepareBuild(target), NOBODY)
+            take(restore, NOBODY)
+            take(Switch("site", "candidate", "generation", 1), NOBODY)
+            return Mock()
+
+        outside: list[bool] = []
+        copied: list[bool] = []
+
+        def restoring(_action: RestoreDataSet) -> None:
+            copied.append(busy)
+
+        def taking(*_args: object) -> None:
+            outside.append(busy)
+
+        host.restore_data_set.side_effect = restoring
+        with (
+            patch.object(self.store, "turn", turn),
+            patch.object(lanes, "operation_product", return_value=Mock(settings_revision="revision")),
+            patch.object(lanes, "testing_source", return_value=source),
+            patch.object(lanes, "check_deployment_room"),
+            patch.object(lanes, "take", side_effect=taking),
+            patch.object(self_move, "settle", exercise),
+        ):
+            lanes.new_preview(target, "generation", 1, NOBODY)
+        self.assertEqual(copied, [True])
+        self.assertEqual(outside, [False, False])
 
     def test_refresh_switch_rechecks_the_source_while_holding_production_turn(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "overlap")
