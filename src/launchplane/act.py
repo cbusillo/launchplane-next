@@ -224,7 +224,7 @@ class Cancelled(Exception):
 
 @dataclass
 class ReleaseWriteCheck:
-    save: Callable[[str], None]
+    save: Callable[[str], str | None]
     verify: Callable[[str], None]
     verified: bool = False
 
@@ -793,9 +793,14 @@ class Lanes:
         first_production: bool = False,
     ) -> Event:
         if action.empty_data:
-            return self.take_release_close(
-                partial(self.take, behind_back_soon=False), action, witness, forward, check_host_backup, None
-            )
+            self.require_release_close(forward() if forward else None)
+            if check_host_backup is not None:
+                check_host_backup()
+            if writes:
+                self.require_release_close(writes.save(""))
+            elif forward:
+                self.require_release_close(forward())
+            return self.take(action, witness, behind_back_soon=False)
         if writes is None or action.write_database is None:
             return steps.GiveUp("The candidate database could not be identified to save its write position.")
         try:
@@ -804,19 +809,32 @@ class Lanes:
             if first_production:
                 raise Stopped(str(error)) from error
             return steps.GiveUp(str(error))
-        try:
-            if check_host_backup is not None:
-                check_host_backup()
-        except HostBackupWaiting as error:
-            if first_production:
-                raise
-            return steps.BackupDeferred(str(error), error.refusal)
+        return self.switch_database(action, witness, writes, position, forward, check_host_backup, first_production)
+
+    def switch_database(
+        self,
+        action: steps.Switch,
+        witness: Witness,
+        writes: ReleaseWriteCheck,
+        position: str,
+        forward: Callable[[], str | None] | None,
+        check_host_backup: Callable[[], None] | None,
+        first_production: bool,
+    ) -> Event:
         refusal = forward() if forward else None
+        if not refusal:
+            try:
+                if check_host_backup is not None:
+                    check_host_backup()
+            except HostBackupWaiting as error:
+                if first_production:
+                    raise
+                return steps.BackupDeferred(str(error), error.refusal)
+            refusal = writes.save(position)
         if first_production:
             self.require_release_close(refusal)
         elif refusal:
             return steps.GiveUp(refusal)
-        writes.save(position)
         return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
 
     def release(

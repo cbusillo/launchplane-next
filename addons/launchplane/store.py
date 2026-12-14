@@ -711,28 +711,32 @@ class RequestStore:
     def release_permission(self, generation: str) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            product = row["product_id"]
-            if not product:
-                return "Production needs a recorded Client decision."
-            review_lock(product)
-            try:
-                release = self.resolve_release(row)
-            except Refused as error:
-                return str(error)
-            if release is None:
-                return "Production needs a recorded Client decision."
-            review = records(env, ReleaseReview).browse(release.review_id)
-            original = row["rollback_of_id"]
-            if original:
-                if not self.client_rejected_hotfix(row) and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
-                    return "The rollback needs a recorded start from the Director or the Client's hotfix rejection."
-            elif review.temporary_hotfix and (
-                review.decision == "reject" or not is_director(env(user=row["asked_by_id"].ids[0], su=False))
-            ):
-                return "The temporary hotfix needs a recorded start from the Director."
-            if row.stands == Stands.REPLACED:
-                return "A newer accepted release replaced this request."
-            return self.release_refusal(product, review)
+            return self.check_release(row)
+
+    def check_release(self, row: MoveRequest) -> str | None:
+        env = row.env
+        product = row["product_id"]
+        if not product:
+            return "Production needs a recorded Client decision."
+        review_lock(product)
+        try:
+            release = self.resolve_release(row)
+        except Refused as error:
+            return str(error)
+        if release is None:
+            return "Production needs a recorded Client decision."
+        review = records(env, ReleaseReview).browse(release.review_id)
+        original = row["rollback_of_id"]
+        if original:
+            if not self.client_rejected_hotfix(row) and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
+                return "The rollback needs a recorded start from the Director or the Client's hotfix rejection."
+        elif review.temporary_hotfix and (
+            review.decision == "reject" or not is_director(env(user=row["asked_by_id"].ids[0], su=False))
+        ):
+            return "The temporary hotfix needs a recorded start from the Director."
+        if row.stands == Stands.REPLACED:
+            return "A newer accepted release replaced this request."
+        return self.release_refusal(product, review)
 
     def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
         env = review.env
@@ -846,10 +850,13 @@ class RequestStore:
             name = row.release_original or None
             verified = bool(row.release_rollback_verified)
 
-        def save(position: str) -> None:
+        def save(position: str) -> str | None:
             with self.transaction() as transaction:
                 release = records(transaction, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+                if refusal := self.check_release(release):
+                    return refusal
                 release.write({"release_write_position": position, "release_switch_sent": True})
+                return None
 
         def verify(position: str) -> None:
             with self.transaction() as transaction:

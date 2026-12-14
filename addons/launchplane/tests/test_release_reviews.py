@@ -1647,6 +1647,7 @@ class TestReleaseReviews(HttpCase):
         self.product.with_user(self._director()).write({"production_use": PRELAUNCH})
         release = self._queue_prelaunch_release()
         lanes = BedLanes(Mock(), Mock(), self.store)
+        _, writes = self.store.release_recovery(str(release.generation))
         active = False
 
         @contextmanager
@@ -1667,9 +1668,9 @@ class TestReleaseReviews(HttpCase):
             cast(TestCase, self).assertRaises(RefreshWaiting),
         ):
             lanes.switch_with_write_position(
-                Mock(empty_data=True),
+                Switch("fixture", "candidate", str(release.generation), 1, empty_data=True),
                 Witness(generation=str(release.generation), attempt=1),
-                None,
+                writes,
                 forward=partial(self.store.release_permission, str(release.generation)),
                 check_host_backup=check,
             )
@@ -2013,7 +2014,14 @@ class TestReleaseReviews(HttpCase):
             another = release_reviews.prepare_review(self.env, self.product, BUILD, "Another invitation")
             row = records(self.env, MoveRequest).browse(accepted.json()["request"])
             _, writes = self.store.release_recovery(str(row.generation))
-            writes.save("0/1000")
+            lanes = BedLanes(Mock(), Mock(), self.store)
+            generation = str(row.generation)
+            switch = Switch("fixture", "candidate", generation, 1, empty_data=True)
+            with (
+                patch.object(lanes, "take", side_effect=ContainerHostError("Lost the reply")),
+                TestCase.assertRaises(cast(TestCase, self), ContainerHostError),
+            ):
+                lanes.switch_with_write_position(switch, NOBODY, writes, forward=partial(self.store.release_permission, generation))
             refused = self._post("reject", number=another, reason="Keep the current build")
         self.assertEqual(refused.status_code, 409)
         page = self.url_open("/release-reviews").text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
