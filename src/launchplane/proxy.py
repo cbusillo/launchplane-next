@@ -12,11 +12,11 @@ from html.parser import HTMLParser
 from importlib.resources import files
 from math import ceil
 from pathlib import PurePosixPath
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar, TCPConnector
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.container_host import AddressCheck, FileRead, HelperContainer, RunCheck
 from launchplane.docker_answers import CommandResult, ContainerHostError, InventoryDeadline, observing
@@ -106,6 +106,13 @@ POLL_SECONDS: Final = 0.5
 
 class ProxyError(Exception):
     pass
+
+
+class Heartbeat(BaseModel):
+    status: Literal["ok"]
+    discord: Literal["ok"] = Field(validation_alias=AliasPath("components", "discord", "status"))
+    reason: Literal["recent_ack"] = Field(validation_alias=AliasPath("components", "discord", "gateway", "reason"))
+    handover: Literal["initial", "caught_up"] = Field(validation_alias=AliasPath("components", "discord", "handover", "status"))
 
 
 class CheckFailed(Exception):
@@ -786,6 +793,23 @@ wget -q -O - -T "$1" "$2" | awk '
                 if page:
                     self.check_page(container, port, health_path)
                 return
+            self.sleep(POLL_SECONDS)
+
+    def heartbeat(self, container: str, path: str, port: int, *, wait: bool) -> None:
+        deadline = self.clock() + (90 if wait else 0)
+        url = instance_url(container, port) + path
+        while True:
+            result = self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "-", "-T", "3", url])
+            if result.succeeded:
+                try:
+                    Heartbeat.model_validate_json(result.output)
+                    return
+                except ValidationError:
+                    reason = "The heartbeat is missing or stale, or planned catch-up did not finish."
+            else:
+                reason = "The private heartbeat endpoint did not answer successfully."
+            if self.clock() >= deadline:
+                raise CheckFailed(f"{container}: {reason}")
             self.sleep(POLL_SECONDS)
 
     def check_instance(

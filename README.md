@@ -380,11 +380,9 @@ Launchplane must release its own web and worker build on a test bed through the 
 10. Testing serves until the replacement passes. The switch may sign testers out and lose unsaved work. Existing previews keep their edits. New previews copy refreshed testing. A hold has no timer. A testing override records who and why and keeps the displaced data. Chris, November 28, 2026, “agree”. [Testing and previews](https://github.com/cbusillo/direction/issues/194#issuecomment-7243871875)
 11. An administrator attaches a host. Launchplane proves and switches to the replacement certificate while the existing one is valid. A person acts on renewal failure. Chris, November 28, 2026, “yes”. [Host attachment and renewal](https://github.com/cbusillo/direction/issues/194#issuecomment-7243676901)
 
+12. A [single-instance handoff](https://github.com/cbusillo/launchplane-next/issues/275#issuecomment-7684890951) pauses the other lanes, including testing. Keep those lanes on one host. A product declaring `single_instance: true` needs a private heartbeat path. A handoff checks that the previous writer has stopped and waits for a recent Discord acknowledgement and completed catch-up. If the candidate fails, the earlier build must pass the same check on current state before recovery counts. Failed checks stay visible. An outside writer must be retired separately before connecting a previously managed account.
+
 ## Open, and who settles it
-
-**Chris decides**
-
-- **12.** How a release checks a product that can only run one instance. Discord Blue has one Discord connection and one state folder. Its release needs a decision on the check, recovery, and what status shows during the handoff.
 
 **The builder measures, then Chris decides**
 

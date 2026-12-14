@@ -19,10 +19,12 @@ from launchplane.instance import (
     Conflicting,
     DataSet,
     DataSetUse,
+    InstanceState,
     LaneBuild,
     LaneReading,
     OnHost,
     PageFailure,
+    PageState,
     ProxySeen,
     Reading,
     RunningInstance,
@@ -36,6 +38,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import (
     BACKGROUND_SERVICE_STEADY_SECONDS,
+    Condition,
     Judgement,
     WebAddressJudged,
     Work,
@@ -155,6 +158,7 @@ class Proxy(Protocol):
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
+    def heartbeat(self, container: str, path: str, port: int, *, wait: bool) -> None: ...
     def check_instance(
         self,
         container: str,
@@ -488,24 +492,44 @@ class Lanes:
     ) -> dict[str, PageFailure | None]:
         only = None if scope.lane is None else web_address_of(*scope.lane)
         by_name = describe or cache(self.description_of)
+        failures: dict[str, PageFailure | None] = {}
         probes: dict[str, tuple[str, int, str]] = {}
         for address, route in proxy.enabled_routes():
             if route.container == BACK_SOON or only not in (None, address):
                 continue
             lane = lane_at_address(address)
             if lane and describe_lane:
-                path = describe_lane(*lane).health_path
+                configured = describe_lane(*lane)
+                description = configured.product
+                path = configured.health_path
                 if path is None:
                     continue
             else:
                 description = by_name(lane[0]) if lane else None
                 path = description.health_path if isinstance(description, Product) else "/"
-            probes[address] = (route.container, route.port, path)
+            if isinstance(description, Product) and description.single_instance:
+                failures[address] = self.check_heartbeat(route.container, path, route.port, deadline)
+            else:
+                probes[address] = (route.container, route.port, path)
+        return failures | self.website_failures(proxy, probes, only, deadline)
+
+    def website_failures(
+        self, proxy: ProxySeen, probes: dict[str, tuple[str, int, str]], only: str | None, deadline: float
+    ) -> dict[str, PageFailure | None]:
         if not (proxy.runs and probes):
             return {}
         if only is not None:
             return {only: self.proxy.why_web_address_fails(only, *probes[only])}
         return self.proxy.check_web_addresses(probes, deadline)
+
+    def check_heartbeat(self, container: str, path: str, port: int, deadline: float) -> PageFailure | None:
+        if monotonic() >= deadline:
+            return PageFailure(PageState.NOT_CHECKED, "The host deadline expired before the heartbeat check.")
+        try:
+            self.proxy.heartbeat(container, path, port, wait=False)
+        except CheckFailed as error:
+            return PageFailure(PageState.DOWN, str(error))
+        return None
 
     def operation_product(self, name: str, generation: str) -> Product:
         return self.read_move_product(generation) if self.read_move_product else self.read_product(name)
@@ -542,14 +566,27 @@ class Lanes:
         requests = self.read_unfinished()
         at_work.update({(each.product, each.lane): each.work for each in requests if each.stands is Stands.WORKING})
         observed = [lane for lane in reading.lanes() if only is None or lane == only]
-        judgements = [
-            judge(
-                reading.lane(product, lane),
-                (describe_lane(product, lane).product if describe_lane else by_name(product)),
-                at_work.get((product, lane)),
-            )
-            for product, lane in observed
-        ]
+
+        def observed_lane(product: str, lane: str) -> Judgement:
+            description = describe_lane(product, lane).product if describe_lane else by_name(product)
+            current = reading.lane(product, lane)
+            result = judge(current, description, at_work.get((product, lane)))
+            if isinstance(description, Product) and description.single_instance:
+                running = [
+                    part for part in reading.parts.instances if part.product == product and part.state != InstanceState.STOPPED
+                ]
+                if (
+                    len(running) == 1
+                    and running[0].lane != lane
+                    and running[0].state == InstanceState.RUNNING
+                    and current.active
+                    and current.active.state == InstanceState.STOPPED
+                    and not result.work
+                ):
+                    return replace(result, condition=Condition.PAUSED)
+            return result
+
+        judgements = [observed_lane(product, lane) for product, lane in observed]
         return Status(reading, judgements, web_addresses_judged(reading), requests, cancels)
 
     # The lane is read, and then the gate is asked, so the gate's answer is never older than the reading it is set beside.
@@ -647,10 +684,67 @@ class Lanes:
                 return event
             return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
 
-        result: MoveResult = settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)
+        result = self.settle_move(target, product, next_step, take_step, witness)
         if deferred is not None:
             self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result
+
+    def settle_move(
+        self, target: LaneBuild, product: Product, decide: Decide[MoveResult], take: Take, witness: Witness
+    ) -> MoveResult:
+        previous: RunningInstance | None = None
+
+        def handoff(action: Action, by: Witness) -> Event:
+            nonlocal previous
+            if isinstance(action, steps.StartInstance | steps.StartStopped):
+                previous = self.pause_writer(target.product, by)
+            return take(action, by)
+
+        result = settle(
+            *self.judging(target.product, target.lane, product, Work.MOVE),
+            decide,
+            handoff if product.single_instance else take,
+            witness,
+        )
+        if previous and result.outcome is steps.Outcome.CHECK_FAILED:
+            self.resume_writer(previous, product, witness)
+        return result
+
+    def writer(self, name: str) -> RunningInstance | None:
+        host = self.host.read()
+        copies = [part for part in host.instances if part.product == name and part.state != InstanceState.STOPPED]
+        if any(service.product == name for service in host.background_services) or len(copies) > 1:
+            raise Stopped(f"Confirm the single writer for {name}. The host reported conflicting copies.")
+        if not copies:
+            return None
+        current = copies[0]
+        if current.is_update or not current.lane or current.state != InstanceState.RUNNING or current.other_image:
+            raise Stopped(f"Confirm the current writer {current.container} before moving {name}.")
+        return current
+
+    def pause_writer(self, name: str, by: Witness) -> RunningInstance | None:
+        current = self.writer(name)
+        if current:
+            by.hold()
+            self.host.stop_part(current.container, by)
+            if active := self.writer(name):
+                raise Stopped(f"Could not confirm that {active.container} stopped. The next copy was not started.")
+            by.tell(f"Confirmed {current.container} stopped before handoff", None)
+        return current
+
+    def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
+        if self.writer(previous.product):
+            raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
+        stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
+        if stopped not in self.host.read().instances:
+            raise Stopped("The earlier instance changed. Check its identity before recovery.")
+        by.hold()
+        self.host.start_part(previous.container, by)
+        result = self.check(product.check(previous.container), with_log=False)
+        if isinstance(result, steps.CheckRefused):
+            self.host.stop_part(previous.container, by)
+            raise Stopped(f"The earlier build also failed its heartbeat on current data. {result.report}")
+        by.tell(f"Verified the earlier build on {previous.lane} after the failed handoff", None)
 
     def first_start_recorded(self, _step: steps.Initialize) -> bool:
         return False
@@ -914,11 +1008,17 @@ class Lanes:
                 )
             return maintenance.answer_for(LaneReading(product, lane, route), MaintenanceOutcome.NOT_IN_MAINTENANCE)
         description = self.operation_product(product, witness.generation)
+
+        def reopen(action: Action, by: Witness) -> Event:
+            if description.single_instance and isinstance(action, steps.StartStopped):
+                self.pause_writer(product, by)
+            return self.take(action, by, behind_back_soon=True)
+
         return settle(
             # Turned back, it is stopping the lane again, and the lane is judged as one going into maintenance.
             *self.judging(product, lane, description, Work.END_MAINTENANCE, Work.BEGIN_MAINTENANCE),
             lambda judged, done, cancel: maintenance.decide_end(judged, description, done, cancel),
-            partial(self.take, behind_back_soon=True),
+            reopen,
             witness,
         )
 
@@ -1060,6 +1160,9 @@ class Lanes:
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
         try:
+            if check.heartbeat:
+                self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
+                return check
             self.proxy.check_instance(
                 check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
             )
@@ -1068,7 +1171,9 @@ class Lanes:
             if check.first_process and (restarts := self.host.restarts(check.container)):
                 raise CheckFailed(NOT_THE_FIRST.format(container=check.container, restarts=restarts))
         except CheckFailed as error:
-            return steps.CheckRefused(check.container, self.refusal(error, check.container, with_log=with_log))
+            return steps.CheckRefused(
+                check.container, self.refusal(error, check.container, with_log=with_log and not check.heartbeat)
+            )
         return check
 
     @observing()

@@ -255,6 +255,7 @@ class Check:
     command: tuple[str, ...] = ()
     # Asked of the candidate of a release that updates alone: it also fails if Docker has started it again since.
     first_process: bool = field(default=False, compare=False)
+    heartbeat: bool = False
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
 

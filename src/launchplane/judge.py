@@ -121,6 +121,7 @@ class Standing(StrEnum):
 
 
 class Condition(StrEnum):
+    PAUSED = "paused"
     GOOD = "good"
     IN_MAINTENANCE = "in maintenance"
     ENTERING_MAINTENANCE = "entering maintenance"

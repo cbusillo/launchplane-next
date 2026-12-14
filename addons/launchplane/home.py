@@ -262,7 +262,7 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
             and address.standing is Standing.GOOD
             and snapshot.serving_builds.get(key)
         )
-        paused = (
+        paused = lane.condition == Condition.PAUSED or (
             lane.lane.startswith("preview-")
             and any(finding.kind is Kind.ROUTE_DISABLED for finding in lane.findings)
             and any(
@@ -291,9 +291,10 @@ def request_problem(label: str, move: MoveRequest) -> Surface:
 
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
     address = check.address if check else None
-    if check and check.paused:
+    paused = check and check.paused
+    if paused and not failed:
         return Surface("Paused")
-    if address and address.answers is False and not address.shows_back_soon_page:
+    if not paused and address and address.answers is False and not address.shows_back_soon_page:
         return Surface("Down", "Site unreachable")
     if move and (move.overdue or move.needs_operator):
         return request_problem("Stuck", move)

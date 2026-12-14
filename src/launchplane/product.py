@@ -30,6 +30,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
     publisher: Publisher | None = None
     health_path: str = Field(default="/", pattern=r"^/[^\s]*$")
     port: int = Field(default=DEFAULT_HTTP_PORT, strict=True, ge=1, le=65535)
+    single_instance: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     database: Database | None = None
     background_service: BackgroundService | None = None
     odoo: Odoo | None = None
@@ -68,6 +69,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     @model_validator(mode="after")
     def check_odoo_description(self) -> Self:
+        if self.single_instance and (self.database or self.background_service or self.health_path == "/"):
+            raise ValueError("A single instance needs a private heartbeat path and no database or background service.")
         if self.publisher is not None and self.odoo is not None:
             raise ValueError("Declare the Odoo publisher once, in odoo.")
         if self.odoo is not None and self.database is None:
@@ -141,6 +144,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
             () if self.odoo is None else self.odoo.check,
             port=self.port,
             events=sized and self.odoo is not None,
+            heartbeat=self.single_instance,
         )
 
     # A product whose releases change its data says how. With no command, a release is made on the data its lane has.
