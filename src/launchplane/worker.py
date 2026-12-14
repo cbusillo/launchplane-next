@@ -305,6 +305,13 @@ class Worker:
             look=look,
             write=written,
             wait_for_read=wait_for_read,
+            previous_stops=tuple(
+                event.command.container
+                for event in kept.events
+                if event.command and event.command.verb == "stop" and (event.is_own or event.has_no_answer)
+            )
+            if kept
+            else (),
             capacity_checks=(
                 frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
                 if kept

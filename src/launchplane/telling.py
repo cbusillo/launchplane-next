@@ -43,6 +43,7 @@ class Witness:
     unmade: bool = False
     wait_for_read: Callable[[], None] | None = None
     capacity_checks: frozenset[str] = frozenset()
+    previous_stops: tuple[str, ...] = ()
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

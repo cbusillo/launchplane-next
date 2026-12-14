@@ -40,11 +40,11 @@ from launchplane.judge import (
     BACKGROUND_SERVICE_STEADY_SECONDS,
     Condition,
     Judgement,
-    Kind,
     WebAddressJudged,
     Work,
     is_loaded_as_written,
     judge,
+    paused_by,
     web_addresses_judged,
 )
 from launchplane.product import Product, ProductError
@@ -588,23 +588,14 @@ class Lanes:
             description = describe_lane(product, lane).product if describe_lane else by_name(product)
             current = reading.lane(product, lane)
             result = judge(current, description, at_work.get((product, lane)))
-            if isinstance(description, Product) and description.single_instance:
-                running = [
-                    part for part in reading.parts.instances if part.product == product and part.state != InstanceState.STOPPED
-                ]
-                if (
-                    len(running) == 1
-                    and running[0].lane != lane
-                    and running[0].state == InstanceState.RUNNING
-                    and (inactive := current.active) is not None
-                    and inactive.state == InstanceState.STOPPED
-                    and all(
-                        item.subject == inactive.container and item.kind in (Kind.STOPPED, Kind.NOT_ANSWERING)
-                        for item in result.findings
-                    )
-                    and not result.work
-                ):
-                    return replace(result, condition=Condition.PAUSED)
+            if (
+                isinstance(description, Product)
+                and description.single_instance
+                and not result.work
+                and (inactive := current.active) is not None
+                and paused_by(inactive, reading.parts.instances, result.findings)
+            ):
+                return replace(result, condition=Condition.PAUSED)
             return result
 
         judgements = [observed_lane(product, lane) for product, lane in observed]
@@ -712,7 +703,7 @@ class Lanes:
     def settle_move(
         self, target: LaneBuild, product: Product, decide: Decide[MoveResult], take: Take, witness: Witness
     ) -> MoveResult:
-        previous: RunningInstance | None = None
+        previous = self.previous_writer(target.product, witness) if product.single_instance else None
 
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
@@ -749,6 +740,16 @@ class Lanes:
         if current.is_update or not current.lane or current.state != InstanceState.RUNNING or current.other_image:
             raise Stopped(f"Confirm the current writer {current.container} before moving {name}.")
         return current
+
+    def previous_writer(self, name: str, by: Witness) -> RunningInstance | None:
+        if not by.previous_stops:
+            return None
+        candidates = {
+            part.container: part
+            for part in self.host.read().instances
+            if part.product == name and part.state == InstanceState.STOPPED and not part.is_update and not part.other_image
+        }
+        return next((candidates[key] for key in by.previous_stops if key in candidates), None)
 
     def pause_writer(self, name: str, lane: str, by: Witness) -> RunningInstance | None:
         current = self.writer(name)

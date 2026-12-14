@@ -159,10 +159,11 @@ def removed_production_route(row: MoveRequest) -> bool:
 
 
 class BedLanes(Lanes):
-    def __init__(self, host: ContainerHost, proxy: TraefikProxy, store: RequestStore) -> None:
+    def __init__(self, host: ContainerHost, proxy: TraefikProxy, store: RequestStore, *, rehearsal: bool = False) -> None:
         super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
         self.store = store
         self.scratch = host
+        self.rehearsal = rehearsal
 
     @contextmanager
     def retirement_permission(self, name: str, generation: str) -> Generator[tuple[MoveRequest, MoveRequest]]:
@@ -383,7 +384,7 @@ class BedLanes(Lanes):
         return Rehearsal(source, proxy, lambda _product: description, self, partial(transfer_state, name))
 
     def verify_rehearsal(self, name: str, connection: ProductionStorage, source: ContainerHost) -> None:
-        if not connection.attached or not connection.attached.guest or connection.attached.name != name:
+        if not self.rehearsal or not connection.attached or not connection.attached.guest or connection.attached.name != name:
             raise Stopped("The bot rehearsal requires its own attached release guest.")
         try:
             verify_pair(name, self.scratch, source, connection.attached.guest)
@@ -729,7 +730,7 @@ class BedLanes(Lanes):
     ) -> MoveResult:
         if is_control(target.product, target.lane):
             raise Stopped("Launchplane releases through the nightly-qualified production release.")
-        paired = self.store.check_writer_host(target.product, rehearsal=True)
+        paired = self.store.check_writer_host(target.product, rehearsal=self.rehearsal)
         if target.lane == "production":
             accepted = self.store.accepted_release(generation)
             if accepted is None:
@@ -756,20 +757,24 @@ class BedLanes(Lanes):
             return self.new_preview(target, generation, attempt, witness)
         return None
 
-    def rehearse(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
-        storage = ProductionStorage.for_product(self.store, target.product)
+    @contextmanager
+    def rehearsal_lanes(self, product: str, generation: str) -> Generator[Rehearsal]:
+        storage = ProductionStorage.for_product(self.store, product)
         if not storage:
             raise Stopped("The rehearsal guest is no longer attached.")
         with storage.open(self.scratch) as source:
-            self.verify_rehearsal(target.product, storage, source)
+            self.verify_rehearsal(product, storage, source)
             peer = Lanes(source, storage.proxy(source), self.store.product)
-            lanes = Rehearsal(
+            yield Rehearsal(
                 self.scratch,
                 self.proxy,
                 lambda name: self.operation_product(name, generation),
                 peer,
-                partial(transfer_state, target.product),
+                partial(transfer_state, product),
             )
+
+    def rehearse(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
+        with self.rehearsal_lanes(target.product, generation) as lanes:
             return lanes.move(
                 target, generation, attempt, witness, recover_first=bool(PREVIEW.fullmatch(target.lane)) and target.published
             )
@@ -1110,7 +1115,9 @@ class BedLanes(Lanes):
     def end_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         if lane == "production":
             raise Stopped("Reopen production through the gated release recovery.")
-        self.store.check_writer_host(product)
+        if self.store.check_writer_host(product, rehearsal=self.rehearsal):
+            with self.rehearsal_lanes(product, witness.generation) as lanes:
+                return lanes.end_maintenance(product, lane, witness)
         return super().end_maintenance(product, lane, witness)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:

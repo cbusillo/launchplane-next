@@ -1,3 +1,5 @@
+import io
+import tarfile
 from unittest.mock import Mock
 
 import pytest
@@ -7,6 +9,7 @@ from launchplane.bot_handoff import Rehearsal
 from launchplane.instance import InstanceState, LaneBuild
 from launchplane.product import Product
 from launchplane.steps import Outcome
+from launchplane.telling import Witness
 from tests.pretend_host import GENERATION, PretendHost, PretendProxy, numbered_names
 
 BOT = Product(single_instance=True, health_path="/health")
@@ -104,3 +107,56 @@ def test_a_transfer_requires_a_checkpoint_and_rejects_escaping_files() -> None:
     for other in ("unknown", f"../{BOT_CHECKPOINT.name}", f"/{BOT_CHECKPOINT.name}"):
         with pytest.raises(Stopped):
             bot_state(iter([tar_of(other, b"session")]))
+
+
+def test_a_second_archive_member_cannot_escape_even_beside_a_valid_checkpoint() -> None:
+    from launchplane.bot_handoff import bot_state
+    from launchplane.container_host import BOT_CHECKPOINT
+    from launchplane.docker_answers import tar_of
+
+    payload = io.BytesIO(tar_of(BOT_CHECKPOINT.name, b"valid"))
+    with tarfile.open(fileobj=payload, mode="a") as archive:
+        archive.addfile(tarfile.TarInfo("../escape"))
+    with pytest.raises(Stopped):
+        bot_state(iter([payload.getvalue()]))
+
+
+def test_resume_after_interruption_repeats_transfer_before_start_and_checks_replay() -> None:
+    lanes, testing, release, transfer = pair()
+    testing.host.stop_part("previous")
+    result = lanes.move(RELEASE, GENERATION, 2, Witness(previous_stops=("previous",)))
+    assert result.outcome == Outcome.SWITCHED
+    transfer.assert_called_once_with(testing.host, release.host)
+    assert release.planned == [result.container_receiving_visitors]
+
+
+def test_an_unverified_remote_production_writer_cannot_be_taken_by_testing() -> None:
+    lanes, testing, release, transfer = pair()
+    testing.host.place(RELEASE, "previous")
+    with pytest.raises(Stopped):
+        lanes.move(TESTING, GENERATION, 1)
+    assert testing.host.instances["previous"].state == InstanceState.RUNNING
+    assert not release.host.instances and not transfer.called
+
+
+def test_paused_across_guests_requires_the_same_registration_and_single_writer() -> None:
+    from launchplane.judge import Condition
+    from launchplane.running import mark_paused_bots, running_answer
+    from tests.pretend_host import lanes_on
+
+    _, testing, release, _ = pair()
+    running = lanes_on(testing, BOT)
+    standby = lanes_on(release, BOT)
+    running.move(TESTING, GENERATION, 1)
+    standby.move(RELEASE, GENERATION, 1)
+    release.host.stop_part(next(iter(release.written.values())))
+    answer = running_answer(standby.read_status())
+    active = running_answer(running.read_status())
+    answer.instances.extend(active.instances)
+    answer.lanes.extend(active.lanes)
+    owners: dict[tuple[str, str], int | None] = {("bot", "production"): 1, ("bot", "testing"): 2}
+    mark_paused_bots(answer, owners)
+    assert answer.lanes[0].condition != Condition.PAUSED
+    owners["bot", "testing"] = 1
+    mark_paused_bots(answer, owners)
+    assert answer.lanes[0].condition == Condition.PAUSED
