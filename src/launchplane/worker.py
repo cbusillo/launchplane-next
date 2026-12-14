@@ -306,9 +306,9 @@ class Worker:
             write=written,
             wait_for_read=wait_for_read,
             previous_stops=tuple(
-                event.command.container
+                stopped.container
                 for event in kept.events
-                if event.command and event.command.verb == "stop" and (event.is_own or event.has_no_answer)
+                if (stopped := event.command) and stopped.verb == "stop" and (event.is_own or event.has_no_answer)
             )
             if kept
             else (),
