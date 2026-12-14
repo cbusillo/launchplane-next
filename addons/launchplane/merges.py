@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 
 from markdown_it import MarkdownIt
-from markdown_it.tree import SyntaxTreeNode
+from markdown_it.token import Token
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
 from psycopg2 import OperationalError
@@ -568,21 +568,37 @@ def show_change(product: str = "", change: int = 0, result: Result | None = None
     return http.request.render("launchplane.merge_change", {"product": product, "change": change, "result": result})  # pyright: ignore[reportUnknownMemberType]
 
 
+def note_line(parts: list[Token]) -> str:
+    text: list[str] = []
+    destination = None
+    for part in parts:
+        if part.type in ("text", "code_inline"):
+            text.append(part.content)
+        elif part.type in ("softbreak", "hardbreak"):
+            text.append("\n")
+        elif part.type == "link_open":
+            destination = None if part.markup or "label" in part.meta else part.attrGet("href")
+        elif part.type == "link_close" and destination:
+            text.append(f" ({destination})")
+    return "".join(text)
+
+
 def client_note(body: str) -> str:
+    blocks = iter(MarkdownIt("commonmark", {"store_labels": True}).parse(body))
     reading = False
-    lines: list[str] = []
-    for block in SyntaxTreeNode(MarkdownIt().parse(body)).children:
-        if block.tag in ("h1", "h2"):
+    text: list[str] = []
+    for block in blocks:
+        if block.type == "heading_open" and block.level == 0 and block.tag in ("h1", "h2"):
             if reading:
                 break
-            reading = block.tag == "h2" and block[0].content.casefold() == "client test notes"
-        elif reading:
-            for node in block.walk():
-                if node.type in ("inline", "softbreak", "hardbreak"):
-                    lines.append("\n")
-                elif node.type in ("text", "code_inline"):
-                    lines.append(node.content)
-    return "".join(lines).strip()
+            reading = block.tag == "h2" and next(blocks).content.casefold() == "client test notes"
+        elif reading and block.type == "list_item_open":
+            text.append(f"{block.info}{block.markup} ")
+        elif reading and block.type == "inline":
+            text.append(note_line(block.children or []) + "\n")
+        elif reading and block.type in ("code_block", "fence"):
+            text.append(block.content + "\n")
+    return "".join(text).strip()
 
 
 def review_note(review: MergeReceipt) -> str | None:

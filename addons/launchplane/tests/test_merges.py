@@ -5,12 +5,11 @@ from http import HTTPStatus
 from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
-from typing import cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from lxml import html
-from odoo import models
+from odoo import api, models
 from odoo.tests import HttpCase, TransactionCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import OperationalError
@@ -51,6 +50,10 @@ FIXTURE = MergeFixture.model_validate(
 CHANGE = Change(42, "Internal fix", "main", BASE, HEAD, "open", MergeReadiness.READY, CANDIDATE, False, "main")
 
 
+def review_client(env: api.Environment, login: str) -> models.BaseModel:
+    return new_test_user(env, login=login, groups="launchplane.group_client")  # pyright: ignore[reportUnknownVariableType]
+
+
 class TestMerges(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
@@ -89,10 +92,7 @@ class TestMerges(TransactionCase):
             TestCase.addCleanup(self, context.stop)
 
     def _assign_client(self) -> int:
-        client = cast(
-            models.BaseModel,
-            new_test_user(self.env, login="merge-review-fixture", groups="launchplane.group_client"),
-        )
+        client = review_client(self.env, "merge-review-fixture")
         self.product.write({"client_id": client["partner_id"].id})
         TestCase.enterContext(self, patch.object(self.env.cr, "rollback"))
         return client.ids[0]
@@ -473,7 +473,7 @@ class TestMerges(TransactionCase):
 class TestPreviewReview(HttpCase):
     def test_review_shows_only_the_current_client_note_and_works_without_it(self) -> None:
         login = "preview-client"
-        client = cast(models.BaseModel, new_test_user(self.env, login=login, groups="launchplane.group_client"))
+        client = review_client(self.env, login)
         partner = client["partner_id"].id
         product = records(self.env, Product).create({"name": FIXTURE.product, "client_id": partner, "responsible_id": self.env.uid})
         review = records(self.env, merges.MergeReceipt).create(
@@ -501,15 +501,22 @@ class TestPreviewReview(HttpCase):
             patch.object(host, "read", return_value=pull) as read,
         ):
             note = "Open the order <details>."
-            pull["body"] = f"Internal summary\n## Client test notes\n`{note}`\n## Engineering\nInternal checks"
+            pull["body"] = (
+                f"Internal summary\n## Client test notes\n`{note}`\n[Orders][link]\n"
+                "## Engineering\nInternal checks\n\n[link]: /internal-only"
+            )
             page = self._page(path)
             self.assertIn(note, page.text_content())
             self.assertNotIn("Internal summary", page.text_content())
             self.assertNotIn("Internal checks", page.text_content())
+            self.assertNotIn("/internal-only", page.text_content())
             self.assertIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in page.iter("a")])
             updated = "Check the new total."
-            pull["body"] = f"## Client test notes\n{updated}"
-            self.assertIn(updated, self._page(path).text_content())
+            pull["body"] = f"## Client test notes\n1. Open [Orders](/orders).\n2. {updated}\n\n```\n## Shipping\n```"
+            edited = self._page(path).text_content()
+            self.assertIn("/orders", edited)
+            self.assertIn(f"2. {updated}", edited)
+            self.assertIn("## Shipping", edited)
             pull["head"] = {"sha": LANDED}
             self.assertNotIn(updated, self._page(path).text_content())
             pull["head"] = {"sha": HEAD}
@@ -517,7 +524,9 @@ class TestPreviewReview(HttpCase):
             missing = self._page(path)
             self.assertTrue(missing.findtext(".//section/p"))
             read.side_effect = GitHostError("Host unavailable")
-            for fallback in (missing, self._page(path)):
+            unavailable = self._page(path)
+            self.assertNotEqual(missing.findtext(".//section/p"), unavailable.findtext(".//section/p"))
+            for fallback in (missing, unavailable):
                 actions = [form.action for form in fallback.forms]
                 self.assertIn(f"{path}/approve", actions)
                 self.assertIn(f"{path}/decline", actions)
