@@ -131,7 +131,7 @@ def release_backup_check(check: Callable[[], None], record_wait: Callable[[Backu
 
 def retirement_step(lane: LaneReading, data: str | None, step: Step[RetireResult] | StepBack) -> Step[RetireResult] | StepBack:
     pair = lane.data_set(data)
-    if any(not item.set_aside and item != pair for item in lane.data_sets):
+    if any(not item.set_aside and item != pair and not item.is_offline_release_copy(data) for item in lane.data_sets):
         raise Stopped("Production has other data. Check which copy to keep.")
     if not data:
         return step
@@ -194,7 +194,7 @@ class BedLanes(Lanes):
             if not active or active.other_image or (active.generation, active.build, active.data_set) != expected:
                 raise Stopped("Production does not match the Prelaunch release being retired.")
             if data:
-                self.require_retirement_copy(registration, active)
+                self.require_retirement_copy(registration, active, before, witness)
         elif not removed:
             raise Stopped("The production route could not be confirmed.")
 
@@ -219,7 +219,7 @@ class BedLanes(Lanes):
         with self.retirement_permission(lane.product, by.generation):
             return self.take(action, by)
 
-    def require_retirement_copy(self, registration: int, active: RunningInstance) -> None:
+    def require_retirement_copy(self, registration: int, active: RunningInstance, lane: LaneReading, by: Witness) -> None:
         try:
             guest = self.scratch.open_guest_backup()
             if guest is None:
@@ -228,8 +228,18 @@ class BedLanes(Lanes):
             copies = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(active)]
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise Stopped(f"Could not verify the production backup for retirement. {error}") from error
-        if not self.store.eligible_replica(registration, copies):
-            raise Stopped("Refresh testing to verify a matching PBS copy of the production data before retirement.")
+        for copy in copies:
+            self.store.record_replica(registration, copy)
+        if self.store.eligible_replica(registration, copies):
+            return
+        target = LaneBuild(
+            product=lane.product, lane=lane.lane, build=active.build or "", settings_revision=active.settings_revision
+        )
+        try:
+            self.require_guest_release_backup(guest, target, lane, active, registration, by)
+        except GuestBackupTaskFailed as error:
+            raise Stopped(str(error)) from error
+        raise RefreshWaiting("Waiting for PBS to verify the retirement backup. Production still serves.", "Launchplane")
 
     def begin_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         from .preview_idle import confirm_idle_pause
