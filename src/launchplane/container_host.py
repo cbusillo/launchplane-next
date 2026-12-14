@@ -712,6 +712,9 @@ class ContainerHost:
             raise ContainerHostRefused("Bot settings require a verified published digest.")
         if target.lane != "testing" and not PREVIEW.fullmatch(target.lane):
             raise ContainerHostRefused("Only testing and numbered previews can receive rehearsal settings.")
+        return self.rehearsal_inputs(target.product)
+
+    def rehearsal_inputs(self, product: str) -> dict[str, str]:
         fields = (
             "DISCORD_BLUE_GUILD_ID",
             "DISCORD_BLUE_BOT_CHANNEL_ID",
@@ -720,7 +723,16 @@ class ContainerHost:
             "DISCORD_TOKEN",
             "AGENT_SESSION_TOKEN",
         )
-        return self.read_private_inputs(target, {key: key for key in fields})
+        private = self.read_private_inputs(product, "testing", {key: key for key in fields})
+        with attempting(f"Checking the testing identity for {product}", self.address):
+            copies = self.client.containers.list(all=True, filters={"label": f"{TESTING_STATE}={product}"})
+            for copy in copies:
+                environment = checked(DOCKER_CONTAINER_DETAILS, copy.attrs, "testing identity").config.environment or []
+                if any(variable_value(environment, key) != private[key] for key in ("DISCORD_TOKEN", "DISCORD_BLUE_GUILD_ID")):
+                    raise ContainerHostRefused(
+                        f"{copy.name} uses a different bot or server. Restore the matching testing settings before handoff."
+                    )
+        return private
 
     def bot_volume(self, product: str) -> str:
         name = rehearsal_volume(product)
@@ -804,13 +816,13 @@ class ContainerHost:
     def read_testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
         if target.lane != "testing":
             raise ContainerHostRefused("Testing credentials belong to the testing lane.")
-        return self.read_private_inputs(target, references)
+        return self.read_private_inputs(target.product, target.lane, references)
 
-    def read_private_inputs(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
-        if not all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", value) for value in (target.product, target.lane)):
+    def read_private_inputs(self, product: str, lane: str, references: dict[str, str]) -> dict[str, str]:
+        if not all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", value) for value in (product, lane)):
             raise ContainerHostRefused("Invalid product or lane for private inputs.")
         base = Path(os.getenv("LAUNCHPLANE_TEST_SETTINGS_DIR", "/run/launchplane/tls/testing-settings")).resolve()
-        folder = base / target.product / target.lane
+        folder = base / product / lane
         values: dict[str, str] = {}
         for variable, reference in references.items():
             path = folder / reference
@@ -1293,6 +1305,8 @@ class ContainerHost:
     def start_part(self, container: str, by: Witness = NOBODY) -> None:
         with attempting(f"Starting {container}", self.address):
             found = self.client.containers.get(container)
+            if TESTING_STATE in found.labels:
+                self.rehearsal_inputs(found.labels[TESTING_STATE])
             with sent(by, "start", container, already=found.status == "running"):
                 found.start()
 

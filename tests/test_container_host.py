@@ -639,11 +639,10 @@ def test_a_container_listed_and_not_described_is_an_error_not_one_that_holds_no_
         logins_held(Listed(container_summaries([container("shop-testing-1", "web", [])]), {}))
 
 
-def test_bot_inputs_are_private_to_the_requested_lane_and_missing_settings_block_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LAUNCHPLANE_TEST_SETTINGS_DIR", str(tmp_path))
-    host = ContainerHost(RecordingDocker().as_client(), "test")
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
     private = tmp_path / TARGET.product / TARGET.lane
     private.mkdir(parents=True)
     bot = Product(single_instance=True, health_path="/health")
@@ -661,14 +660,26 @@ def test_bot_inputs_are_private_to_the_requested_lane_and_missing_settings_block
     assert inputs["DISCORD_TOKEN"] == (private / "DISCORD_TOKEN").read_text()
     assert set(inputs.values()) <= host.secrets_seen()
     preview = target.model_copy(update={"lane": "preview-42"})
-    with pytest.raises(ContainerHostRefused):
-        host.bot_inputs(preview)
-    for lane in ("preview-42", "production"):
-        folder = private.parent / lane
-        folder.mkdir()
-        for variable in inputs:
-            (folder / variable).write_text(f"invented-{lane}-{variable}")
-    assert host.bot_inputs(preview)["DISCORD_TOKEN"] != inputs["DISCORD_TOKEN"]
+    assert host.bot_inputs(preview) == inputs
+    earlier = RecordingContainer(
+        "earlier",
+        {container_host.TESTING_STATE: target.product},
+        [f"{name}={value}" for name, value in inputs.items()],
+        {},
+        status="exited",
+    )
+    docker.containers.by_name[earlier.name] = earlier
+    for key in ("DISCORD_TOKEN", "DISCORD_BLUE_GUILD_ID"):
+        (private / key).write_text("different-private-value")
+        with pytest.raises(ContainerHostRefused) as refusal:
+            host.bot_inputs(preview)
+        assert "different-private-value" not in str(refusal.value)
+        with pytest.raises(ContainerHostRefused):
+            host.start_part(earlier.name)
+        assert not earlier.calls
+        (private / key).write_text(inputs[key])
+    host.start_part(earlier.name)
+    assert earlier.status == "running"
     for lane in ("production", "../testing"):
         with pytest.raises(ContainerHostRefused):
             host.bot_inputs(target.model_copy(update={"lane": lane}))
