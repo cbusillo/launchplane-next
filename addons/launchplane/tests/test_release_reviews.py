@@ -217,7 +217,24 @@ class TestReleaseReviews(HttpCase):
             (button,) = review.findall(".//section/form/button[@value='accept']")
             self.assertEqual(notice.getnext(), button.getparent())
             self.assertNotIn("disabled", button.attrib)
-            accepted = self._post("accept")
+            self._accept_immediate_release()
+
+    def test_release_any_time_quiets_the_notice_and_accept_starts_the_release(self) -> None:
+        self.client["partner_id"].write({"launchplane_release_any_time": True})
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            review = document_fromstring(page.content)
+            self.assertFalse(review.findall(".//section/aside"))
+            (button,) = review.findall(".//section/form/button[@value='accept']")
+            self.assertNotIn("disabled", button.attrib)
+            self._accept_immediate_release()
+
+    def _accept_immediate_release(self) -> None:
+        accepted = self._post("accept")
         self.assertEqual(accepted.status_code, 202, accepted.text)
         row = records(self.env, MoveRequest).browse(accepted.json()["request"])
         now = datetime.now(UTC)

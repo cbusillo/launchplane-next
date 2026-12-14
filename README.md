@@ -193,7 +193,9 @@ On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data f
 
 To ask to release a product, include `"release_changes":"What changed since production"` in its testing move. A Director agent with product access can open the request directly. Include a `release_source` link to the conversation or issue when useful. The review shows who opened it, when it was opened, the reason and the exact verified build. The Client’s acceptance starts the gated release.
 
-Set the working-hours calendar and time zone under **Release hours** on the Client’s contact card. All of the Client’s products follow those hours. The review shows the next planned release time. Accept schedules the checked build for after hours by default. Choose **Release now** and enter a reason to start the same gated release immediately. The review retains the Client’s choice, reason and identity.
+Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone or choose **Release any time**. Clear one choice to select the other. The setting applies to all of the Client’s products.
+
+With a calendar, the review shows the next planned release time and Accept schedules the checked build for after hours. Choose **Release now** and enter a reason to start the same gated release immediately. With **Release any time**, Accept starts it immediately. If neither option is set, Accept still starts it immediately and **You should know** explains why. The review retains the Client’s choice, reason and identity.
 
 A normal testing move has no release intent. A passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
 
