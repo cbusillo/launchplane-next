@@ -689,6 +689,7 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
     host.prepare_build(target)
     assert all(value not in str(volumes.get.return_value.attrs) for value in inputs.values())
     host.prepare_build(preview)
+    monkeypatch.setattr(host, "bot_checkpoint", Mock(return_value=None))
     monkeypatch.setattr(host, "ensure_testing_egress", Mock(return_value="test-egress"))
     options = host.bot_options(preview, host.instance_options(preview, "earlier", None, None))
     assert options.volumes == {volumes.get.return_value.attrs["Name"]: target.run.files}
@@ -725,3 +726,55 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
     earlier.environment = [f"{key}={value}" for key, value in options.environment.items()]
     host.start_part(earlier.name)
     assert earlier.status == "running"
+
+
+@pytest.mark.parametrize(
+    "gateway",
+    [
+        "ws://gateway-east.discord.gg",
+        "wss://gateway-east.discord.gg.example",
+        "wss://example@discord.gg",
+        "wss://gateway-east.discord.gg:22",
+        "wss://other.discord.gg",
+        "wss://127.0.0.1",
+    ],
+)
+def test_a_saved_session_cannot_open_an_unrelated_destination(gateway: str) -> None:
+    assert container_host.bot_endpoints(json.dumps({"gateway": gateway}).encode()) == container_host.bot_endpoints(None)
+
+
+def test_new_preview_uses_the_saved_region_even_after_the_old_container_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, target = rehearsal(tmp_path, monkeypatch)
+    region = Endpoint(hostname="gateway-us-east1-d.discord.gg")
+    saved = json.dumps({"gateway": f"wss://{region.hostname}/?v=10&encoding=json"}).encode()
+    reader = RecordingContainer("reader", {}, [], {str(container_host.BOT_CHECKPOINT): saved})
+    monkeypatch.setattr(host.client.containers, "create", Mock(return_value=reader))
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
+    connect = Mock(return_value="test-egress")
+    monkeypatch.setattr(host, "ensure_testing_egress", connect)
+    preview = target.model_copy(update={"lane": "preview-42"})
+    host.bot_options(preview, host.instance_options(preview, "next", None, None))
+    assert reader.removed and reader.status == "created"
+    assert set(connect.call_args.args[1]) - set(container_host.bot_endpoints(None)) == {region}
+
+
+def test_recovery_replaces_the_stopped_bots_outdated_gateway_but_never_a_running_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    checkpoint = json.dumps({"gateway": "wss://gateway-us-east1-d.discord.gg"}).encode()
+    bot = RecordingContainer("bot", {container_host.TESTING_STATE: "shop"}, [], {}, status="running")
+    helper = RecordingContainer(egress_name(bot.name), {EGRESS_STAMP: egress_revision(container_host.bot_endpoints(None))}, [], {})
+    docker.containers.by_name.update({bot.name: bot, helper.name: helper})
+    checkpoint_reader = Mock(return_value=checkpoint)
+    monkeypatch.setattr(host, "bot_checkpoint", checkpoint_reader)
+    monkeypatch.setattr(container_host, "routes_for", Mock(return_value=b"{}"))
+    monkeypatch.setattr(host, "await_testing_egress", Mock())
+    with pytest.raises(ContainerHostRefused):
+        host.bot_egress("shop", "private", bot.name)
+    assert not helper.removed and not checkpoint_reader.called
+    bot.status = "exited"
+    host.bot_egress("shop", "private", bot.name)
+    assert helper.removed
+    assert docker.containers.get(helper.name).labels[EGRESS_STAMP] == egress_revision(container_host.bot_endpoints(checkpoint))

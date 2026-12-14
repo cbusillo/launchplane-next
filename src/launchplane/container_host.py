@@ -21,7 +21,8 @@ from docker.errors import APIError, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
 from docker.types import EndpointConfig
-from pydantic import ValidationError
+from docker.types import Mount as DockerMount
+from pydantic import BaseModel, ValidationError
 
 from launchplane.backup import BackupFacts
 from launchplane.data_set import (
@@ -237,6 +238,26 @@ def database_options(
         networks={network: list(dict.fromkeys([DATABASE_ADDRESS, address or DATABASE_ADDRESS]))},
         volumes={volume: DATA_PATH},
     )
+
+
+BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
+
+
+class BotCheckpoint(BaseModel):
+    gateway: str
+
+
+def bot_endpoints(checkpoint: bytes | None) -> tuple[TestEndpoint, ...]:
+    cold = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
+    if not checkpoint:
+        return cold
+    try:
+        gateway = BotCheckpoint.model_validate_json(checkpoint).gateway
+    except ValidationError:
+        return cold
+    if match := re.fullmatch(r"wss://(gateway-[a-z0-9-]{1,54}[a-z0-9]\.discord\.gg)(?::443)?/?(?:\?[^#\s]*)?", gateway):
+        return *cold, TestEndpoint(hostname=match[1])
+    return cold
 
 
 def part_options(target: LaneBuild, container: str, part: Part, networks: list[str], command: list[str] | None) -> RunOptions:
@@ -742,10 +763,30 @@ class ContainerHost:
             )
         return name
 
+    def bot_egress(self, product: str, volume: str, container: str) -> str:
+        filters: dict[str, str | list[str] | bool] = {"label": f"{TESTING_STATE}={product}"}
+        if any(copy.status not in STOPPED for copy in self.client.containers.list(all=True, filters=filters)):
+            raise ContainerHostRefused("Confirm the earlier bot has stopped before reading its session.")
+        approved = bot_endpoints(self.bot_checkpoint(volume))
+        return self.ensure_testing_egress(container, approved, stopped_bot=True)
+
+    def bot_checkpoint(self, volume: str) -> bytes | None:
+        # A kept volume can outlive the last preview. This container never starts.
+        reader = self.client.containers.create(
+            TRAEFIK_IMAGE,
+            network_mode="none",
+            read_only=True,
+            mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=True, no_copy=True)],
+        )
+        try:
+            return self.container_file(reader, BOT_CHECKPOINT)
+        finally:
+            reader.remove()
+
     def bot_options(self, target: LaneBuild, options: RunOptions) -> RunOptions:
         private = self.bot_inputs(target)
         volume = self.bot_volume(target.product, private)
-        egress = self.ensure_testing_egress(options.container, target.run.testing_web_endpoints)
+        egress = self.bot_egress(target.product, volume, options.container)
         return replace(
             options,
             labels=options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
@@ -953,13 +994,14 @@ class ContainerHost:
             networks[self.ensure_testing_egress(name, approved)] = []
         return replace(options, networks=networks, command=command, environment=options.environment | {"ODOO_MAX_CRON_THREADS": "1"})
 
-    def ensure_testing_egress(self, service: str, approved: tuple[TestEndpoint, ...]) -> str:
+    def ensure_testing_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)
         revision = egress_revision(approved)
         found = self.find_container(name)
-        if found is not None and found.labels.get(EGRESS_STAMP) != revision:
+        stale = found is not None and found.labels.get(EGRESS_STAMP) != revision
+        if stale and not (stopped_bot and found and found.labels.get(EGRESS_STAMP)):
             raise ContainerHostRefused("The testing connection has different approved destinations. Refresh testing to replace it.")
-        if found is not None and found.status == "running":
+        if not stale and found is not None and found.status == "running":
             self.ensure_network(name, quiet=True)
             self.await_testing_egress(name, approved)
             return name
@@ -970,6 +1012,9 @@ class ContainerHost:
         self.images.ensure(TRAEFIK_IMAGE)
         self.ensure_network(name, quiet=True)
         self.ensure_network(EGRESS_OUTSIDE, quiet=False)
+        if stale and found is not None:
+            found.remove(force=True)
+            found = None
         if found is None:
             networks = {EGRESS_OUTSIDE: [], name: [each.hostname for each in approved]}
             options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved))
@@ -1323,6 +1368,8 @@ class ContainerHost:
                 environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "testing identity").config.environment or []
                 if any(variable_value(environment, key) != value for key, value in private.items()):
                     raise ContainerHostRefused(f"{container} has stale testing settings. Replace it with the approved build.")
+                if found.status in STOPPED:
+                    self.bot_egress(product, volume, container)
             with sent(by, "start", container, already=found.status == "running"):
                 found.start()
 

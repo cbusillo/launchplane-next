@@ -9,7 +9,7 @@ from launchplane.instance import BOT_STATE, DEFAULT_HTTP_PORT, Run, events_port_
 from launchplane.odoo import Odoo
 from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size
 from launchplane.steps import Check, Stop
-from launchplane.test_settings import SCHEDULED_JOBS, TestEndpoint
+from launchplane.test_settings import SCHEDULED_JOBS
 from launchplane.workflow import Publisher
 
 
@@ -114,7 +114,6 @@ class Product(BaseModel, extra="forbid", frozen=True):
         if self.single_instance:
             return Run(
                 files=BOT_STATE,
-                testing_web_endpoints=(TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg")),
                 limit=app,
                 size_mark=mark,
             )
