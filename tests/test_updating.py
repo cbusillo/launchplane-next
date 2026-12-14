@@ -99,6 +99,15 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
     assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
 
 
+def test_persistent_snapshot_wait_defers_the_backup_for_recovery() -> None:
+    step = steps.OverlayStep("seal", "original", "copy")
+    busy = Mock(side_effect=GuestBackupUnavailable("Snapshot pending"))
+    wait = Mock()
+    result = Lanes.try_release_step(busy, step, first(wait_for_read=wait))
+    assert isinstance(result, steps.BackupDeferred)
+    wait.assert_called_once()
+
+
 def test_a_release_with_empty_data_requires_the_backup_before_switching() -> None:
     proxy = PretendProxy(PretendHost())
     product = Product()

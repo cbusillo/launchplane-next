@@ -1048,14 +1048,15 @@ class ContainerHost:
         facts = step.facts
         if facts is None or facts.data_set != step.source:
             raise ContainerHostRefused("Could not identify the data to snapshot before the merge.")
-        snapshot = self.snapshot_for_merge(facts) if facts.lane == "production" else f"disposable-{facts.generation}"
+        snapshot = f"lp-{facts.generation}"
+        if facts.lane == "production":
+            self.require_merge_snapshot(snapshot, facts)
         for part in ("database", "files") if facts.files else ("database",):
             storage.overlay("seal", step.source, step.destination, part, snapshot)
         storage.overlay("seal-all", step.source, step.destination, snapshot)
 
-    def snapshot_for_merge(self, facts: BackupFacts) -> str:
+    def require_merge_snapshot(self, snapshot: str, facts: BackupFacts) -> None:
         storage = self.lane_storage()
-        snapshot = f"lp-{facts.generation}"
         try:
             guest = self.open_guest_backup()
             if guest is None:
@@ -1073,7 +1074,6 @@ class ContainerHost:
             raise
         except (GuestBackupError, OSError) as error:
             raise ContainerHostRefused(str(error)) from error
-        return snapshot
 
     def restore_data_set(self, restore: RestoreDataSet, guest: GuestBackup | None = None) -> None:
         if restore.snapshot.facts.product != restore.product:

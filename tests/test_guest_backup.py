@@ -74,7 +74,7 @@ def test_backup_waits_for_an_active_host_storage_job(guest: GuestBackup, facts: 
 def test_snapshot_with_pending_state_cannot_authorize_a_fold(guest: GuestBackup, facts: BackupFacts) -> None:
     volumes = {"rootfs": "bed:owned-data,size=2G"}
     snapshot = volumes | {"description": facts.model_dump_json(), "snapstate": "prepare"}
-    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupError):
+    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupUnavailable):
         guest.check_snapshot("candidate", facts)
 
 
@@ -230,7 +230,7 @@ def test_disposable_overlay_seals_both_parts_without_a_guest_backup(facts: Backu
 def test_seal_waits_for_storage_and_checks_the_snapshot_before_merging(facts: BackupFacts) -> None:
     guest = Mock()
     guest.heavy_tasks.side_effect = [[GuestTask(type="vzclone", id="other")], GuestBackupUnavailable("Try again"), [], []]
-    guest.task.side_effect = [GuestTask(status="running"), GuestTask(status="stopped")]
+    guest.task.return_value = GuestTask(status="running")
     host = ContainerHost(Mock(), "bed")
     host.guest_backup = guest
     storage = Mock()

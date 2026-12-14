@@ -428,17 +428,7 @@ def settle[Answer](
         if isinstance(step, steps.CannotPutBack):
             raise CouldNotPutBack(step.reason)
         require_step_budget(lane, done, rereads, step)
-        take_or_wait(step, take, witness, back=back, done=done)
-
-
-def take_or_wait(step: Action, take: Take, witness: Witness, *, back: bool, done: list[Event]) -> None:
-    try:
         done.append(taken_and_told(step, take, witness, back=back))
-    except GuestBackupUnavailable as error:
-        if witness.wait_for_read is None:
-            raise Waiting(str(error)) from error
-        witness.tell(named(step), str(error))
-        witness.wait_for_read()
 
 
 class Lanes:
@@ -649,14 +639,13 @@ class Lanes:
         deferred = next(iter(recovery), None)
 
         def take_step(action: Action, by: Witness) -> Event:
-            closing = isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None
             nonlocal deferred
-            if not closing:
-                event = take(action, by)
-                if isinstance(event, steps.BackupDeferred):
-                    deferred = event
-                return event
-            return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
+            if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
+                return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
+            event = self.try_release_step(take, action, by)
+            if isinstance(event, steps.BackupDeferred):
+                deferred = event
+            return event
 
         result: MoveResult = settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)
         if deferred is not None:
@@ -678,6 +667,25 @@ class Lanes:
             and self.gate(witness).verdict(web_address_of(step.target.product, step.target.lane), generation).verdict
             is Verdict.COMMITTED
         )
+
+    @staticmethod
+    def try_release_step(take: Take, action: Action, by: Witness) -> Event:
+        try:
+            return take(action, by)
+        except GuestBackupUnavailable as error:
+            if not isinstance(action, steps.OverlayStep) or action.operation != "seal":
+                raise
+            if by.wait_for_read is None:
+                raise Waiting(str(error)) from error
+            by.tell(named(action), str(error))
+            by.wait_for_read()
+            by.hold()
+            if by.cancel_asked():
+                return steps.GiveUp("The release was cancelled while waiting for storage.")
+            try:
+                return take(action, by)
+            except GuestBackupUnavailable as pending:
+                return steps.BackupDeferred(str(pending), BackupRefusal.UNREAD)
 
     def take_release_close(
         self,
