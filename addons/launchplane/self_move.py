@@ -228,9 +228,8 @@ class BedLanes(Lanes):
             copies = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(active)]
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise Stopped(f"Could not verify the production backup for retirement. {error}") from error
-        backup = self.store.eligible_replica(registration, copies)
-        if not backup or backup.needs_refresh_at(datetime.now(UTC)):
-            raise Stopped("Refresh testing to verify a current PBS copy of the production data before retirement.")
+        if not self.store.eligible_replica(registration, copies):
+            raise Stopped("Refresh testing to verify a matching PBS copy of the production data before retirement.")
 
     def begin_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         from .preview_idle import confirm_idle_pause
