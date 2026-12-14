@@ -3,13 +3,37 @@ from unittest import TestCase
 
 from odoo import fields, models
 from odoo.exceptions import AccessError, UserError
-from odoo.tests import TransactionCase
+from odoo.tests import Form, TransactionCase
+from odoo.tools import mute_logger
+from psycopg2.errors import CheckViolation
 
 NOTES = "launchplane_private_notes"
 PROFILE = "launchplane_profile_url"
 
 
 class TestContacts(TransactionCase):
+    def test_contact_form_switches_release_hours_in_one_save_each_way(self) -> None:
+        calendar = self.env.company["resource_calendar_id"]
+        contact = self.env["res.partner"].create({"name": "Client", "launchplane_release_calendar_id": calendar.id})
+        with Form(contact, view="base.view_partner_form") as form:
+            form.launchplane_release_calendar_id = self.env["resource.calendar"]
+            form.launchplane_release_any_time = True
+        self.assertTrue(contact["launchplane_release_any_time"])
+        self.assertFalse(contact["launchplane_release_calendar_id"])
+        with Form(contact, view="base.view_partner_form") as form:
+            form.launchplane_release_any_time = False
+            form.launchplane_release_calendar_id = calendar
+        self.assertEqual(contact["launchplane_release_calendar_id"], calendar)
+        self.assertFalse(contact["launchplane_release_any_time"])
+
+    def test_release_any_time_cannot_override_a_business_calendar(self) -> None:
+        contact = self.env["res.partner"].create(
+            {"name": "Scheduled Client", "launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id}
+        )
+        with cast(TestCase, self).assertRaises(CheckViolation), mute_logger("odoo.sql_db"):
+            contact.write({"launchplane_release_any_time": True})
+            contact.flush_recordset()
+
     def _user(self, login: str, *groups: str) -> models.BaseModel:
         return self.env["res.users"].create(
             {
