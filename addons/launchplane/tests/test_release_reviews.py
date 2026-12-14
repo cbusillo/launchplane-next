@@ -14,6 +14,7 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from lxml.html import document_fromstring
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
@@ -192,6 +193,31 @@ class TestReleaseReviews(HttpCase):
             "release_client_id": self.product["client_id"].id if requested and not refresh else False,
         }
         return records(self.env, MoveRequest).create(values)
+
+    def test_missing_hours_notice_follows_the_contact_and_leaves_accept_available(self) -> None:
+        contact = self.client["partner_id"]
+        contact.write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertEqual(scheduled.status_code, 200)
+            self.assertNotIn("You should know", scheduled.text)
+            contact.write({"launchplane_release_calendar_id": False})
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            review = document_fromstring(page.content)
+            (notice,) = review.findall(".//section/aside")
+            self.assertIn("You should know", notice.text_content())
+            self.assertIn("business hours", notice.text_content())
+            self.assertIn("immediately", notice.text_content())
+            (link,) = notice.findall(".//a")
+            self.assertEqual(link.get("href"), f"/odoo/res.partner/{contact.id}")
+            (button,) = review.findall(".//section/form/button[@value='accept']")
+            self.assertLess(page.text.index("You should know"), page.text.index('value="accept"'))
+            self.assertNotIn("disabled", button.attrib)
+            self.assertEqual(self._post("accept").status_code, 202)
 
     def test_client_hours_follow_the_calendar_timezone_and_keep_the_request_waiting(self) -> None:
         calendar = self.env["resource.calendar"].create(
