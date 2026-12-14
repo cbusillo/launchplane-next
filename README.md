@@ -108,6 +108,11 @@ Before qualifying the first build that needs the new Authentik fields, have the 
     test ! -e "$installed/offline-backups/activating"
     cmp deploy/odoo/production/release "$site/production-release"
     cmp deploy/odoo/upgrade-offline "$runner/upgrade-offline"
+    cmp deploy/odoo/production/host_files.py "$runner/host_files.py"
+    cmp deploy/odoo/production/quiet.yaml "$runner/quiet.yaml"
+    cmp src/launchplane/git_host.py "$runner/git-host.py"
+    test -x "$runner/upgrade-offline"
+    test -d "$runner/previous/production"
     grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$(cat "$runner/serving-revision")" "$installed/.env"
 )
 ```

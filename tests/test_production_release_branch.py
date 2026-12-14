@@ -113,6 +113,7 @@ if [[ ${SIGN_IN_INTERRUPTED:-} ]]; then
     exit 75
 fi
 printf '%s\n' "$3" > "$SELECTED"
+printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIRECTORY/.env"
 """,
     )
 
@@ -154,8 +155,11 @@ printf '%s\n' "$3" > "$SELECTED"
     assert (runner.parent / "recovered").exists()
     assert not selected.exists() and not list(runner.parent.glob("*refused"))
     monkeypatch.delenv("SIGN_IN_INTERRUPTED")
+    executable(production.parent / "upgrade-offline", 'touch "$SELECTED.new"')
     (runner.parent / "public-lookup").unlink()
     subprocess.run([release], check=True)  # noqa: S603
     assert visits.read_text().splitlines() == [passed, passed, passed, passed]
     assert selected.read_text().strip() == passed
     assert git(remote, "rev-parse", "main") == tip
+    subprocess.run([runner / "upgrade-offline"], check=True)  # noqa: S603
+    assert selected.with_suffix(".new").exists()
