@@ -17,7 +17,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
 from pydantic import HttpUrl, ValidationError
 
-from launchplane.act import Proxy, Stopped
+from launchplane.act import Proxy, RefreshWaiting, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, publish_preview_comment, published_build
@@ -273,13 +273,17 @@ def confirm_quiet_production(host: ContainerHost, lane: LaneReading) -> None:
         raise Stopped("Request a new Prelaunch build to enable visit logging before retirement.")
     cutoff = datetime.now(UTC) - IDLE_AGE
     if route.file.written_at > cutoff:
-        raise Stopped("Wait for 15 quiet minutes on the current Prelaunch route before retiring production.")
+        raise RefreshWaiting(
+            "Waiting for 15 quiet minutes on the current Prelaunch route before retiring production.", "Launchplane"
+        )
     log = host.read_log_since(PROXY_NAME, cutoff, PREVIEW_ACCESS_LOG)
     if log is None:
         raise Stopped("Check proxy visit logging and wait for 15 minutes of history before retiring production.")
     last = lane_visits(log).get((lane.product, lane.lane))
     if last is not None and last >= cutoff:
-        raise Stopped("Wait for 15 quiet minutes after the last Prelaunch visit before retiring production.")
+        raise RefreshWaiting(
+            "Waiting for 15 quiet minutes after the last Prelaunch visit before retiring production.", "Launchplane"
+        )
 
 
 def preview_link(product: str, number: int) -> str:

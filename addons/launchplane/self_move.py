@@ -46,7 +46,7 @@ from launchplane.maintenance import next_to_stop
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step
 from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
-from launchplane.record import RELEASE_HELD, Asked, Interrupted, Refused, Request
+from launchplane.record import Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.steps import (
@@ -132,7 +132,7 @@ def release_backup_check(check: Callable[[], None], record_wait: Callable[[Backu
 
 def retirement_step(lane: LaneReading, data: str | None, step: Step[RetireResult] | StepBack) -> Step[RetireResult] | StepBack:
     pair = lane.data_set(data)
-    if any(not item.set_aside and item != pair for item in lane.data_sets):
+    if any(not item.set_aside and item != pair and not item.is_offline_release_copy(data) for item in lane.data_sets):
         raise Stopped("Production has other data. Check which copy to keep.")
     if not data:
         return step
@@ -195,7 +195,7 @@ class BedLanes(Lanes):
             if not active or active.other_image or (active.generation, active.build, active.data_set) != expected:
                 raise Stopped("Production does not match the Prelaunch release being retired.")
             if data:
-                self.require_retirement_copy(registration, active)
+                self.require_retirement_copy(registration, active, before, witness)
         elif not removed:
             raise Stopped("The production route could not be confirmed.")
 
@@ -220,7 +220,7 @@ class BedLanes(Lanes):
         with self.retirement_permission(lane.product, by.generation):
             return self.take(action, by)
 
-    def require_retirement_copy(self, registration: int, active: RunningInstance) -> None:
+    def require_retirement_copy(self, registration: int, active: RunningInstance, lane: LaneReading, by: Witness) -> None:
         try:
             guest = self.scratch.open_guest_backup()
             if guest is None:
@@ -229,8 +229,18 @@ class BedLanes(Lanes):
             copies = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(active)]
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise Stopped(f"Could not verify the production backup for retirement. {error}") from error
-        if not self.store.eligible_replica(registration, copies):
-            raise Stopped("Refresh testing to verify a matching PBS copy of the production data before retirement.")
+        for copy in copies:
+            self.store.record_replica(registration, copy)
+        if self.store.eligible_replica(registration, copies):
+            return
+        target = LaneBuild(
+            product=lane.product, lane=lane.lane, build=active.build or "", settings_revision=active.settings_revision
+        )
+        try:
+            self.require_guest_release_backup(guest, target, lane, active, registration, by)
+        except GuestBackupTaskFailed as error:
+            raise Stopped(str(error)) from error
+        raise RefreshWaiting("Waiting for PBS to verify the retirement backup. Production still serves.", "Launchplane")
 
     def begin_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         from .preview_idle import confirm_idle_pause
@@ -613,11 +623,7 @@ class BedLanes(Lanes):
             or (accepted.baseline_generation is not None and serving.generation != accepted.baseline_generation)
         ):
             raise Stopped("Production changed since the release was reviewed.")
-        with self.store.release_permission(generation) as refusal:
-            if refusal == RELEASE_HELD:
-                raise RefreshWaiting(refusal, "Control administrator")
-            if refusal:
-                raise Stopped(refusal)
+        self.require_release_close(self.store.release_permission(generation))
         if isinstance(invitation, WebsiteInvitation):
             if serving is None or serving.data_set is not None:
                 raise Stopped("Production has a data set. Request a new release review.")

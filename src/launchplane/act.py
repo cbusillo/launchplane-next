@@ -1,6 +1,5 @@
 import time
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache, partial
@@ -12,6 +11,7 @@ from launchplane.container_host import PartStopped
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST
 from launchplane.gate import Answer as GateAnswer
+from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -225,7 +225,7 @@ class Cancelled(Exception):
 
 @dataclass
 class ReleaseWriteCheck:
-    save: Callable[[str], None]
+    save: Callable[[str], str | None]
     verify: Callable[[str], None]
     verified: bool = False
 
@@ -576,7 +576,7 @@ class Lanes:
         original: Product | None = None,
         original_instance: RunningInstance | None = None,
         writes: ReleaseWriteCheck | None = None,
-        forward: Callable[[], AbstractContextManager[str | None]] | None = None,
+        forward: Callable[[], str | None] | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         if backup is not None and target.settings_revision != product.settings_revision:
@@ -638,14 +638,13 @@ class Lanes:
         deferred = next(iter(recovery), None)
 
         def take_step(action: Action, by: Witness) -> Event:
-            closing = isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None
             nonlocal deferred
-            if not closing:
-                event = take(action, by)
-                if isinstance(event, steps.BackupDeferred):
-                    deferred = event
-                return event
-            return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
+            if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
+                return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
+            event = self.try_release_step(take, action, by)
+            if isinstance(event, steps.BackupDeferred):
+                deferred = event
+            return event
 
         result: MoveResult = settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, take_step, witness)
         if deferred is not None:
@@ -668,29 +667,48 @@ class Lanes:
             is Verdict.COMMITTED
         )
 
+    @staticmethod
+    def try_release_step(take: Take, action: Action, by: Witness) -> Event:
+        try:
+            return take(action, by)
+        except GuestBackupUnavailable as error:
+            if not isinstance(action, steps.OverlayStep) or action.operation != "seal":
+                raise
+            if by.wait_for_read is None:
+                raise Waiting(str(error)) from error
+            by.tell(named(action), str(error))
+            by.wait_for_read()
+            by.hold()
+            if by.cancel_asked():
+                return steps.GiveUp("The release was cancelled while waiting for storage.")
+            try:
+                return take(action, by)
+            except GuestBackupUnavailable as pending:
+                return steps.BackupDeferred(str(pending), BackupRefusal.UNREAD)
+
     def take_release_close(
         self,
         take: Take,
         action: Action,
         by: Witness,
-        forward: Callable[[], AbstractContextManager[str | None]] | None,
+        forward: Callable[[], str | None] | None,
         check_host_backup: Callable[[], None] | None,
         resume_backup: Callable[[], None] | None,
     ) -> Event:
-        with forward() if forward else nullcontext() as refusal:
-            self.require_release_close(refusal, check_host_backup)
-            if resume_backup is not None:
-                resume_backup()
-            return take(action, by)
+        self.require_release_close(forward() if forward else None)
+        if check_host_backup is not None:
+            check_host_backup()
+        if resume_backup is not None:
+            resume_backup()
+        self.require_release_close(forward() if forward else None)
+        return take(action, by)
 
     @staticmethod
-    def require_release_close(refusal: str | None, check_host_backup: Callable[[], None] | None) -> None:
+    def require_release_close(refusal: str | None) -> None:
         if refusal == RELEASE_HELD:
             raise RefreshWaiting(refusal, "Control administrator")
         if refusal:
             raise Stopped(refusal)
-        if check_host_backup is not None:
-            check_host_backup()
 
     def wait_after_release_recovery(
         self, target: LaneBuild, generation: str, attempt: int, witness: Witness, result: MoveResult, deferred: steps.BackupDeferred
@@ -733,7 +751,7 @@ class Lanes:
         action: Action,
         witness: Witness,
         *,
-        forward: Callable[[], AbstractContextManager[str | None]] | None = None,
+        forward: Callable[[], str | None] | None = None,
         check_host_backup: Callable[[], None] | None = None,
         first_production: bool = False,
     ) -> Event:
@@ -768,16 +786,13 @@ class Lanes:
             )
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)
 
-    def seal_overlay(
-        self, action: steps.OverlayStep, witness: Witness, forward: Callable[[], AbstractContextManager[str | None]] | None
-    ) -> Event:
-        with forward() if forward else nullcontext() as refusal:
-            if refusal:
-                return steps.CopyRefused(action.destination, refusal)
-            try:
-                return self.take(action, witness, behind_back_soon=False)
-            except ContainerHostRefused as error:
-                return steps.CopyRefused(action.destination, str(error))
+    def seal_overlay(self, action: steps.OverlayStep, witness: Witness, forward: Callable[[], str | None] | None) -> Event:
+        if forward and (refusal := forward()):
+            return steps.CopyRefused(action.destination, refusal)
+        try:
+            return self.take(action, witness, behind_back_soon=False)
+        except ContainerHostRefused as error:
+            return steps.CopyRefused(action.destination, str(error))
 
     def require_overlay_maintenance(self, action: Action, target: LaneBuild, witness: Witness) -> None:
         if not isinstance(action, steps.OverlayStep):
@@ -792,14 +807,19 @@ class Lanes:
         witness: Witness,
         writes: ReleaseWriteCheck | None,
         *,
-        forward: Callable[[], AbstractContextManager[str | None]] | None = None,
+        forward: Callable[[], str | None] | None = None,
         check_host_backup: Callable[[], None] | None = None,
         first_production: bool = False,
     ) -> Event:
         if action.empty_data:
-            with forward() if forward else nullcontext() as refusal:
-                self.require_release_close(refusal, check_host_backup)
-                return self.take(action, witness, behind_back_soon=False)
+            self.require_release_close(forward() if forward else None)
+            if check_host_backup is not None:
+                check_host_backup()
+            if writes:
+                self.require_release_close(writes.save(""))
+            elif forward:
+                raise Stopped("The worker cannot record this release switch.")
+            return self.take(action, witness, behind_back_soon=False)
         if writes is None or action.write_database is None:
             return steps.GiveUp("The candidate database could not be identified to save its write position.")
         try:
@@ -808,18 +828,33 @@ class Lanes:
             if first_production:
                 raise Stopped(str(error)) from error
             return steps.GiveUp(str(error))
-        with forward() if forward else nullcontext() as refusal:
-            if first_production:
-                self.require_release_close(refusal, check_host_backup)
-            elif refusal:
-                return steps.GiveUp(refusal)
+        return self.switch_database(action, witness, writes, position, forward, check_host_backup, first_production)
+
+    def switch_database(
+        self,
+        action: steps.Switch,
+        witness: Witness,
+        writes: ReleaseWriteCheck,
+        position: str,
+        forward: Callable[[], str | None] | None,
+        check_host_backup: Callable[[], None] | None,
+        first_production: bool,
+    ) -> Event:
+        refusal = forward() if forward else None
+        if not refusal:
             try:
-                if check_host_backup is not None and not first_production:
+                if check_host_backup is not None:
                     check_host_backup()
             except HostBackupWaiting as error:
+                if first_production:
+                    raise
                 return steps.BackupDeferred(str(error), error.refusal)
-            writes.save(position)
-            return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
+            refusal = writes.save(position)
+        if first_production:
+            self.require_release_close(refusal)
+        elif refusal:
+            return steps.GiveUp(refusal)
+        return self.take_behind_back_soon(action.web_address, action, witness, with_logs=True)
 
     def release(
         self,
