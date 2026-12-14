@@ -106,3 +106,25 @@ def test_a_candidate_refused_by_the_private_door_never_replaces_the_route(tmp_pa
     assert result.returncode == 1
     assert int((tmp_path / "installed-slot").read_text()) != 1
     assert not (tmp_path / "unexpected-route-switch").exists()
+
+
+def test_viewer_setup_failure_keeps_the_previous_slot_serving(tmp_path: Path) -> None:
+    result = run_watch(
+        tmp_path,
+        f"""
+        origin=fake
+        serving() {{ echo '1 main {REVISION}'; }}
+        git() {{ if [[ $1 == rev-parse ]]; then echo '{OTHER_REVISION}'; fi; }}
+        install_slot() {{ printf '%s' "$1" > installed; }}
+        check_door() {{ return 0; }}
+        release_route() {{ touch switched; }}
+        mkdir scripts
+        printf '#!/bin/bash\\nprintf "%s" "$1 $2" > called\\nexit 1\\n' '%s' > scripts/configure-watch-viewer
+        chmod +x scripts/configure-watch-viewer
+        viewer=viewer@example.test
+        """,
+        "main",
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / "switched").exists()
+    assert (tmp_path / "called").read_text() == f"{(tmp_path / 'installed').read_text()} viewer@example.test"

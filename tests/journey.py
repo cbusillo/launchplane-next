@@ -220,7 +220,8 @@ def exercise(
     candidate = move(api, name, f"preview-{change}", run)
     page(api.receipt, name, f"preview-{change}", str(bed.settings["scratch_origin"]), path, wanted)
     review = api.prepare_change(name, change)
-    landed = api.approve_change(review, str(candidate["build"]))
+    api.approve_change(review, str(candidate["build"]), revision)
+    landed = api.merge_change(name, change, revision)
     git.confirmed_merge(change, revision)
     clear_merge(name)
     tested = git.publication(landed, "push")
@@ -273,13 +274,9 @@ def settle_requests(api: JourneyAPI, name: str) -> None:
 def retire_lanes(api: JourneyAPI, name: str) -> None:
     from tests.bed import read_running
 
-    def inventory() -> dict[str, Any] | None:
-        result = read_running()
-        return None if result.get("host_errors") else result
-
     hold_fixture(name)
     settle_requests(api, name)
-    running = wait_for("full scratch inventory before retirement", inventory, seconds=65)
+    running = read_running(complete=True)
     lanes = {
         str(item["lane"])
         for part in ("instances", "data_sets")
@@ -287,9 +284,9 @@ def retire_lanes(api: JourneyAPI, name: str) -> None:
         if item["product"] == name and item.get("lane") != "production"
     }
     for lane in sorted(lanes):
-        retire_with_its_data(name, lane)
+        retire_with_its_data(name, lane, running=running)
     settle_requests(api, name)
-    final = wait_for("full scratch readback after retirement", inventory, seconds=65)
+    final = read_running(complete=True)
     left = [
         item
         for field in ("instances", "data_sets")
