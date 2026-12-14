@@ -565,7 +565,28 @@ def test_single_instance_checks_the_next_lane_only_after_the_previous_writer_sto
     assert proxy.host.instances["other"].state is InstanceState.RUNNING
     assert f"check {result.container_receiving_visitors}/health" in proxy.host.actions
     assert proxy.planned == [result.container_receiving_visitors]
-    assert result.container_receiving_visitors in proxy.private
+    assert WEB_ADDRESS in proxy.private
+
+
+def test_maintenance_does_not_expose_a_private_bot_when_closing_or_reopening() -> None:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
+    lanes.move(BUILD_A, GENERATION, 1)
+    lanes.begin_maintenance("site", "testing")
+    assert WEB_ADDRESS in proxy.private
+    lanes.end_maintenance("site", "testing")
+    assert WEB_ADDRESS in proxy.private
+
+
+def test_a_same_build_move_repairs_an_exposed_bot_route() -> None:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
+    first = lanes.move(BUILD_A, EARLIER, 1)
+    proxy.private.clear()
+    proxy.route(WEB_ADDRESS, first.container_receiving_visitors or "")
+    assert lanes.read_status().lanes[0].condition != Condition.GOOD
+    lanes.move(BUILD_A, GENERATION, 1)
+    assert WEB_ADDRESS in proxy.private
 
 
 def test_unconfirmed_stop_blocks_the_next_connection() -> None:
@@ -594,6 +615,8 @@ def test_paused_status_requires_another_running_lane_and_does_not_hide_a_crash()
     bot = Product(single_instance=True, health_path="/health")
     lanes = lanes_on(proxy, bot)
     proxy.host.place(BUILD_A.model_copy(update={"run": bot.run}), "a")
+    proxy.private.add(WEB_ADDRESS)
+    proxy.await_route(WEB_ADDRESS, "a", private=True)
     proxy.host.stop_part("a")
     assert lanes.read_status().lanes[0].condition != Condition.PAUSED
     proxy.host.place(BUILD_B.model_copy(update={"lane": "preview-9"}), "preview")

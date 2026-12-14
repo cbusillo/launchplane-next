@@ -358,11 +358,11 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
     stamp = first.removeprefix("# ") if first.startswith("# ") else ""
     generation = stamp.partition(" ")[0]
     if found and (port := int(found["port"])) <= 65535 and (found["container"] != BACK_SOON or port == DEFAULT_HTTP_PORT):
-        shapes = [(True, False, False)]
+        shapes = [(True, False, False), (True, False, True)]
         if port == DEFAULT_HTTP_PORT:
             shapes.append((False, False, False))
         if found["container"] != BACK_SOON:
-            shapes.extend(((True, True, False), (True, False, True)))
+            shapes.append((True, True, False))
         for identified, events, private in shapes:
             if any(
                 body
@@ -385,7 +385,13 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
 
 
 def is_loaded(
-    route: Loaded | None, container: str | None, *, enabled: bool, port: int = DEFAULT_HTTP_PORT, events: bool = False
+    route: Loaded | None,
+    container: str | None,
+    *,
+    enabled: bool,
+    port: int = DEFAULT_HTTP_PORT,
+    events: bool = False,
+    private: bool = False,
 ) -> bool:
     if not isinstance(route, LoadedRoute) or container is None:
         return route is None and container is None
@@ -393,6 +399,7 @@ def is_loaded(
         route.container == container
         and route.port == port
         and route.events == events
+        and route.private == private
         and (route.status == RouteStatus.ENABLED or not enabled)
     )
 
@@ -650,10 +657,19 @@ class TraefikProxy:
         return ProxySeen(runs, self.host.is_running(BACK_SOON), written, self.read_routes() if runs else {})
 
     def await_route(
-        self, web_address: str, container: str | None, *, enabled: bool = False, port: int = DEFAULT_HTTP_PORT, events: bool = False
+        self,
+        web_address: str,
+        container: str | None,
+        *,
+        enabled: bool = False,
+        port: int = DEFAULT_HTTP_PORT,
+        events: bool = False,
+        private: bool = False,
     ) -> None:
         started = self.clock()
-        while not is_loaded(loaded := self.read_routes().get(web_address), container, enabled=enabled, port=port, events=events):
+        while not is_loaded(
+            loaded := self.read_routes().get(web_address), container, enabled=enabled, port=port, events=events, private=private
+        ):
             if self.clock() - started >= self.load_deadline_seconds:
                 raise ProxyError(
                     f"The proxy did not load the routes file of {web_address} within {self.load_deadline_seconds:g} s: "

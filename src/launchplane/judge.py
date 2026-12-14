@@ -566,12 +566,17 @@ def proxy_findings(lane: LaneReading) -> list[Found]:
     ]
 
 
-def route_findings(lane: LaneReading) -> list[Found]:
+def route_findings(lane: LaneReading, *, private: bool = False) -> list[Found]:
     page = f"The back soon page's container {BACK_SOON} is not running, so the web address answers the proxy's own error"
     page_down = lane.route.in_maintenance and not lane.route.back_soon_runs
     active, failure = lane.active, lane.web_address_failure
     file = lane.route.file
+    findings: list[Found] = []
+    if private and active and isinstance(file, WrittenRoute) and not file.private:
+        reason = "The bot has a web route. Move it again to make the route private."
+        findings.append(Found(Weight.WRONG, active.container, Kind.MISPLACED, reason))
     return [
+        *findings,
         *([Found(Weight.FAULT, lane.web_address, Kind.ROUTE_UNREAD, str(file))] if isinstance(file, Unread) else []),
         *proxy_findings(lane),
         *([Found(Weight.FAULT, BACK_SOON, Kind.BACK_SOON_STOPPED, page)] if page_down else []),
@@ -613,7 +618,7 @@ def everything_found(lane: LaneReading, product: Product | ProductError, work: W
     others = sorted((instance for instance in lane.instances if instance.container != served), key=lambda each: each.container)
     return [
         *([Found(Weight.UNREAD, lane.product, Kind.UNREAD, str(product))] if described_product is None else []),
-        *route_findings(lane),
+        *route_findings(lane, private=bool(described_product and described_product.single_instance)),
         *([] if of.serving is None else instance_findings(of.serving, of)),
         *[finding for found in lane.data_sets if found.data_set == used for finding in data_set_findings(found, of)],
         *background_service_findings(of),

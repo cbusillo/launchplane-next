@@ -140,7 +140,8 @@ def loading_step(judged: Judgement) -> Action | None:
             judged.lane.web_address,
             route.written,
             port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT,
-            events=isinstance(route.file, WrittenRoute) and route.file.events,
+            events=route.events,
+            private=route.private,
         )
     return None
 
@@ -566,7 +567,8 @@ def finish_committed(move: Move) -> Step[MoveResult] | CannotPutBack:
             serving.container,
             enabled=True,
             port=lane.route.file.port if isinstance(lane.route.file, WrittenRoute) else move.product.port,
-            events=isinstance(lane.route.file, WrittenRoute) and lane.route.file.events,
+            events=lane.route.events,
+            private=lane.route.private,
         )
     return finish(move, serving)
 

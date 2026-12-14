@@ -260,6 +260,14 @@ class LaneRoute:
         return self.file.container if isinstance(self.file, WrittenRoute) else None
 
     @property
+    def private(self) -> bool:
+        return isinstance(self.file, WrittenRoute) and self.file.private
+
+    @property
+    def events(self) -> bool:
+        return isinstance(self.file, WrittenRoute) and self.file.events
+
+    @property
     def installed(self) -> str:
         return self.file.text if isinstance(self.file, WrittenRoute) else ""
 

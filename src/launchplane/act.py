@@ -141,7 +141,14 @@ class Proxy(Protocol):
     def start(self) -> None: ...
     def read(self) -> ProxySeen: ...
     def await_route(
-        self, web_address: str, container: str | None, *, enabled: bool = False, port: int = DEFAULT_HTTP_PORT, events: bool = False
+        self,
+        web_address: str,
+        container: str | None,
+        *,
+        enabled: bool = False,
+        port: int = DEFAULT_HTTP_PORT,
+        events: bool = False,
+        private: bool = False,
     ) -> None: ...
     def edit(
         self,
@@ -292,7 +299,7 @@ TAKE: Final[dict[type, Callable[[InstanceHost, Proxy, Any, Witness], object]]] =
     steps.ConnectTestingWebsite: lambda host, _proxy, step, _by: host.connect_testing_website(step.container, step.endpoints),
     steps.StartProxy: lambda _host, proxy, _step, _by: proxy.start(),
     steps.AwaitRoute: lambda _host, proxy, step, _by: proxy.await_route(
-        step.web_address, step.container, enabled=step.enabled, port=step.port, **({"events": True} if step.events else {})
+        step.web_address, step.container, enabled=step.enabled, port=step.port, events=step.events, private=step.private
     ),
     steps.CreateDataSetNetwork: lambda host, _proxy, step, _by: host.create_data_set_network(*astuple(step)),
     steps.CreateDataSetVolume: lambda host, _proxy, step, _by: host.create_data_set_volume(*astuple(step)),
@@ -1028,7 +1035,11 @@ class Lanes:
                 self.gate(witness)
             if (route.proxy_runs or isinstance(route.file, WrittenRoute)) and not is_loaded_as_written(route):
                 self.proxy.await_route(
-                    web_address, route.written, port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT
+                    web_address,
+                    route.written,
+                    port=route.file.port if isinstance(route.file, WrittenRoute) else DEFAULT_HTTP_PORT,
+                    events=route.events,
+                    private=route.private,
                 )
             return maintenance.answer_for(LaneReading(product, lane, route), MaintenanceOutcome.NOT_IN_MAINTENANCE)
         description = self.operation_product(product, witness.generation)

@@ -123,6 +123,7 @@ class AwaitRoute:
     enabled: bool = False
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
+    private: bool = False
 
 
 @dataclass(frozen=True)

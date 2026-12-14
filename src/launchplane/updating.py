@@ -286,7 +286,9 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     step = plan.decide_move(move, cancel)
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
         if protected:
-            return steps.EditRoute(move.lane.web_address, BACK_SOON, route.installed, was=route.written)
+            return steps.EditRoute(
+                move.lane.web_address, BACK_SOON, route.installed, was=route.written, private=move.product.single_instance
+            )
         return step
     return (old_copy_step(move) or step) if isinstance(step, Done) else step
 
@@ -300,7 +302,8 @@ def finish_release_rollback(move: Move) -> Decided:
             route.written,
             enabled=True,
             port=port,
-            events=isinstance(route.file, WrittenRoute) and route.file.events,
+            events=route.events,
+            private=route.private,
         )
     if not move.first_production and move.product.stateless and (refusal := website_recovery_refusal(move)):
         return refusal

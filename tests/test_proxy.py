@@ -692,7 +692,7 @@ def test_a_running_process_does_not_prove_a_fresh_heartbeat_and_completed_handof
     proxy.heartbeat("candidate", "/health", 8787, wait=False)
 
 
-def test_a_private_preview_has_no_web_listener_even_after_maintenance() -> None:
+def test_a_private_route_round_trips_and_a_public_listener_cannot_satisfy_the_wait() -> None:
     address = "preview-440.site.test"
     host = ProxyHost({WEB_ADDRESS: "unrelated"})
     proxy = TraefikProxy(host)
@@ -711,3 +711,6 @@ def test_a_private_preview_has_no_web_listener_even_after_maintenance() -> None:
     exposed = ProxyHost({address: "bot"})
     host.loaded = exposed.loaded
     assert not is_loaded_as_written(proxy.read().route_of(address))
+    host.loads_on_write = False
+    with pytest.raises(ProxyError):
+        TraefikProxy(host, load_deadline_seconds=0).await_route(address, "bot", private=True)

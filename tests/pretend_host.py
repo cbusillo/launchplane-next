@@ -540,7 +540,7 @@ class PretendProxy:
                     text.removeprefix(to).strip(),
                     self.ports.get(to, 80),
                     events=to in self.events_for,
-                    private=to in self.private,
+                    private=web_address in self.private,
                 )
                 for web_address, to in self.written.items()
             }
@@ -563,19 +563,27 @@ class PretendProxy:
         self.loaded[web_address] = LoadedRoute(container, RouteStatus.ENABLED)
 
     def await_route(
-        self, web_address: str, container: str | None, *, enabled: bool = False, port: int = 80, events: bool = False
+        self,
+        web_address: str,
+        container: str | None,
+        *,
+        enabled: bool = False,
+        port: int = 80,
+        events: bool = False,
+        private: bool = False,
     ) -> None:
         assert enabled in (True, False)
         written = self.written.get(web_address)
         assert container is None or self.ports.get(container, 80) == port
         assert events == (container in self.events_for if container else False)
+        assert private == (web_address in self.private)
         assert written == container, f"awaited {web_address} at {container}, written to {written}"
         if self.holds_delivery:
             raise ProxyError(f"The proxy did not load the routes file of {web_address} within 10 s.")
         twice = {each: route for each, route in self.loaded.items() if isinstance(route, Conflicting)}
         self.loaded = {
             each: LoadedRoute(
-                to, RouteStatus.ENABLED, port=self.ports.get(to, 80), events=to in self.events_for, private=to in self.private
+                to, RouteStatus.ENABLED, port=self.ports.get(to, 80), events=to in self.events_for, private=each in self.private
             )
             for each, to in self.written.items()
         } | twice
@@ -604,8 +612,6 @@ class PretendProxy:
             raise ContainerHostRefused(f"Starting Launchplane's own container {BACK_SOON} was refused: pull access denied")
         if container is not None:
             self.ports[container] = port
-            if private:
-                self.private.add(container)
             if events:
                 self.events_for.add(container)
         text = "" if container is None else f"{container} {generation} {attempt}"
@@ -614,6 +620,7 @@ class PretendProxy:
             return ALREADY
         if attempt <= self.gate.of(generation).fenced or installed != read:
             return LOST
+        self.set_private(web_address, private)
         if container is None:
             del self.written[web_address]
         else:
@@ -634,11 +641,18 @@ class PretendProxy:
         private: bool = False,
     ) -> GateAnswer:
         self.ports[candidate] = port
-        if private:
-            self.private.add(candidate)
         if events:
             self.events_for.add(candidate)
-        return self.gate.switch(web_address, generation, attempt, candidate)
+        result = self.gate.switch(web_address, generation, attempt, candidate)
+        if self.written.get(web_address) == candidate:
+            self.set_private(web_address, private)
+        return result
+
+    def set_private(self, address: str, private: bool) -> None:
+        if private:
+            self.private.add(address)
+        else:
+            self.private.discard(address)
 
     def heartbeat(self, container: str, path: str, port: int, *, wait: bool, planned: bool = False) -> None:
         if planned:
