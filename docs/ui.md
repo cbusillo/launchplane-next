@@ -81,7 +81,7 @@ uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 
 Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs.
 
-The watch instance uses the beds Authentik application. After installing a watch slot, run `configure-watch-viewer SLOT VERIFIED_EMAIL` on the watch guest with the existing viewer's verified Authentik address. The same account can be configured again after a watch slot is rebuilt.
+The watch instance uses the beds Authentik application. Run `scripts/configure-watch-viewer SLOT VERIFIED_EMAIL` from the trusted driver on the watch guest with the existing viewer's verified Authentik address. Run this once on the current slot when upgrading an older driver. Successful setup saves the login in the private Watch directory. Each new slot prepares that same read-only viewer before taking traffic. If setup fails, the previous slot stays in place.
 
 ## Launchplane theme
 

@@ -151,6 +151,9 @@ run_watch() {
     stage=$(mktemp -d "$root/switch-XXXXXXXX")
     trap 'rm -r -- "$stage"' EXIT
     install_slot "$slot" "$revision"
+    if [[ -f $root/viewer ]]; then
+        ./scripts/configure-watch-viewer "$slot" "$(< "$root/viewer")"
+    fi
     port=$((8780 + slot * 10000))
     if ! check_door "$port"; then
         echo "Build $revision did not pass the private sign-in check. The watch route did not move." >&2

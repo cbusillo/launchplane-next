@@ -6,6 +6,13 @@ if [[ $# != 2 || ! $1 =~ ^[12]$ || $(hostname -s) != launchplane-watch || $EUID 
     exit 2
 fi
 
+umask 077
+viewer=/opt/launchplane-watch/viewer
+if [[ -f $viewer && $(< "$viewer") != "$2" ]]; then
+    echo 'Use the verified login already configured for Watch.' >&2
+    exit 1
+fi
+
 export DOCKER_HOST=unix:///var/run/docker.sock
 unset DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME
 cd "/opt/launchplane-watch/$1/deploy/odoo"
@@ -47,3 +54,7 @@ viewer.dark_mode_device_dependent = True
 env.cr.commit()
 print(f"Watch viewer user {viewer.id} is ready for Authentik sign-in.")
 PY
+
+if [[ ! -f $viewer ]]; then
+    printf '%s\n' "$2" > "$viewer"
+fi
