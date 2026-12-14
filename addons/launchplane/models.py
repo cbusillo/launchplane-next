@@ -8,10 +8,13 @@ from odoo.exceptions import UserError
 from odoo.tools import SQL
 
 from launchplane.backup import FRESHNESS
+from launchplane.instance import Verdict
 from launchplane.judge import Work
+from launchplane.record import Stands
 
 from . import inventory
 from .backups import Backup, BackupHealth, live_backups
+from .hosts import default_host_record
 from .people import visible_products
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, MoveRequest, records
@@ -70,22 +73,27 @@ def before_production(products: Product, observed: inventory.Snapshot | None, ba
     candidates = products.sudo().filtered(lambda row: row.production_use == PRELAUNCH)
     if not candidates:
         return set()
-    started = records(candidates.env, MoveRequest).search([("product_id", "in", candidates.ids), ("lane", "=", "production")])
+    moves = records(candidates.env, MoveRequest).search([("product_id", "in", candidates.ids), ("lane", "=", "production")])
     attached = records(candidates.env, LaneRegistration).search([("product_id", "in", candidates.ids), ("name", "=", "production")])
-    hosts = {lane["product_id"].id: lane["host_id"].id for lane in attached}
-    initial = {row.ids[0] for row in candidates if not row.public_address} - set(started["product_id"].ids) - backed_up
-    empty = initial - hosts.keys()
+    default = next(iter(default_host_record(candidates.env).ids), 0)
+    attempted = set(moves["product_id"].ids)
+    hosts = {row.ids[0]: row["host_id"].id or default for row in candidates if row["host_id"] or row.id in attempted}
+    hosts.update({lane["product_id"].id: lane["host_id"].id or default for lane in attached})
+    completed = moves.filtered(lambda move: move.stands == Stands.DONE or move.release_verdict == Verdict.COMMITTED)
+    initial = {row.ids[0] for row in candidates if not row.public_address} - set(completed["product_id"].ids) - backed_up
     if observed is None:
-        return empty
+        return initial - hosts.keys()
     body = json.loads(observed.body)
-    if body.get("host_errors"):
-        return set()
     found = {lane["product"] for lane in body["lanes"] if lane["lane"] == "production"}
+    stored = {data["product"] for data in body["data_sets"] if data["lane"] == "production"}
+    checked = {number for number, reading in observed.testing.items() if reading.proxy_runs}
+    initial -= {row.ids[0] for row in candidates if row.name in stored}
+    initial -= {move["product_id"].id for move in moves if move["host_id"] and move["host_id"].id not in checked}
+    empty = initial - hosts.keys()
     absent = {row.ids[0] for row in candidates if row.name not in found} - observed.production_subjects.keys()
     for number in absent & hosts.keys():
         host = hosts[number]
-        checked = observed.testing.get(host)
-        if checked and checked.proxy_runs and (number in initial or RequestStore.retired_on(candidates.env, number, host)):
+        if host in checked and (number in initial or RequestStore.retired_on(candidates.env, number, host)):
             empty.add(number)
     return empty & absent
 

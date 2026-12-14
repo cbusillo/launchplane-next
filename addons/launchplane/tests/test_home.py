@@ -1,6 +1,8 @@
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +22,7 @@ from werkzeug.datastructures import Headers
 import launchplane.host_backup as host_backup
 from launchplane.control_release import PRODUCT
 from launchplane.host_backup import BackupStatus
-from launchplane.instance import InstanceState, web_address_of
+from launchplane.instance import DataSet, InstanceState, web_address_of
 from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import Outcome, Result
@@ -186,6 +188,59 @@ class TestHome(TransactionCase):
             self.assertEqual(row["backup_status"], "Backup unread")
             self.assertEqual(row["testing"]["label"], "Backup overdue")
 
+    def _external_host(self, name: str = "external-host") -> models.BaseModel:
+        with TemporaryDirectory() as root, patch.dict(os.environ, {"LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS": root}):
+            prepared = Path(root) / "hosts" / name
+            prepared.mkdir(parents=True)
+            (prepared / "address").write_text(f"tcp://{name}.test:2376")
+            (prepared / "current").symlink_to("fixture")
+            return self.env["launchplane.host"].create({"name": name})
+
+    def test_failed_first_move_suppresses_warnings_only_on_a_confirmed_empty_host(self) -> None:
+        product = self._product("failed-start")
+        product.write({"production_use": reports.PRELAUNCH, "description": {"database": {"image": "postgres:16"}}})
+        host = self._external_host()
+        lane = records(self.env, LaneRegistration).create({"product_id": product.id, "name": "production", "host_id": host.id})
+        move = self._move(product, stands="failed")
+        empty = inventory.read_hosts(self.env, set())
+        checked = inventory.TestingObservation(data_sets={}, owners={}, proxy_runs=True)
+        empty.testing[host.ids[0]] = checked
+
+        def warning() -> str:
+            return next(row["backup_status"] for row in self._dashboard()["rows"] if row["id"] == product.id)
+
+        with patch.object(inventory, "read_snapshot", return_value=empty):
+            self.assertFalse(warning())
+            partial = replace(empty, body=json.dumps(json.loads(empty.body) | {"host_errors": {"other": "offline"}}).encode())
+            with patch.object(inventory, "read_snapshot", return_value=partial):
+                self.assertFalse(warning())
+            checked.proxy_runs = False
+            self.assertTrue(warning())
+            empty.testing.clear()
+            self.assertTrue(warning())
+            empty.testing[host.ids[0]] = checked
+            checked.proxy_runs = True
+            empty.production_subjects[product.ids[0]] = "serving"
+            self.assertTrue(warning())
+            empty.production_subjects.clear()
+            lane.unlink()
+            with patch.dict(os.environ, {"LAUNCHPLANE_DEFAULT_HOST": str(host["name"])}):
+                self.assertFalse(warning())
+                former = self._external_host("former-host")
+                move.write({"host_id": former.id})
+                self.assertTrue(warning())
+                empty.testing[former.ids[0]] = checked
+                self.assertFalse(warning())
+                stored = DataSet(
+                    product=str(product.name), lane="production", data_set="orphan", networks=(), volumes=("db",), databases=()
+                )
+                answer = RunningAnswer.model_validate_json(empty.body)
+                remaining = replace(empty, body=answer.model_copy(update={"data_sets": [stored]}).model_dump_json().encode())
+                with patch.object(inventory, "read_snapshot", return_value=remaining):
+                    self.assertTrue(warning())
+                move.write({"release_verdict": "committed"})
+                self.assertTrue(warning())
+
     def test_verified_testing_copy_does_not_prove_the_host_backup(self) -> None:
         product = self._product("unbound-backup")
         product["description"] = {"database": {"image": "postgres:16"}}
@@ -320,12 +375,7 @@ class TestHome(TransactionCase):
             cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
             self.assertEqual(cell["label"], "")
             product.public_address = "https://example.com"
-            with TemporaryDirectory() as root, patch.dict(os.environ, {"LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS": root}):
-                prepared = Path(root) / "hosts" / "external-host"
-                prepared.mkdir(parents=True)
-                (prepared / "address").write_text("tcp://external.test:2376")
-                (prepared / "current").symlink_to("fixture")
-                host = self.env["launchplane.host"].create({"name": "external-host"})
+            host = self._external_host()
             product.host_id = host
             self.assertNotIn(product.id, home.public_targets(self.env))
             cell = next(row["production"] for row in self._dashboard()["rows"] if row["id"] == product.id)
