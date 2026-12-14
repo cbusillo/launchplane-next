@@ -10,6 +10,7 @@ from http import HTTPStatus
 from pathlib import Path
 from re import escape
 from runpy import run_path
+from threading import Event
 from time import monotonic, sleep
 from typing import Any, cast
 from unittest import TestCase
@@ -65,6 +66,7 @@ from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
+from ..snapshot_retention import prune_snapshots
 from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, set_testing_hold, try_lane_turn
 from .test_boundary import reader_key
 
@@ -850,7 +852,7 @@ class TestReleaseReviews(HttpCase):
         proxy.edit.assert_not_called()
         host.read_log_since.return_value = ""
 
-        def remove_route(*_args: object) -> None:
+        def remove_route(*_args: object, **_kwargs: object) -> None:
             proxy.read.return_value = instance.ProxySeen(True, True)
 
         proxy.edit.side_effect = remove_route
@@ -1205,8 +1207,12 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The accepted website release could not be read.")
         self.assertEqual(accepted.invitation.build, BUILD)
         check = Mock(side_effect=RefreshWaiting("Waiting for its checked PBS backup.", "Launchplane"))
-        with patch("odoo.addons.launchplane.self_move.datetime") as clock:
-            clock.now.return_value = after
+        with patch.object(self_move, "datetime") as executor_clock:
+            executor_clock.now.return_value = during
+            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
+                lanes.require_release_start(accepted, active, str(release.generation), check)
+            check.assert_not_called()
+            executor_clock.now.return_value = after
             with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
                 lanes.require_release_start(accepted, active, str(release.generation), check)
             check.assert_called_once()
@@ -2224,6 +2230,68 @@ class TestReleaseReviews(HttpCase):
         return RollbackFixture(
             original, target, replace(reading, proof=earlier, baseline=BASELINE, original=str(original.generation)), active
         )
+
+    def test_failed_switch_cannot_unpin_the_accepted_snapshot_or_prune_during_rollback(self) -> None:
+        fixture = self._rollback_fixture()
+        failed = fixture.original
+        failed.record_end(Stands.FAILED, {"answer": {"outcome": Outcome.PUBLIC_CHECK_FAILED}})
+        fixture.target.record_end(Stands.DONE)
+        self.env.flush_all()
+        RequestStore.replace_release(failed)
+        retry: MoveRequest = failed["replaced_by_id"]
+        with patch.object(Host, "prepared") as prepared:
+            target = prepared.return_value
+            target.name = "snapshot-fixture"
+            target.address = "tcp://fixture.example:2376"
+            host = self.env["launchplane.host"].create({"name": target.name})
+            retry["lane_id"].write({"host_id": host.id})
+            guest = target.connect.return_value.open_guest_backup.return_value
+            finished: dict[int, str] = {}
+
+            def sweep() -> None:
+                self.env.flush_all()
+                prune_snapshots(self.env.registry, Event(), finished)
+
+            sweep()
+            target.connect.assert_not_called()
+            retry.record_end(
+                Stands.DONE,
+                {
+                    "answer": {"outcome": Outcome.SWITCHED, "build": retry.build, "data_set": "changed-data"},
+                    "release_verdict": Verdict.COMMITTED,
+                },
+            )
+            review = retry["release_review_id"]
+            review.write({"temporary_hotfix": True, "decision": False})
+            sweep()
+            target.connect.assert_not_called()
+            review.write({"decision": "accept"})
+            guest.prune_snapshots.side_effect = [GuestBackupError("offline"), True]
+            sweep()
+            sweep()
+            self.assertEqual(guest.prune_snapshots.call_count, 2)
+            product, registration, generation, older = guest.prune_snapshots.call_args.args
+            self.assertEqual((product, registration, generation), (self.product.name, self.product.id, retry.generation))
+            self.assertEqual(set(older), {failed.generation})
+            sweep()
+            self.assertEqual(guest.prune_snapshots.call_count, 2)
+            records(self.env, MoveRequest).create(
+                {
+                    "product": product,
+                    "product_id": registration,
+                    "lane": "production",
+                    "lane_id": retry["lane_id"].id,
+                    "work": Work.MOVE,
+                    "rollback_of_id": retry.id,
+                    "rollback_to_id": fixture.target.id,
+                    "build": fixture.target.build,
+                    "stands": Stands.WORKING,
+                }
+            )
+            finished.clear()
+            target.connect.reset_mock()
+            sweep()
+            target.connect.assert_not_called()
 
     def _director(self) -> models.BaseModel:
         # noinspection PyUnnecessaryCast

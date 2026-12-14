@@ -97,7 +97,7 @@ def decide_begin(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | No
                 f"{lane.lane} of {lane.product} has no route, no instance, no background service and no data set on the host, "
                 "so there is nothing to put in maintenance. Nothing was changed."
             )
-        return EditRoute(lane.web_address, BACK_SOON, route.installed)
+        return EditRoute(lane.web_address, BACK_SOON, route.installed, private=route.private)
     if (stop := next_to_stop(lane)) is not None:
         return stop
     killed = judged.of_kind(Kind.KILLED)
@@ -209,6 +209,7 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
         lane.route.installed,
         port=product.port,
         events=bool(product.odoo and instance.size_mark),
+        private=product.single_instance,
     )
 
 

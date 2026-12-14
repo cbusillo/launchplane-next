@@ -296,6 +296,7 @@ Transcript capture uses Gitleaks to check both the exact reply and the message i
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** a product is Live when its Client uses production for real business. A Live site is the production lane of a Live product.
 - **Prelaunch:** a product whose production lane exists but whose Client does not yet run their business on it. Its production is not Live.
+- **Preview approval:** the Client approves a change on its pull request preview. Approval holds across updates to the default branch while the change itself stays the same. See [review and merge](docs/odoo.md#merge-a-change-on-the-bed).
 - **Acceptance:** a Client's recorded yes to one exact build. A retry of that release can reuse the acceptance.
 - **Release:** changes which build runs on production. Needs acceptance.
 - **Setting:** something that differs between lanes of the same build: addresses, secrets, sizes. A settings change keeps the same build, goes through the same move, and needs no acceptance. Anything that changes what the product does belongs in the build.
@@ -405,11 +406,17 @@ Launchplane must release its own web and worker build on a test bed through the 
 10. Testing serves until the replacement passes. The switch may sign testers out and lose unsaved work. Existing previews keep their edits. New previews copy refreshed testing. A hold has no timer. A testing override records who and why and keeps the displaced data. Chris, November 28, 2026, “agree”. [Testing and previews](https://github.com/cbusillo/direction/issues/194#issuecomment-7243871875)
 11. An administrator attaches a host. Launchplane proves and switches to the replacement certificate while the existing one is valid. A person acts on renewal failure. Chris, November 28, 2026, “yes”. [Host attachment and renewal](https://github.com/cbusillo/direction/issues/194#issuecomment-7243676901)
 
+12. A [single-instance handoff](https://github.com/cbusillo/launchplane-next/issues/275#issuecomment-7684890951) pauses the other lanes, including testing. Keep those lanes on one host. A product declaring `single_instance: true` needs a private heartbeat path. A handoff checks that the previous writer has stopped and waits for a recent Discord acknowledgement and completed catch-up. If the candidate fails, the earlier build must pass the same check on current state before recovery counts. Failed checks stay visible. An outside writer must be retired separately before connecting a previously managed account.
+
+### Single-instance testing inputs
+
+Testing and numbered previews use one testing identity from `LAUNCHPLANE_TEST_SETTINGS_DIR/<product>/testing`. The state volume is bound to the testing token and server. A different token, including a rotation, needs a fresh isolated bed. A stopped copy with stale settings cannot restart. Use the [managed server variable names](https://github.com/cbusillo/discord-blue#managed-runtime-compose) for the four required Discord settings and the Discord and bridge credentials. The worker supplies the fixed state directory. It checks the published digest and reads the files before handoff. After the previous bot stops, the worker connects the successor to the Discord API, the main gateway and the single regional gateway in the saved session. The same check runs on recovery. These lanes share one isolated testing volume per product to preserve session state during handoff. They cannot mount production state.
+
+The proxy keeps single-instance routes on its loopback listener. Only the worker checks the private heartbeat.
+
+The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. The rehearsal path refuses production. Production still requires a separate guest, checked backups and a verified state handoff.
+
 ## Open, and who settles it
-
-**Chris decides**
-
-- **12.** How a release checks a product that can only run one instance. Discord Blue has one Discord connection and one state folder. Its release needs a decision on the check, recovery, and what status shows during the handoff.
 
 **The builder measures, then Chris decides**
 

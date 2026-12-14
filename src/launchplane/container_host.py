@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -20,7 +21,8 @@ from docker.errors import APIError, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
 from docker.types import EndpointConfig
-from pydantic import ValidationError
+from docker.types import Mount as DockerMount
+from pydantic import BaseModel, ValidationError
 
 from launchplane.backup import BackupFacts
 from launchplane.data_set import (
@@ -86,7 +88,9 @@ from launchplane.host_images import HostImages
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
 from launchplane.instance import (
+    BOT_STATE,
     LANE_NETWORK,
+    PREVIEW,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -100,6 +104,7 @@ from launchplane.instance import (
     data_network_name,
     data_volume_name,
     new_password,
+    rehearsal_volume,
 )
 from launchplane.job_egress import (
     EGRESS_OUTSIDE,
@@ -127,6 +132,16 @@ DATABASE_CHECKS_AT_ONCE: Final = 6
 ADDRESS_CHECK_RESERVE_SECONDS: Final = 5
 ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
+BOT_GRACE_SECONDS: Final = 120
+TESTING_STATE: Final = "launchplane.testing-state"
+BOT_INPUTS: Final = (
+    "DISCORD_BLUE_GUILD_ID",
+    "DISCORD_BLUE_BOT_CHANNEL_ID",
+    "DISCORD_BLUE_SPAWNED_CHANNEL_ID",
+    "DISCORD_BLUE_AUTO_JOIN_USER_IDS",
+    "DISCORD_TOKEN",
+    "AGENT_SESSION_TOKEN",
+)
 DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
 DATABASE_DEADLINE_SECONDS: Final = 60
@@ -223,6 +238,26 @@ def database_options(
         networks={network: list(dict.fromkeys([DATABASE_ADDRESS, address or DATABASE_ADDRESS]))},
         volumes={volume: DATA_PATH},
     )
+
+
+BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
+
+
+class BotCheckpoint(BaseModel):
+    gateway: str
+
+
+def bot_endpoints(checkpoint: bytes | None) -> tuple[TestEndpoint, ...]:
+    cold = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
+    if not checkpoint:
+        return cold
+    try:
+        gateway = BotCheckpoint.model_validate_json(checkpoint).gateway
+    except ValidationError:
+        return cold
+    if match := re.fullmatch(r"wss://(gateway-[a-z0-9-]{1,54}[a-z0-9]\.discord\.gg)(?::443)?/?(?:\?[^#\s]*)?", gateway):
+        return *cold, TestEndpoint(hostname=match[1])
+    return cold
 
 
 def part_options(target: LaneBuild, container: str, part: Part, networks: list[str], command: list[str] | None) -> RunOptions:
@@ -697,12 +732,76 @@ class ContainerHost:
 
     def prepare_build(self, target: LaneBuild) -> None:
         self.images.ensure(target.build, published=target.published)
+        if target.run.files == BOT_STATE:
+            self.bot_volume(target.product, self.bot_inputs(target), create=True)
+
+    def bot_inputs(self, target: LaneBuild) -> dict[str, str]:
+        if not target.published or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", target.build):
+            raise ContainerHostRefused("Bot settings require a verified published digest.")
+        if target.lane != "testing" and not PREVIEW.fullmatch(target.lane):
+            raise ContainerHostRefused("Only testing and numbered previews can receive rehearsal settings.")
+        return self.rehearsal_inputs(target.product)
+
+    def rehearsal_inputs(self, product: str) -> dict[str, str]:
+        return self.read_private_inputs(product, "testing", {key: key for key in BOT_INPUTS})
+
+    def bot_volume(self, product: str, private: dict[str, str], *, create: bool = False) -> str:
+        name = rehearsal_volume(product)
+        binding = hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256")
+        labels = {TESTING_STATE: product, "launchplane.testing-binding": binding.hex()}
+        try:
+            volume = self.client.volumes.get(name)
+        except NotFound:
+            if not create:
+                raise ContainerHostRefused(
+                    f"Testing state {name} is missing. Check the original volume before restarting."
+                ) from None
+            volume = self.client.volumes.create(name, driver="local", labels=labels)
+        if volume.attrs.get("Labels") != labels or volume.attrs.get("Driver") != "local" or volume.attrs.get("Options"):
+            raise ContainerHostRefused(
+                f"Cannot match {name} to this testing bot and server. Check the settings or use a fresh isolated bed."
+            )
+        return name
+
+    def bot_egress(self, product: str, volume: str, container: str) -> str:
+        filters: dict[str, str | list[str] | bool] = {"label": f"{TESTING_STATE}={product}"}
+        if any(copy.status not in STOPPED for copy in self.client.containers.list(all=True, filters=filters)):
+            raise ContainerHostRefused("Confirm the earlier bot has stopped before reading its session.")
+        approved = bot_endpoints(self.bot_checkpoint(volume))
+        return self.ensure_testing_egress(container, approved, stopped_bot=True)
+
+    def bot_checkpoint(self, volume: str) -> bytes | None:
+        # A kept volume can outlive the last preview. This container never starts.
+        reader = self.client.containers.create(
+            TRAEFIK_IMAGE,
+            network_mode="none",
+            read_only=True,
+            mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=True, no_copy=True)],
+        )
+        try:
+            return self.container_file(reader, BOT_CHECKPOINT)
+        finally:
+            reader.remove()
+
+    def bot_options(self, target: LaneBuild, options: RunOptions) -> RunOptions:
+        private = self.bot_inputs(target)
+        volume = self.bot_volume(target.product, private)
+        egress = self.bot_egress(target.product, volume, options.container)
+        return replace(
+            options,
+            labels=options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
+            volumes={volume: BOT_STATE},
+            environment=options.environment | private | {"DISCORD_BLUE_STATE_DIR": BOT_STATE},
+            networks=options.networks | {egress: []},
+        )
 
     def start_instance(
         self, target: LaneBuild, container: str, use: DataSetUse | None, generation: str | None = None, by: Witness = NOBODY
     ) -> None:
         with attempting(f"Starting the instance {container} from build {target.build}", self.address):
             ready = self.instance_options(target, container, use, generation)
+            if target.run.files == BOT_STATE:
+                ready = self.bot_options(target, ready)
             self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by)
 
     # The build, run once to its end as an instance of it runs on the data set: its settings, its files and a login. It is
@@ -755,8 +854,13 @@ class ContainerHost:
     def read_testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
         if target.lane != "testing":
             raise ContainerHostRefused("Testing credentials belong to the testing lane.")
+        return self.read_private_inputs(target.product, target.lane, references)
+
+    def read_private_inputs(self, product: str, lane: str, references: dict[str, str]) -> dict[str, str]:
+        if not all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", value) for value in (product, lane)):
+            raise ContainerHostRefused("Invalid product or lane for private inputs.")
         base = Path(os.getenv("LAUNCHPLANE_TEST_SETTINGS_DIR", "/run/launchplane/tls/testing-settings")).resolve()
-        folder = base / target.product / target.lane
+        folder = base / product / lane
         values: dict[str, str] = {}
         for variable, reference in references.items():
             path = folder / reference
@@ -890,13 +994,14 @@ class ContainerHost:
             networks[self.ensure_testing_egress(name, approved)] = []
         return replace(options, networks=networks, command=command, environment=options.environment | {"ODOO_MAX_CRON_THREADS": "1"})
 
-    def ensure_testing_egress(self, service: str, approved: tuple[TestEndpoint, ...]) -> str:
+    def ensure_testing_egress(self, service: str, approved: tuple[TestEndpoint, ...], *, stopped_bot: bool = False) -> str:
         name = egress_name(service)
         revision = egress_revision(approved)
         found = self.find_container(name)
-        if found is not None and found.labels.get(EGRESS_STAMP) != revision:
+        stale = found is not None and found.labels.get(EGRESS_STAMP) != revision
+        if stale and not (stopped_bot and found and found.labels.get(EGRESS_STAMP)):
             raise ContainerHostRefused("The testing connection has different approved destinations. Refresh testing to replace it.")
-        if found is not None and found.status == "running":
+        if not stale and found is not None and found.status == "running":
             self.ensure_network(name, quiet=True)
             self.await_testing_egress(name, approved)
             return name
@@ -907,6 +1012,9 @@ class ContainerHost:
         self.images.ensure(TRAEFIK_IMAGE)
         self.ensure_network(name, quiet=True)
         self.ensure_network(EGRESS_OUTSIDE, quiet=False)
+        if stale and found is not None:
+            found.remove(force=True)
+            found = None
         if found is None:
             networks = {EGRESS_OUTSIDE: [], name: [each.hostname for each in approved]}
             options = RunOptions(TRAEFIK_IMAGE, name, {EGRESS_STAMP: revision}, networks, command_for(approved))
@@ -1245,6 +1353,23 @@ class ContainerHost:
     def start_part(self, container: str, by: Witness = NOBODY) -> None:
         with attempting(f"Starting {container}", self.address):
             found = self.client.containers.get(container)
+            if TESTING_STATE in found.labels:
+                product = found.labels[TESTING_STATE]
+                private = self.rehearsal_inputs(product)
+                volume = self.bot_volume(product, private)
+                match found.attrs.get("Mounts"):
+                    case [{"Type": "volume", "Name": name, "Destination": destination, "RW": True}] if (name, destination) == (
+                        volume,
+                        BOT_STATE,
+                    ):
+                        private["DISCORD_BLUE_STATE_DIR"] = BOT_STATE
+                    case _:
+                        raise ContainerHostRefused(f"Cannot confirm the testing state mount on {container}. Check its volume.")
+                environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "testing identity").config.environment or []
+                if any(variable_value(environment, key) != value for key, value in private.items()):
+                    raise ContainerHostRefused(f"{container} has stale testing settings. Replace it with the approved build.")
+                if found.status in STOPPED:
+                    self.bot_egress(product, volume, container)
             with sent(by, "start", container, already=found.status == "running"):
                 found.start()
 
@@ -1259,7 +1384,7 @@ class ContainerHost:
             found = self.find_container(container)
             if found is not None:
                 with sent(by, "stop", container, already=found.status in STOPPED):
-                    found.stop(timeout=grace_seconds)
+                    found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else grace_seconds)
 
     def await_database(self, container: str) -> None:
         started = self.clock()
@@ -1297,7 +1422,7 @@ class ContainerHost:
             by.sending("remove", container)(Said.ALREADY, None)
             return
         with sent(by, "stop", container, already=found.status in STOPPED):
-            found.stop(timeout=RETIRE_GRACE_SECONDS)
+            found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else RETIRE_GRACE_SECONDS)
         with sent(by, "remove", container):
             found.remove()
 

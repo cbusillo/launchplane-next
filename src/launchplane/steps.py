@@ -123,6 +123,7 @@ class AwaitRoute:
     enabled: bool = False
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -255,6 +256,8 @@ class Check:
     command: tuple[str, ...] = ()
     # Asked of the candidate of a release that updates alone: it also fails if Docker has started it again since.
     first_process: bool = field(default=False, compare=False)
+    heartbeat: bool = False
+    planned: bool = field(default=False, compare=False)
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
 
@@ -292,6 +295,7 @@ class EditRoute:
     already: bool = field(default=False, compare=False)
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
+    private: bool = False
 
 
 # The rename of a release, asked of the gate for the candidate of one attempt. `Switched` is what it is once taken:
@@ -307,6 +311,7 @@ class Switch:
     events: bool = False
     after_merge: bool = False
     empty_data: bool = False
+    private: bool = False
 
 
 @dataclass(frozen=True)

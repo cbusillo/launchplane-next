@@ -24,6 +24,13 @@ def events_port_for(http_port: int) -> int:
     return DEFAULT_EVENTS_PORT + int(http_port == DEFAULT_EVENTS_PORT)
 
 
+BOT_STATE: Final = "/var/lib/discord-blue"
+
+
+def rehearsal_volume(product: str) -> str:
+    return f"launchplane-testing-state-{product}"
+
+
 class InstanceState(StrEnum):
     RUNNING = "running"
     PAUSED = "paused"
@@ -232,6 +239,7 @@ class LoadedRoute:
     router: str = field(default="", compare=False)
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
+    private: bool = False
 
     def __str__(self) -> str:
         return f"the router {self.router} to {self.container}, {self.status}"
@@ -247,6 +255,7 @@ class WrittenRoute:
     port: int = DEFAULT_HTTP_PORT
     identified: bool = True
     events: bool = False
+    private: bool = False
 
 
 # What the proxy has loaded and what the routes file says are two observations. A file ahead of the proxy is a wait.
@@ -260,6 +269,14 @@ class LaneRoute:
     @property
     def written(self) -> str | None:
         return self.file.container if isinstance(self.file, WrittenRoute) else None
+
+    @property
+    def private(self) -> bool:
+        return isinstance(self.file, WrittenRoute) and self.file.private
+
+    @property
+    def events(self) -> bool:
+        return isinstance(self.file, WrittenRoute) and self.file.events
 
     @property
     def installed(self) -> str:
