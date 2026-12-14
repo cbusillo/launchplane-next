@@ -7,7 +7,7 @@ from launchplane import copying, maintenance, plan, steps
 from launchplane.backup import BackupFacts
 from launchplane.copying import Copying
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict, WrittenRoute
-from launchplane.judge import Work, is_loaded_as_written, judge
+from launchplane.judge import Work, bot_mount, is_loaded_as_written, judge
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 
@@ -305,7 +305,7 @@ def finish_release_rollback(move: Move) -> Decided:
             events=route.events,
             private=route.private,
         )
-    if not move.first_production and move.product.guest_backup_only and (refusal := website_recovery_refusal(move)):
+    if not move.first_production and move.product.guest_backup_only and (refusal := guest_recovery_refusal(move)):
         return refusal
     if not route.in_maintenance:
         original = lane.active
@@ -325,7 +325,7 @@ def finish_release_rollback(move: Move) -> Decided:
     return reopen_original(move)
 
 
-def website_recovery_refusal(move: Move) -> steps.OperatorWait | None:
+def guest_recovery_refusal(move: Move) -> steps.OperatorWait | None:
     previous = move.original_instance
     original = move.instance(previous.container) if previous is not None else None
     if (
@@ -342,11 +342,15 @@ def website_recovery_refusal(move: Move) -> steps.OperatorWait | None:
         != (previous.build, previous.generation, previous.settings_revision)
         or (not move.lane.route.in_maintenance and move.lane.active != original)
     ):
-        return steps.OperatorWait("The earlier website could not be confirmed for recovery.")
-    if move.lane.data_sets or any(
-        part.data_set is not None or part.mounts for part in (*move.lane.instances, *move.lane.background_services)
+        return steps.OperatorWait("The earlier instance could not be confirmed for recovery.")
+    expected = (bot_mount(move.lane.product),) if move.product.single_instance else ()
+    if (
+        move.lane.data_sets
+        or move.original.single_instance != move.product.single_instance
+        or any(part.data_set is not None or part.mounts != expected for part in move.lane.instances)
+        or any(part.data_set is not None or part.mounts for part in move.lane.background_services)
     ):
-        return steps.OperatorWait("The website lane still has storage. Verify production before reopening it.")
+        return steps.OperatorWait("The lane has unexpected storage. Verify production before reopening it.")
     return None
 
 

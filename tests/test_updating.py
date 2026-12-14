@@ -368,18 +368,24 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     assert (proxy.loaded_to(initial.web_address) == old) == bool(reason)
 
 
-@pytest.mark.parametrize("fallback", ["verified", "unbound", "storage", "interrupted"])
-def test_failed_website_public_check_reopens_only_the_checked_previous_instance(fallback: str) -> None:
+@pytest.mark.parametrize("fallback", ["verified", "unbound", "storage", "interrupted", "bot"])
+def test_failed_release_check_reopens_only_the_checked_previous_instance(fallback: str) -> None:
     proxy = PretendProxy(PretendHost())
-    original = Product(health_path="/earlier")
+    original = Product(health_path="/earlier", single_instance=fallback == "bot")
     lanes = lanes_on(proxy, original)
     target = BUILD_A.model_copy(
-        update={"lane": "production", "build": "website:one", "published": False, "settings_revision": original.settings_revision}
+        update={
+            "lane": "production",
+            "build": "website:one",
+            "run": original.run,
+            "published": False,
+            "settings_revision": original.settings_revision,
+        }
     )
     initial = lanes.move(target, EARLIER, 1)
     old = initial.container_receiving_visitors
     assert old is not None
-    candidate = Product(health_path="/candidate")
+    candidate = Product(health_path="/candidate", single_instance=original.single_instance)
 
     def description(_name: str) -> Product:
         return candidate

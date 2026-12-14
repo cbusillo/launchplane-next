@@ -15,7 +15,7 @@ from launchplane.guest_backup import GuestBinding
 from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, RunningInstance
 from launchplane.product import Product
 from launchplane.steps import FreshNames, MoveResult
-from launchplane.telling import Witness
+from launchplane.telling import STATE_RETURNED, STATE_SENT, Witness
 
 
 class Rehearsal(Lanes):
@@ -33,6 +33,7 @@ class Rehearsal(Lanes):
         self.peer = peer
         self.transfer = transfer
         self.displaced: RunningInstance | None = None
+        self.sent = False
 
     @override
     def settle_move(
@@ -45,11 +46,15 @@ class Rehearsal(Lanes):
     @override
     def previous_writer(self, name: str, by: Witness) -> RunningInstance | None:
         self.displaced = self.peer.previous_writer(name, by)
+        self.sent = by.state_sent
         return self.displaced or super().previous_writer(name, by)
 
     @override
     def pause_writer(self, name: str, lane: str, by: Witness) -> RunningInstance | None:
-        remote = self.peer.writer(name) or self.displaced
+        active = self.peer.writer(name)
+        if not active and self.sent:
+            return super().pause_writer(name, lane, by)
+        remote = active or self.displaced
         if remote is None:
             return super().pause_writer(name, lane, by)
         if (
@@ -73,6 +78,9 @@ class Rehearsal(Lanes):
             self.displaced = None
             self.peer.resume_writer(remote, self.read_product(name), by)
             raise
+        # After a start the peer is stale, even if the new writer has already exited.
+        by.tell(STATE_SENT, None)
+        self.sent = True
         self.displaced = remote
         by.hold()
         if self.peer.writer(name) or self.writer(name):
@@ -92,7 +100,10 @@ class Rehearsal(Lanes):
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
         if stopped not in self.peer.host.read_for_move(previous.product).instances:
             raise Stopped("The previous bot changed before recovery. Check its identity.")
-        self.transfer(self.host, self.peer.host)
+        if self.sent:
+            self.transfer(self.host, self.peer.host)
+            by.tell(STATE_RETURNED, None)
+            self.sent = False
         self.peer.resume_writer(previous, product, by)
 
 
@@ -121,7 +132,7 @@ def verify_pair(product: str, testing: ContainerHost, release: ContainerHost, bi
     release.rehearsal_release = product
 
 
-def bot_state(chunks: Iterator[bytes]) -> bytes:
+def bot_state(chunks: Iterator[bytes], *, require_checkpoint: bool = True) -> bytes:
     content = io.BytesIO()
     for chunk in chunks:
         if content.tell() + len(chunk) > 32 * 1024 * 1024:
@@ -136,7 +147,7 @@ def bot_state(chunks: Iterator[bytes]) -> bytes:
                 raise Stopped("The rehearsal volume contains a link or unsupported entry. The original was kept.")
             if path == PurePosixPath(BOT_CHECKPOINT.name) and member.isfile():
                 checkpoint = member.size > 0
-    if not checkpoint:
+    if require_checkpoint and not checkpoint:
         raise Stopped("The stopped bot did not save a session. No other guest was started.")
     return content.getvalue()
 
@@ -160,10 +171,14 @@ def transfer_state(product: str, source: InstanceHost, target: InstanceHost) -> 
             chunks, _ = reader.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
             saved = bot_state(chunks)
         with target.bot_files(destination, writing=True) as writer:
+            before, _ = writer.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
+            files = contents(saved)
+            if contents(bot_state(before, require_checkpoint=False)).keys() - files.keys():
+                raise Stopped("The destination has additional files. Both copies were kept unchanged.")
             if not writer.put_archive(BOT_STATE, saved):  # pyright: ignore[reportUnknownMemberType]
                 raise Stopped("Docker refused the saved bot state. The original was kept.")
             after, _ = writer.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
-            if contents(saved) != contents(bot_state(after)):
+            if files != contents(bot_state(after)):
                 raise Stopped("The destination has different bot files. The original was kept.")
     except DockerException, tarfile.TarError, OSError:
         raise Stopped("The saved bot state could not be transferred. The original was kept.") from None

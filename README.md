@@ -412,7 +412,7 @@ Testing and numbered previews use one testing identity from `LAUNCHPLANE_TEST_SE
 
 The proxy keeps single-instance routes on its loopback listener. Only the worker checks the private heartbeat.
 
-The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. Only an executor started with `--rehearsal` on a tagged throwaway Journey pair can hand the test bot to a separate release guest. The worker checks both host identities, waits for the active bot to exit and transfers its stopped state in memory. Releases still require the existing acceptance, snapshot and PBS checks. This does not enroll a live Discord bot.
+The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. Only an executor started with `--rehearsal` with both Journey guests verified as throwaways can hand the test bot to a separate release guest. The worker checks both host identities, waits for the active bot to exit and transfers its stopped state in memory. Releases still require the existing acceptance, snapshot and PBS checks. The backup covers the release guest before handoff. It does not include newer testing state. If the destination has extra files the transfer stops before writing. This does not enroll a live Discord bot.
 
 ## Open, and who settles it
 

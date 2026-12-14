@@ -160,3 +160,43 @@ def test_paused_across_guests_requires_the_same_registration_and_single_writer()
     owners["bot", "testing"] = 1
     mark_paused_bots(answer, owners)
     assert answer.lanes[0].condition == Condition.PAUSED
+
+
+def test_interruption_after_candidate_writes_never_replays_stale_testing_files() -> None:
+    from launchplane.worker import previous_handoff
+
+    lanes, testing, release, transfer = pair()
+    notes: list[Mock] = []
+    by = Witness(tell=lambda did, error: notes.append(Mock(did=did, error=error, command=None)))
+    lanes.previous_writer("bot", by)
+    lanes.pause_writer("bot", "production", by)
+    release.host.place(RELEASE, "candidate")
+    release.host.stop_part("candidate")
+    transfer.reset_mock()
+    _, sent = previous_handoff(Mock(events=notes))
+    resume = Witness(previous_stops=("previous", "candidate"), state_sent=sent)
+    previous = lanes.previous_writer("bot", resume)
+    assert previous is not None
+    assert previous == testing.host.instances["previous"]
+    lanes.pause_writer("bot", "production", resume)
+    transfer.assert_not_called()
+    lanes.resume_writer(previous, BOT, resume)
+    transfer.assert_called_once_with(release.host, testing.host)
+
+
+def test_destination_only_files_stop_the_transfer_before_any_write() -> None:
+    from contextlib import nullcontext
+
+    from launchplane.bot_handoff import transfer_state
+    from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
+    from launchplane.docker_answers import tar_of
+
+    source, target = Mock(spec=ContainerHost), Mock(spec=ContainerHost)
+    reader, writer = Mock(), Mock()
+    source.bot_files.return_value = nullcontext(reader)
+    target.bot_files.return_value = nullcontext(writer)
+    reader.get_archive.return_value = iter([tar_of(BOT_CHECKPOINT.name, b"new")]), {}
+    writer.get_archive.return_value = iter([tar_of("extra", b"kept")]), {}
+    with pytest.raises(Stopped):
+        transfer_state("bot", source, target)
+    writer.put_archive.assert_not_called()

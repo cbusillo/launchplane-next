@@ -190,6 +190,10 @@ def subjects_of(found: DataSet | None) -> set[str]:
     return set() if found is None else {found.data_set, *(database.container for database in found.databases)}
 
 
+def bot_mount(product: str) -> Mount:
+    return Mount(source=rehearsal_volume(product), path=BOT_STATE)
+
+
 @dataclass(frozen=True)
 class Judged:
     lane: LaneReading
@@ -209,7 +213,7 @@ class Judged:
     # Where the product keeps files: its data set's files volume, mounted in the instance.
     def files_mounts(self, data_set: str | None) -> tuple[Mount, ...]:
         if self.product and self.product.single_instance:
-            return (Mount(source=rehearsal_volume(self.lane.product), path=BOT_STATE),)
+            return (bot_mount(self.lane.product),)
         found, path = self.lane.data_set(data_set), None if self.product is None else self.product.run.files
         return () if found is None or path is None else tuple(Mount(source=volume, path=path) for volume in found.files)
 

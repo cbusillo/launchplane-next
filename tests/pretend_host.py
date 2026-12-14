@@ -659,6 +659,10 @@ class PretendProxy:
             self.planned.append(container)
         if wait:
             self.check_instance(container, path, port=port)
+        else:
+            for address, failure in self.not_answering.items():
+                if self.loaded_to(address) == container:
+                    raise CheckFailed(failure)
 
     def check_instance(
         self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
