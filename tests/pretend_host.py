@@ -160,8 +160,8 @@ class PretendHost:
         if endpoints:
             self.attach(container, egress_name(container), quiet=True)
 
-    def read_for_move(self, lane: Lane) -> OnHost:
-        host = self.read(lane)
+    def read_for_move(self, lane: Lane | str) -> OnHost:
+        host = self.read(None if isinstance(lane, str) else lane)
         return replace(
             host, data_sets=[found.model_copy(update={"storage_ready": False, "storage_error": None}) for found in host.data_sets]
         )

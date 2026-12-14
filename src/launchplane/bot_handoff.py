@@ -90,7 +90,7 @@ class Rehearsal(Lanes):
         if self.writer(previous.product):
             raise Stopped("A rehearsal bot is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
-        if stopped not in self.peer.host.read().instances:
+        if stopped not in self.peer.host.read_for_move(previous.product).instances:
             raise Stopped("The previous bot changed before recovery. Check its identity.")
         self.transfer(self.host, self.peer.host)
         self.peer.resume_writer(previous, product, by)
