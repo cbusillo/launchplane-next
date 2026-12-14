@@ -294,6 +294,7 @@ class EditRoute:
     already: bool = field(default=False, compare=False)
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
+    private: bool = False
 
 
 # The rename of a release, asked of the gate for the candidate of one attempt. `Switched` is what it is once taken:
@@ -309,6 +310,7 @@ class Switch:
     events: bool = False
     after_merge: bool = False
     empty_data: bool = False
+    private: bool = False
 
 
 @dataclass(frozen=True)

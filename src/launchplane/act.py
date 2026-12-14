@@ -153,9 +153,18 @@ class Proxy(Protocol):
         port: int = DEFAULT_HTTP_PORT,
         *,
         events: bool = False,
+        private: bool = False,
     ) -> str: ...
     def switch(
-        self, web_address: str, generation: str, attempt: int, candidate: str, port: int = DEFAULT_HTTP_PORT, *, events: bool = False
+        self,
+        web_address: str,
+        generation: str,
+        attempt: int,
+        candidate: str,
+        port: int = DEFAULT_HTTP_PORT,
+        *,
+        events: bool = False,
+        private: bool = False,
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
@@ -1107,7 +1116,8 @@ class Lanes:
                 action.attempt,
                 action.container,
                 action.port,
-                **({"events": True} if action.events else {}),
+                events=action.events,
+                private=action.private,
             )
             return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
         if isinstance(action, steps.Discard):
@@ -1141,7 +1151,8 @@ class Lanes:
             action.read,
             action.to,
             action.port,
-            **({"events": True} if action.events else {}),
+            events=action.events,
+            private=action.private,
         )
         if edit == LOST:
             return steps.Refused(action.web_address, "The gate left the route: it was not the one read.")

@@ -228,6 +228,7 @@ class LoadedRoute:
     router: str = field(default="", compare=False)
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
+    private: bool = False
 
     def __str__(self) -> str:
         return f"the router {self.router} to {self.container}, {self.status}"
@@ -243,6 +244,7 @@ class WrittenRoute:
     port: int = DEFAULT_HTTP_PORT
     identified: bool = True
     events: bool = False
+    private: bool = False
 
 
 # What the proxy has loaded and what the routes file says are two observations. A file ahead of the proxy is a wait.

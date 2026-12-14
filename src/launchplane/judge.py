@@ -510,10 +510,11 @@ def is_loaded_as_written(route: LaneRoute) -> bool:
     if not route.proxy_runs or isinstance(route.file, Unread):
         return False
     if isinstance(route.loaded, LoadedRoute) and isinstance(route.file, WrittenRoute):
-        return (route.loaded.container, route.loaded.port, route.loaded.events) == (
+        return (route.loaded.container, route.loaded.port, route.loaded.events, route.loaded.private) == (
             route.file.container,
             route.file.port,
             route.file.events,
+            route.file.private,
         )
     return (route.loaded.container if isinstance(route.loaded, LoadedRoute) else route.loaded) == route.written
 

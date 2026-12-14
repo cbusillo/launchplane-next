@@ -710,6 +710,7 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
         move.product.port,
         write_database,
         events=bool(move.product.odoo and candidate.size_mark),
+        private=move.product.single_instance,
         empty_data=empty_data and move.backup_registration is not None,
     )
 

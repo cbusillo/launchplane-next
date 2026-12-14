@@ -508,6 +508,7 @@ class PretendProxy:
         self.edited: dict[str, tuple[str, str]] = {}
         self.ports: dict[str, int] = {}
         self.events_for: set[str] = set()
+        self.private: set[str] = set()
         self.gate = PretendGate(self)
         self.unread: dict[str, Unread] = {}
         # While held, a written route stays unloaded and the proxy goes on sending visitors where it did.
@@ -539,6 +540,7 @@ class PretendProxy:
                     text.removeprefix(to).strip(),
                     self.ports.get(to, 80),
                     events=to in self.events_for,
+                    private=to in self.private,
                 )
                 for web_address, to in self.written.items()
             }
@@ -572,7 +574,9 @@ class PretendProxy:
             raise ProxyError(f"The proxy did not load the routes file of {web_address} within 10 s.")
         twice = {each: route for each, route in self.loaded.items() if isinstance(route, Conflicting)}
         self.loaded = {
-            each: LoadedRoute(to, RouteStatus.ENABLED, port=self.ports.get(to, 80), events=to in self.events_for)
+            each: LoadedRoute(
+                to, RouteStatus.ENABLED, port=self.ports.get(to, 80), events=to in self.events_for, private=to in self.private
+            )
             for each, to in self.written.items()
         } | twice
         self.while_awaiting()
@@ -594,11 +598,14 @@ class PretendProxy:
         port: int = 80,
         *,
         events: bool = False,
+        private: bool = False,
     ) -> str:
         if container == BACK_SOON and self.host.refuses_helpers:
             raise ContainerHostRefused(f"Starting Launchplane's own container {BACK_SOON} was refused: pull access denied")
         if container is not None:
             self.ports[container] = port
+            if private:
+                self.private.add(container)
             if events:
                 self.events_for.add(container)
         text = "" if container is None else f"{container} {generation} {attempt}"
@@ -616,9 +623,19 @@ class PretendProxy:
 
     # As on the host, the two that pass the gate exclude each other: one finds what the other did.
     def switch(
-        self, web_address: str, generation: str, attempt: int, candidate: str, port: int = 80, *, events: bool = False
+        self,
+        web_address: str,
+        generation: str,
+        attempt: int,
+        candidate: str,
+        port: int = 80,
+        *,
+        events: bool = False,
+        private: bool = False,
     ) -> GateAnswer:
         self.ports[candidate] = port
+        if private:
+            self.private.add(candidate)
         if events:
             self.events_for.add(candidate)
         return self.gate.switch(web_address, generation, attempt, candidate)

@@ -209,6 +209,7 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
         lane.route.installed,
         port=product.port,
         events=bool(product.odoo and instance.size_mark),
+        private=product.single_instance,
     )
 
 
