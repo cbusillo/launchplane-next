@@ -272,7 +272,10 @@ def preview_comments(
     products = {str(row.name): row for row in rows}
     sources: dict[str, Publisher] = {}
     for product, row in products.items():
-        source = RequestStore.description(row).publishing_source
+        description = RequestStore.description(row)
+        if description.single_instance:
+            continue
+        source = description.publishing_source
         if source and (configured := publisher_for(env, source.repository)) and configured[0] == row:
             sources[product] = source
     if not sources:
@@ -331,8 +334,10 @@ def preview_part(env: api.Environment, product: int, lane: LaneReading) -> tuple
 def preview_product(env: api.Environment, product: str, lane: str) -> Product:
     rows = records(env, Product)
     row = rows.search([("name", "=", product)], limit=1)
-    if not row or not records(env, LaneRegistration).sudo().search_count(
-        [("product_id", "=", row.id), ("name", "=", lane)], limit=1
+    if (
+        not row
+        or RequestStore.description(row).single_instance
+        or not records(env, LaneRegistration).sudo().search_count([("product_id", "=", row.id), ("name", "=", lane)], limit=1)
     ):
         return rows.browse()
     return row

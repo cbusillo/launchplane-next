@@ -64,7 +64,8 @@
                 <p t-elif="review.approved_by_id and not review.finished">Change approved. An administrator handles the merge.</p>
                 <p t-elif="review.declined_by_id">The Client declined this preview.</p>
                 <p t-else="">The review ended. An administrator prepares the next review.</p>
-                <p><a t-att-href="link">Open the preview</a></p>
+                <p t-if="link"><a t-att-href="link">Open the preview</a></p>
+                <p t-else="">Check the bot in Discord.</p>
                 <form t-if="active" method="post" t-attf-action="/change-reviews/#{review.id}/approve">
                     <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                     <input type="hidden" name="head" t-att-value="review.head"/>

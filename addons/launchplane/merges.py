@@ -572,7 +572,9 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
         {
             "review": review,
             "active": not review.finished and not review["approved_by_id"],
-            "link": preview_link(str(review["product_id"].name), review.change),
+            "link": ""
+            if RequestStore.description(review["product_id"]).single_instance
+            else preview_link(str(review["product_id"].name), review.change),
             "result": result,
         },
     )
