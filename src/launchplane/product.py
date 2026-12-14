@@ -89,8 +89,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
         return self.sizing.parts(database=True)[1] if self.sizing and self.database else None
 
     @property
-    def stateless(self) -> bool:
-        return self.database is None and self.run.files is None
+    def guest_backup_only(self) -> bool:
+        return self.database is None and (self.run.files is None or self.single_instance)
 
     @property
     def publishing_source(self) -> Publisher | None:

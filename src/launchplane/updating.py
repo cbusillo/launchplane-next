@@ -305,13 +305,13 @@ def finish_release_rollback(move: Move) -> Decided:
             events=route.events,
             private=route.private,
         )
-    if not move.first_production and move.product.stateless and (refusal := website_recovery_refusal(move)):
+    if not move.first_production and move.product.guest_backup_only and (refusal := website_recovery_refusal(move)):
         return refusal
     if not route.in_maintenance:
         original = lane.active
         if original is None or original.generation == move.generation:
             return Wait("The original instance is not confirmed on the public route.")
-        preserved_data = "" if move.product.stateless else " No database writes were dropped."
+        preserved_data = "" if move.product.guest_backup_only else " No database writes were dropped."
         return Done(
             move.answer(
                 outcome=Outcome.PUBLIC_CHECK_FAILED,
@@ -320,7 +320,7 @@ def finish_release_rollback(move: Move) -> Decided:
         )
     if move.first_production:
         return undo_first_release(move)
-    if not move.product.stateless and not move.rollback_verified:
+    if not move.product.guest_backup_only and not move.rollback_verified:
         return verify_rollback(move)
     return reopen_original(move)
 
@@ -330,7 +330,7 @@ def website_recovery_refusal(move: Move) -> steps.OperatorWait | None:
     original = move.instance(previous.container) if previous is not None else None
     if (
         move.original is None
-        or not move.original.stateless
+        or not move.original.guest_backup_only
         or previous is None
         or original is None
         or not original.build

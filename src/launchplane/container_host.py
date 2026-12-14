@@ -5,9 +5,9 @@ import os
 import re
 import sys
 import time
-from collections.abc import Awaitable, Callable, Collection, Mapping, Set
+from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
@@ -346,6 +346,7 @@ class ContainerHost:
         restricted: bool = False,
     ) -> None:
         self.client = client
+        self.rehearsal_release: str | None = None
         self.address = address
         self.sleep = sleep
         self.clock = clock
@@ -738,7 +739,11 @@ class ContainerHost:
     def bot_inputs(self, target: LaneBuild) -> dict[str, str]:
         if not target.published or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", target.build):
             raise ContainerHostRefused("Bot settings require a verified published digest.")
-        if target.lane != "testing" and not PREVIEW.fullmatch(target.lane):
+        if (
+            target.lane != "testing"
+            and not PREVIEW.fullmatch(target.lane)
+            and not (target.lane == "production" and target.product == self.rehearsal_release)
+        ):
             raise ContainerHostRefused("Only testing and numbered previews can receive rehearsal settings.")
         return self.rehearsal_inputs(target.product)
 
@@ -771,15 +776,20 @@ class ContainerHost:
         return self.ensure_testing_egress(container, approved, stopped_bot=True)
 
     def bot_checkpoint(self, volume: str) -> bytes | None:
+        with self.bot_files(volume) as reader:
+            return self.container_file(reader, BOT_CHECKPOINT)
+
+    @contextmanager
+    def bot_files(self, volume: str, *, writing: bool = False) -> Generator[Container]:
         # A kept volume can outlive the last preview. This container never starts.
         reader = self.client.containers.create(
             TRAEFIK_IMAGE,
             network_mode="none",
             read_only=True,
-            mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=True, no_copy=True)],
+            mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=not writing, no_copy=True)],
         )
         try:
-            return self.container_file(reader, BOT_CHECKPOINT)
+            yield reader
         finally:
             reader.remove()
 
