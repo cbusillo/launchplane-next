@@ -279,7 +279,7 @@ def read_copy(copy: dict[str, Any]) -> dict[str, str]:
 # The description is what holds a lane to verified builds and to its check, so it outlives everything of the lane.
 def retire_with_its_data(product: str, lane: str, *, running: dict[str, Any] | None = None) -> None:
     if running is None:
-        running = read_running()
+        running = read_running(complete=True)
     found = [each for each in running["data_sets"] if (each["product"], each["lane"]) == (product, lane)]
     # A copy goes before the data set it is of, whose volumes its copiers hold.
     kept = [each["data_set"] for each in sorted(found, key=lambda each: each["copy_of"] is None)]

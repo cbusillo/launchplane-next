@@ -13,20 +13,15 @@ from tests.journey_git import FixtureGit
 from tests.journey_host import BedHost
 
 
-def test_teardown_retires_the_data_set_even_if_the_next_inventory_is_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_retirement_retries_an_incomplete_inventory_before_selecting_data(monkeypatch: pytest.MonkeyPatch) -> None:
     product = "fixture"
     data = {"product": product, "lane": "testing", "data_set": "original", "copy_of": None}
-    before = {"instances": [], "data_sets": [data]}
-    reads = Mock(side_effect=[before, {"host_errors": {"scratch": "timeout"}, "data_sets": []}, {"instances": [], "data_sets": []}])
-    monkeypatch.setattr(bed, "read_running", reads)
-    monkeypatch.setattr(bed_odoo, "read_running", reads)
-    monkeypatch.setattr(journey, "hold_fixture", Mock())
-    monkeypatch.setattr(journey, "settle_requests", Mock())
-    monkeypatch.setattr("tests.journey_git.sleep", Mock())
+    incomplete: dict[str, object] = {"host_errors": {"scratch": "timeout"}, "data_sets": []}
+    monkeypatch.setattr(bed, "ask", Mock(side_effect=[(200, incomplete), (200, {"data_sets": [data]})]))
     retire = Mock(return_value=(200, {}))
     monkeypatch.setattr(bed_odoo, "retire", retire)
 
-    journey.retire_lanes(Mock(), product)
+    bed_odoo.retire_with_its_data(product, "testing")
 
     retire.assert_called_once_with(product, "testing", data["data_set"])
 
