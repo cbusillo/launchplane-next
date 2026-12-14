@@ -11,7 +11,6 @@ from launchplane.proxy import ProxyError
 from launchplane.record import RELEASE_HELD, CarriesASecret, RecordError, Refused, key_digest
 from launchplane.secret_boundary import JsonValue
 
-from .backups import WebsiteInvitation
 from .controllers import current, json_response
 from .moves import SLUG, admit_accepted
 from .operations import Reply, forward_operation
@@ -69,8 +68,6 @@ def start_hotfix(env: api.Environment, name: str, build: str, reason: str, diges
 
 def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int) -> Reply:
     store, proof = reading.store, reading.proof
-    if isinstance(proof, WebsiteInvitation):
-        raise Refused("A temporary hotfix needs a tested restore for Client-directed rollback.")
     with store.transaction() as env:
         if not is_director(env(user=actor, su=False)):
             raise Refused("Only the signed-in Director can start a hotfix.")

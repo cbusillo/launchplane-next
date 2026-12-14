@@ -671,8 +671,8 @@ class RequestStore:
                 raise Refused("An empty production lane needs a first Prelaunch release.")
             return FirstProductionInvitation(registration, product, build, invited)
         if description.stateless:
-            if backup or row.accepted_testing_data_set or review.temporary_hotfix:
-                raise Refused("The website release has unexpected testing data or release authority.")
+            if backup or row.accepted_testing_data_set:
+                raise Refused("The website release has unexpected testing data.")
             return WebsiteInvitation(registration, product, build, invited)
         if not backup and not review["baseline_id"] and cls.client_rejected_hotfix(row):
             return FirstProductionInvitation(registration, product, build, invited)
