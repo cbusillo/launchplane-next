@@ -58,7 +58,6 @@ from ..hosts import Host
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
-from ..release_reviews import current_production as read_current_production
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, records
 from ..reviews import ReleaseReview
@@ -158,9 +157,6 @@ class TestReleaseReviews(HttpCase):
         )
         cls.reading = ReleaseReading(cls.store, cls.proof, str(testing["generation"]), BASELINE, str(baseline["generation"]), (0, 0))
         cls.production_source = cls.production_source.model_copy(update={"generation": cls.reading.original})
-        production = patch.object(release_reviews, "current_production", return_value=cls.production_source)
-        production.start()
-        cast(type[TestCase], cls).addClassCleanup(production.stop)
         with (
             patch.object(release_reviews, "observe", return_value=cls.reading),
             patch.object(release_reviews, "try_lane_turn", return_value=True),
@@ -298,7 +294,6 @@ class TestReleaseReviews(HttpCase):
         testing = self._testing_request(BUILD)
         with (
             patch.object(release_reviews, "try_lane_turn", return_value=True),
-            patch.object(release_reviews, "current_production", return_value=serving),
         ):
             self._finish_testing(testing, reading)
         reading = replace(reading, testing=str(testing.generation))
@@ -366,7 +361,6 @@ class TestReleaseReviews(HttpCase):
         self.product.with_user(director).write({"releases_held": True})
         with (
             patch.object(release_reviews, "try_lane_turn", return_value=True),
-            patch.object(release_reviews, "current_production", return_value=serving),
         ):
             held = self.store.admit(asked, self.env.uid, "first-live-held", agent=True)
             held_row = records(self.env, MoveRequest).browse(held.id)
@@ -612,7 +606,9 @@ class TestReleaseReviews(HttpCase):
         observed.testing_for_invitation.return_value.active = active.model_copy(update={"generation": self.reading.testing})
         observed.tested_proof.return_value = (self.proof, [])
         production = Mock()
-        production.read.return_value.lane.return_value.active = active
+        route = LaneRoute(LoadedRoute(active.container, RouteStatus.ENABLED), None)
+        lane = LaneReading(active.product, "production", route, instances=(active,))
+        production.read.return_value.lane.return_value = lane
         description = self.store.description(self.product).model_copy(update={"database": Database(image="postgres:18")})
         with (
             patch.object(self.env.cr, "rollback"),
@@ -623,10 +619,18 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "TraefikProxy"),
             patch.object(RequestStore, "description", return_value=description),
         ):
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                release_reviews.observe(self.env, self.product, BUILD)
+            written = WrittenRoute(active.container, datetime.now(UTC), "", str(active.generation))
+            production.read.return_value.lane.return_value = replace(lane, route=replace(route, file=written))
             with cast(TestCase, self).assertRaises(ReviewNotReady):
                 release_reviews.observe(self.env, self.product, BUILD)
             self.product.sudo().write({"production_use": FIRST_LIVE_RELEASE})
             checked = release_reviews.observe(self.env, self.product, BUILD)
+            missing = active.model_copy(update={"settings_revision": None})
+            production.read.return_value.lane.return_value = replace(lane, route=replace(route, file=written), instances=(missing,))
+            with cast(TestCase, self).assertRaises(ReviewNotReady):
+                release_reviews.observe(self.env, self.product, BUILD)
         self.assertEqual((checked.baseline, checked.proof.build), (BUILD, BUILD))
 
     def _queue_prelaunch_release(self) -> MoveRequest:
@@ -1044,7 +1048,6 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "Lanes", return_value=production),
             patch.object(self_move, "Lanes", return_value=production),
             patch.object(release_reviews, "TraefikProxy"),
-            patch.object(release_reviews, "current_production", read_current_production),
             patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=testing))),
             patch.object(lanes, "tested_proof") as restore,
         ):
@@ -1058,8 +1061,9 @@ class TestReleaseReviews(HttpCase):
             production.read.return_value.lane.return_value = replace(
                 serving, instances=(active.model_copy(update={"data_set": "unexpected"}),)
             )
-            with TestCase.assertRaises(cast(TestCase, self), RefreshWaiting):
-                release_reviews.current_production(self.env, reading)
+            with TestCase.assertRaises(cast(TestCase, self), ReviewNotReady) as unavailable:
+                release_reviews.observe(self.env, self.product, BUILD, inviting=True)
+            self.assertEqual(unavailable.exception.actor, "Testing operator")
         restore.assert_not_called()
         self.assertIsInstance(reading.proof, WebsiteInvitation)
 
@@ -1612,21 +1616,11 @@ class TestReleaseReviews(HttpCase):
 
     def test_review_publication_rechecks_after_production_changes_and_sends_no_notice(self) -> None:
         row = self._testing_request(BUILD)
-        newer = self.production_source.model_copy(update={"data_set": "new-production", "generation": "new-release"})
-
-        def production(_env: api.Environment, _reading: ReleaseReading) -> RunningInstance:
-            with self.store.turn(self.proof.product, "production") as held:
-                self.assertIsNone(held)
-            return newer
-
-        with (
-            patch.object(release_reviews, "current_production", side_effect=production) as reading,
-            patch.object(release_reviews, "notify_client") as notice,
-        ):
+        self._checked_release(records(self.env, ReleaseReview).browse(self.number), self.proof, "new-production")
+        with patch.object(release_reviews, "notify_client") as notice:
             self._finish_testing(row, self.reading)
-        reading.assert_called_once()
         notice.assert_not_called()
-        self.assertIn("Production changed", row["answer"]["release_review"]["waiting"])
+        self.assertEqual(row["answer"]["release_review"]["next_actor"], "Release requester")
         self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]).ids, [self.number])
 
     def test_review_transaction_turn_conflicts_with_worker_production_turn(self) -> None:
@@ -2035,8 +2029,7 @@ class TestReleaseReviews(HttpCase):
         reading = replace(
             self.reading, proof=proof, testing=str(testing.generation), baseline=BUILD, original=str(target.generation)
         )
-        with patch.object(release_reviews, "current_production", return_value=source):
-            second = release_reviews.publish_review(self.env, self.product, reading, "Second build")
+        second = release_reviews.publish_review(self.env, self.product, reading, "Second build")
         original = self._checked_release(second, proof, "changed-data")
         active = source.model_copy(
             update={
@@ -2078,8 +2071,7 @@ class TestReleaseReviews(HttpCase):
         self.product["description"] = {}
         baseline = self.production_source.model_copy(update={"data_set": None})
         proof = WebsiteInvitation(self.product.ids[0], baseline.product, BUILD, self.proof.invited_at)
-        with patch.object(release_reviews, "current_production", return_value=baseline):
-            first = release_reviews.publish_review(self.env, self.product, replace(self.reading, proof=proof), "First website build")
+        first = release_reviews.publish_review(self.env, self.product, replace(self.reading, proof=proof), "First website build")
         target = self._checked_release(first, proof, None)
         serving = baseline.model_copy(update={"build": BUILD, "generation": target.generation})
         testing = self._testing_request(BASELINE, requested=False)
@@ -2165,7 +2157,6 @@ class TestReleaseReviews(HttpCase):
         }
         with (
             patch.object(hotfix, "observe", return_value=reading),
-            patch.object(release_reviews, "current_production", return_value=source),
             patch.object(release_reviews, "notify_client", wraps=release_reviews.notify_client) as notice,
         ):
             accepted = release_reviews.publish_review(self.env, self.product, reading, "Planned update")
@@ -2224,11 +2215,25 @@ class TestReleaseReviews(HttpCase):
                 )
                 notice.assert_called_once()
                 active = source.model_copy(update={"build": BASELINE, "generation": row.generation, "data_set": "hotfix-data"})
+
+                def confirm(_env: api.Environment, _product: Product) -> tuple[RunningInstance, bool]:
+                    self.assertFalse(locked.called)
+                    return active, True
+
                 with (
-                    patch.object(rollback, "read_production", return_value=(active, True)),
-                    patch.object(hotfix, "rejection_store", return_value=self.store),
+                    patch.object(hotfix, "review_lock", wraps=hotfix.review_lock) as locked,
+                    patch.object(rollback, "read_production", side_effect=confirm) as read,
+                    patch.object(rollback, "rejection_store", return_value=self.store),
                 ):
+                    with patch.object(RequestStore, "has_completed_production", return_value=True):
+                        stale = self._post("accept", number=review_number)
+                    self.assertEqual(stale.status_code, 409, stale.text)
+                    self.assertEqual(stale.json()["next_actor"], "Client")
+                    self.assertFalse(review.decision)
+                    locked.reset_mock()
+                    read.reset_mock()
                     self.assertEqual(self._post("accept", number=review_number).status_code, 200)
+                    read.assert_called_once()
             self.assertEqual(review["decided_by_id"], self.client)
             self.assertEqual(row.search_count([("release_review_id", "=", review_number)]), 1)
 
@@ -2311,7 +2316,6 @@ class TestReleaseReviews(HttpCase):
         }
         with (
             patch.object(hotfix, "observe", return_value=reading),
-            patch.object(release_reviews, "current_production", return_value=fixture.active),
         ):
             opened = hotfix.hotfix_from_session(actor, values)
         self.assertEqual(opened.status, 202, opened.body)
@@ -2401,7 +2405,6 @@ class TestReleaseReviews(HttpCase):
         )
         with (
             patch.object(hotfix, "observe", return_value=reading),
-            patch.object(release_reviews, "current_production", return_value=serving),
         ):
             refused = hotfix.hotfix_from_session(
                 actor,
@@ -2412,8 +2415,7 @@ class TestReleaseReviews(HttpCase):
             records(self.env, ReleaseReview).search([("product_id", "=", self.product.id), ("temporary_hotfix", "=", True)])
         )
 
-        with patch.object(release_reviews, "current_production", return_value=serving):
-            later = release_reviews.publish_review(self.env, self.product, reading, "Another live release")
+        later = release_reviews.publish_review(self.env, self.product, reading, "Another live release")
         later_release = self._checked_release(later, proof, "second-live")
         with cast(TestCase, self).assertRaisesRegex(Refused, escape(NO_EARLIER_ACCEPTANCE)):
             self.store.rollback_target(later_release)
@@ -2433,10 +2435,15 @@ class TestReleaseReviews(HttpCase):
 
         with (
             patch.object(rollback, "read_production", return_value=(fixture.active, True)) as live,
-            patch.object(rollback, "observe", return_value=fixture.reading),
+            patch.object(rollback, "observe", return_value=replace(fixture.reading, original="displaced")) as observed,
         ):
+            stale = self._post_rollback(fixture.original)
+            self.assertEqual(stale.status_code, 409, stale.text)
+            self.assertEqual(stale.json()["next_actor"], "Director")
+            observed.return_value = fixture.reading
             result = self._post_rollback(fixture.original)
             self.assertEqual(result.status_code, 202, result.text)
+            live.assert_not_called()
             number = result.json()["request"]
             request = records(self.env, MoveRequest).browse(number)
             self.assertEqual(request["asked_by_id"], director)
@@ -2536,8 +2543,7 @@ class TestReleaseReviews(HttpCase):
             reading = replace(
                 fixture.reading, proof=proof, testing=str(intent.generation), baseline=BUILD, original=str(request.generation)
             )
-            with patch.object(release_reviews, "current_production", return_value=source):
-                new_review = release_reviews.publish_review(self.env, self.product, reading, "Request again", intent)
+            new_review = release_reviews.publish_review(self.env, self.product, reading, "Request again", intent)
             self.assertNotEqual(new_review, review)
             self.assertFalse(new_review.decision)
 
