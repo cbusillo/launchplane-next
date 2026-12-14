@@ -40,12 +40,16 @@ UPDATE = "timeout 600 /odoo/odoo-bin --update tk_website --stop-after-init --no-
 
 
 # One lane of TK on its first build, serving, whose releases update a module.
-def serving() -> tuple[Lanes, PretendProxy, str]:
+def serving(target: LaneBuild = BUILD_A, source: str | None = None) -> tuple[Lanes, PretendProxy, str]:
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, TK_UPDATING)
-    lanes.move(BUILD_A, EARLIER, 1)
+    names = lanes.name_fresh
+    if source:
+        lanes.name_fresh = Mock(return_value=FreshNames(names(target).container, source))
+    lanes.move(target, EARLIER, 1)
+    lanes.name_fresh = names
     proxy.host.actions.clear()
-    return lanes, proxy, proxy.written[WEB_ADDRESS]
+    return lanes, proxy, proxy.written[web_address_of(target.product, target.lane)]
 
 
 @pytest.mark.parametrize("refuse", [None, "overlay", "seal", "plain"])
@@ -472,13 +476,9 @@ def test_a_switch_is_recorded_even_if_the_host_never_replies(monkeypatch: pytest
         lanes.switch_with_write_position(action, first(), writes)
 
 
-def restored_lane(monkeypatch: pytest.MonkeyPatch, source: str = "refresh-1") -> tuple[Lanes, PretendProxy, str]:
-    proxy = PretendProxy(PretendHost())
-    lanes = lanes_on(proxy, TK_UPDATING)
-    names = lanes.name_fresh
-    lanes.name_fresh = Mock(return_value=FreshNames(names(BUILD_A).container, source))
-    lanes.move(BUILD_A, EARLIER, 1)
-    lanes.name_fresh = names
+def restored_lane(monkeypatch: pytest.MonkeyPatch, lane: str = "testing") -> tuple[Lanes, PretendProxy, str]:
+    source = "refresh-1" if lane == "testing" else "preview-1"
+    lanes, proxy, old = serving(BUILD_A.model_copy(update={"lane": lane}), source)
     host = ContainerHost(Mock(), "scratch")
     storage = Mock()
     storage.overlay.return_value = "plain"
@@ -491,15 +491,15 @@ def restored_lane(monkeypatch: pytest.MonkeyPatch, source: str = "refresh-1") ->
         return host.read_folder_data(found, {}) if found.copy_of and found.storage_ready else found
 
     monkeypatch.setattr(proxy.host, "inspect_data", inspect)
-    return lanes, proxy, proxy.written[WEB_ADDRESS]
+    return lanes, proxy, old
 
 
-@pytest.mark.parametrize("source", ["refresh-1", "preview-1"])
+@pytest.mark.parametrize("lane", ["testing", "preview-1"])
 def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_check_fails(
     monkeypatch: pytest.MonkeyPatch,
-    source: str,
+    lane: str,
 ) -> None:
-    lanes, proxy, old = restored_lane(monkeypatch, source)
+    lanes, proxy, old = restored_lane(monkeypatch, lane)
     run_once = proxy.host.run_once
     assert TK_UPDATING.odoo is not None
     expected_check = TK_UPDATING.odoo.check_testing_data({})
@@ -510,10 +510,10 @@ def test_an_update_cannot_open_data_restored_from_production_when_the_scrub_chec
         return run_once(update, by)
 
     monkeypatch.setattr(proxy.host, "run_once", check)
-    result = lanes.move(BUILD_B, GENERATION, 1, first())
+    result = lanes.move(BUILD_B.model_copy(update={"lane": lane}), GENERATION, 1, first())
     assert result.outcome == Outcome.NOT_UPDATED
     assert result.error and "A live credential was found." in result.error
-    assert proxy.loaded_to(WEB_ADDRESS) == old
+    assert proxy.loaded_to(web_address_of(BUILD_B.product, lane)) == old
 
 
 def selected_testing_service() -> Product:
