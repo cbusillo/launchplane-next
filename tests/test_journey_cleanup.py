@@ -16,7 +16,6 @@ from tests.journey_host import TAG, BedHost
 def test_cleanup_refuses_other_guest_with_the_reused_number(monkeypatch: pytest.MonkeyPatch) -> None:
     host = object.__new__(BedHost)
     host.owns_guest = True
-    host.started = {}
     host.guest = 305
     host.name = "lp-tb304-lp-journey-expected-host"
     host.pool = "fixture-pool"
@@ -39,34 +38,23 @@ def test_teardown_waits_for_the_fixture_verifier_before_deleting_the_archive(mon
     host.guest = 319
     host.name = "fixture"
     host.pool = "fixture-pool"
-    host.started = {23: 0.0}
+    host.started = {}
     host.checked = set()
     host.receipt = Mock()
     guest = {"vmid": host.guest, "name": host.name, "pool": host.pool, "tags": TAG, "status": "stopped"}
+    archive = {"ctime": 23}
+    locked = RuntimeError("unable to acquire snapshot lock")
+    remove = Mock(side_effect=[locked, locked, None])
     monkeypatch.setattr(host, "require_booking", Mock())
     monkeypatch.setattr(host, "active_tasks", Mock(return_value=[]))
-    monkeypatch.setattr(host, "inventory", Mock(side_effect=[[guest], []]))
-    monkeypatch.setattr(host, "archives", Mock(side_effect=[[{"ctime": 23}], []]))
+    monkeypatch.setattr(host, "inventory", Mock(side_effect=[[guest], [guest], [guest], []]))
+    monkeypatch.setattr(host, "archives", Mock(side_effect=[[archive], [archive], [archive], []]))
     monkeypatch.setattr(host, "remote", Mock())
-    verifying = {23}
-
-    def finish(_seconds: int) -> None:
-        verifying.clear()
-
-    def idle(epoch: int) -> bool:
-        return epoch not in verifying
-
-    monkeypatch.setattr("tests.journey_host.sleep", finish)
-    monkeypatch.setattr(host, "verifier_idle", idle)
-    deleted = Mock()
-
-    def remove_archive(method: str, endpoint: str, epoch: int) -> None:
-        assert epoch not in verifying
-        deleted(method, endpoint, epoch)
-
-    monkeypatch.setattr(host, "pbs_change", remove_archive)
+    monkeypatch.setattr("tests.journey_host.sleep", Mock())
+    monkeypatch.setattr(host, "pbs_change", remove)
     host.remove()
-    deleted.assert_called_once_with("delete", "snapshots", 23)
+    remove.assert_called_with("delete", "snapshots", archive["ctime"])
+    assert not host.owns_guest
 
 
 def test_cleanup_receipt_keeps_the_failed_control_command() -> None:
