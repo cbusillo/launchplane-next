@@ -418,6 +418,7 @@ class Change:
     candidate: str
     merged: bool
     default_branch: str
+    branch: str = ""
 
 
 @dataclass(frozen=True)
@@ -470,6 +471,7 @@ class MergeHost:
         self.fixture = fixture
         self.path = f"/repos/{fixture.repository}"
         self.target = ""
+        self.repository_node = ""
 
     def require_fixture_scope(self) -> None:
         scope = self.read("/installation/repositories", per_page=2)
@@ -481,6 +483,7 @@ class MergeHost:
         if repository["fork"] or not repository["allow_merge_commit"]:
             raise MergeRefused("The fixture must allow merge commits on its own repository.")
         self.target = str(repository["default_branch"])
+        self.repository_node = repository["node_id"]
 
     def read(self, path: str, **params: str | int) -> dict[str, Any]:
         return self.client.request("GET", path, params=params).json()  # pyright: ignore[reportUnknownMemberType]
@@ -575,7 +578,38 @@ class MergeHost:
             value["merge_commit_sha"] or "",
             value["merged"],
             base["repo"]["default_branch"],
+            head.get("ref", "") if state != "foreign" else "",
         )
+
+    def delete_branch(self, change: Change, landed_head: str) -> None:
+        if not change.merged or not change.branch or change.branch == change.default_branch or change.head != landed_head:
+            return
+        try:
+            if not self.repository_node:
+                self.require_fixture_scope()
+            if change.branch != self.target:
+                self.delete_tip(change.branch, landed_head)
+        except GitHubException, AttributeError, KeyError, TypeError, ValueError:
+            raise GitHostError("Could not confirm removal of the merged branch.") from None
+
+    def delete_tip(self, branch: str, landed_head: str) -> None:
+        update = {"name": f"refs/heads/{branch}", "beforeOid": landed_head, "afterOid": "0" * 40}
+        try:
+            self.client.graphql(
+                "mutation ($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }",
+                {"input": {"repositoryId": self.repository_node, "refUpdates": [update]}},
+            )
+        except GitHubException:
+            if self.branch_tip(branch) == landed_head:
+                raise GitHostError("The git host kept the merged branch.") from None
+
+    def branch_tip(self, branch: str) -> str:
+        try:
+            return str(self.read(f"{self.path}/git/ref/heads/{quote(branch, safe='')}")["object"]["sha"])
+        except RequestFailed as error:
+            if error.response.status_code == 404:
+                return ""
+            raise
 
     def commit(self, revision: str) -> Commit:
         value = self.read(f"{self.path}/git/commits/{revision}")

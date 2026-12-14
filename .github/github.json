@@ -2,6 +2,10 @@
   "qualityGate": {
     "inspection": {
       "prepare": "devkit_source=$(uv run --no-project --python 3.13 python -c 'import tomllib; devkit = tomllib.load(open(\"workspace.toml\", \"rb\"))[\"repos\"][\"devkit\"]; print(\"git+https://github.com/\" + devkit[\"repository\"] + \".git@\" + devkit[\"ref\"])') && uvx --python 3.13 --from \"$devkit_source\" platform workspace prepare-ide"
+    },
+    "test": {
+      "local": "./scripts/test-odoo \"${ODOO_TEST_TAGS:?Set ODOO_TEST_TAGS to the Odoo tests to run}\"",
+      "ci": "./scripts/test-odoo /launchplane,/helpdesk_mgmt_team_portal_scope,/authentik_sso:TestAuthentikSignin"
     }
   }
 }
