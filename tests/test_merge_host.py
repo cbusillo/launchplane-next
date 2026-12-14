@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import httpx2
@@ -77,6 +78,7 @@ def test_fixture_scope_checks_repository_name_and_id(name: str, identity: int, a
     fixture = {
         "id": FIXTURE.repository_id,
         "full_name": FIXTURE.repository,
+        "node_id": "fixture",
         "default_branch": "main",
         "fork": False,
         "allow_merge_commit": True,
@@ -197,3 +199,48 @@ def test_fixture_scope_rejects_an_installation_token_for_multiple_repositories()
         pytest.raises(MergeRefused, match="scoped to this fixture repository alone"),
     ):
         MergeHost(client, FIXTURE).require_fixture_scope()
+
+
+@pytest.mark.parametrize(
+    ("source", "branch", "moved", "deleted"),
+    ((42, "work/item", False, True), (43, "work/item", False, False), (42, "main", False, False), (42, "work/item", True, False)),
+)
+def test_cleanup_only_removes_the_landed_tip_in_its_own_repository(source: int, branch: str, moved: bool, deleted: bool) -> None:
+    head = "b" * 40
+    tip = "c" * 40 if moved else head
+    repository = {"id": FIXTURE.repository_id, "node_id": "fixture", "default_branch": "main", "full_name": FIXTURE.repository}
+    pull = {
+        "number": 1,
+        "title": "Change",
+        "merged": True,
+        "state": "closed",
+        "draft": False,
+        "base": {"ref": "main", "sha": BASE, "repo": repository},
+        "head": {"ref": branch, "sha": head, "repo": {"id": source}},
+        "mergeable_state": "clean",
+        "merge_commit_sha": "d" * 40,
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal tip
+        if request.url.path.endswith("/pulls/1"):
+            return httpx2.Response(200, json=pull)
+        if request.url.path == "/installation/repositories":
+            return httpx2.Response(200, json={"total_count": 1, "repositories": [repository]})
+        if request.url.path == REPOSITORY:
+            return httpx2.Response(200, json=repository | {"fork": False, "allow_merge_commit": True})
+        if request.method == "GET":
+            return httpx2.Response(200, json={"object": {"sha": tip}})
+        mutation = json.loads(request.content)["variables"]["input"]
+        assert mutation["repositoryId"] == repository["node_id"]
+        (update,) = mutation["refUpdates"]
+        assert update["name"] == f"refs/heads/{branch}"
+        if update.get("beforeOid") != tip:
+            return httpx2.Response(200, json={"errors": [{"message": "Reference changed"}]})
+        tip = update["afterOid"]
+        return httpx2.Response(200, json={"data": {"updateRefs": {"clientMutationId": None}}})
+
+    with GitHub(transport=httpx2.MockTransport(respond)) as client:
+        host = MergeHost(client, FIXTURE)
+        host.delete_branch(host.change(1), head)
+    assert tip == ("0" * 40 if deleted else "c" * 40 if moved else head)
