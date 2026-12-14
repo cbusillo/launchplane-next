@@ -329,15 +329,25 @@ class BedHost:
         self.receipt.record("attachment certificate readback", {"attachment": marker, "directories": []})
         self.binding_prepared = False
 
-    def remove(self) -> None:
-        if not self.owns_guest:
-            return
-        self.require_booking()
+    def wait_for_storage(self) -> None:
+        deadline = monotonic() + 900
+        while any(not self.verifier_idle(epoch) for epoch in self.started if epoch not in self.checked):
+            if monotonic() >= deadline:
+                raise RuntimeError("PBS is still checking the fixture archive. The guest and its backups were kept.")
+            sleep(3)
+            self.require_booking()
         deadline = monotonic() + 120
         while any(task.get("type") in HEAVY_TASKS for task in self.active_tasks()):
             if monotonic() >= deadline:
                 raise RuntimeError("Storage work is still active. The guest and its archive were kept.")
             sleep(3)
+
+    def remove(self) -> None:
+        if not self.owns_guest:
+            return
+        self.require_booking()
+        self.wait_for_storage()
+        self.require_booking()
         matches = [row for row in self.inventory() if row["vmid"] == self.guest]
         if not matches and not self.archives():
             self.owns_guest = False
