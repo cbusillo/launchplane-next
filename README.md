@@ -408,9 +408,9 @@ Launchplane must release its own web and worker build on a test bed through the 
 
 ### Single-instance testing inputs
 
-Testing and numbered previews read their own private files below `LAUNCHPLANE_TEST_SETTINGS_DIR/<product>/<lane>`. Use the [managed server variable names](https://github.com/cbusillo/discord-blue#managed-runtime-compose) for the four required Discord settings and the Discord and bridge credentials. The worker supplies the fixed state directory. It checks the published digest, reads the files before handoff and restricts outgoing connections to the Discord API and gateway. These lanes share one isolated testing volume per product to preserve session state during handoff. They cannot mount production state.
+Testing and numbered previews use one testing identity from `LAUNCHPLANE_TEST_SETTINGS_DIR/<product>/testing`. The state volume is bound to the testing token and server. A different token, including a rotation, needs a fresh isolated bed. A stopped copy with stale settings cannot restart. Use the [managed server variable names](https://github.com/cbusillo/discord-blue#managed-runtime-compose) for the four required Discord settings and the Discord and bridge credentials. The worker supplies the fixed state directory. It checks the published digest, reads the files before handoff and restricts outgoing connections to the Discord API and gateway. These lanes share one isolated testing volume per product to preserve session state during handoff. They cannot mount production state.
 
-Only an approved testing delivery can populate these inputs. A configured binding in another service does not populate a lane. The rehearsal path refuses production. Production still requires a separate guest, checked backups and a verified state handoff.
+The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. The rehearsal path refuses production. Production still requires a separate guest, checked backups and a verified state handoff.
 
 ## Open, and who settles it
 
