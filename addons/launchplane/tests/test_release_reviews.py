@@ -205,7 +205,9 @@ class TestReleaseReviews(HttpCase):
         ):
             scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertEqual(scheduled.status_code, 200)
-            self.assertFalse(document_fromstring(scheduled.content).findall(".//section/aside"))
+            scheduled_review = document_fromstring(scheduled.content)
+            self.assertFalse(scheduled_review.findall(".//section/aside"))
+            self.assertTrue(scheduled_review.findall(".//button[@value='release_now']"))
             contact.write({"launchplane_release_calendar_id": False})
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             review = document_fromstring(page.content)
@@ -229,6 +231,7 @@ class TestReleaseReviews(HttpCase):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             review = document_fromstring(page.content)
             self.assertFalse(review.findall(".//section/aside"))
+            self.assertFalse(review.findall(".//button[@value='release_now']"))
             (button,) = review.findall(".//section/form/button[@value='accept']")
             self.assertNotIn("disabled", button.attrib)
             self._accept_immediate_release()

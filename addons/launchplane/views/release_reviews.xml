@@ -43,8 +43,8 @@
                         <p t-if="refusals.get(row.id) and actors.get(row.id)">Next: <t t-out="actors[row.id]"/></p>
                         <t t-set="has_hours" t-value="bool(row.client_id.launchplane_release_calendar_id)"/>
                         <p t-if="row.temporary_hotfix">This exact build shipped as a temporary hotfix. Accept to keep it. Reject to return to the earlier accepted build on current data.</p>
-                        <aside t-elif="not has_hours and not row.client_id.launchplane_release_any_time and not refusals.get(row.id)"
-                               class="border-start border-primary border-3 ps-3 mb-3">
+                        <p t-elif="not refusals.get(row.id) and row.client_id.launchplane_release_any_time">Accept starts the production release of this exact build immediately.</p>
+                        <aside t-elif="not has_hours and not refusals.get(row.id)" class="border-start border-primary border-3 ps-3 mb-3">
                             <h3 class="h6 mb-1">You should know</h3>
                             <p class="mb-1">No business hours are set. Accepting sends this exact build to production immediately.</p>
                             An administrator can set business hours or choose Release any time on the <a t-attf-href="/odoo/res.partner/#{row.client_id.id}">Client’s contact card</a>.
@@ -56,7 +56,7 @@
                                     t-att-disabled="bool(refusals.get(row.id))"
                                     t-out="'Accept hotfix' if row.temporary_hotfix else 'Accept for after hours' if has_hours else 'Accept'"/>
                         </form>
-                        <details t-if="not row.temporary_hotfix and not refusals.get(row.id)" class="mt-2"><summary>Release now</summary>
+                        <details t-if="has_hours and not row.temporary_hotfix and not refusals.get(row.id)" class="mt-2"><summary>Release now</summary>
                             <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                                 <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                 <label t-attf-for="release-now-#{row.id}">Why release now?</label>
