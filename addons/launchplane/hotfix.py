@@ -7,6 +7,7 @@ from odoo import api, http
 from launchplane.act import RefreshWaiting, Stopped
 from launchplane.docker_answers import ContainerHostError
 from launchplane.product import ProductError
+from launchplane.proxy import ProxyError
 from launchplane.record import RELEASE_HELD, CarriesASecret, RecordError, Refused, key_digest
 from launchplane.secret_boundary import JsonValue
 
@@ -144,7 +145,7 @@ def hotfix_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         return Reply(status=409, body={"error": str(error), "next_actor": "Director"})
     except (CarriesASecret, ProductError) as error:
         return Reply(status=422, body={"error": str(error)})
-    except ContainerHostError, DockerException, RecordError, OSError:
+    except ContainerHostError, DockerException, ProxyError, RecordError, OSError:
         return Reply(status=503, body={"error": "Could not confirm the hotfix. Retry with the same key."})
 
 

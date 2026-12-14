@@ -627,6 +627,10 @@ class TestReleaseReviews(HttpCase):
                 release_reviews.observe(self.env, self.product, BUILD)
             self.product.sudo().write({"production_use": FIRST_LIVE_RELEASE})
             checked = release_reviews.observe(self.env, self.product, BUILD)
+            missing = active.model_copy(update={"settings_revision": None})
+            production.read.return_value.lane.return_value = replace(lane, route=replace(route, file=written), instances=(missing,))
+            with cast(TestCase, self).assertRaises(ReviewNotReady):
+                release_reviews.observe(self.env, self.product, BUILD)
         self.assertEqual((checked.baseline, checked.proof.build), (BUILD, BUILD))
 
     def _queue_prelaunch_release(self) -> MoveRequest:
@@ -2224,6 +2228,7 @@ class TestReleaseReviews(HttpCase):
                     with patch.object(RequestStore, "has_completed_production", return_value=True):
                         stale = self._post("accept", number=review_number)
                     self.assertEqual(stale.status_code, 409, stale.text)
+                    self.assertEqual(stale.json()["next_actor"], "Client")
                     self.assertFalse(review.decision)
                     locked.reset_mock()
                     read.reset_mock()

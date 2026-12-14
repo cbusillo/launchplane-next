@@ -17,7 +17,7 @@ from launchplane.instance import LaneReading, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.odoo import Odoo
 from launchplane.product import ProductError
-from launchplane.proxy import TraefikProxy
+from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import RELEASE_HELD, Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
@@ -99,7 +99,7 @@ def observe(env: api.Environment, product: Product, build: str, *, inviting: boo
             proof = FirstProductionInvitation(registration, name, build, datetime.now(UTC))
             return ReleaseReading(store, proof, str(active.generation), "", "", hosts)
         original = current_production(lane)
-        if inviting and not original.settings_revision:
+        if not original.settings_revision:
             raise ReviewNotReady("Confirm the settings serving production before release.", "Production operator")
         original_build = str(original.build)
         if original_build == build and use != FIRST_LIVE_RELEASE:
@@ -365,7 +365,7 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
         return Opening(number, reason=str(error), actor=error.actor, retry=isinstance(error, RefreshWaiting))
     except (Refused, Stopped, ProductError) as error:
         return Opening(number, reason=str(error), actor="Release requester")
-    except DockerException, ContainerHostError, OSError:
+    except DockerException, ContainerHostError, ProxyError, OSError:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
 
 
@@ -855,7 +855,7 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
         return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
     except (Refused, Stopped) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": "Testing operator"})
-    except RecordError, ContainerHostError, DockerException, OSError, ProductError:
+    except RecordError, ContainerHostError, DockerException, ProxyError, OSError, ProductError:
         return Reply(status=503, body={"error": "Could not confirm the release.", "next_actor": "Testing operator"})
 
 
@@ -882,7 +882,7 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         return Reply(status=422, body={"error": str(error)})
     except Stopped as error:
         return Reply(status=409, body={"error": str(error)})
-    except RecordError, ContainerHostError, DockerException, OSError:
+    except RecordError, ContainerHostError, DockerException, ProxyError, OSError:
         return Reply(status=503, body={"error": "Could not confirm the release. Retry this review."})
 
 

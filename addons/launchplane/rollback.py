@@ -37,7 +37,7 @@ from .reviews import ReleaseReview, review_lock
 from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
 
 
-def read_production(env: api.Environment, product: Product) -> tuple[RunningInstance, bool]:
+def read_production(env: api.Environment, product: Product, *, public: bool = False) -> tuple[RunningInstance, bool]:
     name = str(product.name)
     target = lane_host(env, name, "testing")
     if target is None:
@@ -50,9 +50,10 @@ def read_production(env: api.Environment, product: Product) -> tuple[RunningInst
             raise Refused("Production has no attached backup source.")
         with source.open(host, reading=True) as production:
             lanes = Lanes(production, source.proxy(production), lambda _name: RequestStore.description(product))
-            reading = lanes.read(Scope(lane=(name, "production"), storage=False, web_addresses=True))
+            reading = lanes.read(Scope(lane=(name, "production"), storage=False, web_addresses=public))
             lane = reading.lane(name, "production")
-            return current_production(lane), lane.web_address in reading.web_address_failures and lane.web_address_failure is None
+            checked = public and lane.web_address in reading.web_address_failures and lane.web_address_failure is None
+            return current_production(lane), checked
 
 
 def observe_hotfix(env: api.Environment, review: ReleaseReview) -> tuple[RequestStore, RunningInstance]:
@@ -64,7 +65,7 @@ def rollback_reply(row: MoveRequest) -> Reply:
     original: MoveRequest = row["rollback_of_id"]
     target: MoveRequest = row["rollback_to_id"]
     if row.stands == Stands.DONE:
-        active, checked = read_production(row.env, row["product_id"])
+        active, checked = read_production(row.env, row["product_id"], public=True)
         if not checked or (active.build, active.generation, active.data_set) != (
             row.build,
             row.generation,
