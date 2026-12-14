@@ -243,6 +243,18 @@ class TestMerges(TransactionCase):
         self.assertTrue(review.finished)
         self.host.submit_merge.assert_not_called()
 
+    def test_unreadable_preview_cannot_let_another_merge_pass_an_approval(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        with patch.object(merges, "preview_build", return_value=""):
+            result = self._approve(client, review)
+        self.host.submit_merge.assert_not_called()
+        self.assertEqual(result.next_actor, "Launchplane")
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+        self.assertEqual(merges.in_flight(self.receipts, FIXTURE), review)
+        review.review_until = datetime.now(UTC).replace(tzinfo=None)
+        self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
+
     def test_the_same_approved_preview_can_retry_after_git_host_refusal(self) -> None:
         client = self._assign_client()
         review = self._open_review()
