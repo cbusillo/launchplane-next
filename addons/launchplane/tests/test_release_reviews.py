@@ -784,7 +784,7 @@ class TestReleaseReviews(HttpCase):
         proxy.edit.assert_not_called()
         host.read_log_since.return_value = ""
 
-        def remove_route(*_args: object) -> None:
+        def remove_route(*_args: object, **_kwargs: object) -> None:
             proxy.read.return_value = instance.ProxySeen(True, True)
 
         proxy.edit.side_effect = remove_route
