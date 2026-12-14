@@ -208,8 +208,7 @@ def test_a_new_request_cannot_restart_from_stale_state_after_both_bots_exit() ->
     from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
     from launchplane.docker_answers import tar_of
 
-    source, target = Mock(spec=ContainerHost), Mock(spec=ContainerHost)
-    source.client = Mock()
+    source, target = Mock(spec=ContainerHost, client=Mock()), Mock(spec=ContainerHost)
     for host, content in ((source, b"new"), (target, b"old")):
         reader = Mock()
         reader.get_archive.return_value = iter([tar_of(BOT_CHECKPOINT.name, content)]), {}
