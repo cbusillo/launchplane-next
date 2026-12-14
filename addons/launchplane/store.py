@@ -1164,7 +1164,24 @@ class RequestStore:
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
         # noinspection PyUnnecessaryCast
         parameters = cast(dict[str, str], connection_info_for(self.registry.db_name)[1])
-        return lane_turn(make_dsn(**parameters), product, lane)
+        with self.transaction() as env:
+            registered = records(env, ProductRecord).search([("name", "=", product)], limit=1)
+            try:
+                exclusive = bool(registered and self.description(registered).single_instance)
+            except ProductError:
+                exclusive = True
+        return lane_turn(make_dsn(**parameters), product, lane, exclusive=exclusive)
+
+    def check_writer_host(self, name: str) -> None:
+        with self.transaction() as env:
+            product = self.registration(env, name)
+            if not self.description(product).single_instance:
+                return
+            lanes = records(env, LaneRegistration).search([("product_id", "=", product.id)])
+            assigned = {lane["host_id"].id or False for lane in lanes}
+            assigned.add(product["host_id"].id or False)
+            if not all(self.matches_host(host) for host in assigned):
+                raise ProductError("Keep every single-instance lane on one host so the previous writer can be checked.")
 
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:

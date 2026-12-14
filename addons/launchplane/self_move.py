@@ -712,6 +712,7 @@ class BedLanes(Lanes):
     ) -> MoveResult:
         if is_control(target.product, target.lane):
             raise Stopped("Launchplane releases through the nightly-qualified production release.")
+        self.store.check_writer_host(target.product)
         if target.lane == "production":
             accepted = self.store.accepted_release(generation)
             if accepted is None:
@@ -1069,6 +1070,7 @@ class BedLanes(Lanes):
     def end_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         if lane == "production":
             raise Stopped("Reopen production through the gated release recovery.")
+        self.store.check_writer_host(product)
         return super().end_maintenance(product, lane, witness)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:

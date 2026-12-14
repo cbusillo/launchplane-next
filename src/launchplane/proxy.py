@@ -12,11 +12,11 @@ from html.parser import HTMLParser
 from importlib.resources import files
 from math import ceil
 from pathlib import PurePosixPath
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar, TCPConnector
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
 
 from launchplane.container_host import AddressCheck, FileRead, HelperContainer, RunCheck
 from launchplane.docker_answers import CommandResult, ContainerHostError, InventoryDeadline, observing
@@ -106,6 +106,13 @@ POLL_SECONDS: Final = 0.5
 
 class ProxyError(Exception):
     pass
+
+
+class Heartbeat(BaseModel):
+    status: Literal["ok"]
+    discord: Literal["ok"] = Field(validation_alias=AliasPath("components", "discord", "status"))
+    reason: Literal["recent_ack"] = Field(validation_alias=AliasPath("components", "discord", "gateway", "reason"))
+    handover: Literal["unreplayed", "caught_up"] = Field(validation_alias=AliasPath("components", "discord", "handover", "status"))
 
 
 class CheckFailed(Exception):
@@ -787,6 +794,20 @@ wget -q -O - -T "$1" "$2" | awk '
                     self.check_page(container, port, health_path)
                 return
             self.sleep(POLL_SECONDS)
+
+    def heartbeat(self, container: str, path: str, port: int, *, wait: bool, planned: bool = False) -> None:
+        if wait:
+            replace(self, check_deadline_seconds=90).await_steady_http(container, path, port, page=False)
+        url = instance_url(container, port) + path
+        result = self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "-", "-T", str(CHECK_REQUEST_SECONDS), url])
+        if not result.succeeded:
+            raise CheckFailed(f"{container}: the private heartbeat endpoint did not answer successfully.")
+        try:
+            heartbeat = Heartbeat.model_validate_json(result.output)
+        except ValidationError:
+            raise CheckFailed(f"{container}: the heartbeat is missing or stale, or catch-up failed.") from None
+        if planned and heartbeat.handover != "caught_up":
+            raise CheckFailed(f"{container}: the planned handoff did not replay the earlier connection.")
 
     def check_instance(
         self,
