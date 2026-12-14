@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -10,6 +11,7 @@ from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
 from psycopg2 import OperationalError
 
+from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import (
     Change,
     ChangedCandidate,
@@ -30,10 +32,10 @@ from launchplane.proxy import public_lane_url
 from launchplane.record import Refused
 from launchplane.workflow import Publisher
 
-from . import inventory
+from . import hosts, inventory
 from .controllers import current, json_response
 from .event_intake import admit_event
-from .people import has_group, is_director_client
+from .people import has_group, is_director_client, visible_products
 from .preview_idle import CLIENT_CHANGE, preview_link
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
@@ -204,9 +206,15 @@ def ended_reviews(env: api.Environment, fixture: MergeFixture) -> None:
         review.write({"finished": True, "review_ended": review.review_until})
 
 
-def preview_build(env: api.Environment, product: Product, number: int) -> str:
-    snapshot = inventory.read_snapshot(env)
+def preview_build(env: api.Environment, product: Product, number: int) -> str | None:
     lane = str(product.name), f"preview-{number}"
+    try:
+        target = hosts.lane_host(env, *lane)
+        if target is None:
+            return None
+        snapshot = inventory.read_from_host(env, visible_products(env), target)
+    except ContainerHostError, inventory.InventoryUnavailable:
+        return None
     return snapshot.serving_builds.get(lane, "") if snapshot.lanes.get(lane) == product.id else ""
 
 
@@ -267,8 +275,12 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         if isinstance(checked, Result):
             return checked
         publication = checked.publication
-        if preview_build(env, row, number) != publication.build:
-            admit_event(env.registry, product, row.ids[0], source, f"preview-{number}", publication)
+        serving = preview_build(env, row, number)
+        if serving is None:
+            return waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
+        if serving != publication.build:
+            with suppress(EventUnchanged):
+                admit_event(env.registry, product, row.ids[0], source, f"preview-{number}", publication)
             return waiting("Waiting for the preview to serve the tested candidate.", "Preview worker")
         from .preview_idle import preview_journal
 
@@ -276,8 +288,6 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
             return record_client_review(journal, fixture, row, source, change, checked)
     except PreviewPaused:
         return waiting(OPEN_PREVIEW, "Administrator")
-    except EventUnchanged:
-        return waiting("Waiting for the preview to serve the tested candidate.", "Preview worker")
     except (MergeRefused, ProductError, Refused) as error:
         return waiting(str(error))
     except (GitHostError, inventory.InventoryUnavailable, OperationalError) as error:

@@ -25,7 +25,7 @@ from launchplane.git_host import (
 )
 from launchplane.workflow import Publisher
 
-from .. import merges
+from .. import hosts, inventory, merges
 from ..preview_idle import preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
 from ..requests import LaneRegistration, records
@@ -111,6 +111,21 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.next_actor, "CI")
         self.host.update_branch.assert_called_once_with(self.host.change.return_value)
         self.assertFalse(merges.held_review(self.env, FIXTURE))
+
+    def test_an_unreadable_preview_does_not_request_another_deployment(self) -> None:
+        self._assign_client()
+        admin = self.env(user=self.admin.ids[0], su=False)
+        partial = inventory.Snapshot(b"{}", {}, {}, {}, {}, {})
+        with (
+            patch.object(inventory, "read_snapshot", return_value=partial),
+            patch.object(hosts, "lane_host", return_value=Mock()),
+            patch.object(inventory, "read_from_host", side_effect=inventory.InventoryUnavailable("Preview unavailable")),
+            patch.object(merges, "admit_event") as admit,
+        ):
+            result = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
+        admit.assert_not_called()
+        self.assertEqual(result.next_actor, "Launchplane")
+        self.assertFalse(merges.held_review(admin, FIXTURE))
 
     def test_the_client_reviews_only_after_the_tested_build_reaches_the_preview(self) -> None:
         self._assign_client()
