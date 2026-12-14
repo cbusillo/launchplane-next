@@ -15,6 +15,7 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from lxml.html import document_fromstring
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
@@ -24,7 +25,7 @@ from requests import Response
 
 import launchplane.git_host as git_host
 import launchplane.instance as instance
-from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
+from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped, Take
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -46,7 +47,7 @@ from launchplane.product import Database
 from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Refused, Stands
 from launchplane.secret_boundary import JsonValue
-from launchplane.steps import Outcome, Switch, Switched
+from launchplane.steps import Outcome, PrepareBuild, RestoreDataSet, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
@@ -193,6 +194,34 @@ class TestReleaseReviews(HttpCase):
             "release_client_id": self.product["client_id"].id if requested and not refresh else False,
         }
         return records(self.env, MoveRequest).create(values)
+
+    def test_missing_hours_notice_follows_the_contact_and_leaves_accept_available(self) -> None:
+        contact = self.client["partner_id"]
+        contact.write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertEqual(scheduled.status_code, 200)
+            self.assertFalse(document_fromstring(scheduled.content).findall(".//section/aside"))
+            contact.write({"launchplane_release_calendar_id": False})
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            review = document_fromstring(page.content)
+            (notice,) = review.findall(".//section/aside")
+            self.assertIn("You should know", notice.text_content())
+            self.assertIn("business hours", notice.text_content())
+            (link,) = notice.findall(".//a")
+            self.assertEqual(link.get("href"), f"/odoo/res.partner/{contact.id}")
+            (button,) = review.findall(".//section/form/button[@value='accept']")
+            self.assertEqual(notice.getnext(), button.getparent())
+            self.assertNotIn("disabled", button.attrib)
+            accepted = self._post("accept")
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        row = records(self.env, MoveRequest).browse(accepted.json()["request"])
+        now = datetime.now(UTC)
+        self.assertEqual(self.store.release_window(str(row.generation), now), now)
 
     def test_client_hours_follow_the_calendar_timezone_and_keep_the_request_waiting(self) -> None:
         calendar = self.env["resource.calendar"].create(
@@ -1066,7 +1095,7 @@ class TestReleaseReviews(HttpCase):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
         self.assertIn("Next: Lane worker", page.text)
         self.assertIn("disabled", page.text)
-        self.assertNotIn("Accept starts the production release", page.text)
+        self.assertNotIn("You should know", page.text)
 
     def test_stateless_release_binds_the_tested_build_and_waits_for_the_production_backup(self) -> None:
         self.product["description"] = {}
@@ -1609,6 +1638,54 @@ class TestReleaseReviews(HttpCase):
             patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
         ):
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), fresh)
+
+    def test_preview_holds_testing_only_while_copying_its_files(self) -> None:
+        host = Mock()
+        lanes = BedLanes(host, Mock(), self.store)
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        source = self.proof.snapshot
+        restore = RestoreDataSet(source, target.product, target.lane, "preview-copy", "generation")
+        busy = False
+
+        @contextmanager
+        def turn(_product: str, _lane: str) -> Generator[Held]:
+            nonlocal busy
+            busy = True
+            try:
+                yield lambda: busy
+            finally:
+                busy = False
+
+        def exercise(_read: object, _judge: object, _decide: object, take: Take, _witness: Witness) -> Mock:
+            take(PrepareBuild(target), NOBODY)
+            take(restore, NOBODY)
+            take(Switch("site", "candidate", "generation", 1), NOBODY)
+            return Mock()
+
+        outside: list[bool] = []
+        copied: list[bool] = []
+
+        def restoring(_action: RestoreDataSet) -> None:
+            copied.append(busy)
+
+        def taking(*_args: object) -> None:
+            outside.append(busy)
+
+        host.restore_data_set.side_effect = restoring
+        with (
+            patch.object(self.store, "turn", turn),
+            patch.object(lanes, "operation_product", return_value=Mock(settings_revision="revision")),
+            patch.object(lanes, "testing_source", return_value=source) as read_source,
+            patch.object(lanes, "check_deployment_room"),
+            patch.object(lanes, "take", side_effect=taking),
+            patch.object(self_move, "settle", exercise),
+        ):
+            lanes.new_preview(target, "generation", 1, NOBODY)
+            self.assertEqual(outside, [False, False])
+            read_source.side_effect = [source, replace(source, guid="new")]
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.new_preview(target, "generation", 2, NOBODY)
+        self.assertEqual(copied, [True])
 
     def test_refresh_switch_rechecks_the_source_while_holding_production_turn(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "overlap")

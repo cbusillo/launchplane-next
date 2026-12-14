@@ -273,13 +273,9 @@ def settle_requests(api: JourneyAPI, name: str) -> None:
 def retire_lanes(api: JourneyAPI, name: str) -> None:
     from tests.bed import read_running
 
-    def inventory() -> dict[str, Any] | None:
-        result = read_running()
-        return None if result.get("host_errors") else result
-
     hold_fixture(name)
     settle_requests(api, name)
-    running = wait_for("full scratch inventory before retirement", inventory, seconds=65)
+    running = read_running(complete=True)
     lanes = {
         str(item["lane"])
         for part in ("instances", "data_sets")
@@ -287,9 +283,9 @@ def retire_lanes(api: JourneyAPI, name: str) -> None:
         if item["product"] == name and item.get("lane") != "production"
     }
     for lane in sorted(lanes):
-        retire_with_its_data(name, lane)
+        retire_with_its_data(name, lane, running=running)
     settle_requests(api, name)
-    final = wait_for("full scratch readback after retirement", inventory, seconds=65)
+    final = read_running(complete=True)
     left = [
         item
         for field in ("instances", "data_sets")
