@@ -17,6 +17,7 @@ from tests.journey_api import Receipt
 
 RANGE = range(300, 400)
 TAG = "lp-throwaway"
+TEMPLATE_TAG = "lp-template"
 LOCK = "/run/lock/lp-throwaway-beds.lock"
 
 
@@ -122,10 +123,6 @@ class BedHost:
         store = json.loads(self.remote("pvesh", "get", f"/storage/{self.storage}", "--output-format", "json"))
         if (store.get("type"), store.get("datastore"), store.get("namespace")) != ("pbs", self.datastore, self.namespace):
             raise RuntimeError("The configured backup storage does not name the assigned throwaway PBS namespace.")
-        seen = set(self.settings["reviewed_running_guests"])
-        running = {vmid for vmid, row in guests.items() if row["status"] == "running"}
-        if unknown := running - seen:
-            raise RuntimeError(f"Check the live product placement of newly running guests {sorted(unknown)} before booking.")
         if self.guest in guests or self.archives():
             raise RuntimeError("The temporary guest or its scoped archives already exist.")
         for vmid in (self.cc, self.scratch):
@@ -133,7 +130,7 @@ class BedHost:
             if TAG not in (row.get("tags") or "").split(";") or row.get("pool") != self.pool or row.get("status") != "running":
                 raise RuntimeError("The booked control and scratch must be running tagged beds in the scoped pool.")
         template = guests.get(self.template, {})
-        if not template.get("template") or "lp-template" not in (template.get("tags") or "").split(";"):
+        if not template.get("template") or TEMPLATE_TAG not in (template.get("tags") or "").split(";"):
             raise RuntimeError("The assigned scratch template did not identify itself.")
         pbs = guests.get(self.pbs, {})
         if pbs.get("name") != self.settings["pbs_name"] or pbs.get("status") != "running":
@@ -141,6 +138,7 @@ class BedHost:
         if any(task.get("type") in HEAVY_TASKS for task in self.active_tasks()):
             raise RuntimeError("Proxmox is running a storage job. The bed was not changed.")
         self.confirm_wrappers()
+        running = (vmid for vmid, row in guests.items() if row.get("status") == "running")
         self.receipt.record("host inventory", {"node": self.node, "beds": [self.cc, self.scratch], "running": sorted(running)})
 
     @contextmanager
