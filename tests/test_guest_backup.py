@@ -223,7 +223,7 @@ def test_pruning_requires_the_recorded_release_and_leaves_other_snapshots_alone(
         return facts.model_copy(update={"registration": 11, "generation": new_generation(), "release_settings": "candidate"})
 
     old, new, pin, foreign, replaced, unknown, pending = [release() for _ in range(7)]
-    rows: list[dict[str, object]] = [
+    rows: list[dict[str, str | int]] = [
         {
             "name": f"lp-{entry.generation}",
             "description": entry.model_dump_json(),
@@ -233,17 +233,47 @@ def test_pruning_requires_the_recorded_release_and_leaves_other_snapshots_alone(
     ]
     rows[3]["description"] = foreign.model_copy(update={"registration": 12}).model_dump_json()
     rows[4]["snaptime"] = 100
-    rows[6]["snapstate"] = "prepare"
+    changing = rows[6]
+    changing["snapstate"] = "prepare"
     rows.extend([{"name": "lp-manual"}, {"name": "operator", "description": old.model_dump_json()}, {"name": "current"}])
     releases = {item.generation: ReleaseWindow(item.release_build or "", 30, 50) for item in (old, foreign, replaced, pending)}
-    volume = {"rootfs": "bed:guest-root,size=2G"}
-    task = {"type": "vzdelsnapshot", "id": str(guest.vmid), "status": "stopped", "exitstatus": "OK"}
-    replies = [rows, volume, volume | rows[0], "UPID:delete", task, rows[1:]]
-    with patch.object(guest, "ask", side_effect=replies) as ask:
-        guest.prune_snapshots(facts.product, 11, new.generation, releases)
-    assert [call.args for call in ask.call_args_list if call.args[0] == "DELETE"] == [
-        ("DELETE", f"{guest.guest}/snapshot/lp-{old.generation}")
-    ]
+    missing = rows.pop(1)
+    busy = True
+    running = True
+    deleted: list[str] = []
+
+    def reply(method: str, path: str, **_fields: str | int) -> object:
+        nonlocal running
+        if path == f"{guest.node}/tasks":
+            return [{"type": "vzdump"}] if busy else []
+        if path.endswith("/status"):
+            if running:
+                running = False
+                return {"status": "running"}
+            return {"type": "vzdelsnapshot", "id": str(guest.vmid), "status": "stopped", "exitstatus": "OK"}
+        if path.endswith("/snapshot"):
+            return rows.copy()
+        if method == "DELETE":
+            deleted.append(path)
+            rows.pop(0)
+            return "UPID:delete"
+        if path.endswith("/config"):
+            return rows[0] | {"rootfs": "bed:guest-root,size=2G"}
+        raise AssertionError(path)
+
+    with patch.object(guest, "ask", side_effect=reply):
+        with pytest.raises(GuestBackupError):
+            guest.prune_snapshots(facts.product, 11, new.generation, releases)
+        rows.append(missing)
+        assert not guest.prune_snapshots(facts.product, 11, new.generation, releases)
+        assert not deleted
+        busy = False
+        with pytest.raises(GuestBackupUnavailable):
+            guest.prune_snapshots(facts.product, 11, new.generation, releases)
+        assert not running
+        rows.remove(changing)
+        assert guest.prune_snapshots(facts.product, 11, new.generation, releases)
+    assert deleted == [f"{guest.guest}/snapshot/lp-{old.generation}"]
 
 
 @pytest.mark.parametrize("lane", ["testing", "preview-9"])

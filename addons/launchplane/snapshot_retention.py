@@ -87,7 +87,9 @@ def pending_snapshots(registry: Registry, finished: dict[int, str]) -> list[Clea
             try:
                 older = older_releases(current, history[1:])
                 if older:
-                    pending.append(Cleanup(host_connection(host), str(product.name), product.ids[0], generation, older))
+                    target = host_connection(host)
+                    if target.guest is not None:
+                        pending.append(Cleanup(target, str(product.name), product.ids[0], generation, older))
                 else:
                     finished[product.ids[0]] = generation
             except ContainerHostError, Refused, ValueError:

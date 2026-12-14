@@ -2144,12 +2144,13 @@ class TestReleaseReviews(HttpCase):
             review.write({"decision": "accept"})
             guest.prune_snapshots.side_effect = [GuestBackupError("offline"), True]
             sweep()
-            self.assertFalse(finished)
             sweep()
-            product, registration, current, older = guest.prune_snapshots.call_args.args
-            self.assertEqual((product, registration, current), (self.product.name, self.product.id, retry.generation))
+            self.assertEqual(guest.prune_snapshots.call_count, 2)
+            product, registration, generation, older = guest.prune_snapshots.call_args.args
+            self.assertEqual((product, registration, generation), (self.product.name, self.product.id, retry.generation))
             self.assertEqual(set(older), {failed.generation})
-            self.assertEqual(finished.get(registration), current)
+            sweep()
+            self.assertEqual(guest.prune_snapshots.call_count, 2)
             records(self.env, MoveRequest).create(
                 {
                     "product": product,
