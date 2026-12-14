@@ -7,7 +7,7 @@ from typing import cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from odoo import fields, models
+from odoo import models
 from odoo.tests import TransactionCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import OperationalError
@@ -52,7 +52,7 @@ class TestMerges(TransactionCase):
     def setUp(self) -> None:
         super().setUp()
         self.admin = self.env.ref("base.user_admin")
-        self.env.ref("launchplane.group_director").write({"user_ids": [fields.Command.link(self.admin.ids[0])]})
+        self.env["ir.config_parameter"].create({"key": "launchplane.production_admin", "value": str(self.admin.ids[0])})
         self.product = records(self.env, Product).create(
             {
                 "name": FIXTURE.product,
@@ -61,7 +61,6 @@ class TestMerges(TransactionCase):
                 "responsible_id": self.admin.ids[0],
             }
         )
-        self.product.director_standing = True
         self.host = Mock(spec=MergeHost)
         self.host.target = "main"
         self.host.fixture = FIXTURE
@@ -88,7 +87,7 @@ class TestMerges(TransactionCase):
             models.BaseModel,
             new_test_user(self.env, login="merge-review-fixture", groups="launchplane.group_client"),
         )
-        self.product.write({"client_id": client["partner_id"].id, "director_standing": False})
+        self.product.write({"client_id": client["partner_id"].id})
         TestCase.enterContext(self, patch.object(self.env.cr, "rollback"))
         return client.ids[0]
 

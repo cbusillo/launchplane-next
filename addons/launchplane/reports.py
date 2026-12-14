@@ -27,7 +27,6 @@ class Product(models.Model):
     sizing_lines = fields.Text(compute="_compute_sizing_lines", groups="base.group_system")
     public_address = fields.Char(string="Public production address", groups="base.group_system", copy=False)
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
-    director_standing = fields.Boolean(string="Director's standing acceptance", groups="base.group_system", copy=False)
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
@@ -39,17 +38,6 @@ class Product(models.Model):
         related="team_id.user_id", string="Report owner", readonly=False, store=True, required=True, copy=True
     )
     _unique_team = models.Constraint("UNIQUE(team_id)", "A Helpdesk team can represent only one product.")
-
-    def standing_first_live(self) -> bool:
-        return self.production_use == FIRST_LIVE_RELEASE and bool(self.director_standing)
-
-    @api.constrains("director_standing")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
-    def _check_standing(self) -> None:
-        directors = self.env.ref("launchplane.group_director").sudo()["user_ids"]["partner_id"]
-        for product in self:
-            if product.director_standing and product["client_id"] not in directors:
-                # noinspection PyProtectedMember
-                raise ValidationError(self.env._("Standing acceptance requires the Director as the recorded Client."))  # pyright: ignore[reportUnknownMemberType]
 
     @api.constrains("public_address")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _check_public_address(self) -> None:
@@ -110,7 +98,7 @@ class Product(models.Model):
         if "team_id" in vals and self.filtered_domain([("team_id", "!=", vals["team_id"])]):
             # noinspection PyProtectedMember
             raise ValidationError(self.env._("Edit the name or owner on this product to update its team."))  # pyright: ignore[reportUnknownMemberType]
-        if {"director_standing", "releases_held", "production_use"} & vals.keys():
+        if {"releases_held", "production_use"} & vals.keys():
             self["team_id"]._lock_release()  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         if "production_use" in vals:
             self._check_production_use_change(vals["production_use"])
@@ -168,9 +156,6 @@ class Team(models.Model):
                 raise AccessError(self.env._("Only an administrator can change a product team's name, Client or owner."))  # pyright: ignore[reportUnknownMemberType]
             if products and "portal_partner_id" in vals:
                 self._lock_release()
-                self.invalidate_recordset(["portal_partner_id"])
-                changed = self.filtered_domain([("portal_partner_id", "!=", vals["portal_partner_id"])])
-                changed.sudo()["launchplane_product_ids"].write({"director_standing": False})
         return super().write(vals)
 
 

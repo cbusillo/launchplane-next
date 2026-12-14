@@ -194,6 +194,10 @@ def tracks_visits(web_address: str, *, prelaunch: bool) -> bool:
     return bool(lane and (PREVIEW.fullmatch(lane[1]) or (prelaunch and lane[1] == "production")))
 
 
+def logs_visits(route: WrittenRoute, address: str) -> bool:
+    return f'"{address}{PROBE_SUFFIX}"' in route.text
+
+
 def lane_visits(log: str) -> dict[tuple[str, str], datetime]:
     visits: dict[tuple[str, str], datetime] = {}
     for line in log.splitlines():

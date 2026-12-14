@@ -7,13 +7,13 @@ from odoo import api, http
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.docker_answers import ContainerHostError
 from launchplane.instance import RunningInstance
-from launchplane.judge import Work, is_loaded_as_written
+from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
 from launchplane.record import RELEASE_HELD, Gate, RecordError, Refused, Stands, key_digest
 from launchplane.secret_boundary import JsonValue
 
-from .backup_work import ProductionStorage
+from .backup_work import ProductionStorage, current_production
 from .boundary import process_secrets
 from .controllers import current, has_browser_session, json_response
 from .description import product_description
@@ -21,14 +21,23 @@ from .hosts import lane_host
 from .moves import SLUG, cancel_request, release_work
 from .operations import Reply, forward_operation
 from .people import is_director
-from .release_reviews import ReleaseReading, ReviewNotReady, assignments, lane_work_wait, observe, rejection_store, review_for
+from .release_reviews import (
+    ReleaseReading,
+    ReviewNotReady,
+    assignments,
+    check_original,
+    lane_work_wait,
+    observe,
+    rejection_store,
+    review_for,
+)
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
-from .reviews import review_lock
+from .reviews import ReleaseReview, review_lock
 from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
 
 
-def read_production(env: api.Environment, product: Product) -> tuple[RunningInstance, bool]:
+def read_production(env: api.Environment, product: Product, *, public: bool = False) -> tuple[RunningInstance, bool]:
     name = str(product.name)
     target = lane_host(env, name, "testing")
     if target is None:
@@ -41,26 +50,22 @@ def read_production(env: api.Environment, product: Product) -> tuple[RunningInst
             raise Refused("Production has no attached backup source.")
         with source.open(host, reading=True) as production:
             lanes = Lanes(production, source.proxy(production), lambda _name: RequestStore.description(product))
-            reading = lanes.read(Scope(lane=(name, "production"), storage=False, web_addresses=True))
+            reading = lanes.read(Scope(lane=(name, "production"), storage=False, web_addresses=public))
             lane = reading.lane(name, "production")
-            active = lane.active
-            if not is_loaded_as_written(lane.route) or not active or active.other_image or not active.build:
-                raise Refused("The current production release could not be confirmed.")
-            return active, lane.web_address in reading.web_address_failures and lane.web_address_failure is None
+            checked = public and lane.web_address in reading.web_address_failures and lane.web_address_failure is None
+            return current_production(lane), checked
 
 
-def confirm_original(env: api.Environment, product: Product, original: MoveRequest) -> RunningInstance:
-    active, _ = read_production(env, product)
-    if (active.generation, active.build) != (original.generation, original.build):
-        raise Refused("Production changed. Read its current release before asking for a rollback.")
-    return active
+def observe_hotfix(env: api.Environment, review: ReleaseReview) -> tuple[RequestStore, RunningInstance]:
+    active, _ = read_production(env(su=True), review["product_id"])
+    return rejection_store(env, review), active
 
 
 def rollback_reply(row: MoveRequest) -> Reply:
     original: MoveRequest = row["rollback_of_id"]
     target: MoveRequest = row["rollback_to_id"]
     if row.stands == Stands.DONE:
-        active, checked = read_production(row.env, row["product_id"])
+        active, checked = read_production(row.env, row["product_id"], public=True)
         if not checked or (active.build, active.generation, active.data_set) != (
             row.build,
             row.generation,
@@ -130,21 +135,30 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
     if finished and rejection is None:
         return rollback_reply(finished)
     target = RequestStore.rollback_target(original)
-    if rejection is not None:
-        store = rejection_store(env, original["release_review_id"])
-        return keep_rollback(store, name, number, target.ids[0], digest, actor, None, rejection=rejection)
-    if blocker := release_work(RequestStore.review_binding(target))[:1]:
-        raise lane_work_wait(blocker, env)
-    confirm_original(env, product, original)
+    if rejection is None:
+        if blocker := release_work(RequestStore.review_binding(target))[:1]:
+            raise lane_work_wait(blocker, env)
+        reading = observe_rollback(env, product, target)
+        store = reading.store
+        generation, build = reading.original, reading.baseline
+    else:
+        reading = None
+        store, active = observe_hotfix(env, original["release_review_id"])
+        generation, build = str(active.generation), str(active.build)
+    request = keep_rollback(store, name, number, target.ids[0], digest, actor, reading, generation, build, rejection=rejection)
+    with store.transaction() as transaction:
+        return rollback_reply(records(transaction, MoveRequest).browse(request))
+
+
+def observe_rollback(env: api.Environment, product: Product, target: MoveRequest) -> ReleaseReading:
     try:
-        reading = observe(env, product, str(target.build))
+        return observe(env, product, str(target.build))
     except ReviewNotReady:
         raise
     except RefreshWaiting as error:
         raise ReviewNotReady(str(error), error.actor) from error
     except (Refused, Stopped) as error:
         raise ReviewNotReady(f"The earlier build must pass testing before rollback. {error}", "Testing operator") from error
-    return keep_rollback(reading.store, reading.proof.product, number, target.ids[0], digest, actor, reading)
 
 
 def keep_rollback(
@@ -155,9 +169,11 @@ def keep_rollback(
     digest: str,
     actor: int,
     reading: ReleaseReading | None,
+    generation: str,
+    build: str,
     *,
     rejection: str | None = None,
-) -> Reply:
+) -> int:
     with store.transaction() as env:
         if rejection is None and not is_director(env(user=actor, su=False)):
             raise Refused("Only the signed-in Director can start a rollback.")
@@ -168,7 +184,7 @@ def keep_rollback(
         lock_lane(env, name, "production")
         original = rollback_original(env, product, number)
         if previous := replay(env, product, original, digest, actor):
-            return rollback_reply(previous)
+            return previous.ids[0]
         target = store.rollback_target(original)
         review = store.review_binding(target)
         pending = release_work(review, lock=True)
@@ -178,10 +194,10 @@ def keep_rollback(
             raise lane_work_wait(blocker, env)
         if not try_lane_turn(env, name, "production"):
             raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
-        active = confirm_original(env, product, original)
+        check_original(original, generation, build, "Director" if rejection is None else "Client")
         if target.id != target_id:
             raise Refused("The earlier accepted release changed. Read the current production release.")
-        values = rollback_proof(store, env, product, active, target, reading)
+        values = rollback_proof(store, env, product, target, reading)
         if (refusal := store.release_refusal(product, review)) and (refusal != RELEASE_HELD or rejection is None):
             raise ReviewNotReady(refusal, "Control administrator" if refusal == RELEASE_HELD else "Director")
         if rejection is not None:
@@ -204,14 +220,13 @@ def keep_rollback(
             }
         )
         records(env, RequestKey).create({"digest": digest, "request_id": row.id})
-        return rollback_reply(row)
+        return row.ids[0]
 
 
 def rollback_proof(
     store: RequestStore,
     env: api.Environment,
     product: Product,
-    active: RunningInstance,
     target: MoveRequest,
     reading: ReleaseReading | None,
 ) -> dict[str, object]:
@@ -224,7 +239,7 @@ def rollback_proof(
             "accepted_description": target["accepted_description"],
         }
     proof = reading.proof
-    if assignments(env, product) != reading.hosts or proof.build != target.build or not reading.matches_production(active):
+    if assignments(env, product) != reading.hosts or proof.build != target.build:
         raise ReviewNotReady("Production or testing changed. Test the earlier build again.", "Testing operator")
     return store.accepted_values(env, proof, product_description(target["accepted_description"]))
 
@@ -258,7 +273,7 @@ def rollback_from_session(env: api.Environment, values: dict[str, JsonValue]) ->
         return Reply(status=422, body={"error": "Supply an Idempotency-Key."})
     try:
         return admit_rollback(env, name, number, digest, env.uid)
-    except ReviewNotReady as error:
+    except (ReviewNotReady, RefreshWaiting) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": error.actor})
     except Refused as error:
         return Reply(status=409, body={"error": str(error), "next_actor": "Director"})

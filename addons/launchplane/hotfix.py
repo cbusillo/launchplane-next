@@ -7,10 +7,10 @@ from odoo import api, http
 from launchplane.act import RefreshWaiting, Stopped
 from launchplane.docker_answers import ContainerHostError
 from launchplane.product import ProductError
+from launchplane.proxy import ProxyError
 from launchplane.record import RELEASE_HELD, CarriesASecret, RecordError, Refused, key_digest
 from launchplane.secret_boundary import JsonValue
 
-from .backups import WebsiteInvitation
 from .controllers import current, json_response
 from .moves import SLUG, admit_accepted
 from .operations import Reply, forward_operation
@@ -18,9 +18,9 @@ from .people import is_director
 from .release_reviews import (
     ReleaseReading,
     ReviewNotReady,
+    check_original,
     observe,
     publish_review,
-    rejection_store,
     reply_for,
     review_for,
     valid_text,
@@ -28,8 +28,8 @@ from .release_reviews import (
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
 from .reviews import ReleaseReview, existing_decision, review_lock
-from .rollback import admit_rollback, confirm_original, signed_in_director
-from .store import RequestStore, lock_lane, lock_request_key
+from .rollback import admit_rollback, observe_hotfix, signed_in_director
+from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
 
 
 def hotfix_reply(row: MoveRequest, *, replayed: bool = False) -> Reply:
@@ -68,8 +68,6 @@ def start_hotfix(env: api.Environment, name: str, build: str, reason: str, diges
 
 def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int) -> Reply:
     store, proof = reading.store, reading.proof
-    if isinstance(proof, WebsiteInvitation):
-        raise Refused("A temporary hotfix needs a tested restore for Client-directed rollback.")
     with store.transaction() as env:
         if not is_director(env(user=actor, su=False)):
             raise Refused("Only the signed-in Director can start a hotfix.")
@@ -103,7 +101,7 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
         digest = sha256(f"hotfix-rejection:{review.id}".encode()).hexdigest()
         return admit_rollback(env, product, row.ids[0], digest, env.uid, rejection=reason)
     actor, number = env.uid, review.ids[0]
-    store = rejection_store(env, review)
+    store, active = observe_hotfix(env, review)
     with store.transaction() as transaction:
         client = transaction(user=actor, su=False)
         review = review_for(client, number)
@@ -113,7 +111,9 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
             return reply_for(review)
         row = check_client_decision(review, accepting=True)
         lock_lane(transaction, product, "production")
-        confirm_original(transaction, review["product_id"], row)
+        if not try_lane_turn(transaction, product, "production"):
+            raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
+        check_original(row, str(active.generation), str(active.build), "Client")
         review._save_decision(actor, decision, reason)  # pyright: ignore[reportPrivateUsage]
         return reply_for(review)
 
@@ -142,7 +142,7 @@ def hotfix_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         return Reply(status=409, body={"error": str(error), "next_actor": "Director"})
     except (CarriesASecret, ProductError) as error:
         return Reply(status=422, body={"error": str(error)})
-    except ContainerHostError, DockerException, RecordError, OSError:
+    except ContainerHostError, DockerException, ProxyError, RecordError, OSError:
         return Reply(status=503, body={"error": "Could not confirm the hotfix. Retry with the same key."})
 
 
