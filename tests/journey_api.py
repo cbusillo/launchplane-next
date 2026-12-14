@@ -148,16 +148,23 @@ class JourneyAPI:
             sleep(3)
         raise TimeoutError("Launchplane did not finish preparing the change review.")
 
-    def approve_change(self, review: int, build: str) -> str:
+    def approve_change(self, review: int, build: str, head: str) -> None:
         page = f"/change-reviews/{review}"
         action = f"{page}/approve"
         values = form(self.client, page, action)
-        if values.get("build") != build or not values.get("candidate"):
-            raise RuntimeError("The Client's preview form did not bind the verified build and candidate.")
+        if values.get("build") != build or values.get("head") != head:
+            raise RuntimeError("The Client's preview form did not bind the verified build and head.")
+        status, reply = self.post(action, values, client=True)
+        if status != 200 or reply.get("outcome") != "approved" or reply.get("landed"):
+            raise RuntimeError("The Client decision did not record a separate preview approval.")
+
+    def merge_change(self, product: str, number: int, head: str) -> str:
+        action = f"/products/{product}/changes/{number}/merge"
+        values = {"csrf_token": self.csrf(), "head": head}
         deadline = monotonic() + 130
         while monotonic() < deadline:
             try:
-                status, reply = self.post(action, values, client=True)
+                status, reply = self.post(action, values)
             except requests.Timeout:
                 sleep(3)
                 continue

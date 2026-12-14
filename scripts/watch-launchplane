@@ -92,7 +92,7 @@ install_slot() {
         fi
     fi
     if [[ -d $directory ]]; then rm -r -- "$directory"; fi
-    jq '.proxy_address = "127.0.0.1"' "$settings" > "$stage/sign-in.json"
+    jq 'del(.watch_viewer_login) | .proxy_address = "127.0.0.1"' "$settings" > "$stage/sign-in.json"
     ./scripts/deploy-control --watch "$1" "$2" "$stage/sign-in.json"
 }
 
@@ -151,6 +151,9 @@ run_watch() {
     stage=$(mktemp -d "$root/switch-XXXXXXXX")
     trap 'rm -r -- "$stage"' EXIT
     install_slot "$slot" "$revision"
+    if [[ -n ${viewer:-} ]]; then
+        ./scripts/configure-watch-viewer "$slot" "$viewer"
+    fi
     port=$((8780 + slot * 10000))
     if ! check_door "$port"; then
         echo "Build $revision did not pass the private sign-in check. The watch route did not move." >&2
@@ -187,6 +190,8 @@ main() {
     install -d -m 0700 "$root"
     exec 9>"$root/watch.lock"
     flock -n 9 || { echo 'Another watch switch is running. Retry after it finishes.' >&2; exit 1; }
+    viewer=$(jq -er 'if has("watch_viewer_login") then .watch_viewer_login | strings | select(length > 0) else "" end' "$settings") ||
+        { echo "Check watch_viewer_login in $settings." >&2; exit 1; }
     site=$(jq -er '.web_base_url | capture("^https://(?<host>[a-z0-9.-]+)$").host' "$settings")
     proxy=$(jq -er '.proxy_address | select(test("^([0-9]{1,3}\\.){3}[0-9]{1,3}$"))' "$settings")
     test "$(jq -er '.authentik.application_slug' "$settings")" = launchplane-beds
