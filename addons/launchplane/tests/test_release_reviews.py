@@ -24,7 +24,7 @@ from requests import Response
 
 import launchplane.git_host as git_host
 import launchplane.instance as instance
-from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped
+from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped, Waiting
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -759,8 +759,12 @@ class TestReleaseReviews(HttpCase):
         )
         copies = host.open_guest_backup.return_value.checked_archives
         copies.return_value = []
-        with cast(TestCase, self).assertRaises(Stopped):
+        backup = host.open_guest_backup.return_value.start_backup
+        backup.return_value = None
+        with cast(TestCase, self).assertRaises(Waiting):
             retire()
+        backup.assert_called_once()
+        proxy.edit.assert_not_called()
         snapshot = self.proof.snapshot
         copies.return_value = [
             replace(
@@ -770,10 +774,18 @@ class TestReleaseReviews(HttpCase):
                 facts=snapshot.facts.model_copy(update={"build": BUILD, "data_set": data.data_set}),
             )
         ]
-        store.record_replica(self.product.ids[0], copies.return_value[0])
         host.read_log_since.return_value = json.dumps({"RequestHost": address, "StartUTC": now.isoformat()})
-        with cast(TestCase, self).assertRaises(Stopped):
+        with cast(TestCase, self).assertRaises(Waiting):
             retire()
+        leftover = data.model_copy(update={"data_set": "failed", "copy_of": data.data_set, "release_copy": True, "databases": ()})
+        inventory.data_sets.append(leftover)
+        with cast(TestCase, self).assertRaises(Waiting):
+            retire()
+        offline = data.model_copy(update={"set_aside": "retained", "databases": ()})
+        retired = LaneReading(name, "production", LaneRoute(None, None), data_sets=(offline, leftover))
+        self.assertFalse(retired.is_unopened())
+        self.assertTrue(retired.is_unopened(set_aside=frozenset({str(release.generation)})))
+        inventory.data_sets.pop()
 
         def hold_while_reading(*_args: object, **_kwargs: object) -> str:
             set_testing_hold(self.env, self.product, True)
