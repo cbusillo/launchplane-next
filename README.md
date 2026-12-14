@@ -130,7 +130,7 @@ Launchplane requires a signed-in, authorized caller to read its data. When contr
 
 An administrator posts an empty object to `/lanes/<product>/testing/refresh`. Launchplane restores the newest eligible checked PBS archive of the running production LXC into private testing storage and uses the build currently serving testing. The archive must match the serving production build, settings and data set. If there is no eligible archive at most 24 hours old, Launchplane requests a fresh backup and waits for it to be checked. Age starts at capture. Production stays open throughout the refresh. A testing copy is only for testing and new previews. It cannot prove a release backup or serve as a production rollback point.
 
-Testing stays up while the worker scrubs the copy, applies the lane's settings and checks it, unless a single-instance product is active in another lane (decision 12). The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage. The refresh request reports restore conflicts and keeps a failed verification visible until a successful check clears it.
+The worker scrubs the copy, applies the lane's settings and checks it before switching. The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage. The refresh request reports restore conflicts and keeps a failed verification visible until a successful check clears it.
 
 Staff can set a testing hold. A caller who can access that product's testing lane can clear it. Use `POST /lanes/<product>/testing/hold` and `{"keep":true}` or `{"keep":false}`. A hold waits for the tester and lets maintenance proceed. An administrator can refresh over a hold by passing `{"override_reason":"The tester finished checking the data."}`. The request records the actor and reason.
 
@@ -261,18 +261,18 @@ Transcript capture uses Gitleaks to check both the exact reply and the message i
 - **Build:** what a product's own repository produces from one commit, today a container image. Launchplane never makes a build and never supplies its inputs. It checks which repository and commit a build came from.
 - **Lane:** one place a product runs. There are three kinds.
   - **Production:** what the Client's business runs on.
-  - **Testing:** always up except when a single-instance product is active in another lane (decision 12). It is built from production's data, with private details removed and keys for outside services removed or replaced with testing keys.
+  - **Testing:** always up, subject to the [single-instance handoff in decision 12](#decisions-for-the-rebuild). It is built from production's data, with private details removed and keys for outside services removed or replaced with testing keys.
   - **Preview:** a short-lived lane for one pull request. It is built from testing, with data cloned from testing, shared until something changes, and is paused when not in use.
 - **Web address:** what a person types to reach a lane, such as `testing.cellmechanic.com`. A lane has one. The proxy sends visits for it to one lane instance.
 - **Data set:** a lane's database server, its data and its files. Each product keeps its database in its own LXC.
-- **Lane instance:** a build running against one data set. A lane normally has one. During a release it briefly has two, except for single-instance products (decision 12).
+- **Lane instance:** a build running against one data set. A lane normally has one. During a release it briefly has two, except for [single-instance products](#decisions-for-the-rebuild).
 - **Web part and background service:** a lane instance has a web part, which answers visitors at the lane's web address, and may have a background service, which does the work that runs by itself, such as scheduled tasks and outgoing mail. Only one background service of a lane runs at a time. Always written in full, never as "service" alone.
 - **Active:** the lane instance a web address currently sends visitors to.
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** a product is Live when its Client uses production for real business. A Live site is the production lane of a Live product.
 - **Prelaunch:** a product whose production lane exists but whose Client does not yet run their business on it. Its production is not Live.
 - **Acceptance:** a recorded yes to one exact build, from the Client or under the Director's standing acceptance. A retry of that release can reuse the acceptance.
-- **Release:** a move that puts a build into production. It requires acceptance unless the Director starts a [temporary hotfix or standalone rollback](#what-cannot-be-undone-and-what-guards-it).
+- **Release:** puts a build into production. It needs [acceptance](#what-cannot-be-undone-and-what-guards-it) before the switch except for a temporary hotfix started by the Director.
 - **Setting:** something that differs between lanes of the same build: addresses, secrets, sizes. A settings change keeps the same build, goes through the same move, and needs no acceptance. Anything that changes what the product does belongs in the build.
 
 Launchplane manages only products described to it. A system outside it is not Launchplane's to touch.
@@ -292,12 +292,12 @@ These protections are never removed. Follow the direction's stop boundaries when
 
 **A Live site changed without acceptance**
 
-4. The Director's standing acceptance covers [Prelaunch releases](https://github.com/cbusillo/direction/issues/194#issuecomment-7538952863) unless a Client release is already committed. From the [first live release](#go-live) onward, only the Client's acceptance of the exact build can start a release, except for a Director-started temporary hotfix or standalone rollback. When the Director is the Client, [the Director's standing direction](https://github.com/cbusillo/direction/issues/194#issuecomment-7563715272) is the acceptance.
-5. No machine promotion. No automated identity gains the right to accept or release.
+4. The Director's standing acceptance covers [Prelaunch](https://github.com/cbusillo/launchplane-next/issues/193) unless a Client release is already committed. From the [first live release](#go-live) onward, only the Client's acceptance of the exact build can start its release. When the Director is the Client, [the Director's standing direction](https://github.com/cbusillo/direction/issues/194#issuecomment-7563715272) is the acceptance.
+5. No machine promotion. No automated identity gains the right to accept for a Client or promote a build.
 
 On a Live site the Director may ship a [temporary hotfix](https://github.com/cbusillo/direction/issues/194#issuecomment-7563979913) for breakage before the Client accepts it. The Client then reviews it like any release. A rejection puts back their last accepted build through the same move, on the data as it is now, so nothing written since is lost. If that build cannot run on the current data, nothing switches, and the Director chooses between another fix and restoring the backup.
 
-Only the Director can start a [standalone production rollback](https://github.com/cbusillo/direction/issues/194#issuecomment-7562017022). It takes a new recorded decision and runs the earlier build on today's data through the same release checks. An earlier acceptance alone cannot start it.
+Only the Director can start a [standalone production rollback](https://github.com/cbusillo/direction/issues/194#issuecomment-7562017022). On a Live site the earlier build must already have the current Client's acceptance. The rollback also needs a fresh recorded Director decision and runs through the same release checks on today's data.
 
 Restoring a backup onto a Live site loses what was written since it was taken. It is always the Director's decision and never automatic.
 
@@ -328,7 +328,7 @@ It never stores what should be running either. Launchplane works that out from p
 
 - **Production** follows the latest acceptance, subject to a later Director-started hotfix or rollback.
 - **Testing** follows the latest build of the main branch.
-- **A preview** follows the latest build of its pull request. During [Client review](docs/odoo.md#merge-a-change-on-the-bed), it serves the [exact build tested with the pull request head and its up-to-date base](https://github.com/cbusillo/direction/issues/194#issuecomment-7597142256).
+- **A preview** follows the latest build of its pull request. During [Client review](docs/odoo.md#merge-a-change-on-the-bed), it serves the [exact tested build combining the current base and pull request head](https://github.com/cbusillo/direction/issues/194#issuecomment-7597142256).
 
 ## What Launchplane asks of a product
 
@@ -337,7 +337,7 @@ Each kind supplies its update, its quiet and active checks, and the scrub and in
 ## Who uses it
 
 - **The Director:** everything.
-- **Agents:** can [request a release](https://github.com/cbusillo/direction/issues/194#issuecomment-7563715272) for products they work on. They cannot [accept for a Client or mark a product Live](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710), start a standalone production rollback, change which build a Live site runs outside an accepted release, delete Live data or grant access.
+- **Agents:** everything except [accept for a Client or mark a product Live](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710), start a standalone production rollback, change which build a Live site runs outside an accepted release, delete Live data or grant access.
 - **Clients:** see their own products and accept or reject a release. A Client can stop a change and can never merge one.
 
 ## Also required
@@ -379,13 +379,13 @@ Launchplane must release its own web and worker build on a test bed through the 
 3. Start the candidate with outbound connections closed and jobs off. [Release plan](https://github.com/cbusillo/launchplane-next/issues/83)
 4. Use the [release backup sequence](docs/copying.md). The host runs regular scheduled backups. Keep the snapshot of the last healthy accepted release. [Release backup timing](https://github.com/cbusillo/direction/issues/194#issuecomment-7460452106) · [Snapshot retention](https://github.com/cbusillo/direction/issues/194#issuecomment-7464313444)
 5. Each kind supplies one scrub and an independent check. Products declare their integrations. The check runs after every testing update. Only approved test connections may return, outgoing mail stays blocked, and a failed check keeps the candidate closed. Chris, November 28, 2026, “yes”. [Scrub](https://github.com/cbusillo/direction/issues/194#issuecomment-7243840724)
-6. Where the Client must decide, a requested build opens an invitation once it passes testing and refresh. A newer requested and ready build can replace an unanswered invitation. The rejection keeps the Client's words, and a retry of the same build reuses its acceptance. Chris, November 28, 2026, “agree”. [Invitations](https://github.com/cbusillo/direction/issues/194#issuecomment-7243979466)
+6. A requested build opens an invitation once it passes testing and refresh. A newer requested and ready build can replace an unanswered invitation. The rejection keeps the Client's words, and a retry of the same build reuses its acceptance. Chris, November 28, 2026, “agree”. [Invitations](https://github.com/cbusillo/direction/issues/194#issuecomment-7243979466) See [Go live](#go-live) for when Client acceptance starts.
 7. People sign in through Authentik and Clients are matched to the product. Agents use individual machine identities and cannot accept. Only the Director marks a product Live. Chris, November 28, 2026, “Agree”. [Identity](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710)
 8. A Live settings change first takes a snapshot. A changed destination is checked privately. The earlier setting remains available. Settings changes need no acceptance. Chris, November 28, 2026, “agree”. [Live settings](https://github.com/cbusillo/direction/issues/194#issuecomment-7244710936)
 9. Testing restores the newest checked production backup, then scrubs and checks it. Production data more than 24 hours old at invitation requires a new backup. Retrying the invitation reuses its result. [Fresh testing data](https://github.com/cbusillo/direction/issues/194#issuecomment-7243956607)
-10. Testing serves until the replacement passes unless a single-instance product is active in another lane (decision 12). The switch may sign testers out and lose unsaved work. Existing previews keep their edits. New previews copy refreshed testing. A hold has no timer. A testing override records who and why and keeps the displaced data. Chris, November 28, 2026, “agree”. [Testing and previews](https://github.com/cbusillo/direction/issues/194#issuecomment-7243871875)
+10. Testing serves until the replacement passes. The switch may sign testers out and lose unsaved work. Existing previews keep their edits. New previews copy refreshed testing. A hold has no timer. A testing override records who and why and keeps the displaced data. Chris, November 28, 2026, “agree”. [Testing and previews](https://github.com/cbusillo/direction/issues/194#issuecomment-7243871875) For single-instance products, see decision 12.
 11. An administrator attaches a host. Launchplane proves and switches to the replacement certificate while the existing one is valid. A person acts on renewal failure. Chris, November 28, 2026, “yes”. [Host attachment and renewal](https://github.com/cbusillo/direction/issues/194#issuecomment-7243676901)
-12. A single-instance product runs in one lane at a time. The other lanes show as paused. Launchplane verifies that the previous copy stopped before the next connects, checks for a fresh heartbeat and shows any failed check. [Single-instance handoff](https://github.com/cbusillo/direction/issues/194#issuecomment-7684891601)
+12. A single-instance product runs in one lane at a time. Testing, a preview or a release check takes its turn while the other lanes show as paused. Before the next copy connects, Launchplane verifies that the previous copy stopped. It checks for a fresh heartbeat and shows any failed check. Discord Blue rehearsals leave the live bot and its token untouched. [Single-instance handoff](https://github.com/cbusillo/direction/issues/194#issuecomment-7684891601)
 
 ## Open, and who settles it
 
