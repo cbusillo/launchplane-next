@@ -18,6 +18,11 @@ class Contact(models.Model):
     launchplane_release_calendar_id = fields.Many2one(
         "resource.calendar", string="Business hours for releases", groups="base.group_system", ondelete="restrict", copy=False
     )
+    launchplane_release_any_time = fields.Boolean(string="Release any time", groups="base.group_system", copy=False)
+    _release_hours = models.Constraint(
+        "CHECK (NOT launchplane_release_any_time OR launchplane_release_calendar_id IS NULL)",
+        "Choose either business hours or Release any time. Clear the other setting first.",
+    )
 
     @api.model
     def _get_view(self, view_id: int | None = None, view_type: str = "form", **options: object) -> tuple[Element, models.Model]:

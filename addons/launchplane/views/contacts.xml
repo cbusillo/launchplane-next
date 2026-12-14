@@ -7,9 +7,11 @@
             <xpath expr="//page[@name='internal_notes']" position="after">
                 <page name="launchplane_release_hours" string="Release hours" groups="base.group_system">
                     <group>
-                        <field name="launchplane_release_calendar_id"/>
+                        <field name="launchplane_release_calendar_id" readonly="launchplane_release_any_time" force_save="1"/>
                         <field name="tz" invisible="not launchplane_release_calendar_id"/>
+                        <field name="launchplane_release_any_time" readonly="launchplane_release_calendar_id" force_save="1"/>
                     </group>
+                    <p class="text-muted">Set business hours to wait until they end, or choose Release any time to start as soon as the Client accepts.</p>
                 </page>
                 <page name="launchplane_private_notes" string="Private notes" groups="launchplane.group_director">
                     <field name="launchplane_private_notes" nolabel="1"/>
