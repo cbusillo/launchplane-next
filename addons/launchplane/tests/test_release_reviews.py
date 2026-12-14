@@ -10,6 +10,7 @@ from http import HTTPStatus
 from pathlib import Path
 from re import escape
 from runpy import run_path
+from time import monotonic, sleep
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -1680,7 +1681,11 @@ class TestReleaseReviews(HttpCase):
         with self.store.turn(product, "production") as held:
             self.assertIsNotNone(held)
             self.assertFalse(try_lane_turn(self.env, product, "production"))
-        self.assertTrue(try_lane_turn(self.env, product, "production"))
+        deadline = monotonic() + 2
+        while not try_lane_turn(self.env, product, "production"):
+            if monotonic() >= deadline:
+                self.fail("PostgreSQL did not release the worker turn after disconnect.")
+            sleep(0.01)
 
     def test_initial_release_refuses_a_checked_copy_of_displaced_production_data(self) -> None:
         lanes = object.__new__(BedLanes)
