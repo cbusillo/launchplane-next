@@ -5,11 +5,11 @@ from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 
-from launchplane.instance import DEFAULT_HTTP_PORT, Run, events_port_for
+from launchplane.instance import BOT_STATE, DEFAULT_HTTP_PORT, Run, events_port_for
 from launchplane.odoo import Odoo
 from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size
 from launchplane.steps import Check, Stop
-from launchplane.test_settings import SCHEDULED_JOBS
+from launchplane.test_settings import SCHEDULED_JOBS, TestEndpoint
 from launchplane.workflow import Publisher
 
 
@@ -111,6 +111,13 @@ class Product(BaseModel, extra="forbid", frozen=True):
     def run(self) -> Run:
         app = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
         mark = self.sizing.mark if self.sizing else None
+        if self.single_instance:
+            return Run(
+                files=BOT_STATE,
+                testing_web_endpoints=(TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg")),
+                limit=app,
+                size_mark=mark,
+            )
         if self.odoo is None:
             return Run(limit=app, size_mark=mark)
         run = self.odoo.run

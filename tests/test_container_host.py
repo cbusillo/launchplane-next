@@ -637,3 +637,34 @@ def test_a_description_of_unexpected_shape_is_an_error_that_repeats_nothing_dock
 def test_a_container_listed_and_not_described_is_an_error_not_one_that_holds_no_login() -> None:
     with pytest.raises(ContainerHostError, match="did not describe it"):
         logins_held(Listed(container_summaries([container("shop-testing-1", "web", [])]), {}))
+
+
+def test_bot_inputs_are_private_to_the_requested_lane_and_missing_settings_block_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LAUNCHPLANE_TEST_SETTINGS_DIR", str(tmp_path))
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    private = tmp_path / TARGET.product / TARGET.lane
+    private.mkdir(parents=True)
+    bot = Product(single_instance=True, health_path="/health")
+    target = TARGET.model_copy(update={"published": True, "run": bot.run, "build": f"ghcr.io/test/shop@sha256:{'a' * 64}"})
+    for variable in (
+        "DISCORD_BLUE_GUILD_ID",
+        "DISCORD_BLUE_BOT_CHANNEL_ID",
+        "DISCORD_BLUE_SPAWNED_CHANNEL_ID",
+        "DISCORD_BLUE_AUTO_JOIN_USER_IDS",
+        "DISCORD_TOKEN",
+        "AGENT_SESSION_TOKEN",
+    ):
+        (private / variable).write_text(f"invented-{variable}")
+    inputs = host.bot_inputs(target)
+    assert inputs["DISCORD_TOKEN"] == (private / "DISCORD_TOKEN").read_text()
+    assert set(inputs.values()) <= host.secrets_seen()
+    for lane in ("preview-42", "production", "../testing"):
+        with pytest.raises(ContainerHostRefused):
+            host.bot_inputs(target.model_copy(update={"lane": lane}))
+    with pytest.raises(ContainerHostRefused):
+        host.bot_inputs(target.model_copy(update={"published": False}))
+    (private / "AGENT_SESSION_TOKEN").unlink()
+    with pytest.raises(ContainerHostRefused):
+        host.bot_inputs(target)

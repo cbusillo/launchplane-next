@@ -664,7 +664,7 @@ class Lanes:
                 if not isinstance(step, Done | Stop):
                     # Preparing the build uses neither proposed lane name.
                     reserved = move.fresh
-                    return steps.PrepareBuild(target)
+                    return steps.PrepareBuild(of[0])
             reserved = None
             return step
 

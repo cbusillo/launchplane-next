@@ -589,7 +589,9 @@ def test_failed_heartbeat_rechecks_the_previous_writer_after_discarding_the_cand
 
 def test_paused_status_requires_another_running_lane_and_does_not_hide_a_crash() -> None:
     _, proxy = lanes_serving(BUILD_A, "a")
-    lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
+    bot = Product(single_instance=True, health_path="/health")
+    lanes = lanes_on(proxy, bot)
+    proxy.host.place(BUILD_A.model_copy(update={"run": bot.run}), "a")
     proxy.host.stop_part("a")
     assert lanes.read_status().lanes[0].condition != Condition.PAUSED
     proxy.host.place(BUILD_B.model_copy(update={"lane": "preview-9"}), "preview")

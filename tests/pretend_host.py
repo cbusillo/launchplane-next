@@ -19,6 +19,7 @@ from launchplane.gate import ALREADY, DONE, LOST, GateError
 from launchplane.gate import Answer as GateAnswer
 from launchplane.instance import (
     BACK_SOON,
+    BOT_STATE,
     LANE_NETWORK,
     Conflicting,
     DataSet,
@@ -43,6 +44,7 @@ from launchplane.instance import (
     Verdict,
     WrittenRoute,
     background_service_container_of,
+    rehearsal_volume,
 )
 from launchplane.job_egress import egress_name
 from launchplane.judge import Judgement, Work, judge
@@ -123,6 +125,8 @@ class PretendHost:
     ) -> None:
         files = None if use is None else use.files
         path = target.run.files
+        if path == BOT_STATE:
+            files = rehearsal_volume(target.product)
         self.instances[container] = RunningInstance(
             product=target.product,
             lane=target.lane,
@@ -136,6 +140,9 @@ class PretendHost:
             size_mark=target.run.size_mark,
             mounts=() if files is None or path is None else (Mount(source=files, path=path),),
         )
+
+        if path == BOT_STATE:
+            self.attach(container, egress_name(container), quiet=True)
 
     def attach(self, container: str, network: str, *, quiet: bool) -> None:
         self.networks[network] = quiet

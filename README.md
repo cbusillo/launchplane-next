@@ -382,6 +382,12 @@ Launchplane must release its own web and worker build on a test bed through the 
 
 12. A [single-instance handoff](https://github.com/cbusillo/launchplane-next/issues/275#issuecomment-7684890951) pauses the other lanes, including testing. Keep those lanes on one host. A product declaring `single_instance: true` needs a private heartbeat path. A handoff checks that the previous writer has stopped and waits for a recent Discord acknowledgement and completed catch-up. If the candidate fails, the earlier build must pass the same check on current state before recovery counts. Failed checks stay visible. An outside writer must be retired separately before connecting a previously managed account.
 
+### Single-instance testing inputs
+
+Testing and numbered previews read their own private files below `LAUNCHPLANE_TEST_SETTINGS_DIR/<product>/<lane>`. Use the [managed server variable names](https://github.com/cbusillo/discord-blue#managed-runtime-compose) for the four required Discord settings and the Discord and bridge credentials. The worker supplies the fixed state directory. It checks the published digest, reads the files before handoff and restricts outgoing connections to the Discord API and gateway. These lanes share one isolated testing volume per product to preserve session state during handoff. They cannot mount production state.
+
+Only an approved testing delivery can populate these inputs. A configured binding in another service does not populate a lane. The rehearsal path refuses production. Production still requires a separate guest, checked backups and a verified state handoff.
+
 ## Open, and who settles it
 
 **The builder measures, then Chris decides**
