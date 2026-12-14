@@ -24,6 +24,13 @@ def events_port_for(http_port: int) -> int:
     return DEFAULT_EVENTS_PORT + int(http_port == DEFAULT_EVENTS_PORT)
 
 
+BOT_STATE: Final = "/var/lib/discord-blue"
+
+
+def rehearsal_volume(product: str) -> str:
+    return f"launchplane-testing-state-{product}"
+
+
 class InstanceState(StrEnum):
     RUNNING = "running"
     PAUSED = "paused"

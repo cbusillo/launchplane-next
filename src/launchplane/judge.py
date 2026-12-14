@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from launchplane.data_set import DATA_PATH
 from launchplane.instance import (
     BACK_SOON,
+    BOT_STATE,
     LANE_NETWORK,
     Conflicting,
     DataSet,
@@ -28,6 +29,7 @@ from launchplane.instance import (
     Stamp,
     Unread,
     WrittenRoute,
+    rehearsal_volume,
     web_address_of,
 )
 from launchplane.job_egress import egress_name
@@ -206,6 +208,8 @@ class Judged:
 
     # Where the product keeps files: its data set's files volume, mounted in the instance.
     def files_mounts(self, data_set: str | None) -> tuple[Mount, ...]:
+        if self.product and self.product.single_instance:
+            return (Mount(source=rehearsal_volume(self.lane.product), path=BOT_STATE),)
         found, path = self.lane.data_set(data_set), None if self.product is None else self.product.run.files
         return () if found is None or path is None else tuple(Mount(source=volume, path=path) for volume in found.files)
 
@@ -288,7 +292,9 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
     of_the_lane: set[str] = set() if instance.is_update else {LANE_NETWORK}
     networks = of_the_lane | of.network_names(instance.data_set)
     egress = egress_name(instance.container)
-    if serves and of.lane.lane == "testing" and of.product and of.product.run.testing_web_endpoints and egress in instance.networks:
+    if (of.product and of.product.single_instance) or (
+        serves and of.lane.lane == "testing" and of.product and of.product.run.testing_web_endpoints and egress in instance.networks
+    ):
         networks.add(egress)
     return [
         *([Found(Weight.WRONG, subject, Kind.NO_BUILD, f"{part} does not say which build it is")] if instance.build is None else []),

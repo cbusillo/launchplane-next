@@ -86,7 +86,9 @@ from launchplane.host_images import HostImages
 from launchplane.host_logins import AccessRulesMismatch, HostLogins
 from launchplane.host_secrets import SECRET_VARIABLES_LABEL, HostSecrets, logins_held, secrets_of
 from launchplane.instance import (
+    BOT_STATE,
     LANE_NETWORK,
+    PREVIEW,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -100,6 +102,7 @@ from launchplane.instance import (
     data_network_name,
     data_volume_name,
     new_password,
+    rehearsal_volume,
 )
 from launchplane.job_egress import (
     EGRESS_OUTSIDE,
@@ -127,6 +130,8 @@ DATABASE_CHECKS_AT_ONCE: Final = 6
 ADDRESS_CHECK_RESERVE_SECONDS: Final = 5
 ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
+BOT_GRACE_SECONDS: Final = 120
+TESTING_STATE: Final = "launchplane.testing-state"
 DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
 DATABASE_DEADLINE_SECONDS: Final = 60
@@ -697,12 +702,55 @@ class ContainerHost:
 
     def prepare_build(self, target: LaneBuild) -> None:
         self.images.ensure(target.build, published=target.published)
+        if target.run.files == BOT_STATE:
+            self.bot_inputs(target)
+            self.bot_volume(target.product)
+
+    def bot_inputs(self, target: LaneBuild) -> dict[str, str]:
+        if not target.published or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", target.build):
+            raise ContainerHostRefused("Bot settings require a verified published digest.")
+        if target.lane != "testing" and not PREVIEW.fullmatch(target.lane):
+            raise ContainerHostRefused("Only testing and numbered previews can receive rehearsal settings.")
+        fields = (
+            "DISCORD_BLUE_GUILD_ID",
+            "DISCORD_BLUE_BOT_CHANNEL_ID",
+            "DISCORD_BLUE_SPAWNED_CHANNEL_ID",
+            "DISCORD_BLUE_AUTO_JOIN_USER_IDS",
+            "DISCORD_TOKEN",
+            "AGENT_SESSION_TOKEN",
+        )
+        return self.read_private_inputs(target, {key: key for key in fields})
+
+    def bot_volume(self, product: str) -> str:
+        name = rehearsal_volume(product)
+        labels = {TESTING_STATE: product}
+        try:
+            volume = self.client.volumes.get(name)
+        except NotFound:
+            volume = self.client.volumes.create(name, driver="local", labels=labels)
+        if volume.attrs.get("Labels") != labels or volume.attrs.get("Driver") != "local" or volume.attrs.get("Options"):
+            raise ContainerHostRefused(f"Cannot confirm that {name} is this product's private testing state.")
+        return name
+
+    def bot_options(self, target: LaneBuild, options: RunOptions) -> RunOptions:
+        private = self.bot_inputs(target)
+        volume = self.bot_volume(target.product)
+        egress = self.ensure_testing_egress(options.container, target.run.testing_web_endpoints)
+        return replace(
+            options,
+            labels=options.labels | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
+            volumes={volume: BOT_STATE},
+            environment=private | {"DISCORD_BLUE_STATE_DIR": BOT_STATE},
+            networks=options.networks | {egress: []},
+        )
 
     def start_instance(
         self, target: LaneBuild, container: str, use: DataSetUse | None, generation: str | None = None, by: Witness = NOBODY
     ) -> None:
         with attempting(f"Starting the instance {container} from build {target.build}", self.address):
             ready = self.instance_options(target, container, use, generation)
+            if target.run.files == BOT_STATE:
+                ready = self.bot_options(target, ready)
             self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by)
 
     # The build, run once to its end as an instance of it runs on the data set: its settings, its files and a login. It is
@@ -755,6 +803,11 @@ class ContainerHost:
     def read_testing_secrets(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
         if target.lane != "testing":
             raise ContainerHostRefused("Testing credentials belong to the testing lane.")
+        return self.read_private_inputs(target, references)
+
+    def read_private_inputs(self, target: LaneBuild, references: dict[str, str]) -> dict[str, str]:
+        if not all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", value) for value in (target.product, target.lane)):
+            raise ContainerHostRefused("Invalid product or lane for private inputs.")
         base = Path(os.getenv("LAUNCHPLANE_TEST_SETTINGS_DIR", "/run/launchplane/tls/testing-settings")).resolve()
         folder = base / target.product / target.lane
         values: dict[str, str] = {}
@@ -1259,7 +1312,7 @@ class ContainerHost:
             found = self.find_container(container)
             if found is not None:
                 with sent(by, "stop", container, already=found.status in STOPPED):
-                    found.stop(timeout=grace_seconds)
+                    found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else grace_seconds)
 
     def await_database(self, container: str) -> None:
         started = self.clock()
@@ -1297,7 +1350,7 @@ class ContainerHost:
             by.sending("remove", container)(Said.ALREADY, None)
             return
         with sent(by, "stop", container, already=found.status in STOPPED):
-            found.stop(timeout=RETIRE_GRACE_SECONDS)
+            found.stop(timeout=BOT_GRACE_SECONDS if TESTING_STATE in found.labels else RETIRE_GRACE_SECONDS)
         with sent(by, "remove", container):
             found.remove()
 
