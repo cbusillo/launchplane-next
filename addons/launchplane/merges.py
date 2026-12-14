@@ -426,9 +426,20 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
         if receipt and not receipt.finished and landed.status == HTTPStatus.CONFLICT:
             finish(receipt, landed.landed)
         return landed
+    result = succeeded(landed, already=already)
     if receipt and not receipt.finished:
+        attempted = not receipt.review_until or bool(receipt.merge_attempt)
         finish(receipt, landed.revision)
-    return succeeded(landed, already=already) if not head or head == landed.parents[1] else waiting("Changed head.", "Change author")
+        if attempted:
+            try:
+                host.delete_branch(change, landed.parents[1])
+            except GitHostError:
+                result = replace(
+                    result,
+                    reason="Merged. Check the source branch because cleanup could not be confirmed.",
+                    next_actor="Administrator",
+                )
+    return result if not head or head == landed.parents[1] else waiting("Changed head.", "Change author")
 
 
 def reserve_internal_merge(env: api.Environment, fixture: MergeFixture, change: Change, tree: str, reason: str) -> int | Result:

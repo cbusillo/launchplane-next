@@ -183,6 +183,7 @@ class TestMerges(TransactionCase):
         with patch.object(merges, "preview_build", return_value=BUILD):
             self.assertIsNotNone(merges.prepare_client_review(admin, FIXTURE.product, later.number).review)
         self.assertEqual(receipt.landed, LANDED)
+        self.host.delete_branch.assert_called_once_with(replace(CHANGE, merged=True, candidate=LANDED), HEAD)
 
     def test_an_unsettled_client_send_cannot_offer_a_retry_in_prelaunch(self) -> None:
         client = self._assign_client()
@@ -221,6 +222,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(review["approval_requested_by_id"].id, client)
         self.assertEqual(review.landed, LANDED)
         self.assertTrue(review.review_ended)
+        self.host.delete_branch.assert_called_once_with(replace(CHANGE, merged=True, candidate=LANDED), HEAD)
 
     def test_a_default_branch_move_invalidates_the_review_before_a_write(self) -> None:
         client = self._assign_client()
@@ -273,6 +275,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.outcome, "already_merged", result.reason)
         self.assertEqual(review.landed, LANDED)
         self.host.submit_merge.assert_not_called()
+        self.host.delete_branch.assert_not_called()
 
     def test_preparing_the_next_review_recovers_a_lost_merge_reply_without_the_client(self) -> None:
         client = self._assign_client()
@@ -410,6 +413,17 @@ class TestMerges(TransactionCase):
         self.assertEqual(merges.run(admin, FIXTURE.product, 42, HEAD, "Internal documentation").outcome, "merged")
         self.assertEqual(self.host.merge.call_count, 2)
 
+    def test_a_branch_cleanup_error_does_not_reopen_the_merge_or_hold_the_next_change(self) -> None:
+        admin = self.env(user=self.admin.ids[0], su=False)
+        self.host.change.side_effect = [CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        self.host.delete_branch.side_effect = GitHostError("Branch cleanup refused.")
+        result = merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Internal documentation")
+        self.assertEqual(result.outcome, "merged")
+        self.assertEqual(result.landed, LANDED)
+        self.assertTrue(result.next_actor)
+        self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
+
     def test_a_merge_that_lands_after_the_first_open_read_never_becomes_ready(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)
         self.host.merge.side_effect = OperationalError("Connection lost after the merge was sent.")
@@ -455,4 +469,5 @@ class TestMerges(TransactionCase):
         retry = merges.run(admin, FIXTURE.product, 42)
         self.assertEqual(retry.status, HTTPStatus.CONFLICT)
         self.assertEqual(retry.reason, result.reason)
+        self.host.delete_branch.assert_not_called()
         self.host.merge.assert_called_once_with(CHANGE)
