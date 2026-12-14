@@ -1,0 +1,207 @@
+import io
+import re
+import tarfile
+from collections.abc import Callable, Iterator
+from pathlib import PurePosixPath
+from typing import override
+
+from docker.errors import DockerException, NotFound
+from pydantic import TypeAdapter
+
+from launchplane.act import Decide, InstanceHost, Lanes, ProductReader, Proxy, Stopped, Take, fresh_names
+from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
+from launchplane.docker_answers import ContainerHostError
+from launchplane.guest_backup import GuestBinding
+from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, RunningInstance, rehearsal_volume
+from launchplane.product import Product
+from launchplane.steps import FreshNames, MoveResult
+from launchplane.telling import STATE_RETURNED, STATE_SENT, Witness
+
+
+class Rehearsal(Lanes):
+    def __init__(
+        self,
+        host: InstanceHost,
+        proxy: Proxy,
+        read_product: ProductReader,
+        peer: Lanes,
+        transfer: Callable[[InstanceHost, InstanceHost], None],
+        *,
+        name_fresh: Callable[[LaneBuild], FreshNames] = fresh_names,
+    ) -> None:
+        super().__init__(host, proxy, read_product, name_fresh=name_fresh)
+        self.peer = peer
+        self.transfer = transfer
+        self.displaced: RunningInstance | None = None
+        self.sent = False
+
+    @override
+    def settle_move(
+        self, target: LaneBuild, product: Product, decide: Decide[MoveResult], take: Take, witness: Witness
+    ) -> MoveResult:
+        if self.peer.writer(target.product) and self.writer(target.product):
+            raise Stopped("Both rehearsal guests report a writer. Check the two lanes before continuing.")
+        return super().settle_move(target, product, decide, take, witness)
+
+    @override
+    def previous_writer(self, name: str, by: Witness) -> RunningInstance | None:
+        self.displaced = self.peer.previous_writer(name, by)
+        self.sent = by.state_sent
+        return self.displaced or super().previous_writer(name, by)
+
+    @override
+    def pause_writer(self, name: str, lane: str, by: Witness) -> RunningInstance | None:
+        active = self.peer.writer(name)
+        if not active and self.sent:
+            return super().pause_writer(name, lane, by)
+        remote = active or self.displaced
+        if remote is None:
+            current = super().pause_writer(name, lane, by)
+            if not current:
+                by.hold()
+                check_idle_state(name, self.peer.host, self.host)
+            return current
+        if (
+            remote.lane == "production"
+            and lane != "production"
+            and not (isinstance(self.peer.host, ContainerHost) and self.peer.host.rehearsal_release == name)
+        ):
+            raise Stopped("Testing cannot interrupt a production writer outside its verified throwaway guest.")
+        if self.writer(name):
+            raise Stopped("Both rehearsal guests report a writer. Check the two lanes before continuing.")
+        by.hold()
+        if remote.state != InstanceState.STOPPED:
+            self.peer.host.stop_part(remote.container, by)
+        if self.peer.writer(name) or self.writer(name):
+            raise Stopped("The earlier bot did not stop. The next guest was left alone.")
+        by.tell(f"Confirmed {remote.container} stopped on the other rehearsal guest", None)
+        by.hold()
+        try:
+            self.transfer(self.peer.host, self.host)
+        except Stopped, ContainerHostError:
+            self.displaced = None
+            self.peer.resume_writer(remote, self.read_product(name), by)
+            raise
+        # After a start the peer is stale, even if the new writer has already exited.
+        by.tell(STATE_SENT, None)
+        self.sent = True
+        self.displaced = remote
+        by.hold()
+        if self.peer.writer(name) or self.writer(name):
+            raise Stopped("A bot started during the rehearsal handoff. Check the active lane.")
+        return remote
+
+    @override
+    def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
+        if self.peer.writer(previous.product):
+            raise Stopped("Another guest is already serving. Recovery cannot start another writer.")
+        if previous != self.displaced:
+            super().resume_writer(previous, product, by)
+            return
+        by.hold()
+        if self.writer(previous.product):
+            raise Stopped("A rehearsal bot is still running. Recovery cannot start another writer.")
+        stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
+        if stopped not in self.peer.host.read_for_move(previous.product).instances:
+            raise Stopped("The previous bot changed before recovery. Check its identity.")
+        if self.sent:
+            self.transfer(self.host, self.peer.host)
+            by.tell(STATE_RETURNED, None)
+            self.sent = False
+        self.peer.resume_writer(previous, product, by)
+
+
+def verify_pair(product: str, testing: ContainerHost, release: ContainerHost, binding: GuestBinding) -> None:
+    if not re.fullmatch(r"lp-journey-[a-z0-9-]{8,19}", product) or not 300 <= binding.vmid < 400:
+        raise Stopped("Use an isolated Journey product and its throwaway release guest.")
+    expected = f"lp-tb{binding.vmid - 1}-{product}-host"
+    if binding.hostname != expected:
+        raise Stopped("The release guest name does not match this rehearsal.")
+    hosts = [TypeAdapter(dict[str, object]).validate_python(host.system_information()) for host in (testing, release)]
+    first, second = hosts
+    if not (first.get("ID") and second.get("ID") and first["ID"] != second["ID"] and second.get("Name") == expected):
+        raise Stopped("Confirm the separate Docker hosts for this rehearsal.")
+    scratch = first.get("Name")
+    match = re.fullmatch(r"lp-tb(3[0-9][02468])-host", scratch) if isinstance(scratch, str) else None
+    if not match:
+        raise Stopped("Testing is not on the paired scratch guest.")
+    guest = release.open_guest_backup()
+    if not guest or guest.vmid != binding.vmid:
+        raise Stopped("The rehearsal needs the attached release guest's checked backup binding.")
+    for number, host in ((int(match[1]) + 1, first), (binding.vmid, second)):
+        config = TypeAdapter(dict[str, object]).validate_python(guest.ask("GET", f"{guest.node}/lxc/{number}/config"))
+        tags = config.get("tags")
+        if config.get("hostname") != host["Name"] or not isinstance(tags, str) or "lp-throwaway" not in tags.split(";"):
+            raise Stopped("Confirm the throwaway tag and identity of both guests.")
+    release.rehearsal_release = product
+
+
+def bot_state(chunks: Iterator[bytes], *, require_checkpoint: bool = True) -> bytes:
+    content = io.BytesIO()
+    for chunk in chunks:
+        if content.tell() + len(chunk) > 32 * 1024 * 1024:
+            raise Stopped("The bot state is too large for an in-memory handoff. The original was kept.")
+        content.write(chunk)
+    content.seek(0)
+    with tarfile.open(fileobj=content, mode="r:") as archive:
+        checkpoint = False
+        for member in archive:
+            path = PurePosixPath(member.name)
+            if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir()):
+                raise Stopped("The rehearsal volume contains a link or unsupported entry. The original was kept.")
+            if path == PurePosixPath(BOT_CHECKPOINT.name) and member.isfile():
+                checkpoint = member.size > 0
+    if require_checkpoint and not checkpoint:
+        raise Stopped("The stopped bot did not save a session. No other guest was started.")
+    return content.getvalue()
+
+
+def contents(archive: bytes) -> dict[str, bytes]:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
+        result: dict[str, bytes] = {}
+        for member in members:
+            if member.isfile() and (data := members.extractfile(member)):
+                result[str(PurePosixPath(member.name))] = data.read()
+        return result
+
+
+def read_state(product: str, host: ContainerHost, *, idle: bool = False) -> bytes:
+    volume = host.bot_volume(product, host.rehearsal_inputs(product))
+    with host.bot_files(volume) as reader:
+        chunks, _ = reader.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
+        return bot_state(chunks, require_checkpoint=not idle)
+
+
+def check_idle_state(product: str, peer: InstanceHost, target: InstanceHost) -> None:
+    if not isinstance(peer, ContainerHost) or not isinstance(target, ContainerHost):
+        raise Stopped("Confirm both Docker hosts before restarting a rehearsal.")
+    try:
+        try:
+            peer.client.volumes.get(rehearsal_volume(product))
+        except NotFound:
+            return
+        files = contents(read_state(product, peer, idle=True))
+        if files and files != contents(read_state(product, target, idle=True)):
+            raise Stopped("Both bots stopped with different state. Keep both volumes and use a fresh rehearsal bed.")
+    except DockerException, tarfile.TarError, OSError:
+        raise Stopped("Cannot compare the stopped bots. Both copies were left alone.") from None
+
+
+def transfer_state(product: str, source: InstanceHost, target: InstanceHost) -> None:
+    if not isinstance(source, ContainerHost) or not isinstance(target, ContainerHost):
+        raise Stopped("Both Docker hosts must be available before moving a bot.")
+    try:
+        saved = read_state(product, source)
+        destination = target.bot_volume(product, target.rehearsal_inputs(product))
+        with target.bot_files(destination, writing=True) as writer:
+            before, _ = writer.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
+            files = contents(saved)
+            if contents(bot_state(before, require_checkpoint=False)).keys() - files.keys():
+                raise Stopped("The destination has additional files. Both copies were kept unchanged.")
+            if not writer.put_archive(BOT_STATE, saved):  # pyright: ignore[reportUnknownMemberType]
+                raise Stopped("Docker refused the saved bot state. The original was kept.")
+            after, _ = writer.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
+            if files != contents(bot_state(after)):
+                raise Stopped("The destination has different bot files. The original was kept.")
+    except DockerException, tarfile.TarError, OSError:
+        raise Stopped("The saved bot state could not be transferred. The original was kept.") from None

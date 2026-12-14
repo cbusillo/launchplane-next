@@ -778,3 +778,25 @@ def test_recovery_replaces_the_stopped_bots_outdated_gateway_but_never_a_running
     host.bot_egress("shop", "private", bot.name)
     assert helper.removed
     assert docker.containers.get(helper.name).labels[EGRESS_STAMP] == egress_revision(container_host.bot_endpoints(checkpoint))
+
+
+def test_a_fresh_bot_volume_does_not_import_the_image_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host, target = rehearsal(tmp_path, monkeypatch)
+    create = Mock()
+    monkeypatch.setattr(host.client.containers, "create", create)
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    options = host.bot_options(target, host.instance_options(target, "candidate", None, None))
+    host.create(options)
+    [mount] = create.call_args.kwargs["mounts"]
+    assert mount["VolumeOptions"]["NoCopy"] and mount["Target"] == target.run.files
+    assert not create.call_args.kwargs["volumes"]
+
+
+def test_checking_the_previous_writer_includes_every_lane_and_skips_unrelated_products() -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    for name, lane, product in (("preview", "preview-42", "bot"), ("testing", "testing", "bot"), ("other", "testing", "shop")):
+        target = TARGET.model_copy(update={"lane": lane, "product": product})
+        host.create(host.instance_options(target, name, None, None))
+    assert {part.container for part in host.read_for_move("bot").instances} == {"preview", "testing"}

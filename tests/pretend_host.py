@@ -160,8 +160,8 @@ class PretendHost:
         if endpoints:
             self.attach(container, egress_name(container), quiet=True)
 
-    def read_for_move(self, lane: Lane) -> OnHost:
-        host = self.read(lane)
+    def read_for_move(self, lane: Lane | str) -> OnHost:
+        host = self.read(None if isinstance(lane, str) else lane)
         return replace(
             host, data_sets=[found.model_copy(update={"storage_ready": False, "storage_error": None}) for found in host.data_sets]
         )
@@ -659,6 +659,10 @@ class PretendProxy:
             self.planned.append(container)
         if wait:
             self.check_instance(container, path, port=port)
+        else:
+            for address, failure in self.not_answering.items():
+                if self.loaded_to(address) == container:
+                    raise CheckFailed(failure)
 
     def check_instance(
         self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False

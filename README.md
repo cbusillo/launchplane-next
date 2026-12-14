@@ -423,7 +423,7 @@ Testing and numbered previews use one testing identity from `LAUNCHPLANE_TEST_SE
 
 The proxy keeps single-instance routes on its loopback listener. Only the worker checks the private heartbeat.
 
-The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. The rehearsal path refuses production. Production still requires a separate guest, checked backups and a verified state handoff.
+The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. The throwaway Journey is the only exception to the one-host setup. Its `--rehearsal` worker can hand the testing identity to a separate verified throwaway guest. Acceptance, the snapshot and the PBS check still apply. Backups cover the release guest before handoff, excluding newer testing state. If both bots have stopped with different files and no handoff in progress, keep both copies and use a fresh isolated bed. Never use the live bot here.
 
 ## Open, and who settles it
 
