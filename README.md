@@ -294,6 +294,7 @@ Transcript capture uses Gitleaks to check both the exact reply and the message i
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
 - **Live:** a product is Live when its Client uses production for real business. A Live site is the production lane of a Live product.
 - **Prelaunch:** a product whose production lane exists but whose Client does not yet run their business on it. Its production is not Live.
+- **Preview approval:** the Client approves a change on its pull request preview. Approval holds across updates to the default branch while the change itself stays the same. See [review and merge](docs/odoo.md#merge-a-change-on-the-bed).
 - **Acceptance:** a Client's recorded yes to one exact build. A retry of that release can reuse the acceptance.
 - **Release:** changes which build runs on production. Needs acceptance.
 - **Setting:** something that differs between lanes of the same build: addresses, secrets, sizes. A settings change keeps the same build, goes through the same move, and needs no acceptance. Anything that changes what the product does belongs in the build.
