@@ -799,7 +799,7 @@ class Lanes:
             if writes:
                 self.require_release_close(writes.save(""))
             elif forward:
-                self.require_release_close(forward())
+                raise Stopped("The worker cannot record this release switch.")
             return self.take(action, witness, behind_back_soon=False)
         if writes is None or action.write_database is None:
             return steps.GiveUp("The candidate database could not be identified to save its write position.")

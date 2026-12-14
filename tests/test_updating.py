@@ -466,6 +466,8 @@ def test_a_switch_is_recorded_even_if_the_host_never_replies(monkeypatch: pytest
     monkeypatch.setattr(lanes, "take_behind_back_soon", lose_reply)
     refused = lanes.switch_with_write_position(action, first(), writes, forward=lambda: "Releases are paused.")
     assert isinstance(refused, steps.GiveUp) and not sent
+    blocked = ReleaseWriteCheck(lambda _: "The Client rejected this build.", lambda _: None)
+    assert isinstance(lanes.switch_with_write_position(action, first(), blocked), steps.GiveUp)
     with pytest.raises(ContainerHostError, match="connection dropped"):
         lanes.switch_with_write_position(action, first(), writes)
 
