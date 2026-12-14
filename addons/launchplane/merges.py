@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -38,6 +39,7 @@ from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
 from .store import EventUnchanged, PreviewPaused, RequestStore
 
+_logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
 CLIENT_REVIEW_WINDOW = timedelta(minutes=20)
 CLEAR_MERGE_ATTEMPT: dict[str, object] = {"merge_attempt": False, "unmerged_at": False, "unmerged_state": False}
@@ -426,9 +428,25 @@ def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt,
         if receipt and not receipt.finished and landed.status == HTTPStatus.CONFLICT:
             finish(receipt, landed.landed)
         return landed
+    result = succeeded(landed, already=already)
     if receipt and not receipt.finished:
+        attempted = not receipt.review_until or bool(receipt.merge_attempt)
         finish(receipt, landed.revision)
-    return succeeded(landed, already=already) if not head or head == landed.parents[1] else waiting("Changed head.", "Change author")
+        if attempted:
+            try:
+                host.delete_branch(change, landed.parents[1])
+            except GitHostError:
+                _logger.warning(
+                    "Check the source branch for merged change %s in %s. Cleanup was not confirmed.",
+                    change.number,
+                    host.fixture.repository,
+                )
+                result = replace(
+                    result,
+                    reason="Merged. Check the source branch because cleanup could not be confirmed.",
+                    next_actor="Administrator",
+                )
+    return result if not head or head == landed.parents[1] else waiting("Changed head.", "Change author")
 
 
 def reserve_internal_merge(env: api.Environment, fixture: MergeFixture, change: Change, tree: str, reason: str) -> int | Result:

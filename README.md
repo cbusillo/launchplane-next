@@ -96,6 +96,29 @@ The nightly-qualified build is Launchplane's only ordinary self-release. Use the
 
 From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
 
+Before qualifying the first build that needs the new Authentik fields, have the release operator check the installed runner from the clean checkout proven on the bed. On the guest, confirm that `systemctl show launchplane-production-release.service -p ExecStart` runs `/opt/launchplane-odoo/production-release`. Run these read-only checks as root while the service is idle.
+
+```sh
+(
+    set -eu
+    site=/opt/launchplane-odoo
+    installed=$site/deploy/odoo
+    runner=$installed/offline-backups/runner
+    test ! -e "$installed/offline-backups/pending"
+    test ! -e "$installed/offline-backups/activating"
+    cmp deploy/odoo/production/release "$site/production-release"
+    cmp deploy/odoo/upgrade-offline "$runner/upgrade-offline"
+    cmp deploy/odoo/production/host_files.py "$runner/host_files.py"
+    cmp deploy/odoo/production/quiet.yaml "$runner/quiet.yaml"
+    cmp src/launchplane/git_host.py "$runner/git-host.py"
+    test -x "$runner/upgrade-offline"
+    test -d "$runner/previous/production"
+    grep -Fxq "LAUNCHPLANE_PRODUCTION_REVISION=$(cat "$runner/serving-revision")" "$installed/.env"
+)
+```
+
+If a check fails, leave qualification on hold. Finish any pending recovery first. At the approved release, rerun `sudo ./scripts/enable-production-release` from that checkout and repeat the checks before qualification. The timer keeps the enabled tools until a different revision serves, including across failed releases. The nightly release still performs the migration and checks the paired archive.
+
 The timer reads the nightly `bed-suite-passed` branch anonymously to find the main commit that passed the full bed suite. Newer main commits wait for another pass. The candidate must still be on main and descend from the serving revision. The timer polls the public Actions API at most every five minutes. On a verified new build it pulls the image and archives the host files from the same commit. When the control PBS binding is installed, the serving executor takes and checks a fresh PBS backup and LXC snapshot of both mounted data volumes before closing the site. While the host is busy the site stays open and the timer retries. A failed backup check leaves the site open and reports that the release needs a person. The release makes its verified offline recovery archive, updates Odoo and the sign-in setup, and checks the web and worker before opening. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
 
 Prepare the control binding on the bed with `executor-tls/control/guest.json` and `proxmox-ca.pem` and the assigned bed credential. The binding identifies the Proxmox origin, node, storage, VM ID and hostname. The existing production path stays in place until the Director approves the live binding and credential after TK testing is in place. [Control LXC backup decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)

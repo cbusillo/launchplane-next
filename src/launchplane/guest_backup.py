@@ -308,6 +308,8 @@ class GuestBackup:
         current = config.validate_python(self.ask("GET", f"{self.guest}/config"))
         captured = config.validate_python(self.ask("GET", f"{self.guest}/snapshot/{quote(name, safe='')}/config"))
         description = captured.get("description")
+        if captured.get("snapstate") == "prepare":
+            raise GuestBackupUnavailable("Launchplane is waiting for the LXC snapshot to finish.")
         if captured.get("snapstate") or not isinstance(description, str) or description.strip() != facts.model_dump_json():
             raise GuestBackupError("Proxmox did not report the snapshot requested for this release.")
         if not current.get("rootfs"):
