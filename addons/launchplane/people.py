@@ -54,8 +54,12 @@ def is_director(env: api.Environment) -> bool:
     return env.uid == production_id(env, "admin") and has_group(env, "base.group_system") and bool(env.user["active"])
 
 
-def is_director_client(env: api.Environment, client: models.BaseModel) -> bool:
-    return is_director(env) and env.user["partner_id"] == client
+def is_director_client(client: models.BaseModel) -> bool:
+    director = production_id(client.env, "admin")
+    if not director:
+        return False
+    actor = client.env(user=director, su=False)
+    return is_director(actor) and actor.user["partner_id"] == client
 
 
 def can_operate(env: api.Environment) -> bool:

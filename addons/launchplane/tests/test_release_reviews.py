@@ -327,9 +327,8 @@ class TestReleaseReviews(HttpCase):
 
     def test_director_as_client_completes_the_first_live_release_from_testing(self) -> None:
         director = self._director()
-        director.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
         self.product.sudo().write({"client_id": director["partner_id"].id})
-        self.product.with_user(director).write({"production_use": PRELAUNCH, "director_standing": True})
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
         prelaunch = self._queue_prelaunch_release()
         self._finish_production(prelaunch)
         asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="First live")
@@ -372,12 +371,7 @@ class TestReleaseReviews(HttpCase):
                     [("product_id", "=", self.product.id), ("production_use", "=", FIRST_LIVE_RELEASE)]
                 )
             )
-            self.product.with_user(director).write({"releases_held": False, "director_standing": False})
-            previous = self._testing_request(BUILD)
-            self._finish_testing(previous, reading)
-            prior_review = records(self.env, ReleaseReview).browse(previous["saved_answer"]["release_review"]["review"])
-            self.assertFalse(prior_review.decision)
-            self.product.with_user(director).write({"director_standing": True})
+            self.product.with_user(director).write({"releases_held": False})
             admitted = self.store.admit(asked, self.env.uid, "first-live-request", agent=True)
             testing = records(self.env, MoveRequest).browse(admitted.id)
             self._finish_testing(
@@ -409,6 +403,37 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(self.product.production_use, FIRST_LIVE_RELEASE)
         self._finish_production(live_release, data_set="live")
         self.assertEqual(self.product.production_use, LIVE)
+
+        self._refresh_without_release_intent()
+
+    def test_live_director_client_can_retry_a_failed_release_of_the_exact_tested_build(self) -> None:
+        director = self._director()
+        self.product.write({"client_id": director["partner_id"].id})
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="Next build")
+
+        def request_release(key: str) -> MoveRequest:
+            requested = self.store.admit(asked, self.env.uid, key, agent=True)
+            moved = records(self.env, MoveRequest).browse(requested.id)
+            self._finish_testing(moved, self.reading)
+            result = moved["saved_answer"]["release_review"]
+            self.assertTrue(result.get("standing_acceptance"), result)
+            return records(self.env, MoveRequest).browse(result["request"])
+
+        queued = request_release("next-live")
+        self.assertEqual(queued["release_review_id"]["decided_by_id"], director)
+        self.assertEqual(queued.build, asked.build)
+        self.assertFalse(queued["release_review_id"]["notice_id"])
+        self.product.write({"releases_held": True})
+        with self.store.release_permission(str(queued.generation)) as refusal:
+            self.assertEqual(refusal, RELEASE_HELD)
+        self.product.write({"releases_held": False})
+        with self.store.release_permission(str(queued.generation)) as refusal:
+            self.assertIsNone(refusal)
+        attempt = self.store.take_up(queued.ids[0])
+        if attempt is None:
+            raise AssertionError("The worker could not take the Live release.")
+        self.store.end(attempt.attempt, Stands.FAILED, None, "The private check failed.", decided=Verdict.NONE)
+        self._finish_production(request_release("retry-live"))
 
     def _refresh_without_release_intent(self) -> None:
         refresh = self._testing_request(BUILD, refresh=True)
@@ -1267,14 +1292,6 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(self.store.end(taken.attempt, Stands.DONE, {"build": BUILD}, None, decided=Verdict.NONE))
         self.assertFalse(records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("work", "=", Work.REFRESH)]))
 
-    def test_standing_acceptance_skips_observation_and_invitation(self) -> None:
-        self.client.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
-        self.product.write({"director_standing": True})
-        row = self._testing_request(BUILD)
-        self._finish_testing(row, AssertionError("Standing acceptance must not check for an invitation."))
-        self.assertIn("Standing acceptance", row["answer"]["release_review"]["waiting"])
-        self.assertEqual(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]).ids, [self.number])
-
     def test_an_agent_opens_the_exact_release_under_their_name(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).unlink()
         with self._routine_publisher() as (agent, headers):
@@ -1871,8 +1888,10 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertIn("New invoice layout", page.text)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-        self.client.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
-        self.product.write({"director_standing": True})
+        director = self._director()
+        self.product.write({"client_id": director["partner_id"].id})
+        records(self.env, ReleaseReview).browse(self.number).write({"client_id": director["partner_id"].id})
+        self._sign_in(director)
         hidden = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertNotIn("New invoice layout", hidden.text)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
         with patch.object(release_reviews, "call_operation", self._socket):
@@ -2144,8 +2163,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(replay.status_code, 200, replay.text)
             self.assertEqual(replay.json()["request"], request.id)
 
-    def test_director_hotfix_bypasses_hours_and_waits_to_ask_the_client_until_it_ships(self) -> None:
-        first = records(self.env, ReleaseReview).browse(self.number)
+    def _tested_hotfix(self, first: ReleaseReview) -> tuple[RunningInstance, ReleaseReading]:
         target = self._checked_release(first, self.proof, "production")
         source = self.production_source.model_copy(update={"build": BUILD, "generation": target.generation})
         proof = self._rollback_proof(source, BASELINE, "hotfix")
@@ -2154,6 +2172,22 @@ class TestReleaseReviews(HttpCase):
         reading = replace(
             self.reading, proof=proof, testing=str(testing.generation), baseline=BUILD, original=str(target.generation)
         )
+        return source, reading
+
+    def test_director_as_client_can_still_review_a_temporary_hotfix(self) -> None:
+        director = self._director()
+        self.product.write({"client_id": director["partner_id"].id})
+        first = records(self.env, ReleaseReview).browse(self.number)
+        first.write({"client_id": director["partner_id"].id})
+        self.client = director
+        source, reading = self._tested_hotfix(first)
+        with patch.object(release_reviews, "current_production", return_value=source):
+            review = release_reviews.publish_review(self.env, self.product, reading, "Repair", hotfix_actor=director.ids[0])
+        self.assertEqual(release_reviews.review_for(self.env(user=director), review.ids[0]), review)
+
+    def test_director_hotfix_bypasses_hours_and_waits_to_ask_the_client_until_it_ships(self) -> None:
+        first = records(self.env, ReleaseReview).browse(self.number)
+        source, reading = self._tested_hotfix(first)
         director = self._director()
         actor = self.env(user=director.ids[0], su=False)
         values: dict[str, JsonValue] = {
@@ -2168,7 +2202,7 @@ class TestReleaseReviews(HttpCase):
         ):
             accepted = release_reviews.publish_review(self.env, self.product, reading, "Planned update")
             accepted._save_decision(self.client.ids[0], "accept", "")  # pyright: ignore[reportPrivateUsage]
-            scheduled = self.store.keep_accepted(accepted, proof, self.client.ids[0])
+            scheduled = self.store.keep_accepted(accepted, reading.proof, self.client.ids[0])
             attempt = self.store.take_up(scheduled.ids[0])
             if attempt is None:
                 raise AssertionError("The planned release was not taken up.")

@@ -6,7 +6,7 @@ from odoo.exceptions import AccessError
 
 from launchplane.record import RELEASE_HELD, Refused, Stands
 
-from .people import has_group
+from .people import has_group, is_director_client
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
 from .requests import MoveRequest, records
 
@@ -139,6 +139,10 @@ class ReleaseReview(models.Model):
         )
 
 
+def uses_standing_acceptance(review: ReleaseReview) -> bool:
+    return review.production_use == PRELAUNCH or (not review.temporary_hotfix and is_director_client(review["client_id"]))
+
+
 def current_review(reviews: ReleaseReview, product: models.BaseModel, client: models.BaseModel) -> ReleaseReview:
     candidates = reviews.search([("product_id", "=", product.id), ("client_id", "=", client.id)])
     return next(
@@ -157,11 +161,12 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
         [
             ("client_id", "=", partner),
             ("product_id.client_id", "=", partner),
-            ("product_id.director_standing", "=", False),
             ("production_use", "!=", PRELAUNCH),
             ("product_id.production_use", "!=", PRELAUNCH),
         ]
     )
+    if is_director_client(user["partner_id"]):
+        scope &= fields.Domain("temporary_hotfix", "=", True)
     return records(env, ReleaseReview).sudo().search(scope)
 
 
