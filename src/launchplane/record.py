@@ -333,7 +333,7 @@ def lane_turn(database_name: str, product: str, lane: str, *, exclusive: bool = 
             for key in locks:
                 cursor.execute("select pg_try_advisory_lock(hashtextextended(%s, 0))", [key])
                 taken = cursor.fetchone()
-                if taken is not True:
+                if not taken:
                     break
         except psycopg.Error as error:
             raise RecordError("Could not take the lane's turn in the request database.") from error

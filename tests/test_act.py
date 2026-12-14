@@ -605,3 +605,13 @@ def test_a_second_failed_heartbeat_stops_recovery_on_current_state() -> None:
     with pytest.raises(Stopped, match="earlier build"):
         lanes.move(BUILD_B, GENERATION, 1)
     assert all(part.state is InstanceState.STOPPED for part in proxy.host.instances.values())
+
+
+def test_a_testing_handoff_cannot_stop_production() -> None:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
+    proxy.host.place(BUILD_A.model_copy(update={"lane": "production"}), "production")
+    with pytest.raises(Stopped, match="production"):
+        lanes.move(BUILD_B, GENERATION, 1)
+    assert proxy.host.instances["production"].state == InstanceState.RUNNING
+    assert not proxy.host.actions

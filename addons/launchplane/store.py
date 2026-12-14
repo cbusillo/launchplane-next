@@ -1166,8 +1166,10 @@ class RequestStore:
         parameters = cast(dict[str, str], connection_info_for(self.registry.db_name)[1])
         with self.transaction() as env:
             registered = records(env, ProductRecord).search([("name", "=", product)], limit=1)
-            description = registered["description"] if registered else None
-            exclusive = isinstance(description, dict) and description.get("single_instance") is True
+            try:
+                exclusive = bool(registered and self.description(registered).single_instance)
+            except ProductError:
+                exclusive = True
         return lane_turn(make_dsn(**parameters), product, lane, exclusive=exclusive)
 
     def check_writer_host(self, name: str) -> None:
@@ -1177,10 +1179,8 @@ class RequestStore:
                 return
             lanes = records(env, LaneRegistration).search([("product_id", "=", product.id)])
             assigned = {lane["host_id"].id or False for lane in lanes}
-            allowed = {self.host_id or False}
-            if self.default:
-                allowed.add(False)
-            if assigned - allowed or (product["host_id"].id or False) not in allowed:
+            assigned.add(product["host_id"].id or False)
+            if not all(self.matches_host(host) for host in assigned):
                 raise ProductError("Keep every single-instance lane on one host so the previous writer can be checked.")
 
     def take_up(self, request: int) -> Taken | None:

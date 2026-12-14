@@ -615,7 +615,7 @@ class PretendProxy:
             self.events_for.add(candidate)
         return self.gate.switch(web_address, generation, attempt, candidate)
 
-    def heartbeat(self, container: str, path: str, port: int, *, wait: bool) -> None:
+    def heartbeat(self, container: str, path: str, port: int, *, wait: bool, planned: bool = False) -> None:
         if wait:
             self.check_instance(container, path, port=port)
 

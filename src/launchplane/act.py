@@ -40,6 +40,7 @@ from launchplane.judge import (
     BACKGROUND_SERVICE_STEADY_SECONDS,
     Condition,
     Judgement,
+    Kind,
     WebAddressJudged,
     Work,
     is_loaded_as_written,
@@ -158,7 +159,7 @@ class Proxy(Protocol):
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
-    def heartbeat(self, container: str, path: str, port: int, *, wait: bool) -> None: ...
+    def heartbeat(self, container: str, path: str, port: int, *, wait: bool, planned: bool = False) -> None: ...
     def check_instance(
         self,
         container: str,
@@ -495,7 +496,7 @@ class Lanes:
         failures: dict[str, PageFailure | None] = {}
         probes: dict[str, tuple[str, int, str]] = {}
         for address, route in proxy.enabled_routes():
-            if route.container == BACK_SOON or only not in (None, address):
+            if not proxy.runs or route.container == BACK_SOON or only not in (None, address):
                 continue
             lane = lane_at_address(address)
             if lane and describe_lane:
@@ -579,8 +580,12 @@ class Lanes:
                     len(running) == 1
                     and running[0].lane != lane
                     and running[0].state == InstanceState.RUNNING
-                    and current.active
-                    and current.active.state == InstanceState.STOPPED
+                    and (inactive := current.active) is not None
+                    and inactive.state == InstanceState.STOPPED
+                    and all(
+                        item.subject == inactive.container and item.kind in (Kind.STOPPED, Kind.NOT_ANSWERING)
+                        for item in result.findings
+                    )
                     and not result.work
                 ):
                     return replace(result, condition=Condition.PAUSED)
@@ -697,15 +702,23 @@ class Lanes:
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
             if isinstance(action, steps.StartInstance | steps.StartStopped):
-                previous = self.pause_writer(target.product, by)
+                paused = self.pause_writer(target.product, target.lane, by)
+                previous = previous or paused
+            if isinstance(action, steps.Check) and previous is not None:
+                action = replace(action, planned=True)
             return take(action, by)
 
-        result = settle(
-            *self.judging(target.product, target.lane, product, Work.MOVE),
-            decide,
-            handoff if product.single_instance else take,
-            witness,
-        )
+        try:
+            result: MoveResult = settle(
+                *self.judging(target.product, target.lane, product, Work.MOVE),
+                decide,
+                handoff if product.single_instance else take,
+                witness,
+            )
+        except Cancelled, Stopped, ContainerHostRefused:
+            if previous is not None and not self.writer(target.product):
+                self.resume_writer(previous, product, witness)
+            raise
         if previous and result.outcome is steps.Outcome.CHECK_FAILED:
             self.resume_writer(previous, product, witness)
         return result
@@ -722,8 +735,10 @@ class Lanes:
             raise Stopped(f"Confirm the current writer {current.container} before moving {name}.")
         return current
 
-    def pause_writer(self, name: str, by: Witness) -> RunningInstance | None:
+    def pause_writer(self, name: str, lane: str, by: Witness) -> RunningInstance | None:
         current = self.writer(name)
+        if current and current.lane == "production" and lane != "production":
+            raise Stopped("A production writer is active. A non-production move cannot interrupt it.")
         if current:
             by.hold()
             self.host.stop_part(current.container, by)
@@ -1011,7 +1026,7 @@ class Lanes:
 
         def reopen(action: Action, by: Witness) -> Event:
             if description.single_instance and isinstance(action, steps.StartStopped):
-                self.pause_writer(product, by)
+                self.pause_writer(product, lane, by)
             return self.take(action, by, behind_back_soon=True)
 
         return settle(
@@ -1161,11 +1176,11 @@ class Lanes:
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
         try:
             if check.heartbeat:
-                self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
-                return check
-            self.proxy.check_instance(
-                check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
-            )
+                self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True, planned=check.planned)
+            else:
+                self.proxy.check_instance(
+                    check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
+                )
             if check.events:
                 self.proxy.check_websocket(check.container, check.port)
             if check.first_process and (restarts := self.host.restarts(check.container)):
