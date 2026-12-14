@@ -245,6 +245,24 @@ class TestMerges(TransactionCase):
         self.assertTrue(review.finished)
         self.host.submit_merge.assert_not_called()
 
+    def test_unreadable_preview_cannot_let_another_merge_pass_an_approval(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        with patch.object(merges, "preview_build", return_value=""):
+            result = self._approve(client, review)
+        self.host.submit_merge.assert_not_called()
+        self.assertEqual(result.status, HTTPStatus.CONFLICT)
+        self.assertFalse(merges.held_review(self.env, FIXTURE))
+        self.request.session.uid = self.admin.ids[0]
+        admin = self.env(user=self.admin.ids[0], su=False)
+        with patch.object(self.host, "change") as read:
+            pending = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number + 1)
+            self.assertEqual(pending.status, HTTPStatus.CONFLICT)
+            read.assert_not_called()
+        self.assertEqual(merges.in_flight(self.receipts, FIXTURE), review)
+        review.review_until = datetime.now(UTC).replace(tzinfo=None)
+        self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
+
     def test_the_same_approved_preview_can_retry_after_git_host_refusal(self) -> None:
         client = self._assign_client()
         review = self._open_review()
@@ -254,6 +272,7 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.next_actor, "Git host")
         self.assertFalse(review.finished)
         self.assertFalse(review.merge_attempt)
+        self.assertEqual(merges.in_flight(self.receipts, FIXTURE), review)
         review.review_until = datetime.now(UTC).replace(tzinfo=None)
         with patch.object(merges.http.request, "render", create=True) as render:
             merges.show_review(merges.client_review(self.env(user=client, su=False), review.ids[0]))
