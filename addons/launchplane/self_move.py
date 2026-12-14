@@ -45,7 +45,7 @@ from launchplane.maintenance import next_to_stop
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step
 from launchplane.product import Product, ProductError
 from launchplane.proxy import TraefikProxy
-from launchplane.record import RELEASE_HELD, Asked, Interrupted, Refused, Request
+from launchplane.record import Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.steps import (
@@ -612,11 +612,7 @@ class BedLanes(Lanes):
             or (accepted.baseline_generation is not None and serving.generation != accepted.baseline_generation)
         ):
             raise Stopped("Production changed since the release was reviewed.")
-        with self.store.release_permission(generation) as refusal:
-            if refusal == RELEASE_HELD:
-                raise RefreshWaiting(refusal, "Control administrator")
-            if refusal:
-                raise Stopped(refusal)
+        self.require_release_close(self.store.release_permission(generation))
         if isinstance(invitation, WebsiteInvitation):
             if serving is None or serving.data_set is not None:
                 raise Stopped("Production has a data set. Request a new release review.")

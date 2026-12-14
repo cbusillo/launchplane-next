@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -307,11 +306,10 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     lanes.read_product = description
     writes = ReleaseWriteCheck(lambda _: None, lambda _: None)
 
-    def forward() -> nullcontext[str | None]:
-        hold = (
+    def forward() -> str | None:
+        return (
             "Releases are paused." if interruption == "held before switch" and any(check.switching for check in verified) else None
         )
-        return nullcontext(hold)
 
     def check_host_backup() -> None:
         if interruption == "status at switch" and any(check.switching for check in verified):
@@ -470,8 +468,10 @@ def test_a_switch_is_recorded_even_if_the_host_never_replies(monkeypatch: pytest
         raise ContainerHostError("The connection dropped during the switch.")
 
     monkeypatch.setattr(lanes, "take_behind_back_soon", lose_reply)
-    refused = lanes.switch_with_write_position(action, first(), writes, forward=lambda: nullcontext("Releases are paused."))
+    refused = lanes.switch_with_write_position(action, first(), writes, forward=lambda: "Releases are paused.")
     assert isinstance(refused, steps.GiveUp) and not sent
+    blocked = ReleaseWriteCheck(lambda _: "The Client rejected this build.", lambda _: None)
+    assert isinstance(lanes.switch_with_write_position(action, first(), blocked), steps.GiveUp)
     with pytest.raises(ContainerHostError, match="connection dropped"):
         lanes.switch_with_write_position(action, first(), writes)
 
