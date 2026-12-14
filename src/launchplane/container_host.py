@@ -512,18 +512,16 @@ class ContainerHost:
 
     def read_folder_data(self, data: DataSet, options: dict[str, dict[str, str] | None]) -> DataSet:
         storage = self.lane_storage()
+        source = data.copy_of or data.data_set
+        restored = source.startswith(("refresh-", "preview-")) and storage.restored_snapshot(source) is not None
         if data.copy_of is None:
-            owner = storage.owner(data.data_set)
-            restored = storage.restored_snapshot(data.data_set) if data.data_set.startswith(("refresh-", "preview-")) else None
-            return data.model_copy(
-                update={
-                    "storage_ready": owner == f"{data.product}/{data.lane}" and self.volumes_match(data, options),
-                    "testing_copy": restored is not None,
-                }
-            )
-        state = storage.overlay("state", data.copy_of, data.data_set).strip()
+            ready = storage.owner(source) == f"{data.product}/{data.lane}"
+            state = None
+        else:
+            state = storage.overlay("state", source, data.data_set).strip()
+            ready = state in ("mounted", "plain")
         return data.model_copy(
-            update={"storage_ready": state in ("mounted", "plain") and self.volumes_match(data, options), "overlay_state": state}
+            update={"storage_ready": ready and self.volumes_match(data, options), "overlay_state": state, "testing_copy": restored}
         )
 
     # A build that names a digest is the image the host has for that digest, whatever the instance's label says.
