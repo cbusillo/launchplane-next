@@ -1,12 +1,13 @@
 import base64
 from pathlib import Path
 from runpy import run_path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
 
 from launchplane.backup import BackupFacts
+from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import tar_of
 from launchplane.guest_backup import (
     RELEASE_NOTES,
@@ -14,8 +15,10 @@ from launchplane.guest_backup import (
     GuestBackupError,
     GuestBackupTaskFailed,
     GuestBackupUnavailable,
+    GuestTask,
     tar_chunks,
 )
+from launchplane.steps import OverlayStep
 
 
 @pytest.fixture
@@ -210,3 +213,35 @@ def test_a_final_pbs_task_without_its_exact_archive_requires_a_new_request(
     ended = {"type": "vzdump", "id": str(guest.vmid), "status": "stopped", "exitstatus": exit_status}
     with patch.object(guest, "ask", side_effect=[ended, []]), pytest.raises(GuestBackupTaskFailed, match="new request"):
         guest.check_backup("UPID:fixture", facts)
+
+
+@pytest.mark.parametrize("lane", ["testing", "preview-9"])
+def test_disposable_overlay_seals_both_parts_without_a_guest_backup(facts: BackupFacts, lane: str) -> None:
+    host = ContainerHost(Mock(), "scratch")
+    storage = Mock()
+    host.storage = storage
+    step = OverlayStep("seal", facts.data_set, "copy", facts.model_copy(update={"lane": lane}))
+    with patch.object(host, "require_idle_storage"), patch.object(host, "open_guest_backup") as guest:
+        host.overlay_step(step)
+    guest.assert_not_called()
+    assert [call.args[3] for call in storage.overlay.call_args_list if call.args[0] == "seal"] == ["database", "files"]
+
+
+def test_seal_waits_for_storage_and_checks_the_snapshot_before_merging(facts: BackupFacts) -> None:
+    guest = Mock()
+    guest.heavy_tasks.side_effect = [[GuestTask(type="vzclone", id="other")], GuestBackupUnavailable("Try again"), [], []]
+    guest.task.side_effect = [GuestTask(status="running"), GuestTask(status="stopped")]
+    host = ContainerHost(Mock(), "bed")
+    host.guest_backup = guest
+    storage = Mock()
+    host.storage = storage
+    step = OverlayStep("seal", facts.data_set, "copy", facts)
+    guest.snapshot.side_effect = ["UPID:snapshot", None]
+    with patch.object(host, "require_idle_storage"):
+        for _ in range(3):
+            with pytest.raises(GuestBackupUnavailable):
+                host.overlay_step(step)
+            storage.overlay.assert_not_called()
+        host.overlay_step(step)
+    guest.check_snapshot.assert_called_once()
+    storage.overlay.assert_called()

@@ -12,6 +12,7 @@ from launchplane.container_host import PartStopped
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST
 from launchplane.gate import Answer as GateAnswer
+from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -427,7 +428,17 @@ def settle[Answer](
         if isinstance(step, steps.CannotPutBack):
             raise CouldNotPutBack(step.reason)
         require_step_budget(lane, done, rereads, step)
+        take_or_wait(step, take, witness, back=back, done=done)
+
+
+def take_or_wait(step: Action, take: Take, witness: Witness, *, back: bool, done: list[Event]) -> None:
+    try:
         done.append(taken_and_told(step, take, witness, back=back))
+    except GuestBackupUnavailable as error:
+        if witness.wait_for_read is None:
+            raise Waiting(str(error)) from error
+        witness.tell(named(step), str(error))
+        witness.wait_for_read()
 
 
 class Lanes:
