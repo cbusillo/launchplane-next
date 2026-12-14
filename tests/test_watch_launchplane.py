@@ -121,7 +121,7 @@ def test_viewer_setup_failure_keeps_the_previous_slot_serving(tmp_path: Path) ->
         mkdir scripts
         printf '#!/bin/bash\\nprintf "%s" "$1 $2" > called\\nexit 1\\n' '%s' > scripts/configure-watch-viewer
         chmod +x scripts/configure-watch-viewer
-        echo viewer@example.test > "$root/viewer"
+        viewer=viewer@example.test
         """,
         "main",
     )

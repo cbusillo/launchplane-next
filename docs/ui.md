@@ -81,17 +81,4 @@ uv run python -m tests.screenshot_view Home --output /path/to/task-evidence
 
 Use the view name from its `/odoo/` URL for another Launchplane screen, such as `launchplane-lanes`. For a view that loads its content separately, pass `--ready` with a CSS selector for that content. The command builds the checkout, creates a disposable Odoo fixture, and saves desktop, phone, and dark-mode PNGs.
 
-The watch instance uses the beds Authentik application. Run `scripts/configure-watch-viewer SLOT VERIFIED_EMAIL` from the trusted driver on the watch guest with the existing viewer's verified Authentik address. Run this once on the current slot when upgrading an older driver. Successful setup saves the login in the private Watch directory. Each new slot prepares that same read-only viewer before taking traffic. If setup fails, the previous slot stays in place.
-
-## Launchplane theme
-
-The `launchplane_theme` addon holds the colors, Inter and Space Grotesk, and
-corner sizes. Home and Odoo's native screens use the Odoo appearance setting.
-Lists, forms, and wizards use Odoo's compact layout with rounded surfaces.
-The addon also styles Odoo's own sign-in form. The watch and production sign-in
-flow opens Authentik's hosted page, whose appearance is set in Authentik.
-
-Rule I applies to Home's decision buttons and the main actions in native Odoo
-forms and wizards. Buttons are 32 px tall with 6 px corners. The primary action
-has a 1.5 px blue outline and blue text. The secondary action has a 1 px gray
-outline and gray text. On phones the tap area is 44 px tall.
+The watch instance uses the beds Authentik application. Set `watch_viewer_login` in the trusted guest's `/etc/launchplane-watch/settings.json` to the existing viewer's verified Authentik address. On an already installed slot, run `scripts/configure-watch-viewer SLOT VERIFIED_EMAIL` once from the trusted driver. Subsequent fresh slots prepare the same viewer before taking traffic. A setup refusal keeps the old slot serving. Correct the address in the guest settings and retry the fresh install. Omitting the field leaves viewer setup manual.
