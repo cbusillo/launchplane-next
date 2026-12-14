@@ -2155,8 +2155,7 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertTrue(cancellation_permission(self.env, row))
         self.assertIsNone(self.store.accepted_release(str(row.generation)))
-        lanes = object.__new__(BedLanes)
-        lanes.store = self.store
+        lanes = BedLanes(Mock(), Mock(), self.store)
         with cast(TestCase, self).assertRaises(Stopped):
             lanes.move(LaneBuild(product=str(self.product.name), lane="production", build=BUILD), str(row.generation), 1)
 
