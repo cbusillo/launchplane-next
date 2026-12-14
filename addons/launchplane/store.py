@@ -708,38 +708,31 @@ class RequestStore:
             return RELEASE_REJECTED
         return RELEASE_HELD if product["releases_held"] else None
 
-    @contextmanager
-    def release_permission(self, generation: str) -> Generator[str | None]:
+    def release_permission(self, generation: str) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             product = row["product_id"]
             if not product:
-                yield "Production needs a recorded Client decision."
-                return
+                return "Production needs a recorded Client decision."
             review_lock(product)
             try:
                 release = self.resolve_release(row)
             except Refused as error:
-                yield str(error)
-                return
+                return str(error)
             if release is None:
-                yield "Production needs a recorded Client decision."
-                return
+                return "Production needs a recorded Client decision."
             review = records(env, ReleaseReview).browse(release.review_id)
             original = row["rollback_of_id"]
             if original:
                 if not self.client_rejected_hotfix(row) and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
-                    yield "The rollback needs a recorded start from the Director or the Client's hotfix rejection."
-                    return
+                    return "The rollback needs a recorded start from the Director or the Client's hotfix rejection."
             elif review.temporary_hotfix and (
                 review.decision == "reject" or not is_director(env(user=row["asked_by_id"].ids[0], su=False))
             ):
-                yield "The temporary hotfix needs a recorded start from the Director."
-                return
+                return "The temporary hotfix needs a recorded start from the Director."
             if row.stands == Stands.REPLACED:
-                yield "A newer accepted release replaced this request."
-            else:
-                yield self.release_refusal(product, review)
+                return "A newer accepted release replaced this request."
+            return self.release_refusal(product, review)
 
     def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
         env = review.env
