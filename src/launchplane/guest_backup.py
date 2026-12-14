@@ -7,13 +7,14 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Final
+from typing import Final, NamedTuple
 from urllib.parse import quote, urlsplit
 
 import requests
 from pydantic import BaseModel, TypeAdapter
 
 from launchplane.backup import BackupFacts, Snapshot
+from launchplane.instance import is_generation
 
 HEAVY_TASKS: Final = frozenset(
     {
@@ -92,6 +93,12 @@ class Archive(BaseModel):
         except ValueError:
             return None
         return Snapshot(self.volid, self.volid, datetime.fromtimestamp(self.ctime, UTC), facts)
+
+
+class ReleaseWindow(NamedTuple):
+    build: str
+    started: int
+    ended: int
 
 
 class GuestBackup:
@@ -291,13 +298,58 @@ class GuestBackup:
                 raise GuestBackupError("The release archive does not cover the running data volume.")
         return archive
 
+    def list_snapshots(self) -> list[dict[str, object]]:
+        return TypeAdapter(list[dict[str, object]]).validate_python(self.ask("GET", f"{self.guest}/snapshot"))
+
     def snapshot(self, name: str, facts: BackupFacts) -> str | None:
-        snapshots = TypeAdapter(list[dict[str, object]]).validate_python(self.ask("GET", f"{self.guest}/snapshot"))
-        if any(row.get("name") == name for row in snapshots):
+        if any(row.get("name") == name for row in self.list_snapshots()):
             self.check_snapshot(name, facts)
             return None
         task_id = self.ask("POST", f"{self.guest}/snapshot", snapname=name, description=facts.model_dump_json())
         return self.require_task(task_id)
+
+    def prune_snapshots(self, product: str, registration: int, current: str, older: dict[str, ReleaseWindow]) -> bool:
+        rows = self.list_snapshots()
+        if not any(row.get("name") == f"lp-{current}" and not row.get("snapstate") for row in rows):
+            raise GuestBackupError("Could not find the new release snapshot. Leaving older snapshots in place.")
+        for row in rows:
+            facts = self.release_snapshot(row, product, registration, older)
+            if facts is None:
+                continue
+            name = f"lp-{facts.generation}"
+            self.check_snapshot(name, facts)
+            task = self.task(self.require_task(self.ask("DELETE", f"{self.guest}/snapshot/{name}")))
+            if task.status != "stopped":
+                return False
+            if (task.type, task.id, task.exitstatus) != ("vzdelsnapshot", str(self.vmid), "OK") or any(
+                item.get("name") == name for item in self.list_snapshots()
+            ):
+                raise GuestBackupError("Proxmox did not confirm removal of the older release snapshot.")
+        return True
+
+    @staticmethod
+    def release_snapshot(
+        row: dict[str, object], product: str, registration: int, older: dict[str, ReleaseWindow]
+    ) -> BackupFacts | None:
+        description, captured = row.get("description"), row.get("snaptime")
+        if row.get("snapstate") or not isinstance(description, str) or not isinstance(captured, int):
+            return None
+        try:
+            facts = BackupFacts.model_validate_json(description)
+        except ValueError:
+            return None
+        release = older.get(facts.generation)
+        if (
+            release
+            and release.started <= captured <= release.ended
+            and is_generation(facts.generation)
+            and row.get("name") == f"lp-{facts.generation}"
+            and (facts.product, facts.registration, facts.lane, facts.release_build)
+            == (product, registration, "production", release.build)
+            and description.strip() == facts.model_dump_json()
+        ):
+            return facts
+        return None
 
     def check_snapshot(self, name: str, facts: BackupFacts, task_id: str | None = None) -> None:
         if task_id:

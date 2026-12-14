@@ -14,6 +14,7 @@ from launchplane.guest_backup import (
     GuestBackupError,
     GuestBackupTaskFailed,
     GuestBackupUnavailable,
+    ReleaseWindow,
     tar_chunks,
 )
 
@@ -210,3 +211,33 @@ def test_a_final_pbs_task_without_its_exact_archive_requires_a_new_request(
     ended = {"type": "vzdump", "id": str(guest.vmid), "status": "stopped", "exitstatus": exit_status}
     with patch.object(guest, "ask", side_effect=[ended, []]), pytest.raises(GuestBackupTaskFailed, match="new request"):
         guest.check_backup("UPID:fixture", facts)
+
+
+def test_pruning_requires_the_recorded_release_and_leaves_other_snapshots_alone(guest: GuestBackup, facts: BackupFacts) -> None:
+    from launchplane.instance import new_generation
+
+    def release() -> BackupFacts:
+        return facts.model_copy(update={"registration": 11, "generation": new_generation(), "release_settings": "candidate"})
+
+    old, new, pin, foreign, replaced, unknown, pending = [release() for _ in range(7)]
+    rows: list[dict[str, object]] = [
+        {
+            "name": f"lp-{entry.generation}",
+            "description": entry.model_dump_json(),
+            "snaptime": 42,
+        }
+        for entry in (old, new, pin, foreign, replaced, unknown, pending)
+    ]
+    rows[3]["description"] = foreign.model_copy(update={"registration": 12}).model_dump_json()
+    rows[4]["snaptime"] = 100
+    rows[6]["snapstate"] = "prepare"
+    rows.extend([{"name": "lp-manual"}, {"name": "operator", "description": old.model_dump_json()}, {"name": "current"}])
+    releases = {item.generation: ReleaseWindow(item.release_build or "", 30, 50) for item in (old, foreign, replaced, pending)}
+    volume = {"rootfs": "bed:guest-root,size=2G"}
+    task = {"type": "vzdelsnapshot", "id": str(guest.vmid), "status": "stopped", "exitstatus": "OK"}
+    replies = [rows, volume, volume | rows[0], "UPID:delete", task, rows[1:]]
+    with patch.object(guest, "ask", side_effect=replies) as ask:
+        guest.prune_snapshots(facts.product, 11, new.generation, releases)
+    assert [call.args for call in ask.call_args_list if call.args[0] == "DELETE"] == [
+        ("DELETE", f"{guest.guest}/snapshot/lp-{old.generation}")
+    ]
