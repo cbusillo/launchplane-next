@@ -441,7 +441,7 @@ def reconcile_opening(store: RequestStore) -> None:
 
 
 def retry_due_opening(store: RequestStore) -> None:
-    now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+    now = datetime.now(UTC).replace(tzinfo=None)
     with store.transaction() as env:
         due = records(env, MoveRequest).search(
             [*store.on_host(), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False), ("retry_at", "<=", now)],
@@ -453,7 +453,7 @@ def retry_due_opening(store: RequestStore) -> None:
             row = records(env, MoveRequest).browse(number)
             if not held or not keep_latest_opening(row, now):
                 continue
-            retry = now + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
+            retry = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
             row.retry_at = retry
             observed_after = next(iter(store.last_turn_attempt(row["product_id"], "testing").ids), 0)
         reopen_after_read(store, number, name, retry, observed_after)
