@@ -1279,13 +1279,21 @@ class TestReleaseReviews(HttpCase):
             row.retry_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1)
             return replace(self.reading, testing=str(row.generation))
 
+        def read_displaced_production(*_args: object, **_kwargs: object) -> ReleaseReading:
+            return replace(read_while_another_retry_starts(), original="displaced")
+
         with (
             self.store.turn(str(other.name), "testing") as other_turn,
             self.store.turn(asked.product, "preview-7") as preview_turn,
-            patch.object(release_reviews, "observe", side_effect=read_while_another_retry_starts),
+            patch.object(release_reviews, "observe") as observe,
         ):
             self.assertIsNotNone(other_turn)
             self.assertIsNotNone(preview_turn)
+            observe.side_effect = read_displaced_production
+            self.assertIn(preview.id, [request.id for request in self.store.next_up()])
+            self.assertTrue(row.retry_at, "A stale read cleared the newer retry.")
+            row.retry_at = due
+            observe.side_effect = read_while_another_retry_starts
             self.assertIn(preview.id, [request.id for request in self.store.next_up()])
         replay = self.store.admit(asked, self.env.uid, "reconcile")
         result = (replay.answer or {})["release_review"]

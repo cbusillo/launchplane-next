@@ -472,13 +472,13 @@ def reopen_after_read(store: RequestStore, number: int, name: str, retry: dateti
             review_lock(row["product_id"])
             lock_lane(env, name, "testing")
             lock_requests(row)
-            has_result = opening.reading is not None or opening.refresh is not None
+            has_proof = opening.reading is not None or opening.refresh is not None
             if (
-                (has_result or row.retry_at == retry)
+                (has_proof or row.retry_at == retry)
                 and keep_latest_opening(row)
                 and next(iter(store.last_turn_attempt(row["product_id"], "testing").ids), 0) == observed_after
             ):
-                save_opening(row, opening, store)
+                save_opening(row, opening, store, claimed_retry=retry)
 
 
 def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
@@ -588,11 +588,18 @@ def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonV
     return {"review": review.ids[0]}
 
 
-def save_opening(row: MoveRequest, opening: Opening, store: RequestStore) -> None:
+def save_opening(row: MoveRequest, opening: Opening, store: RequestStore, *, claimed_retry: datetime | None = None) -> None:
     intent = records(row.env, MoveRequest).browse(opening.intent)
     if intent.stands != Stands.DONE or intent["product_id"] != row["product_id"]:
         return
-    result = store.gate.clean(opening_result(store, opening, intent))
+    result = opening_result(store, opening, intent)
+    if (
+        claimed_retry is not None
+        and intent.retry_at != claimed_retry
+        and not {"review", "standing_acceptance", "refresh"} & result.keys()
+    ):
+        return
+    result = store.gate.clean(result)
     client = intent["release_client_id"]
     intent.retry_at = (
         datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN) if opening.retry else False
