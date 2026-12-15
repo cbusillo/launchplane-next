@@ -646,11 +646,11 @@ def undo_decline(env: api.Environment, number: int) -> Result:
             change = host.change(review.change)
         if change.state != "open" or change.merged or (change.head, change.target) != (review.head, review.target):
             return waiting(DECLINE_ENDED, "Client")
-        with env.registry.cursor() as cursor:
-            journal = env(cr=cursor)
-            if not lock_repository(journal, fixture.repository_id):
+        with env.registry.cursor() as guard:
+            if not lock_repository(env(cr=guard), fixture.repository_id):
                 return waiting(REVIEW_CHANGED, "Client")
-            return reopen_declined_review(journal, number, fixture.repository_id, change)
+            with env.registry.cursor() as cursor:
+                return reopen_declined_review(env(cr=cursor), number, fixture.repository_id, change)
     except GitHostError, MergeRefused, OperationalError:
         return unknown("Could not confirm that the change is still waiting.")
 

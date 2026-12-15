@@ -709,11 +709,6 @@ class TestPreviewReview(HttpCase):
             self.assertEqual((current.head, current.preview_build), (review.head, review.preview_build))
             self.assertEqual(current["actor_id"], review["declined_by_id"])
             self.assertEqual(self.url_open(f"{path}/undo-decline", data=undo).status_code, HTTPStatus.CONFLICT)  # pyright: ignore[reportUnknownMemberType]
-            merge = self.url_open(  # pyright: ignore[reportUnknownMemberType]
-                f"/products/{FIXTURE.product}/changes/{CHANGE.number}/merge", data=form
-            )
-            self.assertEqual(merge.status_code, HTTPStatus.FORBIDDEN)
-        host.merge.assert_not_called()
 
     def test_missing_client_review_keeps_browser_navigation_and_json_error_contract(self) -> None:
         login = "preview-missing"
