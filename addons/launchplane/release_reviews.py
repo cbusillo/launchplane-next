@@ -63,6 +63,7 @@ from .reviews import (
     client_reviews,
     current_review,
     existing_decision,
+    open_rejection_incidents,
     review_lock,
     uses_standing_acceptance,
 )
@@ -715,10 +716,11 @@ def record_rejection_incident(env: api.Environment, number: int) -> bool:
 
 
 def clear_recovered_rejections(registry: Registry, stopped: Event) -> None:
+    from .rollback import observe_hotfix
+
     with registry.cursor() as cursor:
         env = api.Environment(cursor, SUPERUSER_ID, {})
-        incidents = records(env, ReleaseReview).search([("rejection_host_failed_at", "!=", False), ("decision", "=", False)])
-        pending = [(review.id, review.rejection_host_failed_at) for review in incidents]
+        pending = [(review.id, review.rejection_host_failed_at) for review in open_rejection_incidents(env)]
     for number, failed_at in pending:
         if stopped.is_set():
             return
@@ -728,11 +730,11 @@ def clear_recovered_rejections(registry: Registry, stopped: Event) -> None:
             if not review or review.decision or review.rejection_host_failed_at != failed_at:
                 continue
             try:
-                decision_reason_store(env, review)
-            except (ContainerHostError, DockerException, OSError):
+                check = observe_hotfix if review.temporary_hotfix else decision_reason_store
+                check(env, review)
+            except ContainerHostError, DockerException, OSError, ProductError, ProxyError, RecordError, Refused, Stopped:
                 continue
             review_lock(review["product_id"])
-            review.invalidate_recordset()
             if not review.decision and review.rejection_host_failed_at == failed_at:
                 review.rejection_host_failed_at = False
 

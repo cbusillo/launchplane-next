@@ -147,6 +147,20 @@ def uses_standing_acceptance(review: ReleaseReview) -> bool:
     return review.production_use == PRELAUNCH or (not review.temporary_hotfix and is_director_client(review["client_id"]))
 
 
+def open_rejection_incidents(env: api.Environment, products: list[int] | None = None) -> ReleaseReview:
+    domain = fields.Domain("rejection_host_failed_at", "!=", False) & fields.Domain("decision", "=", False)
+    if products is not None:
+        domain &= fields.Domain("product_id", "in", products)
+    return (
+        records(env, ReleaseReview)
+        .sudo()
+        .search(domain)
+        .filtered(
+            lambda review: review["client_id"] == review["product_id"]["client_id"] and not review._refusal(accepting=False)  # pyright: ignore[reportPrivateUsage]
+        )
+    )
+
+
 def current_review(reviews: ReleaseReview, product: models.BaseModel, client: models.BaseModel) -> ReleaseReview:
     candidates = reviews.search([("product_id", "=", product.id), ("client_id", "=", client.id)])
     return next(
