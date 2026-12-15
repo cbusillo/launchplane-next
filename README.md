@@ -236,11 +236,13 @@ Recovery from a failed First live switch can reopen the earlier Prelaunch site. 
 
 To roll back to an earlier Prelaunch release before going live, finish canceling any pending Client release and have the Director set **Production use** back to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 
-For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. A stale review names the person who acts next. The acceptance saves the accepted description and checked testing proof with the production request. The worker checks the recorded testing proof even if testing now serves a newer build or PBS has pruned the archive used for testing.
+For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. A stale review names the person who acts next. The acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
 
 When the Director is the recorded Client, an explicit request from testing records standing acceptance for the exact tested build on both First live release and later Live releases. The same production checks and release hold apply. If staff hold stopped the testing refresh, clear the hold and request the release again.
 
 A stateless website's review binds the verified testing build and the current production release. Changing either before acceptance requires a new review. Production still requires a checked PBS backup and LXC snapshot before the switch. See [The move](#the-move) for the release checks.
+
+PBS may prune the archive used by testing after the restore passes. The recorded restore proof still applies.
 
 If the release backup becomes unreadable before the merge, Launchplane reopens the original and records the wait. The request can continue after it verifies its PBS backup. A newer accepted review for another build can replace the waiting request once the original is serving.
 
