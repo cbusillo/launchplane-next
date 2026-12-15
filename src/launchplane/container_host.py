@@ -339,6 +339,15 @@ type RunCheck = Callable[[list[str]], Awaitable[CommandResult]]
 type AddressCheck[T] = Callable[[str, RunCheck], Awaitable[T]]
 
 
+def private_files(lane: str) -> Path:
+    setting, default = (
+        ("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", "/run/launchplane/production-settings")
+        if lane == "production"
+        else ("LAUNCHPLANE_TEST_SETTINGS_DIR", "/run/launchplane/tls/testing-settings")
+    )
+    return Path(os.getenv(setting, default)).resolve()
+
+
 class ContainerHost:
     def __init__(
         self,
@@ -916,12 +925,7 @@ class ContainerHost:
     ) -> dict[str, str]:
         if not all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", value) for value in (product, lane)):
             raise ContainerHostRefused("Invalid product or lane for private inputs.")
-        setting, default = (
-            ("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", "/run/launchplane/production-settings")
-            if lane == "production"
-            else ("LAUNCHPLANE_TEST_SETTINGS_DIR", "/run/launchplane/tls/testing-settings")
-        )
-        base = Path(os.getenv(setting, default)).resolve()
+        base = private_files(lane)
         folder = base / product / lane
         if bundle is not None:
             folder /= bundle
@@ -941,6 +945,14 @@ class ContainerHost:
             values[variable] = value
             self.secrets.note([value])
         return values
+
+    # The host operator declares a writer outside Launchplane by making this folder before the first production release.
+    @staticmethod
+    def outside_writer(product: str) -> Path | None:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", product):
+            raise ContainerHostRefused("Invalid product for an outside writer.")
+        folder = private_files("production") / product / "outside-writer"
+        return folder if folder.is_dir() else None
 
     def initialize(self, step: Initialize, by: Witness) -> None:
         found, pair = step.found, step.found.data_set

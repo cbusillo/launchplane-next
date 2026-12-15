@@ -516,6 +516,7 @@ class PretendProxy:
         self.holds_delivery = False
         self.failing: set[str] = set()
         self.planned: list[str] = []
+        self.unreplayed: set[str] = set()
         self.failing_its_kind: set[str] = set()
         self.not_answering: dict[str, str] = {}
         self.asked: list[tuple[str, str]] = []
@@ -664,6 +665,8 @@ class PretendProxy:
             for address, failure in self.not_answering.items():
                 if self.loaded_to(address) == container:
                     raise CheckFailed(failure)
+        if planned and container in self.unreplayed:
+            raise CheckFailed(f"{container}: the planned handoff did not replay the earlier connection.")
 
     def check_instance(
         self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False

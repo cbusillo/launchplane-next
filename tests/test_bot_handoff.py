@@ -1,11 +1,14 @@
 import io
 import tarfile
+from collections.abc import Iterator
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from launchplane.act import Lanes, Stopped
 from launchplane.bot_handoff import Rehearsal
+from launchplane.container_host import ContainerHost
 from launchplane.instance import InstanceState, LaneBuild
 from launchplane.product import Product
 from launchplane.steps import Outcome
@@ -240,3 +243,198 @@ def test_a_new_request_cannot_restart_from_stale_state_after_both_bots_exit() ->
     with pytest.raises(Stopped):
         check_idle_state("bot", source, target)
     reader.put_archive.assert_not_called()
+
+
+OUTSIDE_FILES = {".discord-blue-handover.json": b"session", "guilds/1.json": b"state"}
+
+
+def outside_bundle(folder: Path, files: dict[str, bytes], *, manifest: dict[str, bytes] | None = None) -> None:
+    import hashlib
+
+    stopped = folder / "stopped"
+    stopped.mkdir(parents=True)
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        for name, data in files.items():
+            member = tarfile.TarInfo(f"./{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    (stopped / "state.tar").write_bytes(payload.getvalue())
+    lines = (f"{hashlib.sha256(data).hexdigest()}  ./{name}\n" for name, data in (manifest or files).items())
+    (stopped / "SHA256SUMS").write_text("".join(lines))
+
+
+def tar_with(files: dict[str, bytes]) -> bytes:
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        for name, data in files.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    return payload.getvalue()
+
+
+def outside_host(volume: list[bytes]) -> tuple[ContainerHost, Mock]:
+    from contextlib import nullcontext
+
+    from launchplane.container_host import ContainerHost
+
+    host: Mock = Mock(spec=ContainerHost)
+    files = Mock()
+    host.bot_files.return_value = nullcontext(files)
+
+    def archived(_path: str) -> tuple[Iterator[bytes], dict[str, object]]:
+        return iter([volume[0]]), {}
+
+    files.get_archive.side_effect = archived
+
+    def placed(_path: str, archive: bytes) -> bool:
+        volume[0] = archive
+        return True
+
+    files.put_archive.side_effect = placed
+    return host, files
+
+
+def test_outside_files_are_awaited_after_the_ready_notice_and_placed_only_when_they_match_the_snapshot(
+    tmp_path: Path,
+) -> None:
+    from launchplane.bot_handoff import contents, take_outside_state
+    from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY
+
+    host, files = outside_host([tar_with({})])
+    told: list[str] = []
+
+    def operator(_seconds: float) -> None:
+        assert told == [OUTSIDE_READY]
+        outside_bundle(tmp_path, OUTSIDE_FILES)
+
+    take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did)), sleep=operator)
+    assert told == [OUTSIDE_READY, OUTSIDE_PLACED]
+    assert contents(files.put_archive.call_args.args[1]) == OUTSIDE_FILES
+
+
+def test_outside_files_placed_before_launchplane_was_ready_start_nothing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    with pytest.raises(Stopped, match="before Launchplane was ready"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(), sleep=lambda _seconds: None)
+    files.put_archive.assert_not_called()
+
+
+def test_outside_files_that_differ_from_the_snapshot_manifest_are_never_placed(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    changed = OUTSIDE_FILES | {"guilds/1.json": b"written after the snapshot"}
+    with pytest.raises(Stopped, match="snapshot"):
+        take_outside_state(
+            tmp_path, host, RELEASE, Witness(), sleep=lambda _seconds: outside_bundle(tmp_path, changed, manifest=OUTSIDE_FILES)
+        )
+    files.put_archive.assert_not_called()
+
+
+def test_a_new_request_never_takes_an_earlier_requests_leftover_files_and_bundle_as_its_own(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    host, files = outside_host([tar_with(OUTSIDE_FILES)])
+    told: list[str] = []
+    with pytest.raises(Stopped, match="earlier attempt"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did)), sleep=lambda _s: None)
+    assert not told
+    files.put_archive.assert_not_called()
+
+
+def test_a_retry_after_this_request_placed_the_files_keeps_what_its_bot_wrote_since(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({"guilds/1.json": b"the started bot wrote this"})])
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_placed=True), sleep=lambda _s: None)
+    files.put_archive.assert_not_called()
+    files.get_archive.assert_not_called()
+
+
+def test_a_retry_after_the_ready_notice_accepts_files_placed_while_the_worker_was_away(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import contents, take_outside_state
+    from launchplane.telling import OUTSIDE_PLACED
+
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    host, files = outside_host([tar_with({})])
+    told: list[str] = []
+    take_outside_state(
+        tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did), outside_ready=True), sleep=lambda _s: None
+    )
+    assert told == [OUTSIDE_PLACED]
+    assert contents(files.put_archive.call_args.args[1]) == OUTSIDE_FILES
+
+
+def test_a_retry_after_placing_but_before_recording_it_continues_without_writing_again(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+    from launchplane.telling import OUTSIDE_PLACED
+
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    host, files = outside_host([tar_with(OUTSIDE_FILES)])
+    told: list[str] = []
+    take_outside_state(
+        tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did), outside_ready=True), sleep=lambda _s: None
+    )
+    assert told == [OUTSIDE_PLACED]
+    files.put_archive.assert_not_called()
+
+
+def test_a_manifest_that_is_not_text_starts_nothing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+
+    def garbled(_seconds: float) -> None:
+        outside_bundle(tmp_path, OUTSIDE_FILES)
+        (tmp_path / "stopped" / "SHA256SUMS").write_bytes(b"\xff\xfe not text")
+
+    with pytest.raises(Stopped, match="plain text"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(), sleep=garbled)
+    files.put_archive.assert_not_called()
+
+
+def test_the_worker_restores_the_outside_handoff_from_its_own_request_record() -> None:
+    from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY
+    from launchplane.worker import outside_handoff
+
+    def kept(*events: tuple[str, str | None]) -> Mock:
+        return Mock(events=[Mock(did=did, error=error) for did, error in events])
+
+    assert outside_handoff(None) == (False, False)
+    assert outside_handoff(kept((OUTSIDE_READY, None))) == (True, False)
+    assert outside_handoff(kept((OUTSIDE_READY, None), (OUTSIDE_PLACED, "refused"))) == (True, False)
+    assert outside_handoff(kept((OUTSIDE_READY, None), (OUTSIDE_PLACED, None))) == (True, True)
+
+
+def test_a_production_volume_holding_other_files_keeps_them_and_starts_nothing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({"guilds/1.json": b"a bot already ran here"})])
+    with pytest.raises(Stopped, match="kept"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(), sleep=lambda _seconds: outside_bundle(tmp_path, OUTSIDE_FILES))
+    files.put_archive.assert_not_called()
+
+
+def test_a_cancel_while_waiting_for_the_outside_writer_starts_nothing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    with pytest.raises(Stopped, match="cancelled"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(cancel_asked=lambda: True), sleep=lambda _seconds: None)
+    files.put_archive.assert_not_called()
+
+
+def test_a_stopping_worker_leaves_the_outside_wait_without_starting_anything(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+    from launchplane.record import Interrupted
+
+    host, files = outside_host([tar_with({})])
+    with pytest.raises(Interrupted):
+        take_outside_state(tmp_path, host, RELEASE, Witness(stopping=lambda: True), sleep=lambda _seconds: None)
+    files.put_archive.assert_not_called()
