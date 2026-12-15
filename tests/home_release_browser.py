@@ -164,6 +164,9 @@ def check_release_home(origin: str, password: str, fixture: dict[str, str | int]
         row = page.get_by_role("article").filter(has_text=PRODUCT)
         reason = row.get_by_role("link", name=REASON)
         expect(row.get_by_text("Release failed", exact=True)).to_be_visible()
+        nav = page.locator(".o_main_navbar")
+        for section in ("Products", "Releases", "Hosts"):
+            expect(nav.get_by_text(section, exact=True).filter(visible=True)).to_have_count(1)
         expect(row.get_by_text(f"{fixture['serving']} still live", exact=True)).to_be_visible()
         expect(row.get_by_text("Director acts next", exact=True)).to_be_visible()
         expect(reason).to_have_attribute("href", f"/odoo/launchplane-requests/{fixture['failed']}")
