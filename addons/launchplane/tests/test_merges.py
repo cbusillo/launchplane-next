@@ -523,12 +523,14 @@ class TestPreviewReview(HttpCase):
             self.assertNotIn("/internal-only", page.text_content())
             self.assertIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in page.iter("a")])
             updated = "Check the new total."
-            pull["body"] = f"## Client test notes\n1. Open [Orders](/orders).\n2. {updated}\n\n```\n## Shipping\n```"
+            pull["body"] = (
+                f"## Client test notes\n{updated}\n\n1. Open [Orders](/orders).\n2. Add shipping.\n\n```\n## Shipping\n```"
+            )
             edited_page = self._page(path)
-            self.assertIn("/orders", edited_page.findtext(".//h1", ""))
+            self.assertEqual(edited_page.findtext(".//h1"), updated)
             edited = edited_page.text_content()
             self.assertIn("/orders", edited)
-            self.assertIn(f"2. {updated}", edited)
+            self.assertIn("2. Add shipping.", edited)
             self.assertIn("## Shipping", edited)
             pull["head"] = {"sha": LANDED}
             self.assertNotIn(updated, self._page(path).text_content())

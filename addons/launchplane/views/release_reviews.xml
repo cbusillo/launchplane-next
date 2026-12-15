@@ -33,7 +33,6 @@
                     <p t-if="row.source_link"><a t-att-href="row.source_link">See the original request</a></p>
                     <h3 t-if="row.temporary_hotfix" class="h6">Why we did this without asking first</h3>
                     <h3 t-else="" class="h6">What changed</h3>
-                    <p t-if="titles[row.id] == ''">No description was written for this change.</p>
                     <div class="text-break mb-3" t-field="row.changes"/>
                     <details class="mb-3">
                         <summary>Technical details</summary>

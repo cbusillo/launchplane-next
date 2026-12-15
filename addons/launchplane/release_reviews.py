@@ -992,17 +992,17 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
     )
 
 
-def release_title(row: ReleaseReview) -> str | None:
+def release_title(row: ReleaseReview) -> str:
     if not row.source_link:
-        return None
+        return ""
     try:
         source = RequestStore.description(row["product_id"]).publishing_source
         if source is None:
-            return None
+            return ""
         body = linked_change_body(source.repository, str(row.source_link))
-        return note_title(client_note(body)) if body is not None else None
+        return note_title(client_note(body or ""))
     except GitHostError, ProductError:
-        return None
+        return ""
 
 
 def render_review(*, number: int | None = None, reply: Reply | None = None) -> http.Response:

@@ -86,7 +86,7 @@ def linked_change_body(repository: str, source_link: str) -> str | None:
             if change.number != number or change.base.repo.full_name.casefold() != repository.casefold():
                 raise GitHostError("The git host returned a different change.")
             return change.body or ""
-    except GitHubException:
+    except GitHubException, ValidationError:
         raise GitHostError("Could not read the change note from the git host.") from None
 
 

@@ -24,6 +24,7 @@ from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
+from pydantic import ValidationError as PayloadError
 from requests import Response
 
 import launchplane.git_host as git_host
@@ -1154,8 +1155,8 @@ class TestReleaseReviews(HttpCase):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
         review = document_fromstring(page.content)
         self.assertTrue(review.findall(".//section/p[@role='alert']"))
-        self.assertIn("disabled", page.text)
-        self.assertNotIn("You should know", page.text)
+        self.assertTrue(review.findall(".//button[@value='accept'][@disabled]"))
+        self.assertFalse(review.findall(".//section//aside"))
 
     def test_stateless_release_binds_the_tested_build_and_waits_for_the_production_backup(self) -> None:
         self.product["description"] = {}
@@ -2241,6 +2242,11 @@ class TestReleaseReviews(HttpCase):
             self.assertNotEqual(missing.findtext(".//section/h2"), title)
             self.assertNotIn("Private heading", missing.text_content())
             self.assertTrue(missing.findall(".//button[@value='accept']"))
+
+            client.rest.pulls.get.side_effect = PayloadError.from_exception_data("Unreadable change response", [])
+            unavailable = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(unavailable.findtext(".//section/h2"), missing.findtext(".//section/h2"))
+            self.assertTrue(unavailable.findall(".//button[@value='accept']"))
 
             reader.reset_mock()
             review.source_link = "https://github.com/other/site/pull/37"
