@@ -58,7 +58,7 @@ from launchplane.steps import Outcome, PrepareBuild, RestoreDataSet, Switch, Swi
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
-from .. import hotfix, moves, preview_idle, release_reviews, requests, rollback, self_move
+from .. import hotfix, moves, release_reviews, requests, rollback, self_move
 from .. import inventory as monitor
 from .. import models as lane_models
 from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
@@ -1768,6 +1768,8 @@ class TestReleaseReviews(HttpCase):
             )
 
     def test_an_explicit_preview_move_wakes_idle_preview_and_can_retry_the_same_key(self) -> None:
+        from .. import preview_idle
+
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         lane = "preview-7"
         row = self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": lane})
