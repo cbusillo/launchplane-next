@@ -1039,7 +1039,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "reviews": shown,
         "titles": {row.ids[0]: release_title(row) for row in shown},
         "error": client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
-        "requests": {number: request.id for number, request in decided.items()},
+        "requests": {number: move.id for number, move in decided.items()},
         "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
         "refusals": refusals,
         "reject_refusals": {
