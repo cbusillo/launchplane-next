@@ -2697,6 +2697,38 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The rollback lost its verified release binding.")
         self.assertTrue(refreshed.invitation.snapshot.is_from_production(fixture.active))
 
+    def test_client_can_repeat_the_same_hotfix_rejection_after_rollback_stopped_before_switching(self) -> None:
+        fixture = self._rollback_fixture()
+        director = self._director()
+        review: ReleaseReview = fixture.original["release_review_id"]
+        review.write({"decision": False, "temporary_hotfix": True, "asked_by_id": director.id})
+        fixture.original.write({"asked_by_id": director.id})
+        first = self._reject_hotfix(review, fixture.active)
+        decided_at = review["decided_at"]
+        taken = self.store.take_up(first.ids[0])
+        if taken is None:
+            raise AssertionError("The rollback worker did not take the request.")
+        self.store.end(taken.attempt, Stands.FAILED, None, "The PBS backup task failed.", decided=Verdict.NONE)
+        before = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertIn("Try the rollback again", before.text)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(rollback, "observe_hotfix", return_value=(self.store, fixture.active)),
+        ):
+            answer = self._post("reject", number=review.id, reason="Orders still fail.")
+            self.assertEqual(answer.status_code, 202, answer.text)
+            second = records(self.env, MoveRequest).browse(answer.json()["request"])
+            self.assertNotEqual(second, first)
+            self.assertEqual((second["rollback_to_id"], second["rollback_of_id"]), (fixture.target, fixture.original))
+            self.assertEqual((review.decision, review["decided_at"]), ("reject", decided_at))
+            replay = self._post("reject", number=review.id, reason="Orders still fail.")
+            self.assertEqual(replay.json()["request"], second.id)
+            second.write({"stands": Stands.FAILED, "release_verdict": Verdict.NONE, "release_switch_sent": True})
+            after_switch = self._post("reject", number=review.id, reason="Orders still fail.")
+            self.assertEqual(after_switch.json()["request"], second.id)
+        after = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertNotIn("Try the rollback again", after.text)
+
     def test_second_hotfix_can_follow_an_unreviewed_one_and_keeps_the_accepted_fallback(self) -> None:
         fixture = self._rollback_fixture()
         director = self._director()

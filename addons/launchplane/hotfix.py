@@ -96,10 +96,13 @@ def check_client_decision(review: ReleaseReview, *, accepting: bool) -> MoveRequ
 
 def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, reason: str) -> Reply:
     product = str(review["product_id"].name)
-    row = check_client_decision(review, accepting=decision == "accept")
     if decision == "reject":
+        row = (
+            review._request() if review.decision else check_client_decision(review, accepting=False)  # pyright: ignore[reportPrivateUsage]
+        )
         digest = sha256(f"hotfix-rejection:{review.id}".encode()).hexdigest()
         return admit_rollback(env, product, row.ids[0], digest, env.uid, rejection=reason)
+    check_client_decision(review, accepting=True)
     actor, number = env.uid, review.ids[0]
     store, active = observe_hotfix(env, review)
     with store.transaction() as transaction:
