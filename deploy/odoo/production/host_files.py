@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -45,6 +46,17 @@ def prune(backups: Path) -> None:
                 path.unlink()
 
 
+def healthy_images(backups: Path) -> list[str]:
+    receipts = sorted(backups.glob("upgrade-*/production-result"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    images: dict[str, None] = {}
+    for receipt in receipts:
+        if match := re.match(r"launchplane production released .* image=(sha256:[0-9a-f]{64}) ", receipt.read_text()):
+            images[match[1]] = None
+            if len(images) == 2:
+                break
+    return list(images)
+
+
 def check_ports() -> None:
     ports = json.load(sys.stdin)["services"]["odoo"]["ports"]
     expected = {(8069, "8701", "127.0.0.1"), (8072, "8702", "127.0.0.1")}
@@ -58,10 +70,12 @@ def main() -> None:
             replace(Path(source), Path(target))
         case ["prune", backups]:
             prune(Path(backups))
+        case ["healthy-images", backups]:
+            sys.stdout.write(" ".join(healthy_images(Path(backups))) + "\n")
         case ["check-ports"]:
             check_ports()
         case _:
-            raise SystemExit("Supply replace SOURCE TARGET, prune BACKUPS, or check-ports.")
+            raise SystemExit("Supply replace SOURCE TARGET, prune BACKUPS, healthy-images BACKUPS, or check-ports.")
 
 
 if __name__ == "__main__":
