@@ -24,6 +24,7 @@ from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.utils import SUPERUSER_ID
 from odoo.tests import HttpCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
+from odoo.tools import SQL
 from pydantic import ValidationError as PayloadError
 from requests import Response
 
@@ -1850,6 +1851,64 @@ class TestReleaseReviews(HttpCase):
         self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
         self.assertFalse(review.decision)
 
+    def _set_review_sent(self, review: ReleaseReview, sent: datetime) -> None:
+        review.flush_recordset(["create_date"])
+        query = SQL("UPDATE launchplane_release_review SET create_date = %s WHERE id = %s", sent.replace(tzinfo=None), review.id)
+        self.env.cr.execute(query)  # pyright: ignore[reportUnknownMemberType]
+        review.invalidate_recordset(["create_date"])
+
+    def _age_review(self, review: ReleaseReview) -> None:
+        self._set_review_sent(review, datetime.now(UTC) - release_reviews.REVIEW_WINDOW - timedelta(seconds=1))
+
+    def test_an_unanswered_website_review_expires_and_releases_testing(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review["backup_id"] = False
+        with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
+            self.product["description"] = {"publisher": self.product["description"]["publisher"]}
+            self.assertEqual(self._run_move(headers, release_changes="Newer layout").status_code, 409)
+            self.product.releases_held = True
+            self._age_review(review)
+            admitted = self._run_move(headers, release_changes="Newer layout")
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
+            self.product.releases_held = False
+            proof = WebsiteInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
+            self._sign_in(self.client)
+            with (
+                patch.object(release_reviews, "call_operation", self._socket),
+                patch.object(release_reviews, "observe", return_value=replace(self.reading, proof=proof)) as observe,
+            ):
+                page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(page.findtext(".//section/p[@role='alert']"), release_reviews.REVIEW_EXPIRED)
+                answer = self._post("accept")
+                self.assertEqual(answer.status_code, 409, answer.text)
+                self.assertEqual(answer.json()["next_actor"], "Release requester")
+                observe.assert_not_called()
+        self.assertFalse(review.decision)
+
+    def test_requesting_the_same_build_renews_an_expired_website_review(self) -> None:
+        self.product["description"] = {}
+        proof = WebsiteInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
+        reading = replace(self.reading, proof=proof)
+        review = release_reviews.publish_review(self.env, self.product, reading, "New website layout")
+        self.assertEqual(release_reviews.publish_review(self.env, self.product, reading, "New website layout"), review)
+
+        self._age_review(review)
+        reopened = release_reviews.publish_review(self.env, self.product, reading, "New website layout")
+        self.assertNotEqual(reopened, review)
+        self.assertEqual(reopened["testing_id"], review["testing_id"])
+
+    def test_rejecting_an_expired_review_does_not_let_the_client_reopen_it(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review["backup_id"] = False
+        self.product["description"] = {}
+        self._age_review(review)
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self.assertEqual(self._post("reject", reason="Keep the current layout.").status_code, 200)
+            self.assertEqual(self._post("undo_rejection").status_code, 409)
+        self.assertFalse(review["reopened_review_id"])
+
     def test_queued_agent_moves_wait_for_a_later_staff_hold_before_starting(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
@@ -2739,10 +2798,7 @@ class TestReleaseReviews(HttpCase):
             number = release_reviews.prepare_review(opener.env(user=opener, su=False), self.product, BUILD, "New layout")
         review = reviews.browse(number)
         sent = datetime(2026, 12, 15, 6, 33, 47, 123456, tzinfo=UTC)
-        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
-            "UPDATE launchplane_release_review SET create_date = %s WHERE id = %s", (sent.replace(tzinfo=None), number)
-        )
-        review.invalidate_recordset(["create_date"])
+        self._set_review_sent(review, sent)
         contact = self.client["partner_id"]
         contact.tz = "America/New_York"
         self._sign_in(self.client)
