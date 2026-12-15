@@ -12,6 +12,8 @@ const statuses = {
     "Backup overdue": { rank: 1, tone: "warning" },
     "Backup unread": { rank: 1, tone: "warning" },
     Deploying: { rank: 2, tone: "info" },
+    Waiting: { rank: 3, tone: "waiting" },
+    Scheduled: { rank: 2, tone: "info" },
     "Awaiting approval": { rank: 3, tone: "waiting" },
     "Staff testing": { rank: 4, tone: "waiting" },
     "Not live": { rank: 5, tone: "idle" },

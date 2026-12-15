@@ -1118,30 +1118,25 @@ class BedLanes(Lanes):
         with self.store.turn(request.product, "production") as production:
             if production is None:
                 raise RefreshWaiting("Production is being changed. Waiting to check testing's data source.", "Lane worker")
+            active = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane).active
+            if active is None or active.data_set is None:
+                raise Waiting("The current testing data could not be identified before switching.")
+            if replica is None:
+                raise Stopped("The testing copy's production source could not be confirmed.")
+            if not replica.is_from_production(self.production_for_testing(request.product)):
+                if replica.facts.generation == request.generation:
+                    raise Stopped("Production changed during this refresh. Request a new testing refresh.")
+                raise RefreshWaiting("Production changed. Testing needs a fresh copy.", "Lane worker")
+
             with self.store.before_refresh_switch(request.lane_id) as (held, current):
                 self.check_hold(request, held)
                 if settings != current:
                     raise RefreshWaiting("The testing settings changed while the copy was checked.", "Lane worker")
-                active = (
-                    self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane).active
-                )
-                if active is None or active.data_set is None:
-                    raise Waiting("The current testing data could not be identified before switching.")
                 self.store.bind_refresh_settings(request, settings, active.data_set)
-                if replica is None:
-                    raise Stopped("The testing copy's production source could not be confirmed.")
-                if not replica.is_from_production(self.production_for_testing(request.product)):
-                    if replica.facts.generation == request.generation:
-                        raise Stopped("Production changed during this refresh. Request a new testing refresh.")
-                    raise RefreshWaiting("Production changed. Testing needs a fresh copy.", "Lane worker")
-
-                def hold_both() -> None:
-                    witness.hold()
-                    if not production():
-                        raise Interrupted("The production turn was lost before switching testing.")
-
-                hold_both()
-                return self.take(action, replace(witness, hold=hold_both))
+            witness.hold()
+            if not production():
+                raise Interrupted("The production turn was lost before switching testing.")
+            return self.take(action, witness)
 
     def refused_restore_check(self, request: Request, action: Update, replica: Snapshot | None, witness: Witness) -> None:
         witness.hold()
