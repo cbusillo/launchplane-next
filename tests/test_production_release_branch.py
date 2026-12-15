@@ -72,6 +72,7 @@ def test_only_the_passed_main_commit_reaches_the_release(tmp_path: Path, monkeyp
     production.mkdir()
     (production / "git-host.py").touch()
     (production / "host_files.py").touch()
+    shutil.copy2(RELEASE.with_name("control-backup.py"), production)
     (production / "quiet.yaml").touch()
     shutil.copy2(RELEASE, production / "release")
     executable(production.parent / "upgrade-offline", "exit 1")
@@ -163,3 +164,4 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
     assert git(remote, "rev-parse", "main") == tip
     subprocess.run([runner / "upgrade-offline"], check=True)  # noqa: S603
     assert selected.with_suffix(".new").exists()
+    assert (runner / "control-backup.py").read_bytes() == (production / "control-backup.py").read_bytes()

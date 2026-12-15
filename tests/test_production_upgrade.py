@@ -173,6 +173,8 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
     assert "r750/database r750/filestore" in executed
     assert "stop door" not in calls
     assert (installed_control / "private/release-status/needs-person").exists() == (not delay)
+    if backup_exit == 0:
+        assert not (installed_control / "offline-backups/control-backup").exists()
     locks = (installed_control / "locks").read_text().splitlines()
     assert locks[locks.index("pbs") - 1 : locks.index("pbs") + 2] == ["unlocked", "pbs", "locked"]
 

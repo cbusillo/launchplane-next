@@ -138,6 +138,7 @@ require_control_backup() {
     docker exec -i "$worker" /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" \
         "$database" "$files" "$generation" "$task" "$healthy" < "$helper" 9>&- |
         read_backup_output "$key" "$generation" 9>&- || result=$?
+    if (( result == 0 )); then rm -f "$backup_receipt"; fi
     take_lock
     if read_upgrade; then return 75; fi
     if [[ $(docker compose ps -aq odoo) != "$web" ]] ||
@@ -146,9 +147,9 @@ require_control_backup() {
         echo 'The serving control or its data changed during the release backup. This release will retry.' >&2
         return 75
     fi
-    if (( result != 75 )); then
+    if (( result != 0 && result != 75 )); then
         rm -f "$backup_receipt"
-        if (( result != 0 )); then mark_backup_refused; fi
+        mark_backup_refused
     fi
     return "$result"
 }
