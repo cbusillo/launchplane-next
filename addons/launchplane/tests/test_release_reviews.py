@@ -2325,6 +2325,9 @@ class TestReleaseReviews(HttpCase):
         return next(row for row in dashboard["rows"] if row["id"] == self.product.id)
 
     def test_rejection_outage_links_to_the_reviewed_products_helpdesk_after_alerting(self) -> None:
+        testing = records(self.env, ReleaseReview).browse(self.number)["testing_id"]
+        testing["release_client_id"] = self.other["partner_id"].id
+        self.assertFalse(testing.with_user(self.client).has_access("read"))
         other = records(self.env, Product).create(
             {"name": "another-product", "client_id": self.client["partner_id"].id, "responsible_id": self.env.uid}
         )
