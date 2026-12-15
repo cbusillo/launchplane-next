@@ -1829,7 +1829,7 @@ class TestReleaseReviews(HttpCase):
         self.product.releases_held = True
         with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
             self.assertEqual(self._run_move(headers).status_code, 409)
-            self.backup["captured_at"] = datetime.now(UTC).replace(tzinfo=None) - FRESHNESS - timedelta(seconds=1)
+            self._age_review(records(self.env, ReleaseReview).browse(self.number))
             admitted = self._run_move(headers, release_changes="Newer layout")
             self.assertEqual(admitted.status_code, 202, admitted.text)
             self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
@@ -1858,7 +1858,9 @@ class TestReleaseReviews(HttpCase):
         review.invalidate_recordset(["create_date"])
 
     def _age_review(self, review: ReleaseReview) -> None:
-        self._set_review_sent(review, datetime.now(UTC) - release_reviews.REVIEW_WINDOW - timedelta(seconds=1))
+        sent = datetime.now(UTC) - release_reviews.REVIEW_WINDOW - timedelta(seconds=1)
+        self._set_review_sent(review, sent)
+        review["invited_at"] = sent.replace(tzinfo=None)
 
     def test_an_unanswered_website_review_expires_and_releases_testing(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
@@ -2250,7 +2252,7 @@ class TestReleaseReviews(HttpCase):
             self.assertTrue(review.findall(".//button[@value='accept'][@disabled]"))
             reply = self._post("accept")
             self.assertEqual(reply.json()["next_actor"], "Release requester")
-        self.backup.write({"captured_at": datetime.now(UTC).replace(tzinfo=None) - FRESHNESS - timedelta(seconds=1)})
+        self._age_review(records(self.env, ReleaseReview).browse(self.number))
         page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
         review = document_fromstring(page.content)
         self.assertTrue(review.findall(".//section/p[@role='alert']"))
@@ -2560,8 +2562,86 @@ class TestReleaseReviews(HttpCase):
         with patch.object(release_reviews, "call_operation", self._socket):
             self.assertEqual(self._post("accept").status_code, 404)
 
-    def test_an_expired_tested_backup_refuses_acceptance(self) -> None:
-        stale = replace(self.proof.snapshot, created=datetime.now(UTC) - FRESHNESS - timedelta(seconds=1))
+    def _backup_that_aged_since_the_invitation(self) -> ReleaseReading:
+        invited = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=30)
+        snapshot = replace(self.proof.snapshot, created=invited - FRESHNESS + timedelta(minutes=1))
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review["invited_at"] = invited.replace(tzinfo=None)
+        self._set_review_sent(review, invited)
+        self.backup["captured_at"] = snapshot.created.replace(tzinfo=None)
+        return replace(self.reading, proof=replace(self.proof, snapshot=snapshot, invited_at=invited))
+
+    def test_client_can_accept_after_the_backup_ages_during_the_review(self) -> None:
+        reading = self._backup_that_aged_since_the_invitation()
+        source = self.production_source
+        candidate = source.model_copy(update={"lane": "testing", "generation": reading.testing, "build": BUILD})
+        route = LaneRoute(
+            LoadedRoute(source.container, RouteStatus.ENABLED),
+            WrittenRoute(source.container, datetime.now(UTC), "", str(source.generation)),
+        )
+        production = LaneReading(source.product, "production", route, instances=(source,))
+        testing = Mock(product=source.product, active=candidate)
+        attached = Mock(id=0, is_default=True)
+        attached.connect.return_value.secrets_seen.return_value = frozenset()
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        lanes.scratch = attached.connect.return_value
+        proof = reading.proof
+        if not isinstance(proof, InvitationBackup):
+            raise AssertionError("The review needs a verified backup fixture.")
+        lanes.scratch.lane_storage.return_value.restored_snapshot.return_value = proof.snapshot  # pyright: ignore[reportFunctionMemberAccess]
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(self.env.cr, "rollback"),
+            patch.object(release_reviews, "lane_host", return_value=attached),
+            patch.object(
+                release_reviews.ProductionStorage, "for_product", return_value=Mock(open=Mock(return_value=nullcontext(Mock())))
+            ),
+            patch.object(release_reviews, "BedLanes", return_value=lanes),
+            patch.object(
+                release_reviews, "Lanes", return_value=Mock(read=Mock(return_value=Mock(lane=Mock(return_value=production))))
+            ),
+            patch.object(release_reviews, "TraefikProxy"),
+            patch.object(lanes, "testing_for_invitation", return_value=testing),
+            patch.object(self_move, "serving_data_set", return_value=proof.data_set),
+        ):
+            response = self._post("accept")
+        self.assertEqual(response.status_code, 202, response.text)
+        row = records(self.env, MoveRequest).browse(response.json()["request"])
+        self.assertEqual(row["accepted_backup_id"], self.backup)
+        self.assertEqual(row.invited_at, proof.invited_at.replace(tzinfo=None))
+
+    def test_undo_rejection_can_accept_the_same_backup_proven_at_invitation(self) -> None:
+        reading = self._backup_that_aged_since_the_invitation()
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=reading),
+        ):
+            self.assertEqual(self._post("reject", reason="Keep the current build.").status_code, 200)
+            undone = self._post("undo_rejection")
+            self.assertEqual(undone.status_code, 200, undone.text)
+            accepted = self._post("accept", number=undone.json()["review"])
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        row = records(self.env, MoveRequest).browse(accepted.json()["request"])
+        self.assertEqual(row["accepted_backup_id"], self.backup)
+
+    def test_undo_rejection_does_not_restart_an_elapsed_invitation_window(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self.assertEqual(self._post("reject", reason="Keep the current build.").status_code, 200)
+            review = records(self.env, ReleaseReview).browse(self.number)
+            sent = datetime.now(UTC) - release_reviews.REVIEW_WINDOW - timedelta(hours=1)
+            self._set_review_sent(review, sent)
+            review["invited_at"] = sent.replace(tzinfo=None)
+            review["decided_at"] = (sent + timedelta(minutes=30)).replace(tzinfo=None)
+            reply = self._post("undo_rejection")
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertFalse(review["reopened_review_id"])
+
+    def test_a_backup_already_stale_at_invitation_refuses_acceptance(self) -> None:
+        stale = replace(self.proof.snapshot, created=self.proof.invited_at - FRESHNESS - timedelta(seconds=1))
         reading = replace(self.reading, proof=replace(self.proof, snapshot=stale))
         self._sign_in(self.client)
         with (

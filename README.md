@@ -207,7 +207,7 @@ The review records who decided, their choice and any reason. The same release ch
 
 A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
 
-An unanswered review expires at most 24 hours after it was sent. Testing can move on and the release requester can send a fresh review.
+An unanswered review expires 24 hours after the original invitation. Testing can move on and the release requester can send a fresh review. The Client can undo a rejection during the original review window.
 
 Until a Client release is committed, an explicit [Prelaunch](#words) release uses the Director's standing acceptance and the same production checks. Launchplane records the build and queues the release without asking the Client. If a hold stopped the request before standing acceptance was recorded, clear it and request the release again.
 
@@ -233,7 +233,7 @@ Recovery from a failed First live switch can reopen the earlier Prelaunch site. 
 
 To roll back to an earlier Prelaunch release before going live, finish canceling any pending Client release and have the Director set **Production use** back to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
 
-For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. A stale review names the person who acts next. The acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
+For a product with a database, the invitation gate reads the source of the checked testing data serving the requested build. If its production data is more than 24 hours old, the gate queues the existing refresh unless staff hold testing. A fresh eligible testing copy is reused without a new capture. When held, the request names the tester. Clear the hold and request a refresh. The Client gets the full review window once the tested copy passes the invitation check. Undoing a rejection keeps the proof of that same copy. Acceptance saves the accepted description and checked testing proof with the production request. The worker rechecks that proof even if testing now serves a newer build.
 
 When the Director is the recorded Client, an explicit request from testing records standing acceptance for the exact tested build on both First live release and later Live releases. The same production checks and release hold apply. If staff hold stopped the testing refresh, clear the hold and request the release again.
 
