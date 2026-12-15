@@ -35,10 +35,13 @@ class CrashWindow:
         exhausted = len(recent) >= CRASH_LIMIT
         return CrashWindow(running=not exhausted, stopped=exhausted, crashes=recent)
 
-    def request(self) -> int | None:
+    def candidates(self) -> set[int]:
         if not self.stopped or not self.crashes:
-            return None
-        suspects = set(self.crashes[0].requests).intersection(*(crash.requests for crash in self.crashes[1:]))
+            return set()
+        return set(self.crashes[0].requests).intersection(*(crash.requests for crash in self.crashes[1:]))
+
+    def request(self) -> int | None:
+        suspects = self.candidates()
         return next(iter(suspects)) if len(suspects) == 1 else None
 
 

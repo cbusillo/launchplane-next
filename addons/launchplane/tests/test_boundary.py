@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from typing import cast
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
@@ -145,10 +146,21 @@ class TestSavedOutcome(TransactionCase):
         self.assertTrue(failure.exception.code)
         serve.assert_not_called()
 
+    def test_a_crash_loop_with_multiple_recurring_requests_still_stops(self) -> None:
+        crashes = tuple(Crash(float(number), (1, 2)) for number in range(CRASH_LIMIT))
+        with (
+            patch.object(lane_worker.config, "parse_config"),
+            patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(stopped=True, crashes=crashes))),
+            patch.object(lane_worker.LaneWorker, "serve") as serve,
+        ):
+            lane_worker.LaneWorker.run([])
+        serve.assert_not_called()
+
     def test_a_credential_rollover_reopens_the_worker_without_spending_the_crash_budget(self) -> None:
         with (
             patch.object(lane_worker.config, "parse_config"),
             patch.object(lane_worker, "load_server_wide_modules") as load_modules,
+            patch.object(lane_worker, "stopping_requested", return_value=Event()),
             patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(running=True))) as restart_window,
             patch.object(lane_worker.LaneWorker, "serve", side_effect=[True, False]) as serve,
         ):
@@ -164,31 +176,29 @@ class TestSavedOutcome(TransactionCase):
             (root / "original").mkdir()
             (root / "renewed").mkdir()
             current.symlink_to("original")
-            target = Mock(credentials=current, id=1, is_default=True)
+            target = Mock(credential_files=(current,), id=1, is_default=True)
             host = ContainerHost(Mock(), "fixture-host")
             guest = Mock()
             host.guest_backup = guest
             target.connect.return_value = host
             thread = Mock()
-            stopped = Mock()
-            stopped.is_set.return_value = False
+            cancelled = Mock()
+            cancelled.is_set.return_value = False
 
             def poll(_seconds: float) -> None:
                 self.assertEqual(current.readlink(), Path("original"), "Worker stayed on the old connection.")
                 current.unlink()
                 current.symlink_to("renewed")
 
-            stopped.wait.side_effect = poll
+            cancelled.wait.side_effect = poll
             with (
-                patch.object(lane_worker, "Event", return_value=stopped),
                 patch.object(lane_worker, "Registry"),
-                patch.object(lane_worker.signal, "signal"),
                 patch.object(executor, "running_executor", return_value=nullcontext()),
                 patch.object(hosts, "discover_hosts", side_effect=[[target], []]),
                 patch.object(self_move, "BedLanes"),
                 patch.object(Worker, "start", return_value=[thread]),
             ):
-                self.assertTrue(lane_worker.LaneWorker.serve("fixture", rehearsal=True))
+                self.assertTrue(lane_worker.LaneWorker.serve("fixture", cancelled, rehearsal=True))
             thread.join.assert_called_once()
             guest.session.close.assert_called_once()
             cast(Mock, host.client.close).assert_called_once()

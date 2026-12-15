@@ -29,6 +29,25 @@ def requests_left_working(database: str) -> tuple[int, ...]:
         return ()
 
 
+def stopping_requested() -> Event:
+    stopped = Event()
+
+    def stop(_signal: int, _frame: FrameType | None) -> None:
+        stopped.set()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    return stopped
+
+
+def credential_stamp(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        current = path.stat()
+    except OSError:
+        return None
+    return current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns
+
+
 class LaneWorker(Command):
     name = "lane_worker"
 
@@ -56,17 +75,18 @@ class LaneWorker(Command):
             return
         with restart_window(lambda: requests_left_working(database)) as window:
             if window.stopped:
-                number = window.request()
-                if number is None:
-                    raise SystemExit("The lane worker reached its crash limit without a single recurring request. Restarting.")
-                log.error("The lane worker stopped at its crash limit while handling request %s.", number)
+                candidates = window.candidates()
+                if not candidates:
+                    raise SystemExit("The lane worker reached its crash limit with no recurring request. Restarting.")
+                log.error("The lane worker stopped at its crash limit with recurring requests %s.", sorted(candidates))
                 return
             load_server_wide_modules()
-            while LaneWorker.serve(database, rehearsal=rehearsal):
+            cancelled = stopping_requested()
+            while not cancelled.is_set() and LaneWorker.serve(database, cancelled, rehearsal=rehearsal):
                 log.info("Host credentials changed. Reopening lane worker connections.")
 
     @staticmethod
-    def serve(database: str, *, rehearsal: bool = False) -> bool:
+    def serve(database: str, cancelled: Event, *, rehearsal: bool = False) -> bool:
         if TYPE_CHECKING:
             from ..boundary import process_secrets
             from ..event_intake import run_wakes
@@ -93,12 +113,6 @@ class LaneWorker(Command):
         registry = cast(Registry, Registry(database))
         with ExitStack() as shutdown, running_executor():
             stopped = Event()
-
-            def stop(_signal: int, _frame: FrameType | None) -> None:
-                stopped.set()
-
-            signal.signal(signal.SIGTERM, stop)
-            signal.signal(signal.SIGINT, stop)
             source_events = None
             if not rehearsal:
                 source_events = Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True)
@@ -109,15 +123,15 @@ class LaneWorker(Command):
                 shutdown.callback(public_checks.join)
                 shutdown.callback(stopped.set)
             workers: dict[int | None, list[Thread]] = {}
-            credentials: dict[Path, Path] = {}
+            credentials: dict[Path, tuple[int, int, int, int] | None] = {}
             unreachable: set[int] = set()
-            while not stopped.is_set() and not any(current.resolve() != installed for current, installed in credentials.items()):
+            while not cancelled.is_set() and not any(credential_stamp(path) != stamp for path, stamp in credentials.items()):
                 if source_events is not None and not source_events.is_alive():
                     raise SystemExit("The source event processor stopped unexpectedly. Check the worker log.")
                 hosts = discover_hosts(registry, set(workers), unreachable)
                 for target in hosts:
                     try:
-                        installed = target.credentials.resolve()
+                        installed = {path: credential_stamp(path) for path in target.credential_files}
                         host = target.connect(process_secrets)
                     except ContainerHostError:
                         continue
@@ -131,8 +145,8 @@ class LaneWorker(Command):
                         shutdown.callback(thread.join)
                     shutdown.callback(worker.stop)
                     workers[target.id] = threads
-                    credentials[target.credentials] = installed
+                    credentials.update(installed)
                 if any(not thread.is_alive() for threads in workers.values() for thread in threads):
                     raise SystemExit("An executor thread stopped unexpectedly. Check the worker log.")
-                stopped.wait(SECONDS_BETWEEN_LOOKS)
-            return not stopped.is_set()
+                cancelled.wait(SECONDS_BETWEEN_LOOKS)
+        return not cancelled.is_set()

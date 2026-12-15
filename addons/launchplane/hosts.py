@@ -54,6 +54,15 @@ class Host:
             GuestBinding.model_validate_json(guest.read_text()) if guest.is_file() else None,
         )
 
+    @property
+    def credential_files(self) -> tuple[Path, ...]:
+        files = (self.credentials, self.credentials / "ca.pem")
+        if self.guest is None:
+            return files
+        ca = self.credentials.parent / "proxmox-ca.pem"
+        token = os.getenv("LAUNCHPLANE_PROXMOX_TOKEN_FILE")
+        return (*files, ca, Path(token)) if token else (*files, ca)
+
     def guest_backup(self, host: ContainerHost) -> GuestBackup | None:
         binding = self.guest
         if binding is None:
