@@ -227,7 +227,7 @@ class Home extends Component {
     get dashboard() {
         const rows = this.rows;
         const pinned = rows.filter((row) => rank(row.production) <= 1);
-        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0);
+        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0 || row.incidents?.length);
         attention.sort((a, b) => rank(a.state) - rank(b.state));
         const production = rows.map((row) => row.production);
         const checked = production.filter((cell) => cell.label && cell.label !== "Not live");

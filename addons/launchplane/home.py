@@ -42,6 +42,7 @@ from .people import has_group, is_watch_viewer
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
+from .reviews import ReleaseIncident
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
@@ -474,6 +475,14 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
     }
 
 
+def open_incidents(env: api.Environment, products: list[int]) -> dict[int, list[int]]:
+    incidents: dict[int, list[int]] = defaultdict(list)
+    if is_director_session(env):
+        for incident in records(env, ReleaseIncident).search([("product_id", "in", products)]):
+            incidents[incident["product_id"].id].append(incident.ids[0])
+    return incidents
+
+
 def watch_home() -> dict[str, Any] | None:
     if environ.get("LAUNCHPLANE_PUBLIC_ORIGIN") != WATCH_ORIGIN:
         return None
@@ -622,6 +631,7 @@ class HomeProduct(models.Model):
                 ]
             )
         }
+        incidents = open_incidents(self.env, products.ids)
         return {
             "rows": [
                 product_row(
@@ -634,7 +644,7 @@ class HomeProduct(models.Model):
                     backups[product.ids[0]],
                     public.get(product.ids[0]),
                 )
-                | {"changed": product.id in changed}
+                | {"changed": product.id in changed, "incidents": incidents.get(product.ids[0], [])}
                 for product in products
             ],
             "look": look,

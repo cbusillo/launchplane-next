@@ -1,4 +1,23 @@
 <odoo>
+    <record id="release_incident_form" model="ir.ui.view">
+        <field name="name">launchplane.release.incident.form</field>
+        <field name="model">launchplane.release.incident</field>
+        <field name="arch" type="xml">
+            <form string="Release incident" create="0" delete="0">
+                <sheet>
+                    <h1>Release rejection could not be recorded</h1>
+                    <p>A host could not check the Client’s rejection. Check connectivity so the Client can try again.</p>
+                    <group>
+                        <field name="active" invisible="1"/>
+                        <field name="product_id"/>
+                        <field name="review_id"/>
+                        <field name="create_date" string="Reported"/>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
     <record id="action_release_reviews" model="ir.actions.act_url">
         <field name="name">Releases</field>
         <field name="url">/release-reviews</field>

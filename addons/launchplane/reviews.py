@@ -11,6 +11,18 @@ from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
 from .requests import MoveRequest, records
 
 
+class ReleaseIncident(models.Model):
+    _name = "launchplane.release.incident"
+    _description = "Release incident"
+    _order = "id desc"
+
+    review_id = fields.Many2one("launchplane.release.review", required=True, readonly=True, ondelete="cascade")
+    product_id = fields.Many2one(related="review_id.product_id", store=True, index=True)
+    active = fields.Boolean(default=True)
+
+    _one_open = models.UniqueIndex("(review_id) WHERE active")
+
+
 class ReleaseReview(models.Model):
     _name = "launchplane.release.review"
     _description = "Release review"
