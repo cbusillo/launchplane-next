@@ -696,9 +696,10 @@ class TestPreviewReview(HttpCase):
             declined = self.url_open(f"{path}/decline", data=form)  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(declined.status_code, HTTPStatus.OK)
             undo = {"csrf_token": self.csrf_token()}
-            host.change.return_value = replace(CHANGE, state="closed")
-            closed = self.url_open(f"{path}/undo-decline", data=undo)  # pyright: ignore[reportUnknownMemberType]
-            self.assertEqual(closed.status_code, HTTPStatus.CONFLICT)
+            for unavailable in (replace(CHANGE, state="closed"), replace(CHANGE, head=LANDED)):
+                host.change.return_value = unavailable
+                refused = self.url_open(f"{path}/undo-decline", data=undo)  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(refused.status_code, HTTPStatus.CONFLICT)
             host.change.return_value = CHANGE
             reopened = self.url_open(f"{path}/undo-decline", data=undo)  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(reopened.status_code, HTTPStatus.OK)
@@ -706,7 +707,12 @@ class TestPreviewReview(HttpCase):
             self.assertTrue(review["declined_by_id"])
             self.assertFalse(current.finished or current["declined_by_id"] or current["approved_by_id"])
             self.assertEqual((current.head, current.preview_build), (review.head, review.preview_build))
+            self.assertEqual(current["actor_id"], review["declined_by_id"])
             self.assertEqual(self.url_open(f"{path}/undo-decline", data=undo).status_code, HTTPStatus.CONFLICT)  # pyright: ignore[reportUnknownMemberType]
+            merge = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                f"/products/{FIXTURE.product}/changes/{CHANGE.number}/merge", data=form
+            )
+            self.assertEqual(merge.status_code, HTTPStatus.FORBIDDEN)
         host.merge.assert_not_called()
 
     def test_missing_client_review_keeps_browser_navigation_and_json_error_contract(self) -> None:

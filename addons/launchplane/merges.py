@@ -71,6 +71,7 @@ class MergeReceipt(models.Model):
 
 REVIEW_CHANGED = "The review changed. Open the current review."
 REVIEW_ENDED = "This review has ended. Open the current review."
+DECLINE_ENDED = "This change has closed or changed. Your earlier answer stays on that version."
 ALREADY_APPROVED = "This change has already been approved."
 STALE_PREVIEW_TAB = "The preview in this tab changed. Open the current review."
 CHANGED_REPOSITORY = "The repository changed. Prepare the preview again."
@@ -224,22 +225,28 @@ def record_client_review(
             if (review.head, review.preview_build) == (change.head, build):
                 return waiting_on_review(review)
         review.write({"finished": True})
-    review = merge_receipts(env).create(
+    review = keep_client_review(env, row, fixture.repository_id, change, base, build, "Review the tested preview before merging.")
+    return waiting_on_review(review)
+
+
+def keep_client_review(
+    env: api.Environment, product: Product, repository: int, change: Change, base: str, build: str, reason: str
+) -> MergeReceipt:
+    return merge_receipts(env).create(
         {
-            "repository": str(fixture.repository_id),
-            "product_id": row.id,
-            "client_id": row["client_id"].id,
+            "repository": str(repository),
+            "product_id": product.id,
+            "client_id": product["client_id"].id,
             "change": change.number,
             "target": change.target,
             "head": change.head,
             "base": base,
             "preview_build": build,
-            "reason": "Review the tested preview before merging.",
+            "reason": reason,
             "actor_id": env.uid,
             "finished": False,
         }
     )
-    return waiting_on_review(review)
 
 
 def request_preview(env: api.Environment, row: Product, source: Publisher, fixture: MergeFixture, number: int) -> Result:
@@ -594,20 +601,32 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, *, a
         return unknown(str(error))
 
 
-def can_undo_decline(review: MergeReceipt, actor: int) -> bool:
+def is_current_decline(review: MergeReceipt) -> bool:
     return bool(
         review.finished
-        and review["declined_by_id"].id == actor
+        and review["declined_by_id"]
         and not review.landed
         and review.ids == current_review(review.env, str(review.repository), review.change).ids
     )
 
 
-def reopen_declined_review(env: api.Environment, number: int) -> Result:
+def can_undo_decline(review: MergeReceipt, actor: int) -> bool:
+    return review["declined_by_id"].id == actor and is_current_decline(review)
+
+
+def reopen_declined_review(env: api.Environment, number: int, repository: int, change: Change) -> Result:
     review = client_review(env, number)
     if not review or not review.try_lock_for_update(allow_referencing=True) or not can_undo_decline(review, env.uid):
         return waiting(REVIEW_ENDED, "Client")
-    reopened = review.copy({"finished": False, "declined_by_id": False})
+    reopened = keep_client_review(
+        env,
+        review["product_id"],
+        repository,
+        change,
+        str(review.base),
+        str(review.preview_build),
+        "The Client withdrew their decline.",
+    )
     return Result(
         "review_reopened", "The change is waiting for your answer.", "Client", status=HTTPStatus.OK, review=reopened.ids[0]
     )
@@ -626,12 +645,12 @@ def undo_decline(env: api.Environment, number: int) -> Result:
         with fixture_host(fixture, check_scope=False) as host:
             change = host.change(review.change)
         if change.state != "open" or change.merged or (change.head, change.target) != (review.head, review.target):
-            return waiting(REVIEW_ENDED, "Client")
+            return waiting(DECLINE_ENDED, "Client")
         with env.registry.cursor() as cursor:
             journal = env(cr=cursor)
             if not lock_repository(journal, fixture.repository_id):
                 return waiting(REVIEW_CHANGED, "Client")
-            return reopen_declined_review(journal, number)
+            return reopen_declined_review(journal, number, fixture.repository_id, change)
     except GitHostError, MergeRefused, OperationalError:
         return unknown("Could not confirm that the change is still waiting.")
 
@@ -690,6 +709,7 @@ def note_title(note: str | None) -> str:
 
 def show_review(review: MergeReceipt, result: Result | None = None) -> http.Response:
     note = review_note(review)
+    declined = is_current_decline(review)
     return http.request.render(  # pyright: ignore[reportUnknownMemberType]
         "launchplane.client_change_review",
         {
@@ -698,7 +718,8 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
             "title": note_title(note),
             "description": note.partition("\n")[2].strip() if note else "",
             "active": not review.finished and not review["approved_by_id"],
-            "undo_decline": can_undo_decline(review, current.env.uid),
+            "declined": declined,
+            "undo_decline": declined and review["declined_by_id"].id == current.env.uid,
             "link": ""
             if RequestStore.description(review["product_id"]).single_instance
             else preview_link(str(review["product_id"].name), review.change),
@@ -711,6 +732,7 @@ def client_answer(result: Result) -> str:
     return {
         REVIEW_CHANGED: "Go back to your list and open the change again.",
         REVIEW_ENDED: "This page is out of date. Go back to your list and open the change again.",
+        DECLINE_ENDED: DECLINE_ENDED,
         ALREADY_APPROVED: "You already said this looks right.",
         STALE_PREVIEW_TAB: "This change was updated while the page was open. Go back to your list and look again.",
         CHANGED_REPOSITORY: "The project changed on our side. Our team needs to prepare the review again.",
@@ -778,10 +800,7 @@ class Changes(http.Controller):
 
     @http.route("/change-reviews", type="http", auth="user", methods=["GET"])
     def reviews(self) -> http.Response:
-        env = current.env
-        pending = client_review(env).filtered(
-            lambda row: (not row.finished and not row["approved_by_id"]) or can_undo_decline(row, env.uid)
-        )
+        pending = client_review(current.env).filtered_domain([("finished", "=", False), ("approved_by_id", "=", False)])
         titles = {review.ids[0]: note_title(review_note(review)) for review in pending}
         return http.request.render("launchplane.client_change_reviews", {"reviews": pending, "titles": titles})  # pyright: ignore[reportUnknownMemberType]
 
