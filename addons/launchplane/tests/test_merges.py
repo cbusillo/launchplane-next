@@ -211,7 +211,7 @@ class TestMerges(TransactionCase):
             cancels=[],
         )
         snapshot = inventory.Snapshot(
-            observation.model_dump_json().encode(), {}, {(FIXTURE.product, lane): self.product.id}, {}, {}, {}
+            observation.model_dump_json().encode(), {}, {(FIXTURE.product, lane): self.product.ids[0]}, {}, {}, {}
         )
         wakes = [("lane_id", "=", registration.id), ("work", "=", Work.END_MAINTENANCE)]
         with (
@@ -227,6 +227,7 @@ class TestMerges(TransactionCase):
             read.return_value = snapshot
             answers = [self._decide(client, review, approve=approve) for approve in (True, False)]
         self.assertEqual([result.status for result in answers], [HTTPStatus.CONFLICT, HTTPStatus.CONFLICT])
+        self.assertEqual([result.next_actor for result in answers], ["Preview worker", "Preview worker"])
         self.assertFalse(review["approved_by_id"] or review["declined_by_id"] or review.finished)
         self.assertEqual(moves.search_count(wakes), 1)
         with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):

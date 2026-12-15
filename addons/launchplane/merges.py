@@ -558,8 +558,11 @@ def record_decision(env: api.Environment, number: int, *, approve: bool) -> Resu
 
 
 def wait_for_preview(env: api.Environment, product: Product, number: int, *, paused: bool) -> Result:
-    if paused and queue_wake(env, product, f"preview-{number}"):
-        return waiting(PREVIEW_WAKING, "Preview worker")
+    try:
+        if paused and queue_wake(env, product, f"preview-{number}"):
+            return waiting(PREVIEW_WAKING, "Preview worker")
+    except ContainerHostError:
+        return unknown(PREVIEW_NOT_READY)
     return waiting(PREVIEW_NOT_READY, "Client")
 
 
