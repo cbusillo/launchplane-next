@@ -109,6 +109,7 @@ Before qualifying the first build that needs the new Authentik fields, have the 
     cmp deploy/odoo/production/release "$site/production-release"
     cmp deploy/odoo/upgrade-offline "$runner/upgrade-offline"
     cmp deploy/odoo/production/host_files.py "$runner/host_files.py"
+    cmp deploy/odoo/production/control-backup.py "$runner/control-backup.py"
     cmp deploy/odoo/production/quiet.yaml "$runner/quiet.yaml"
     cmp src/launchplane/git_host.py "$runner/git-host.py"
     test -x "$runner/upgrade-offline"
@@ -120,6 +121,8 @@ Before qualifying the first build that needs the new Authentik fields, have the 
 If a check fails, leave qualification on hold. Finish any pending recovery first. At the approved release, rerun `sudo ./scripts/enable-production-release` from that checkout and repeat the checks before qualification. The timer keeps the enabled tools until a different revision serves, including across failed releases. The nightly release still performs the migration and checks the paired archive.
 
 The timer reads the nightly `bed-suite-passed` branch anonymously to find the main commit that passed the full bed suite. Newer main commits wait for another pass. The candidate must still be on main and descend from the serving revision. The timer polls the public Actions API at most every five minutes. On a verified new build it pulls the image and archives the host files from the same commit. When the control PBS binding is installed, the serving executor takes and checks a fresh PBS backup and LXC snapshot of both mounted data volumes before closing the site. While the host is busy the site stays open and the timer retries. A failed backup check leaves the site open and reports that the release needs a person. The release makes its verified offline recovery archive, updates Odoo and the sign-in setup, and checks the web and worker before opening. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
+
+The backup check leaves the control-data lock available. While the check is waiting, a retry of the same build on the same serving image, settings and mounts continues its PBS task and uses the same snapshot name. The next attempt after a release interrupted during the offline upgrade takes a new backup. Once two completed control releases have matching snapshots, the release check can remove older Launchplane-owned snapshots from that guest. PBS archives follow the host's retention.
 
 Prepare the control binding on the bed with `executor-tls/control/guest.json` and `proxmox-ca.pem` and the assigned bed credential. The binding identifies the Proxmox origin, node, storage, VM ID and hostname. The existing production path stays in place until the Director approves the live binding and credential after TK testing is in place. [Control LXC backup decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
 
@@ -206,6 +209,8 @@ The review reads the contact card when it opens. The same rules apply to website
 The review records who decided, their choice and any reason. The same release checks apply in every case.
 
 A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
+
+An unanswered review expires at most 24 hours after it was sent. Testing can move on and the release requester can send a fresh review.
 
 Until a Client release is committed, an explicit [Prelaunch](#words) release uses the Director's standing acceptance and the same production checks. Launchplane records the build and queues the release without asking the Client. If a hold stopped the request before standing acceptance was recorded, clear it and request the release again.
 

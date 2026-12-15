@@ -200,12 +200,12 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
         and not review.temporary_hotfix
         and not was_review_testing_replaced(review)
     ):
-        from .release_reviews import review_backup_expired, review_wait
+        from .release_reviews import review_wait
 
         waiting = review_wait(review, env, include_lane_work=False)
         if waiting is None:
             return "A release review awaits a decision.", "Client"
-        if waiting["error"] == RELEASE_HELD and not review_backup_expired(review):
+        if waiting["error"] == RELEASE_HELD:
             return RELEASE_HELD, "Control administrator"
     if is_testing_held(env, product.ids[0]):
         return "Staff testing is held. Clear the hold to continue this move.", "Tester"
