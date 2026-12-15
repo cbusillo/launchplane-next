@@ -240,9 +240,10 @@ class TestPublishing(TransactionCase):
         taken = self.store.take_up(earlier.id)
         if taken is None:
             raise AssertionError("The earlier testing move did not start.")
+        attempt = taken.attempt
 
         def read_lane() -> LaneReading:
-            self.assertTrue(self.store.end(taken.attempt, store.Stands.DONE, {"build": self.image}, None))
+            self.assertTrue(self.store.end(attempt, store.Stands.DONE, {"build": self.image}, None))
             return LaneReading("site", "testing", LaneRoute(None, None))
 
         publication = Publication(7, 1, self.image)
