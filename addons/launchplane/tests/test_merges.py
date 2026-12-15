@@ -341,7 +341,9 @@ class TestMerges(TransactionCase):
             other = merges.prepare_client_review(admin, FIXTURE.product, later.number)
             if other.review is None:
                 raise AssertionError(other.reason)
-            self.assertEqual(self._decide(client, merges.current_review(self.env, FIXTURE, later.number)).outcome, "approved")
+            self.assertEqual(
+                self._decide(client, merges.current_review(self.env, FIXTURE.repository_id, later.number)).outcome, "approved"
+            )
         self.request.session.uid = self.admin.ids[0]
         self.host.change.side_effect = [later, replace(later, merged=True, candidate=LANDED)]
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
@@ -654,12 +656,11 @@ class TestMerges(TransactionCase):
 
 
 class TestPreviewReview(HttpCase):
-    def test_review_shows_only_the_current_client_note_and_works_without_it(self) -> None:
-        login = "preview-client"
+    def _review_fixture(self, login: str) -> merges.MergeReceipt:
         client = review_client(self.env, login)
         partner = client["partner_id"].id
         product = records(self.env, Product).create({"name": FIXTURE.product, "client_id": partner, "responsible_id": self.env.uid})
-        review = records(self.env, merges.MergeReceipt).create(
+        return records(self.env, merges.MergeReceipt).create(
             {
                 "repository": str(FIXTURE.repository_id),
                 "product_id": product.id,
@@ -674,6 +675,11 @@ class TestPreviewReview(HttpCase):
                 "finished": False,
             }
         )
+
+    def test_review_shows_only_the_current_client_note_and_works_without_it(self) -> None:
+        login = "preview-client"
+        review = self._review_fixture(login)
+        product = review["product_id"]
         path = f"/change-reviews/{review.id}"
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         host = MergeHost(Mock(), FIXTURE)
@@ -733,6 +739,35 @@ class TestPreviewReview(HttpCase):
             private_preview = self._page(path)
             self.assertNotIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in private_preview.iter("a")])
             self.assertIn(f"{path}/approve", [form.action for form in private_preview.forms])
+
+    def test_the_client_can_withdraw_a_decline_without_approving_the_change(self) -> None:
+        login = "preview-undo"
+        review = self._review_fixture(login)
+        path = f"/change-reviews/{review.id}"
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        host = Mock(spec=MergeHost)
+        with (
+            patch.object(merges, "merge_fixture", return_value=FIXTURE),
+            patch.object(merges, "fixture_host", return_value=nullcontext(host)),
+            patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)),
+        ):
+            form = {"csrf_token": self.csrf_token(), "head": HEAD, "build": BUILD}
+            declined = self.url_open(f"{path}/decline", data=form)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(declined.status_code, HTTPStatus.OK)
+            undo = {"csrf_token": self.csrf_token()}
+            for unavailable in (replace(CHANGE, state="closed"), replace(CHANGE, head=LANDED)):
+                host.change.return_value = unavailable
+                refused = self.url_open(f"{path}/undo-decline", data=undo)  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(refused.status_code, HTTPStatus.CONFLICT)
+            host.change.return_value = CHANGE
+            reopened = self.url_open(f"{path}/undo-decline", data=undo)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(reopened.status_code, HTTPStatus.OK)
+            current = records(self.env, merges.MergeReceipt).browse(reopened.json()["review"])
+            self.assertTrue(review["declined_by_id"])
+            self.assertFalse(current.finished or current["declined_by_id"] or current["approved_by_id"])
+            self.assertEqual((current.head, current.preview_build), (review.head, review.preview_build))
+            self.assertEqual(current["actor_id"], review["declined_by_id"])
+            self.assertEqual(self.url_open(f"{path}/undo-decline", data=undo).status_code, HTTPStatus.CONFLICT)  # pyright: ignore[reportUnknownMemberType]
 
     def test_missing_client_review_keeps_browser_navigation_and_json_error_contract(self) -> None:
         login = "preview-missing"
