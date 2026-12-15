@@ -1637,7 +1637,7 @@ class RequestStore:
         RequestStore.replace_release(request)
 
     @staticmethod
-    def replace_release(request: MoveRequest) -> None:
+    def replace_release(request: MoveRequest) -> MoveRequest:
         names = (
             "product",
             "lane",
@@ -1664,6 +1664,7 @@ class RequestStore:
             {name: request[name] for name in names} | {name: request[name].id or False for name in links} | {"release_retry": True}
         )
         request.replaced_by_id = row
+        return row
 
     @staticmethod
     def last_retirement(env: api.Environment, registration: int) -> int:

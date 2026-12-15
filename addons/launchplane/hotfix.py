@@ -1,4 +1,3 @@
-from hashlib import sha256
 from http import HTTPStatus
 
 from docker.errors import DockerException
@@ -28,7 +27,7 @@ from .release_reviews import (
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
 from .reviews import ReleaseReview, existing_decision, review_lock
-from .rollback import admit_rollback, observe_hotfix, signed_in_director
+from .rollback import admit_rollback, observe_hotfix, rejection_key, signed_in_director
 from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
 
 
@@ -96,10 +95,10 @@ def check_client_decision(review: ReleaseReview, *, accepting: bool) -> MoveRequ
 
 def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, reason: str) -> Reply:
     product = str(review["product_id"].name)
-    row = check_client_decision(review, accepting=decision == "accept")
     if decision == "reject":
-        digest = sha256(f"hotfix-rejection:{review.id}".encode()).hexdigest()
-        return admit_rollback(env, product, row.ids[0], digest, env.uid, rejection=reason)
+        row = check_client_decision(review, accepting=False)
+        return admit_rollback(env, product, row.ids[0], rejection_key(review), env.uid, rejection=reason)
+    check_client_decision(review, accepting=True)
     actor, number = env.uid, review.ids[0]
     store, active = observe_hotfix(env, review)
     with store.transaction() as transaction:
