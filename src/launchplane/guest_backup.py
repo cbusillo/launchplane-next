@@ -235,12 +235,14 @@ class GuestBackup:
                 return
         raise GuestBackupError("The running data is not on a backed-up volume of the bound LXC.")
 
-    def heavy_tasks(self) -> list[GuestTask]:
+    def active_tasks(self) -> list[GuestTask]:
         data = self.ask("GET", f"{self.node}/tasks", source="active")
         if not isinstance(data, list):
             raise GuestBackupError("Proxmox did not return its active storage jobs.")
-        tasks = TypeAdapter(list[GuestTask]).validate_python(data)
-        return [task for task in tasks if task.type in HEAVY_TASKS]
+        return TypeAdapter(list[GuestTask]).validate_python(data)
+
+    def heavy_tasks(self) -> list[GuestTask]:
+        return [task for task in self.active_tasks() if task.type in HEAVY_TASKS]
 
     def start_backup(self, facts: BackupFacts) -> str | Snapshot | None:
         if archive := self.release_archive(facts):
@@ -307,10 +309,12 @@ class GuestBackup:
     def list_snapshots(self) -> list[dict[str, object]]:
         return TypeAdapter(list[dict[str, object]]).validate_python(self.ask("GET", f"{self.guest}/snapshot"))
 
-    def snapshot(self, name: str, facts: BackupFacts) -> str | None:
+    def snapshot(self, name: str, facts: BackupFacts, *, wait_for_storage: bool = False) -> str | None:
         if any(row.get("name") == name for row in self.list_snapshots()):
             self.check_snapshot(name, facts)
             return None
+        if wait_for_storage and self.heavy_tasks():
+            raise GuestSnapshotPending("Launchplane is waiting for storage jobs before taking the release snapshot.")
         task_id = self.ask("POST", f"{self.guest}/snapshot", snapname=name, description=facts.model_dump_json())
         return self.require_task(task_id)
 
@@ -400,6 +404,8 @@ class GuestBackup:
         )
         description = captured.get("description")
         if captured.get("snapstate") == "prepare":
+            if not any((task.type, task.id) == ("vzsnapshot", str(self.vmid)) for task in self.active_tasks()):
+                raise GuestBackupError("Proxmox reports a snapshot preparing with no running task. Check the LXC.")
             raise GuestSnapshotPending("Launchplane is waiting for the LXC snapshot to finish.")
         if captured.get("snapstate") or not isinstance(description, str) or description.strip() != expected:
             raise GuestBackupError("Proxmox did not report the snapshot requested for this release.")

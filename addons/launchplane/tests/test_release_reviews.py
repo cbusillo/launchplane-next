@@ -36,6 +36,7 @@ from launchplane.docker_answers import ContainerHostError, ContainerHostRefused,
 from launchplane.guest_backup import GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
+    DataSet,
     InstanceState,
     LaneBuild,
     LaneReading,
@@ -1259,7 +1260,9 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(lanes.require_release_start(accepted, active, str(release.generation), check), reading.proof)
 
     def test_checked_backup_does_not_close_production_while_another_guest_backs_up(self) -> None:
-        lane = LaneReading(self.production_source.product, "production", LaneRoute(None, None))
+        facts = self.proof.snapshot.facts
+        data = DataSet(product=facts.product, lane=facts.lane, data_set=facts.data_set, volumes=("db",), databases=(), networks=())
+        lane = LaneReading(facts.product, facts.lane, LaneRoute(None, None), data_sets=(data,))
         target = LaneBuild(product=lane.product, lane=lane.lane, build=BUILD)
         guest = Mock()
         guest.check_backup.return_value = self.proof.snapshot
@@ -1271,7 +1274,7 @@ class TestReleaseReviews(HttpCase):
             patch.object(self.store, "release_backup_task", return_value="UPID:checked-backup"),
             cast(TestCase, self).assertRaises(RefreshWaiting) as waiting,
         ):
-            serving = self.production_source.model_copy(update={"data_set": None})
+            serving = self.production_source
             lanes.require_guest_release_backup(guest, target, lane, serving, self.proof.registration, Mock(generation="release"))
         self.assertEqual(waiting.exception.actor, "Launchplane")
         guest.snapshot.assert_not_called()

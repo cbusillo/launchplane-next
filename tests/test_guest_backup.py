@@ -72,11 +72,19 @@ def test_backup_waits_for_an_active_host_storage_job(guest: GuestBackup, facts: 
     assert all(call.args[0] == "GET" for call in ask.call_args_list)
 
 
-def test_snapshot_with_pending_state_cannot_authorize_a_fold(guest: GuestBackup, facts: BackupFacts) -> None:
+@pytest.mark.parametrize("running", [True, False])
+def test_preparing_snapshot_waits_for_active_task_or_reports_stalled_storage(
+    guest: GuestBackup, facts: BackupFacts, running: bool
+) -> None:
     volumes = {"rootfs": "bed:owned-data,size=2G"}
     snapshot = volumes | {"description": facts.model_dump_json(), "snapstate": "prepare"}
-    with patch.object(guest, "ask", side_effect=[volumes, snapshot]), pytest.raises(GuestBackupUnavailable):
+    active = [{"type": "vzsnapshot", "id": str(guest.vmid)}] if running else []
+    with (
+        patch.object(guest, "ask", side_effect=[volumes, snapshot, active]),
+        pytest.raises(GuestBackupUnavailable if running else GuestBackupError) as caught,
+    ):
         guest.check_snapshot("candidate", facts)
+    assert isinstance(caught.value, GuestBackupUnavailable) is running
 
 
 def test_snapshot_refuses_a_host_bind_mount(guest: GuestBackup, facts: BackupFacts) -> None:
@@ -317,21 +325,17 @@ def test_seal_polls_its_own_snapshot_until_it_can_verify_the_merge(guest: GuestB
     storage.overlay.assert_called()
 
 
-def test_seal_waits_for_storage_and_checks_the_snapshot_before_merging(facts: BackupFacts) -> None:
-    guest = Mock()
-    guest.heavy_tasks.side_effect = [[GuestTask(type="vzclone", id="other")], GuestBackupUnavailable("Try again"), [], []]
-    guest.check_snapshot.side_effect = [GuestBackupUnavailable("Snapshot is still running"), None]
-    host = ContainerHost(Mock(), "bed")
-    host.guest_backup = guest
-    storage = Mock()
-    host.storage = storage
-    step = OverlayStep("seal", facts.data_set, "copy", facts)
-    guest.snapshot.side_effect = ["UPID:snapshot", None]
-    with patch.object(host, "require_idle_storage"):
-        for _ in range(3):
-            with pytest.raises(GuestBackupUnavailable):
-                host.overlay_step(step)
-            storage.overlay.assert_not_called()
-        host.overlay_step(step)
-    assert guest.check_snapshot.call_count == 2
-    storage.overlay.assert_called()
+def test_existing_release_snapshot_is_checked_even_when_another_guest_starts_a_backup(
+    guest: GuestBackup, facts: BackupFacts
+) -> None:
+    volumes = {"rootfs": "bed:owned-data,size=2G"}
+    snapshot = {"name": facts.snapshot_name}
+    config = volumes | {"description": facts.model_dump_json()}
+    with (
+        patch.object(guest, "list_snapshots", return_value=[snapshot]),
+        patch.object(guest, "heavy_tasks", return_value=[GuestTask(type="vzdump", id="other")]) as busy,
+        patch.object(guest, "ask", side_effect=[volumes, config]) as exchange,
+    ):
+        assert guest.snapshot(facts.snapshot_name, facts, wait_for_storage=True) is None
+    assert all(call.args[0] == "GET" for call in exchange.call_args_list)
+    busy.assert_not_called()

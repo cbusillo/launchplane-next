@@ -1191,11 +1191,9 @@ class ContainerHost:
             if guest is None:
                 raise ContainerHostRefused("Could not identify the LXC to snapshot before the merge.")
             guest.bind_data_volume(storage.filesystem())
-            if guest.heavy_tasks():
-                raise GuestBackupUnavailable("Launchplane is waiting for storage jobs to finish before the release snapshot.")
             if guest.release_archive(facts) is None:
                 raise ContainerHostRefused("Could not confirm the release's PBS backup before the merge.")
-            guest.check_snapshot(snapshot, facts, guest.snapshot(snapshot, facts))
+            guest.check_snapshot(snapshot, facts, guest.snapshot(snapshot, facts, wait_for_storage=True))
         except GuestBackupUnavailable:
             raise
         except (GuestBackupError, OSError) as error:

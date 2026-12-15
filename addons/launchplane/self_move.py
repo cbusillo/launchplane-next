@@ -431,6 +431,7 @@ class BedLanes(Lanes):
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
             capture = self.release_capture(witness, wait, reopened=reopened)
+            owns_maintenance = self.owns_maintenance(route, witness)
 
             check_host_backup = release_backup_check(
                 lambda: self.check_release_backup(
@@ -443,7 +444,7 @@ class BedLanes(Lanes):
                     first=first,
                     first_database=first and description.database is not None,
                     capture=capture,
-                    in_maintenance=route.in_maintenance,
+                    in_maintenance=owns_maintenance,
                 ),
                 save_wait,
             )
@@ -579,12 +580,12 @@ class BedLanes(Lanes):
 
     @staticmethod
     def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool, site_state: str) -> None:
-        if not in_maintenance and guest.heavy_tasks():
+        if facts.data_set and not in_maintenance and guest.heavy_tasks():
             raise RefreshWaiting(f"The release is waiting for storage jobs. {site_state}", "Launchplane")
         if not facts.data_set:
             name = facts.snapshot_name
             try:
-                guest.check_snapshot(name, facts, guest.snapshot(name, facts))
+                guest.check_snapshot(name, facts, guest.snapshot(name, facts, wait_for_storage=True))
             except GuestSnapshotPending as error:
                 raise RefreshWaiting(str(error), "Launchplane") from error
 
@@ -592,12 +593,7 @@ class BedLanes(Lanes):
     def interrupted_backup_wait(
         route: LaneRoute, verdict: Verdict, witness: Witness, check_host_backup: Callable[[], None]
     ) -> BackupRefusal | None:
-        if (
-            verdict is Verdict.NONE
-            and route.in_maintenance
-            and route.installed_by.partition(" ")[0] == witness.generation
-            and not witness.cancel_asked()
-        ):
+        if verdict is Verdict.NONE and BedLanes.owns_maintenance(route, witness) and not witness.cancel_asked():
             try:
                 check_host_backup()
             except HostBackupWaiting as error:
@@ -606,8 +602,11 @@ class BedLanes(Lanes):
 
     @staticmethod
     def release_can_start(route: LaneRoute, verdict: Verdict, witness: Witness) -> bool:
-        owns_maintenance = route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation
-        return verdict is Verdict.NONE and not owns_maintenance and not witness.cancel_asked()
+        return verdict is Verdict.NONE and not BedLanes.owns_maintenance(route, witness) and not witness.cancel_asked()
+
+    @staticmethod
+    def owns_maintenance(route: LaneRoute, witness: Witness) -> bool:
+        return route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation
 
     def original_release_instance(
         self,
