@@ -7,15 +7,25 @@ from werkzeug.exceptions import BadRequest, NotFound
 from .controllers import current
 
 
-def reported_request(identifier: str) -> models.BaseModel:
-    env = current.env
+def reported_record(model: str, identifier: str) -> models.BaseModel:
     # noinspection PyProtectedMember
-    request_id = Filing._parse_submitted_id(identifier)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
-    row = env["launchplane.request"].search([("id", "=", request_id)], limit=1)
-    if not row or not row["product_id"]:
+    number = Filing._parse_submitted_id(identifier)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+    row = current.env[model].search([("id", "=", number)], limit=1)
+    if not row:
+        raise NotFound()
+    return row
+
+
+def reported_request(identifier: str) -> models.BaseModel:
+    row = reported_record("launchplane.request", identifier)
+    if not row["product_id"]:
         raise NotFound()
     row["product_id"].check_access("read")
     return row
+
+
+def product_report_link(product: models.BaseModel) -> str:
+    return f"/new/ticket?product={product.id}"
 
 
 class RequestFiling(Filing):
@@ -24,6 +34,12 @@ class RequestFiling(Filing):
         if identifier := kw.get("move_request"):
             row = reported_request(identifier)
             values.update(move_request=row, teams=values["teams"] & row["product_id"].team_id)
+        elif identifier := kw.get("product"):
+            product = reported_record("launchplane.product", identifier)
+            teams = values["teams"] & product["team_id"]
+            if not teams:
+                raise NotFound()
+            values.update(report_product=product.id, teams=teams, ticket_team_id_required=True)
         return values
 
     def _prepare_submit_ticket_vals(self, **kw: str) -> dict[str, Any]:
@@ -33,6 +49,10 @@ class RequestFiling(Filing):
             if values.get("team_id") != row["product_id"].team_id.id:
                 raise BadRequest()
             values["launchplane_request_id"] = row.id
+        elif identifier := kw.get("product"):
+            product = reported_record("launchplane.product", identifier)
+            if values.get("team_id") != product["team_id"].id:
+                raise BadRequest()
         return values
 
 

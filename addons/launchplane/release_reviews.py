@@ -46,6 +46,7 @@ from .merges import client_note, note_title
 from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, production_id
+from .report_links import product_report_link
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, client_time, records
 from .reviews import (
@@ -68,6 +69,10 @@ from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 REVIEW_LIMIT = 4000
 RELEASE_UNAVAILABLE = "Could not confirm the release."
 DECISION_UNAVAILABLE = "Could not confirm the release decision. Retry this review."
+REJECTION_OUTAGE_MESSAGE = (
+    "We can't reach your site right now. We've been alerted automatically and we're looking into it. "
+    "Nothing changes until you answer."
+)
 RELEASE_INPUT = "Choose Accept, Release now, or Reject. Enter a reason for Release now or Reject."
 REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
@@ -1088,15 +1093,16 @@ def human_name(user: models.BaseModel) -> str:
 def render_review(*, number: int | None = None, reply: Reply | None = None) -> http.Response:
     browser_session()
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
+    body = reply.body if reply and isinstance(reply.body, dict) else {}
     shown = [row for row in reviews if (number is not None and row.decision) or row._is_current()]  # pyright: ignore[reportPrivateUsage]
     pending = [row for row in shown if not row.decision]
+    contact = product_report_link(pending[0]["product_id"]) if pending and body.get("incident_reported") is True else ""
     now = datetime.now(UTC)
     schedules = {row.id: release_schedule(row, now) for row in pending}
-    readiness = {row.id: shown_status(row) for row in pending}
+    readiness = {} if contact else {row.id: shown_status(row) for row in pending}
     refusals = {
         number: client_release_message(reading.get("error"), reading.get("next_actor")) for number, reading in readiness.items()
     }
-    body = reply.body if reply and isinstance(reply.body, dict) else {}
     release_times: dict[int, str] = {}
     for row in pending:
         at = schedules[row.id]
@@ -1111,7 +1117,10 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "requesters": {row.ids[0]: human_name(row["asked_by_id"]) for row in shown},
         "senders": {row.ids[0]: human_name(row["relayed_by_id"]) for row in shown},
         "client_time": client_time,
-        "error": client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
+        "error": REJECTION_OUTAGE_MESSAGE
+        if contact
+        else client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
+        "contact": contact,
         "requests": {number: move.id for number, move in decided.items()},
         "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
         "refusals": refusals,
