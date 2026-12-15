@@ -476,7 +476,10 @@ class RequestStore:
         proof: ReleaseInvitation,
         description: Product,
     ) -> dict[str, object]:
-        if not isinstance(proof, FirstProductionInvitation) and isinstance(proof, WebsiteInvitation) != description.stateless:
+        if (
+            not isinstance(proof, FirstProductionInvitation)
+            and isinstance(proof, WebsiteInvitation) != description.guest_backup_only
+        ):
             raise Refused("The product's database configuration changed. Request a new release review.")
         backup_id, testing_data_set = False, False
         if isinstance(proof, InvitationBackup):
@@ -517,7 +520,7 @@ class RequestStore:
         ):
             raise Refused("There is no verified production release to roll back to.")
         description = row["accepted_description"]
-        if description and product_description(description).stateless:
+        if description and product_description(description).guest_backup_only:
             if data_set is not None:
                 raise Refused("The completed website release reported an unexpected data set.")
             return None
@@ -670,7 +673,7 @@ class RequestStore:
             ):
                 raise Refused("An empty production lane needs a first Prelaunch release.")
             return FirstProductionInvitation(registration, product, build, invited)
-        if description.stateless:
+        if description.guest_backup_only:
             if backup or row.accepted_testing_data_set:
                 raise Refused("The website release has unexpected testing data.")
             return WebsiteInvitation(registration, product, build, invited)
@@ -1172,16 +1175,20 @@ class RequestStore:
                 exclusive = True
         return lane_turn(make_dsn(**parameters), product, lane, exclusive=exclusive)
 
-    def check_writer_host(self, name: str) -> None:
+    def check_writer_host(self, name: str, *, rehearsal: bool = False) -> bool:
         with self.transaction() as env:
             product = self.registration(env, name)
             if not self.description(product).single_instance:
-                return
+                return False
             lanes = records(env, LaneRegistration).search([("product_id", "=", product.id)])
-            assigned = {lane["host_id"].id or False for lane in lanes}
+            paired = rehearsal and any(
+                lane.name == "production" and not self.matches_host(lane["host_id"].id or False) for lane in lanes
+            )
+            assigned = {lane["host_id"].id or False for lane in lanes if not paired or lane.name != "production"}
             assigned.add(product["host_id"].id or False)
             if not all(self.matches_host(host) for host in assigned):
-                raise ProductError("Keep every single-instance lane on one host so the previous writer can be checked.")
+                raise ProductError("Keep all test lanes on the same host so the previous writer can be checked.")
+            return paired
 
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:

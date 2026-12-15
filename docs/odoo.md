@@ -97,7 +97,7 @@ For a fixture with a separate Client, wait for the change’s CI to pass and wei
 
 Put a plain description of the change and what to look at under `## Client test notes` in the pull request. **What changed** reads that section each time the review opens, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
 
-The Client opens **Preview reviews** and can return through **Open the preview** even after an idle pause.
+The Client opens **Changes to look at** and can return through **Open the preview** even after an idle pause.
 
 Approving records the change number, reviewed head and serving build. A stale tab cannot approve a different build. Approval has no deadline. A decline leaves the change without approval. An administrator can prepare the current preview again.
 

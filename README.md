@@ -153,7 +153,7 @@ Launchplane requires a signed-in, authorized caller to read its data. When contr
 
 An administrator posts an empty object to `/lanes/<product>/testing/refresh`. Launchplane restores the newest eligible checked PBS archive of the running production LXC into private testing storage and uses the build currently serving testing. The archive must match the serving production build, settings and data set. If there is no eligible archive at most 24 hours old, Launchplane requests a fresh backup and waits for it to be checked. Age starts at capture. Production stays open throughout the refresh. A testing copy is only for testing and new previews. It cannot prove a release backup or serve as a production rollback point.
 
-Testing stays up while the worker scrubs the copy, applies the lane's settings and checks it. The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage. The refresh request reports restore conflicts and keeps a failed verification visible until a successful check clears it.
+The worker scrubs the copy, applies the lane's settings and checks it before switching. The switch may sign people out. The worker retires the displaced data after the new copy serves, except when a hold or override keeps it. A detached snapshot remains available while an existing preview depends on it. Deleting the last dependent preview's data frees that storage. The refresh request reports restore conflicts and keeps a failed verification visible until a successful check clears it.
 
 Staff can set a testing hold. A caller who can access that product's testing lane can clear it. Use `POST /lanes/<product>/testing/hold` and `{"keep":true}` or `{"keep":false}`. A hold waits for the tester and lets maintenance proceed. An administrator can refresh over a hold by passing `{"override_reason":"The tester finished checking the data."}`. The request records the actor and reason.
 
@@ -191,15 +191,23 @@ When a product's migration leaves retired columns containing old text or binary 
 
 On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data folder. For testing refresh, prepare the invented production LXC with its existing pool token and PBS binding. Lanes and Requests show testing-copy status, holds and reasons for waiting. Home reads the host's published scheduled-backup status separately.
 
-To ask to release a product, include `"release_changes":"What changed since production"` in its testing move. A Director agent with product access can open the request directly. Include a `release_source` link to the conversation or issue when useful. The review shows who opened it, when it was opened, the reason and the exact verified build. The Client’s acceptance starts the gated release.
+## Request a release
+
+To ask to release a product, include `"release_changes":"What changed since production"` in its testing move. A Director agent with product access can open the request directly. Include a `release_source` link to the conversation or issue when useful. The review shows who opened it, when it was opened, the reason and the exact verified build. The request alone cannot start a release. The [acceptance rules](#what-cannot-be-undone-and-what-guards-it) apply to the exact build.
 
 Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone or choose **Release any time**. Clear one choice to select the other. The setting applies to all of the Client’s products.
 
-With a calendar, the review shows the next planned release time and Accept schedules the checked build for after hours. Choose **Release now** and enter a reason to start the same gated release immediately. With **Release any time**, Accept starts it immediately. If neither option is set, Accept still starts it immediately and **You should know** explains why. The review retains the Client’s choice, reason and identity.
+The review reads the contact card when it opens. The same rules apply to websites and Odoo products.
 
-A normal testing move has no release intent. A passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
+- With a calendar, the review shows the planned time. **Accept for after hours** schedules the exact build for outside business hours. To start immediately, choose **Release now** and give a reason.
+- With **Release any time**, **Accept** starts the release immediately.
+- With neither choice set, **You should know** warns above **Accept** that the release will start immediately and links to the contact card. The notice never blocks acceptance. To clear it, set the calendar or choose **Release any time** on the card.
 
-The Director sets **Production use** to **Prelaunch** before real use. A product with a committed Client release continues to require Client acceptance. An explicit prelaunch release uses the Director's standing acceptance and the same production checks. Launchplane records the build and queues the release without asking the Client. Existing registrations default to **Live**. If a hold stopped the request before standing acceptance was recorded, clear it and request the release again.
+The review records who decided, their choice and any reason. The same release checks apply in every case.
+
+A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
+
+Until a Client release is committed, an explicit [Prelaunch](#words) release uses the Director's standing acceptance and the same production checks. Launchplane records the build and queues the release without asking the Client. If a hold stopped the request before standing acceptance was recorded, clear it and request the release again.
 
 For a product's first prelaunch release, attach a separate empty production host with its LXC backup binding. Request the release from the tested build. Launchplane checks the empty lane, takes and checks the guest's PBS backup and LXC snapshot, then starts the tested build and checks it before opening the route.
 
@@ -217,7 +225,7 @@ Between rehearsals, Data Sets still lists the retained data. When the assigned h
 
 ### Go live
 
-When the product is ready for real use, the Director selects **First live release** and requests the tested build through the same testing move. The Client must accept that exact build, including when it already serves the prelaunch site. Launchplane marks the product **Live** after the gated release succeeds. Later releases keep requiring the Client's acceptance.
+When the product is ready for real use, the Director selects **First live release** and requests the tested build through the same testing move. That release needs the Client's acceptance of the exact build even if it already serves the Prelaunch site.
 
 Recovery from a failed First live switch can reopen the earlier Prelaunch site. The product stays in First live release until a production switch succeeds.
 
@@ -285,20 +293,20 @@ Transcript capture uses Gitleaks to check both the exact reply and the message i
 - **Kind:** the type of a product. What a kind needs is defined once, in that kind's shared base. For Odoo that is `odoo-devkit`.
 - **Build:** what a product's own repository produces from one commit, today a container image. Launchplane never makes a build and never supplies its inputs. It checks which repository and commit a build came from.
 - **Lane:** one place a product runs. There are three kinds.
-  - **Production:** what the Client's business runs on.
-  - **Testing:** always up, so a Client who goes to test never finds it down. It is built from production's data, with private details removed and keys for outside services removed or replaced with testing keys.
-  - **Preview:** a short-lived lane for one pull request. It is built from testing, with data cloned from testing, shared until something changes, and is paused when not in use.
+  - **Production:** the lane where the Client runs the business once the product is Live.
+  - **Testing:** always up, subject to the [single-instance handoff in decision 12](#decisions-for-the-rebuild). It is built from production's data, with private details removed and keys for outside services removed or replaced with testing keys.
+  - **Preview:** a short-lived lane serving one pull request's own build. Include a plain note about what changed so the Client knows what to check. The preview clones data from testing, shares unchanged data and pauses when idle.
 - **Web address:** what a person types to reach a lane, such as `testing.cellmechanic.com`. A lane has one. The proxy sends visits for it to one lane instance.
 - **Data set:** a lane's database server, its data and its files. Each product keeps its database in its own LXC.
-- **Lane instance:** a build running against one data set. A lane normally has one. During a release it has two for a short time. Called an instance for short where the lane is clear.
+- **Lane instance:** a build running against one data set. A lane normally has one. During a release it briefly has two, except for [single-instance products](#decisions-for-the-rebuild).
 - **Web part and background service:** a lane instance has a web part, which answers visitors at the lane's web address, and may have a background service, which does the work that runs by itself, such as scheduled tasks and outgoing mail. Only one background service of a lane runs at a time. Always written in full, never as "service" alone.
 - **Active:** the lane instance a web address currently sends visitors to.
 - **Maintenance:** a lane is in maintenance when its web address shows the back soon page and its serving data is closed to writes. A release enters maintenance before copying the data and leaves it after the candidate or the original is checked and ready.
-- **Live:** a product is Live when its Client uses production for real business. A Live site is the production lane of a Live product.
-- **Prelaunch:** a product whose production lane exists but whose Client does not yet run their business on it. Its production is not Live.
-- **Preview approval:** the Client approves a change on its pull request preview. Approval holds across updates to the default branch while the change itself stays the same. See [review and merge](docs/odoo.md#merge-a-change-on-the-bed).
-- **Acceptance:** a Client's recorded yes to one exact build. A retry of that release can reuse the acceptance.
-- **Release:** changes which build runs on production. Needs acceptance.
+- **Live:** the Director declares that the Client uses production for real business by registering a product already in use or by requesting its [first live release](#go-live). In the second case the product becomes Live only when that release succeeds. Registration defaults to Live. The production lane of a Live product is a Live site and is never disposable.
+- **Prelaunch:** before real use, only the Director can set **Production use** to **Prelaunch**. A committed Client release keeps the Client acceptance requirement.
+- **Preview approval:** the Client confirms that the change delivers what they asked for. Launchplane checks that the click matches the serving preview and records the pull request, commit and build the Client saw. Approval holds when the default branch moves if the change's own diff stays the same. Any edit to that diff requires another [review](docs/odoo.md#merge-a-change-on-the-bed). A decline never counts as approval.
+- **Acceptance:** the decision to ship one exact build. A retry of that release can reuse its acceptance.
+- **Release:** puts a build into production. It requires [acceptance](#what-cannot-be-undone-and-what-guards-it) before the switch unless the Director starts a temporary hotfix.
 - **Setting:** something that differs between lanes of the same build: addresses, secrets, sizes. A settings change keeps the same build, goes through the same move, and needs no acceptance. Anything that changes what the product does belongs in the build.
 
 Launchplane manages only products described to it. A system outside it is not Launchplane's to touch.
@@ -318,10 +326,12 @@ These protections are never removed. Follow the direction's stop boundaries when
 
 **A Live site changed without acceptance**
 
-4. Client acceptance on Client products. Which build a Live site runs changes only from the Client's acceptance of that exact build. For a product whose Client is the Director, the Director's standing direction is the acceptance.
-5. No machine promotion. No automated identity gains a right to release. Only the acceptance starts one.
+4. An ordinary release needs acceptance of the exact build. The Director's standing acceptance covers changes and releases in [Prelaunch](https://github.com/cbusillo/launchplane-next/issues/193) unless a Client release is already committed. From the first live release onward, only the Client can accept. When the Director is the Client, [his standing direction](https://github.com/cbusillo/direction/issues/194#issuecomment-7563715272) supplies that acceptance.
+5. No machine promotion. No automated identity gains the right to accept for a Client or promote a build.
 
-On a Live site the Director may ship a temporary hotfix for breakage before the Client accepts it. The Client then reviews it like any release. A rejection puts back their last accepted build through the same move, on the data as it is now, so nothing written since is lost. If that build cannot run on the current data, nothing switches, and the Director chooses between another fix and restoring the backup.
+On a Live site the Director may ship a [temporary hotfix](https://github.com/cbusillo/direction/issues/194#issuecomment-7563979913) for breakage before the Client accepts it. The Client then reviews it like any release. A rejection puts back their last accepted build through the same move, on the data as it is now, so nothing written since is lost. If that build cannot run on the current data, nothing switches, and the Director chooses between another fix and restoring the backup.
+
+A [standalone production rollback](https://github.com/cbusillo/direction/issues/194#issuecomment-7562017022) requires a fresh, recorded decision by the Director. It runs the earlier build on today's data through the same checks. On a Live site the current Client must already have accepted that build.
 
 Restoring a backup onto a Live site loses what was written since it was taken. It is always the Director's decision and never automatic.
 
@@ -342,13 +352,11 @@ After a failed public check on a database release, Launchplane checks for writes
 
 ## What Launchplane stores
 
-1. **What people decided:** product descriptions, Clients, settings and secrets, acceptances, and answers to questions.
+1. **What people decided:** product descriptions, Clients, settings and secrets, preview approvals, release decisions, and answers to questions.
 2. **What Launchplane did:** a record of every move, with when, which build, the result, the real error, and which backup belongs to it.
 3. **What is waiting on a person,** and on whom.
 
-It never stores what is running now. That is always read from the host.
-
-It does not store what should be running either. That is worked out each time from what people decided and from the product's repository: production should run the build of the latest acceptance or of a hotfix the Director started after it, testing the latest build of the main branch, and a preview the latest build of its pull request. The status page compares that with what the host reports.
+Launchplane stores neither what runs now nor what should run. The status page compares what the host reports with what people's decisions and the product's repository call for. Production follows the latest acceptance, subject to a later hotfix or rollback. Testing follows the latest build of the main branch and a preview follows its pull request's latest build.
 
 ## What Launchplane asks of a product
 
@@ -357,8 +365,10 @@ Each kind supplies its update, its quiet and active checks, and the scrub and in
 ## Who uses it
 
 - **The Director:** everything.
-- **Agents:** everything except change which build a Live site runs outside an accepted release, delete Live data, or grant access.
-- **Clients:** see their own products and accept or reject a release. A Client can stop a change and can never merge one.
+- **Agents:** everything except [accept for a Client or mark a product Live](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710), start a standalone production rollback, change which build a Live site runs outside an accepted release, delete Live data or grant access.
+- **Clients:** see their own products, approve or decline changes on previews and accept or reject releases. A Client can stop a change and can never merge one.
+
+Before merging a Client-visible change to a Live product, get the Client's [preview approval](#words). The [bed merge](docs/odoo.md#merge-a-change-on-the-bed) already asks during **First live release**. Ask last, after CI passes and the independent review has been weighed. Other changes can merge while the Client reviews. When the Director is the Client, his standing direction supplies preview approval. Testing shows the combined changes. The product's tests and Launchplane's checks verify the release. If they miss a break, add a test for it.
 
 ## Also required
 
@@ -384,9 +394,11 @@ One command, with nobody touching anything:
 
 The first step is the one exception to the finish line: it proves the tools. Ruff, the type checker, the tests, CI and inspection each catch a deliberate mistake and pass its fix.
 
-For the two-fixture Journey, record the bed booking on its issue and set the assigned `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_URL`. Run `uv run python -m tests.journey --preflight BED_CONFIG RECEIPT.jsonl` before the first pass. Then run the same command with a new receipt path and without `--preflight`. The command holds the nightly bed lock, runs Odoo first and the plain website second, and records each move and cleanup readback.
+Before booking the two-fixture Journey, compare Launchplane’s Live production lanes with the [guest registry](https://github.com/cbusillo/shiny-infra-ops/blob/main/docs/reference/containers.md) and current Proxmox inventory. Stop if a guest serves a Live Client product outside the [approved exception](https://github.com/cbusillo/launchplane-next/issues/235#issuecomment-7675926552). Follow the [bed limits](https://github.com/cbusillo/launchplane-next/issues/235#issuecomment-7634666100) and record one available pair on the Journey issue outside the nightly suite.
 
-Keep the site configuration and receipts in task evidence. The configuration names the Proxmox host and origin, node, control bed, spare guest and scratch template, scoped pool and storage, PBS guest and name, datastore and namespace, guest DNS domain, and scratch origin. It also records the reviewed running guest IDs, the GitHub automation helper, the two fixture repositories and the Journey issue. The installed control bed supplies the existing publisher, registry and Proxmox settings privately.
+Set the assigned `LAUNCHPLANE_CONTROL_SHELL`, `LAUNCHPLANE_SCRATCH_SHELL` and `LAUNCHPLANE_URL`. Run `uv run python -m tests.journey --preflight BED_CONFIG RECEIPT.jsonl` before the first pass. Then run the same command with a new receipt path and without `--preflight`. The command holds the nightly bed lock, runs Odoo first and the plain website second, and records each move and cleanup readback.
+
+Keep the site configuration and receipts in task evidence. The configuration names the Proxmox host and origin, node, control bed, spare guest and scratch template, scoped pool and storage, PBS guest and name, datastore and namespace, guest DNS domain, and scratch origin. It also records the GitHub automation helper, the two fixture repositories and the Journey issue. The installed control bed supplies the existing publisher, registry and Proxmox settings privately.
 
 If teardown kept a registry package, give the command `--retry-package-cleanup PRIOR_RECEIPT.jsonl` and a new receipt path. It rechecks the owned private package and publishes only the teardown request. A full run starts from fresh fixtures after that readback.
 
@@ -399,14 +411,13 @@ Launchplane must release its own web and worker build on a test bed through the 
 3. Start the candidate with outbound connections closed and jobs off. [Release plan](https://github.com/cbusillo/launchplane-next/issues/83)
 4. Use the [release backup sequence](docs/copying.md). The host runs regular scheduled backups. Keep the snapshot of the last healthy accepted release. [Release backup timing](https://github.com/cbusillo/direction/issues/194#issuecomment-7460452106) · [Snapshot retention](https://github.com/cbusillo/direction/issues/194#issuecomment-7464313444)
 5. Each kind supplies one scrub and an independent check. Products declare their integrations. The check runs after every testing update. Only approved test connections may return, outgoing mail stays blocked, and a failed check keeps the candidate closed. Chris, November 28, 2026, “yes”. [Scrub](https://github.com/cbusillo/direction/issues/194#issuecomment-7243840724)
-6. A requested build opens an invitation once it passes testing and refresh. A newer requested and ready build can replace an unanswered invitation. The rejection keeps the Client's words, and a retry of the same build reuses its acceptance. Chris, November 28, 2026, “agree”. [Invitations](https://github.com/cbusillo/direction/issues/194#issuecomment-7243979466)
+6. When the Client must decide, a requested build opens an invitation once it passes testing and refresh. A newer requested and ready build can replace an unanswered invitation. The rejection keeps the Client's words, and a retry of the same build reuses its acceptance. [Invitations](https://github.com/cbusillo/direction/issues/194#issuecomment-7243979466)
 7. People sign in through Authentik and Clients are matched to the product. Agents use individual machine identities and cannot accept. Only the Director marks a product Live. Chris, November 28, 2026, “Agree”. [Identity](https://github.com/cbusillo/direction/issues/194#issuecomment-7243608710)
 8. A Live settings change first takes a snapshot. A changed destination is checked privately. The earlier setting remains available. Settings changes need no acceptance. Chris, November 28, 2026, “agree”. [Live settings](https://github.com/cbusillo/direction/issues/194#issuecomment-7244710936)
 9. Testing restores the newest checked production backup, then scrubs and checks it. Production data more than 24 hours old at invitation requires a new backup. Retrying the invitation reuses its result. [Fresh testing data](https://github.com/cbusillo/direction/issues/194#issuecomment-7243956607)
-10. Testing serves until the replacement passes. The switch may sign testers out and lose unsaved work. Existing previews keep their edits. New previews copy refreshed testing. A hold has no timer. A testing override records who and why and keeps the displaced data. Chris, November 28, 2026, “agree”. [Testing and previews](https://github.com/cbusillo/direction/issues/194#issuecomment-7243871875)
+10. Except during a single-instance handoff (decision 12), testing serves until the replacement passes. The switch may sign testers out and lose unsaved work. Existing previews keep their edits. New previews copy refreshed testing. A hold has no timer. A testing override records who and why and keeps the displaced data. [Testing and previews](https://github.com/cbusillo/direction/issues/194#issuecomment-7243871875)
 11. An administrator attaches a host. Launchplane proves and switches to the replacement certificate while the existing one is valid. A person acts on renewal failure. Chris, November 28, 2026, “yes”. [Host attachment and renewal](https://github.com/cbusillo/direction/issues/194#issuecomment-7243676901)
-
-12. A [single-instance handoff](https://github.com/cbusillo/launchplane-next/issues/275#issuecomment-7684890951) pauses the other lanes, including testing. Keep those lanes on one host. A product declaring `single_instance: true` needs a private heartbeat path. A handoff checks that the previous writer has stopped and waits for a recent Discord acknowledgement and completed catch-up. If the candidate fails, the earlier build must pass the same check on current state before recovery counts. Failed checks stay visible. An outside writer must be retired separately before connecting a previously managed account.
+12. A [single-instance product](https://github.com/cbusillo/direction/issues/194#issuecomment-7684891601) runs in one lane at a time. Testing, a preview or a release check takes its turn while the other lanes show as paused. [Rehearsals](https://github.com/cbusillo/launchplane-next/issues/275#issuecomment-7684890951) leave the live bot and its token untouched. Keep those lanes on one host. A product declaring `single_instance: true` needs a private heartbeat path. Verify that the previous writer has stopped before the next connects. The private heartbeat must show a recent Discord acknowledgement and, for a planned handoff, completed catch-up. If the candidate fails, the earlier build must pass the same check on current state before recovery counts. Failed checks stay visible. An outside writer must be retired separately before connecting a previously managed account.
 
 ### Single-instance testing inputs
 
@@ -414,7 +425,7 @@ Testing and numbered previews use one testing identity from `LAUNCHPLANE_TEST_SE
 
 The proxy keeps single-instance routes on its loopback listener. Only the worker checks the private heartbeat.
 
-The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. The rehearsal path refuses production. Production still requires a separate guest, checked backups and a verified state handoff.
+The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. The throwaway Journey is the only exception to the one-host setup. Its `--rehearsal` worker can hand the testing identity to a separate verified throwaway guest. Acceptance, the snapshot and the PBS check still apply. Backups cover the release guest before handoff, excluding newer testing state. If both bots have stopped with different files and no handoff in progress, keep both copies and use a fresh isolated bed. Never use the live bot here.
 
 ## Open, and who settles it
 
@@ -425,11 +436,11 @@ The host operator supplies the approved testing files. A configured binding in a
 
 **The builder proposes in the step that needs it**
 
-- **17.** What a product description contains and where it lives.
-- **18.** Where the update and checks live for a kind other than Odoo.
-- **19.** How a running instance reports which product, lane and build it is.
-- **20.** How a build proves which repository and commit it came from.
-- **21.** What marks which instance is serving after a crash during the switch, and what Launchplane must record to finish or abandon a half-done move.
+- **17.** Beyond the product's integrations and any declared publisher, what belongs in its description and where does it live?
+- **18.** Where does a non-Odoo kind provide its update and checks, and how does Launchplane call them?
+- **19.** How does a running instance expose its fixed product, lane and build identity for Launchplane to read from the host?
+- **20.** How would another publisher prove the source repository and commit? The [current publisher](docs/odoo.md#a-build-is-a-publishing-run) ties the publishing run and commit to the [verified image digest](https://github.com/cbusillo/direction/issues/194#issuecomment-7249237848).
+- **21.** After an interrupted switch, which host facts identify the serving instance and what must Launchplane record to [finish or roll back the move](https://github.com/cbusillo/direction/issues/194#issuecomment-7264022397)?
 - **22.** How the status page shows a failed move separately from a lane's health, and what clears it.
 
 ## What exists today

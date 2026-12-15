@@ -71,7 +71,7 @@ def assignments(env: api.Environment, product: Product) -> tuple[int, int]:
 def observe(env: api.Environment, product: Product, build: str, *, inviting: bool = False) -> ReleaseReading:
     name = str(product.name)
     description = RequestStore.description(product)
-    stateless = description.stateless
+    stateless = description.guest_backup_only
     if not stateless and description.database is None:
         raise ReviewNotReady("A website with stored files needs testing restore support before release.", "Release requester")
     if not SLUG.fullmatch(name) or not DIGEST.fullmatch(build.rsplit("@", 1)[-1]):

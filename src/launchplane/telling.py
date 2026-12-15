@@ -11,6 +11,10 @@ type Tell = Callable[[str, str | None], None]
 CAPACITY_CHECK: Final = "check deployment capacity for "
 
 
+STATE_SENT: Final = "Verified the bot state on the destination guest"
+STATE_RETURNED: Final = "Verified the current bot state back on the previous guest"
+
+
 # What the gate answered a change of the route, or Docker a command. Only `changed` is a change the sender made.
 class Said(StrEnum):
     CHANGED = "changed"
@@ -43,6 +47,8 @@ class Witness:
     unmade: bool = False
     wait_for_read: Callable[[], None] | None = None
     capacity_checks: frozenset[str] = frozenset()
+    previous_stops: tuple[str, ...] = ()
+    state_sent: bool = False
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

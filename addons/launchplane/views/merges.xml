@@ -60,18 +60,20 @@
                 <h1>Have a look at this change</h1>
                 <p class="text-body-secondary"><t t-out="review.product_id.display_name"/> · Change <t t-out="review.change"/></p>
                 <p t-if="result"><strong t-out="result.reason"/><t t-if="result.next_actor"> · <t t-out="result.next_actor"/></t></p>
-                <p t-elif="active">Open the preview and try it. Does this look right to you?</p>
-                <p t-elif="review.landed">This change is in. Going live is a separate decision.</p>
-                <p t-elif="review.approved_by_id and not review.finished">Thanks. You said this looks right. Our team handles the merge.</p>
-                <p t-elif="review.declined_by_id">You marked this change as not right. It can’t go ahead with that answer.</p>
-                <p t-else="">This page is out of date. Our team needs to prepare a new preview. Nothing needed from you.</p>
+                <p t-elif="active"><t t-if="link">Open the preview and try it.</t> Does this look right to you?</p>
+                <p t-elif="review.landed">This change is in. You decide separately what goes live.</p>
+                <p t-elif="review.approved_by_id and not review.finished">Thanks. You said this looks right. We’ll take it from here.</p>
+                <p t-elif="review.declined_by_id">You marked this change as not right. It can’t go ahead with that answer.
+                    You can tell us what was wrong in <a href="/my/tickets">Helpdesk</a>.</p>
+                <p t-else="">This page is out of date. Go to <a href="/change-reviews">Changes to look at</a> to see what’s waiting for you.</p>
                 <section class="mb-3">
                     <h2 class="h5">What changed</h2>
                     <p t-if="note" class="text-break" style="white-space: pre-line" t-out="note"/>
-                    <p t-elif="note is None">We couldn’t load the description just now. You can still open the preview and answer.</p>
-                    <p t-else="">No description was written for this change. Open the preview to see it.</p>
+                    <p t-elif="note is None">We couldn’t load the description just now.</p>
+                    <p t-else="">No description was written for this change.</p>
                 </section>
-                <p><a t-att-href="link">Open the preview</a></p>
+                <p t-if="link"><a t-att-href="link">Open the preview</a></p>
+                <p t-else="">This preview has no web page. Check it where it runs.</p>
                 <form t-if="active" method="post" t-attf-action="/change-reviews/#{review.id}/approve">
                     <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                     <input type="hidden" name="head" t-att-value="review.head"/>
