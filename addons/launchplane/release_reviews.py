@@ -68,6 +68,8 @@ from .self_move import BedLanes, InvitationRefresh
 from .store import RequestStore, lock_lane, lock_requests, try_lane_turn, was_review_testing_replaced
 
 REVIEW_LIMIT = 4000
+REVIEW_WINDOW = timedelta(hours=24)
+REVIEW_EXPIRED = "This release review expired. Ask the person who requested the release to send it again."
 RELEASE_UNAVAILABLE = "Could not confirm the release."
 DECISION_UNAVAILABLE = "Could not confirm the release decision. Retry this review."
 RELEASE_UNDO_ENDED = "This release is no longer waiting for a new answer."
@@ -278,6 +280,7 @@ def publish_review(
         and hotfix_actor is None
         and not pending.temporary_hotfix
         and not pending.decision
+        and not review_expired(pending)
         and pending.build == proof.build
         and (pending.baseline or "") == reading.baseline
         and pending["client_id"] == product["client_id"]
@@ -729,11 +732,14 @@ def unavailable_decision(env: api.Environment, number: int, decision: str, error
 
 
 def can_undo_rejection(review: ReleaseReview, actor: int) -> bool:
+    decided = review["decided_at"]
     return bool(
         review.decision == "reject"
         and not review.temporary_hotfix
         and not review["reopened_review_id"]
         and review["decided_by_id"].id == actor
+        and isinstance(decided, datetime)
+        and not review_expired(review, decided.replace(tzinfo=UTC))
         and not review._refusal(accepting=False)  # pyright: ignore[reportPrivateUsage]
         and not was_review_testing_replaced(review)
     )
@@ -852,16 +858,20 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
     return replace(proof, invited_at=invited.replace(tzinfo=UTC))
 
 
-def review_backup_expired(review: ReleaseReview) -> bool:
-    if not review["backup_id"]:
-        return False
-    captured = review["backup_id"]["captured_at"]
-    return not isinstance(captured, datetime) or captured.replace(tzinfo=UTC) + FRESHNESS < datetime.now(UTC)
+def review_expired(review: ReleaseReview, at: datetime | None = None) -> bool:
+    sent = review["create_date"]
+    return not isinstance(sent, datetime) or sent.replace(tzinfo=UTC) + REVIEW_WINDOW <= (at or datetime.now(UTC))
 
 
 def check_review_age(review: ReleaseReview) -> None:
-    if review_backup_expired(review):
-        raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
+    if review.temporary_hotfix:
+        return
+    if not review.decision and review_expired(review):
+        raise ReviewNotReady(REVIEW_EXPIRED, "Release requester")
+    if backup := review["backup_id"]:
+        captured = backup["captured_at"]
+        if not isinstance(captured, datetime) or captured.replace(tzinfo=UTC) + FRESHNESS < datetime.now(UTC):
+            raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
 
 
 def refusal_actor(refusal: str) -> str:
@@ -881,17 +891,20 @@ def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_wor
     if review["product_id"]["client_id"] != review["client_id"] or uses_standing_acceptance(review):
         changed: dict[str, JsonValue] = {"error": REVIEW_CLIENT_CHANGED, "next_actor": "Release requester"}
         return changed
-    if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
+    refusal = review._refusal(accepting=True)  # pyright: ignore[reportPrivateUsage]
+    if refusal in (None, RELEASE_HELD):
+        try:
+            check_review_age(review)
+        except ReviewNotReady as error:
+            status: dict[str, JsonValue] = {"error": str(error), "next_actor": error.actor}
+            return status
+    if refusal:
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
     if review.temporary_hotfix:
         return None
     if include_lane_work and (blocker := release_blocker(release_work(review), str(review.build))):
         wait = lane_work_wait(blocker, env)
         return {"error": str(wait), "next_actor": wait.actor}
-    try:
-        check_review_age(review)
-    except ReviewNotReady as error:
-        return {"error": str(error), "next_actor": error.actor}
     return None
 
 
@@ -1149,6 +1162,7 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
     message = {
         RELEASE_HELD: "Releases are on hold right now. Nothing needed from you.",
         RELEASE_USE_CHANGED: "This review is out of date because the way your live site is used changed.",
+        REVIEW_EXPIRED: REVIEW_EXPIRED,
         REVIEW_CLIENT_CHANGED: "This review is out of date because the person who reviews releases changed.",
         REVIEW_REPLACED: "A newer release replaced this one. Go back to your list to see it.",
         RELEASE_SWITCHING: "Too late to reject. This release is already going live. If something is wrong, tell us right away.",
