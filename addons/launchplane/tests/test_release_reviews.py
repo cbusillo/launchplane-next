@@ -58,7 +58,7 @@ from launchplane.steps import Outcome, PrepareBuild, RestoreDataSet, Switch, Swi
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
-from .. import hotfix, moves, release_reviews, requests, rollback, self_move
+from .. import hotfix, moves, preview_idle, release_reviews, requests, rollback, self_move
 from .. import inventory as monitor
 from .. import models as lane_models
 from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
@@ -1766,6 +1766,34 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(
                 records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("lane", "=", "preview-37")])
             )
+
+    def test_an_explicit_preview_move_wakes_idle_preview_and_can_retry_the_same_key(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        lane = "preview-7"
+        row = self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": lane})
+        requests = records(self.env, MoveRequest)
+        requests.create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": lane,
+                "lane_id": row.id,
+                "work": Work.BEGIN_MAINTENANCE,
+                "stands": Stands.DONE,
+                "preview_idle_before": datetime.now(UTC).replace(tzinfo=None),
+            }
+        )
+        target = Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
+        with self._routine_publisher() as (_, auth), patch.object(preview_idle, "lane_host", return_value=target):
+            headers = auth | {"Idempotency-Key": "wake-then-move"}
+            waking = self._run_move(headers, lane)
+            self.assertEqual(waking.status_code, 409, waking.text)
+            self.assertEqual(waking.json()["next_actor"], "Preview worker")
+            [wake] = requests.search([("lane_id", "=", row.id), ("work", "=", Work.END_MAINTENANCE)])
+            wake.stands = Stands.DONE
+            admitted = self._run_move(headers, lane)
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            self.assertEqual(requests.browse(admitted.json()["id"]).build, BUILD)
 
     def test_routine_agent_cannot_replace_release_work(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"

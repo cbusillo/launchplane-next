@@ -35,7 +35,15 @@ from .reports import Product as ProductRecord
 from .requests import MoveRequest, RequestKey, as_request, is_routine_lane, records, release_bound, with_history
 from .reviews import ReleaseReview
 from .self_move import BedLanes
-from .store import RequestStore, lock_request_key, lock_requests, retirement_source, set_testing_hold, waits_for_release_window
+from .store import (
+    PreviewMoveNeedsWake,
+    RequestStore,
+    lock_request_key,
+    lock_requests,
+    retirement_source,
+    set_testing_hold,
+    waits_for_release_window,
+)
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")
 
@@ -181,7 +189,14 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.
         gate = read_admission_gate(env, asked.product, asked.lane, target, release=asked.release_changes is not None)
         env.cr.rollback()
         store = RequestStore(env.registry, gate, host_id=target.id, default=target.is_default)
-        admitted = store.admit(asked, actor, key, release_scope=release_scope, agent=agent)
+        try:
+            admitted = store.admit(asked, actor, key, release_scope=release_scope, agent=agent)
+        except PreviewMoveNeedsWake as paused:
+            from .preview_idle import queue_wake
+
+            product = records(env, ProductRecord).browse(paused.product_id)
+            queue_wake(env, product, asked.lane)
+            return json_response({"error": str(paused), "next_actor": "Preview worker"}, HTTPStatus.CONFLICT)
         from .release_reviews import project_review_answer
 
         admitted = admitted.model_copy(update={"answer": gate.clean(project_review_answer(env, admitted.id, admitted.answer))})

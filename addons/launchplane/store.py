@@ -283,7 +283,26 @@ class EventUnchanged(Exception):
 
 
 class PreviewPaused(EventUnchanged):
-    pass
+    def __init__(self, newer_build: bool) -> None:
+        self.newer_build = newer_build
+
+
+class PreviewMoveNeedsWake(Refused):
+    def __init__(self, product_id: int) -> None:
+        self.product_id = product_id
+        super().__init__("The preview is waking. Retry this move when it opens.")
+
+
+def require_awake_preview(env: api.Environment, product: ProductRecord, asked: Asked, description: Product, *, event: bool) -> None:
+    from .preview_idle import is_paused_preview
+
+    if (
+        not event
+        and asked.work == Work.MOVE
+        and not description.single_instance
+        and is_paused_preview(env, product.ids[0], asked.lane)
+    ):
+        raise PreviewMoveNeedsWake(product.ids[0])
 
 
 @dataclass(frozen=True)
@@ -1242,6 +1261,7 @@ class RequestStore:
                 )
             )[:1]
             if not matching:
+                require_awake_preview(env, product, asked, description, event=event is not None)
                 waiting = replace_waiting(active, asked.work, agent=agent)
                 matching = self.new_request(env, asked, product, description, by, build, event=event is not None, agent_move=routine)
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching

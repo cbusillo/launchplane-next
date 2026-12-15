@@ -215,15 +215,31 @@ class TestMerges(TransactionCase):
             retry = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
             self.assertEqual(retry.next_actor, "Preview worker")
 
-    def test_a_paused_preview_asks_the_administrator_to_open_it(self) -> None:
+    def test_preparing_review_wakes_an_idle_preview_before_asking_the_client(self) -> None:
         self._assign_client()
+        lane = f"preview-{CHANGE.number}"
+        registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
+        requests = records(self.env, MoveRequest)
+        requests.create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": lane,
+                "lane_id": registration.id,
+                "work": Work.BEGIN_MAINTENANCE,
+                "stands": Stands.DONE,
+                "preview_idle_before": datetime.now(UTC).replace(tzinfo=None),
+            }
+        )
+        host = hosts.Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
         with (
-            patch.object(merges, "read_preview", return_value=PreviewReading("")),
-            patch.object(merges, "is_paused_preview", return_value=True),
+            patch.object(merges, "read_preview", return_value=PreviewReading("", paused=True)),
+            patch.object(preview_idle, "lane_host", return_value=host),
         ):
             result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
-        self.assertEqual(result.next_actor, "Administrator")
-        self.assertFalse(pending_wakes(self.env.registry))
+        self.assertEqual(result.next_actor, "Preview worker")
+        self.assertEqual(requests.search_count([("lane_id", "=", registration.id), ("work", "=", Work.END_MAINTENANCE)]), 1)
+        self.assertEqual(len(pending_wakes(self.env.registry)), 1)
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
 
     def test_either_answer_wakes_the_sleeping_preview_without_recording_a_decision(self) -> None:
