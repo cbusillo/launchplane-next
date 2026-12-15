@@ -6,13 +6,6 @@
     </record>
     <menuitem id="menu_release_reviews" parent="menu_launchplane" action="action_release_reviews"
               groups="group_client,group_director,base.group_system" sequence="3"/>
-    <record id="client_release_menu" model="ir.access">
-        <field name="name">Client release navigation</field>
-        <field name="model_id" ref="base.model_ir_ui_menu"/>
-        <field name="group_id" ref="group_client"/>
-        <field name="operation">r</field>
-        <field name="domain" eval="&quot;[('id', '=', %d)]&quot; % ref('menu_release_reviews')"/>
-    </record>
 
     <template id="release_review_page" name="Release review">
         <t t-call="portal.frontend_layout">

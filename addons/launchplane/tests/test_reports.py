@@ -282,8 +282,10 @@ class TestReports(HttpCase):
             self.assertCountEqual(
                 menus["root"]["children"], (launchplane | self.env.ref("helpdesk_mgmt.helpdesk_ticket_main_menu")).ids
             )
-            allowed = self.env.ref("launchplane.menu_decisions") | self.env.ref("launchplane.menu_release_reviews")
+            reviews = self.env.ref("launchplane.menu_change_reviews")
+            allowed = self.env.ref("launchplane.menu_decisions") | self.env.ref("launchplane.menu_release_reviews") | reviews
             self.assertCountEqual(menus[str(launchplane.id)]["children"], allowed.ids)
+            self.assertEqual(self._open("/change-reviews").status_code, 200)
         observer = self._make_user("reports.unassigned", "base.group_user")
         self._sign_in(observer)
         team_ids = [product["team_id"].id for _, product in self.accounts]

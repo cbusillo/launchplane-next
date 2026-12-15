@@ -13,6 +13,13 @@
     </record>
     <menuitem id="menu_change_reviews" parent="menu_launchplane" action="action_change_reviews"
               groups="group_client" sequence="5"/>
+    <record id="client_release_menu" model="ir.access">
+        <field name="name">Client review navigation</field>
+        <field name="model_id" ref="base.model_ir_ui_menu"/>
+        <field name="group_id" ref="group_client"/>
+        <field name="operation">r</field>
+        <field name="domain" eval="&quot;[('id', 'in', [%d, %d])]&quot; % (ref('menu_release_reviews'), ref('menu_change_reviews'))"/>
+    </record>
     <template id="merge_change" name="Merge a change">
         <t t-call="portal.portal_layout">
             <div class="container py-4">
