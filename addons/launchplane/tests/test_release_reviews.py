@@ -2409,7 +2409,7 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
-            patch.object(release_reviews, "rejection_store", side_effect=ContainerHostError("Private host detail")),
+            patch.object(release_reviews, "decision_reason_store", side_effect=ContainerHostError("Private host detail")),
         ):
             for _ in range(2):
                 reply = self._post("reject", reason=note)
@@ -2448,7 +2448,7 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", wraps=self._socket) as operation,
-            patch.object(release_reviews, "rejection_store", side_effect=ContainerHostError("Host unavailable")),
+            patch.object(release_reviews, "decision_reason_store", side_effect=ContainerHostError("Host unavailable")),
         ):
             with patch.object(release_reviews, "record_rejection_incident", return_value=False):
                 unconfirmed = self._post("reject", reason="Keep this version", accept="text/html")
