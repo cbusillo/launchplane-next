@@ -2438,7 +2438,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(perform_for_actor(self.env(user=actor), call).status, 401)
         decide.assert_not_called()
 
-    def test_rejecting_a_second_review_blocks_the_queued_build(self) -> None:
+    def test_undo_rejection_does_not_resume_the_earlier_accepted_build(self) -> None:
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
@@ -2456,6 +2456,28 @@ class TestReleaseReviews(HttpCase):
         self.assertIn("rejected", self.store.release_permission(str(row.generation)) or "")
         self.product.write({"releases_held": False})
         self.assertIn("rejected", self.store.release_permission(str(row.generation)) or "")
+
+        row.write({"stands": Stands.WORKING})
+        with patch.object(release_reviews, "call_operation", self._socket):
+            busy = self._post("undo_rejection", number=another)
+            self.assertEqual(busy.status_code, 409, busy.text)
+            row.write({"stands": Stands.WAITING})
+            undone = self._post("undo_rejection", number=another)
+            self.assertEqual(undone.status_code, 200, undone.text)
+            self.assertEqual(self._post("reject", number=another, reason="Keep the current build").status_code, 409)
+        row.invalidate_recordset()
+        rejected = records(self.env, ReleaseReview).browse(another)
+        reopened = records(self.env, ReleaseReview).browse(undone.json()["review"])
+        self.assertEqual(rejected.decision, "reject")
+        self.assertFalse(reopened.decision)
+        self.assertEqual((reopened.build, reopened["testing_id"]), (rejected.build, rejected["testing_id"]))
+        self.assertEqual(row.stands, Stands.CANCELLED)
+        self.assertFalse(records(self.env, MoveRequest).search_count([("release_review_id", "=", reopened.id)]))
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            self.assertEqual(self._post("accept", number=reopened.ids[0]).status_code, 202)
 
     def test_rejection_is_refused_after_dispatch_even_without_a_host_reply(self) -> None:
         self._sign_in(self.client)

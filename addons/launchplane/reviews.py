@@ -38,6 +38,7 @@ class ReleaseReview(models.Model):
     decided_by_id = fields.Many2one("res.users", ondelete="restrict")
     decided_at = fields.Datetime()
     rejection_host_failed_at = fields.Datetime(readonly=True, copy=False)
+    rejection_undone_at = fields.Datetime(readonly=True, copy=False)
 
     def _is_current(self) -> bool:
         return self.ids == current_review(self, self["product_id"], self["client_id"]).ids
@@ -52,6 +53,7 @@ class ReleaseReview(models.Model):
                     ("client_id", "=", self["client_id"].id),
                     ("build", "=", self.build),
                     ("decision", "=", "reject"),
+                    ("rejection_undone_at", "=", False),
                 ],
                 limit=1,
             )
@@ -173,6 +175,8 @@ def client_reviews(env: api.Environment) -> ReleaseReview:
 
 
 def existing_decision(review: ReleaseReview, actor: int, decision: str, reason: str, *, release_now: bool = False) -> bool:
+    if review.rejection_undone_at:
+        raise Refused(REVIEW_REPLACED)
     if not review.decision:
         return False
     if (

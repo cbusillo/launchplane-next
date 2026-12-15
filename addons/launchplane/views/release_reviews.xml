@@ -46,6 +46,11 @@
                         <p t-if="row.reason" t-field="row.reason"/>
                         <p t-if="row.release_now">Release right away was chosen.</p>
                         <a t-if="requests.get(row.id)" t-attf-href="/odoo/launchplane-requests/#{requests[row.id]}">See how the release is going</a>
+                        <form t-if="row.id in undo_rejections" class="mt-2" method="post"
+                              t-attf-action="/release-reviews/#{row.id}/decision">
+                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                            <button class="btn btn-secondary" name="decision" value="undo_rejection">Undo rejection</button>
+                        </form>
                         <form t-if="row.id in retry_rejections" class="mt-2" method="post"
                               t-attf-action="/release-reviews/#{row.id}/decision">
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
