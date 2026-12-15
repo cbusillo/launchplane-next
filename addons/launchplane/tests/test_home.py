@@ -20,20 +20,24 @@ from psycopg2 import ProgrammingError
 from werkzeug.datastructures import Headers
 
 import launchplane.host_backup as host_backup
+from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT
 from launchplane.host_backup import BackupStatus
 from launchplane.instance import DataSet, InstanceState, web_address_of
 from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
 from launchplane.public_check import Outcome, Result
+from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
 from .. import decisions, event_intake, home, inventory, preview_idle, reports
 from .. import models as lane_models
+from ..boundary import process_secrets
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
 from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
+from ..store import RequestStore
 
 
 class TestHome(TransactionCase):
@@ -75,6 +79,18 @@ class TestHome(TransactionCase):
     def _dashboard(self) -> dict[str, Any]:
         admin = self.env.ref("base.user_admin")
         return records(self.env, home.HomeProduct).with_user(admin).home_dashboard()
+
+    def test_home_names_the_operator_while_the_outside_writer_is_waiting(self) -> None:
+        product = self._product("first-bot-release")
+        move = self._move(product, stands="working")
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+        waiting = OutsideWriterWaiting()
+        with patch.object(store, "transaction", return_value=nullcontext(self.env)):
+            store.leave_open(move["attempt_ids"].ids[0], str(waiting), waiting_for=waiting.actor)
+        move.waiting_since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
+        with patch.object(home, "executor_running", return_value=True):
+            surface = home.lane_surface(None, False, move, home.DataHealth(False, "", ""), move.browse())
+        self.assertEqual(surface, home.Surface("Waiting", str(waiting), move.ids[0], waiting.actor))
 
     def test_last_look_follows_the_signed_in_person_and_keeps_the_open_views_baseline(self) -> None:
         product = self._product("released")

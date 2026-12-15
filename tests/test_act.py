@@ -2,7 +2,7 @@ from collections.abc import Callable
 
 import pytest
 
-from launchplane.act import MOST_STEPS, Lanes, Stopped, Waiting
+from launchplane.act import MOST_STEPS, Lanes, OutsideWriterWaiting, Stopped, Waiting
 from launchplane.container_host import Lane
 from launchplane.docker_answers import ContainerHostError
 from launchplane.gate import GateError
@@ -668,6 +668,17 @@ def test_an_outside_session_that_did_not_resume_is_not_counted_and_testing_retur
     assert "did not replay" in (result.error or "")
     assert proxy.host.instances["testing"].state is InstanceState.RUNNING
     assert "site-production-0" not in proxy.host.instances
+
+
+def test_yielding_for_the_outside_writer_leaves_testing_paused_and_production_unstarted() -> None:
+    def await_operator(_target: LaneBuild, _by: object) -> None:
+        raise OutsideWriterWaiting()
+
+    lanes, proxy = outside_release(await_operator)
+    with pytest.raises(OutsideWriterWaiting):
+        lanes.move(PRODUCTION_B, GENERATION, 1)
+    assert proxy.host.instances["testing"].state is InstanceState.STOPPED
+    assert list(proxy.host.instances) == ["testing"]
 
 
 def test_a_retry_after_placing_outside_files_still_requires_a_resumed_session_without_the_folder() -> None:
