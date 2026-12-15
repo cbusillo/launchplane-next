@@ -2125,13 +2125,17 @@ class TestReleaseReviews(HttpCase):
                 lanes.new_preview(target, "generation", 2, NOBODY)
         self.assertEqual(copied, [True])
 
-    def test_refresh_switch_rechecks_the_source_while_holding_production_turn(self) -> None:
+    def test_refresh_switch_holds_the_production_turn_without_locking_the_testing_row_across_host_calls(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "overlap")
         action = Switch("testing.fixture.test", "candidate", request.generation, 1)
         lanes = object.__new__(BedLanes)
         lanes.store = self.store
         source = self.production_source.model_copy(update={"data_set": "new-production"})
         held = False
+        row_locked = False
+        testing_held = False
+        lose_turn = False
+        settings: dict[str, object] = {}
 
         @contextmanager
         def turn(_product: str, _lane: str) -> Generator[Held]:
@@ -2144,19 +2148,38 @@ class TestReleaseReviews(HttpCase):
 
         def current(_product: str) -> RunningInstance:
             self.assertTrue(held)
+            self.assertFalse(row_locked)
             return source
 
-        def switching(_action: Switch, witness: Witness) -> Switched:
+        def switching(_action: Switch, _witness: Witness) -> Switched:
             self.assertTrue(held)
-            witness.hold()
+            self.assertFalse(row_locked)
             return Switched("candidate", True)
 
-        settings: dict[str, object] = {}
+        def read(_scope: object) -> Mock:
+            self.assertFalse(row_locked)
+            return Mock(lane=Mock(return_value=Mock(active=Mock(data_set="old-testing"))))
+
+        def bind(_request: object, _settings: object, _displaced: object) -> None:
+            nonlocal held
+            self.assertTrue(row_locked)
+            if lose_turn:
+                held = False
+
+        @contextmanager
+        def before_switch(_lane: int | None) -> Generator[tuple[bool, dict[str, object]]]:
+            nonlocal row_locked
+            row_locked = True
+            try:
+                yield testing_held, settings
+            finally:
+                row_locked = False
+
         with (
             patch.object(self.store, "turn", side_effect=turn),
-            patch.object(self.store, "before_refresh_switch", return_value=nullcontext((False, settings))),
-            patch.object(self.store, "bind_refresh_settings"),
-            patch.object(lanes, "read", return_value=Mock(lane=Mock(return_value=Mock(active=Mock(data_set="old-testing"))))),
+            patch.object(self.store, "before_refresh_switch", side_effect=before_switch),
+            patch.object(self.store, "bind_refresh_settings", side_effect=bind) as bind_settings,
+            patch.object(lanes, "read", side_effect=read),
             patch.object(lanes, "production_for_testing", side_effect=current),
             patch.object(lanes, "take") as switch,
         ):
@@ -2166,6 +2189,17 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(held)
             self.assertIn("Testing needs a fresh copy", str(waiting.exception))
             source = self.production_source
+            testing_held = True
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY)
+            bind_settings.assert_not_called()
+            switch.assert_not_called()
+            testing_held = False
+            lose_turn = True
+            with cast(TestCase, self).assertRaises(Interrupted):
+                lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY)
+            switch.assert_not_called()
+            lose_turn = False
             switch.side_effect = switching
             self.assertEqual(
                 lanes.switch_refresh(request, self.proof.snapshot, settings, action, NOBODY), Switched("candidate", True)
