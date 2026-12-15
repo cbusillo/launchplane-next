@@ -130,9 +130,9 @@ class TestReleaseReviews(HttpCase):
             }
         )
         cls.store = RequestStore(cls.env.registry, Gate(process_secrets))
-        rejection = patch.object(release_reviews, "rejection_store", return_value=cls.store)
-        rejection.start()
-        cast(type[TestCase], cls).addClassCleanup(rejection.stop)
+        reason_store = patch.object(release_reviews, "decision_reason_store", return_value=cls.store)
+        reason_store.start()
+        cast(type[TestCase], cls).addClassCleanup(reason_store.stop)
         when = datetime.now(UTC).replace(microsecond=0)
         name, product = str(cls.product.name), cls.product.ids[0]
         facts = BackupFacts(
@@ -359,6 +359,82 @@ class TestReleaseReviews(HttpCase):
         during = datetime(2026, 12, 7, 12, tzinfo=UTC)
         row = review._request()  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(self.store.release_window(str(row.generation), during), during)
+
+    def _accept_scheduled_release(self) -> MoveRequest:
+        opening = datetime.now(UTC) + timedelta(hours=2)
+        with (
+            patch.object(release_reviews, "observe", return_value=self.reading),
+            patch.object(ReleaseReview, "_release_at", return_value=opening),
+        ):
+            accepted = self._post("accept")
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        return records(self.env, MoveRequest).browse(accepted.json()["request"])
+
+    def test_client_can_bring_forward_the_same_accepted_release_with_a_saved_reason(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+            review: ReleaseReview = row["release_review_id"]
+            accepted_at = review["decided_at"]
+            generation = str(row.generation)
+            proof = self.store.accepted_release(generation)
+            self.assertIsNotNone(proof)
+            self.assertTrue(row.retry_at)
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            (form,) = document_fromstring(page.content).xpath(".//form[button[@value='release_now']]")
+            self.assertIn("offline briefly", form.text_content())
+            self.assertIsNotNone(form.find(".//textarea[@name='reason'][@required]"))
+            reason = "The store closed early."
+            with patch.object(release_reviews, "observe") as observe:
+                self.assertEqual(self._post("release_now", reason="  ").status_code, 422)
+                with patch.object(process_secrets, "secrets_seen", return_value=frozenset({"fixture-secret-value"})):
+                    self.assertEqual(self._post("release_now", reason="Contains fixture-secret-value").status_code, 422)
+                response = self._post("release_now", reason=reason)
+                observe.assert_not_called()
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["request"], row.id)
+            self.assertEqual(response.json()["reason"], reason)
+            self.assertEqual(review.reason, reason)
+            self.assertEqual(review["decided_by_id"], self.client)
+            self.assertEqual(review["decided_at"], accepted_at)
+            self.assertEqual(self.store.accepted_release(generation), proof)
+            self.assertFalse(row.retry_at)
+            self.assertFalse(row.waiting_for)
+            self.assertIsNotNone(self.store.take_up(row.ids[0]))
+            self.assertEqual(self._post("release_now", reason=reason).status_code, 200)
+            self.assertEqual(self._post("release_now", reason="A different reason.").status_code, 409)
+
+    def test_started_release_hides_release_now_and_refuses_a_stale_form(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+            row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                raise AssertionError("The worker did not take the scheduled release.")
+            opening = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
+            with patch.object(self.store, "next_release_at", return_value=opening):
+                self.store.leave_open(taken.attempt, "Wait for business hours.", waiting_for="Release window")
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertFalse(document_fromstring(page.content).findall(".//button[@value='release_now']"))
+            self.assertEqual(self._post("release_now", reason="Stale form.").status_code, 409)
+            review: ReleaseReview = row["release_review_id"]
+            self.assertFalse(review.release_now)
+            self.assertEqual(row.retry_at, opening.replace(tzinfo=None))
+
+    def test_release_now_cannot_override_a_hold_or_be_used_by_another_account(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+            opening = row.retry_at
+            self.product.write({"releases_held": True})
+            self.assertEqual(self._post("release_now", reason="The store closed early.").status_code, 409)
+            self.product.write({"releases_held": False})
+            self._sign_in(self.other)
+            self.assertEqual(self._post("release_now", reason="The store closed early.").status_code, 404)
+            review: ReleaseReview = row["release_review_id"]
+            self.assertFalse(review.release_now)
+            self.assertEqual(row.retry_at, opening)
 
     def _finish_testing(self, row: MoveRequest, reading: ReleaseReading | Exception, *, done: bool = True) -> None:
         taken = self.store.take_up(row.ids[0])
@@ -2916,7 +2992,7 @@ class TestReleaseReviews(HttpCase):
                 with (
                     patch.object(hotfix, "review_lock", wraps=hotfix.review_lock) as locked,
                     patch.object(rollback, "read_production", side_effect=confirm) as read,
-                    patch.object(rollback, "rejection_store", return_value=self.store),
+                    patch.object(rollback, "decision_reason_store", return_value=self.store),
                 ):
                     with patch.object(RequestStore, "has_completed_production", return_value=True):
                         stale = self._post("accept", number=review_number)
@@ -2935,7 +3011,7 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(release_reviews, "call_operation", side_effect=self._socket),
             patch.object(rollback, "read_production", return_value=(live, True)),
-            patch.object(rollback, "rejection_store", return_value=self.store),
+            patch.object(rollback, "decision_reason_store", return_value=self.store),
         ):
             rejected = self._post("reject", number=review.ids[0], reason=reason)
             self.assertEqual(rejected.status_code, 202, rejected.text)
