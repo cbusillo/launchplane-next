@@ -96,6 +96,44 @@ def test_offline_recovery_does_not_modify_an_enrolled_control_install(installed_
     assert not (installed_control / "calls").exists()
 
 
+def test_bed_upgrade_waits_for_the_worker_to_serve_before_finishing(installed_control: Path) -> None:
+    image = os.environ["SERVING"]
+    (installed_control / ".env").write_text(f"LAUNCHPLANE_ODOO_IMAGE={image}\n")
+    state = installed_control / "offline-backups"
+    work = state / "upgrade-12345678"
+    work.mkdir(parents=True)
+    (work / "serving-image").write_text(image)
+    (state / "activating").write_text(work.name)
+    tools = installed_control / "bin"
+    executable(tools / "curl", "exit 0")
+    executable(tools / "sleep", "exit 0")
+    executable(
+        tools / "docker",
+        """
+case "$1:$*" in
+    compose:*"ps -aq odoo") echo web ;;
+    compose:*"ps -q odoo") echo web ;;
+    compose:*"ps -q worker") echo worker ;;
+    compose:*"config --format json")
+        printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
+    compose:*" port odoo 8069") echo 127.0.0.1:8701 ;;
+    compose:*" up "*) ;;
+    image:*inspect*) printf '%s\n' "$SERVING" ;;
+    inspect:*) printf '%s running\n' "$SERVING" ;;
+    exec:*) [[ -e worker-ready ]] ;;
+    *) exit 92 ;;
+esac
+""",
+    )
+
+    assert upgrade(image).returncode != 0
+    assert (state / "activating").read_text() == work.name
+
+    (installed_control / "worker-ready").touch()
+    assert upgrade(image).returncode == 0
+    assert not (state / "activating").exists()
+
+
 @pytest.mark.parametrize(("backup_exit", "worker_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True)])
 def test_unfinished_pbs_backup_leaves_the_control_site_open(
     installed_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, worker_restarted: bool, delay: bool
