@@ -5,6 +5,7 @@ import secrets
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Timer
 from unittest.mock import patch
 
 from odoo.tests import HttpCase, tagged  # pyright: ignore[reportUnknownVariableType]
@@ -22,6 +23,64 @@ from ..store import RequestStore
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
 class TestSourceEvents(HttpCase):
+    def test_a_second_source_event_can_be_processed_while_housekeeping_is_blocked(self) -> None:
+        from .. import executor, home, hosts, preview_idle, snapshot_retention
+        from ..cli import lane_worker
+
+        stopped, first_seen, next_seen = Event(), Event(), Event()
+        housekeeping_started, allow_second = Event(), Event()
+        first = event_intake.Wake("owner/first", 12, "first")
+        second = event_intake.Wake("owner/second", 13, "second")
+
+        def pending_wakes(_registry: object) -> list[event_intake.Wake]:
+            if not first_seen.is_set():
+                first_seen.set()
+                return [first]
+            allow_second.wait()
+            return [second]
+
+        def reconcile(_registry: object, wake: event_intake.Wake, _stopped: Event) -> str:
+            if wake == second:
+                next_seen.set()
+                stopped.set()
+            return ""
+
+        def wait_for_housekeeping(*_args: object) -> None:
+            housekeeping_started.set()
+            allow_second.set()
+            stopped.wait()
+
+        def stop_worker() -> None:
+            stopped.set()
+            allow_second.set()
+
+        watchdog = Timer(10, stop_worker)
+        with (
+            patch.object(lane_worker, "Event", return_value=stopped),
+            patch.object(lane_worker, "Registry", return_value=self.env.registry),
+            patch.object(lane_worker.signal, "signal"),
+            patch.object(executor, "running_executor", side_effect=nullcontext),
+            patch.object(hosts, "discover_hosts", return_value=[]),
+            patch.object(home, "run_public_checks"),
+            patch.object(event_intake, "WAKE_INTERVAL", 0),
+            patch.object(event_intake, "pending_wakes", side_effect=pending_wakes),
+            patch.object(event_intake, "reconcile", side_effect=reconcile),
+            patch.object(event_intake, "finish_wake"),
+            patch.object(preview_idle, "refresh_idle_previews", side_effect=wait_for_housekeeping),
+            patch.object(snapshot_retention, "prune_snapshots"),
+            patch.object(event_intake, "refresh_idle_previews", side_effect=wait_for_housekeeping, create=True),
+            patch.object(event_intake, "prune_snapshots", create=True),
+        ):
+            watchdog.start()
+            try:
+                lane_worker.LaneWorker.serve(self.env.registry.db_name)
+            finally:
+                stop_worker()
+                watchdog.cancel()
+                watchdog.join()
+        self.assertTrue(housekeeping_started.is_set(), "The lane worker did not start housekeeping.")
+        self.assertTrue(next_seen.is_set(), "Housekeeping blocked the next source event.")
+
     def test_receiver_strips_key_file_whitespace_keeps_one_wake_and_rejects_unrelated_workflows(self) -> None:
         admin = self.env.ref("base.user_admin")
         product = records(self.env, Product).create(

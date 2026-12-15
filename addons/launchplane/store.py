@@ -147,6 +147,26 @@ def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
 
+def was_review_testing_replaced(review: ReleaseReview) -> bool:
+    invited = review["invited_at"]
+    if not isinstance(invited, datetime):
+        return False
+    return bool(
+        records(review.env, MoveRequest).search_count(
+            [
+                ("product_id", "=", review["product_id"].id),
+                ("lane", "=", "testing"),
+                ("id", "!=", review["testing_id"].id),
+                ("work", "in", [Work.MOVE, Work.REFRESH]),
+                ("stands", "=", Stands.DONE),
+                ("release_verdict", "=", Verdict.COMMITTED),
+                ("ended_at", ">", invited),
+            ],
+            limit=1,
+        )
+    )
+
+
 def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: MoveRequest | None = None) -> tuple[str, str] | None:
     requests = records(env, MoveRequest)
     active = requests.search(
@@ -169,12 +189,20 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
-    if review and not uses_standing_acceptance(review) and not review.decision and not review.temporary_hotfix:
-        from .release_reviews import review_wait
+    if (
+        review
+        and not uses_standing_acceptance(review)
+        and not review.decision
+        and not review.temporary_hotfix
+        and not was_review_testing_replaced(review)
+    ):
+        from .release_reviews import review_backup_expired, review_wait
 
-        if waiting := review_wait(review, env, include_lane_work=False):
-            return str(waiting["error"]), str(waiting["next_actor"])
-        return "A release review awaits a decision.", "Client"
+        waiting = review_wait(review, env, include_lane_work=False)
+        if waiting is None:
+            return "A release review awaits a decision.", "Client"
+        if waiting["error"] == RELEASE_HELD and not review_backup_expired(review):
+            return RELEASE_HELD, "Control administrator"
     if is_testing_held(env, product.ids[0]):
         return "Staff testing is held. Clear the hold to continue this move.", "Tester"
     return None
@@ -1183,11 +1211,22 @@ class RequestStore:
         parameters = cast(dict[str, str], connection_info_for(self.registry.db_name)[1])
         with self.transaction() as env:
             registered = records(env, ProductRecord).search([("name", "=", product)], limit=1)
-            try:
-                exclusive = bool(registered and self.description(registered).single_instance)
-            except ProductError:
-                exclusive = True
+            exclusive = self.uses_exclusive_turn(registered)
         return lane_turn(make_dsn(**parameters), product, lane, exclusive=exclusive)
+
+    @staticmethod
+    def uses_exclusive_turn(product: ProductRecord) -> bool:
+        try:
+            return bool(product and RequestStore.description(product).single_instance)
+        except ProductError:
+            return True
+
+    @staticmethod
+    def last_turn_attempt(product: ProductRecord, lane: str) -> AttemptRecord:
+        scope = fields.Domain("request_id.product_id", "=", product.id)
+        if not RequestStore.uses_exclusive_turn(product):
+            scope &= fields.Domain("request_id.lane", "=", lane)
+        return records(product.env, AttemptRecord).search(scope, order="id desc", limit=1)
 
     def check_writer_host(self, name: str, *, rehearsal: bool = False) -> bool:
         with self.transaction() as env:

@@ -3,19 +3,23 @@ import re
 import tarfile
 from collections.abc import Callable, Iterator
 from pathlib import PurePosixPath
-from typing import override
+from typing import Protocol, override
 
 from docker.errors import DockerException, NotFound
 from pydantic import TypeAdapter
 
 from launchplane.act import Decide, InstanceHost, Lanes, ProductReader, Proxy, Stopped, Take, fresh_names
-from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
-from launchplane.docker_answers import ContainerHostError
+from launchplane.container_host import BOT_CHECKPOINT, BOT_STATE_ARCHIVE, ContainerHost
+from launchplane.docker_answers import ContainerHostError, tar_of
 from launchplane.guest_backup import GuestBinding
 from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, RunningInstance, rehearsal_volume
 from launchplane.product import Product
 from launchplane.steps import FreshNames, MoveResult
 from launchplane.telling import STATE_RETURNED, STATE_SENT, Witness
+
+
+class Transfer(Protocol):
+    def __call__(self, source: InstanceHost, target: InstanceHost, /, *, returning: bool = False) -> None: ...
 
 
 class Rehearsal(Lanes):
@@ -25,7 +29,7 @@ class Rehearsal(Lanes):
         proxy: Proxy,
         read_product: ProductReader,
         peer: Lanes,
-        transfer: Callable[[InstanceHost, InstanceHost], None],
+        transfer: Transfer,
         *,
         name_fresh: Callable[[LaneBuild], FreshNames] = fresh_names,
     ) -> None:
@@ -105,7 +109,7 @@ class Rehearsal(Lanes):
         if stopped not in self.peer.host.read_for_move(previous.product).instances:
             raise Stopped("The previous bot changed before recovery. Check its identity.")
         if self.sent:
-            self.transfer(self.host, self.peer.host)
+            self.transfer(self.host, self.peer.host, returning=True)
             by.tell(STATE_RETURNED, None)
             self.sent = False
         self.peer.resume_writer(previous, product, by)
@@ -165,11 +169,11 @@ def contents(archive: bytes) -> dict[str, bytes]:
         return result
 
 
-def read_state(product: str, host: ContainerHost, *, idle: bool = False) -> bytes:
+def read_state(product: str, host: ContainerHost, *, require_checkpoint: bool = True) -> bytes:
     volume = host.bot_volume(product, host.rehearsal_inputs(product))
     with host.bot_files(volume) as reader:
         chunks, _ = reader.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
-        return bot_state(chunks, require_checkpoint=not idle)
+        return bot_state(chunks, require_checkpoint=require_checkpoint)
 
 
 def check_idle_state(product: str, peer: InstanceHost, target: InstanceHost) -> None:
@@ -180,28 +184,36 @@ def check_idle_state(product: str, peer: InstanceHost, target: InstanceHost) -> 
             peer.client.volumes.get(rehearsal_volume(product))
         except NotFound:
             return
-        files = contents(read_state(product, peer, idle=True))
-        if files and files != contents(read_state(product, target, idle=True)):
+        files = contents(read_state(product, peer, require_checkpoint=False))
+        if files and files != contents(read_state(product, target, require_checkpoint=False)):
             raise Stopped("Both bots stopped with different state. Keep both volumes and use a fresh rehearsal bed.")
     except DockerException, tarfile.TarError, OSError:
         raise Stopped("Cannot compare the stopped bots. Both copies were left alone.") from None
 
 
-def transfer_state(product: str, source: InstanceHost, target: InstanceHost) -> None:
+def transfer_state(product: str, source: InstanceHost, target: InstanceHost, *, returning: bool = False) -> None:
     if not isinstance(source, ContainerHost) or not isinstance(target, ContainerHost):
         raise Stopped("Both Docker hosts must be available before moving a bot.")
     try:
-        saved = read_state(product, source)
+        saved = read_state(product, source, require_checkpoint=not returning)
         destination = target.bot_volume(product, target.rehearsal_inputs(product))
-        with target.bot_files(destination, writing=True) as writer:
+        with target.bot_files(destination, writing=True, replacing=returning) as writer:
             before, _ = writer.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
             files = contents(saved)
-            if contents(bot_state(before, require_checkpoint=False)).keys() - files.keys():
+            previous = contents(bot_state(before, require_checkpoint=False))
+            if returning:
+                staged = tar_of(BOT_STATE_ARCHIVE.name, saved, mode=0o600)
+                if not writer.put_archive(str(BOT_STATE_ARCHIVE.parent), staged):  # pyright: ignore[reportUnknownMemberType]
+                    raise Stopped("Docker refused to stage the current rehearsal state. Both copies were kept.")
+                writer.start()
+                if writer.wait(timeout=30)["StatusCode"]:  # pyright: ignore[reportUnknownMemberType]
+                    raise Stopped("Docker could not replace the earlier rehearsal copy. The current state was kept.")
+            elif previous.keys() - files.keys():
                 raise Stopped("The destination has additional files. Both copies were kept unchanged.")
-            if not writer.put_archive(BOT_STATE, saved):  # pyright: ignore[reportUnknownMemberType]
+            elif not writer.put_archive(BOT_STATE, saved):  # pyright: ignore[reportUnknownMemberType]
                 raise Stopped("Docker refused the saved bot state. The original was kept.")
             after, _ = writer.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
-            if files != contents(bot_state(after)):
+            if files != contents(bot_state(after, require_checkpoint=not returning)):
                 raise Stopped("The destination has different bot files. The original was kept.")
     except DockerException, tarfile.TarError, OSError:
         raise Stopped("The saved bot state could not be transferred. The original was kept.") from None
