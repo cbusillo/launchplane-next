@@ -2427,8 +2427,8 @@ class TestReleaseReviews(HttpCase):
         self._check_rejection_hosts(RecordError("Records unavailable during the host check"))
         self.assertEqual(self._home_product()["incidents"], review["testing_id"].ids)
 
-        def reject_again(env: api.Environment, current: ReleaseReview) -> RequestStore:
-            self.assertTrue(release_reviews.record_rejection_incident(env(user=self.client.ids[0], su=False), current.ids[0]))
+        def reject_again(env: api.Environment, pending_review: ReleaseReview) -> RequestStore:
+            self.assertTrue(release_reviews.record_rejection_incident(env(user=self.client.ids[0], su=False), pending_review.ids[0]))
             return self.store
 
         review.rejection_host_failed_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
