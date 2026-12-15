@@ -2465,6 +2465,7 @@ class TestReleaseReviews(HttpCase):
 
             def retry_before_lock(rows: models.BaseModel) -> None:
                 if row.id in rows.ids and not row["replaced_by_id"]:
+                    row.record_end(Stands.FAILED)
                     self.store.replace_release(row)
                 lock_requests(rows)
 
