@@ -399,6 +399,15 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(self.store.accepted_release(generation), proof)
             self.assertFalse(row.retry_at)
             self.assertFalse(row.waiting_for)
+            calendar = self.env["resource.calendar"].create(
+                {
+                    "name": "Open Monday",
+                    "attendance_ids": [fields.Command.create({"dayofweek": "0", "hour_from": 9, "hour_to": 17})],
+                }
+            )
+            self.client["partner_id"].write({"launchplane_release_calendar_id": calendar.id, "tz": "UTC"})
+            during = datetime(2026, 12, 7, 12, tzinfo=UTC)
+            self.assertEqual(self.store.release_window(generation, during), during)
             self.assertIsNotNone(self.store.take_up(row.ids[0]))
             self.assertEqual(self._post("release_now", reason=reason).status_code, 200)
             self.assertEqual(self._post("release_now", reason="A different reason.").status_code, 409)
@@ -420,6 +429,31 @@ class TestReleaseReviews(HttpCase):
             review: ReleaseReview = row["release_review_id"]
             self.assertFalse(review.release_now)
             self.assertEqual(row.retry_at, opening.replace(tzinfo=None))
+
+    def test_release_now_stays_hidden_when_an_interrupted_release_gets_a_new_request(self) -> None:
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            row = self._accept_scheduled_release()
+            row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+            taken = self.store.take_up(row.ids[0])
+            if taken is None:
+                raise AssertionError("The worker did not take the scheduled release.")
+            original = self.production_source.container
+            row.release_original = original
+            self.store.end(
+                taken.attempt,
+                Stands.FAILED,
+                {"outcome": Outcome.NOT_UPDATED, "container_receiving_visitors": original, "error": RELEASE_HELD},
+                RELEASE_HELD,
+                decided=Verdict.NONE,
+            )
+            retry: MoveRequest = row["replaced_by_id"]
+            opening = datetime.now(UTC) + timedelta(hours=1)
+            with patch.object(ReleaseReview, "_release_at", return_value=opening):
+                self.assertIsNone(self.store.take_up(retry.ids[0]))
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            self.assertFalse(document_fromstring(page.content).findall(".//button[@value='release_now']"))
+            self.assertEqual(self._post("release_now", reason="Stale form.").status_code, 409)
 
     def test_release_now_cannot_override_a_hold_or_be_used_by_another_account(self) -> None:
         self._sign_in(self.client)

@@ -983,6 +983,7 @@ def release_now_refusal(review: ReleaseReview, row: MoveRequest, actor: int, now
         or not request_store.waits_for_release_window(row)
         or not row.retry_at
         or row.retry_at <= now
+        or row.release_retry
         or row["attempt_ids"]
     ):
         return RELEASE_NOW_ENDED
