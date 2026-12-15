@@ -2325,7 +2325,10 @@ class TestReleaseReviews(HttpCase):
         return next(row for row in dashboard["rows"] if row["id"] == self.product.id)
 
     def test_rejection_outage_links_to_the_reviewed_products_helpdesk_after_alerting(self) -> None:
-        testing = records(self.env, ReleaseReview).browse(self.number)["testing_id"]
+        review = records(self.env, ReleaseReview).browse(self.number)
+        client = self.client["partner_id"]
+        client["tz"] = "America/New_York"
+        testing = review["testing_id"]
         testing["release_client_id"] = self.other["partner_id"].id
         self.assertFalse(testing.with_user(self.client).has_access("read"))
         other = records(self.env, Product).create(
@@ -2343,10 +2346,15 @@ class TestReleaseReviews(HttpCase):
         operation.assert_called_once()
         self.assertEqual(reported.status_code, 503)
         pending = document_fromstring(reported.content)
-        alert = pending.find(".//p[@role='alert']")
+        sent = pending.find(".//section/p/time")
+        created = review["create_date"]
+        if sent is None or not isinstance(created, datetime):
+            raise AssertionError("The release card did not show when it was sent.")
+        self.assertEqual(sent.text_content(), client_time(client, created, compact=True))
+        alert = pending.find(".//*[@role='alert']")
         if alert is None:
             raise AssertionError("The rejection page had no alert.")
-        (contact,) = (href for link in alert.findall("./a") if (href := link.get("href")) and href != "/release-reviews")
+        (contact,) = (href for link in alert.findall(".//a") if (href := link.get("href")) and href != "/release-reviews")
         self.assertNotIn(contact, unconfirmed.text)
         form = self.url_open(contact)  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
         self.assertEqual(form.status_code, 200)
