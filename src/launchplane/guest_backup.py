@@ -21,7 +21,6 @@ HEAVY_TASKS: Final = frozenset(
     {
         "vzdump",
         "vzdelsnapshot",
-        "vzsnapshot",
         "vzrestore",
         "vzclone",
         "move_volume",
@@ -42,6 +41,10 @@ class GuestBackupError(RuntimeError):
 
 
 class GuestBackupUnavailable(GuestBackupError):
+    pass
+
+
+class GuestSnapshotPending(GuestBackupUnavailable):
     pass
 
 
@@ -345,7 +348,7 @@ class GuestBackup:
                     raise GuestBackupError("The container snapshot task did not complete successfully.")
                 return
             if monotonic() >= deadline:
-                raise GuestBackupUnavailable(waiting)
+                raise GuestSnapshotPending(waiting)
             sleep(0.2)
 
     @staticmethod
@@ -397,7 +400,7 @@ class GuestBackup:
         )
         description = captured.get("description")
         if captured.get("snapstate") == "prepare":
-            raise GuestBackupUnavailable("Launchplane is waiting for the LXC snapshot to finish.")
+            raise GuestSnapshotPending("Launchplane is waiting for the LXC snapshot to finish.")
         if captured.get("snapstate") or not isinstance(description, str) or description.strip() != expected:
             raise GuestBackupError("Proxmox did not report the snapshot requested for this release.")
         return captured

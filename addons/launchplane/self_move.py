@@ -27,7 +27,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
 from launchplane.gate import Answer
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -443,6 +443,7 @@ class BedLanes(Lanes):
                     first=first,
                     first_database=first and description.database is not None,
                     capture=capture,
+                    in_maintenance=route.in_maintenance,
                 ),
                 save_wait,
             )
@@ -514,6 +515,7 @@ class BedLanes(Lanes):
         first: bool = False,
         first_database: bool = False,
         capture: str | None = None,
+        in_maintenance: bool = False,
     ) -> None:
         try:
             if first:
@@ -523,7 +525,9 @@ class BedLanes(Lanes):
                 guest.bind_data_volume(source.lane_storage().filesystem())
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
-        self.require_guest_release_backup(guest, target, lane, serving, proof.registration, witness, first=first, capture=capture)
+        self.require_guest_release_backup(
+            guest, target, lane, serving, proof.registration, witness, first=first, capture=capture, in_maintenance=in_maintenance
+        )
 
     def require_guest_release_backup(
         self,
@@ -536,6 +540,7 @@ class BedLanes(Lanes):
         *,
         first: bool = False,
         capture: str | None = None,
+        in_maintenance: bool = False,
     ) -> None:
         data = lane.data_set(serving.data_set) if serving else None
         if not first and (
@@ -555,7 +560,7 @@ class BedLanes(Lanes):
             release_settings=target.settings_revision,
             capture=capture,
         )
-        site_state = "Production is closed." if first else "Production still serves."
+        site_state = "Production is closed." if first or in_maintenance else "Production still serves."
         try:
             if guest is None:
                 raise RefreshWaiting("The release backup requires the Proxmox connection in the executor.", "Storage operator")
@@ -564,17 +569,24 @@ class BedLanes(Lanes):
             if isinstance(result, str):
                 self.store.record_release_backup_task(witness.attempt, result)
             if isinstance(result, Snapshot):
-                if guest.heavy_tasks():
-                    raise RefreshWaiting(f"The release is waiting for storage jobs. {site_state}", "Launchplane")
-                if data is None:
-                    name = facts.snapshot_name
-                    guest.check_snapshot(name, facts, guest.snapshot(name, facts))
+                self.check_release_storage(guest, facts, in_maintenance=in_maintenance, site_state=site_state)
         except GuestBackupTaskFailed:
             raise
         except (GuestBackupError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         if not isinstance(result, Snapshot):
             raise RefreshWaiting(f"The release is waiting for its PBS backup. {site_state}", "Launchplane")
+
+    @staticmethod
+    def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool, site_state: str) -> None:
+        if not in_maintenance and guest.heavy_tasks():
+            raise RefreshWaiting(f"The release is waiting for storage jobs. {site_state}", "Launchplane")
+        if not facts.data_set:
+            name = facts.snapshot_name
+            try:
+                guest.check_snapshot(name, facts, guest.snapshot(name, facts))
+            except GuestSnapshotPending as error:
+                raise RefreshWaiting(str(error), "Launchplane") from error
 
     @staticmethod
     def interrupted_backup_wait(
