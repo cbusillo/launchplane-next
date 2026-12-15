@@ -151,6 +151,7 @@ def backup_facts(move: Move, data_set: str | None) -> BackupFacts | None:
         registration=move.backup_registration,
         release_build=move.target.build,
         release_settings=move.target.settings_revision,
+        capture=move.backup_capture,
     )
 
 
