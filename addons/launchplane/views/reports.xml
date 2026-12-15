@@ -31,6 +31,7 @@
     <menuitem id="menu_products" parent="menu_launchplane" action="action_products" groups="-group_client,group_staff,base.group_system" sequence="4"/>
     <template id="ticket_request" inherit_id="helpdesk_mgmt.portal_create_ticket">
         <xpath expr="//input[@name='csrf_token']" position="after">
+            <input t-if="report_product" type="hidden" name="product" t-att-value="report_product"/>
             <div t-if="move_request" class="mb-3">
                 <input type="hidden" name="move_request" t-att-value="move_request.id"/>
                 <span t-field="move_request.display_name"/> · <span t-field="move_request.lane"/>
