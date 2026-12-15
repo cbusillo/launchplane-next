@@ -1547,6 +1547,21 @@ class TestReleaseReviews(HttpCase):
 
         self.assertFalse(records(self.env, ReleaseReview).browse(self.number).decision)
 
+    def test_an_unanswered_website_review_cannot_freeze_testing_after_an_admin_moves_it(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review["backup_id"] = False
+        with self._routine_publisher() as (_, headers):
+            self.product["description"] = {"publisher": self.product["description"]["publisher"]}
+            failed = self._testing_request(BASELINE, requested=False)
+            self._finish_testing(failed, self.reading, done=False)
+            self.assertEqual(self._run_move(headers, release_changes="Newer layout").status_code, 409)
+            moved = self._testing_request(BASELINE, requested=False)
+            self._finish_testing(moved, self.reading)
+            admitted = self._run_move(headers, release_changes="Newer layout")
+        self.assertEqual(admitted.status_code, 202, admitted.text)
+        self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
+        self.assertFalse(review.decision)
+
     def test_queued_agent_moves_wait_for_a_later_staff_hold_before_starting(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
