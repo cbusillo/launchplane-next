@@ -428,3 +428,13 @@ def test_a_cancel_while_waiting_for_the_outside_writer_starts_nothing(tmp_path: 
     with pytest.raises(Stopped, match="cancelled"):
         take_outside_state(tmp_path, host, RELEASE, Witness(cancel_asked=lambda: True), sleep=lambda _seconds: None)
     files.put_archive.assert_not_called()
+
+
+def test_a_stopping_worker_leaves_the_outside_wait_without_starting_anything(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+    from launchplane.record import Interrupted
+
+    host, files = outside_host([tar_with({})])
+    with pytest.raises(Interrupted):
+        take_outside_state(tmp_path, host, RELEASE, Witness(stopping=lambda: True), sleep=lambda _seconds: None)
+    files.put_archive.assert_not_called()
