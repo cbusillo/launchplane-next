@@ -102,8 +102,8 @@ def check_paused_preview(env: api.Environment, product: int, lane: LaneReading, 
     if lane.route.written != BACK_SOON or not is_paused_preview(env, product, lane.lane):
         return
     parts = [part for part in lane.instances if not part.is_update]
-    if lane.in_maintenance and len(parts) == 1 and parts[0].build == build and not parts[0].other_image:
-        raise PreviewPaused()
+    if lane.in_maintenance and len(parts) == 1 and not parts[0].other_image:
+        raise PreviewPaused(parts[0].build != build)
     raise Refused("Waiting for someone to open the paused preview.")
 
 

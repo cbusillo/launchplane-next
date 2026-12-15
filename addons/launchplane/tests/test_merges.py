@@ -215,24 +215,9 @@ class TestMerges(TransactionCase):
             retry = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
             self.assertEqual(retry.next_actor, "Preview worker")
 
-    def test_a_paused_preview_asks_the_administrator_to_open_it(self) -> None:
-        self._assign_client()
-        with (
-            patch.object(merges, "read_preview", return_value=PreviewReading("")),
-            patch.object(merges, "is_paused_preview", return_value=True),
-        ):
-            result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
-        self.assertEqual(result.next_actor, "Administrator")
-        self.assertFalse(pending_wakes(self.env.registry))
-        self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
-
-    def test_either_answer_wakes_the_sleeping_preview_without_recording_a_decision(self) -> None:
-        client = self._assign_client()
-        review = self._open_review()
-        lane = f"preview-{review.change}"
+    def _sleeping_preview(self, lane: str) -> LaneRegistration:
         registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
-        moves = records(self.env, MoveRequest)
-        moves.create(
+        records(self.env, MoveRequest).create(
             {
                 "product": self.product.name,
                 "product_id": self.product.id,
@@ -243,6 +228,29 @@ class TestMerges(TransactionCase):
                 "preview_idle_before": datetime.now(UTC).replace(tzinfo=None),
             }
         )
+        return registration
+
+    def test_preparing_review_wakes_an_idle_preview_before_asking_the_client(self) -> None:
+        self._assign_client()
+        registration = self._sleeping_preview(f"preview-{CHANGE.number}")
+        host = hosts.Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
+        with (
+            patch.object(merges, "read_preview", return_value=PreviewReading("", paused=True)),
+            patch.object(preview_idle, "lane_host", return_value=host),
+        ):
+            result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertEqual(result.next_actor, "Preview worker")
+        wakes = records(self.env, MoveRequest).search([("lane_id", "=", registration.ids[0]), ("work", "=", Work.END_MAINTENANCE)])
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(len(pending_wakes(self.env.registry)), 1)
+        self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
+
+    def test_either_answer_wakes_the_sleeping_preview_without_recording_a_decision(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        lane = f"preview-{review.change}"
+        registration = self._sleeping_preview(lane)
+        moves = records(self.env, MoveRequest)
         host = hosts.Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
         paused = LaneAnswer(
             product=FIXTURE.product,
