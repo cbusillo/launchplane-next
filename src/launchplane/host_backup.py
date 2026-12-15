@@ -14,11 +14,14 @@ BINDING: Final = re.compile(r"[a-z][a-z0-9-]{0,62}")
 class BackupRefusal(StrEnum):
     UNREAD = "unread"
     OVERDUE = "overdue"
+    STORAGE = "storage"
 
     @property
     def reason(self) -> str:
         if self is BackupRefusal.UNREAD:
             return "Waiting for current host backup status for production."
+        if self is BackupRefusal.STORAGE:
+            return "Waiting for storage to finish before taking the release snapshot."
         return "The host backup is overdue."
 
 

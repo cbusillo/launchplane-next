@@ -21,6 +21,11 @@ class BackupFacts(BaseModel, extra="forbid", frozen=True):
     release_build: str | None = None
     release_settings: str | None = None
     database_build: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    capture: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @property
+    def snapshot_name(self) -> str:
+        return f"lp-{self.capture or self.generation}"
 
 
 @dataclass(frozen=True)
