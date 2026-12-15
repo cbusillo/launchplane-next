@@ -627,6 +627,10 @@ def review_for(env: api.Environment, number: int) -> ReleaseReview:
 def decide(env: api.Environment, number: int, decision: str, reason: str, *, release_now: bool = False) -> Reply:
     review = review_for(env, number)
     actor = env.uid
+    if review.temporary_hotfix and review.decision == decision == "reject":
+        saved = review.reason or ""
+        if reason.replace("\r\n", "\n") == saved.replace("\r\n", "\n"):
+            reason = saved
     if existing_decision(review, actor, decision, reason, release_now=release_now):
         if review.temporary_hotfix and decision == "reject":
             from .hotfix import decide_hotfix

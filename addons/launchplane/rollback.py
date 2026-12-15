@@ -111,7 +111,8 @@ def replay(env: api.Environment, product: Product, original: MoveRequest, digest
 def retryable_rejection(row: MoveRequest) -> bool:
     return (
         bool(row)
-        and row.stands in (Stands.FAILED, Stands.CANCELLED)
+        and row.stands == Stands.FAILED
+        and not row.cancel_asked_at
         and row.release_verdict == Verdict.NONE
         and not row.release_switch_sent
     )
@@ -239,10 +240,12 @@ def keep_rollback(
 def retry_hotfix_rollback(
     store: RequestStore, row: MoveRequest, original: MoveRequest, target: MoveRequest, actor: int, rejection: str | None
 ) -> MoveRequest:
+    from .hotfix import check_client_decision
+
     review = review_for(original.env(user=actor, su=False), original["release_review_id"].id)
     if (
         rejection is None
-        or not review.temporary_hotfix
+        or check_client_decision(review, accepting=False) != original
         or not existing_decision(review, actor, "reject", rejection)
         or row["rollback_to_id"] != target
     ):
