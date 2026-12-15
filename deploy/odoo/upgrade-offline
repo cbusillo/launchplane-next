@@ -47,9 +47,10 @@ mode=${1:?Supply the candidate image ID or --restore}
 lock=-x
 if [[ $mode == --guard ]]; then lock=-s; fi
 exec 9>offline-backups/upgrade.lock
-lock_result=0
-flock -E 75 "$lock" -w "${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-0}" 9 || lock_result=$?
-if (( lock_result )); then
+take_lock() {
+    local lock_result=0
+    flock -E 75 "$lock" -w "${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-0}" 9 || lock_result=$?
+    if (( lock_result == 0 )); then return; fi
     if [[ $mode == --release && $lock_result == 75 ]]; then
         echo 'Waiting for the control-data lock. This release will retry.'
         exit 75
@@ -57,7 +58,8 @@ if (( lock_result )); then
     if read_upgrade; then refuse_upgrade; fi
     echo "Another control data operation is running. Retry after it finishes." >&2
     exit 1
-fi
+}
+take_lock
 
 recorded=false
 if read_upgrade; then recorded=true; fi
@@ -107,21 +109,39 @@ if "$recorded" && [[ -f $work/production-release ]]; then
 fi
 
 require_control_backup() {
-    local database files settings worker starting result=0
-    worker=$(docker compose ps -q worker)
-    starting=$(backup_executor "$worker") || return 75
-    if database=$(findmnt -n -o SOURCE --target "$database_path") &&
-        files=$(findmnt -n -o SOURCE --target "$filestore_path") &&
-        settings=$(sha256sum private/production-sign-in.json); then
-        docker exec -i "$worker" /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" "$database" "$files" \
-            < production/control-backup.py || result=$?
-        if (( result )) && [[ $(backup_executor "$worker") != "$starting" ]]; then return 75; fi
-    else
-        echo 'Could not confirm the storage holding the mounted control database and filestore.' >&2
-        result=1
+    local inputs healthy result=0
+    local database files settings worker starting
+    control_backup_inputs || result=$?
+    if (( result )); then
+        if (( result != 75 )); then mark_backup_refused; fi
+        return "$result"
+    fi
+    inputs=$(printf '%s\n' "$worker" "$starting" "$database" "$files" "$settings")
+    healthy=$(python3 production/host_files.py healthy-images "$PWD/offline-backups") || healthy=
+    flock -u 9
+    docker exec -i "$worker" /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" "$database" "$files" "$healthy" \
+        < production/control-backup.py 9>&- || result=$?
+    take_lock
+    if read_upgrade; then return 75; fi
+    if [[ $(docker compose ps -aq odoo) != "$web" ]] ||
+        ! control_data_paths || ! control_backup_inputs ||
+        [[ $(printf '%s\n' "$worker" "$starting" "$database" "$files" "$settings") != "$inputs" ]]; then
+        echo 'The serving control or its data changed during the release backup. This release will retry.' >&2
+        return 75
     fi
     if (( result != 0 && result != 75 )); then mark_backup_refused; fi
     return "$result"
+}
+
+control_backup_inputs() {
+    worker=$(docker compose ps -q worker)
+    starting=$(backup_executor "$worker") || return 75
+    if ! database=$(findmnt -n -o SOURCE --target "$database_path") ||
+        ! files=$(findmnt -n -o SOURCE --target "$filestore_path") ||
+        ! settings=$(sha256sum private/production-sign-in.json); then
+        echo 'Could not confirm the storage holding the mounted control database and filestore.' >&2
+        return 1
+    fi
 }
 
 backup_executor() {

@@ -15,7 +15,7 @@ UPGRADE = Path(__file__).resolve().parents[1] / "deploy/odoo/upgrade-offline"
 def installed_control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     tools = tmp_path / "bin"
     tools.mkdir()
-    executable(tools / "flock", "")
+    executable(tools / "flock", 'printf "flock %s\\n" "$*" >> "$MOUNT_ROOT/locks"')
     executable(tools / "sync", "")
     executable(
         tools / "findmnt",
@@ -42,6 +42,7 @@ case "$1:$*" in
     compose:*"config --format json")
         printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
     exec:*"-i worker /venv/bin/python - "*)
+        printf 'pbs\n' >> "$MOUNT_ROOT/locks"
         if [[ -n ${RESTART_ON_EXEC:-} ]]; then touch "$MOUNT_ROOT/restarted"; fi
         exit "${BACKUP_EXIT:-75}" ;;
     update:*) ;;
@@ -147,6 +148,7 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
     (installed_control / "executor-tls/control").mkdir(parents=True)
     (installed_control / "production").mkdir()
     (installed_control / "production/control-backup.py").touch()
+    shutil.copy2(UPGRADE.parent / "production/host_files.py", installed_control / "production")
     result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
     assert result.returncode == (75 if delay else 1)
     assert not list((installed_control / "offline-backups").glob("upgrade-*"))
@@ -154,9 +156,11 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
     calls = (installed_control / "calls").read_text().splitlines()
     [executed] = [call for call in calls if call.startswith("exec -i worker /venv/bin/python - ")]
     assert f"{os.environ['SERVING']} {candidate}" in executed
-    assert executed.endswith("r750/database r750/filestore")
+    assert executed.rstrip().endswith("r750/database r750/filestore")
     assert "stop door" not in calls
     assert (installed_control / "private/release-status/needs-person").exists() == (not delay)
+    locks = (installed_control / "locks").read_text().splitlines()
+    assert locks[locks.index("pbs") - 1] == "flock -u 9"
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
