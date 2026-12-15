@@ -733,11 +733,15 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
     return replace(proof, invited_at=invited.replace(tzinfo=UTC))
 
 
-def check_review_age(review: ReleaseReview) -> None:
+def review_backup_expired(review: ReleaseReview) -> bool:
     if not review["backup_id"]:
-        return
+        return False
     captured = review["backup_id"]["captured_at"]
-    if not isinstance(captured, datetime) or captured.replace(tzinfo=UTC) + FRESHNESS < datetime.now(UTC):
+    return not isinstance(captured, datetime) or captured.replace(tzinfo=UTC) + FRESHNESS < datetime.now(UTC)
+
+
+def check_review_age(review: ReleaseReview) -> None:
+    if review_backup_expired(review):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
 
 

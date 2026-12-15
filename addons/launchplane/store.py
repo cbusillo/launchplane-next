@@ -169,11 +169,13 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
     if review and not uses_standing_acceptance(review) and not review.decision and not review.temporary_hotfix:
-        from .release_reviews import review_wait
+        from .release_reviews import review_backup_expired, review_wait
 
-        if waiting := review_wait(review, env, include_lane_work=False):
-            return str(waiting["error"]), str(waiting["next_actor"])
-        return "A release review awaits a decision.", "Client"
+        waiting = review_wait(review, env, include_lane_work=False)
+        if waiting is None:
+            return "A release review awaits a decision.", "Client"
+        if waiting["error"] == RELEASE_HELD and not review_backup_expired(review):
+            return RELEASE_HELD, "Control administrator"
     if is_testing_held(env, product.ids[0]):
         return "Staff testing is held. Clear the hold to continue this move.", "Tester"
     return None
