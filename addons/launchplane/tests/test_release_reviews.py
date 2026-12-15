@@ -1568,6 +1568,17 @@ class TestReleaseReviews(HttpCase):
             set_testing_hold(self.env, self.product, False)
             self.assertEqual(self._run_move(headers, run=125).status_code, 202)
 
+    def test_an_expired_review_allows_a_new_testing_request_even_when_releases_are_paused(self) -> None:
+        self.product.releases_held = True
+        with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
+            self.assertEqual(self._run_move(headers).status_code, 409)
+            self.backup["captured_at"] = datetime.now(UTC).replace(tzinfo=None) - FRESHNESS - timedelta(seconds=1)
+            admitted = self._run_move(headers, release_changes="Newer layout")
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
+
+        self.assertFalse(records(self.env, ReleaseReview).browse(self.number).decision)
+
     def test_queued_agent_moves_wait_for_a_later_staff_hold_before_starting(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):

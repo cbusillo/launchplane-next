@@ -786,9 +786,12 @@ class MergeHost:
     def landed(self, change: Change) -> Commit | None:
         if not change.merged or change.target != change.default_branch or not change.candidate:
             return None
-        landed = self.commit(change.candidate)
-        path = f"{self.path}/compare/{landed.revision}...{quote(change.target, safe='')}"
-        return landed if self.read(path, per_page=1)["status"] in ("ahead", "identical") else None
+        try:
+            landed = self.commit(change.candidate)
+            path = f"{self.path}/compare/{landed.revision}...{quote(change.target, safe='')}"
+            return landed if self.read(path, per_page=1)["status"] in ("ahead", "identical") else None
+        except GitHubException, AttributeError, KeyError, TypeError, ValueError:
+            raise GitHostError("Could not verify the merge with the git host.") from None
 
     def confirm_change(self, change: Change) -> None:
         latest = self.change(change.number, target=change.target)
