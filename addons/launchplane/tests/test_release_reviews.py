@@ -2324,6 +2324,48 @@ class TestReleaseReviews(HttpCase):
         ).json()["result"]
         return next(row for row in dashboard["rows"] if row["id"] == self.product.id)
 
+    def test_rejection_outage_links_to_the_reviewed_products_helpdesk_after_alerting(self) -> None:
+        other = records(self.env, Product).create(
+            {"name": "another-product", "client_id": self.client["partner_id"].id, "responsible_id": self.env.uid}
+        )
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", wraps=self._socket) as operation,
+            patch.object(release_reviews, "rejection_store", side_effect=ContainerHostError("Host unavailable")),
+        ):
+            with patch.object(release_reviews, "record_rejection_incident", return_value=False):
+                unconfirmed = self._post("reject", reason="Keep this version", accept="text/html")
+            operation.reset_mock()
+            reported = self._post("reject", reason="Keep this version", accept="text/html")
+        operation.assert_called_once()
+        self.assertEqual(reported.status_code, 503)
+        pending = document_fromstring(reported.content)
+        alert = pending.find(".//p[@role='alert']")
+        if alert is None:
+            raise AssertionError("The rejection page had no alert.")
+        (contact,) = (href for link in alert.findall("./a") if (href := link.get("href")) and href != "/release-reviews")
+        self.assertNotIn(contact, unconfirmed.text)
+        form = self.url_open(contact)  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        self.assertEqual(form.status_code, 200)
+        page = document_fromstring(form.content)
+        teams = [value for option in page.findall(".//select[@name='team']/option") if (value := option.get("value"))]
+        self.assertEqual(teams, [str(self.product["team_id"].id)])
+        filing = page.find(".//input[@name='filing_key']")
+        if filing is None:
+            raise AssertionError("The product contact link did not open a ticket form.")
+        refused = self.url_open(  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            "/submitted/ticket",
+            data={
+                "csrf_token": self.csrf_token(),
+                "filing_key": filing.get("value"),
+                "product": self.product.id,
+                "team": other["team_id"].id,
+                "subject": "Could not reject a release",
+                "description": "The site did not answer.",
+            },
+        )
+        self.assertEqual(refused.status_code, 400)
+
     def test_standing_product_is_absent_from_review_page_and_refuses_decision(self) -> None:
         self._sign_in(self.client)
         page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
