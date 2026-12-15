@@ -11,9 +11,13 @@
         <t t-call="portal.frontend_layout">
             <div class="container py-4">
                 <h1>Ready to go live?</h1>
-                <p t-if="error" role="alert" class="alert alert-warning">
-                    <t t-out="error"/> <a href="/release-reviews">Back to releases</a>
-                </p>
+                <div t-if="error" role="alert" class="alert alert-warning">
+                    <p class="mb-2" t-out="error"/>
+                    <div class="d-flex flex-column align-items-start gap-2">
+                        <a t-if="contact" t-att-href="contact">Contact us</a>
+                        <a href="/release-reviews">Back to releases</a>
+                    </div>
+                </div>
                 <p t-if="not reviews and not error">Nothing is waiting on you.</p>
                 <section t-foreach="reviews" t-as="row" class="border rounded p-3 mb-3">
                     <t t-set="note" t-value="notes[row.id]"/>
@@ -44,6 +48,11 @@
                         <p t-if="row.reason" t-field="row.reason"/>
                         <p t-if="row.release_now">Release right away was chosen.</p>
                         <a t-if="requests.get(row.id)" t-attf-href="/odoo/launchplane-requests/#{requests[row.id]}">See how the release is going</a>
+                        <form t-if="row.id in undo_rejections" class="mt-2" method="post"
+                              t-attf-action="/release-reviews/#{row.id}/decision">
+                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                            <button class="btn btn-secondary" name="decision" value="undo_rejection">Undo rejection</button>
+                        </form>
                         <form t-if="row.id in retry_rejections" class="mt-2" method="post"
                               t-attf-action="/release-reviews/#{row.id}/decision">
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
@@ -53,18 +62,19 @@
                     </t>
                     <t t-else="">
                         <p t-if="refusals.get(row.id)" role="alert" t-out="refusals[row.id]"/>
+                        <t t-set="ready" t-value="not contact and not refusals.get(row.id)"/>
                         <t t-set="has_hours" t-value="bool(row.client_id.launchplane_release_calendar_id)"/>
                         <t t-set="no_window" t-value="has_hours and release_schedules[row.id] is None"/>
                         <t t-set="scheduled" t-value="row.id in release_times"/>
                         <p t-if="row.temporary_hotfix">This fix is already on your live site. Keep it, or reject it to go back to the version you accepted before. Your current data stays either way.</p>
-                        <p t-elif="not refusals.get(row.id) and row.client_id.launchplane_release_any_time">If you accept, this release starts going onto your live site right away.</p>
-                        <aside t-elif="not has_hours and not refusals.get(row.id)" class="border-start border-primary border-3 ps-3 mb-3">
+                        <p t-elif="ready and row.client_id.launchplane_release_any_time">If you accept, this release starts going onto your live site right away.</p>
+                        <aside t-elif="not has_hours and ready" class="border-start border-primary border-3 ps-3 mb-3">
                             <h3 class="h6 mb-1">Heads up</h3>
                             <p class="mb-1">No business hours are set. If you accept, this release starts right away, even in the middle of your workday.</p>
                             <p>Want releases to wait until you close? Ask us to set your business hours.</p>
                             <a t-if="request.env.is_system()" t-attf-href="/odoo/res.partner/#{row.client_id.id}">Set business hours or allow releases at any time</a>
                         </aside>
-                        <t t-elif="not refusals.get(row.id)">
+                        <t t-elif="ready">
                             <p t-if="no_window">We can’t find a time after hours in the next 15 days. Ask us to check your business hours.</p>
                             <p t-elif="scheduled">If you accept now, the release is scheduled for
                                 <time t-att-datetime="release_schedules[row.id].isoformat(timespec='seconds')" t-out="release_times[row.id]"/>.</p>
@@ -74,13 +84,13 @@
                         <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                             <button class="btn btn-primary" name="decision" value="accept"
-                                    t-att-disabled="bool(refusals.get(row.id)) or (no_window and not row.temporary_hotfix)">
+                                    t-att-disabled="not ready or (no_window and not row.temporary_hotfix)">
                                 <t t-if="row.temporary_hotfix">Keep this fix</t>
                                 <t t-elif="scheduled or no_window">Accept, release after hours</t>
                                 <t t-else="">Accept and go live now</t>
                             </button>
                         </form>
-                        <details t-if="(scheduled or no_window) and not row.temporary_hotfix and not refusals.get(row.id)" class="mt-2"><summary>Can’t wait? Release now</summary>
+                        <details t-if="(scheduled or no_window) and not row.temporary_hotfix and ready" class="mt-2"><summary>Can’t wait? Release now</summary>
                             <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                                 <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                 <label t-attf-for="release-now-#{row.id}">Why does it need to go out now?</label>
