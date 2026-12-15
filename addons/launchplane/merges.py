@@ -34,14 +34,13 @@ from . import hosts, inventory
 from .controllers import browser_problem, current, json_response, prefers_html
 from .event_intake import keep_wake
 from .people import has_group, is_director_client, visible_products
-from .preview_idle import PreviewReading, describe_preview, is_paused_preview, pending_idle_pause, preview_link, queue_wake
+from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
 from .store import RequestStore, check_preview_limit
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
-OPEN_PREVIEW = "Open the preview from Home before asking the Client to review."
 
 
 class MergeReceipt(models.Model):
@@ -196,11 +195,6 @@ def read_preview(env: api.Environment, product: Product, number: int) -> Preview
     return describe_preview(env, product, lane[1], snapshot)
 
 
-def needs_open_preview(env: api.Environment, product: Product, number: int) -> bool:
-    lane = f"preview-{number}"
-    return pending_idle_pause(env, product.ids[0], lane) or is_paused_preview(env, product.ids[0], lane)
-
-
 def record_client_review(
     env: api.Environment,
     fixture: MergeFixture,
@@ -249,13 +243,18 @@ def keep_client_review(
     )
 
 
-def request_preview(env: api.Environment, row: Product, source: Publisher, fixture: MergeFixture, number: int) -> Result:
-    if needs_open_preview(env, row, number):
-        return waiting(OPEN_PREVIEW, "Administrator")
+def request_preview(
+    env: api.Environment, row: Product, source: Publisher, fixture: MergeFixture, number: int, *, paused: bool
+) -> Result:
+    lane = f"preview-{number}"
+    if pending_idle_pause(env, row.ids[0], lane):
+        return waiting("The preview is finishing its pause. Retry to wake it.", "Preview worker")
+    if paused:
+        queue_wake(env, row, lane)
     env = env(su=True)
     if not keep_wake(env, WakeHint(source.repository, fixture.repository_id, source.workflow)):
         return waiting("Check that the preview repository has one registered product.")
-    check_preview_limit(env, row, f"preview-{number}")
+    check_preview_limit(env, row, lane)
     return waiting("Waiting for the preview to serve the tested change.", "Preview worker")
 
 
@@ -275,11 +274,12 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
             base = host.merge_base(change)
             existing = current_review(env, fixture.repository_id, number)
             unchanged = bool(existing and not existing.finished and matches_review(host, existing, change, base))
-        serving = read_preview(env, row, number).build
+        preview = read_preview(env, row, number)
+        serving = preview.build
         if serving is None:
             return waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
         if serving != publication.build:
-            return request_preview(env, row, source, fixture, number)
+            return request_preview(env, row, source, fixture, number, paused=preview.paused)
         with env.registry.cursor() as guard:
             if not lock_repository(env(cr=guard), fixture.repository_id):
                 return waiting("Another change is being prepared. Retry the preview.", "Launchplane")
@@ -289,6 +289,8 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
                 )
     except (MergeRefused, ProductError, Refused) as error:
         return waiting(str(error))
+    except ContainerHostError:
+        return unknown(PREVIEW_NOT_READY)
     except (GitHostError, inventory.InventoryUnavailable, OperationalError) as error:
         return unknown(str(error))
 

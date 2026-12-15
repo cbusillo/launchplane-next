@@ -8,6 +8,7 @@ import requests
 
 from launchplane.backup import BackupFacts
 from launchplane.container_host import ContainerHost
+from launchplane.control_release import PRODUCT
 from launchplane.docker_answers import tar_of
 from launchplane.guest_backup import (
     RELEASE_NOTES,
@@ -20,6 +21,8 @@ from launchplane.guest_backup import (
     tar_chunks,
 )
 from launchplane.steps import OverlayStep
+
+CONTROL_BACKUP = Path(__file__).resolve().parents[1] / "deploy/odoo/production/control-backup.py"
 
 
 @pytest.fixture
@@ -128,8 +131,7 @@ def test_storage_binding_rejects_another_guests_root_even_with_the_same_hostname
 def test_control_release_checks_the_archive_for_a_separate_filestore(
     guest: GuestBackup, facts: BackupFacts, archived_filestore: bool
 ) -> None:
-    helper = Path(__file__).resolve().parents[1] / "deploy/odoo/production/control-backup.py"
-    check_release = run_path(str(helper))["check_release"]
+    check_release = run_path(str(CONTROL_BACKUP))["check_release"]
     name = f"lp-{facts.generation}"
     config = {"rootfs": "bed:database,size=2G", "mp0": "bed:filestore,mp=/srv/files,backup=1"}
     archive = f"rootfs: {config['rootfs']}\n"
@@ -163,6 +165,44 @@ def test_control_release_checks_the_archive_for_a_separate_filestore(
             with pytest.raises(GuestBackupError):
                 check_release(guest, facts, ["pool/database", "pool/filestore"])
     assert any(call.args[1] == f"{guest.guest}/snapshot/{name}/config" for call in exchange.call_args_list) == archived_filestore
+
+
+def test_control_backup_stops_polling_when_pbs_is_still_running(guest: GuestBackup, facts: BackupFacts) -> None:
+    script = run_path(str(CONTROL_BACKUP))
+    with (
+        patch.object(guest, "start_backup", return_value="UPID:backup"),
+        patch.object(guest, "check_backup", side_effect=[None, AssertionError("Polled a task after reporting it running")]),
+        pytest.raises(script["StorageBusy"]),
+    ):
+        script["check_release"](guest, facts, [])
+
+
+def test_control_backup_retires_only_its_snapshots_older_than_two_healthy_releases(guest: GuestBackup, facts: BackupFacts) -> None:
+    check_release = run_path(str(CONTROL_BACKUP))["check_release"]
+    facts = facts.model_copy(update={"product": PRODUCT, "data_set": "control", "build": "serving"})
+    snapshots: list[dict[str, object]] = []
+    for order, build in enumerate(("old", "previous", "held", "serving", "candidate-build", "operator"), start=1):
+        capture = facts.model_copy(update={"generation": f"{order:024x}", "release_build": build})
+        snapshots.append(
+            {
+                "name": capture.snapshot_name if build != "operator" else "before-host-update",
+                "description": capture.model_dump_json(),
+                "snaptime": order if build != "operator" else 1,
+            }
+        )
+    with (
+        patch.object(guest, "start_backup", return_value=Mock(name="checked archive")),
+        patch.object(guest, "snapshot", return_value=None),
+        patch.object(guest, "list_snapshots", return_value=snapshots),
+        patch.object(guest, "heavy_tasks", return_value=[]),
+        patch.object(guest, "snapshot_config", return_value=snapshots[0]),
+        patch.object(guest, "ask", return_value="UPID:deleted") as exchange,
+        patch.object(guest, "confirm_removal"),
+    ):
+        check_release(guest, facts, [], ["serving", "previous"])
+    old_name = snapshots[0]["name"]
+    assert isinstance(old_name, str)
+    exchange.assert_called_once_with("DELETE", f"{guest.guest}/snapshot/{old_name}")
 
 
 def test_restore_stream_reads_only_the_checked_archives_data_set(guest: GuestBackup, facts: BackupFacts) -> None:
