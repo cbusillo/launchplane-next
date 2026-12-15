@@ -1169,11 +1169,22 @@ class RequestStore:
         parameters = cast(dict[str, str], connection_info_for(self.registry.db_name)[1])
         with self.transaction() as env:
             registered = records(env, ProductRecord).search([("name", "=", product)], limit=1)
-            try:
-                exclusive = bool(registered and self.description(registered).single_instance)
-            except ProductError:
-                exclusive = True
+            exclusive = self.uses_exclusive_turn(registered)
         return lane_turn(make_dsn(**parameters), product, lane, exclusive=exclusive)
+
+    @staticmethod
+    def uses_exclusive_turn(product: ProductRecord) -> bool:
+        try:
+            return bool(product and RequestStore.description(product).single_instance)
+        except ProductError:
+            return True
+
+    @staticmethod
+    def last_turn_attempt(product: ProductRecord, lane: str) -> AttemptRecord:
+        scope = fields.Domain("request_id.product_id", "=", product.id)
+        if not RequestStore.uses_exclusive_turn(product):
+            scope &= fields.Domain("request_id.lane", "=", lane)
+        return records(product.env, AttemptRecord).search(scope, order="id desc", limit=1)
 
     def check_writer_host(self, name: str, *, rehearsal: bool = False) -> bool:
         with self.transaction() as env:
