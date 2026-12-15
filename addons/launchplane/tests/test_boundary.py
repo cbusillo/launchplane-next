@@ -2,6 +2,9 @@ import json
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
 from typing import cast
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
@@ -13,16 +16,19 @@ from odoo.orm.models import get_public_method  # pyright: ignore[reportUnknownVa
 from odoo.tests import HttpCase, TransactionCase, tagged  # pyright: ignore[reportUnknownVariableType]
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 
+from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.instance import Verdict
 from launchplane.record import CarriesASecret, Gate, Reply, Stands
 from launchplane.secret_boundary import SECRET_REMOVED
+from launchplane.worker import Worker
 
-from .. import backups, boundary, inventory, moves, operations
+from .. import backups, boundary, executor, hosts, inventory, moves, operations, self_move
 from .. import requests as request_model
 from .. import store as store_module
 from ..backup_work import ProductionStorage
 from ..boundary import process_secrets
+from ..cli import lane_worker
 from ..executor import CRASH_LIMIT, CRASH_WINDOW_SECONDS, Crash, CrashWindow
 from ..operations import Call, Operation, perform_for_actor
 from ..requests import EXPECTED_WORK_SETTING
@@ -125,9 +131,96 @@ class TestSavedOutcome(TransactionCase):
         stopped = CrashWindow(running=True, crashes=early).restarting(CRASH_LIMIT + 1, lambda: (7, 111))
         self.assertTrue(stopped.stopped)
         self.assertEqual(stopped.request(), 7)
+        unread = CrashWindow(stopped=True, crashes=(*stopped.crashes, Crash(100.0, None)))
+        self.assertEqual(unread.request(), 7)
+        no_request = CrashWindow(stopped=True, crashes=(*stopped.crashes, Crash(100.0, ())))
+        self.assertFalse(no_request.candidates())
         restarted = stopped.restarting(CRASH_LIMIT + 1, lambda: ())
         self.assertTrue(restarted.running)
         self.assertFalse(restarted.crashes)
+
+    def test_unattributed_executor_crashes_leave_a_failure_for_the_restart_policy(self) -> None:
+        with (
+            patch.object(lane_worker.config, "parse_config"),
+            patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(stopped=True))),
+            patch.object(lane_worker.LaneWorker, "serve") as serve,
+            cast(TestCase, self).assertRaises(SystemExit) as failure,
+        ):
+            lane_worker.LaneWorker.run([])
+        self.assertTrue(failure.exception.code)
+        serve.assert_not_called()
+
+    def test_a_crash_loop_with_multiple_recurring_requests_still_stops(self) -> None:
+        crashes = tuple(Crash(float(number), (1, 2)) for number in range(CRASH_LIMIT))
+        with (
+            patch.object(lane_worker.config, "parse_config"),
+            patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(stopped=True, crashes=crashes))),
+            patch.object(lane_worker.LaneWorker, "serve") as serve,
+        ):
+            lane_worker.LaneWorker.run([])
+        serve.assert_not_called()
+
+    def test_a_credential_rollover_reopens_without_spending_the_crash_budget(self) -> None:
+        cancelled = Event()
+
+        observed: list[str] = []
+
+        def serve_once(*_args: object, **_kwargs: object) -> bool:
+            observed.append("connected")
+            if len(observed) == 2:
+                cancelled.set()
+            return True
+
+        with (
+            patch.object(lane_worker.config, "parse_config"),
+            patch.object(lane_worker, "load_server_wide_modules") as load_modules,
+            patch.object(lane_worker, "stopping_requested", return_value=cancelled),
+            patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(running=True))) as restart_window,
+            patch.object(lane_worker.LaneWorker, "serve", side_effect=serve_once) as serve,
+        ):
+            lane_worker.LaneWorker.run([])
+        self.assertEqual(serve.call_count, 2)
+        restart_window.assert_called_once()
+        load_modules.assert_called_once()
+
+    def test_renewed_host_credentials_close_the_old_worker_and_its_transports(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            current = root / "current"
+            (root / "original").mkdir()
+            (root / "renewed").mkdir()
+            current.symlink_to("original")
+            target = Mock(credential_files=(current,), id=1, is_default=True)
+            host = ContainerHost(Mock(), "fixture-host")
+            guest = Mock()
+            host.guest_backup = guest
+            target.connect.return_value = host
+            other = Mock(credential_files=(root / "other",), id=2, is_default=False)
+            threads = [Mock(), Mock()]
+            cancelled = Mock()
+            cancelled.is_set.return_value = False
+
+            def poll(_seconds: float) -> None:
+                self.assertEqual(current.readlink(), Path("original"), "Worker stayed on the old connection.")
+                current.unlink()
+                current.symlink_to("renewed")
+
+            cancelled.wait.side_effect = poll
+            with (
+                patch.object(lane_worker, "Registry"),
+                patch.object(executor, "running_executor", return_value=nullcontext()),
+                patch.object(hosts, "discover_hosts", side_effect=[[target, other], []]),
+                patch.object(self_move, "BedLanes"),
+                patch.object(Worker, "start", side_effect=[[thread] for thread in threads]),
+                patch.object(Worker, "stop") as stop,
+            ):
+                for thread in threads:
+                    thread.join.side_effect = lambda: self.assertEqual(stop.call_count, len(threads))
+                self.assertTrue(lane_worker.LaneWorker.serve("fixture", cancelled, rehearsal=True))
+            for thread in threads:
+                thread.join.assert_called_once()
+            guest.session.close.assert_called_once()
+            cast(Mock, host.client.close).assert_called_once()
 
     def test_a_waiting_request_gets_the_normal_work_window_of_the_request_ahead(self) -> None:
         settings = self.env["ir.config_parameter"]

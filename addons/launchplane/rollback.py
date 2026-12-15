@@ -1,4 +1,5 @@
 from contextlib import closing
+from hashlib import sha256
 from http import HTTPStatus
 
 from docker.errors import DockerException
@@ -6,7 +7,7 @@ from odoo import api, http
 
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.docker_answers import ContainerHostError
-from launchplane.instance import RunningInstance
+from launchplane.instance import RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
@@ -33,7 +34,7 @@ from .release_reviews import (
 )
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
-from .reviews import ReleaseReview, review_lock
+from .reviews import ReleaseReview, existing_decision, review_lock
 from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
 
 
@@ -98,14 +99,36 @@ def replay(env: api.Environment, product: Product, original: MoveRequest, digest
         or row["release_client_id"] != product["client_id"]
     ):
         raise Refused("This key belongs to another request. Use a new key.")
-    replacement: MoveRequest = row["replaced_by_id"]
-    if (
-        replacement.release_retry
+    while (replacement := row["replaced_by_id"]) and (
+        replacement.id > row.id
+        and replacement.release_retry
         and replacement["rollback_of_id"] == original
         and replacement["rollback_to_id"] == row["rollback_to_id"]
     ):
-        return replacement
+        row = replacement
     return row
+
+
+def rejection_key(review: ReleaseReview) -> str:
+    return sha256(f"hotfix-rejection:{review.id}".encode()).hexdigest()
+
+
+def can_retry_rejection(review: ReleaseReview, actor: int) -> bool:
+    if not review.temporary_hotfix or review.decision != "reject" or review["decided_by_id"].id != actor:
+        return False
+    original = review._request()  # pyright: ignore[reportPrivateUsage]
+    row = replay(review.env, review["product_id"], original, rejection_key(review), actor)
+    return retryable_rejection(row)
+
+
+def retryable_rejection(row: MoveRequest) -> bool:
+    return (
+        bool(row)
+        and row.stands == Stands.FAILED
+        and not row.cancel_asked_at
+        and row.release_verdict == Verdict.NONE
+        and not row.release_switch_sent
+    )
 
 
 def rollback_original(env: api.Environment, product: Product, number: int) -> MoveRequest:
@@ -121,7 +144,8 @@ def admit_rollback(env: api.Environment, name: str, number: int, digest: str, ac
     env = env(su=True)
     product = RequestStore.registration(env, name)
     original = rollback_original(env, product, number)
-    if previous := replay(env, product, original, digest, actor):
+    previous = replay(env, product, original, digest, actor)
+    if previous and (rejection is None or not retryable_rejection(previous)):
         return rollback_reply(previous)
     finished = records(env, MoveRequest).search(
         [
@@ -183,7 +207,8 @@ def keep_rollback(
         lock_lane(env, name, "testing")
         lock_lane(env, name, "production")
         original = rollback_original(env, product, number)
-        if previous := replay(env, product, original, digest, actor):
+        previous = replay(env, product, original, digest, actor)
+        if previous and (rejection is None or not retryable_rejection(previous)):
             return previous.ids[0]
         target = store.rollback_target(original)
         review = store.review_binding(target)
@@ -200,6 +225,8 @@ def keep_rollback(
         values = rollback_proof(store, env, product, target, reading)
         if (refusal := store.release_refusal(product, review)) and (refusal != RELEASE_HELD or rejection is None):
             raise ReviewNotReady(refusal, "Control administrator" if refusal == RELEASE_HELD else "Director")
+        if previous:
+            return retry_hotfix_rollback(store, previous, original, target, actor, rejection).ids[0]
         if rejection is not None:
             save_hotfix_rejection(store, original, actor, rejection)
         row = records(env, MoveRequest).create(
@@ -221,6 +248,22 @@ def keep_rollback(
         )
         records(env, RequestKey).create({"digest": digest, "request_id": row.id})
         return row.ids[0]
+
+
+def retry_hotfix_rollback(
+    store: RequestStore, row: MoveRequest, original: MoveRequest, target: MoveRequest, actor: int, rejection: str | None
+) -> MoveRequest:
+    from .hotfix import check_client_decision
+
+    review = review_for(original.env(user=actor, su=False), original["release_review_id"].id)
+    if (
+        rejection is None
+        or check_client_decision(review, accepting=False) != original
+        or not existing_decision(review, actor, "reject", rejection)
+        or row["rollback_to_id"] != target
+    ):
+        raise Refused("The earlier accepted release or the Client's rejection has changed.")
+    return store.replace_release(row)
 
 
 def rollback_proof(

@@ -361,7 +361,7 @@ check_worker() {
         if worker_ready "$1"; then return; fi
         sleep 1
     done
-    echo 'The production worker did not start. Check its container log.' >&2
+    echo 'The lane worker did not start. Check its container log.' >&2
     return 1
 }
 
@@ -511,8 +511,8 @@ for role in odoo worker; do
     actual=$(docker inspect --format '{{.Image}} {{.State.Status}}' "$(docker compose ps -q "$role")")
     test "$actual" = "$image running"
 done
+check_worker "$(docker compose ps -q worker)"
 if "$production_install"; then
-    check_worker "$(docker compose ps -q worker)"
     open_production_door
     worker_ready "$(docker compose ps -q worker)"
     rm -f "$release_status/needs-person"

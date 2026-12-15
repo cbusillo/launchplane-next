@@ -227,7 +227,7 @@ class RefreshWaiting(Waiting):
 
 class HostBackupWaiting(RefreshWaiting):
     def __init__(self, refusal: BackupRefusal, *, recovered: bool = False) -> None:
-        super().__init__(refusal.reason, "Infrastructure operator")
+        super().__init__(refusal.reason, "Launchplane" if refusal is BackupRefusal.STORAGE else "Infrastructure operator")
         self.refusal = refusal
         self.recovered = recovered
 
@@ -621,6 +621,9 @@ class Lanes:
         first_live_release: bool = False,
         check_host_backup: Callable[[], None] | None = None,
         recover_backup: BackupRefusal | None = None,
+        backup_capture: str | None = None,
+        save_deferral: Callable[[BackupRefusal], None] = lambda _refusal: None,
+        release_reopening: Callable[[BackupRefusal], None] = lambda _refusal: None,
         resume_backup: Callable[[], None] | None = None,
         original: Product | None = None,
         original_instance: RunningInstance | None = None,
@@ -657,6 +660,7 @@ class Lanes:
                 recover_first=recover_first,
                 resume_backup=resume_backup is not None,
                 backup_registration=backup[0] if backup else None,
+                backup_capture=backup_capture,
                 first_production=first_production,
                 first_remainders=first_remainders,
                 first_live_release=first_live_release,
@@ -690,8 +694,10 @@ class Lanes:
             nonlocal deferred
             if isinstance(action, steps.EditRoute) and action.to == BACK_SOON and action.was is None:
                 return self.take_release_close(take, action, by, forward, check_host_backup, resume_backup)
+            self.invalidate_backup_before_reopening(action, deferred, release_reopening)
             event = self.try_release_step(take, action, by)
             if isinstance(event, steps.BackupDeferred):
+                save_deferral(event.refusal)
                 deferred = event
             return event
 
@@ -810,7 +816,14 @@ class Lanes:
             try:
                 return take(action, by)
             except GuestBackupUnavailable as pending:
-                return steps.BackupDeferred(str(pending), BackupRefusal.UNREAD)
+                return steps.BackupDeferred(str(pending), BackupRefusal.STORAGE)
+
+    @staticmethod
+    def invalidate_backup_before_reopening(
+        action: Action, deferred: steps.BackupDeferred | None, reopening: Callable[[BackupRefusal], None]
+    ) -> None:
+        if deferred is not None and isinstance(action, steps.EditRoute) and action.to not in (None, BACK_SOON):
+            reopening(deferred.refusal)
 
     def take_release_close(
         self,

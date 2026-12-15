@@ -404,6 +404,20 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
 
 
+def keep_latest_opening(row: MoveRequest, now: datetime) -> bool:
+    if not row.retry_at or row.retry_at > now:
+        return False
+    latest = row.search(
+        [("product_id", "=", row["product_id"].id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
+        order="ended_at desc,id desc",
+        limit=1,
+    )
+    if latest != row:
+        row.retry_at = False
+        return False
+    return True
+
+
 def reconcile_opening(store: RequestStore) -> None:
     now = datetime.now(UTC).replace(tzinfo=None)
     with store.transaction() as env:
@@ -416,28 +430,23 @@ def reconcile_opening(store: RequestStore) -> None:
         if not row:
             return
         number, name = row.ids[0], str(row.product)
+    with store.turn(name, "testing") as held, store.transaction() as env:
+        row = records(env, MoveRequest).browse(number)
+        if not held or not keep_latest_opening(row, now):
+            return
+        observed_after = store.last_turn_attempt(row["product_id"], "testing").id
+    with store.transaction() as env:
+        row = records(env, MoveRequest).browse(number)
+        opening = read_opening(row, str(row.build), inviting=True)
     with store.turn(name, "testing") as held:
         if not held:
             return
         with store.transaction() as env:
             row = records(env, MoveRequest).browse(number)
-            if not row.retry_at or row.retry_at > now:
-                return
-            latest = row.search(
-                [("product_id", "=", row["product_id"].id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
-                order="ended_at desc,id desc",
-                limit=1,
-            )
-            if latest != row:
-                row.retry_at = False
-                return
-            opening = read_opening(row, str(row.build), inviting=True)
-        with store.transaction() as env:
-            row = records(env, MoveRequest).browse(number)
             review_lock(row["product_id"])
             lock_lane(env, name, "testing")
             lock_requests(row)
-            if row.retry_at and row.retry_at <= now:
+            if keep_latest_opening(row, now) and store.last_turn_attempt(row["product_id"], "testing").id == observed_after:
                 save_opening(row, opening, store)
 
 
@@ -582,7 +591,7 @@ def completed(model: MoveRequest, product: Product, lane: str, generation: str) 
 
 
 def valid_text(text: str) -> bool:
-    return bool(text.strip()) and len(text) <= REVIEW_LIMIT and "\0" not in text
+    return bool(text.strip()) and len(text.replace("\r\n", "\n")) <= REVIEW_LIMIT and "\0" not in text
 
 
 def visible_request(row: MoveRequest, env: api.Environment) -> MoveRequest:
@@ -628,7 +637,17 @@ def review_for(env: api.Environment, number: int) -> ReleaseReview:
 def decide(env: api.Environment, number: int, decision: str, reason: str, *, release_now: bool = False) -> Reply:
     review = review_for(env, number)
     actor = env.uid
+    if review.temporary_hotfix and review.decision == decision == "reject":
+        saved = review.reason or ""
+        if reason.replace("\r\n", "\n") == saved.replace("\r\n", "\n"):
+            reason = saved
     if existing_decision(review, actor, decision, reason, release_now=release_now):
+        if review.temporary_hotfix and decision == "reject":
+            from .hotfix import decide_hotfix
+            from .rollback import can_retry_rejection
+
+            if can_retry_rejection(review, actor):
+                return decide_hotfix(env, review, decision, reason)
         return reply_for(review)
     if review.temporary_hotfix:
         from .hotfix import decide_hotfix
@@ -1033,6 +1052,9 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         at = schedules[row.id]
         if at is not None and at > now:
             release_times[row.ids[0]] = client_time(row["client_id"], at)
+    from .rollback import can_retry_rejection
+
+    decided = {row.id: decision_request(row) for row in shown if row.decision}
     context = {
         "reviews": shown,
         "titles": {row.ids[0]: release_title(row) for row in shown},
@@ -1040,7 +1062,8 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "senders": {row.ids[0]: human_name(row["relayed_by_id"]) for row in shown},
         "client_time": client_time,
         "error": client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
-        "requests": {row.id: decision_request(row).id for row in shown if row.decision},
+        "requests": {number: move.id for number, move in decided.items()},
+        "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
         "refusals": refusals,
         "reject_refusals": {
             row.id: client_release_message(row._refusal(accepting=False), None)  # pyright: ignore[reportPrivateUsage]
