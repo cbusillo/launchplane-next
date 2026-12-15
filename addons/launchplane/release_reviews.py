@@ -3,12 +3,14 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from threading import Event
 
 from docker.errors import DockerException
 from markupsafe import Markup
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
 from odoo.http import request
+from odoo.orm.registry import Registry
 from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import Error as DatabaseError
 from werkzeug.exceptions import Forbidden, NotFound
@@ -61,6 +63,7 @@ from .reviews import (
     client_reviews,
     current_review,
     existing_decision,
+    open_rejection_incidents,
     review_lock,
     uses_standing_acceptance,
 )
@@ -711,9 +714,38 @@ def record_rejection_incident(env: api.Environment, number: int) -> bool:
         review = review_for(client, number)
         if review.decision or review._refusal(accepting=False):  # pyright: ignore[reportPrivateUsage]
             return False
-        if not review.rejection_host_failed_at:
-            review.rejection_host_failed_at = datetime.now(UTC).replace(tzinfo=None)
+        review.rejection_host_failed_at = datetime.now(UTC).replace(tzinfo=None)
         return True
+
+
+def clear_recovered_rejections(registry: Registry, stopped: Event) -> None:
+    if stopped.is_set():
+        return
+    with registry.cursor() as cursor:
+        env = api.Environment(cursor, SUPERUSER_ID, {})
+        pending = [
+            (review.ids[0], review.rejection_host_failed_at)
+            for review in open_rejection_incidents(env)
+            if not review.temporary_hotfix
+        ]
+    for number, failed_at in pending:
+        if stopped.is_set():
+            return
+        with registry.cursor() as cursor:
+            env = api.Environment(cursor, SUPERUSER_ID, {})
+            review = records(env, ReleaseReview).browse(number).exists()
+            if not review or review.decision or review.temporary_hotfix or review.rejection_host_failed_at != failed_at:
+                continue
+            try:
+                decision_reason_store(env, review)
+            except ContainerHostError, DockerException, OSError, ProductError, ProxyError, RecordError, Refused, Stopped:
+                continue
+            except (DatabaseError, KeyError, ValueError) as error:
+                _logger.warning("Could not recheck hosts for release review %s (%s).", number, type(error).__name__)
+                continue
+            review_lock(review["product_id"])
+            if not review.decision and review.rejection_host_failed_at == failed_at:
+                review.rejection_host_failed_at = False
 
 
 def unavailable_decision(env: api.Environment, number: int, decision: str, error: Exception) -> Reply:
