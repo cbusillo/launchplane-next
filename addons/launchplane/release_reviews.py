@@ -1016,17 +1016,32 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
     )
 
 
-def release_title(row: ReleaseReview) -> str:
-    if row.source_link:
-        try:
-            source = RequestStore.description(row["product_id"]).publishing_source
-            if source is not None:
-                body = linked_change_body(source.repository, str(row.source_link))
-                if body is not None:
-                    return note_title(client_note(body))
-        except GitHostError, ProductError:
-            return ""
-    return note_title(str(row.changes or "").strip())
+def linked_release_title(row: ReleaseReview) -> str:
+    if not row.source_link:
+        return ""
+    try:
+        source = RequestStore.description(row["product_id"]).publishing_source
+        if source is not None:
+            body = linked_change_body(source.repository, str(row.source_link))
+            if body is not None:
+                return note_title(client_note(body))
+    except GitHostError, ProductError:
+        return ""
+    return ""
+
+
+@dataclass(frozen=True)
+class ReleaseNote:
+    title: str
+    summary: str
+
+
+def release_note(row: ReleaseReview) -> ReleaseNote:
+    summary = str(row.changes or "").strip()
+    first_line, _, remainder = summary.partition("\n")
+    saved_title = first_line.strip()
+    title = linked_release_title(row) or saved_title
+    return ReleaseNote(title, remainder.strip() if title == saved_title else summary)
 
 
 def human_name(user: models.BaseModel) -> str:
@@ -1057,7 +1072,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
     decided = {row.id: decision_request(row) for row in shown if row.decision}
     context = {
         "reviews": shown,
-        "titles": {row.ids[0]: release_title(row) for row in shown},
+        "notes": {row.ids[0]: release_note(row) for row in shown},
         "requesters": {row.ids[0]: human_name(row["asked_by_id"]) for row in shown},
         "senders": {row.ids[0]: human_name(row["relayed_by_id"]) for row in shown},
         "client_time": client_time,

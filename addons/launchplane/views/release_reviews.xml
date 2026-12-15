@@ -16,7 +16,8 @@
                 </p>
                 <p t-if="not reviews and not error">Nothing is waiting on you.</p>
                 <section t-foreach="reviews" t-as="row" class="border rounded p-3 mb-3">
-                    <h2 t-if="titles[row.id]" class="h4 text-break" t-out="titles[row.id]"/>
+                    <t t-set="note" t-value="notes[row.id]"/>
+                    <h2 t-if="note.title" class="h4 text-break" t-out="note.title"/>
                     <h2 t-else="" class="h4">Have a look at this release</h2>
                     <p class="text-body-secondary" t-field="row.product_id.display_name"/>
                     <t t-set="requester" t-value="requesters[row.id]"/>
@@ -26,9 +27,11 @@
                     <p>Sent <time t-att-datetime="row.create_date.isoformat(timespec='seconds') + 'Z'"
                                   t-out="client_time(row.client_id, row.create_date, compact=True)"/></p>
                     <p t-if="row.source_link"><a t-att-href="row.source_link">See the original request</a></p>
-                    <h3 t-if="row.temporary_hotfix" class="h6">Why we did this without asking first</h3>
-                    <h3 t-else="" class="h6">What changed</h3>
-                    <div class="text-break mb-3" t-field="row.changes"/>
+                    <t t-if="note.summary">
+                        <h3 t-if="row.temporary_hotfix" class="h6">Why we did this without asking first</h3>
+                        <h3 t-else="" class="h6">What changed</h3>
+                        <div class="text-break mb-3" style="white-space: pre-wrap" t-out="note.summary"/>
+                    </t>
                     <details class="mb-3">
                         <summary>Technical details</summary>
                         <p class="text-break">Release <t t-out="row.id"/><br/>Exact version <code t-out="row.build"/><br/>

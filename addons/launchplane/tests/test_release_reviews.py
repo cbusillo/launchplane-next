@@ -2339,7 +2339,7 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(response.status_code, 404)
         self.assertIn("error", response.json())
 
-    def test_release_heading_uses_the_linked_pull_requests_current_note(self) -> None:
+    def test_linked_release_uses_the_live_name_or_falls_back_to_its_own_note(self) -> None:
         self.product.description = ODOO_DESCRIPTION
         source = self.store.description(self.product).publishing_source
         if source is None:
@@ -2368,13 +2368,21 @@ class TestReleaseReviews(HttpCase):
             self.assertNotIn(number_label, page.text_content())
 
             updated_title = "Order totals now include taxes and shipping"
+            updated_summary = "The checkout recap shows each charge."
+            review.changes = f"{updated_title}\n{updated_summary}"
             change.body = f"## Client test notes\n{updated_title}\nOur idea"
             updated = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
             self.assertEqual(updated.findtext(".//section/h2"), updated_title)
+            self.assertEqual(updated.text_content().count(updated_title), 1)
+            self.assertIn(updated_summary, updated.text_content())
 
+            stored_title = "The repair form adds a pickup field."
+            review.changes = stored_title
             change.body = "## Engineering\nPrivate heading"
             missing = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
-            self.assertNotEqual(missing.findtext(".//section/h2"), title)
+            self.assertEqual(missing.findtext(".//section/h2"), stored_title)
+            self.assertEqual(missing.text_content().count(stored_title), 1)
+            self.assertIsNone(missing.find(".//section/h3"))
             self.assertNotIn("Private heading", missing.text_content())
             self.assertTrue(missing.findall(".//button[@value='accept']"))
 
@@ -2388,7 +2396,7 @@ class TestReleaseReviews(HttpCase):
             self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
             reader.assert_not_called()
 
-    def test_release_heading_reads_the_current_release_note_without_a_pull_request(self) -> None:
+    def test_release_summary_omits_the_first_line_used_as_its_heading(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         review.source_link = "https://github.com/owner/site/issues/41"
         self._sign_in(self.client)
@@ -2398,6 +2406,7 @@ class TestReleaseReviews(HttpCase):
                 review.changes = f"{title}\n{summary}"
                 page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
                 self.assertEqual(page.findtext(".//section/h2"), title)
+                self.assertEqual(page.text_content().count(title), 1)
                 self.assertIn(summary, page.text_content())
 
     def test_release_card_shows_the_opener_and_times_in_the_client_contact_zone(self) -> None:

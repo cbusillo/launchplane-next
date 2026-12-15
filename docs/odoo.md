@@ -97,7 +97,7 @@ For a fixture with a separate Client, wait for the change’s CI to pass and wei
 
 Put the change's name in everyday words on the first line under `## Client test notes` in the pull request. That is the heading the Client sees. For example, write "Order totals now include shipping." Then say where it came from ("Justin asked for this" or "Our idea") and what to try. Launchplane reads the section live, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
 
-When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, the screen uses a plain heading and still shows the release summary.
+When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. If the linked note is missing or unavailable, it uses the release note's first line. A line used as the heading appears only once. If the release has no name, the screen uses a plain heading.
 
 The Client opens **Changes to look at**. When the preview has a web page, **Open the preview** also wakes it after an idle pause.
 
