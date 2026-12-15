@@ -49,6 +49,8 @@
                     <t t-else="">
                         <p t-if="refusals.get(row.id)" role="alert" t-out="refusals[row.id]"/>
                         <t t-set="has_hours" t-value="bool(row.client_id.launchplane_release_calendar_id)"/>
+                        <t t-set="no_window" t-value="has_hours and release_schedules[row.id] is None"/>
+                        <t t-set="scheduled" t-value="row.id in release_times"/>
                         <p t-if="row.temporary_hotfix">This fix is already on your live site. Keep it, or reject it to go back to the version you accepted before. Your current data stays either way.</p>
                         <p t-elif="not refusals.get(row.id) and row.client_id.launchplane_release_any_time">If you accept, this release starts going onto your live site right away.</p>
                         <aside t-elif="not has_hours and not refusals.get(row.id)" class="border-start border-primary border-3 ps-3 mb-3">
@@ -58,21 +60,22 @@
                             <a t-if="request.env.is_system()" t-attf-href="/odoo/res.partner/#{row.client_id.id}">Set business hours or allow releases at any time</a>
                         </aside>
                         <t t-elif="not refusals.get(row.id)">
-                            <p t-if="release_schedules[row.id] is None">We can’t find a time after hours in the next 15 days. Ask us to check your business hours.</p>
-                            <p t-elif="row.id in release_times">If you accept now, the release is scheduled for
+                            <p t-if="no_window">We can’t find a time after hours in the next 15 days. Ask us to check your business hours.</p>
+                            <p t-elif="scheduled">If you accept now, the release is scheduled for
                                 <time t-att-datetime="release_schedules[row.id].isoformat()" t-out="release_times[row.id]"/>.</p>
                             <p t-else="">You’re outside business hours now. If you accept now, the release starts right away.</p>
                         </t>
                         <p>Your answer applies to this exact version.</p>
                         <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                            <button class="btn btn-primary" name="decision" value="accept" t-att-disabled="bool(refusals.get(row.id))">
+                            <button class="btn btn-primary" name="decision" value="accept"
+                                    t-att-disabled="bool(refusals.get(row.id)) or (no_window and not row.temporary_hotfix)">
                                 <t t-if="row.temporary_hotfix">Keep this fix</t>
-                                <t t-elif="has_hours">Accept, release after hours</t>
+                                <t t-elif="scheduled or no_window">Accept, release after hours</t>
                                 <t t-else="">Accept and go live now</t>
                             </button>
                         </form>
-                        <details t-if="has_hours and not row.temporary_hotfix and not refusals.get(row.id)" class="mt-2"><summary>Can’t wait? Release now</summary>
+                        <details t-if="(scheduled or no_window) and not row.temporary_hotfix and not refusals.get(row.id)" class="mt-2"><summary>Can’t wait? Release now</summary>
                             <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                                 <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                                 <label t-attf-for="release-now-#{row.id}">Why does it need to go out now?</label>

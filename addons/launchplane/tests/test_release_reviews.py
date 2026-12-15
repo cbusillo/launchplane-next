@@ -233,6 +233,38 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(exact_version.findtext(".//code"), BUILD)
             self._accept_immediate_release()
 
+    def test_calendar_without_a_release_window_disables_plain_accept_but_keeps_the_reasoned_override(self) -> None:
+        self.client["partner_id"].write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+            patch.object(ReleaseReview, "_release_at", side_effect=Refused("No release window.")),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(page.status_code, 200)
+        review = document_fromstring(page.content)
+        (accept,) = review.findall(".//section/form/button[@value='accept']")
+        self.assertIn("disabled", accept.attrib)
+        self.assertTrue(review.findall(".//button[@value='release_now']"))
+
+    def test_after_hours_plain_accept_says_it_starts_now_and_needs_no_override(self) -> None:
+        self.client["partner_id"].write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
+        self._sign_in(self.client)
+        outside = datetime.now(UTC) - timedelta(seconds=5)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+            patch.object(ReleaseReview, "_release_at", return_value=outside),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        self.assertEqual(page.status_code, 200)
+        review = document_fromstring(page.content)
+        (accept,) = review.findall(".//section/form/button[@value='accept']")
+        self.assertNotIn("disabled", accept.attrib)
+        self.assertFalse(review.findall(".//button[@value='release_now']"))
+        self.assertEqual(accept.text_content().strip(), "Accept and go live now")
+
     def test_testing_completion_does_not_show_a_live_release_time(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         testing: MoveRequest = review["testing_id"]
