@@ -1771,8 +1771,8 @@ class TestReleaseReviews(HttpCase):
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         lane = "preview-7"
         row = self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": lane})
-        requests = records(self.env, MoveRequest)
-        requests.create(
+        preview_moves = records(self.env, MoveRequest)
+        preview_moves.create(
             {
                 "product": self.product.name,
                 "product_id": self.product.id,
@@ -1791,11 +1791,11 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(waking.json()["next_actor"], "Preview worker")
             retry = self._run_move(headers, lane)
             self.assertEqual(retry.status_code, 409, retry.text)
-            [wake] = requests.search([("lane_id", "=", row.id), ("work", "=", Work.END_MAINTENANCE)])
+            [wake] = preview_moves.search([("lane_id", "=", row.id), ("work", "=", Work.END_MAINTENANCE)])
             wake.stands = Stands.DONE
             admitted = self._run_move(headers, lane)
             self.assertEqual(admitted.status_code, 202, admitted.text)
-            self.assertEqual(requests.browse(admitted.json()["id"]).build, BUILD)
+            self.assertEqual(preview_moves.browse(admitted.json()["id"]).build, BUILD)
 
     def test_routine_agent_cannot_replace_release_work(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
