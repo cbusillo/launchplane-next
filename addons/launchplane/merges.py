@@ -403,9 +403,18 @@ def run_merge(
 
 def reconcile(host: MergeHost, change: Change, head: str, receipt: MergeReceipt, *, already: bool = True) -> Result:
     expected = str(receipt.head) if receipt else head
-    landed = landed_change(host, change, expected, receipt)
+    try:
+        landed = landed_change(host, change, expected, receipt)
+    except GitHostError as error:
+        landed = unknown(str(error))
     if isinstance(landed, Result):
-        if receipt and not receipt.finished and landed.status == HTTPStatus.CONFLICT:
+        if receipt and not receipt.finished and change.merged:
+            if landed.status == HTTPStatus.SERVICE_UNAVAILABLE:
+                _logger.warning(
+                    "The git host reports change %s in %s merged, but its landing could not be verified.",
+                    change.number,
+                    host.fixture.repository,
+                )
             finish(receipt, landed.landed)
         return landed
     result = succeeded(landed, already=already)

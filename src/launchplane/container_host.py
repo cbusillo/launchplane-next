@@ -241,6 +241,7 @@ def database_options(
 
 
 BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
+BOT_STATE_ARCHIVE: Final = PurePosixPath("/rehearsal-state.tar")
 
 
 class BotCheckpoint(BaseModel):
@@ -793,18 +794,26 @@ class ContainerHost:
             return self.container_file(reader, BOT_CHECKPOINT)
 
     @contextmanager
-    def bot_files(self, volume: str, *, writing: bool = False) -> Generator[Container]:
-        # A kept volume can outlive the last preview. This container never starts.
+    def bot_files(self, volume: str, *, writing: bool = False, replacing: bool = False) -> Generator[Container]:
+        command = [
+            "-ec",
+            'test -f "$2" && find "$1" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -xf "$2" -C "$1"',
+            "replace-rehearsal-state",
+            BOT_STATE,
+            str(BOT_STATE_ARCHIVE),
+        ]
         reader = self.client.containers.create(
             TRAEFIK_IMAGE,
+            command if replacing else None,
+            entrypoint="/bin/sh" if replacing else None,
             network_mode="none",
-            read_only=True,
+            read_only=not replacing,
             mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=not writing, no_copy=True)],
         )
         try:
             yield reader
         finally:
-            reader.remove()
+            reader.remove(force=replacing)
 
     def bot_options(self, target: LaneBuild, options: RunOptions) -> RunOptions:
         private = self.bot_inputs(target)
