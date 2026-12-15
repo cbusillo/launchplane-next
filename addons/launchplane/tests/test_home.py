@@ -30,7 +30,7 @@ from launchplane.public_check import Outcome, Result
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
-from .. import decisions, event_intake, home, inventory, preview_idle, reports
+from .. import decisions, event_intake, home, inventory, preview_idle, reports, requests
 from .. import models as lane_models
 from ..boundary import process_secrets
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
@@ -91,6 +91,26 @@ class TestHome(TransactionCase):
         with patch.object(home, "executor_running", return_value=True):
             surface = home.lane_surface(None, False, move, home.DataHealth(False, "", ""), move.browse())
         self.assertEqual(surface, home.Surface("Waiting", str(waiting), move.ids[0], waiting.actor))
+
+    def test_home_shows_a_release_waiting_for_hours_after_a_preclose_attempt(self) -> None:
+        product = self._product("after-hours-release")
+        move = self._move(product, stands="working")
+        store = RequestStore(self.env.registry, Gate(process_secrets))
+        after_hours = datetime.now(UTC) + timedelta(hours=2)
+        with (
+            patch.object(store, "transaction", return_value=nullcontext(self.env)),
+            patch.object(store, "next_release_at", return_value=after_hours),
+        ):
+            store.leave_open(move["attempt_ids"].ids[0], "Waiting for the scheduled release.", waiting_for="Release window")
+        with (
+            patch.object(requests, "executor_running", return_value=True),
+            patch.object(home, "executor_running", return_value=True),
+        ):
+            surface = home.lane_surface(None, False, move, home.DataHealth(False, "", ""), move.browse())
+            self.assertIn(requests.client_time(product["client_id"], after_hours), surface.reason)
+            self.assertEqual((surface.label, surface.request_id, surface.next_actor), ("Scheduled", move.ids[0], ""))
+            unavailable = home.lane_surface(None, True, move, home.DataHealth(False, "", ""), move.browse())
+            self.assertEqual(unavailable.label, "Stuck")
 
     def test_last_look_follows_the_signed_in_person_and_keeps_the_open_views_baseline(self) -> None:
         product = self._product("released")

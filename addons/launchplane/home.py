@@ -293,12 +293,18 @@ def request_problem(label: str, move: MoveRequest) -> Surface:
 
 
 def move_surface(move: MoveRequest) -> Surface | None:
+    from .store import waits_for_release_window
+
     if not move:
         return None
     if move.waiting_for == OutsideWriterWaiting.operator and executor_running():
         return Surface("Waiting", str(OutsideWriterWaiting()), move.ids[0], OutsideWriterWaiting.operator)
     if move.overdue or move.needs_operator:
         return request_problem("Stuck", move)
+    if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
+        if not executor_running():
+            return request_problem("Stuck", move)
+        return Surface("Scheduled", move.client_progress or "", move.ids[0])
     if move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH):
         return Surface("Deploying")
     return None
@@ -311,7 +317,8 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
         return Surface("Paused")
     if not paused and address and address.answers is False and not address.shows_back_soon_page:
         return Surface("Down", "Site unreachable")
-    if surface := move_surface(move):
+    surface = move_surface(move)
+    if surface and surface.label != "Scheduled":
         return surface
     if unread:
         return Surface("Stuck", "Host check unavailable")
@@ -323,7 +330,7 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
         return Surface("Stuck", "Check unconfirmed" if not check.serving else "Lane check failed")
     if data.held:
         return Surface("Staff testing")
-    return Surface("Healthy" if check else "")
+    return surface or Surface("Healthy" if check else "")
 
 
 def lane_card(
