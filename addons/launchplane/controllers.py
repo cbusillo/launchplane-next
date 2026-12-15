@@ -59,6 +59,16 @@ bearer_get = partial(_bearer_route, type="http", methods=["GET"], readonly=True)
 bearer_post = partial(_bearer_route, type="json2", methods=["POST"])
 
 
+def browser_problem(title: str, message: str, status: HTTPStatus, *, link: str = "", label: str = "") -> http.Response:
+    response = request.render(  # pyright: ignore[reportUnknownMemberType]
+        "launchplane.client_problem",
+        {"title": title, "message": message, "link": link, "label": label},
+        status=status.value,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def has_browser_session() -> bool:
     return current.session.uid == current.env.uid and "Authorization" not in current.httprequest.headers
 

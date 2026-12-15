@@ -171,12 +171,14 @@ class TestReleaseReviews(HttpCase):
     def _sign_in(self, user: models.BaseModel) -> None:
         self.authenticate(user["login"], user["login"])  # pyright: ignore[reportUnknownMemberType]
 
-    def _post(self, decision: str, *, reason: str = "", token: bool = True, number: int | None = None) -> Response:
+    def _post(
+        self, decision: str, *, reason: str = "", token: bool = True, number: int | None = None, accept: str = "application/json"
+    ) -> Response:
         data = {"decision": decision, "reason": reason}
         if token:
             data["csrf_token"] = self.csrf_token()
         return self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            f"/release-reviews/{number or self.number}/decision", data=data, headers={"Accept": "application/json"}
+            f"/release-reviews/{number or self.number}/decision", data=data, headers={"Accept": accept}
         )
 
     @staticmethod
@@ -214,13 +216,12 @@ class TestReleaseReviews(HttpCase):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             review = document_fromstring(page.content)
             (notice,) = review.findall(".//section/aside")
-            self.assertIn("You should know", notice.text_content())
-            self.assertIn("business hours", notice.text_content())
-            (link,) = notice.findall(".//a")
-            self.assertEqual(link.get("href"), f"/odoo/res.partner/{contact.id}")
+            self.assertFalse(notice.findall(".//a"))
             (button,) = review.findall(".//section/form/button[@value='accept']")
-            self.assertEqual(notice.getnext(), button.getparent())
             self.assertNotIn("disabled", button.attrib)
+            (exact_version,) = (part for part in review.findall(".//section/details") if part.find(".//code") is not None)
+            self.assertNotIn("open", exact_version.attrib)
+            self.assertEqual(exact_version.findtext(".//code"), BUILD)
             self._accept_immediate_release()
 
     def test_release_any_time_quiets_the_notice_and_accept_starts_the_release(self) -> None:
@@ -1115,7 +1116,8 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(self.client)
         with patch.object(requests, "executor_running", return_value=True):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
-        self.assertIn("Next: Lane worker", page.text)
+        review = document_fromstring(page.content)
+        self.assertTrue(review.findall(".//section/p[@role='alert']"))
         self.assertIn("disabled", page.text)
         self.assertNotIn("You should know", page.text)
 
@@ -1826,21 +1828,23 @@ class TestReleaseReviews(HttpCase):
             lanes.require_release_start(accepted, newer, "request", Mock())
         self.assertIn("predates the production release", str(stopped.exception))
 
-    def test_stale_review_screen_names_the_person_who_acts_next(self) -> None:
+    def test_stale_review_disables_acceptance_and_keeps_the_operator_in_the_api(self) -> None:
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=replace(self.reading, baseline=BUILD)),
         ):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
-            self.assertIn("Production changed", page.text)
-            self.assertIn("Next: Release requester", page.text)
+            review = document_fromstring(page.content)
+            self.assertTrue(review.findall(".//section/p[@role='alert']"))
+            self.assertTrue(review.findall(".//button[@value='accept'][@disabled]"))
             reply = self._post("accept")
             self.assertEqual(reply.json()["next_actor"], "Release requester")
         self.backup.write({"captured_at": datetime.now(UTC).replace(tzinfo=None) - FRESHNESS - timedelta(seconds=1)})
         page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
-        self.assertIn("tested backup is too old", page.text)
-        self.assertIn("Next: Testing operator", page.text)
+        review = document_fromstring(page.content)
+        self.assertTrue(review.findall(".//section/p[@role='alert']"))
+        self.assertTrue(review.findall(".//button[@value='accept'][@disabled]"))
 
     def test_client_acceptance_binds_one_request_even_after_a_lost_reply(self) -> None:
         self._sign_in(self.client)
@@ -2150,9 +2154,23 @@ class TestReleaseReviews(HttpCase):
                 lanes.switch_with_write_position(switch, NOBODY, writes, forward=partial(self.store.release_permission, generation))
             refused = self._post("reject", number=another, reason="Keep the current build")
         self.assertEqual(refused.status_code, 409)
-        page = self.url_open("/release-reviews").text  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        self.assertIn(refused.json()["error"], page)  # pyright: ignore[reportUnknownArgumentType]
-        self.assertNotIn("Reject release", page)  # pyright: ignore[reportUnknownArgumentType]
+        page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        review = document_fromstring(page.content)
+        self.assertTrue(review.findall(".//section/p[@role='alert']"))
+        self.assertFalse(review.findall(".//button[@value='reject']"))
+
+    def test_browser_cannot_open_another_clients_release_and_gets_a_way_back(self) -> None:
+        self._sign_in(self.other)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            page = self._post("accept", accept="text/html")
+            response = self._post("accept")
+        self.assertEqual(page.status_code, 404)
+        self.assertTrue(page.headers["Content-Type"].startswith("text/html"))
+        document = document_fromstring(page.content)
+        self.assertTrue(document.findall(".//main//a[@href='/release-reviews']"))
+        self.assertFalse(document.findall(".//form[@action]//button[@value='accept']"))
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("error", response.json())
 
     def test_a_new_build_replaces_the_only_open_invitation(self) -> None:
         newer = f"fixture@sha256:{'c' * 64}"

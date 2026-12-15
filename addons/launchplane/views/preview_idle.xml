@@ -4,16 +4,16 @@
             <div class="lp_preview_entry container py-4">
                 <h1><t t-out="product"/> preview <t t-out="preview"/></h1>
                 <t t-if="paused">
-                    <p>This preview is paused. Its data is saved.</p>
+                    <p>This preview went to sleep because nobody was using it. Nothing was lost.</p>
                     <form method="post" t-attf-action="#{link}/wake" t-att-data-preview-wake="wake_on_visit">
                         <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                        <button class="btn btn-primary" type="submit">Wake the preview</button>
+                        <button class="btn btn-primary" type="submit">Wake it up</button>
                     </form>
                     <script t-if="wake_on_visit" defer="defer" src="/launchplane/static/src/preview_entry.js"></script>
                 </t>
                 <t t-else="">
-                    <p t-if="working">The lane worker is preparing the preview.</p>
-                    <p t-else="">Launchplane could not confirm the preview. The control administrator acts next.</p>
+                    <p t-if="working">Getting the preview ready. Give it a minute.</p>
+                    <p t-else="">The preview isn’t available right now. Try again in a few minutes. If it’s still unavailable, tell us in <a href="/my/tickets">Helpdesk</a>.</p>
                     <a t-att-href="link">Check again</a>
                 </t>
             </div>

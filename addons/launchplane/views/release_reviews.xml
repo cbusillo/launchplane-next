@@ -1,6 +1,6 @@
 <odoo>
     <record id="action_release_reviews" model="ir.actions.act_url">
-        <field name="name">Release review</field>
+        <field name="name">Releases</field>
         <field name="url">/release-reviews</field>
         <field name="target">self</field>
     </record>
@@ -17,58 +17,67 @@
     <template id="release_review_page" name="Release review">
         <t t-call="portal.frontend_layout">
             <div class="container py-4">
-                <h1>Release review</h1>
-                <p t-if="error" role="alert" class="alert alert-warning" t-out="error"/>
-                <p t-if="not reviews and not error">No releases awaiting review.</p>
+                <h1>Ready to go live?</h1>
+                <p t-if="error" role="alert" class="alert alert-warning">
+                    <t t-out="error"/> <a href="/release-reviews">Back to releases</a>
+                </p>
+                <p t-if="not reviews and not error">Nothing is waiting on you.</p>
                 <section t-foreach="reviews" t-as="row" class="border rounded p-3 mb-3">
                     <h2 class="h4"><span t-field="row.product_id.display_name"/> · Release <t t-out="row.id"/></h2>
-                    <p t-if="row.temporary_hotfix">Temporary hotfix started by <span t-field="row.asked_by_id.name"/>.</p>
-                    <p t-elif="row.asked_by_id">Requested by <span t-field="row.asked_by_id.name"/></p>
-                    <p t-if="row.relayed_by_id">Opened by <span t-field="row.relayed_by_id.name"/></p>
-                    <p>Opened at <time t-field="row.create_date"/></p>
-                    <p t-if="row.source_link"><a t-att-href="row.source_link">Original request</a></p>
-                    <h3 class="h6" t-out="'Why the hotfix shipped' if row.temporary_hotfix else 'What changed'"/>
+                    <p t-if="row.temporary_hotfix"><span t-field="row.asked_by_id.name"/> already put this urgent fix on your live site.</p>
+                    <p t-elif="row.asked_by_id"><span t-field="row.asked_by_id.name"/> asked for this</p>
+                    <p t-if="row.relayed_by_id">Sent to you by <span t-field="row.relayed_by_id.name"/></p>
+                    <p>Sent <time t-field="row.create_date"/></p>
+                    <p t-if="row.source_link"><a t-att-href="row.source_link">See the original request</a></p>
+                    <h3 t-if="row.temporary_hotfix" class="h6">Why we did this without asking first</h3>
+                    <h3 t-else="" class="h6">What changed</h3>
                     <div class="text-break mb-3" t-field="row.changes"/>
-                    <p class="text-break">Reviewed build · <code t-out="row.build"/><br/>
-                        Source · <t t-out="row.source or row.build.partition('@')[0]"/></p>
+                    <details class="mb-3">
+                        <summary>Technical details</summary>
+                        <p class="text-break">Exact version <code t-out="row.build"/><br/>
+                            Source <t t-out="row.source or row.build.partition('@')[0]"/></p>
+                    </details>
                     <t t-if="row.decision">
                         <p><span t-field="row.decision"/> by <span t-field="row.decided_by_id.name"/>
                             · <time t-field="row.decided_at"/></p>
                         <p t-if="row.reason" t-field="row.reason"/>
-                        <p t-if="row.release_now">Release now was selected.</p>
-                        <a t-if="requests.get(row.id)" t-attf-href="/odoo/launchplane-requests/#{requests[row.id]}">View release request</a>
+                        <p t-if="row.release_now">Release right away was chosen.</p>
+                        <a t-if="requests.get(row.id)" t-attf-href="/odoo/launchplane-requests/#{requests[row.id]}">See how the release is going</a>
                     </t>
                     <t t-else="">
-                        <p t-if="refusals.get(row.id)" t-out="refusals[row.id]"/>
-                        <p t-if="refusals.get(row.id) and actors.get(row.id)">Next: <t t-out="actors[row.id]"/></p>
+                        <p t-if="refusals.get(row.id)" role="alert" t-out="refusals[row.id]"/>
                         <t t-set="has_hours" t-value="bool(row.client_id.launchplane_release_calendar_id)"/>
-                        <p t-if="row.temporary_hotfix">This exact build shipped as a temporary hotfix. Accept to keep it. Reject to return to the earlier accepted build on current data.</p>
-                        <p t-elif="not refusals.get(row.id) and row.client_id.launchplane_release_any_time">Accept starts the production release of this exact build immediately.</p>
+                        <p t-if="row.temporary_hotfix">This fix is already on your live site. Keep it, or reject it to go back to the version you accepted before. Your current data stays either way.</p>
+                        <p t-elif="not refusals.get(row.id) and row.client_id.launchplane_release_any_time">If you accept, this release starts going onto your live site right away.</p>
                         <aside t-elif="not has_hours and not refusals.get(row.id)" class="border-start border-primary border-3 ps-3 mb-3">
-                            <h3 class="h6 mb-1">You should know</h3>
-                            <p class="mb-1">No business hours are set. Accepting sends this exact build to production immediately.</p>
-                            An administrator can set business hours or choose Release any time on the <a t-attf-href="/odoo/res.partner/#{row.client_id.id}">Client’s contact card</a>.
+                            <h3 class="h6 mb-1">Heads up</h3>
+                            <p class="mb-1">No business hours are set. If you accept, this release starts right away, even in the middle of your workday.</p>
+                            <p>Want releases to wait until you close? Ask us to set your business hours.</p>
+                            <a t-if="request.env.is_system()" t-attf-href="/odoo/res.partner/#{row.client_id.id}">Set business hours or allow releases at any time</a>
                         </aside>
-                        <p t-elif="not refusals.get(row.id)">Accept schedules this exact build for production. <t t-out="release_schedules[row.id]"/></p>
+                        <p t-elif="not refusals.get(row.id)" t-out="release_schedules[row.id]"/>
+                        <p>Your answer applies to this exact version.</p>
                         <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                            <button class="btn btn-primary" name="decision" value="accept"
-                                    t-att-disabled="bool(refusals.get(row.id))"
-                                    t-out="'Accept hotfix' if row.temporary_hotfix else 'Accept for after hours' if has_hours else 'Accept'"/>
+                            <button class="btn btn-primary" name="decision" value="accept" t-att-disabled="bool(refusals.get(row.id))">
+                                <t t-if="row.temporary_hotfix">Keep this fix</t>
+                                <t t-elif="row.id in scheduled">Accept, release after hours</t>
+                                <t t-else="">Accept and go live now</t>
+                            </button>
                         </form>
-                        <details t-if="has_hours and not row.temporary_hotfix and not refusals.get(row.id)" class="mt-2"><summary>Release now</summary>
+                        <details t-if="has_hours and not row.temporary_hotfix and not refusals.get(row.id)" class="mt-2"><summary>Can’t wait? Release now</summary>
                             <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                                 <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                                <label t-attf-for="release-now-#{row.id}">Why release now?</label>
+                                <label t-attf-for="release-now-#{row.id}">Why does it need to go out now?</label>
                                 <textarea class="form-control mb-2" name="reason" t-attf-id="release-now-#{row.id}" required="required"/>
-                                <button class="btn btn-secondary" name="decision" value="release_now">Accept and release now</button>
+                                <button class="btn btn-secondary" name="decision" value="release_now">Accept and go live now</button>
                             </form>
                         </details>
-                        <p t-if="reject_refusals.get(row.id)" t-out="reject_refusals[row.id]"/>
-                        <details t-else="" class="mt-2"><summary>Reject</summary>
+                        <p t-if="reject_refusals.get(row.id)" role="alert" t-out="reject_refusals[row.id]"/>
+                        <details t-else="" class="mt-2"><summary>Something wrong? Reject</summary>
                             <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                                 <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
-                                <label t-attf-for="reason-#{row.id}">Reason</label>
+                                <label t-attf-for="reason-#{row.id}">What’s wrong?</label>
                                 <textarea class="form-control mb-2" name="reason" t-attf-id="reason-#{row.id}" required="required"/>
                                 <button class="btn btn-secondary" name="decision" value="reject">Reject release</button>
                             </form>

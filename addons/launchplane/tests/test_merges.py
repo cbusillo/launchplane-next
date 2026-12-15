@@ -536,5 +536,18 @@ class TestPreviewReview(HttpCase):
             self.assertNotIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in private_preview.iter("a")])
             self.assertIn(f"{path}/approve", [form.action for form in private_preview.forms])
 
+    def test_missing_client_review_keeps_browser_navigation_and_json_error_contract(self) -> None:
+        login = "preview-missing"
+        review_client(self.env, login)
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        path = "/change-reviews/999999"
+        browser = self.url_open(path, headers={"Accept": "text/html"})  # pyright: ignore[reportUnknownMemberType]
+        api = self.url_open(path, headers={"Accept": "application/json"})  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(browser.status_code, 404)
+        self.assertTrue(browser.headers["Content-Type"].startswith("text/html"))
+        self.assertIn("/change-reviews", [link.get("href") for link in html.fromstring(browser.content).iter("a")])
+        self.assertEqual(api.status_code, 404)
+        self.assertIn("error", api.json())
+
     def _page(self, path: str) -> html.HtmlElement:
         return html.fromstring(self.url_open(path).content)  # pyright: ignore[reportUnknownMemberType]

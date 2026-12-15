@@ -32,7 +32,7 @@
                         <list>
                             <field name="id" string="Number"/>
                             <field name="status"/>
-                            <field name="reading" string="Agent's reading"/>
+                            <field name="reading" string="What we understood"/>
                             <field name="confirmed_at"/>
                         </list>
                     </field>
@@ -47,7 +47,7 @@
                 <field name="id" string="Number"/>
                 <field name="question_id"/>
                 <field name="status"/>
-                <field name="reading" string="Agent's reading"/>
+                <field name="reading" string="What we understood"/>
                 <field name="confirmed_at"/>
             </list>
         </field>
@@ -66,8 +66,8 @@
                         <field name="id" string="Number"/>
                         <field name="question_id"/>
                         <field name="status"/>
-                        <field name="reading" string="Agent's reading" invisible="not reading"/>
-                        <field name="create_uid" string="Proposed by" invisible="not reading"/>
+                        <field name="reading" string="What we understood" invisible="not reading"/>
+                        <field name="create_uid" string="Written up by" invisible="not reading"/>
                         <field name="alternatives" string="Other readings" groups="launchplane.group_director"/>
                         <field name="confirmed_by" invisible="not confirmed_by"/>
                         <field name="confirmed_at" invisible="not confirmed_at"/>
@@ -116,7 +116,7 @@
                     <field name="answer" widget="text" invisible="proposal_id" required="not proposal_id"/>
                 </group>
                 <group invisible="not proposal_id" groups="launchplane.group_director">
-                    <field name="reading" string="Agent's reading"/>
+                    <field name="reading" string="What we understood"/>
                     <field name="alternatives" string="Other readings"/>
                     <field name="turn_id" required="proposal_id" options="{'no_create': True}"/>
                     <field name="context_text"/>
