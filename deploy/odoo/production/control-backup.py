@@ -2,17 +2,12 @@ import os
 import re
 import sys
 from contextlib import closing
-from hashlib import sha256
 from pathlib import Path
-from time import monotonic, sleep
-from typing import Final, NamedTuple
+from typing import NamedTuple
 
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import PRODUCT
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupUnavailable, GuestBinding
-
-BACKUP_WAIT: Final = 90
-BACKUP_POLL: Final = 2
 
 
 class StorageBusy(GuestBackupError):
@@ -63,23 +58,27 @@ def prune_snapshots(guest: GuestBackup, current: BackupFacts, healthy: list[str]
         guest.confirm_removal(name, task)
 
 
-def wait_for_archive(guest: GuestBackup, task: str, facts: BackupFacts) -> Snapshot:
-    deadline = monotonic() + BACKUP_WAIT
-    while (archive := guest.check_backup(task, facts)) is None:
-        if monotonic() >= deadline:
+def check_archive(guest: GuestBackup, facts: BackupFacts, task: str) -> Snapshot:
+    started = task or guest.start_backup(facts)
+    if started is None:
+        raise StorageBusy("Waiting for the host to finish its storage work.")
+    if isinstance(started, str):
+        if not task:
+            sys.stdout.write(f"PBS task {started}\n")
+            sys.stdout.flush()
+        checked = guest.check_backup(started, facts)
+        if checked is None:
             raise StorageBusy("Waiting for the control LXC's PBS backup to finish.")
-        sleep(BACKUP_POLL)
-    return archive
+        return checked
+    return started
 
 
-def check_release(guest: GuestBackup, facts: BackupFacts, mounts: list[str], healthy: list[str] | None = None) -> None:
+def check_release(
+    guest: GuestBackup, facts: BackupFacts, mounts: list[str], healthy: list[str] | None = None, backup_task: str = ""
+) -> None:
     for mount in mounts:
         guest.bind_data_volume(mount)
-    archive = guest.start_backup(facts)
-    if archive is None:
-        raise StorageBusy("Waiting for the host to finish its storage work.")
-    if isinstance(archive, str):
-        archive = wait_for_archive(guest, archive, facts)
+    archive = check_archive(guest, facts, backup_task)
     for mount in mounts[:-1]:
         guest.bind_data_volume(mount)
         if guest.release_archive(facts) is None:
@@ -91,11 +90,13 @@ def check_release(guest: GuestBackup, facts: BackupFacts, mounts: list[str], hea
     if healthy:
         try:
             prune_snapshots(guest, facts, healthy)
-        except GuestBackupError as error:
-            sys.stderr.write(f"Could not finish removing older control snapshots: {error}\n")
+        except (GuestBackupError, ValueError) as error:
+            sys.stderr.write(f"Could not finish removing older control snapshots ({type(error).__name__}).\n")
 
 
-def main(hostname: str, source: str, candidate: str, settings: str, database: str, files: str, healthy: str = "") -> None:
+def main(
+    hostname: str, source: str, candidate: str, settings: str, database: str, files: str, generation: str, task: str, healthy: str
+) -> None:
     token = Path(os.environ["LAUNCHPLANE_PROXMOX_TOKEN_FILE"])
     root = token.parent / "control"
     binding = GuestBinding.model_validate_json((root / "guest.json").read_text())
@@ -105,7 +106,7 @@ def main(hostname: str, source: str, candidate: str, settings: str, database: st
         product=PRODUCT,
         lane="production",
         data_set="control",
-        generation=sha256("\0".join((source, candidate, settings, database, files)).encode()).hexdigest()[:24],
+        generation=generation,
         build=source,
         settings_revision=settings,
         files=True,
@@ -114,7 +115,7 @@ def main(hostname: str, source: str, candidate: str, settings: str, database: st
     guest = GuestBackup.connect(binding.origin, binding.node, binding.storage, binding.vmid, token, root / "proxmox-ca.pem")
     with closing(guest.session):
         guest.check_guest(hostname)
-        check_release(guest, facts, list(dict.fromkeys((database, files))), healthy.split())
+        check_release(guest, facts, list(dict.fromkeys((database, files))), healthy.split(), task)
 
 
 if __name__ == "__main__":

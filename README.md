@@ -109,6 +109,7 @@ Before qualifying the first build that needs the new Authentik fields, have the 
     cmp deploy/odoo/production/release "$site/production-release"
     cmp deploy/odoo/upgrade-offline "$runner/upgrade-offline"
     cmp deploy/odoo/production/host_files.py "$runner/host_files.py"
+    cmp deploy/odoo/production/control-backup.py "$runner/control-backup.py"
     cmp deploy/odoo/production/quiet.yaml "$runner/quiet.yaml"
     cmp src/launchplane/git_host.py "$runner/git-host.py"
     test -x "$runner/upgrade-offline"
@@ -121,7 +122,7 @@ If a check fails, leave qualification on hold. Finish any pending recovery first
 
 The timer reads the nightly `bed-suite-passed` branch anonymously to find the main commit that passed the full bed suite. Newer main commits wait for another pass. The candidate must still be on main and descend from the serving revision. The timer polls the public Actions API at most every five minutes. On a verified new build it pulls the image and archives the host files from the same commit. When the control PBS binding is installed, the serving executor takes and checks a fresh PBS backup and LXC snapshot of both mounted data volumes before closing the site. While the host is busy the site stays open and the timer retries. A failed backup check leaves the site open and reports that the release needs a person. The release makes its verified offline recovery archive, updates Odoo and the sign-in setup, and checks the web and worker before opening. A failed private check reopens the previous release and waits for a newer passed commit. An interruption before opening reopens the previous release and retries the same commit. Recovery after opening finishes the selected release on its current data.
 
-The backup check leaves the control-data lock available. A retry of the same build on the same serving image, settings and mounts reuses its checked PBS archive and snapshot. Once two completed control releases have matching snapshots, the release check can remove older Launchplane-owned snapshots from that guest. PBS archives follow the host's retention.
+The backup check leaves the control-data lock available. While the check is waiting, a retry of the same build on the same serving image, settings and mounts continues its PBS task and uses the same snapshot name. The next attempt after a release interrupted during the offline upgrade takes a new backup. Once two completed control releases have matching snapshots, the release check can remove older Launchplane-owned snapshots from that guest. PBS archives follow the host's retention.
 
 Prepare the control binding on the bed with `executor-tls/control/guest.json` and `proxmox-ca.pem` and the assigned bed credential. The binding identifies the Proxmox origin, node, storage, VM ID and hostname. The existing production path stays in place until the Director approves the live binding and credential after TK testing is in place. [Control LXC backup decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
 
