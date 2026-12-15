@@ -40,7 +40,7 @@ install_units() {
         fi
     done
     local executable=$PWD/../../production-release
-    for unit in upgrade-offline production/{quiet.yaml,host_files.py,git-host.py}; do
+    for unit in upgrade-offline production/{quiet.yaml,host_files.py,git-host.py,control-backup.py}; do
         if ! cmp -s "$unit" "$runner/${unit##*/}"; then cp -p "$unit" "$runner/${unit##*/}"; fi
     done
     if ! cmp -s production/release "$executable"; then

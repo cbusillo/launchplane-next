@@ -280,6 +280,7 @@ def run_wakes(registry: Registry, stopped: Event) -> None:
 
 def run_housekeeping(registry: Registry, stopped: Event) -> None:
     from .preview_idle import CommentReceipts, refresh_idle_previews
+    from .release_reviews import clear_recovered_rejections
     from .snapshot_retention import prune_snapshots
 
     finished: dict[int, str] = {}
@@ -288,6 +289,7 @@ def run_housekeeping(registry: Registry, stopped: Event) -> None:
         try:
             refresh_idle_previews(registry, stopped, published)
             prune_snapshots(registry, stopped, finished)
+            clear_recovered_rejections(registry, stopped)
         except OperationalError:
-            _logger.warning("Could not read preview and snapshot cleanup records. The lane worker will retry.")
+            _logger.warning("Could not read housekeeping records. The lane worker will retry.")
         stopped.wait(WAKE_INTERVAL)
