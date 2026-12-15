@@ -1,6 +1,6 @@
 import json
 from base64 import b64encode
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -2426,6 +2426,14 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(self._home_product()["incidents"], review["testing_id"].ids)
         self._check_rejection_hosts(RecordError("Records unavailable during the host check"))
         self.assertEqual(self._home_product()["incidents"], review["testing_id"].ids)
+
+        def reject_again(env: api.Environment, current: ReleaseReview) -> RequestStore:
+            self.assertTrue(release_reviews.record_rejection_incident(env(user=self.client.ids[0], su=False), current.ids[0]))
+            return self.store
+
+        review.rejection_host_failed_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
+        self._check_rejection_hosts(reject_again)
+        self.assertEqual(self._home_product()["incidents"], review["testing_id"].ids)
         self._check_rejection_hosts(self.store)
         self.assertFalse(self._home_product()["incidents"])
         review.invalidate_recordset()
@@ -2437,17 +2445,23 @@ class TestReleaseReviews(HttpCase):
         self._sign_in(director)
         self.assertFalse(self._home_product()["incidents"])
 
-    def _check_rejection_hosts(self, result: RequestStore | Exception) -> None:
+    def _check_rejection_hosts(
+        self, result: RequestStore | Exception | Callable[[api.Environment, ReleaseReview], RequestStore]
+    ) -> None:
         stopped = Event()
+
+        def stop_after_pass(_seconds: float) -> None:
+            stopped.set()
+
         with (
             patch.object(preview_idle, "refresh_idle_previews"),
             patch.object(snapshot_retention, "prune_snapshots"),
-            patch.object(stopped, "wait", side_effect=lambda _seconds: stopped.set()),
-            patch.object(release_reviews, "decision_reason_store", side_effect=[result]),
+            patch.object(stopped, "wait", side_effect=stop_after_pass),
+            patch.object(release_reviews, "decision_reason_store", side_effect=result if callable(result) else [result]),
         ):
             event_intake.run_housekeeping(self.env.registry, stopped)
 
-    def test_hotfix_incident_stays_visible_until_its_production_read_recovers(self) -> None:
+    def test_recovered_hosts_do_not_clear_an_unanswered_hotfix_rejection_alert(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         review.write({"temporary_hotfix": True, "rejection_host_failed_at": datetime.now(UTC).replace(tzinfo=None)})
         records(self.env, MoveRequest).create(
@@ -2462,15 +2476,11 @@ class TestReleaseReviews(HttpCase):
                 "release_review_id": review.id,
             }
         )
-        with patch.object(rollback, "observe_hotfix", side_effect=[ContainerHostError("Production unavailable"), None]) as observe:
-            release_reviews.clear_recovered_rejections(self.env.registry, Event())
-            review.invalidate_recordset()
-            self.assertTrue(review.rejection_host_failed_at)
+        with patch.object(release_reviews, "decision_reason_store") as observe:
             release_reviews.clear_recovered_rejections(self.env.registry, Event())
         review.invalidate_recordset()
-        self.assertFalse(review.rejection_host_failed_at)
-        self.assertFalse(review.decision)
-        self.assertEqual(observe.call_count, 2)
+        self.assertTrue(review.rejection_host_failed_at)
+        observe.assert_not_called()
 
     def _home_product(self) -> dict[str, Any]:
         dashboard = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]

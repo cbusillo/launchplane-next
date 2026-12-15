@@ -148,13 +148,13 @@ def uses_standing_acceptance(review: ReleaseReview) -> bool:
 
 
 def open_rejection_incidents(env: api.Environment, products: list[int] | None = None) -> ReleaseReview:
-    domain = fields.Domain("rejection_host_failed_at", "!=", False) & fields.Domain("decision", "=", False)
+    leaves: list[tuple[str, str, bool | list[int]]] = [("rejection_host_failed_at", "!=", False), ("decision", "=", False)]
     if products is not None:
-        domain &= fields.Domain("product_id", "in", products)
+        leaves.append(("product_id", "in", products))
     return (
         records(env, ReleaseReview)
         .sudo()
-        .search(domain)
+        .search(fields.Domain(leaves))
         .filtered(
             lambda review: review["client_id"] == review["product_id"]["client_id"] and not review._refusal(accepting=False)  # pyright: ignore[reportPrivateUsage]
         )
