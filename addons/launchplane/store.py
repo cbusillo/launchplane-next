@@ -144,6 +144,9 @@ def refuse_routine_move(env: api.Environment, product: ProductRecord) -> None:
         raise Refused(f"{reason} Next actor: {actor}.")
 
 
+CLEAR_RELEASE_WINDOW = {"error": False, "waiting_for": False, "waiting_since": False, "wait_error_digest": False}
+
+
 def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
@@ -1407,11 +1410,7 @@ class RequestStore:
             history.filtered(lambda a: not a.ended).write(
                 {"ended": "interrupted", "ended_at": datetime.now(UTC).replace(tzinfo=None)}
             )
-            waiting = (
-                {"error": False, "waiting_for": False, "waiting_since": False, "wait_error_digest": False}
-                if waits_for_release_window(row)
-                else {}
-            )
+            waiting = CLEAR_RELEASE_WINDOW if waits_for_release_window(row) else {}
             row.write({"stands": "working", "retry_at": False} | waiting)
             attempt = records(env, AttemptRecord).create({"request_id": request})
             return Taken(attempt["id"], again)

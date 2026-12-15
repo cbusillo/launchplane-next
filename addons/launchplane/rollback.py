@@ -27,9 +27,9 @@ from .release_reviews import (
     ReviewNotReady,
     assignments,
     check_original,
+    decision_reason_store,
     lane_work_wait,
     observe,
-    rejection_store,
     review_for,
 )
 from .reports import Product
@@ -59,7 +59,7 @@ def read_production(env: api.Environment, product: Product, *, public: bool = Fa
 
 def observe_hotfix(env: api.Environment, review: ReleaseReview) -> tuple[RequestStore, RunningInstance]:
     active, _ = read_production(env(su=True), review["product_id"])
-    return rejection_store(env, review), active
+    return decision_reason_store(env, review), active
 
 
 def rollback_reply(row: MoveRequest) -> Reply:

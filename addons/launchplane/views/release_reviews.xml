@@ -47,6 +47,18 @@
                                                              t-out="client_time(row.client_id, row.decided_at, compact=True)"/></t></p>
                         <p t-if="row.reason" t-field="row.reason"/>
                         <p t-if="row.release_now">Release right away was chosen.</p>
+                        <t t-set="scheduled_at" t-value="release_now_times.get(row.id)"/>
+                        <form t-if="scheduled_at" class="mb-3" method="post"
+                              t-attf-action="/release-reviews/#{row.id}/decision">
+                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                            <p>Scheduled for <time t-att-datetime="scheduled_at.isoformat(timespec='seconds') + 'Z'"
+                                                   t-out="client_time(row.client_id, scheduled_at)"/>.</p>
+                            <p>This release will take the site offline briefly if it starts now.</p>
+                            <label class="form-label" t-attf-for="release-now-#{row.id}">Reason for releasing now</label>
+                            <textarea class="form-control mb-2" t-attf-id="release-now-#{row.id}" name="reason" rows="2"
+                                      t-att-maxlength="review_limit" required="required"/>
+                            <button class="btn btn-secondary" name="decision" value="release_now">Release now</button>
+                        </form>
                         <a t-if="requests.get(row.id)" t-attf-href="/odoo/launchplane-requests/#{requests[row.id]}">See how the release is going</a>
                         <form t-if="row.id in undo_rejections" class="mt-2" method="post"
                               t-attf-action="/release-reviews/#{row.id}/decision">
