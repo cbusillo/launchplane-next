@@ -7,6 +7,7 @@ from typing import Any, Protocol, cast
 
 from odoo import api, http
 from odoo.http import request
+from werkzeug.datastructures import MIMEAccept
 from werkzeug.exceptions import NotFound, Unauthorized
 
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
@@ -21,6 +22,7 @@ from .requests import MoveRequest, as_request, readable_links, records, with_his
 
 class IncomingHTTP(Protocol):
     headers: Mapping[str, str]
+    accept_mimetypes: MIMEAccept
     environ: MutableMapping[str, Any]
     content_length: int | None
 
@@ -57,6 +59,10 @@ def json_response(body: object, status: HTTPStatus = HTTPStatus.OK) -> http.Resp
 _bearer_route = partial(http.route, auth="bearer", bearer_scope="launchplane")  # pyright: ignore[reportArgumentType]
 bearer_get = partial(_bearer_route, type="http", methods=["GET"], readonly=True)
 bearer_post = partial(_bearer_route, type="json2", methods=["POST"])
+
+
+def prefers_html() -> bool:
+    return current.httprequest.accept_mimetypes.best_match(("application/json", "text/html")) == "text/html"
 
 
 def browser_problem(title: str, message: str, status: HTTPStatus, *, link: str = "", label: str = "") -> http.Response:

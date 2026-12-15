@@ -55,13 +55,18 @@
                             <p>Want releases to wait until you close? Ask us to set your business hours.</p>
                             <a t-if="request.env.is_system()" t-attf-href="/odoo/res.partner/#{row.client_id.id}">Set business hours or allow releases at any time</a>
                         </aside>
-                        <p t-elif="not refusals.get(row.id)" t-out="release_schedules[row.id]"/>
+                        <t t-elif="not refusals.get(row.id)">
+                            <p t-if="release_schedules[row.id] is None">We can’t find a time after hours in the next 15 days. Ask us to check your business hours.</p>
+                            <p t-elif="row.id in release_times">If you accept now, the release is scheduled for
+                                <time t-att-datetime="release_schedules[row.id].isoformat()" t-out="release_times[row.id]"/>.</p>
+                            <p t-else="">You’re outside business hours now. If you accept now, the release starts right away.</p>
+                        </t>
                         <p>Your answer applies to this exact version.</p>
                         <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                             <button class="btn btn-primary" name="decision" value="accept" t-att-disabled="bool(refusals.get(row.id))">
                                 <t t-if="row.temporary_hotfix">Keep this fix</t>
-                                <t t-elif="row.id in scheduled">Accept, release after hours</t>
+                                <t t-elif="has_hours">Accept, release after hours</t>
                                 <t t-else="">Accept and go live now</t>
                             </button>
                         </form>

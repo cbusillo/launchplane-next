@@ -21,7 +21,8 @@ from .executor import executor_running, executor_stop
 
 
 def client_time(client: models.BaseModel, value: datetime) -> str:
-    return format_datetime(client.env, value, tz=client.sudo()["tz"] or "UTC", dt_format="EEEE, MMM d 'at' h:mm a z")
+    utc = value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
+    return format_datetime(client.env, utc, tz=client.sudo()["tz"] or "UTC", dt_format="EEEE, MMM d 'at' h:mm a z")
 
 
 def values(row: models.BaseModel, names: Sequence[str]) -> dict[str, Any]:
@@ -249,32 +250,37 @@ class MoveRequest(models.Model):
         ended_at = at if at is not None else datetime.now(UTC).replace(tzinfo=None)
         self.write((vals or {}) | {"stands": stands.value, "ended_at": ended_at})
 
-    @api.depends("stands", "ended_at", "retry_at", "waiting_for", "next_actor", "release_verdict", "release_client_id.tz")
+    @api.depends(  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+        "stands", "ended_at", "retry_at", "next_actor", "lane", "rollback_of_id", "release_verdict", "release_client_id.tz"
+    )
     def _compute_client_progress(self) -> None:
         for row in self:
             row.client_progress = row._client_progress()
 
     def _client_progress(self) -> str:
-        phase = self.stands
+        phase = self.stands or ""
         contact = self["release_client_id"] or self.env.user["partner_id"]
-        if phase == Stands.DONE and self.release_verdict == "committed":
-            return (
-                f"This release went live {client_time(contact, self.ended_at)}."
-                if isinstance(self.ended_at, datetime)
-                else "This release went live."
-            )
-        if phase == Stands.WAITING and self.waiting_for == "Release window" and isinstance(self.retry_at, datetime):
-            return f"Waiting until you close. This release is scheduled for {client_time(contact, self.retry_at)}."
-        if phase == Stands.WAITING and self.next_actor not in ("Lane worker", False):
-            return "This is waiting for our team. Nothing needed from you."
-        return {
+        if phase == Stands.DONE and self.lane == "production" and self.release_verdict == "committed":
+            event = "The earlier version went back onto your live site" if self["rollback_of_id"] else "This release went live"
+            return f"{event} {client_time(contact, self.ended_at)}." if isinstance(self.ended_at, datetime) else f"{event}."
+        if phase in (Stands.WAITING, Stands.WORKING):
+            if self.next_actor == "Release window" and isinstance(self.retry_at, datetime):
+                return f"This release is scheduled for {client_time(contact, self.retry_at)}."
+            if self.next_actor == "Client":
+                return "Waiting for a release decision. Open Releases to see what needs your answer."
+            if self.next_actor == "Launchplane":
+                return "Launchplane is checking the update. Nothing needed from you."
+            if self.next_actor and self.next_actor != "Lane worker":
+                return "This is waiting for our team. Nothing needed from you."
+        progress: dict[str, str] = {
             Stands.WAITING: "Waiting its turn. Nothing needed from you.",
             Stands.WORKING: "The update is underway.",
             Stands.DONE: "The work finished.",
             Stands.FAILED: "Something went wrong with this update. See the details below.",
             Stands.CANCELLED: "This update was cancelled.",
             Stands.REPLACED: "A newer request replaced this one.",
-        }.get(phase, "")
+        }
+        return progress.get(phase, "")
 
     def _history_request(self) -> MoveRequest:
         return self

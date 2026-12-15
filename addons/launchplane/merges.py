@@ -31,7 +31,7 @@ from launchplane.record import Refused
 from launchplane.workflow import Publisher
 
 from . import hosts, inventory
-from .controllers import browser_problem, current, json_response
+from .controllers import browser_problem, current, json_response, prefers_html
 from .event_intake import keep_wake
 from .people import has_group, is_director_client, visible_products
 from .preview_idle import is_paused_preview, pending_idle_pause, preview_link
@@ -645,7 +645,7 @@ def client_answer(result: Result) -> str:
         CHANGED_REPOSITORY: "The project changed on our side. Our team needs to prepare the review again.",
         PREVIEW_NOT_READY: "The preview isn't ready yet. Try answering again after you can check it.",
         CHANGED_PREVIEW: "The preview has changed. Our team needs to prepare the review again.",
-    }.get(result.reason, "We couldn't check the preview just now. Try again in a minute.")
+    }.get(result.reason, "We couldn't verify the preview for your answer. If this keeps happening, tell us in Helpdesk.")
 
 
 def unavailable_review() -> http.Response:
@@ -700,7 +700,7 @@ class Changes(http.Controller):
         review = client_review(current.env, number)
         if review:
             return show_review(review)
-        if current.httprequest.accept_mimetypes.best == "application/json":
+        if not prefers_html():
             return json_response({"error": "Review unavailable."}, HTTPStatus.NOT_FOUND)
         return unavailable_review()
 

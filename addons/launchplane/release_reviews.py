@@ -936,19 +936,11 @@ def release_schedule(review: ReleaseReview, now: datetime) -> datetime | None:
         return None
 
 
-def release_timing(review: ReleaseReview, release: datetime | None, now: datetime) -> str:
-    if release is None:
-        return "We can't find a time after hours in the next 15 days. Ask us to check your business hours."
-    if release > now:
-        return f"If you accept, the release is scheduled for {client_time(review['client_id'], release)}."
-    return "You're outside business hours now. If you accept, the release starts right away."
-
-
-def client_release_message(reason: JsonValue, actor: JsonValue = None, *, decision_sent: bool = False) -> str:
+def client_release_message(reason: JsonValue, actor: JsonValue = None, *, decision_status: int | None = None) -> str:
     if not isinstance(reason, str) or not reason:
         return ""
-    if reason in (RELEASE_UNAVAILABLE, DECISION_UNAVAILABLE, "Could not confirm the release. Retry this review."):
-        if decision_sent:
+    if decision_status == HTTPStatus.SERVICE_UNAVAILABLE or reason == RELEASE_UNAVAILABLE:
+        if decision_status is not None:
             return "We couldn't confirm your answer went through. Reload this page to see where it stands."
         return "We couldn't check the release just now. Try again in a minute."
     message = {
@@ -960,20 +952,31 @@ def client_release_message(reason: JsonValue, actor: JsonValue = None, *, decisi
         RELEASE_ROLLED_BACK: "We went back to an earlier version, so your answer for this release no longer applies.",
         RELEASE_REJECTED: "This version was already rejected.",
         RELEASE_ALREADY_DECIDED: "This release was already decided.",
-        RELEASE_INPUT: "Choose how to answer. Tell us why if you choose Release now or Reject.",
+        RELEASE_INPUT: (
+            f"Choose how to answer. If you choose Release now or Reject, give a reason of up to {REVIEW_LIMIT:,} characters."
+        ),
         "Production changed. Check the current release and retry.": "Your live site changed. Reload and look again.",
         HOTFIX_LIVE: "This fix is already live. Choose Keep this fix or Reject.",
         "This temporary hotfix has already been reviewed or replaced.": "This fix was already decided or replaced.",
     }.get(reason)
     if message:
         return message
-    if actor in ("Testing operator", "Release requester"):
-        return "Our team needs to check this release again before you can accept it. Nothing needed from you."
-    if actor == "Lane worker":
-        return "Another update is finishing first. Try again in a few minutes."
-    if actor and actor != "Client":
-        return "This release is waiting on our team. Nothing needed from you."
-    return "We couldn't record your answer. Go back to your releases and check what is waiting for you."
+    if decision_status == HTTPStatus.UNPROCESSABLE_ENTITY:
+        return "Change your reason and try again. Leave out passwords, keys, and other private settings."
+    recheck = "Our team needs to check this release again before you can accept it. Nothing needed from you."
+    if isinstance(actor, str) and actor and actor != "Client":
+        return {
+            "Testing operator": recheck,
+            "Release requester": recheck,
+            "Lane worker": "Another update is finishing first. Try again in a few minutes.",
+            "Release window": "Another release is waiting for its scheduled time. Nothing needed from you.",
+            "Launchplane": "Launchplane is still checking this release. Nothing needed from you.",
+        }.get(actor, "This release is waiting on our team. Nothing needed from you.")
+    return (
+        "We couldn't record your answer. Go back to your releases and check what is waiting for you."
+        if decision_status is not None
+        else "We couldn't check this release. Go back to your releases and check what is waiting for you."
+    )
 
 
 def render_review(*, number: int | None = None, reply: Reply | None = None) -> http.Response:
@@ -990,15 +993,17 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
     body = reply.body if reply and isinstance(reply.body, dict) else {}
     context = {
         "reviews": shown,
-        "error": client_release_message(body.get("error"), body.get("next_actor"), decision_sent=True),
+        "error": client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
         "requests": {row.id: decision_request(row).id for row in shown if row.decision},
         "refusals": refusals,
         "reject_refusals": {
-            row.id: client_release_message(row._refusal(accepting=False))
-            for row in pending  # pyright: ignore[reportPrivateUsage]
+            row.id: client_release_message(row._refusal(accepting=False))  # pyright: ignore[reportPrivateUsage]
+            for row in pending
         },
-        "release_schedules": {row.id: release_timing(row, schedules[row.id], now) for row in pending},
-        "scheduled": {number for number, at in schedules.items() if at is None or at > now},
+        "release_schedules": schedules,
+        "release_times": {
+            row.id: client_time(row["client_id"], at) for row in pending if (at := schedules[row.id]) is not None and at > now
+        },
     }
     response = request.render("launchplane.release_review_page", context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
     response.headers["Cache-Control"] = "no-store"

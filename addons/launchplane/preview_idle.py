@@ -32,7 +32,7 @@ from launchplane.workflow import Publisher
 
 from . import inventory
 from .boundary import process_secrets
-from .controllers import browser_problem, current, json_response
+from .controllers import browser_problem, current, json_response, prefers_html
 from .hosts import Host, lane_host
 from .people import Configuration
 from .reports import Product
@@ -379,7 +379,7 @@ def queue_wake(env: api.Environment, product: Product, lane: str) -> None:
 
 
 def preview_problem(status: HTTPStatus, body: dict[str, str], *, link: str = "") -> http.Response:
-    if current.httprequest.accept_mimetypes.best == "application/json":
+    if not prefers_html():
         return json_response(body, status)
     return browser_problem(
         "Preview unavailable",

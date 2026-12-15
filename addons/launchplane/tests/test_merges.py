@@ -27,7 +27,7 @@ from launchplane.git_host import (
 )
 from launchplane.workflow import Publisher
 
-from .. import hosts, inventory, merges
+from .. import hosts, inventory, merges, preview_idle
 from ..event_intake import pending_wakes
 from ..preview_idle import preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
@@ -548,6 +548,25 @@ class TestPreviewReview(HttpCase):
         self.assertIn("/change-reviews", [link.get("href") for link in html.fromstring(browser.content).iter("a")])
         self.assertEqual(api.status_code, 404)
         self.assertIn("error", api.json())
+
+    def test_preview_wake_failure_gives_browsers_a_retry_link_and_keeps_json_for_scripts(self) -> None:
+        login = "preview-wake"
+        client = review_client(self.env, login)
+        product = records(self.env, Product).create(
+            {"name": FIXTURE.product, "client_id": client["partner_id"].id, "responsible_id": self.env.uid}
+        )
+        records(self.env, LaneRegistration).create({"product_id": product.id, "name": f"preview-{CHANGE.number}"})
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        path = preview_link(FIXTURE.product, CHANGE.number)
+        form = {"csrf_token": self.csrf_token()}
+        with patch.object(preview_idle, "preview_state", side_effect=inventory.InventoryUnavailable("Fixture read failed")):
+            browser = self.url_open(f"{path}/wake", data=form, headers={"Accept": "text/html"})  # pyright: ignore[reportUnknownMemberType]
+            script = self.url_open(f"{path}/wake", data=form)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(browser.status_code, 503)
+        self.assertTrue(browser.headers["Content-Type"].startswith("text/html"))
+        self.assertIn(path, [link.get("href") for link in html.fromstring(browser.content).iter("a")])
+        self.assertEqual(script.status_code, 503)
+        self.assertEqual(script.json()["next_actor"], "Control administrator")
 
     def _page(self, path: str) -> html.HtmlElement:
         return html.fromstring(self.url_open(path).content)  # pyright: ignore[reportUnknownMemberType]

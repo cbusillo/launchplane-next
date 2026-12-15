@@ -15,6 +15,7 @@ from time import monotonic, sleep
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 from lxml.html import document_fromstring
 from odoo import api, fields, http, models
@@ -63,7 +64,7 @@ from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from ..requests import MoveRequest, records
+from ..requests import MoveRequest, client_time, records
 from ..reviews import ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
@@ -201,17 +202,23 @@ class TestReleaseReviews(HttpCase):
 
     def test_missing_hours_notice_follows_the_contact_and_leaves_accept_available(self) -> None:
         contact = self.client["partner_id"]
-        contact.write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
+        contact.write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id, "tz": "America/New_York"})
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=self.reading),
         ):
-            scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            opening = (datetime.now(UTC) + timedelta(days=1)).replace(hour=22, minute=0, second=0, microsecond=0)
+            with patch.object(ReleaseReview, "_release_at", return_value=opening):
+                scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertEqual(scheduled.status_code, 200)
             scheduled_review = document_fromstring(scheduled.content)
             self.assertFalse(scheduled_review.findall(".//section/aside"))
             self.assertTrue(scheduled_review.findall(".//button[@value='release_now']"))
+            (release_time,) = scheduled_review.findall(".//time[@datetime]")
+            self.assertEqual(release_time.get("datetime"), opening.isoformat())
+            local = opening.astimezone(ZoneInfo("America/New_York"))
+            self.assertIn(local.strftime("%I:%M %p").lstrip("0"), release_time.text_content())
             contact.write({"launchplane_release_calendar_id": False})
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             review = document_fromstring(page.content)
@@ -223,6 +230,18 @@ class TestReleaseReviews(HttpCase):
             self.assertNotIn("open", exact_version.attrib)
             self.assertEqual(exact_version.findtext(".//code"), BUILD)
             self._accept_immediate_release()
+
+    def test_testing_completion_does_not_show_a_live_release_time(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        testing: MoveRequest = review["testing_id"]
+        production: MoveRequest = review["baseline_id"]
+        ended = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+        (testing | production).write(
+            {"release_verdict": "committed", "ended_at": ended, "release_client_id": self.client["partner_id"].id}
+        )
+        timestamp = client_time(self.client["partner_id"], ended)
+        self.assertIn(timestamp, production.client_progress)
+        self.assertNotIn(timestamp, testing.client_progress)
 
     def test_release_any_time_quiets_the_notice_and_accept_starts_the_release(self) -> None:
         self.client["partner_id"].write({"launchplane_release_any_time": True})

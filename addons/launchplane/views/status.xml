@@ -79,6 +79,11 @@
                     <field name="product" invisible="product_id"/>
                 </h1>
                 <p groups="launchplane.group_client"><field name="client_progress"/></p>
+                <a href="/release-reviews" groups="launchplane.group_client" invisible="next_actor != 'Client'">Open Releases</a>
+                <group groups="launchplane.group_staff,base.group_system,launchplane.group_director,launchplane.group_agent"
+                       invisible="not wait_reason">
+                    <field name="wait_reason"/><field name="next_actor"/>
+                </group>
                 <details>
                 <summary>Technical details</summary>
                 <group><field name="product_id" invisible="not product_id"/><field name="product" invisible="product_id"/>
