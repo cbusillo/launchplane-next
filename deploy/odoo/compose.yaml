@@ -81,6 +81,11 @@ services:
       - path: ./private/registry.env
         required: false
     command: ["odoo", "lane_worker", "-c", "/etc/odoo.conf"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -r /volumes/data/launchplane-worker.lock && ! flock -n -x /volumes/data/launchplane-worker.lock -c true"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
   reader:
     <<: *odoo
     environment:
