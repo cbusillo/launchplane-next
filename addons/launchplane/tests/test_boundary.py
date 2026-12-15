@@ -131,8 +131,10 @@ class TestSavedOutcome(TransactionCase):
         stopped = CrashWindow(running=True, crashes=early).restarting(CRASH_LIMIT + 1, lambda: (7, 111))
         self.assertTrue(stopped.stopped)
         self.assertEqual(stopped.request(), 7)
-        unread = CrashWindow(stopped=True, crashes=(*stopped.crashes, Crash(100.0, ())))
+        unread = CrashWindow(stopped=True, crashes=(*stopped.crashes, Crash(100.0, None)))
         self.assertEqual(unread.request(), 7)
+        no_request = CrashWindow(stopped=True, crashes=(*stopped.crashes, Crash(100.0, ())))
+        self.assertFalse(no_request.candidates())
         restarted = stopped.restarting(CRASH_LIMIT + 1, lambda: ())
         self.assertTrue(restarted.running)
         self.assertFalse(restarted.crashes)
@@ -193,7 +195,8 @@ class TestSavedOutcome(TransactionCase):
             guest = Mock()
             host.guest_backup = guest
             target.connect.return_value = host
-            thread = Mock()
+            other = Mock(credential_files=(root / "other",), id=2, is_default=False)
+            threads = [Mock(), Mock()]
             cancelled = Mock()
             cancelled.is_set.return_value = False
 
@@ -206,12 +209,16 @@ class TestSavedOutcome(TransactionCase):
             with (
                 patch.object(lane_worker, "Registry"),
                 patch.object(executor, "running_executor", return_value=nullcontext()),
-                patch.object(hosts, "discover_hosts", side_effect=[[target], []]),
+                patch.object(hosts, "discover_hosts", side_effect=[[target, other], []]),
                 patch.object(self_move, "BedLanes"),
-                patch.object(Worker, "start", return_value=[thread]),
+                patch.object(Worker, "start", side_effect=[[thread] for thread in threads]),
+                patch.object(Worker, "stop") as stop,
             ):
+                for thread in threads:
+                    thread.join.side_effect = lambda: self.assertEqual(stop.call_count, len(threads))
                 self.assertTrue(lane_worker.LaneWorker.serve("fixture", cancelled, rehearsal=True))
-            thread.join.assert_called_once()
+            for thread in threads:
+                thread.join.assert_called_once()
             guest.session.close.assert_called_once()
             cast(Mock, host.client.close).assert_called_once()
 

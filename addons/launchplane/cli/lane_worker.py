@@ -17,7 +17,7 @@ from psycopg2.errors import UndefinedTable
 log = logging.getLogger(__name__)
 
 
-def requests_left_working(database: str) -> tuple[int, ...]:
+def requests_left_working(database: str) -> tuple[int, ...] | None:
     try:
         with db_connect(database).cursor() as cr:
             cr.execute(  # pyright: ignore[reportUnknownMemberType]
@@ -26,7 +26,7 @@ def requests_left_working(database: str) -> tuple[int, ...]:
             )
             return tuple(row[0] for row in cr.fetchall())
     except OperationalError, UndefinedTable:
-        return ()
+        return None
 
 
 def stopping_requested() -> Event:
@@ -111,7 +111,7 @@ class LaneWorker(Command):
 
         # noinspection PyUnnecessaryCast
         registry = cast(Registry, Registry(database))
-        with ExitStack() as shutdown, running_executor():
+        with running_executor(), ExitStack() as shutdown, ExitStack() as stop_workers:
             stopped = Event()
             source_events = None
             if not rehearsal:
@@ -121,20 +121,20 @@ class LaneWorker(Command):
                 public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
                 public_checks.start()
                 shutdown.callback(public_checks.join)
-                shutdown.callback(stopped.set)
+                stop_workers.callback(stopped.set)
             workers: dict[int | None, list[Thread]] = {}
-            credentials: dict[Path, tuple[int, int, int, int] | None] = {}
+            credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}
             unreachable: set[int] = set()
             while not stopped.is_set():
                 if source_events is not None and not source_events.is_alive():
                     raise SystemExit("The source event processor stopped unexpectedly. Check the worker log.")
-                if cancelled.is_set() or any(credential_stamp(path) != stamp for path, stamp in credentials.items()):
+                if cancelled.is_set() or any(credential_stamp(path) != stamp for (_, path), stamp in credentials.items()):
                     break
 
                 hosts = discover_hosts(registry, set(workers), unreachable)
                 for target in hosts:
                     try:
-                        installed = {path: credential_stamp(path) for path in target.credential_files}
+                        installed = {(target.id, path): credential_stamp(path) for path in target.credential_files}
                         host = target.connect(process_secrets)
                     except ContainerHostError:
                         continue
@@ -146,7 +146,7 @@ class LaneWorker(Command):
                     threads = worker.start()
                     for thread in threads:
                         shutdown.callback(thread.join)
-                    shutdown.callback(worker.stop)
+                    stop_workers.callback(worker.stop)
                     workers[target.id] = threads
                     credentials.update(installed)
                 if any(not thread.is_alive() for threads in workers.values() for thread in threads):

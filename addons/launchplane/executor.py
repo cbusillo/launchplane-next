@@ -17,7 +17,7 @@ CRASH_WINDOW_SECONDS = 300
 @dataclass(frozen=True)
 class Crash:
     at: float
-    requests: tuple[int, ...]
+    requests: tuple[int, ...] | None
 
 
 @dataclass(frozen=True)
@@ -26,7 +26,7 @@ class CrashWindow:
     stopped: bool = False
     crashes: tuple[Crash, ...] = ()
 
-    def restarting(self, now: float, open_requests: Callable[[], tuple[int, ...]]) -> CrashWindow:
+    def restarting(self, now: float, open_requests: Callable[[], tuple[int, ...] | None]) -> CrashWindow:
         if self.stopped:
             return CrashWindow(running=True)
         recent = tuple(crash for crash in self.crashes if now - CRASH_WINDOW_SECONDS < crash.at <= now)
@@ -38,8 +38,9 @@ class CrashWindow:
     def candidates(self) -> set[int]:
         if not self.stopped:
             return set()
-        recorded = (set(crash.requests) for crash in self.crashes if crash.requests)
-        return next(recorded, set()).intersection(*recorded)
+        recorded = (set(crash.requests) for crash in self.crashes if crash.requests is not None)
+        empty: set[int] = set()
+        return next(recorded, empty).intersection(*recorded)
 
     def request(self) -> int | None:
         suspects = self.candidates()
@@ -56,7 +57,9 @@ def read_window(path: Path) -> CrashWindow:
     except FileNotFoundError:
         return CrashWindow()
     return CrashWindow(
-        data["running"], data["stopped"], tuple(Crash(item["at"], tuple(item["requests"])) for item in data["crashes"])
+        data["running"],
+        data["stopped"],
+        tuple(Crash(item["at"], None if item["requests"] is None else tuple(item["requests"])) for item in data["crashes"]),
     )
 
 
@@ -75,7 +78,7 @@ def executor_stop() -> CrashWindow | None:
 
 
 @contextmanager
-def restart_window(open_requests: Callable[[], tuple[int, ...]]) -> Generator[CrashWindow]:
+def restart_window(open_requests: Callable[[], tuple[int, ...] | None]) -> Generator[CrashWindow]:
     path = crash_file()
     with path.with_suffix(".lock").open("a") as lock:
         try:
