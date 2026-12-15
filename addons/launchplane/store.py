@@ -423,7 +423,8 @@ def check_preview_limit(
     if last and (last.work != Work.RETIRE or last.stands != Stands.DONE):
         return
     if len(reserved_previews(env, product.ids[0]) - {lane}) >= PREVIEW_LIMIT:
-        raise Refused("All five preview slots are in use. One preview needs to close before this one can open.")
+        reason = "All five preview slots are in use. One preview needs to close before this one can open."
+        raise Refused(reason)
 
 
 class RequestStore:
