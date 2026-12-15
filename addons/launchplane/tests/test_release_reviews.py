@@ -1817,7 +1817,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(self._run_move(admin).status_code, 202)
             records(self.env, ReleaseReview).browse(self.number).decision = "reject"
             set_testing_hold(self.env, self.product, True)
-            refused = self._run_move(headers, "preview-7")
+            refused = self._run_move(headers)
             self.assertEqual(refused.status_code, 409, refused.text)
             self.assertIn("tester", refused.json()["error"].lower())
             self.assertEqual(self._run_move(admin, run=124).status_code, 202)
@@ -1859,6 +1859,10 @@ class TestReleaseReviews(HttpCase):
                 number = admitted.json()["id"]
                 row = records(self.env, MoveRequest).browse(number)
                 set_testing_hold(self.env, self.product, True)
+                if lane != "testing":
+                    self.assertIsNotNone(self.store.take_up(number))
+                    set_testing_hold(self.env, self.product, False)
+                    continue
                 self.assertIsNone(self.store.take_up(number))
                 waiting = self.store.read(number)
                 if waiting is None:
@@ -1883,6 +1887,44 @@ class TestReleaseReviews(HttpCase):
                 self.assertEqual(len(resumed.attempts), 1)
                 self.assertFalse(resumed.error)
                 self.assertNotEqual(resumed.next_actor, "Tester")
+
+    def test_isolated_agent_preview_starts_during_testing_holds_and_production_work(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        with self._routine_publisher() as (_, headers):
+            admitted = self._run_move(headers, "preview-7")
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            set_testing_hold(self.env, self.product, True)
+            production = records(self.env, MoveRequest).create(
+                {
+                    "product": self.product.name,
+                    "product_id": self.product.id,
+                    "lane": "production",
+                    "work": Work.MOVE,
+                    "build": BASELINE,
+                    "stands": Stands.WORKING,
+                    "release_backup_reopened": True,
+                }
+            )
+            self.assertIsNotNone(self.store.take_up(admitted.json()["id"]))
+            another = self._run_move(headers, "preview-8")
+            self.assertEqual(another.status_code, 202, another.text)
+            self.assertIsNotNone(self.store.take_up(another.json()["id"]))
+
+        self.assertEqual(production.stands, Stands.WORKING)
+        self.assertFalse(review.decision)
+
+    def test_single_instance_agent_preview_still_waits_for_the_shared_testing_hold(self) -> None:
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        with self._routine_publisher() as (_, headers):
+            self.product["description"] = {
+                "publisher": self.product["description"]["publisher"],
+                "single_instance": True,
+                "health_path": "/health",
+            }
+            set_testing_hold(self.env, self.product, True)
+            refused = self._run_move(headers, "preview-7")
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertIn("tester", refused.json()["error"].lower())
 
     def test_routine_admission_and_pickup_wait_for_release_opening(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
