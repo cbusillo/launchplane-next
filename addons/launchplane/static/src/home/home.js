@@ -191,7 +191,7 @@ class Home extends Component {
 
     get rows() {
         const questions = this.state.questions;
-        return this.state.rows.map((row) => {
+        return this.state.rows.map(({ incidents = [], ...row }) => {
             const previews = (row.previews || []).map((lane) => this.cell(lane, "Preview"));
             const preview = previews.length ? worst(previews) : this.cell(row.preview, "Preview");
             const testing = this.cell(row.testing, "Testing");
@@ -209,6 +209,7 @@ class Home extends Component {
             const questionCount = row.questionCount ?? (questions?.total === null ? null : (openQuestions?.count ?? 0));
             return {
                 ...row,
+                incidents,
                 previews,
                 testing,
                 production,
@@ -227,7 +228,7 @@ class Home extends Component {
     get dashboard() {
         const rows = this.rows;
         const pinned = rows.filter((row) => rank(row.production) <= 1);
-        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0);
+        const attention = rows.filter((row) => rank(row.state) <= 1 || rank(row.state) === 3 || row.questionCount > 0 || row.incidents.length);
         attention.sort((a, b) => rank(a.state) - rank(b.state));
         const production = rows.map((row) => row.production);
         const checked = production.filter((cell) => cell.label && cell.label !== "Not live");

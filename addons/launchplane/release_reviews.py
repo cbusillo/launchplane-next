@@ -1,3 +1,4 @@
+import logging
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -9,6 +10,7 @@ from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
 from odoo.http import request
 from odoo.orm.utils import SUPERUSER_ID
+from psycopg2 import Error as DatabaseError
 from werkzeug.exceptions import Forbidden, NotFound
 
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
@@ -70,6 +72,7 @@ RELEASE_INPUT = "Choose Accept, Release now, or Reject. Enter a reason for Relea
 REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
 HOTFIX_LIVE = "This temporary hotfix has already shipped. Choose Accept or Reject."
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -683,6 +686,35 @@ def rejection_store(env: api.Environment, review: ReleaseReview) -> RequestStore
     return store
 
 
+def record_rejection_incident(env: api.Environment, number: int) -> bool:
+    store = RequestStore(env.registry, Gate(process_secrets))
+    with store.transaction() as transaction:
+        client = transaction(user=env.uid, su=False)
+        review = review_for(client, number)
+        review_lock(review["product_id"])
+        review = review_for(client, number)
+        if review.decision or review._refusal(accepting=False):  # pyright: ignore[reportPrivateUsage]
+            return False
+        if not review.rejection_host_failed_at:
+            review.rejection_host_failed_at = datetime.now(UTC).replace(tzinfo=None)
+        return True
+
+
+def unavailable_decision(env: api.Environment, number: int, decision: str, error: Exception) -> Reply:
+    body: dict[str, JsonValue] = {"error": "Could not confirm the release. Retry this review."}
+    if decision == "reject" and isinstance(error, (ContainerHostError, DockerException, OSError)):
+        try:
+            alerted = record_rejection_incident(env, number)
+        except AccessError, NotFound:
+            alerted = False
+        except DatabaseError, RecordError:
+            _logger.warning("Could not record the host failure for release review %s", number)
+            alerted = False
+        if alerted:
+            body["incident_reported"] = True
+    return Reply(status=503, body=body)
+
+
 def save_decision(
     store: RequestStore,
     actor: int,
@@ -943,8 +975,8 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         return Reply(status=422, body={"error": str(error)})
     except Stopped as error:
         return Reply(status=409, body={"error": str(error)})
-    except RecordError, ContainerHostError, DockerException, ProxyError, OSError:
-        return Reply(status=503, body={"error": "Could not confirm the release. Retry this review."})
+    except (RecordError, ContainerHostError, DockerException, ProxyError, OSError) as error:
+        return unavailable_decision(env, number, decision, error)
 
 
 def browser_session() -> None:

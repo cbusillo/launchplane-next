@@ -37,6 +37,7 @@ class ReleaseReview(models.Model):
     release_now = fields.Boolean(readonly=True, copy=False)
     decided_by_id = fields.Many2one("res.users", ondelete="restrict")
     decided_at = fields.Datetime()
+    rejection_host_failed_at = fields.Datetime(readonly=True, copy=False)
 
     def _is_current(self) -> bool:
         return self.ids == current_review(self, self["product_id"], self["client_id"]).ids
@@ -135,6 +136,7 @@ class ReleaseReview(models.Model):
                 "release_now": release_now,
                 "decided_by_id": actor,
                 "decided_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
+                "rejection_host_failed_at": False,
             }
         )
 
