@@ -531,7 +531,7 @@ class TestPreviewReview(HttpCase):
                 self.assertIn(f"{path}/approve", actions)
                 self.assertIn(f"{path}/decline", actions)
 
-            product.write({"description": {"single_instance": True}})
+            product.write({"description": {"single_instance": True, "health_path": "/health", "port": 8787}})
             private_preview = self._page(path)
             self.assertNotIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in private_preview.iter("a")])
             self.assertIn(f"{path}/approve", [form.action for form in private_preview.forms])
