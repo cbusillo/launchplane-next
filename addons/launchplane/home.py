@@ -45,7 +45,6 @@ from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
 from .reviews import ReleaseReview
-from .store import waits_for_release_window
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
@@ -294,6 +293,8 @@ def request_problem(label: str, move: MoveRequest) -> Surface:
 
 
 def move_surface(move: MoveRequest) -> Surface | None:
+    from .store import waits_for_release_window
+
     if not move:
         return None
     if move.waiting_for == OutsideWriterWaiting.operator and executor_running():
