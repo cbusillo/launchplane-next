@@ -80,9 +80,14 @@
                 <p t-elif="active"><t t-if="link">Open the preview and try it.</t> Does this look right to you?</p>
                 <p t-elif="review.landed">This change is in. You decide separately what goes live.</p>
                 <p t-elif="review.approved_by_id and not review.finished">Thanks. You said this looks right. We’ll take it from here.</p>
-                <p t-elif="review.declined_by_id">You marked this change as not right. It can’t go ahead with that answer.
+                <p t-elif="declined">You marked this change as not right. It can’t go ahead with that answer.
                     You can tell us what was wrong in <a href="/my/tickets">Helpdesk</a>.</p>
                 <p t-else="">This page is out of date. Go to <a href="/change-reviews">Changes to look at</a> to see what’s waiting for you.</p>
+                <form t-if="undo_decline" method="post" t-attf-action="/change-reviews/#{review.id}/undo-decline">
+                    <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                    <input type="hidden" name="screen" value="1"/>
+                    <button class="btn btn-secondary mb-3" type="submit">Undo decline</button>
+                </form>
                 <section t-if="description or not note" class="mb-3">
                     <h2 class="h5">What changed</h2>
                     <p t-if="description" class="text-break" style="white-space: pre-line" t-out="description"/>
