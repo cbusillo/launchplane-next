@@ -4,15 +4,13 @@ from pydantic import BaseModel
 
 from launchplane.act import Status
 from launchplane.instance import (
-    BOT_STATE,
     DataSet,
     HostNetwork,
     Reading,
     RunningBackgroundService,
     RunningInstance,
-    rehearsal_volume,
 )
-from launchplane.judge import Condition, Finding, Judgement, Kind, Shown, Standing, WebAddressJudged, Work, paused_by
+from launchplane.judge import Condition, Finding, Judgement, Kind, Shown, Standing, WebAddressJudged, Work, bot_mount_of, paused_by
 from launchplane.record import Kept
 from launchplane.record import Request as KeptRequest
 
@@ -98,12 +96,7 @@ def running_answer(status: Status) -> RunningAnswer:
 
 
 def mark_paused_bots(answer: RunningAnswer, owners: dict[tuple[str, str], int | None]) -> None:
-    bots = [
-        part
-        for part in answer.instances
-        if part.receives_visitors_for
-        and any(mount.path == BOT_STATE and mount.source == rehearsal_volume(part.product) for mount in part.mounts)
-    ]
+    bots = [part for part in answer.instances if part.receives_visitors_for and part.mounts == (bot_mount_of(part),)]
     routed = {(bot.product, bot.lane): bot for bot in bots}
     for row in answer.lanes:
         key = (row.product, row.lane)

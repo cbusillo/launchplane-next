@@ -667,6 +667,53 @@ def test_bot_inputs_refuse_unpublished_builds_other_lanes_and_incomplete_deliver
         host.bot_inputs(target)
 
 
+def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, testing = rehearsal(tmp_path, monkeypatch)
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
+    production = testing.model_copy(update={"lane": "production"})
+    with pytest.raises(ContainerHostRefused):
+        host.bot_inputs(production)
+    folder = tmp_path / "production-settings" / testing.product / "production" / "initial"
+    folder.mkdir(parents=True)
+    for key in container_host.BOT_INPUTS:
+        (folder / key).write_text(f"production-fixture-{key}")
+    testing_values = host.bot_inputs(testing)
+    private = host.bot_inputs(production)
+    assert not set(private.values()).intersection(testing_values.values())
+    volumes = Mock()
+    volumes.get.side_effect = NotFound("empty host")
+
+    def create(name: str, driver: str, labels: dict[str, str]) -> Mock:
+        return Mock(attrs={"Name": name, "Driver": driver, "Labels": labels})
+
+    volumes.create.side_effect = create
+    monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
+    host.prepare_build(production)
+    args, kwargs = volumes.create.call_args
+    assert args == (container_host.production_bot_volume(testing.product),)
+    volumes.get.side_effect = None
+    volumes.get.return_value.attrs = {"Labels": kwargs["labels"], "Driver": kwargs["driver"]}
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="prod-egress"))
+    options = host.bot_options(production, host.instance_options(production, "older-bot", None, None))
+    earlier = RecordingContainer(
+        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
+    )
+    earlier.mounts = [
+        {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
+    ]
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=earlier))
+    changed = "revised-production-fixture"
+    (folder / "AGENT_SESSION_TOKEN").write_text(changed)
+    with pytest.raises(ContainerHostRefused, match="stale bot settings") as error:
+        host.start_part(earlier.name)
+    assert changed not in str(error.value)
+    assert not earlier.calls
+    assert host.bot_inputs(testing) == testing_values
+    assert host.bot_options(production, options).environment["AGENT_SESSION_TOKEN"] == changed
+
+
 def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host, target = rehearsal(tmp_path, monkeypatch)
     private = tmp_path / target.product / target.lane

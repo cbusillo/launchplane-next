@@ -184,6 +184,9 @@ class MoveRequest(models.Model):
     release_production_use = fields.Char(readonly=True, copy=False, groups=".")
     release_client_id = fields.Many2one("res.partner", readonly=True, ondelete="restrict", copy=False)
     release_review_id = fields.Many2one("launchplane.release.review", readonly=True, ondelete="restrict", copy=False)
+    settings_source_id = fields.Many2one(
+        "launchplane.request", readonly=True, ondelete="restrict", copy=False, groups="base.group_system"
+    )
     retire_release_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
     rollback_of_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
     rollback_to_id = fields.Many2one("launchplane.request", readonly=True, ondelete="restrict", copy=False)
@@ -494,6 +497,7 @@ def release_bound(row: MoveRequest) -> bool:
         row.sudo()["saved_release_changes"]
         or row["release_asked_by_id"]
         or row["release_review_id"]
+        or row.sudo()["settings_source_id"]
         or row["accepted_backup_id"]
         or row.release_backup_reopened
         or (row.work == Work.REFRESH.value and row.build)

@@ -34,6 +34,7 @@ PRODUCT_LABEL: Final = "launchplane.product"
 LANE_LABEL: Final = "launchplane.lane"
 BUILD_LABEL: Final = "launchplane.build"
 SETTINGS_LABEL: Final = "launchplane.settings-revision"
+BOT_REHEARSAL_LABEL: Final = "launchplane.bot-rehearsal"
 PART_LABEL: Final = "launchplane.part"
 DATA_SET_LABEL: Final = "launchplane.data-set"
 INSTANCE_LABEL: Final = "launchplane.instance"
@@ -276,6 +277,7 @@ def instance_from(summary: DockerContainerSummary) -> RunningInstance:
         lane=summary.labels.get(LANE_LABEL),
         build=summary.labels.get(BUILD_LABEL),
         settings_revision=summary.labels.get(SETTINGS_LABEL),
+        bot_rehearsal=summary.labels.get(BOT_REHEARSAL_LABEL) == "true",
         size_mark=summary.labels.get(SIZE_LABEL),
         container=summary.name,
         state=state_of(summary),

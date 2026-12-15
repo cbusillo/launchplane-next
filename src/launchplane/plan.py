@@ -164,7 +164,8 @@ def unread_route(lane: LaneReading, attempted: str, done: tuple[Event, ...]) -> 
 
 def is_fit(judged: Judgement, instance: RunningInstance, target: LaneBuild) -> bool:
     sized = target.lane == "production" or instance.size_mark == target.run.size_mark
-    return instance.build == target.build and sized and not judged.about_instance(instance)
+    settings = target.run.bot_settings is None or instance.settings_revision == target.settings_revision
+    return instance.build == target.build and sized and settings and not judged.about_instance(instance)
 
 
 def data_set_change(lane: LaneReading, switching_to: RunningInstance) -> list[str]:

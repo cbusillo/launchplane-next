@@ -24,6 +24,7 @@ from launchplane.git_host import GitHostError, NotABuild
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
+    INITIAL_BOT_SETTINGS,
     InstanceState,
     LaneBuild,
     LaneReading,
@@ -516,8 +517,8 @@ class RequestStore:
             if not row or row.replica_problem or not self.matches_testing(row, proof):
                 raise Refused("The tested backup could not be confirmed for this acceptance.")
             backup_id, testing_data_set = row.id, proof.data_set
-        lane = records(env, LaneRegistration).search([("product_id", "=", proof.registration), ("name", "=", "production")], limit=1)
-        description = description.with_lane_size(lane["settings"] or {})
+        settings = self.production_lane_settings(env, proof.registration)
+        description = self.with_production_bot_settings(description.with_lane_size(settings), settings)
         return {
             "accepted_backup_id": backup_id,
             "accepted_build": proof.build,
@@ -525,6 +526,17 @@ class RequestStore:
             "invited_at": proof.invited_at.astimezone(UTC).replace(tzinfo=None),
             "accepted_description": description.model_dump(mode="json"),
         }
+
+    @staticmethod
+    def production_lane_settings(env: api.Environment, registration: int) -> dict[str, object]:
+        lane = records(env, LaneRegistration).search([("product_id", "=", registration), ("name", "=", "production")], limit=1)
+        return lane["settings"] or {}
+
+    @staticmethod
+    def with_production_bot_settings(description: Product, settings: dict[str, object]) -> Product:
+        if not description.single_instance:
+            return description
+        return description.model_copy(update={"bot_settings": settings.get("bot_settings")})
 
     @staticmethod
     def matches_testing(row: Backup, proof: InvitationBackup) -> bool:
@@ -584,6 +596,7 @@ class RequestStore:
         product = previous["product_id"]
         client = product["client_id"]
         while previous:
+            previous = cls.settings_origin(previous)
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
                 break
@@ -620,8 +633,113 @@ class RequestStore:
     @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
         cls.checked_data(original)
+        original = cls.settings_origin(original)
         review = cls.review_binding(original)
         return cls.checked_acceptance(cls.release_baseline(original, review))
+
+    @classmethod
+    def settings_origin(cls, row: MoveRequest) -> MoveRequest:
+        while source := row["settings_source_id"]:
+            cls.checked_data(row)
+            if source.ids[0] >= row.ids[0] or source["product_id"] != row["product_id"] or source.build != row.build:
+                raise Refused("The bot settings request does not match its production build.")
+            row = source
+        return row
+
+    def admit_bot_settings(self, name: str, number: int, settings: str, digest: str, actor: int) -> Request:
+        with self.transaction() as env:
+            lock_request_key(env, digest)
+            product = self.registration(env, name)
+            source = records(env, MoveRequest).browse(number).exists()
+            prior = records(env, RequestKey).search([("digest", "=", digest)], limit=1)["request_id"]
+            if prior:
+                if (
+                    prior["product_id"] != product
+                    or prior["asked_by_id"].id != actor
+                    or prior["settings_source_id"] != source
+                    or not source
+                    or product_description(prior["accepted_description"]).bot_settings != settings
+                ):
+                    raise Refused("This key belongs to another request. Use a new key.")
+                return as_request(prior)
+            if not is_director(env(user=actor, su=False)):
+                raise Refused("Only the signed-in Director can request production bot settings.")
+            review_lock(product)
+            lock_lane(env, name, "production")
+            if not source or source["product_id"] != product:
+                raise Refused("Name the currently serving production request for this product.")
+            self.checked_data(source)
+            if self.checked_acceptance(source).build != source.build:
+                raise Refused("Resolve the temporary hotfix before changing its private settings.")
+            description = product_description(source["accepted_description"])
+            if not description.single_instance or not self.description(product).single_instance:
+                raise Refused("These private settings require a single-instance bot.")
+            if (description.bot_settings or INITIAL_BOT_SETTINGS) == settings:
+                raise Refused("Production already uses these private settings.")
+            registration = product.ids[0]
+            if (
+                self.has_completed_production(env, registration, after=number)
+                or self.last_retirement(env, registration) > number
+                or not self.matches_host(source["host_id"].id)
+                or source["lane_id"]["host_id"] != source["host_id"]
+            ):
+                raise Refused("Production changed. Check the serving request before changing its settings.")
+            if source.search_count(
+                [("product_id", "=", product.id), ("lane", "=", "production"), ("stands", "in", ["waiting", "working"])],
+                limit=1,
+            ):
+                raise Refused("Production has a request in progress. Ask again after it finishes.")
+            request = source.create(
+                {
+                    "product": name,
+                    "product_id": product.id,
+                    "lane": "production",
+                    "lane_id": source["lane_id"].id,
+                    "host_id": source["host_id"].id,
+                    "work": Work.MOVE,
+                    "build": source.build,
+                    "settings_source_id": source.id,
+                    "accepted_description": description.model_copy(update={"bot_settings": settings}).model_dump(mode="json"),
+                    "asked_by_id": actor,
+                    "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
+                }
+            )
+            records(env, RequestKey).create({"digest": digest, "request_id": request.id})
+            return as_request(request)
+
+    @classmethod
+    def settings_release(cls, row: MoveRequest) -> AcceptedRelease:
+        original: MoveRequest = row["settings_source_id"]
+        product = row["product_id"]
+        if (
+            not product
+            or original["product_id"] != product
+            or row["lane_id"] != original["lane_id"]
+            or row["host_id"] != original["host_id"]
+            or row.build != original.build
+            or not isinstance(asked := row["create_date"], datetime)
+        ):
+            raise Refused("The bot settings request no longer matches its production build.")
+        cls.checked_data(original)
+        description = product_description(row["accepted_description"])
+        earlier = product_description(original["accepted_description"])
+        if (
+            not earlier.single_instance
+            or not description.bot_settings
+            or description != earlier.model_copy(update={"bot_settings": description.bot_settings})
+        ):
+            raise Refused("The bot settings request must keep the production build and its description.")
+        build = str(original.build)
+        proof = WebsiteInvitation(product.ids[0], str(row.product), build, asked.replace(tzinfo=UTC))
+        return AcceptedRelease(
+            proof,
+            description,
+            build,
+            retry=False,
+            baseline_generation=str(original.generation),
+            prelaunch=product.production_use == PRELAUNCH,
+            settings_change=True,
+        )
 
     def accepted_release(self, generation: str) -> AcceptedRelease | None:
         with self.transaction() as env:
@@ -642,6 +760,8 @@ class RequestStore:
 
     @classmethod
     def resolve_release(cls, row: MoveRequest) -> AcceptedRelease | None:
+        if row and row["settings_source_id"]:
+            return cls.settings_release(row)
         if not row or not (row["release_review_id"] or row["rollback_to_id"]):
             return None
         backup: Backup = row["accepted_backup_id"]
@@ -757,6 +877,8 @@ class RequestStore:
             return str(error)
         if release is None:
             return "Production needs a recorded Client decision."
+        if release.settings_change:
+            return self.check_bot_settings_request(row, product)
         review = records(env, ReleaseReview).browse(release.review_id)
         original = row["rollback_of_id"]
         if original:
@@ -769,6 +891,13 @@ class RequestStore:
         if row.stands == Stands.REPLACED:
             return "A newer accepted release replaced this request."
         return self.release_refusal(product, review)
+
+    def check_bot_settings_request(self, row: MoveRequest, product: ProductRecord) -> str | None:
+        if not row["asked_by_id"] or not is_director(row.env(user=row["asked_by_id"].ids[0], su=False)):
+            return "Only the Director can change production bot settings."
+        if not self.description(product).single_instance:
+            return "The product no longer declares a single-instance bot."
+        return RELEASE_HELD if product["releases_held"] else None
 
     def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
         env = review.env
@@ -1336,7 +1465,11 @@ class RequestStore:
             if release_lock or (
                 release_commit
                 and request.lane == "production"
-                and (self.is_first_live_release(request) or request["release_review_id"].temporary_hotfix)
+                and (
+                    self.is_first_live_release(request)
+                    or request["release_review_id"].temporary_hotfix
+                    or request["settings_source_id"]
+                )
             ):
                 review_lock(request["product_id"])
                 lock_lane(env, str(request.product), str(request.lane))
@@ -1425,7 +1558,9 @@ class RequestStore:
             settings: dict[str, object] = lane["settings"] or {}
             actual = {key: value for key, value in (settings | changes).items() if value is not None}
             description = self.description(product)
-            description.with_testing_settings(actual).with_lane_size(actual)
+            if lane_name != "production":
+                description = description.with_testing_settings(actual)
+            description.with_lane_size(actual)
             if lane:
                 lane.write({"settings": actual})
             else:
@@ -1603,6 +1738,11 @@ class RequestStore:
                         )
                 save_opening(request, opening, self)
             if stands == Stands.DONE and decided == Verdict.COMMITTED:
+                if request["settings_source_id"]:
+                    lane: LaneRegistration = request["lane_id"]
+                    lane["settings"] = (lane["settings"] or {}) | {
+                        "bot_settings": product_description(request["accepted_description"]).bot_settings
+                    }
                 tell_hotfix_client(request)
                 self.mark_first_live_release(request)
             if stands == Stands.DONE and request.work == Work.END_MAINTENANCE:
