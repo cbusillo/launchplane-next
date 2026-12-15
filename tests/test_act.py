@@ -634,6 +634,42 @@ def test_a_second_failed_heartbeat_stops_recovery_on_current_state() -> None:
     assert all(part.state is InstanceState.STOPPED for part in proxy.host.instances.values())
 
 
+def outside_release(waited: Callable[[LaneBuild, object], None]) -> tuple[Lanes, PretendProxy]:
+    bot = Product(single_instance=True, health_path="/health")
+    proxy = PretendProxy(PretendHost())
+    proxy.host.place(BUILD_A.model_copy(update={"run": bot.run}), "testing")
+    lanes = Lanes(proxy.host, proxy, lambda _: bot, numbered_names(), outside=waited)
+    return lanes, proxy
+
+
+PRODUCTION_B = BUILD_B.model_copy(update={"lane": "production"})
+
+
+def test_an_outside_writer_is_awaited_after_testing_pauses_and_before_production_starts() -> None:
+    seen: list[str] = []
+
+    def waited(target: LaneBuild, _by: object) -> None:
+        assert target.lane == "production"
+        assert proxy.host.instances["testing"].state is InstanceState.STOPPED
+        assert list(proxy.host.instances) == ["testing"]
+        seen.append(target.build)
+
+    lanes, proxy = outside_release(waited)
+    result = lanes.move(PRODUCTION_B, GENERATION, 1)
+    assert (result.outcome, seen) == (Outcome.SWITCHED, ["site:b"])
+    assert proxy.planned == [result.container_receiving_visitors]
+
+
+def test_an_outside_session_that_did_not_resume_is_not_counted_and_testing_returns() -> None:
+    lanes, proxy = outside_release(lambda _target, _by: None)
+    proxy.unreplayed.add("site-production-0")
+    result = lanes.move(PRODUCTION_B, GENERATION, 1)
+    assert result.outcome == Outcome.CHECK_FAILED
+    assert "did not replay" in (result.error or "")
+    assert proxy.host.instances["testing"].state is InstanceState.RUNNING
+    assert "site-production-0" not in proxy.host.instances
+
+
 def test_a_testing_handoff_cannot_stop_production() -> None:
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
