@@ -449,6 +449,58 @@ class TestMerges(TransactionCase):
         self.assertTrue(receipt.unmerged_at)
         self.assertFalse(receipt.finished)
 
+    def test_an_unverifiable_landing_leaves_the_next_change_free_to_merge(self) -> None:
+        admin = self.env(user=self.admin.ids[0], su=False)
+        self.host.merge.side_effect = OperationalError("Connection lost after the merge was sent.")
+        first = merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Internal documentation")
+        self.assertEqual(first.status, HTTPStatus.SERVICE_UNAVAILABLE)
+
+        next_change = replace(CHANGE, number=CHANGE.number + 1)
+        observed = replace(CHANGE, merged=True, candidate=LANDED)
+
+        def read_change(number: int) -> Change:
+            return observed if number == CHANGE.number else next_change
+
+        self.host.change.side_effect = read_change
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE,))
+        unverified = merges.run(admin, FIXTURE.product, CHANGE.number)
+        self.assertEqual(unverified.status, HTTPStatus.SERVICE_UNAVAILABLE)
+        next_result = merges.run(admin, FIXTURE.product, next_change.number)
+        self.assertEqual(next_result.outcome, "ready", next_result.reason)
+        self.host.delete_branch.assert_not_called()
+        self.host.merge.assert_called_once_with(CHANGE)
+
+    def test_a_landing_read_error_allows_another_change_and_the_original_can_recover(self) -> None:
+        admin = self.env(user=self.admin.ids[0], su=False)
+        self.host.merge.side_effect = OperationalError("Connection lost after the merge was sent.")
+        first = merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Internal documentation")
+        self.assertEqual(first.status, HTTPStatus.SERVICE_UNAVAILABLE)
+
+        observed = replace(CHANGE, merged=True, candidate=LANDED)
+        next_change = replace(CHANGE, number=CHANGE.number + 1)
+
+        def read_change(number: int) -> Change:
+            return observed if number == CHANGE.number else next_change
+
+        self.host.change.side_effect = read_change
+        git_host = MergeHost(Mock(), FIXTURE)
+        self.host.landed.side_effect = git_host.landed
+        with (
+            patch.object(git_host, "commit", return_value=Commit(LANDED, TREE, (BASE, HEAD))),
+            patch.object(git_host, "read", return_value={}),
+            self.assertLogs(merges.__name__, level="WARNING"),
+        ):
+            next_result = merges.run(admin, FIXTURE.product, next_change.number)
+        self.assertEqual(next_result.outcome, "ready", next_result.reason)
+        self.host.delete_branch.assert_not_called()
+
+        self.host.landed.side_effect = None
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        recovered = merges.run(admin, FIXTURE.product, CHANGE.number)
+        self.assertEqual(recovered.landed, LANDED)
+        self.host.delete_branch.assert_called_once_with(observed, HEAD)
+        self.host.merge.assert_called_once_with(CHANGE)
+
     def test_a_landing_on_the_wrong_branch_never_shows_merge_success(self) -> None:
         other_branch = replace(CHANGE, merged=True, target="release", candidate=LANDED)
         self.host.change.side_effect = [CHANGE, other_branch]

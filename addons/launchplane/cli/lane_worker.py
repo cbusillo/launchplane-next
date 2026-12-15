@@ -48,6 +48,15 @@ def credential_stamp(path: Path) -> tuple[int, int, int, int] | None:
     return current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns
 
 
+def start_processors(processors: tuple[Thread, ...], stopped: Event, shutdown: ExitStack) -> None:
+    try:
+        for processor in processors:
+            processor.start()
+            shutdown.callback(processor.join)
+    finally:
+        shutdown.callback(stopped.set)
+
+
 class LaneWorker(Command):
     name = "lane_worker"
 
@@ -89,7 +98,7 @@ class LaneWorker(Command):
     def serve(database: str, cancelled: Event, *, rehearsal: bool = False) -> bool:
         if TYPE_CHECKING:
             from ..boundary import process_secrets
-            from ..event_intake import run_wakes
+            from ..event_intake import run_housekeeping, run_wakes
             from ..executor import running_executor
             from ..home import run_public_checks
             from ..hosts import discover_hosts
@@ -97,7 +106,7 @@ class LaneWorker(Command):
             from ..store import RequestStore
         else:
             from odoo.addons.launchplane.boundary import process_secrets
-            from odoo.addons.launchplane.event_intake import run_wakes
+            from odoo.addons.launchplane.event_intake import run_housekeeping, run_wakes
             from odoo.addons.launchplane.executor import running_executor
             from odoo.addons.launchplane.home import run_public_checks
             from odoo.addons.launchplane.hosts import discover_hosts
@@ -113,21 +122,20 @@ class LaneWorker(Command):
         registry = cast(Registry, Registry(database))
         with running_executor(), ExitStack() as shutdown, ExitStack() as stop_workers:
             stopped = Event()
-            source_events = None
+            processors: tuple[Thread, ...] = ()
             if not rehearsal:
-                source_events = Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True)
-                source_events.start()
-                shutdown.callback(source_events.join)
+                processors = (
+                    Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True),
+                    Thread(target=run_housekeeping, args=(registry, stopped), name="housekeeping", daemon=True),
+                )
                 public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
-                public_checks.start()
-                shutdown.callback(public_checks.join)
-                stop_workers.callback(stopped.set)
+                start_processors((*processors, public_checks), stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}
             unreachable: set[int] = set()
             while not stopped.is_set():
-                if source_events is not None and not source_events.is_alive():
-                    raise SystemExit("The source event processor stopped unexpectedly. Check the worker log.")
+                if failed := next((processor for processor in processors if not processor.is_alive()), None):
+                    raise SystemExit(f"The {failed.name} worker stopped unexpectedly. Check the worker log.")
                 if cancelled.is_set() or any(credential_stamp(path) != stamp for (_, path), stamp in credentials.items()):
                     break
 
