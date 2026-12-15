@@ -1203,12 +1203,13 @@ class RequestStore:
                 return previous
             event_testing = event is not None and asked.lane == "testing"
             routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
-            lock_admission(env, product, asked, protect_testing=agent or event_testing or bool(asked.release_changes))
+            protects_testing = event_testing or (agent and self.shares_testing(product, asked.lane))
+            lock_admission(env, product, asked, protect_testing=protects_testing or bool(asked.release_changes))
             if event is not None:
                 product.invalidate_recordset()
             description = self.description(product)
             check_publisher(asked, description, source)
-            if routine:
+            if routine and protects_testing:
                 refuse_routine_move(env, product)
             model = records(env, MoveRequest)
             active = model.search(active_lane_request_domain(asked.product, asked.lane), order="id")
@@ -1373,6 +1374,10 @@ class RequestStore:
             return True
 
     @staticmethod
+    def shares_testing(product: ProductRecord, lane: str) -> bool:
+        return not PREVIEW.fullmatch(lane) or RequestStore.uses_exclusive_turn(product)
+
+    @staticmethod
     def last_turn_attempt(product: ProductRecord, lane: str) -> AttemptRecord:
         scope = fields.Domain("request_id.product_id", "=", product.id)
         if not RequestStore.uses_exclusive_turn(product):
@@ -1400,8 +1405,9 @@ class RequestStore:
             waiting_for = None
             if row.agent_move and row.stands == Stands.WAITING:
                 product: ProductRecord = row["product_id"]
-                lock_testing_admission(env, product)
-                waiting_for = routine_move_wait(env, product, current=row)
+                if self.shares_testing(product, str(row.lane)):
+                    lock_testing_admission(env, product)
+                    waiting_for = routine_move_wait(env, product, current=row)
             lock_requests(row)
             now = datetime.now(UTC).replace(tzinfo=None)
             if row.stands not in ("working", "waiting") or (row.retry_at and row.retry_at > now):
