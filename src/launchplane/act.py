@@ -462,8 +462,10 @@ class Lanes:
         read_cancels: Callable[[], list[Request]] = lambda: [],
         read_working: Callable[[], dict[Lane, Work]] = lambda: {},
         read_move_product: Callable[[str], Product] | None = None,
+        outside: Callable[[LaneBuild, Witness], None] | None = None,
     ) -> None:
         self.host = host
+        self.outside = outside
         self.proxy = proxy
         self.read_product = read_product
         self.read_move_product = read_move_product
@@ -716,7 +718,11 @@ class Lanes:
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 paused = self.pause_writer(target.product, target.lane, by)
                 previous = previous or paused
-            if isinstance(action, steps.Check) and previous is not None and self.shares_bot_state(previous.lane, target.lane):
+                if self.outside is not None and isinstance(action, steps.StartInstance):
+                    self.outside(action.target, by)
+            if isinstance(action, steps.Check) and (
+                self.outside is not None or (previous is not None and self.shares_bot_state(previous.lane, target.lane))
+            ):
                 action = replace(action, planned=True)
             return take(action, by)
 

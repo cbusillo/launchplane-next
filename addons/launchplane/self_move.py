@@ -22,7 +22,7 @@ from launchplane.act import (
     settle,
 )
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.bot_handoff import Rehearsal, transfer_state, verify_pair
+from launchplane.bot_handoff import Rehearsal, take_outside_state, transfer_state, verify_pair
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
@@ -376,10 +376,23 @@ class BedLanes(Lanes):
             return serving
 
     def release_lanes(
-        self, name: str, description: Product, connection: ProductionStorage, source: ContainerHost, proxy: TraefikProxy
+        self,
+        name: str,
+        description: Product,
+        connection: ProductionStorage,
+        source: ContainerHost,
+        proxy: TraefikProxy,
+        *,
+        first: bool = False,
     ) -> Lanes:
         if not description.single_instance or source is self.scratch:
-            return Lanes(source, proxy, lambda _product: description)
+            folder = source.outside_writer(name) if first and description.single_instance else None
+            return Lanes(
+                source,
+                proxy,
+                lambda _product: description,
+                outside=None if folder is None else partial(take_outside_state, folder, source),
+            )
         self.verify_rehearsal(name, connection, source)
         return Rehearsal(source, proxy, lambda _product: description, self, partial(transfer_state, name))
 
@@ -415,7 +428,7 @@ class BedLanes(Lanes):
             if accepted.settings_change and source is not self.scratch:
                 raise Stopped("The production bot's settings need its ordinary single host.")
             proxy = replace(connection.proxy(source), prelaunch=accepted.prelaunch, first_live_release=accepted.first_live_release)
-            production = self.release_lanes(target.product, description, connection, source, proxy)
+            production = self.release_lanes(target.product, description, connection, source, proxy, first=first)
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)

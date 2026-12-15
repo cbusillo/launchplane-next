@@ -1399,6 +1399,17 @@ class TestReleaseReviews(HttpCase):
         guest.check_snapshot.assert_called_once()
         source.system_information.assert_not_called()
 
+    def test_only_a_first_bot_release_waits_for_a_declared_outside_writer(self) -> None:
+        source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path("/private/outside-writer")))
+        lanes = BedLanes(source, Mock(), self.store)
+        description = ProductDescription(single_instance=True, health_path="/health")
+        ordinary = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock())
+        self.assertIsNone(ordinary.outside)
+        source.outside_writer.assert_not_called()
+        first = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True)
+        self.assertIsNotNone(first.outside)
+        source.outside_writer.assert_called_once_with(self.proof.product)
+
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")
         self.product["description"] = description.model_dump(mode="json")
