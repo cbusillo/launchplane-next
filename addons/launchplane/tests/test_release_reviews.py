@@ -240,8 +240,8 @@ class TestReleaseReviews(HttpCase):
             {"release_verdict": "committed", "ended_at": ended, "release_client_id": self.client["partner_id"].id}
         )
         timestamp = client_time(self.client["partner_id"], ended)
-        self.assertIn(timestamp, production.client_progress)
-        self.assertNotIn(timestamp, testing.client_progress)
+        self.assertIn(timestamp, production.client_progress or "")
+        self.assertNotIn(timestamp, testing.client_progress or "")
 
     def test_release_any_time_quiets_the_notice_and_accept_starts_the_release(self) -> None:
         self.client["partner_id"].write({"launchplane_release_any_time": True})

@@ -19,7 +19,16 @@ from launchplane.judge import Work
 from launchplane.odoo import Odoo
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import RELEASE_HELD, Asked, CarriesASecret, Gate, RecordError, Refused, Stands
+from launchplane.record import (
+    RELEASE_HELD,
+    REQUEST_CONTAINS_PRIVATE_VALUE,
+    Asked,
+    CarriesASecret,
+    Gate,
+    RecordError,
+    Refused,
+    Stands,
+)
 from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
@@ -961,8 +970,10 @@ def client_release_message(reason: JsonValue, actor: JsonValue = None, *, decisi
     }.get(reason)
     if message:
         return message
-    if decision_status == HTTPStatus.UNPROCESSABLE_ENTITY:
+    if reason == REQUEST_CONTAINS_PRIVATE_VALUE:
         return "Change your reason and try again. Leave out passwords, keys, and other private settings."
+    if decision_status == HTTPStatus.UNPROCESSABLE_ENTITY:
+        return "Our team needs to check this release before your answer can be recorded."
     recheck = "Our team needs to check this release again before you can accept it. Nothing needed from you."
     if isinstance(actor, str) and actor and actor != "Client":
         return {
