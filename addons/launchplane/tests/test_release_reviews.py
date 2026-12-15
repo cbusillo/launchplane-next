@@ -1274,10 +1274,15 @@ class TestReleaseReviews(HttpCase):
             Asked(product=asked.product, lane="preview-7", work=Work.MOVE, build=BUILD), self.env.uid, "busy-preview"
         )
         self.assertIsNotNone(self.store.take_up(preview.id))
+
+        def read_while_another_retry_starts(*_args: object, **_kwargs: object) -> ReleaseReading:
+            row.retry_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1)
+            return replace(self.reading, testing=str(row.generation))
+
         with (
             self.store.turn(str(other.name), "testing") as other_turn,
             self.store.turn(asked.product, "preview-7") as preview_turn,
-            patch.object(release_reviews, "observe", return_value=replace(self.reading, testing=str(row.generation))),
+            patch.object(release_reviews, "observe", side_effect=read_while_another_retry_starts),
         ):
             self.assertIsNotNone(other_turn)
             self.assertIsNotNone(preview_turn)

@@ -419,8 +419,8 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
 
 
-def keep_latest_opening(row: MoveRequest, now: datetime) -> bool:
-    if not row.retry_at or row.retry_at > now:
+def keep_latest_opening(row: MoveRequest, *, due_by: datetime | None = None) -> bool:
+    if not row.retry_at or (due_by is not None and row.retry_at > due_by):
         return False
     latest = row.search(
         [("product_id", "=", row["product_id"].id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
@@ -451,7 +451,7 @@ def retry_due_opening(store: RequestStore) -> None:
     for number, name in candidates:
         with store.turn(name, "testing") as held, store.transaction() as env:
             row = records(env, MoveRequest).browse(number)
-            if not held or not keep_latest_opening(row, now):
+            if not held or not keep_latest_opening(row, due_by=now):
                 continue
             retry = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
             row.retry_at = retry
@@ -472,9 +472,10 @@ def reopen_after_read(store: RequestStore, number: int, name: str, retry: dateti
             review_lock(row["product_id"])
             lock_lane(env, name, "testing")
             lock_requests(row)
+            has_result = opening.reading is not None or opening.refresh is not None
             if (
-                row.retry_at == retry
-                and keep_latest_opening(row, retry)
+                (has_result or row.retry_at == retry)
+                and keep_latest_opening(row)
                 and next(iter(store.last_turn_attempt(row["product_id"], "testing").ids), 0) == observed_after
             ):
                 save_opening(row, opening, store)
