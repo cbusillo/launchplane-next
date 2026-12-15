@@ -5,9 +5,9 @@ import os
 import re
 import sys
 import time
-from collections.abc import Awaitable, Callable, Collection, Mapping, Set
+from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
@@ -346,6 +346,7 @@ class ContainerHost:
         restricted: bool = False,
     ) -> None:
         self.client = client
+        self.rehearsal_release: str | None = None
         self.address = address
         self.sleep = sleep
         self.clock = clock
@@ -393,8 +394,11 @@ class ContainerHost:
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
         return cls(client, address, secrets=secrets, storage_root=storage_root, restricted=role in ("web", "inventory"))
 
-    def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | None, *, secrets_only: bool = False) -> object:
-        marks = PRODUCT_LABEL if lane is None else [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]
+    def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | str | None, *, secrets_only: bool = False) -> object:
+        if isinstance(lane, str):
+            marks: str | list[str] = f"{PRODUCT_LABEL}={lane}"
+        else:
+            marks = PRODUCT_LABEL if lane is None else [f"{PRODUCT_LABEL}={lane[0]}", f"{LANE_LABEL}={lane[1]}"]
         if kind == "containers":
             if secrets_only:
                 marks = [marks, SECRET_VARIABLES_LABEL] if isinstance(marks, str) else [*marks, SECRET_VARIABLES_LABEL]
@@ -462,7 +466,7 @@ class ContainerHost:
     def read(self, lane: Lane | None = None) -> OnHost:
         return read_whole(lambda: self.read_once(lane), self.address)
 
-    def read_for_move(self, lane: Lane) -> OnHost:
+    def read_for_move(self, lane: Lane | str) -> OnHost:
         folders = self.storage is not None
         return read_whole(lambda: self.read_once(lane, storage=folders), self.address)
 
@@ -470,13 +474,16 @@ class ContainerHost:
         if self.inventory_deadline is not None:
             inventory_time_left(self.inventory_deadline, "reading scratch")
 
-    def read_once(self, lane: Lane | None, *, storage: bool = True) -> OnHost:
+    def read_once(self, lane: Lane | str | None, *, storage: bool = True) -> OnHost:
         self.require_inventory_time()
         with attempting(f"Listing the containers and volumes marked {PRODUCT_LABEL}, and the networks", self.address):
             found = self.described(lane)
             networks, volumes = self.list_networks(), self.list_marked("volumes", lane)
             system = self.system_information() if found.has_part("background-service") else None
-        on_host, held = on_host_from(found, networks, volumes, system, lane=lane), logins_held(found)
+        on_host, held = (
+            on_host_from(found, networks, volumes, system, lane=None if isinstance(lane, str) else lane),
+            logins_held(found),
+        )
         generations = self.inventory_generations(on_host) if self.inventory_generations else None
 
         def needs_details(part: DataSet | RunningInstance) -> bool:
@@ -569,7 +576,7 @@ class ContainerHost:
         return instance.model_copy(update={"other_image": image or "an image Docker does not name"})
 
     # A container's secrets are noted as it is described, before any later work that can fail and say something of it.
-    def described(self, lane: Lane | None, *, secrets_only: bool = False) -> Listed:
+    def described(self, lane: Lane | str | None, *, secrets_only: bool = False) -> Listed:
         listed = self.list_marked("containers", lane, secrets_only=secrets_only)
         summaries = container_summaries(listed)
         details: dict[str, DockerContainerDetails] = {}
@@ -680,6 +687,12 @@ class ContainerHost:
         # The stubs name only two of Docker's restart policies; Docker takes unless-stopped.
         restart: Any = {"Name": options.restart}
         limit = options.limit
+        # The bot image has a build cache and symlinks under HOME. Only runtime files belong in the volume.
+        mounts = (
+            [DockerMount(path, volume, type="volume", no_copy=True) for volume, path in options.volumes.items()]
+            if TESTING_STATE in options.labels
+            else []
+        )
         return self.client.containers.create(
             options.image,
             options.command,
@@ -688,7 +701,8 @@ class ContainerHost:
             network=next(iter(options.networks)),
             networking_config=endpoints(options.networks),
             environment=options.environment,
-            volumes={volume: {"bind": path, "mode": "rw"} for volume, path in options.volumes.items()},
+            volumes={} if mounts else {volume: {"bind": path, "mode": "rw"} for volume, path in options.volumes.items()},
+            mounts=mounts,
             ports={f"{inside}/tcp": outside for inside, outside in options.ports.items()},
             restart_policy=restart,
             user=options.user,
@@ -738,7 +752,11 @@ class ContainerHost:
     def bot_inputs(self, target: LaneBuild) -> dict[str, str]:
         if not target.published or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", target.build):
             raise ContainerHostRefused("Bot settings require a verified published digest.")
-        if target.lane != "testing" and not PREVIEW.fullmatch(target.lane):
+        if (
+            target.lane != "testing"
+            and not PREVIEW.fullmatch(target.lane)
+            and not (target.lane == "production" and target.product == self.rehearsal_release)
+        ):
             raise ContainerHostRefused("Only testing and numbered previews can receive rehearsal settings.")
         return self.rehearsal_inputs(target.product)
 
@@ -771,15 +789,20 @@ class ContainerHost:
         return self.ensure_testing_egress(container, approved, stopped_bot=True)
 
     def bot_checkpoint(self, volume: str) -> bytes | None:
+        with self.bot_files(volume) as reader:
+            return self.container_file(reader, BOT_CHECKPOINT)
+
+    @contextmanager
+    def bot_files(self, volume: str, *, writing: bool = False) -> Generator[Container]:
         # A kept volume can outlive the last preview. This container never starts.
         reader = self.client.containers.create(
             TRAEFIK_IMAGE,
             network_mode="none",
             read_only=True,
-            mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=True, no_copy=True)],
+            mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=not writing, no_copy=True)],
         )
         try:
-            return self.container_file(reader, BOT_CHECKPOINT)
+            yield reader
         finally:
             reader.remove()
 

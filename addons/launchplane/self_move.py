@@ -22,6 +22,7 @@ from launchplane.act import (
     settle,
 )
 from launchplane.backup import BackupFacts, Snapshot
+from launchplane.bot_handoff import Rehearsal, transfer_state, verify_pair
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
@@ -158,10 +159,11 @@ def removed_production_route(row: MoveRequest) -> bool:
 
 
 class BedLanes(Lanes):
-    def __init__(self, host: ContainerHost, proxy: TraefikProxy, store: RequestStore) -> None:
+    def __init__(self, host: ContainerHost, proxy: TraefikProxy, store: RequestStore, *, rehearsal: bool = False) -> None:
         super().__init__(host, proxy, store.product, read_move_product=store.product_for_move)
         self.store = store
         self.scratch = host
+        self.rehearsal = rehearsal
 
     @contextmanager
     def retirement_permission(self, name: str, generation: str) -> Generator[tuple[MoveRequest, MoveRequest]]:
@@ -373,6 +375,22 @@ class BedLanes(Lanes):
                 raise RefreshWaiting("The production data source could not be confirmed.", "Production operator")
             return serving
 
+    def release_lanes(
+        self, name: str, description: Product, connection: ProductionStorage, source: ContainerHost, proxy: TraefikProxy
+    ) -> Lanes:
+        if not description.single_instance:
+            return Lanes(source, proxy, lambda _product: description)
+        self.verify_rehearsal(name, connection, source)
+        return Rehearsal(source, proxy, lambda _product: description, self, partial(transfer_state, name))
+
+    def verify_rehearsal(self, name: str, connection: ProductionStorage, source: ContainerHost) -> None:
+        if not self.rehearsal or not connection.attached or not connection.attached.guest or connection.attached.name != name:
+            raise Stopped("The bot rehearsal requires its own attached release guest.")
+        try:
+            verify_pair(name, self.scratch, source, connection.attached.guest)
+        except GuestBackupError as error:
+            raise RefreshWaiting("The bot's throwaway guest could not be verified.", "Storage operator") from error
+
     def accepted_move(
         self,
         target: LaneBuild,
@@ -395,7 +413,7 @@ class BedLanes(Lanes):
         with connection.open(self.scratch) as source:
             description = accepted.description
             proxy = replace(connection.proxy(source), prelaunch=accepted.prelaunch, first_live_release=accepted.first_live_release)
-            production = Lanes(source, proxy, lambda _product: description)
+            production = self.release_lanes(target.product, description, connection, source, proxy)
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
@@ -712,27 +730,54 @@ class BedLanes(Lanes):
     ) -> MoveResult:
         if is_control(target.product, target.lane):
             raise Stopped("Launchplane releases through the nightly-qualified production release.")
-        self.store.check_writer_host(target.product)
+        paired = self.store.check_writer_host(target.product, rehearsal=self.rehearsal)
         if target.lane == "production":
             accepted = self.store.accepted_release(generation)
             if accepted is None:
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
             return self.accepted_move(target, accepted, witness)
         preview = bool(PREVIEW.fullmatch(target.lane))
-        if preview and witness.cancel_asked():
+        if preview and (result := self.prepare_preview(target, generation, attempt, witness)) is not None:
+            return result
+        if paired:
+            return self.rehearse(target, generation, attempt, witness)
+        return super().move(target, generation, attempt, witness, recover_first=preview and target.published)
+
+    def prepare_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
+        if witness.cancel_asked():
             address = web_address_of(target.product, target.lane)
             if self.gate(witness).abandon(address, generation).verdict is Verdict.ABANDONED:
                 try:
                     self.operation_product(target.product, generation)
                 except ProductError:
                     return self.put_back_preview(target, generation, attempt, witness)
-        elif preview:
-            route = self.preview_route(target, generation)
-            if route.file is None and route.loaded is None:
-                inherited = self.new_preview(target, generation, attempt, witness)
-                if inherited is not None:
-                    return inherited
-        return super().move(target, generation, attempt, witness, recover_first=preview and target.published)
+            return None
+        route = self.preview_route(target, generation)
+        if route.file is None and route.loaded is None:
+            return self.new_preview(target, generation, attempt, witness)
+        return None
+
+    @contextmanager
+    def rehearsal_lanes(self, product: str, generation: str) -> Generator[Rehearsal]:
+        storage = ProductionStorage.for_product(self.store, product)
+        if not storage:
+            raise Stopped("The rehearsal guest is no longer attached.")
+        with storage.open(self.scratch) as source:
+            self.verify_rehearsal(product, storage, source)
+            peer = Lanes(source, storage.proxy(source), self.store.product)
+            yield Rehearsal(
+                self.scratch,
+                self.proxy,
+                lambda name: self.operation_product(name, generation),
+                peer,
+                partial(transfer_state, product),
+            )
+
+    def rehearse(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
+        with self.rehearsal_lanes(target.product, generation) as lanes:
+            return lanes.move(
+                target, generation, attempt, witness, recover_first=bool(PREVIEW.fullmatch(target.lane)) and target.published
+            )
 
     def preview_route(self, target: LaneBuild, generation: str) -> LaneRoute:
         reading = self.read(
@@ -1070,7 +1115,9 @@ class BedLanes(Lanes):
     def end_maintenance(self, product: str, lane: str, witness: Witness = NOBODY) -> MaintenanceResult:
         if lane == "production":
             raise Stopped("Reopen production through the gated release recovery.")
-        self.store.check_writer_host(product)
+        if self.store.check_writer_host(product, rehearsal=self.rehearsal):
+            with self.rehearsal_lanes(product, witness.generation) as lanes:
+                return lanes.end_maintenance(product, lane, witness)
         return super().end_maintenance(product, lane, witness)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:

@@ -207,7 +207,9 @@ class TestReleaseReviews(HttpCase):
         ):
             scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertEqual(scheduled.status_code, 200)
-            self.assertFalse(document_fromstring(scheduled.content).findall(".//section/aside"))
+            scheduled_review = document_fromstring(scheduled.content)
+            self.assertFalse(scheduled_review.findall(".//section/aside"))
+            self.assertTrue(scheduled_review.findall(".//button[@value='release_now']"))
             contact.write({"launchplane_release_calendar_id": False})
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             review = document_fromstring(page.content)
@@ -219,7 +221,25 @@ class TestReleaseReviews(HttpCase):
             (button,) = review.findall(".//section/form/button[@value='accept']")
             self.assertEqual(notice.getnext(), button.getparent())
             self.assertNotIn("disabled", button.attrib)
-            accepted = self._post("accept")
+            self._accept_immediate_release()
+
+    def test_release_any_time_quiets_the_notice_and_accept_starts_the_release(self) -> None:
+        self.client["partner_id"].write({"launchplane_release_any_time": True})
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            review = document_fromstring(page.content)
+            self.assertFalse(review.findall(".//section/aside"))
+            self.assertFalse(review.findall(".//button[@value='release_now']"))
+            (button,) = review.findall(".//section/form/button[@value='accept']")
+            self.assertNotIn("disabled", button.attrib)
+            self._accept_immediate_release()
+
+    def _accept_immediate_release(self) -> None:
+        accepted = self._post("accept")
         self.assertEqual(accepted.status_code, 202, accepted.text)
         row = records(self.env, MoveRequest).browse(accepted.json()["request"])
         now = datetime.now(UTC)
@@ -2155,8 +2175,7 @@ class TestReleaseReviews(HttpCase):
         )
         self.assertTrue(cancellation_permission(self.env, row))
         self.assertIsNone(self.store.accepted_release(str(row.generation)))
-        lanes = object.__new__(BedLanes)
-        lanes.store = self.store
+        lanes = BedLanes(Mock(), Mock(), self.store)
         with cast(TestCase, self).assertRaises(Stopped):
             lanes.move(LaneBuild(product=str(self.product.name), lane="production", build=BUILD), str(row.generation), 1)
 

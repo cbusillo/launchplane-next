@@ -21,7 +21,17 @@ from launchplane.proxy import ProxyError
 from launchplane.record import Event, Held, Interrupted, Kept, RecordError, Reply, Request, Stands, WorkerRecord, put_back_told
 from launchplane.secret_boundary import Secrets, cleaned
 from launchplane.steps import Command, MaintenanceOutcome, MaintenanceResult, MoveResult, Outcome, RetireOutcome, RetireResult, Sent
-from launchplane.telling import CAPACITY_CHECK, LOOKS, NOBODY, Answered, Said, Witness, observed_for_deletion
+from launchplane.telling import (
+    CAPACITY_CHECK,
+    LOOKS,
+    NOBODY,
+    STATE_RETURNED,
+    STATE_SENT,
+    Answered,
+    Said,
+    Witness,
+    observed_for_deletion,
+)
 
 SECONDS_BETWEEN_LOOKS: Final = 0.5
 # Lanes worked at once. Each holds one connection for its turn, and all share the one container host.
@@ -166,6 +176,19 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
     return Ending(Stands.FAILED, error=why)
 
 
+def previous_handoff(kept: Kept | None) -> tuple[tuple[str, ...], bool]:
+    sent = False
+    stops: list[str] = []
+    if kept:
+        for event in kept.events:
+            if not event.error and event.did in (STATE_SENT, STATE_RETURNED):
+                sent = event.did == STATE_SENT
+            command = event.command
+            if command is not None and command.verb == "stop" and (event.is_own or event.has_no_answer):
+                stops.append(command.container)
+    return tuple(stops), sent
+
+
 # Several threads each take the oldest request of a lane none of them is on, so a lane has one worker and its requests
 # run in the order they came, while different lanes are worked at once.
 class Worker:
@@ -293,6 +316,7 @@ class Worker:
             self.record.refuse_cancel(request.id, why)
 
         kept = self.record.read(request.id) if again else None
+        stopped, state_sent = previous_handoff(kept)
         look = self.reading_back(kept, attempt) if kept else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
         return Witness(
@@ -305,6 +329,8 @@ class Worker:
             look=look,
             write=written,
             wait_for_read=wait_for_read,
+            previous_stops=stopped,
+            state_sent=state_sent,
             capacity_checks=(
                 frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
                 if kept

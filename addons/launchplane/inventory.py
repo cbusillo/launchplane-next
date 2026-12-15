@@ -20,7 +20,7 @@ from launchplane.instance import InstanceState, LaneReading, OnHost, Reading, Un
 from launchplane.judge import Condition, Kind, Standing, serving_data_set
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
-from launchplane.running import RunningAnswer, running_answer
+from launchplane.running import RunningAnswer, mark_paused_bots, running_answer
 from launchplane.secret_boundary import JsonValue, cleaned, cleaned_body
 
 from .boundary import process_secrets
@@ -275,6 +275,10 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
     for answer in answers:
         lanes.update((key, value) for key, value in answer.lanes.items() if value is not None)
         data_sets.update((key, value) for key, value in answer.data_sets.items() if value is not None)
+    if not failures:
+        combined = RunningAnswer.model_validate(body)
+        mark_paused_bots(combined, lanes)
+        body["lanes"] = [lane.model_dump(mode="json") for lane in combined.lanes]
     return Snapshot(
         json.dumps(body).encode(),
         {key: value for answer in answers for key, value in answer.owners.items()},

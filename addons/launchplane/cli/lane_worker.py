@@ -119,7 +119,7 @@ class LaneWorker(Command):
                     shutdown.callback(host.client.close)
                     store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
                     proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
-                    lanes = BedLanes(host, proxy, store)
+                    lanes = BedLanes(host, proxy, store, rehearsal=rehearsal)
                     worker = Worker(store, lanes, host)
                     threads = worker.start()
                     for thread in threads:
