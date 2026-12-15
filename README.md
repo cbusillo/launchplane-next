@@ -193,7 +193,7 @@ On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data f
 
 ## Request a release
 
-To ask to release a product, include `"release_changes":"What changed since production"` in its testing move. A Director agent with product access can open the request directly. Include a `release_source` link to the conversation or issue when useful. The review shows who opened it, when it was opened, the reason and the exact verified build. The request alone cannot start a release. The [acceptance rules](#what-cannot-be-undone-and-what-guards-it) apply to the exact build.
+To ask to release a product, include `"release_changes":"What changed since production"` in its testing move. Put the name of the release on the first line. A Director agent with product access can open the request directly. Include a `release_source` link to the conversation or issue when useful. A [linked pull request's note](docs/odoo.md#merge-a-change-on-the-bed) supplies the heading when the release points to that change. The review shows the person who asked, when it was sent in the Client's time zone, the reason and the exact verified build. The request alone cannot start a release. The [acceptance rules](#what-cannot-be-undone-and-what-guards-it) apply to the exact build.
 
 Under **Release hours** on the Client’s contact card, an administrator can set a business-hours calendar and time zone or choose **Release any time**. Clear one choice to select the other. The setting applies to all of the Client’s products.
 

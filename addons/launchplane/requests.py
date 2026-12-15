@@ -20,9 +20,20 @@ from .client import is_client
 from .executor import executor_running, executor_stop
 
 
-def client_time(client: models.BaseModel, value: datetime) -> str:
+def client_time(client: models.BaseModel, value: datetime, *, compact: bool = False) -> str:
     utc = value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
-    return format_datetime(client.env, utc, tz=client.sudo()["tz"] or "UTC", dt_format="EEEE, MMM d 'at' h:mm a z")
+    timezone = client.sudo()["tz"]
+    zone = timezone or "UTC"
+    pattern = "EEEE, MMM d 'at' h:mm a z"
+    if compact:
+        local = client.with_env(client.env(context={"tz": zone}))
+        now = fields.Datetime.now()  # pyright: ignore[reportUnknownMemberType]
+        current_year = fields.Datetime.context_timestamp(local, now).year
+        year = fields.Datetime.context_timestamp(local, utc).year
+        pattern = "MMM d, h:mm a" if year == current_year else "MMM d, y, h:mm a"
+        if not timezone:
+            pattern += " z"
+    return format_datetime(client.env, utc, tz=zone, dt_format=pattern)
 
 
 def values(row: models.BaseModel, names: Sequence[str]) -> dict[str, Any]:
