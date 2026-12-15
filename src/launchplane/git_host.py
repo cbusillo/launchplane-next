@@ -580,11 +580,21 @@ class MergeHost:
         )["repository"]["pullRequest"]
         return value["headRefOid"] == change.head and value["reviewDecision"] in ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
 
-    def change(self, number: int, *, target: str = "") -> Change:
+    def _pull_request(self, number: int) -> dict[str, Any]:
         value = self.read(f"{self.path}/pulls/{number}")
-        base, head = value["base"], value["head"]
-        if (value["number"], base["repo"]["id"]) != (number, self.fixture.repository_id):
+        if (value["number"], value["base"]["repo"]["id"]) != (number, self.fixture.repository_id):
             raise GitHostError("The git host returned a different change.")
+        return value
+
+    def review_body(self, number: int, head: str) -> str:
+        value = self._pull_request(number)
+        if value["head"]["sha"] != head:
+            raise GitHostError("The change no longer matches this preview.")
+        return value["body"] or ""
+
+    def change(self, number: int, *, target: str = "") -> Change:
+        value = self._pull_request(number)
+        base, head = value["base"], value["head"]
         if target and (base["ref"] != target or base["repo"]["default_branch"] != target):
             raise ChangedTarget
         if not isinstance(value["merged"], bool) or value["state"] not in ("open", "closed"):

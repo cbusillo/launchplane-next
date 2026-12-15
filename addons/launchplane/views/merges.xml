@@ -7,7 +7,7 @@
     <menuitem id="menu_merge_change" parent="menu_launchplane" action="action_merge_change"
               groups="base.group_system,-group_client" sequence="5"/>
     <record id="action_change_reviews" model="ir.actions.act_url">
-        <field name="name">Preview reviews</field>
+        <field name="name">Changes to look at</field>
         <field name="url">/change-reviews</field>
         <field name="target">self</field>
     </record>
@@ -57,13 +57,21 @@
     <template id="client_change_review" name="Review a change">
         <t t-call="portal.portal_layout">
             <div class="container py-4">
-                <h1>Review change <t t-out="review.change"/></h1>
+                <h1>Have a look at this change</h1>
+                <p class="text-body-secondary"><t t-out="review.product_id.display_name"/> · Change <t t-out="review.change"/></p>
                 <p t-if="result"><strong t-out="result.reason"/><t t-if="result.next_actor"> · <t t-out="result.next_actor"/></t></p>
-                <p t-elif="active">Review the preview and approve when it meets the agreed outcome.</p>
-                <p t-elif="review.landed">This change has merged.</p>
-                <p t-elif="review.approved_by_id and not review.finished">Change approved. An administrator handles the merge.</p>
-                <p t-elif="review.declined_by_id">The Client declined this preview.</p>
-                <p t-else="">The review ended. An administrator prepares the next review.</p>
+                <p t-elif="active"><t t-if="link">Open the preview and try it.</t> Does this look right to you?</p>
+                <p t-elif="review.landed">This change is in. You decide separately what goes live.</p>
+                <p t-elif="review.approved_by_id and not review.finished">Thanks. You said this looks right. We’ll take it from here.</p>
+                <p t-elif="review.declined_by_id">You marked this change as not right. It can’t go ahead with that answer.
+                    You can tell us what was wrong in <a href="/my/tickets">Helpdesk</a>.</p>
+                <p t-else="">This page is out of date. Go to <a href="/change-reviews">Changes to look at</a> to see what’s waiting for you.</p>
+                <section class="mb-3">
+                    <h2 class="h5">What changed</h2>
+                    <p t-if="note" class="text-break" style="white-space: pre-line" t-out="note"/>
+                    <p t-elif="note is None">The description isn’t available for this preview.</p>
+                    <p t-else="">No description was written for this change.</p>
+                </section>
                 <p t-if="link"><a t-att-href="link">Open the preview</a></p>
                 <p t-else="">This preview has no web page. Check it where it runs.</p>
                 <form t-if="active" method="post" t-attf-action="/change-reviews/#{review.id}/approve">
@@ -71,24 +79,24 @@
                     <input type="hidden" name="head" t-att-value="review.head"/>
                     <input type="hidden" name="build" t-att-value="review.preview_build"/>
                     <input type="hidden" name="screen" value="1"/>
-                    <p>Approval holds while this change stays the same. Releasing to production is a separate decision.</p>
-                    <button class="btn btn-primary" type="submit">Approve this change</button>
+                    <p>Your answer lasts as long as this change stays the same. Saying yes here does not put it on your live site. You decide that separately.</p>
+                    <button class="btn btn-primary" type="submit">Yes, looks right</button>
                 </form>
                 <form t-if="active" method="post" t-attf-action="/change-reviews/#{review.id}/decline">
                     <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                     <input type="hidden" name="head" t-att-value="review.head"/>
                     <input type="hidden" name="build" t-att-value="review.preview_build"/>
                     <input type="hidden" name="screen" value="1"/>
-                    <button class="btn btn-secondary mt-2" type="submit">Decline this preview</button>
+                    <button class="btn btn-secondary mt-2" type="submit">No, not right</button>
                 </form>
             </div>
         </t>
     </template>
-    <template id="client_change_reviews" name="Preview reviews">
+    <template id="client_change_reviews" name="Changes to look at">
         <t t-call="portal.portal_layout">
             <div class="container py-4">
-                <h1>Preview reviews</h1>
-                <p t-if="not reviews">No pending preview reviews.</p>
+                <h1>Changes to look at</h1>
+                <p t-if="not reviews">Nothing to look at right now.</p>
                 <ul t-else="">
                     <li t-foreach="reviews" t-as="review">
                         <a t-attf-href="/change-reviews/#{review.id}">
