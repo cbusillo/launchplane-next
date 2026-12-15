@@ -69,7 +69,7 @@
                 <section class="mb-3">
                     <h2 class="h5">What changed</h2>
                     <p t-if="note" class="text-break" style="white-space: pre-line" t-out="note"/>
-                    <p t-elif="note is None">We couldn’t load the description just now.</p>
+                    <p t-elif="note is None">The description isn’t available for this preview.</p>
                     <p t-else="">No description was written for this change.</p>
                 </section>
                 <p t-if="link"><a t-att-href="link">Open the preview</a></p>

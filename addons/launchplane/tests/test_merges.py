@@ -531,5 +531,10 @@ class TestPreviewReview(HttpCase):
                 self.assertIn(f"{path}/approve", actions)
                 self.assertIn(f"{path}/decline", actions)
 
+            product.write({"description": {"single_instance": True}})
+            private_preview = self._page(path)
+            self.assertNotIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in private_preview.iter("a")])
+            self.assertIn(f"{path}/approve", [form.action for form in private_preview.forms])
+
     def _page(self, path: str) -> html.HtmlElement:
         return html.fromstring(self.url_open(path).content)  # pyright: ignore[reportUnknownMemberType]
