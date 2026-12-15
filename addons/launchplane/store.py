@@ -404,7 +404,7 @@ def reserved_previews(env: api.Environment, product_id: int) -> set[str]:
 
 def check_preview_limit(env: api.Environment, product: ProductRecord, lane: str) -> None:
     if len(reserved_previews(env, product.ids[0]) - {lane}) >= PREVIEW_LIMIT:
-        raise Refused("Five previews are already reserved. Waiting for a preview to retire.")
+        raise Refused("All five preview slots are in use. One preview needs to close before this one can open.")
 
 
 class RequestStore:

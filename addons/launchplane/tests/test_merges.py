@@ -25,13 +25,15 @@ from launchplane.git_host import (
     MergeRefused,
     Publication,
 )
+from launchplane.judge import Work
+from launchplane.record import Stands
 from launchplane.workflow import Publisher
 
-from .. import hosts, inventory, merges, preview_idle
+from .. import hosts, inventory, merges, preview_idle, store
 from ..event_intake import pending_wakes
 from ..preview_idle import preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
-from ..requests import LaneRegistration, records
+from ..requests import LaneRegistration, MoveRequest, records
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -152,6 +154,38 @@ class TestMerges(TransactionCase):
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
         [wake] = pending_wakes(self.env.registry)
         self.assertEqual((wake.repository, wake.repository_id), (SOURCE.repository, FIXTURE.repository_id))
+
+    def test_a_new_review_asks_to_close_a_preview_until_a_slot_frees_up(self) -> None:
+        self._assign_client()
+        lanes = records(self.env, LaneRegistration).create(
+            [{"product_id": self.product.id, "name": f"preview-{number}"} for number in range(1, store.PREVIEW_LIMIT + 1)]
+        )
+        admin = self.env(user=self.admin.ids[0], su=False)
+        with patch.object(merges, "preview_build", return_value=""):
+            result = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
+            self.assertEqual(result.next_actor, "Administrator")
+            self.assertIn("close", result.reason)
+            self.assertIsNone(result.review)
+            self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
+            self.assertTrue(pending_wakes(self.env.registry))
+
+            self.host.change.return_value = replace(CHANGE, number=1)
+            existing = merges.prepare_client_review(admin, FIXTURE.product, 1)
+            self.assertEqual(existing.next_actor, "Preview worker")
+
+            records(self.env, MoveRequest).create(
+                {
+                    "product": self.product.name,
+                    "product_id": self.product.id,
+                    "lane": lanes[0].name,
+                    "lane_id": lanes[0].id,
+                    "work": Work.RETIRE,
+                    "stands": Stands.DONE,
+                }
+            )
+            self.host.change.return_value = CHANGE
+            retry = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
+            self.assertEqual(retry.next_actor, "Preview worker")
 
     def test_a_paused_preview_asks_the_administrator_to_open_it(self) -> None:
         self._assign_client()

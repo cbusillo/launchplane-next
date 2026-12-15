@@ -37,7 +37,7 @@ from .people import has_group, is_director_client, visible_products
 from .preview_idle import is_paused_preview, pending_idle_pause, preview_link
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
-from .store import RequestStore
+from .store import RequestStore, check_preview_limit
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
@@ -244,8 +244,10 @@ def record_client_review(
 def request_preview(env: api.Environment, row: Product, source: Publisher, fixture: MergeFixture, number: int) -> Result:
     if needs_open_preview(env, row, number):
         return waiting(OPEN_PREVIEW, "Administrator")
-    if not keep_wake(env(su=True), WakeHint(source.repository, fixture.repository_id, source.workflow)):
+    env = env(su=True)
+    if not keep_wake(env, WakeHint(source.repository, fixture.repository_id, source.workflow)):
         return waiting("Check that the preview repository has one registered product.")
+    check_preview_limit(env, row, f"preview-{number}")
     return waiting("Waiting for the preview to serve the tested change.", "Preview worker")
 
 
