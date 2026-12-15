@@ -195,8 +195,9 @@ def admit_allowed_request(env: api.Environment, asked: Asked, key: str) -> http.
             from .preview_idle import queue_wake
 
             product = records(env, ProductRecord).browse(paused.product_id)
-            queue_wake(env, product, asked.lane)
-            return json_response({"error": str(paused), "next_actor": "Preview worker"}, HTTPStatus.CONFLICT)
+            waking = queue_wake(env, product, asked.lane)
+            reason = str(paused) if waking else "The preview could not start waking. Retry after the current preview work."
+            return json_response({"error": reason, "next_actor": "Preview worker"}, HTTPStatus.CONFLICT)
         from .release_reviews import project_review_answer
 
         admitted = admitted.model_copy(update={"answer": gate.clean(project_review_answer(env, admitted.id, admitted.answer))})

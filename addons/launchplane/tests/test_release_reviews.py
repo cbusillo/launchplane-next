@@ -1789,6 +1789,8 @@ class TestReleaseReviews(HttpCase):
             waking = self._run_move(headers, lane)
             self.assertEqual(waking.status_code, 409, waking.text)
             self.assertEqual(waking.json()["next_actor"], "Preview worker")
+            retry = self._run_move(headers, lane)
+            self.assertEqual(retry.status_code, 409, retry.text)
             [wake] = requests.search([("lane_id", "=", row.id), ("work", "=", Work.END_MAINTENANCE)])
             wake.stands = Stands.DONE
             admitted = self._run_move(headers, lane)

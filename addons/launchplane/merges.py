@@ -289,6 +289,8 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
                 )
     except (MergeRefused, ProductError, Refused) as error:
         return waiting(str(error))
+    except ContainerHostError:
+        return unknown(PREVIEW_NOT_READY)
     except (GitHostError, inventory.InventoryUnavailable, OperationalError) as error:
         return unknown(str(error))
 
