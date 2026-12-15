@@ -29,6 +29,7 @@ from launchplane.instance import (
     Stamp,
     Unread,
     WrittenRoute,
+    production_bot_volume,
     rehearsal_volume,
     web_address_of,
 )
@@ -190,8 +191,12 @@ def subjects_of(found: DataSet | None) -> set[str]:
     return set() if found is None else {found.data_set, *(database.container for database in found.databases)}
 
 
-def bot_mount(product: str) -> Mount:
-    return Mount(source=rehearsal_volume(product), path=BOT_STATE)
+def bot_mount(product: str, *, production: bool = False) -> Mount:
+    return Mount(source=production_bot_volume(product) if production else rehearsal_volume(product), path=BOT_STATE)
+
+
+def bot_mount_of(part: RunningInstance) -> Mount:
+    return bot_mount(part.product, production=part.lane == "production" and not part.bot_rehearsal)
 
 
 @dataclass(frozen=True)
@@ -212,8 +217,6 @@ class Judged:
 
     # Where the product keeps files: its data set's files volume, mounted in the instance.
     def files_mounts(self, data_set: str | None) -> tuple[Mount, ...]:
-        if self.product and self.product.single_instance:
-            return (bot_mount(self.lane.product),)
         found, path = self.lane.data_set(data_set), None if self.product is None else self.product.run.files
         return () if found is None or path is None else tuple(Mount(source=volume, path=path) for volume in found.files)
 
@@ -306,7 +309,12 @@ def instance_findings(instance: RunningInstance, of: Judged) -> list[Found]:
         *state_findings(part, instance, of, Weight.WRONG if serves else Weight.UNFINISHED),
         *data_set_label_findings(part, instance, of),
         *attachment_findings(part, subject, instance.networks, networks, of.lane),
-        *mount_findings(part, subject, instance.mounts, of.files_mounts(instance.data_set)),
+        *mount_findings(
+            part,
+            subject,
+            instance.mounts,
+            (bot_mount_of(instance),) if of.product and of.product.single_instance else of.files_mounts(instance.data_set),
+        ),
         *([Found(Weight.UNFINISHED, subject, Kind.BESIDE, f"{part} runs beside the active one")] if beside else []),
         *([Found(Weight.FAULT, subject, Kind.NOT_ITS_BUILD, f"{part} runs {other}, which is not its build")] if other else []),
     ]

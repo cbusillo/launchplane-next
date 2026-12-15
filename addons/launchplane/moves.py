@@ -15,7 +15,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
-from launchplane.instance import BACK_SOON, Unread, Verdict
+from launchplane.instance import BACK_SOON, BOT_SETTINGS_NAME, Unread, Verdict
 from launchplane.judge import Shown, Work, judge
 from launchplane.product import Product, ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
@@ -253,12 +253,16 @@ def admit_accepted(store: RequestStore, review: ReleaseReview, proof: ReleaseInv
     return replacement
 
 
-def cancel_request(env: api.Environment, number: int, *, forward: bool = False, director_session: bool = False) -> http.Response:
+def cancel_request(
+    env: api.Environment, number: int, *, forward: bool = False, director_session: bool = False, settings_only: bool = False
+) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
     visible = records(env, MoveRequest).search([("id", "=", number)], limit=1)
     if not visible:
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
+    if settings_only and not visible.sudo()["settings_source_id"]:
+        return error_response("Name a production bot settings request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
     if forward:
@@ -294,6 +298,8 @@ def cancel_on_host(env: api.Environment, visible: MoveRequest) -> http.Response:
 def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_session: bool = False) -> str:
     if row["rollback_to_id"]:
         return "" if director_session and is_director(env) else "Only the signed-in Director can cancel a rollback."
+    if row.sudo()["settings_source_id"]:
+        return "" if director_session and is_director(env) else "Only the signed-in Director can cancel production bot settings."
     if row.lane == "production" and (not env.is_admin() or not row["release_review_id"]):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():
@@ -352,6 +358,46 @@ def admit_retirement(env: api.Environment, name: str, number: int, digest: str) 
 
 
 class Moves(http.Controller):
+    @http.route("/requests/<int:number>/bot-settings/cancel", type="http", auth="user", methods=["POST"], csrf=True)
+    def cancel_bot_settings(self, number: int) -> http.Response:
+        if not has_browser_session() or not is_director(current.env):
+            return error_response("Only the signed-in Director can cancel production bot settings.", HTTPStatus.FORBIDDEN)
+        return cancel_request(current.env, number, forward=True, director_session=True, settings_only=True)
+
+    @http.route("/lanes/<product>/production/bot-settings", type="http", auth="user", methods=["POST"], csrf=True)
+    def bot_settings(self, product: str, number: str = "", settings: str = "", **other: object) -> http.Response:
+        env = current.env
+        if not has_browser_session() or not is_director(env):
+            return error_response("Only the signed-in Director can change production bot settings.", HTTPStatus.FORBIDDEN)
+        key = current.httprequest.headers.get("Idempotency-Key")
+        digest = key_digest(key) if key else None
+        if (
+            other
+            or not digest
+            or not SLUG.fullmatch(product)
+            or is_control(product, "production")
+            or not re.fullmatch(r"[1-9][0-9]{0,9}", number)
+            or not re.fullmatch(BOT_SETTINGS_NAME, settings)
+        ):
+            return error_response(
+                "Name the serving production request and private settings and supply a key.", HTTPStatus.UNPROCESSABLE_CONTENT
+            )
+        try:
+            host = lane_host(env, product, "production")
+            if host is None:
+                raise Refused("Production has no attached host.")
+            gate = read_admission_gate(env, product, "production", host)
+            gate.refuse(settings)
+            actor = env.uid
+            env.cr.rollback()
+            store = RequestStore(env.registry, gate, host_id=host.id, default=host.is_default)
+            row = store.admit_bot_settings(product, int(number), settings, digest, actor)
+        except (Refused, ProductError, CarriesASecret) as error:
+            return error_response(str(error), HTTPStatus.CONFLICT)
+        except ContainerHostError, RecordError, DockerException, OSError:
+            return error_response("Could not confirm the request. Retry with the same key.", HTTPStatus.SERVICE_UNAVAILABLE)
+        return located(row, row.id)
+
     @http.route("/lanes/<product>/production/retire-prelaunch", type="http", auth="user", methods=["POST"], csrf=True)
     def retire_prelaunch(
         self, product: str, number: str = "", unused: str = "", copies_safe: str = "", **other: object

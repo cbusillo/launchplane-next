@@ -135,7 +135,7 @@ def rollback_original(env: api.Environment, product: Product, number: int) -> Mo
     original = records(env, MoveRequest).search([("id", "=", number), ("product_id", "=", product.id)], limit=1)
     if not original:
         raise Refused("No production release has that number for this product.")
-    if original["rollback_to_id"]:
+    if RequestStore.settings_origin(original)["rollback_to_id"]:
         raise Refused("This release is already a rollback. Read its current production status.")
     return original
 
@@ -274,12 +274,14 @@ def rollback_proof(
     reading: ReleaseReading | None,
 ) -> dict[str, object]:
     if reading is None:
+        description = product_description(target["accepted_description"])
+        description = store.with_production_bot_settings(description, store.production_lane_settings(env, product.ids[0]))
         return {
             "accepted_backup_id": target["accepted_backup_id"].id,
             "accepted_build": target.accepted_build,
             "accepted_testing_data_set": target.accepted_testing_data_set,
             "invited_at": target.invited_at,
-            "accepted_description": target["accepted_description"],
+            "accepted_description": description.model_dump(mode="json"),
         }
     proof = reading.proof
     if assignments(env, product) != reading.hosts or proof.build != target.build:

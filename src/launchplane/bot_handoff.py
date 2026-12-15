@@ -39,6 +39,11 @@ class Rehearsal(Lanes):
         self.displaced: RunningInstance | None = None
         self.sent = False
 
+    @staticmethod
+    @override
+    def shares_bot_state(source: str | None, target: str) -> bool:
+        return True
+
     @override
     def settle_move(
         self, target: LaneBuild, product: Product, decide: Decide[MoveResult], take: Take, witness: Witness
