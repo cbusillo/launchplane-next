@@ -34,7 +34,7 @@ from . import hosts, inventory
 from .controllers import browser_problem, current, json_response, prefers_html
 from .event_intake import keep_wake
 from .people import has_group, is_director_client, visible_products
-from .preview_idle import is_paused_preview, pending_idle_pause, preview_link
+from .preview_idle import is_paused_preview, pending_idle_pause, preview_link, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
 from .store import RequestStore
@@ -75,6 +75,7 @@ ALREADY_APPROVED = "This change has already been approved."
 STALE_PREVIEW_TAB = "The preview in this tab changed. Open the current review."
 CHANGED_REPOSITORY = "The repository changed. Prepare the preview again."
 PREVIEW_NOT_READY = "Try again when the preview is ready."
+PREVIEW_WAKING = "The preview is waking up. Give it a minute to load before answering."
 CHANGED_PREVIEW = "The preview changed. Prepare the current preview again."
 
 
@@ -556,6 +557,13 @@ def record_decision(env: api.Environment, number: int, *, approve: bool) -> Resu
     return Result("declined", "The Client declined this preview.", "Change author", status=HTTPStatus.OK)
 
 
+def wait_for_preview(env: api.Environment, product: Product, number: int, *, host_answered: bool) -> Result:
+    lane = f"preview-{number}"
+    if host_answered and is_paused_preview(env, product.ids[0], lane) and queue_wake(env, product, lane):
+        return waiting(PREVIEW_WAKING, "Preview worker")
+    return waiting(PREVIEW_NOT_READY, "Client")
+
+
 def decide_review(env: api.Environment, number: int, head: str, build: str, *, approve: bool) -> Result:
     review = client_review(env, number)
     if not review:
@@ -568,9 +576,10 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, *, a
             return waiting(CHANGED_REPOSITORY)
         if review.finished:
             return waiting(REVIEW_ENDED, "Client")
-        serving = preview_build(env, review["product_id"].with_env(env), review.change)
+        product = review["product_id"].with_env(env)
+        serving = preview_build(env, product, review.change)
         if not serving:
-            return waiting(PREVIEW_NOT_READY, "Client")
+            return wait_for_preview(env, product, review.change, host_answered=serving is not None)
         if serving != build:
             return waiting(CHANGED_PREVIEW)
         with env.registry.cursor() as cursor:
@@ -661,6 +670,7 @@ def client_answer(result: Result) -> str:
         STALE_PREVIEW_TAB: "This change was updated while the page was open. Go back to your list and look again.",
         CHANGED_REPOSITORY: "The project changed on our side. Our team needs to prepare the review again.",
         PREVIEW_NOT_READY: "The preview isn't ready yet. Try answering again after you can check it.",
+        PREVIEW_WAKING: PREVIEW_WAKING,
         CHANGED_PREVIEW: "The preview has changed. Our team needs to prepare the review again.",
     }.get(result.reason, "We couldn't verify the preview for your answer. If this keeps happening, tell us in Helpdesk.")
 

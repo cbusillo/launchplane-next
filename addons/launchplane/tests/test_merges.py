@@ -25,13 +25,15 @@ from launchplane.git_host import (
     MergeRefused,
     Publication,
 )
+from launchplane.judge import Work
+from launchplane.record import Stands
 from launchplane.workflow import Publisher
 
 from .. import hosts, inventory, merges, preview_idle
 from ..event_intake import pending_wakes
 from ..preview_idle import preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
-from ..requests import LaneRegistration, records
+from ..requests import LaneRegistration, MoveRequest, records
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -160,6 +162,32 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.next_actor, "Administrator")
         self.assertFalse(pending_wakes(self.env.registry))
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
+
+    def test_either_answer_wakes_the_sleeping_preview_without_recording_a_decision(self) -> None:
+        client = self._assign_client()
+        review = self._open_review()
+        lane = f"preview-{review.change}"
+        registration = records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": lane})
+        moves = records(self.env, MoveRequest)
+        moves.create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": lane,
+                "lane_id": registration.id,
+                "work": Work.BEGIN_MAINTENANCE,
+                "stands": Stands.DONE,
+                "preview_idle_before": datetime.now(UTC).replace(tzinfo=None),
+            }
+        )
+        host = hosts.Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
+        with patch.object(merges, "preview_build", return_value=""), patch.object(preview_idle, "lane_host", return_value=host):
+            answers = [self._decide(client, review, approve=approve) for approve in (True, False)]
+        self.assertEqual([result.status for result in answers], [HTTPStatus.CONFLICT, HTTPStatus.CONFLICT])
+        self.assertFalse(review["approved_by_id"] or review["declined_by_id"] or review.finished)
+        self.assertEqual(moves.search_count([("lane_id", "=", registration.id), ("work", "=", Work.END_MAINTENANCE)]), 1)
+        with patch.object(merges, "preview_build", return_value=BUILD):
+            self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
 
     def test_an_odoo_clients_review_uses_the_products_declared_publisher(self) -> None:
         self._assign_client()

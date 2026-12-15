@@ -120,7 +120,7 @@ def queue_idle_pause(store: RequestStore, product: str, lane: str, cutoff: datet
         since = latest.ended_at
         if is_idle_pause(latest) or (isinstance(since, datetime) and since >= cutoff.replace(tzinfo=None)):
             return
-        if lane_is_working(journal, product_id, lane):
+        if pending_preview_move(journal, product_id, lane):
             return
         if not preview_product(journal, product, lane):
             return
@@ -128,12 +128,10 @@ def queue_idle_pause(store: RequestStore, product: str, lane: str, cutoff: datet
         request.write({"preview_idle_before": cutoff.replace(tzinfo=None), "asked_by": "Preview idle policy"})
 
 
-def lane_is_working(env: api.Environment, product: int, lane: str) -> bool:
-    return bool(
-        records(env, MoveRequest).search_count(
-            [("product_id", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WAITING, Stands.WORKING])],
-            limit=1,
-        )
+def pending_preview_move(env: api.Environment, product: int, lane: str) -> MoveRequest:
+    return records(env, MoveRequest).search(
+        [("product_id", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WAITING, Stands.WORKING])],
+        limit=1,
     )
 
 
@@ -360,7 +358,7 @@ def paused_preview(env: api.Environment, reading: RunningAnswer, product_id: int
     )
 
 
-def queue_wake(env: api.Environment, product: Product, lane: str) -> None:
+def queue_wake(env: api.Environment, product: Product, lane: str) -> bool:
     if not PREVIEW.fullmatch(lane):
         raise Refused("This wake applies to numbered previews.")
     name = str(product.name)
@@ -371,11 +369,12 @@ def queue_wake(env: api.Environment, product: Product, lane: str) -> None:
     with preview_journal(env(su=True), name, lane) as journal:
         row = preview_product(journal, name, lane)
         if row.id != product.id or not is_idle_pause(latest_preview_move(journal, product.ids[0], lane)):
-            return
-        if lane_is_working(journal, product.ids[0], lane):
-            return
+            return False
+        if pending := pending_preview_move(journal, product.ids[0], lane):
+            return pending.work == Work.END_MAINTENANCE
         store = RequestStore(env.registry, Gate(process_secrets), host_id=target.id, default=target.is_default)
         store.new_request(journal, asked, row, store.description(row), env.uid, None, event=False, agent_move=False)
+        return True
 
 
 def preview_problem(status: HTTPStatus, body: dict[str, str], *, link: str = "") -> http.Response:
@@ -407,7 +406,7 @@ class PreviewEntry(http.Controller):
         from .merges import client_review, note_title, review_note
 
         review = client_review(current.env, preview=(row.ids[0], number))[:1]
-        working = lane_is_working(current.env, row.ids[0], lane)
+        working = bool(pending_preview_move(current.env, row.ids[0], lane))
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
             "launchplane.preview_entry",
             {
