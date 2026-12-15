@@ -21,6 +21,7 @@ HEAVY_TASKS: Final = frozenset(
     {
         "vzdump",
         "vzdelsnapshot",
+        "vzsnapshot",
         "vzrestore",
         "vzclone",
         "move_volume",
@@ -399,14 +400,16 @@ class GuestBackup:
             raise GuestBackupError("The snapshot's volumes do not match the container's current volumes.")
 
     def snapshot_config(self, name: str, expected: str) -> dict[str, object]:
-        captured = TypeAdapter(dict[str, object]).validate_python(
-            self.ask("GET", f"{self.guest}/snapshot/{quote(name, safe='')}/config")
-        )
-        description = captured.get("description")
+        path = f"{self.guest}/snapshot/{quote(name, safe='')}/config"
+        config = TypeAdapter(dict[str, object])
+        captured = config.validate_python(self.ask("GET", path))
         if captured.get("snapstate") == "prepare":
-            if not any((task.type, task.id) == ("vzsnapshot", str(self.vmid)) for task in self.active_tasks()):
+            if any((task.type, task.id) == ("vzsnapshot", str(self.vmid)) for task in self.active_tasks()):
+                raise GuestSnapshotPending("Launchplane is waiting for the LXC snapshot to finish.")
+            captured = config.validate_python(self.ask("GET", path))
+            if captured.get("snapstate") == "prepare":
                 raise GuestBackupError("Proxmox reports a snapshot preparing with no running task. Check the LXC.")
-            raise GuestSnapshotPending("Launchplane is waiting for the LXC snapshot to finish.")
+        description = captured.get("description")
         if captured.get("snapstate") or not isinstance(description, str) or description.strip() != expected:
             raise GuestBackupError("Proxmox did not report the snapshot requested for this release.")
         return captured

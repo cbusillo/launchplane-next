@@ -72,19 +72,21 @@ def test_backup_waits_for_an_active_host_storage_job(guest: GuestBackup, facts: 
     assert all(call.args[0] == "GET" for call in ask.call_args_list)
 
 
-@pytest.mark.parametrize("running", [True, False])
-def test_preparing_snapshot_waits_for_active_task_or_reports_stalled_storage(
-    guest: GuestBackup, facts: BackupFacts, running: bool
+@pytest.mark.parametrize("state", ["running", "stalled", "just completed"])
+def test_preparing_snapshot_checks_task_and_rereads_if_it_may_have_finished(
+    guest: GuestBackup, facts: BackupFacts, state: str
 ) -> None:
     volumes = {"rootfs": "bed:owned-data,size=2G"}
-    snapshot = volumes | {"description": facts.model_dump_json(), "snapstate": "prepare"}
-    active = [{"type": "vzsnapshot", "id": str(guest.vmid)}] if running else []
-    with (
-        patch.object(guest, "ask", side_effect=[volumes, snapshot, active]),
-        pytest.raises(GuestBackupUnavailable if running else GuestBackupError) as caught,
-    ):
-        guest.check_snapshot("candidate", facts)
-    assert isinstance(caught.value, GuestBackupUnavailable) is running
+    snapshot = volumes | {"description": facts.model_dump_json()}
+    preparing = snapshot | {"snapstate": "prepare"}
+    active = [{"type": "vzsnapshot", "id": str(guest.vmid)}] if state == "running" else []
+    with patch.object(guest, "ask", side_effect=[volumes, preparing, active, snapshot if state == "just completed" else preparing]):
+        if state == "just completed":
+            guest.check_snapshot("candidate", facts)
+        else:
+            with pytest.raises(GuestBackupError) as caught:
+                guest.check_snapshot("candidate", facts)
+            assert isinstance(caught.value, GuestBackupUnavailable) is (state == "running")
 
 
 def test_snapshot_refuses_a_host_bind_mount(guest: GuestBackup, facts: BackupFacts) -> None:
