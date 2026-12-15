@@ -1,4 +1,5 @@
 from contextlib import closing
+from hashlib import sha256
 from http import HTTPStatus
 
 from docker.errors import DockerException
@@ -106,6 +107,18 @@ def replay(env: api.Environment, product: Product, original: MoveRequest, digest
     ):
         row = replacement
     return row
+
+
+def rejection_key(review: ReleaseReview) -> str:
+    return sha256(f"hotfix-rejection:{review.id}".encode()).hexdigest()
+
+
+def can_retry_rejection(review: ReleaseReview, actor: int) -> bool:
+    if not review.temporary_hotfix or review.decision != "reject" or review["decided_by_id"].id != actor:
+        return False
+    original = review._request()  # pyright: ignore[reportPrivateUsage]
+    row = replay(review.env, review["product_id"], original, rejection_key(review), actor)
+    return retryable_rejection(row)
 
 
 def retryable_rejection(row: MoveRequest) -> bool:

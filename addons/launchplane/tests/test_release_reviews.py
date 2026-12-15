@@ -2701,13 +2701,26 @@ class TestReleaseReviews(HttpCase):
         review: ReleaseReview = fixture.original["release_review_id"]
         review.write({"decision": False, "temporary_hotfix": True, "asked_by_id": director.id})
         fixture.original.write({"asked_by_id": director.id})
-        reason = "Orders still fail.\nCheckout shows an error."
+        reason = ("Orders still fail.\nCheckout shows an error. " * release_reviews.REVIEW_LIMIT)[: release_reviews.REVIEW_LIMIT]
         first = self._reject_hotfix(review, fixture.active, reason=reason)
         decided_at = review["decided_at"]
         taken = self.store.take_up(first.ids[0])
         if taken is None:
             raise AssertionError("The rollback worker did not take the request.")
         self.store.end(taken.attempt, Stands.FAILED, None, "The PBS backup task failed.", decided=Verdict.NONE)
+        records(self.env, MoveRequest).create(
+            {
+                "product": first.product,
+                "product_id": self.product.id,
+                "lane": "production",
+                "work": Work.MOVE,
+                "build": fixture.target.build,
+                "rollback_of_id": fixture.original.id,
+                "rollback_to_id": fixture.target.id,
+                "asked_by_id": director.id,
+                "stands": Stands.CANCELLED,
+            }
+        )
         before = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         self.assertIn("Try the rollback again", before.text)
         with (
@@ -2726,7 +2739,9 @@ class TestReleaseReviews(HttpCase):
             second.write({"stands": Stands.CANCELLED, "release_verdict": Verdict.NONE})
             cancelled = self._post("reject", number=review.ids[0], reason=reason)
             self.assertEqual(cancelled.json()["request"], second.id)
-            second.write({"stands": Stands.FAILED, "release_verdict": Verdict.NONE, "release_switch_sent": True})
+            second.write({"stands": Stands.FAILED, "release_verdict": Verdict.NONE, "cancel_asked_at": fields.Datetime.now()})
+            self.assertFalse(rollback.can_retry_rejection(review, self.client.ids[0]))
+            second.write({"cancel_asked_at": False, "release_switch_sent": True})
             after_switch = self._post("reject", number=review.ids[0], reason=reason.replace("\n", "\r\n"))
             self.assertEqual(after_switch.json()["request"], second.id)
         after = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]

@@ -581,7 +581,7 @@ def completed(model: MoveRequest, product: Product, lane: str, generation: str) 
 
 
 def valid_text(text: str) -> bool:
-    return bool(text.strip()) and len(text) <= REVIEW_LIMIT and "\0" not in text
+    return bool(text.strip()) and len(text.replace("\r\n", "\n")) <= REVIEW_LIMIT and "\0" not in text
 
 
 def visible_request(row: MoveRequest, env: api.Environment) -> MoveRequest:
@@ -634,9 +634,9 @@ def decide(env: api.Environment, number: int, decision: str, reason: str, *, rel
     if existing_decision(review, actor, decision, reason, release_now=release_now):
         if review.temporary_hotfix and decision == "reject":
             from .hotfix import decide_hotfix
-            from .rollback import retryable_rejection
+            from .rollback import can_retry_rejection
 
-            if retryable_rejection(decision_request(review)):
+            if can_retry_rejection(review, actor):
                 return decide_hotfix(env, review, decision, reason)
         return reply_for(review)
     if review.temporary_hotfix:
@@ -1032,7 +1032,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         at = schedules[row.id]
         if at is not None and at > now:
             release_times[row.ids[0]] = client_time(row["client_id"], at)
-    from .rollback import retryable_rejection
+    from .rollback import can_retry_rejection
 
     decided = {row.id: decision_request(row) for row in shown if row.decision}
     context = {
@@ -1040,9 +1040,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "titles": {row.ids[0]: release_title(row) for row in shown},
         "error": client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
         "requests": {number: request.id for number, request in decided.items()},
-        "retry_rejections": {
-            row.id for row in shown if row.temporary_hotfix and row.decision == "reject" and retryable_rejection(decided[row.id])
-        },
+        "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},
         "refusals": refusals,
         "reject_refusals": {
             row.id: client_release_message(row._refusal(accepting=False), None)  # pyright: ignore[reportPrivateUsage]
