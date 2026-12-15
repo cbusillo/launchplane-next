@@ -31,7 +31,7 @@ from launchplane.record import Refused
 from launchplane.workflow import Publisher
 
 from . import hosts, inventory
-from .controllers import current, json_response
+from .controllers import browser_problem, current, json_response, prefers_html
 from .event_intake import keep_wake
 from .people import has_group, is_director_client, visible_products
 from .preview_idle import is_paused_preview, pending_idle_pause, preview_link
@@ -67,6 +67,15 @@ class MergeReceipt(models.Model):
     declined_by_id = fields.Many2one("res.users", ondelete="restrict")
     review_id = fields.Many2one("launchplane.merge.receipt", ondelete="restrict")
     _one_in_flight = models.UniqueIndex("(repository) WHERE finished IS NOT TRUE AND tree IS NOT NULL")
+
+
+REVIEW_CHANGED = "The review changed. Open the current review."
+REVIEW_ENDED = "This review has ended. Open the current review."
+ALREADY_APPROVED = "This change has already been approved."
+STALE_PREVIEW_TAB = "The preview in this tab changed. Open the current review."
+CHANGED_REPOSITORY = "The repository changed. Prepare the preview again."
+PREVIEW_NOT_READY = "Try again when the preview is ready."
+CHANGED_PREVIEW = "The preview changed. Prepare the current preview again."
 
 
 @dataclass(frozen=True)
@@ -274,24 +283,25 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         return unknown(str(error))
 
 
-def client_review(env: api.Environment, number: int | None = None) -> MergeReceipt:
+def client_review(env: api.Environment, number: int | None = None, *, preview: tuple[int, int] | None = None) -> MergeReceipt:
     receipts = merge_receipts(env)
     if env.su or current.session.uid != env.uid or "Authorization" in current.httprequest.headers:
         return receipts.browse()
     if not env.user["active"] or not has_group(env, "launchplane.group_client") or has_group(env, "launchplane.group_agent"):
         return receipts.browse()
     partner = env.user["partner_id"].id
-    scope = fields.Domain(
-        [
-            ("tree", "=", False),
-            ("client_id", "=", partner),
-            ("product_id.client_id", "=", partner),
-            ("product_id.production_use", "!=", PRELAUNCH),
-        ]
-    )
+    scope: list[tuple[str, str, str | int | bool]] = [
+        ("tree", "=", False),
+        ("client_id", "=", partner),
+        ("product_id.client_id", "=", partner),
+        ("product_id.production_use", "!=", PRELAUNCH),
+    ]
     if number is not None:
-        scope &= fields.Domain("id", "=", number)
-    return receipts.search(scope, order="id desc")
+        scope.append(("id", "=", number))
+    if preview is not None:
+        product, change = preview
+        scope.extend([("product_id", "=", product), ("change", "=", change)])
+    return receipts.search(fields.Domain(scope), order="id desc")
 
 
 def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result | None:
@@ -525,11 +535,11 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
 def record_decision(env: api.Environment, number: int, *, approve: bool) -> Result:
     review = client_review(env, number)
     if not review or not review.try_lock_for_update(allow_referencing=True):
-        return waiting("The review changed. Open the current review.", "Client")
+        return waiting(REVIEW_CHANGED, "Client")
     if review.finished:
-        return waiting("This review has ended. Open the current review.", "Client")
+        return waiting(REVIEW_ENDED, "Client")
     if review["approved_by_id"]:
-        return approved(review) if approve else waiting("This change has already been approved.", "Administrator")
+        return approved(review) if approve else waiting(ALREADY_APPROVED, "Administrator")
     if approve:
         review.write({"approved_by_id": env.uid})
         return approved(review)
@@ -542,18 +552,18 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, *, a
     if not review:
         return Result("refused", "Review unavailable.", status=HTTPStatus.NOT_FOUND)
     if (head, build) != (review.head, review.preview_build):
-        return waiting("The preview in this tab changed. Open the current review.", "Client")
+        return waiting(STALE_PREVIEW_TAB, "Client")
     try:
         fixture = merge_fixture()
         if review.repository != str(fixture.repository_id):
-            return waiting("The repository changed. Prepare the preview again.")
+            return waiting(CHANGED_REPOSITORY)
         if review.finished:
-            return waiting("This review has ended. Open the current review.", "Client")
+            return waiting(REVIEW_ENDED, "Client")
         serving = preview_build(env, review["product_id"].with_env(env), review.change)
         if not serving:
-            return waiting("Try again when the preview is ready.", "Client")
+            return waiting(PREVIEW_NOT_READY, "Client")
         if serving != build:
-            return waiting("The preview changed. Prepare the current preview again.")
+            return waiting(CHANGED_PREVIEW)
         with env.registry.cursor() as cursor:
             return record_decision(env(cr=cursor), number, approve=approve)
     except (MergeRefused, ProductError, Refused) as error:
@@ -612,27 +622,58 @@ def review_note(review: MergeReceipt) -> str | None:
         return None
 
 
+def note_title(note: str | None) -> str:
+    return (note or "").partition("\n")[0].strip()
+
+
 def show_review(review: MergeReceipt, result: Result | None = None) -> http.Response:
+    note = review_note(review)
     return http.request.render(  # pyright: ignore[reportUnknownMemberType]
         "launchplane.client_change_review",
         {
             "review": review,
-            "note": review_note(review),
+            "note": note,
+            "title": note_title(note),
+            "description": note.partition("\n")[2].strip() if note else "",
             "active": not review.finished and not review["approved_by_id"],
             "link": ""
             if RequestStore.description(review["product_id"]).single_instance
             else preview_link(str(review["product_id"].name), review.change),
-            "result": result,
+            "answer": client_answer(result) if result else None,
         },
     )
 
 
+def client_answer(result: Result) -> str:
+    return {
+        REVIEW_CHANGED: "Go back to your list and open the change again.",
+        REVIEW_ENDED: "This page is out of date. Go back to your list and open the change again.",
+        ALREADY_APPROVED: "You already said this looks right.",
+        STALE_PREVIEW_TAB: "This change was updated while the page was open. Go back to your list and look again.",
+        CHANGED_REPOSITORY: "The project changed on our side. Our team needs to prepare the review again.",
+        PREVIEW_NOT_READY: "The preview isn't ready yet. Try answering again after you can check it.",
+        CHANGED_PREVIEW: "The preview has changed. Our team needs to prepare the review again.",
+    }.get(result.reason, "We couldn't verify the preview for your answer. If this keeps happening, tell us in Helpdesk.")
+
+
+def unavailable_review() -> http.Response:
+    return browser_problem(
+        "Change unavailable",
+        "We couldn't find that change. It may already be finished.",
+        HTTPStatus.NOT_FOUND,
+        link="/change-reviews",
+        label="Changes to look at",
+    )
+
+
 def review_response(number: int, screen: str, result: Result) -> http.Response:
-    if screen and result.status == HTTPStatus.OK:
+    if not screen:
+        return json_response(asdict(result), result.status)
+    if result.status == HTTPStatus.OK:
         return http.request.redirect(f"/change-reviews/{number}")  # pyright: ignore[reportUnknownMemberType]
-    if screen and (review := client_review(current.env, number)):
+    if review := client_review(current.env, number):
         return show_review(review, result)
-    return json_response(asdict(result), result.status)
+    return unavailable_review()
 
 
 class Changes(http.Controller):
@@ -665,14 +706,17 @@ class Changes(http.Controller):
     @http.route("/change-reviews/<int:number>", type="http", auth="user", methods=["GET"])
     def review(self, number: int) -> http.Response:
         review = client_review(current.env, number)
-        if not review:
+        if review:
+            return show_review(review)
+        if not prefers_html():
             return json_response({"error": "Review unavailable."}, HTTPStatus.NOT_FOUND)
-        return show_review(review)
+        return unavailable_review()
 
     @http.route("/change-reviews", type="http", auth="user", methods=["GET"])
     def reviews(self) -> http.Response:
         pending = client_review(current.env).filtered_domain([("finished", "=", False), ("approved_by_id", "=", False)])
-        return http.request.render("launchplane.client_change_reviews", {"reviews": pending})  # pyright: ignore[reportUnknownMemberType]
+        titles = {review.ids[0]: note_title(review_note(review)) for review in pending}
+        return http.request.render("launchplane.client_change_reviews", {"reviews": pending, "titles": titles})  # pyright: ignore[reportUnknownMemberType]
 
     @http.route("/change-reviews/<int:number>/approve", type="http", auth="user", methods=["POST"], csrf=True)
     def approve(self, number: int, head: str = "", build: str = "", screen: str = "", **_other: str) -> http.Response:

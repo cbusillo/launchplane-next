@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Literal, Self, cast
 from odoo import api, fields, http, models
 from odoo.addons.helpdesk_mgmt_team_portal_scope.models.mail import document_link, files_on_unread_messages
 from odoo.exceptions import AccessError, UserError
+from odoo.tools.misc import format_datetime
 
 from launchplane.instance import PREVIEW as PREVIEW
 from launchplane.instance import Verdict, new_generation
@@ -17,6 +18,11 @@ from launchplane.secret_boundary import SECRET_REMOVED, JsonValue
 
 from .client import is_client
 from .executor import executor_running, executor_stop
+
+
+def client_time(client: models.BaseModel, value: datetime) -> str:
+    utc = value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
+    return format_datetime(client.env, utc, tz=client.sudo()["tz"] or "UTC", dt_format="EEEE, MMM d 'at' h:mm a z")
 
 
 def values(row: models.BaseModel, names: Sequence[str]) -> dict[str, Any]:
@@ -208,6 +214,7 @@ class MoveRequest(models.Model):
     needs_operator = fields.Boolean(readonly=True)
     waiting_since = fields.Datetime(readonly=True)
     waiting_for = fields.Char(readonly=True)
+    client_progress = fields.Char(compute="_compute_client_progress")
     wait_reason = fields.Text(compute="_compute_wait")
     wait_since = fields.Datetime(compute="_compute_wait")
     blocked_by_id = fields.Many2one("launchplane.request", compute="_compute_wait")
@@ -242,6 +249,47 @@ class MoveRequest(models.Model):
     def record_end(self, stands: Stands, vals: dict[str, Any] | None = None, *, at: datetime | None = None) -> None:
         ended_at = at if at is not None else datetime.now(UTC).replace(tzinfo=None)
         self.write((vals or {}) | {"stands": stands.value, "ended_at": ended_at})
+
+    @api.depends(  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+        "stands",
+        "ended_at",
+        "retry_at",
+        "next_actor",
+        "waiting_for",
+        "lane",
+        "rollback_of_id",
+        "release_verdict",
+        "release_client_id.tz",
+    )
+    def _compute_client_progress(self) -> None:
+        for row in self:
+            row.client_progress = row._client_progress()
+
+    def _client_progress(self) -> str:
+        phase = self.stands or ""
+        contact = self["release_client_id"] or self.env.user["partner_id"]
+        if phase == Stands.DONE and self.lane == "production" and self.release_verdict == "committed":
+            event = "The earlier version went back onto your live site" if self["rollback_of_id"] else "This release went live"
+            return f"{event} {client_time(contact, self.ended_at)}." if isinstance(self.ended_at, datetime) else f"{event}."
+        if phase in (Stands.WAITING, Stands.WORKING):
+            actor = self.next_actor or self.waiting_for
+            if actor == "Release window" and isinstance(self.retry_at, datetime):
+                return f"This release is scheduled for {client_time(contact, self.retry_at)}."
+            if actor == "Client":
+                return "Waiting for a release decision. Open Releases to see what needs your answer."
+            if actor == "Launchplane":
+                return "Launchplane is checking the update. Nothing needed from you."
+            if actor and actor != "Lane worker":
+                return "This is waiting for our team. Nothing needed from you."
+        progress: dict[str, str] = {
+            Stands.WAITING: "Waiting its turn. Nothing needed from you.",
+            Stands.WORKING: "The update is underway.",
+            Stands.DONE: "The work finished.",
+            Stands.FAILED: "Something went wrong with this update. See the details below.",
+            Stands.CANCELLED: "This update was cancelled.",
+            Stands.REPLACED: "A newer request replaced this one.",
+        }
+        return progress.get(phase, "")
 
     def _history_request(self) -> MoveRequest:
         return self

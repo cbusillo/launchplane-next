@@ -31,6 +31,12 @@ class Refused(Exception):
     pass
 
 
+REQUEST_CONTAINS_PRIVATE_VALUE: Final = (
+    "What was sent carries a secret Launchplane gave a lane, and the record keeps what was sent, so nothing was "
+    "written. Nothing was changed."
+)
+
+
 class CarriesASecret(Exception):
     pass
 
@@ -48,10 +54,7 @@ class Gate:
 
     def refuse(self, *values: JsonValue) -> None:
         if self.clean(list(values)) != list(values):
-            raise CarriesASecret(
-                "What was sent carries a secret Launchplane gave a lane, and the record keeps what was sent, so nothing was "
-                "written. Nothing was changed."
-            )
+            raise CarriesASecret(REQUEST_CONTAINS_PRIVATE_VALUE)
 
     def clean(self, value: JsonValue) -> JsonValue:
         return cleaned_value(value, self.secrets.secrets_seen())

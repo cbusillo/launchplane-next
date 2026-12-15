@@ -199,9 +199,9 @@ Under **Release hours** on the Client’s contact card, an administrator can set
 
 The review reads the contact card when it opens. The same rules apply to websites and Odoo products.
 
-- With a calendar, the review shows the planned time. **Accept for after hours** schedules the exact build for outside business hours. To start immediately, choose **Release now** and give a reason.
-- With **Release any time**, **Accept** starts the release immediately.
-- With neither choice set, **You should know** warns above **Accept** that the release will start immediately and links to the contact card. The notice never blocks acceptance. To clear it, set the calendar or choose **Release any time** on the card.
+- With a calendar, the review shows the planned time. Accepting schedules the exact build for outside business hours or starts it right away when outside those hours. To override a future time, choose **Release now** and give a reason.
+- With **Release any time**, **Accept and go live now** starts the release immediately.
+- With neither choice set, **Heads up** warns that the release will start immediately. Administrators can open the contact card from the notice. The notice never blocks acceptance. To clear it, set the calendar or choose **Release any time** on the card.
 
 The review records who decided, their choice and any reason. The same release checks apply in every case.
 
@@ -263,7 +263,7 @@ A fresh bed gets its paired scratch attachment through `./scripts/setup-bed-test
 
 Open **Helpdesk → My tickets** (or `/my/tickets`) and click **New**. Choose your product in **Team**, enter a subject and description, attach any screenshots and submit. Retrying the same form opens the same ticket. Return to the Helpdesk ticket list to read replies or continue the conversation.
 
-From a lane request, **File an issue** opens the Helpdesk form for that registered product and links the ticket to the request. **Related issues** opens Helpdesk filtered to that request.
+From a lane request, **Report a problem** opens the Helpdesk form for that registered product and links the ticket to the request. **Problems reported** opens Helpdesk filtered to that request.
 
 Each product has one Helpdesk team. Its team leader owns new reports and receives a to-do. Staff open **Helpdesk → Tickets** to handle reports. Use **External** in chatter to reply to the Client, or add an internal note for staff. Staff can drop files into chatter. Clients can attach files in the ticket form or with the paperclip beside a reply. A ticket and its screenshots require a signed-in viewer with access to the product. A file on an internal note also requires access to that note.
 

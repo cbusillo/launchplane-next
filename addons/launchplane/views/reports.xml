@@ -53,7 +53,7 @@
         <xpath expr="//div[@t-if='ticket.description or ticket.attachment_ids']" position="before">
             <t t-set="reported" t-value="ticket.launchplane_request_id.with_user(request.env.user)"/>
             <p t-if="reported and reported.has_access('read')">
-                Reported request: <a t-attf-href="/odoo/launchplane-requests/#{reported.id}"><span t-field="reported.display_name"/></a>
+                About: <a t-attf-href="/odoo/launchplane-requests/#{reported.id}"><span t-field="reported.display_name"/></a>
                 · <span t-field="reported.lane"/><span t-if="reported.build"> · <span t-field="reported.build"/></span>
             </p>
         </xpath>

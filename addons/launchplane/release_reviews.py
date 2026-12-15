@@ -6,6 +6,7 @@ from http import HTTPStatus
 from docker.errors import DockerException
 from markupsafe import Markup
 from odoo import api, fields, http, models
+from odoo.exceptions import AccessError
 from odoo.http import request
 from werkzeug.exceptions import Forbidden, NotFound
 
@@ -13,12 +14,22 @@ from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.backup import FRESHNESS
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
+from launchplane.git_host import GitHostError, linked_change_body
 from launchplane.instance import LaneReading, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.odoo import Odoo
 from launchplane.product import ProductError
 from launchplane.proxy import ProxyError, TraefikProxy
-from launchplane.record import RELEASE_HELD, Asked, CarriesASecret, Gate, RecordError, Refused, Stands
+from launchplane.record import (
+    RELEASE_HELD,
+    REQUEST_CONTAINS_PRIVATE_VALUE,
+    Asked,
+    CarriesASecret,
+    Gate,
+    RecordError,
+    Refused,
+    Stands,
+)
 from launchplane.secret_boundary import JsonValue
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 
@@ -26,15 +37,21 @@ from .backup_work import ProductionStorage, current_production
 from .backups import Backup, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation
 from .boundary import process_secrets
 from .client import is_client
-from .controllers import current, has_browser_session, json_response
+from .controllers import browser_problem, current, has_browser_session, json_response
 from .hosts import default_host_record, lane_host
+from .merges import client_note, note_title
 from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, production_id
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from .requests import AttemptRecord, LaneRegistration, MoveRequest, records
+from .requests import AttemptRecord, LaneRegistration, MoveRequest, client_time, records
 from .reviews import (
+    RELEASE_ALREADY_DECIDED,
     RELEASE_REJECTED,
+    RELEASE_ROLLED_BACK,
+    RELEASE_SWITCHING,
+    RELEASE_USE_CHANGED,
+    REVIEW_REPLACED,
     ReleaseReview,
     client_reviews,
     current_review,
@@ -46,7 +63,12 @@ from .self_move import BedLanes, InvitationRefresh
 from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 
 REVIEW_LIMIT = 4000
+RELEASE_UNAVAILABLE = "Could not confirm the release."
+DECISION_UNAVAILABLE = "Could not confirm the release decision. Retry this review."
+RELEASE_INPUT = "Choose Accept, Release now, or Reject. Enter a reason for Release now or Reject."
+REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
+HOTFIX_LIVE = "This temporary hotfix has already shipped. Choose Accept or Reject."
 
 
 @dataclass(frozen=True)
@@ -437,11 +459,14 @@ def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
             "message_type": "comment",
             "subtype_id": review.env.ref("mail.mt_comment").id,
             "partner_ids": [fields.Command.link(partner.ids[0])],
-            "body": Markup('<p>%s · %s <a href="/release-reviews">Review release %s</a>.</p>')
+            "body": Markup('<p>%s: %s <a href="/release-reviews">See the release</a>.</p>')
             % (
                 review["product_id"].display_name,
-                "The Director's temporary hotfix has shipped." if review.temporary_hotfix else "A release is ready for review.",
-                review.id,
+                (
+                    "We put an urgent fix on your live site. Please have a look and keep or reject it."
+                    if review.temporary_hotfix
+                    else "A new release is ready. Have a look and decide if it goes live."
+                ),
             ),
         }
     )
@@ -608,7 +633,7 @@ def decide(env: api.Environment, number: int, decision: str, reason: str, *, rel
         from .hotfix import decide_hotfix
 
         if release_now:
-            raise Refused("This temporary hotfix has already shipped. Choose Accept or Reject.")
+            raise Refused(HOTFIX_LIVE)
         return decide_hotfix(env, review, decision, reason)
     accepting = decision == "accept"
     if refusal := review._refusal(accepting=accepting):  # pyright: ignore[reportPrivateUsage]
@@ -722,7 +747,8 @@ def lane_work_wait(blocker: MoveRequest, env: api.Environment) -> ReviewNotReady
 
 def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_work: bool = True) -> dict[str, JsonValue] | None:
     if review["product_id"]["client_id"] != review["client_id"] or uses_standing_acceptance(review):
-        return {"error": "The product's Client review changed. Request a new release review.", "next_actor": "Release requester"}
+        changed: dict[str, JsonValue] = {"error": REVIEW_CLIENT_CHANGED, "next_actor": "Release requester"}
+        return changed
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
     if review.temporary_hotfix:
@@ -867,7 +893,7 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
     except (Refused, Stopped) as error:
         return Reply(status=409, body={"error": str(error), "next_actor": "Testing operator"})
     except RecordError, ContainerHostError, DockerException, ProxyError, OSError, ProductError:
-        return Reply(status=503, body={"error": "Could not confirm the release.", "next_actor": "Testing operator"})
+        return Reply(status=503, body={"error": RELEASE_UNAVAILABLE, "next_actor": "Testing operator"})
 
 
 def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> Reply:
@@ -879,7 +905,7 @@ def decide_from_session(env: api.Environment, values: dict[str, JsonValue]) -> R
         or not ((decision == "accept" and not reason) or (decision in ("release_now", "reject") and valid_text(reason)))
         or values.keys() - {"number", "decision", "reason"}
     ):
-        return Reply(status=422, body={"error": "Choose Accept, Release now, or Reject. Enter a reason for Release now or Reject."})
+        return Reply(status=422, body={"error": RELEASE_INPUT})
     try:
         release_now = decision == "release_now"
         return decide(env, number, "accept" if release_now else decision, reason, release_now=release_now)
@@ -910,48 +936,133 @@ def shown_status(review: ReleaseReview) -> dict[str, JsonValue]:
         if isinstance(reply.body, dict):
             return reply.body
     except OperationsUnavailable:
-        return {"error": "Could not confirm the release.", "next_actor": "Testing operator"}
-    return {"error": "Could not confirm the release.", "next_actor": "Testing operator"}
+        return {"error": RELEASE_UNAVAILABLE, "next_actor": "Testing operator"}
+    return {"error": RELEASE_UNAVAILABLE, "next_actor": "Testing operator"}
 
 
-def release_schedule(review: ReleaseReview) -> str:
-    now = datetime.now(UTC)
+def release_schedule(review: ReleaseReview, now: datetime) -> datetime | None:
     try:
-        release = review._release_at(now)  # pyright: ignore[reportPrivateUsage]
-    except Refused as error:
-        return str(error)
+        return review._release_at(now)  # pyright: ignore[reportPrivateUsage]
+    except Refused:
+        return None
+
+
+def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_status: int | None = None) -> str:
+    if not isinstance(reason, str) or not reason:
+        return ""
+    if decision_status == HTTPStatus.SERVICE_UNAVAILABLE or reason == RELEASE_UNAVAILABLE:
+        if decision_status is not None:
+            return "We couldn't confirm your answer went through. Reload this page to see where it stands."
+        return "We couldn't check the release just now. Try again in a minute."
+    message = {
+        RELEASE_HELD: "Releases are on hold right now. Nothing needed from you.",
+        RELEASE_USE_CHANGED: "This review is out of date because the way your live site is used changed.",
+        REVIEW_CLIENT_CHANGED: "This review is out of date because the person who reviews releases changed.",
+        REVIEW_REPLACED: "A newer release replaced this one. Go back to your list to see it.",
+        RELEASE_SWITCHING: "Too late to reject. This release is already going live. If something is wrong, tell us right away.",
+        RELEASE_ROLLED_BACK: "We went back to an earlier version, so your answer for this release no longer applies.",
+        RELEASE_REJECTED: "This version was already rejected.",
+        RELEASE_ALREADY_DECIDED: "This release was already decided.",
+        RELEASE_INPUT: (
+            f"Choose how to answer. If you choose Release now or Reject, give a reason of up to {REVIEW_LIMIT:,} characters."
+        ),
+        "Production changed. Check the current release and retry.": "Your live site changed. Reload and look again.",
+        HOTFIX_LIVE: "This fix is already live. Choose Keep this fix or Reject.",
+        "This temporary hotfix has already been reviewed or replaced.": "This fix was already decided or replaced.",
+    }.get(reason)
+    if message:
+        return message
+    if reason == REQUEST_CONTAINS_PRIVATE_VALUE:
+        return "Change your reason and try again. Leave out passwords, keys, and other private settings."
+    if decision_status == HTTPStatus.UNPROCESSABLE_ENTITY:
+        return "Our team needs to check this release before your answer can be recorded."
+    recheck = "Our team needs to check this release again before you can accept it. Nothing needed from you."
+    if isinstance(actor, str) and actor and actor != "Client":
+        return {
+            "Testing operator": recheck,
+            "Release requester": recheck,
+            "Lane worker": "Another update is finishing first. Try again in a few minutes.",
+            "Release window": "Another release is waiting for its scheduled time. Nothing needed from you.",
+            "Launchplane": "Launchplane is still checking this release. Nothing needed from you.",
+        }.get(actor, "This release is waiting on our team. Nothing needed from you.")
     return (
-        f"Planned release time: {release.strftime('%Y-%m-%d %H:%M UTC')}." if release > now else "The release can start immediately."
+        "We couldn't record your answer. Go back to your releases and check what is waiting for you."
+        if decision_status is not None
+        else "We couldn't check this release. Go back to your releases and check what is waiting for you."
     )
 
 
-def render_review(*, number: int | None = None, error: str = "", status: int = 200) -> http.Response:
+def release_title(row: ReleaseReview) -> str:
+    if not row.source_link:
+        return ""
+    try:
+        source = RequestStore.description(row["product_id"]).publishing_source
+        if source is None:
+            return ""
+        body = linked_change_body(source.repository, str(row.source_link))
+        return note_title(client_note(body or ""))
+    except GitHostError, ProductError:
+        return ""
+
+
+def render_review(*, number: int | None = None, reply: Reply | None = None) -> http.Response:
     browser_session()
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
     shown = [row for row in reviews if (number is not None and row.decision) or row._is_current()]  # pyright: ignore[reportPrivateUsage]
-    readiness = {row.id: shown_status(row) for row in shown if not row.decision}
-    refusals = {number: status.get("error") for number, status in readiness.items()}
-    actors = {number: status.get("next_actor") for number, status in readiness.items()}
-    reject_refusals = {row.id: row._refusal(accepting=False) for row in shown if not row.decision}  # pyright: ignore[reportPrivateUsage]
-    requests = {row.id: decision_request(row).id for row in shown if row.decision}
+    pending = [row for row in shown if not row.decision]
+    now = datetime.now(UTC)
+    schedules = {row.id: release_schedule(row, now) for row in pending}
+    readiness = {row.id: shown_status(row) for row in pending}
+    refusals = {
+        number: client_release_message(reading.get("error"), reading.get("next_actor")) for number, reading in readiness.items()
+    }
+    body = reply.body if reply and isinstance(reply.body, dict) else {}
+    release_times: dict[int, str] = {}
+    for row in pending:
+        at = schedules[row.id]
+        if at is not None and at > now:
+            release_times[row.ids[0]] = client_time(row["client_id"], at)
     context = {
         "reviews": shown,
-        "error": error,
-        "requests": requests,
+        "titles": {row.ids[0]: release_title(row) for row in shown},
+        "error": client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
+        "requests": {row.id: decision_request(row).id for row in shown if row.decision},
         "refusals": refusals,
-        "reject_refusals": reject_refusals,
-        "actors": actors,
-        "release_schedules": {row.id: release_schedule(row) for row in shown if not row.decision},
+        "reject_refusals": {
+            row.id: client_release_message(row._refusal(accepting=False), None)  # pyright: ignore[reportPrivateUsage]
+            for row in pending
+        },
+        "release_schedules": schedules,
+        "release_times": release_times,
     }
-    response = request.render("launchplane.release_review_page", context, status=status)  # pyright: ignore[reportUnknownMemberType]
+    response = request.render("launchplane.release_review_page", context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+def unavailable_release() -> http.Response:
+    return browser_problem(
+        "Release unavailable",
+        "There's no release here for you.",
+        HTTPStatus.NOT_FOUND,
+        link="/release-reviews",
+        label="Back to releases",
+    )
 
 
 class ReleaseReviews(http.Controller):
     @http.route("/release-reviews", type="http", auth="user", methods=["GET"])
     def review(self) -> http.Response:
-        return render_review()
+        try:
+            return render_review()
+        except Forbidden, AccessError:
+            return browser_problem(
+                "Sign in to review releases",
+                "Only the account that reviews this product can open its releases.",
+                HTTPStatus.FORBIDDEN,
+                link="/web/login",
+                label="Sign in",
+            )
 
     @http.route("/release-reviews/<int:number>/decision", type="http", auth="user", methods=["POST"], csrf=True)
     def decision(self, number: int, **values: JsonValue) -> http.Response:
@@ -959,11 +1070,14 @@ class ReleaseReviews(http.Controller):
         try:
             reply = call_operation(current.env, "release_decision", values | {"number": number}, seconds=45)
         except OperationsUnavailable:
-            reply = Reply(status=503, body={"error": "Could not confirm the release decision. Retry this review."})
+            reply = Reply(status=503, body={"error": DECISION_UNAVAILABLE})
         body = reply.body if isinstance(reply.body, dict) else {}
         if "application/json" not in current.httprequest.headers.get("Accept", ""):
             current.env.cr.rollback()
-            return render_review(number=number, error=str(body.get("error") or ""), status=reply.status)
+            try:
+                return render_review(number=number, reply=reply)
+            except NotFound:
+                return unavailable_release()
         response = json_response(body, HTTPStatus(reply.status))
         if reply.location:
             response.headers["Location"] = reply.location

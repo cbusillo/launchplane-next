@@ -54,26 +54,40 @@
             </div>
         </t>
     </template>
+    <template id="client_problem" name="Page unavailable">
+        <t t-call="portal.portal_layout">
+            <main class="container py-4">
+                <h1 t-out="title"/>
+                <p t-out="message"/>
+                <a t-if="link" t-att-href="link" t-out="label"/>
+            </main>
+        </t>
+    </template>
     <template id="client_change_review" name="Review a change">
         <t t-call="portal.portal_layout">
             <div class="container py-4">
-                <h1>Have a look at this change</h1>
-                <p class="text-body-secondary"><t t-out="review.product_id.display_name"/> · Change <t t-out="review.change"/></p>
-                <p t-if="result"><strong t-out="result.reason"/><t t-if="result.next_actor"> · <t t-out="result.next_actor"/></t></p>
+                <h1 t-if="title" class="text-break" t-out="title"/>
+                <h1 t-else="">Have a look at this change</h1>
+                <p class="text-body-secondary" t-out="review.product_id.display_name"/>
+                <p t-if="answer" role="alert"><strong t-out="answer"/> <a href="/change-reviews">Back to your list</a></p>
                 <p t-elif="active"><t t-if="link">Open the preview and try it.</t> Does this look right to you?</p>
                 <p t-elif="review.landed">This change is in. You decide separately what goes live.</p>
                 <p t-elif="review.approved_by_id and not review.finished">Thanks. You said this looks right. We’ll take it from here.</p>
                 <p t-elif="review.declined_by_id">You marked this change as not right. It can’t go ahead with that answer.
                     You can tell us what was wrong in <a href="/my/tickets">Helpdesk</a>.</p>
                 <p t-else="">This page is out of date. Go to <a href="/change-reviews">Changes to look at</a> to see what’s waiting for you.</p>
-                <section class="mb-3">
+                <section t-if="description or not note" class="mb-3">
                     <h2 class="h5">What changed</h2>
-                    <p t-if="note" class="text-break" style="white-space: pre-line" t-out="note"/>
+                    <p t-if="description" class="text-break" style="white-space: pre-line" t-out="description"/>
                     <p t-elif="note is None">The description isn’t available for this preview.</p>
                     <p t-else="">No description was written for this change.</p>
                 </section>
                 <p t-if="link"><a t-att-href="link">Open the preview</a></p>
                 <p t-else="">This preview has no web page. Check it where it runs.</p>
+                <details class="mb-3">
+                    <summary>Technical details</summary>
+                    <p>Change <t t-out="review.change"/><br/>Exact version <code class="text-break" t-out="review.preview_build"/></p>
+                </details>
                 <form t-if="active" method="post" t-attf-action="/change-reviews/#{review.id}/approve">
                     <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
                     <input type="hidden" name="head" t-att-value="review.head"/>
@@ -100,8 +114,10 @@
                 <ul t-else="">
                     <li t-foreach="reviews" t-as="review">
                         <a t-attf-href="/change-reviews/#{review.id}">
-                            <t t-out="review.product_id.display_name"/> · Change <t t-out="review.change"/>
+                            <t t-if="titles[review.id]" t-out="titles[review.id]"/>
+                            <t t-else="">Have a look at this change</t>
                         </a>
+                        <span class="text-body-secondary" t-out="review.product_id.display_name"/>
                     </li>
                 </ul>
             </div>

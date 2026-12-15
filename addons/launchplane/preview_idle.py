@@ -32,7 +32,7 @@ from launchplane.workflow import Publisher
 
 from . import inventory
 from .boundary import process_secrets
-from .controllers import current, json_response
+from .controllers import browser_problem, current, json_response, prefers_html
 from .hosts import Host, lane_host
 from .people import Configuration
 from .reports import Product
@@ -54,13 +54,14 @@ class PreviewComment:
     paused: bool = False
 
     def body(self) -> str:
-        status = "Paused" if self.paused else "Awake"
         link = f"[Open the preview](<{self.link}>)" if self.link else "Private preview"
-        return (
-            f"{link} · Last confirmed {status.lower()}\n\nBuild `{self.build.split('@')[1]}`"
-            if self.build
-            else f"{link} · Preview unavailable"
-        )
+        if not self.build:
+            return f"{link} · Preview unavailable"
+        status = "It was asleep when we last checked." if self.paused else "It was awake when we last checked."
+        if self.paused and self.link:
+            status += " Open it to wake it up."
+        digest = self.build.partition("@")[2]
+        return f"{link}\n\n{status}\n\n<details><summary>Technical details</summary>\n\nBuild `{digest}`\n\n</details>"
 
 
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
@@ -377,23 +378,41 @@ def queue_wake(env: api.Environment, product: Product, lane: str) -> None:
         store.new_request(journal, asked, row, store.description(row), env.uid, None, event=False, agent_move=False)
 
 
+def preview_problem(status: HTTPStatus, body: dict[str, str], *, link: str = "") -> http.Response:
+    if not prefers_html():
+        return json_response(body, status)
+    return browser_problem(
+        "Preview unavailable",
+        "We couldn't find that preview."
+        if status == HTTPStatus.NOT_FOUND
+        else "The preview isn't available right now. Try again in a few minutes. If it's still unavailable, tell us in Helpdesk.",
+        status,
+        link=link or "/change-reviews",
+        label="Try the preview again" if link else "Changes to look at",
+    )
+
+
 class PreviewEntry(http.Controller):
     @http.route("/products/<product>/previews/<int:number>", type="http", auth="user", methods=["GET"])
     def open_preview(self, product: str, number: int, waking: str = "") -> http.Response:
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
-            return json_response({"error": "Preview unavailable."}, HTTPStatus.NOT_FOUND)
+            return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
         try:
             serving, paused = preview_state(current.env, row, lane)
         except inventory.InventoryUnavailable:
             serving = paused = False
         if serving:
             return http.request.redirect(public_lane_url(web_address_of(product, lane)), local=False)  # pyright: ignore[reportUnknownMemberType]
+        from .merges import client_review, note_title, review_note
+
+        review = client_review(current.env, preview=(row.ids[0], number))[:1]
         working = lane_is_working(current.env, row.ids[0], lane)
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
             "launchplane.preview_entry",
             {
                 "product": row.display_name,
+                "title": note_title(review_note(review)) if review else "",
                 "preview": number,
                 "link": preview_link(product, number),
                 "paused": paused and not working,
@@ -406,11 +425,15 @@ class PreviewEntry(http.Controller):
     def wake_preview(self, product: str, number: int) -> http.Response:
         lane = f"preview-{number}"
         if not (row := preview_product(current.env, product, lane)):
-            return json_response({"error": "Preview unavailable."}, HTTPStatus.NOT_FOUND)
+            return preview_problem(HTTPStatus.NOT_FOUND, {"error": "Preview unavailable."})
         try:
             _, paused = preview_state(current.env, row, lane)
             if paused:
                 queue_wake(current.env, row, lane)
         except (Refused, ContainerHostError, inventory.InventoryUnavailable) as error:
-            return json_response({"waiting": str(error), "next_actor": "Control administrator"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            return preview_problem(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"waiting": str(error), "next_actor": "Control administrator"},
+                link=preview_link(product, number),
+            )
         return http.request.redirect(f"{preview_link(product, number)}?waking=1")  # pyright: ignore[reportUnknownMemberType]

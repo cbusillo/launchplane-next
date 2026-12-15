@@ -27,7 +27,7 @@ from launchplane.git_host import (
 )
 from launchplane.workflow import Publisher
 
-from .. import hosts, inventory, merges
+from .. import hosts, inventory, merges, preview_idle
 from ..event_intake import pending_wakes
 from ..preview_idle import preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
@@ -506,16 +506,31 @@ class TestPreviewReview(HttpCase):
                 "## Engineering\nInternal checks\n\n[link]: /internal-only"
             )
             page = self._page(path)
-            self.assertIn(note, page.text_content())
+            self.assertEqual(page.findtext(".//h1"), note)
+            listed = self._page("/change-reviews")
+            self.assertEqual([link.text_content().strip() for link in listed.iter("a") if link.get("href") == path], [note])
+            number_label = f"Change {CHANGE.number}"
+            details = page.find(".//details")
+            if details is None:
+                raise AssertionError("The preview lost its technical details.")
+            self.assertIsNone(details.get("open"))
+            self.assertIn(number_label, details.text_content())
+            details.drop_tree()
+            self.assertNotIn(number_label, page.text_content())
+            self.assertNotIn(number_label, listed.text_content())
             self.assertNotIn("Internal summary", page.text_content())
             self.assertNotIn("Internal checks", page.text_content())
             self.assertNotIn("/internal-only", page.text_content())
             self.assertIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in page.iter("a")])
             updated = "Check the new total."
-            pull["body"] = f"## Client test notes\n1. Open [Orders](/orders).\n2. {updated}\n\n```\n## Shipping\n```"
-            edited = self._page(path).text_content()
+            pull["body"] = (
+                f"## Client test notes\n{updated}\n\n1. Open [Orders](/orders).\n2. Add shipping.\n\n```\n## Shipping\n```"
+            )
+            edited_page = self._page(path)
+            self.assertEqual(edited_page.findtext(".//h1"), updated)
+            edited = edited_page.text_content()
             self.assertIn("/orders", edited)
-            self.assertIn(f"2. {updated}", edited)
+            self.assertIn("2. Add shipping.", edited)
             self.assertIn("## Shipping", edited)
             pull["head"] = {"sha": LANDED}
             self.assertNotIn(updated, self._page(path).text_content())
@@ -535,6 +550,38 @@ class TestPreviewReview(HttpCase):
             private_preview = self._page(path)
             self.assertNotIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in private_preview.iter("a")])
             self.assertIn(f"{path}/approve", [form.action for form in private_preview.forms])
+
+    def test_missing_client_review_keeps_browser_navigation_and_json_error_contract(self) -> None:
+        login = "preview-missing"
+        review_client(self.env, login)
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        path = "/change-reviews/999999"
+        browser = self.url_open(path, headers={"Accept": "text/html"})  # pyright: ignore[reportUnknownMemberType]
+        script = self.url_open(path, headers={"Accept": "application/json"})  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(browser.status_code, 404)
+        self.assertTrue(browser.headers["Content-Type"].startswith("text/html"))
+        self.assertIn("/change-reviews", [link.get("href") for link in html.fromstring(browser.content).iter("a")])
+        self.assertEqual(script.status_code, 404)
+        self.assertIn("error", script.json())
+
+    def test_preview_wake_failure_gives_browsers_a_retry_link_and_keeps_json_for_scripts(self) -> None:
+        login = "preview-wake"
+        client = review_client(self.env, login)
+        product = records(self.env, Product).create(
+            {"name": FIXTURE.product, "client_id": client["partner_id"].id, "responsible_id": self.env.uid}
+        )
+        records(self.env, LaneRegistration).create({"product_id": product.id, "name": f"preview-{CHANGE.number}"})
+        self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
+        path = preview_link(FIXTURE.product, CHANGE.number)
+        form = {"csrf_token": self.csrf_token()}
+        with patch.object(preview_idle, "preview_state", side_effect=inventory.InventoryUnavailable("Fixture read failed")):
+            browser = self.url_open(f"{path}/wake", data=form, headers={"Accept": "text/html"})  # pyright: ignore[reportUnknownMemberType]
+            script = self.url_open(f"{path}/wake", data=form)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(browser.status_code, 503)
+        self.assertTrue(browser.headers["Content-Type"].startswith("text/html"))
+        self.assertIn(path, [link.get("href") for link in html.fromstring(browser.content).iter("a")])
+        self.assertEqual(script.status_code, 503)
+        self.assertEqual(script.json()["next_actor"], "Control administrator")
 
     def _page(self, path: str) -> html.HtmlElement:
         return html.fromstring(self.url_open(path).content)  # pyright: ignore[reportUnknownMemberType]

@@ -76,9 +76,9 @@ class ReleaseReview(models.Model):
 
     def _refusal(self, *, accepting: bool) -> str | None:
         if not self._matches_production_use():
-            return "The product's production use changed. Request a new release."
+            return RELEASE_USE_CHANGED
         if not self._is_current():
-            return "A newer invitation replaced this release review."
+            return REVIEW_REPLACED
         if self.temporary_hotfix:
             return None
         if not accepting and records(self.env, MoveRequest).search_count(
@@ -97,9 +97,9 @@ class ReleaseReview(models.Model):
             ],
             limit=1,
         ):
-            return "This release is already switching."
+            return RELEASE_SWITCHING
         if accepting and self._superseded():
-            return "This acceptance was superseded by a rollback. Request a new release review."
+            return RELEASE_ROLLED_BACK
         if accepting and self._was_rejected():
             return RELEASE_REJECTED
         if accepting and self["product_id"]["releases_held"]:
@@ -124,7 +124,7 @@ class ReleaseReview(models.Model):
                 break
             opening = max(opening, end.astimezone(UTC))
         if opening >= horizon.astimezone(UTC):
-            raise Refused("The Client calendar has no after-hours release window in the next 15 days.")
+            raise Refused(NO_RELEASE_WINDOW)
         return opening
 
     def _save_decision(self, actor: int, decision: str, reason: str, *, release_now: bool = False) -> None:
@@ -179,7 +179,7 @@ def existing_decision(review: ReleaseReview, actor: int, decision: str, reason: 
         or (review.reason or "") != reason
         or review.release_now != release_now
     ):
-        raise Refused("This release review already has a decision.")
+        raise Refused(RELEASE_ALREADY_DECIDED)
     return True
 
 
@@ -189,3 +189,10 @@ def review_lock(product: models.BaseModel) -> None:
 
 
 RELEASE_REJECTED = "The Client rejected this build."
+
+RELEASE_USE_CHANGED = "The product's production use changed. Request a new release."
+REVIEW_REPLACED = "A newer invitation replaced this release review."
+RELEASE_SWITCHING = "This release is already switching."
+RELEASE_ROLLED_BACK = "This acceptance was superseded by a rollback. Request a new release review."
+NO_RELEASE_WINDOW = "The Client calendar has no after-hours release window in the next 15 days."
+RELEASE_ALREADY_DECIDED = "This release review already has a decision."

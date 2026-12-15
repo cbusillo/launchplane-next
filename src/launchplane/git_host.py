@@ -73,6 +73,23 @@ def reader(repository: str, *, events: bool = False) -> GitHub[AppInstallationAu
     return app_client(repository, "events" if events else "build")
 
 
+def linked_change_body(repository: str, source_link: str) -> str | None:
+    path = rf"https://github\.com/{re.escape(repository)}/pull/([1-9][0-9]{{0,8}})/?(?:[?#].*)?"
+    match = re.fullmatch(path, source_link, re.IGNORECASE)
+    if match is None:
+        return None
+    number = int(match[1])
+    owner, name = repository.split("/")
+    try:
+        with reader(repository, events=True) as client:
+            change = client.rest.pulls.get(owner, name, number).parsed_data
+            if change.number != number or change.base.repo.full_name.casefold() != repository.casefold():
+                raise GitHostError("The git host returned a different change.")
+            return change.body or ""
+    except GitHubException, ValidationError:
+        raise GitHostError("Could not read the change note from the git host.") from None
+
+
 PREVIEW_COMMENT: Final = "<!-- launchplane-preview -->"
 
 
