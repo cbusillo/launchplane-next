@@ -2582,14 +2582,15 @@ class TestReleaseReviews(HttpCase):
         production = LaneReading(source.product, "production", route, instances=(source,))
         testing = Mock(product=source.product, active=candidate)
         attached = Mock(id=0, is_default=True)
-        attached.connect.return_value.secrets_seen.return_value = frozenset()
+        scratch = attached.connect.return_value
+        scratch.secrets_seen.return_value = frozenset()
         lanes = object.__new__(BedLanes)
         lanes.store = self.store
-        lanes.scratch = attached.connect.return_value
+        lanes.scratch = scratch
         proof = reading.proof
         if not isinstance(proof, InvitationBackup):
             raise AssertionError("The review needs a verified backup fixture.")
-        lanes.scratch.lane_storage.return_value.restored_snapshot.return_value = proof.snapshot  # pyright: ignore[reportFunctionMemberAccess]
+        scratch.lane_storage.return_value.restored_snapshot.return_value = proof.snapshot
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
