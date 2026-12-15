@@ -32,11 +32,12 @@ from .controllers import current, json_response
 from .hosts import lane_host
 from .reports import Product
 from .requests import PREVIEW, MoveRequest, records
-from .store import EventAdmission, EventUnchanged, RequestStore, reopen_preview, reserved_previews
+from .store import EventAdmission, EventUnchanged, PreviewPaused, RequestStore, reopen_preview, reserved_previews
 
 SECRET = Path("/run/secrets/launchplane-events/webhook")
 WAKE_INTERVAL = 30
 WAKE_RETRY = timedelta(minutes=5)
+SLEEPING_PREVIEW = "Waiting for a preview to open."
 _logger = logging.getLogger(__name__)
 
 
@@ -125,13 +126,14 @@ def pending_wakes(registry: Registry) -> list[Wake]:
         env = api.Environment(cr, SUPERUSER_ID, {})
         retry_before = datetime.now(UTC).replace(tzinfo=None) - WAKE_RETRY
         due = records(env, SourceWake).search(
-            ["|", ("reason", "=", False), ("write_date", "<=", retry_before)], order="create_date, id"
+            [("reason", "!=", SLEEPING_PREVIEW), "|", ("reason", "=", False), ("write_date", "<=", retry_before)],
+            order="create_date, id",
         )
         return [Wake(str(row.repository), int(row.repository_number), str(row.version)) for row in due]
 
 
 def oldest_wake(env: api.Environment) -> datetime | None:
-    found = records(env, SourceWake).sudo().search([], order="create_date, id", limit=1)
+    found = records(env, SourceWake).sudo().search([("reason", "!=", SLEEPING_PREVIEW)], order="create_date, id", limit=1)
     return found["create_date"] if found else None
 
 
@@ -219,28 +221,38 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
         registered = {int(number[1]) for lane in reserved_previews(env, product_id) if (number := PREVIEW.fullmatch(lane))}
     with git_host.reader(source.repository, events=True) as client:
         git = EventSource(client, source, wake.repository_id)
-        previews = git.previews(registered)
-        waiting = [f"Waiting to confirm whether preview-{number} closed." for number in sorted(previews.unconfirmed)]
+        return reconcile_publications(registry, git, product, product_id, registered, stopped)
 
-        def deliver(lane: str, publication: Publication | None) -> None:
-            if stopped.is_set():
-                raise Refused("Waiting for the lane worker to restart.")
-            try:
-                admit_event(registry, product, product_id, source, lane, publication)
-            except EventUnchanged:
-                return
-            except Refused as error:
-                waiting.append(str(error))
 
-        for number in sorted(previews.closed):
-            deliver(f"preview-{number}", None)
-        own_changes = (row for row in previews.opened if row.same_repository)
-        for change in sorted(own_changes, key=lambda row: (row.number not in registered, row.number)):
-            if build := open_preview_publication(registry, product, product_id, git, change, waiting):
-                deliver(f"preview-{change.number}", build)
-        if build := git.testing():
-            deliver("testing", build)
-        return waiting[0] if waiting else ""
+def reconcile_publications(
+    registry: Registry, git: EventSource, product: str, product_id: int, registered: set[int], stopped: Event
+) -> str:
+    previews = git.previews(registered)
+    waiting = [f"Waiting to confirm whether preview-{number} closed." for number in sorted(previews.unconfirmed)]
+    sleeping = False
+
+    def deliver(lane: str, publication: Publication | None) -> None:
+        nonlocal sleeping
+        if stopped.is_set():
+            raise Refused("Waiting for the lane worker to restart.")
+        try:
+            admit_event(registry, product, product_id, git.source, lane, publication)
+        except PreviewPaused as paused:
+            sleeping |= paused.newer_build
+        except EventUnchanged:
+            return
+        except Refused as error:
+            waiting.append(str(error))
+
+    for number in sorted(previews.closed):
+        deliver(f"preview-{number}", None)
+    own_changes = (row for row in previews.opened if row.same_repository)
+    for change in sorted(own_changes, key=lambda row: (row.number not in registered, row.number)):
+        if build := open_preview_publication(registry, product, product_id, git, change, waiting):
+            deliver(f"preview-{change.number}", build)
+    if build := git.testing():
+        deliver("testing", build)
+    return next(iter(waiting), SLEEPING_PREVIEW if sleeping else "")
 
 
 def run_wakes(registry: Registry, stopped: Event) -> None:

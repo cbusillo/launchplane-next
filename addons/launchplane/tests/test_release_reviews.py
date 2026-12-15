@@ -1768,6 +1768,38 @@ class TestReleaseReviews(HttpCase):
                 records(self.env, MoveRequest).search([("product_id", "=", self.product.id), ("lane", "=", "preview-37")])
             )
 
+    def test_an_explicit_preview_move_wakes_idle_preview_and_can_retry_the_same_key(self) -> None:
+        from .. import preview_idle
+
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        lane = "preview-7"
+        row = self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": lane})
+        preview_moves = records(self.env, MoveRequest)
+        preview_moves.create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": lane,
+                "lane_id": row.id,
+                "work": Work.BEGIN_MAINTENANCE,
+                "stands": Stands.DONE,
+                "preview_idle_before": datetime.now(UTC).replace(tzinfo=None),
+            }
+        )
+        target = Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
+        with self._routine_publisher() as (_, auth), patch.object(preview_idle, "lane_host", return_value=target):
+            headers = auth | {"Idempotency-Key": "wake-then-move"}
+            waking = self._run_move(headers, lane)
+            self.assertEqual(waking.status_code, 409, waking.text)
+            self.assertEqual(waking.json()["next_actor"], "Preview worker")
+            retry = self._run_move(headers, lane)
+            self.assertEqual(retry.status_code, 409, retry.text)
+            [wake] = preview_moves.search([("lane_id", "=", row.id), ("work", "=", Work.END_MAINTENANCE)])
+            wake.stands = Stands.DONE
+            admitted = self._run_move(headers, lane)
+            self.assertEqual(admitted.status_code, 202, admitted.text)
+            self.assertEqual(preview_moves.browse(admitted.json()["id"]).build, BUILD)
+
     def test_routine_agent_cannot_replace_release_work(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         with self._routine_publisher() as (agent, headers):
