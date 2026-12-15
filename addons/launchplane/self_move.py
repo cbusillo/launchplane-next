@@ -430,6 +430,7 @@ class BedLanes(Lanes):
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
+            capture = self.release_capture(witness, wait, reopened=reopened)
 
             check_host_backup = release_backup_check(
                 lambda: self.check_release_backup(
@@ -441,6 +442,7 @@ class BedLanes(Lanes):
                     witness,
                     first=first,
                     first_database=first and description.database is not None,
+                    capture=capture,
                 ),
                 save_wait,
             )
@@ -470,6 +472,9 @@ class BedLanes(Lanes):
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
                     recover_backup=recovering,
+                    backup_capture=capture,
+                    save_deferral=save_wait,
+                    release_reopening=partial(save_wait, discard_capture=True),
                     resume_backup=partial(save_wait, wait, resuming=True) if reopened else None,
                     original=original,
                     original_instance=(
@@ -490,6 +495,13 @@ class BedLanes(Lanes):
                     save_wait(error.refusal, reopened=True)
                 raise
 
+    def release_capture(self, witness: Witness, wait: BackupRefusal | None, *, reopened: bool) -> str | None:
+        capture = self.store.release_backup_capture(witness.generation)
+        if not reopened or capture is not None:
+            return capture
+        self.store.record_release_backup_wait(witness.attempt, wait, reopened=True, discard_capture=True)
+        return self.store.release_backup_capture(witness.generation)
+
     def check_release_backup(
         self,
         source: ContainerHost,
@@ -501,6 +513,7 @@ class BedLanes(Lanes):
         *,
         first: bool = False,
         first_database: bool = False,
+        capture: str | None = None,
     ) -> None:
         try:
             if first:
@@ -510,7 +523,7 @@ class BedLanes(Lanes):
                 guest.bind_data_volume(source.lane_storage().filesystem())
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
-        self.require_guest_release_backup(guest, target, lane, serving, proof.registration, witness, first=first)
+        self.require_guest_release_backup(guest, target, lane, serving, proof.registration, witness, first=first, capture=capture)
 
     def require_guest_release_backup(
         self,
@@ -522,6 +535,7 @@ class BedLanes(Lanes):
         witness: Witness,
         *,
         first: bool = False,
+        capture: str | None = None,
     ) -> None:
         data = lane.data_set(serving.data_set) if serving else None
         if not first and (
@@ -539,6 +553,7 @@ class BedLanes(Lanes):
             registration=registration,
             release_build=target.build,
             release_settings=target.settings_revision,
+            capture=capture,
         )
         site_state = "Production is closed." if first else "Production still serves."
         try:
@@ -548,12 +563,12 @@ class BedLanes(Lanes):
             result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
             if isinstance(result, str):
                 self.store.record_release_backup_task(witness.attempt, result)
-            if isinstance(result, Snapshot) and data is None:
-                name = f"lp-{witness.generation}"
-                queued = guest.snapshot(name, facts)
-                if queued and guest.task(queued).status != "stopped":
-                    raise RefreshWaiting(f"The release is waiting for its LXC snapshot. {site_state}", "Launchplane")
-                guest.check_snapshot(name, facts, queued)
+            if isinstance(result, Snapshot):
+                if guest.heavy_tasks():
+                    raise RefreshWaiting(f"The release is waiting for storage jobs. {site_state}", "Launchplane")
+                if data is None:
+                    name = facts.snapshot_name
+                    guest.check_snapshot(name, facts, guest.snapshot(name, facts))
         except GuestBackupTaskFailed:
             raise
         except (GuestBackupError, OSError) as error:

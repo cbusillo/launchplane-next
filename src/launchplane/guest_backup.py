@@ -21,6 +21,7 @@ HEAVY_TASKS: Final = frozenset(
     {
         "vzdump",
         "vzdelsnapshot",
+        "vzsnapshot",
         "vzrestore",
         "vzclone",
         "move_volume",
@@ -310,9 +311,11 @@ class GuestBackup:
         task_id = self.ask("POST", f"{self.guest}/snapshot", snapname=name, description=facts.model_dump_json())
         return self.require_task(task_id)
 
-    def prune_snapshots(self, product: str, registration: int, current: str, older: dict[str, ReleaseWindow]) -> bool:
+    def prune_snapshots(
+        self, product: str, registration: int, current: str, older: dict[str, ReleaseWindow], *, capture: str | None = None
+    ) -> bool:
         rows = self.list_snapshots()
-        if not any(row.get("name") == f"lp-{current}" and not row.get("snapstate") for row in rows):
+        if not any(row.get("name") == f"lp-{capture or current}" and not row.get("snapstate") for row in rows):
             raise GuestBackupError("Could not find the new release snapshot. Leaving older snapshots in place.")
         for row in rows:
             facts = self.release_snapshot(row, product, registration, older)
@@ -320,7 +323,7 @@ class GuestBackup:
                 continue
             if self.heavy_tasks():
                 return False
-            name = f"lp-{facts.generation}"
+            name = facts.snapshot_name
             captured = self.snapshot_config(name, facts.model_dump_json(exclude_unset=True))
             if captured.get("snaptime") != row["snaptime"]:
                 raise GuestBackupError("The older snapshot changed before cleanup. Leaving it in place.")
@@ -329,15 +332,21 @@ class GuestBackup:
         return True
 
     def confirm_removal(self, name: str, job: str) -> None:
-        deadline = monotonic() + REQUEST_TIMEOUT
-        while (task := self.task(job)).status != "stopped":
-            if monotonic() >= deadline:
-                raise GuestBackupUnavailable("Still waiting for the older release snapshot to be removed.")
-            sleep(0.2)
-        if (task.type, task.id, task.exitstatus) != ("vzdelsnapshot", str(self.vmid), "OK") or any(
-            item.get("name") == name for item in self.list_snapshots()
-        ):
+        self.wait_for_snapshot_task(job, "vzdelsnapshot", "Still waiting for the older release snapshot to be removed.")
+        if any(item.get("name") == name for item in self.list_snapshots()):
             raise GuestBackupError("Proxmox did not confirm removal of the older release snapshot.")
+
+    def wait_for_snapshot_task(self, job: str, operation: str, waiting: str) -> None:
+        deadline = monotonic() + REQUEST_TIMEOUT
+        while True:
+            task = self.task(job)
+            if task.status == "stopped":
+                if (task.type, task.id, task.exitstatus) != (operation, str(self.vmid), "OK"):
+                    raise GuestBackupError("The container snapshot task did not complete successfully.")
+                return
+            if monotonic() >= deadline:
+                raise GuestBackupUnavailable(waiting)
+            sleep(0.2)
 
     @staticmethod
     def release_snapshot(
@@ -355,7 +364,8 @@ class GuestBackup:
             release
             and release.started <= captured <= release.ended
             and is_generation(facts.generation)
-            and row.get("name") == f"lp-{facts.generation}"
+            and (facts.capture is None or is_generation(facts.capture))
+            and row.get("name") == facts.snapshot_name
             and (facts.product, facts.registration, facts.lane, facts.release_build)
             == (product, registration, "production", release.build)
             and description.strip() == facts.model_dump_json(exclude_unset=True)
@@ -367,9 +377,7 @@ class GuestBackup:
 
     def check_snapshot(self, name: str, facts: BackupFacts, task_id: str | None = None) -> None:
         if task_id:
-            task = self.task(task_id)
-            if (task.type, task.id, task.status, task.exitstatus) != ("vzsnapshot", str(self.vmid), "stopped", "OK"):
-                raise GuestBackupError("The container snapshot task has not completed successfully.")
+            self.wait_for_snapshot_task(task_id, "vzsnapshot", "Launchplane is waiting for the release snapshot to finish.")
         config = TypeAdapter(dict[str, object])
         current = config.validate_python(self.ask("GET", f"{self.guest}/config"))
         captured = self.snapshot_config(name, facts.model_dump_json())

@@ -330,6 +330,8 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
         if interruption == "status at switch" and any(check.switching for check in verified):
             raise HostBackupWaiting(BackupRefusal.UNREAD)
 
+    reopening: list[tuple[BackupRefusal, str | None]] = []
+
     def move() -> steps.MoveResult:
         return lanes.move_with_backup(
             requested,
@@ -341,12 +343,14 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
             writes=writes,
             forward=forward,
             check_host_backup=check_host_backup,
+            release_reopening=lambda refusal: reopening.append((refusal, proxy.loaded_to(initial.web_address))),
         )
 
     if interruption in ("status after clone", "status at switch"):
         with pytest.raises(HostBackupWaiting, match=BackupRefusal.UNREAD.reason) as waiting:
             move()
         assert waiting.value.recovered and waiting.value.actor == "Infrastructure operator"
+        assert reopening == [(BackupRefusal.UNREAD, BACK_SOON)]
         assert proxy.loaded_to(initial.web_address) == old
         assert proxy.gate.verdict(initial.web_address, GENERATION).verdict is Verdict.NONE
         return

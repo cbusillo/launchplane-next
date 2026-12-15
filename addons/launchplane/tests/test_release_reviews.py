@@ -1258,6 +1258,24 @@ class TestReleaseReviews(HttpCase):
             check.side_effect = None
             self.assertEqual(lanes.require_release_start(accepted, active, str(release.generation), check), reading.proof)
 
+    def test_checked_backup_does_not_close_production_while_another_guest_backs_up(self) -> None:
+        lane = LaneReading(self.production_source.product, "production", LaneRoute(None, None))
+        target = LaneBuild(product=lane.product, lane=lane.lane, build=BUILD)
+        guest = Mock()
+        guest.check_backup.return_value = self.proof.snapshot
+        guest.heavy_tasks.return_value = [Mock(type="vzdump", id="another-guest")]
+        guest.snapshot.return_value = None
+        lanes = object.__new__(BedLanes)
+        lanes.store = self.store
+        with (
+            patch.object(self.store, "release_backup_task", return_value="UPID:checked-backup"),
+            cast(TestCase, self).assertRaises(RefreshWaiting) as waiting,
+        ):
+            serving = self.production_source.model_copy(update={"data_set": None})
+            lanes.require_guest_release_backup(guest, target, lane, serving, self.proof.registration, Mock(generation="release"))
+        self.assertEqual(waiting.exception.actor, "Launchplane")
+        guest.snapshot.assert_not_called()
+
     def test_stateless_production_needs_a_checked_lxc_snapshot_after_the_pbs_backup(self) -> None:
         active = self.production_source.model_copy(update={"data_set": None})
         lane = LaneReading(active.product, "production", LaneRoute(None, None))
@@ -1266,6 +1284,7 @@ class TestReleaseReviews(HttpCase):
         source = Mock()
         guest = source.open_guest_backup.return_value
         guest.start_backup.return_value = self.proof.snapshot
+        guest.heavy_tasks.return_value = []
         guest.snapshot.return_value = None
         guest.check_snapshot.side_effect = GuestBackupError("The fixture snapshot could not be verified.")
         lanes = object.__new__(BedLanes)
@@ -2039,8 +2058,14 @@ class TestReleaseReviews(HttpCase):
             taken = self.store.take_up(original.ids[0])
             if taken is None:
                 raise AssertionError("The worker did not take the release.")
-            self.store.record_release_backup_wait(taken.attempt, BackupRefusal.UNREAD)
-            self.assertEqual(self.store.release_backup_wait(str(original.generation)), (BackupRefusal.UNREAD, False))
+            generation = str(original.generation)
+            self.store.record_release_backup_task(taken.attempt, "UPID:before-reopen")
+            self.store.record_release_backup_wait(taken.attempt, BackupRefusal.UNREAD, discard_capture=True)
+            self.assertEqual(self.store.release_backup_wait(generation), (BackupRefusal.UNREAD, False))
+            self.assertIsNone(self.store.release_backup_task(generation))
+            capture = self.store.release_backup_capture(generation)
+            self.assertTrue(capture)
+            self.assertNotEqual(capture, generation)
             self.backup.write({"testing_build": newer})
             observe.return_value = replace(self.reading, proof=replace(self.proof, build=newer))
             review = release_reviews.prepare_review(self.env, self.product, newer, "New tested build")
@@ -2499,6 +2524,7 @@ class TestReleaseReviews(HttpCase):
             source = Mock()
             guest = source.open_guest_backup.return_value
             guest.start_backup.return_value = self.proof.snapshot
+            guest.heavy_tasks.return_value = []
             guest.snapshot.return_value = None
             guest.check_snapshot.side_effect = GuestBackupError("The production snapshot has not been checked.")
             candidate = LaneBuild(product=live.product, lane="production", build=BUILD, settings_revision=live.settings_revision)

@@ -1177,7 +1177,7 @@ class ContainerHost:
         facts = step.facts
         if facts is None or facts.data_set != step.source:
             raise ContainerHostRefused("Could not identify the data to snapshot before the merge.")
-        snapshot = f"lp-{facts.generation}"
+        snapshot = facts.snapshot_name
         if facts.lane == "production":
             self.require_merge_snapshot(snapshot, facts)
         for part in ("database", "files") if facts.files else ("database",):
@@ -1195,10 +1195,7 @@ class ContainerHost:
                 raise GuestBackupUnavailable("Launchplane is waiting for storage jobs to finish before the release snapshot.")
             if guest.release_archive(facts) is None:
                 raise ContainerHostRefused("Could not confirm the release's PBS backup before the merge.")
-            job = guest.snapshot(snapshot, facts)
-            if job is not None and guest.task(job).status != "stopped":
-                raise GuestBackupUnavailable("Launchplane is waiting for the release snapshot to finish.")
-            guest.check_snapshot(snapshot, facts, job)
+            guest.check_snapshot(snapshot, facts, guest.snapshot(snapshot, facts))
         except GuestBackupUnavailable:
             raise
         except (GuestBackupError, OSError) as error:
