@@ -73,7 +73,7 @@ from ..requests import MoveRequest, client_time, records
 from ..reviews import ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
-from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, set_testing_hold, try_lane_turn
+from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, lock_requests, set_testing_hold, try_lane_turn
 from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
@@ -2462,7 +2462,14 @@ class TestReleaseReviews(HttpCase):
             busy = self._post("undo_rejection", number=another)
             self.assertEqual(busy.status_code, 409, busy.text)
             row.write({"stands": Stands.WAITING})
-            undone = self._post("undo_rejection", number=another)
+
+            def retry_before_lock(rows: models.BaseModel) -> None:
+                if row.id in rows.ids and not row["replaced_by_id"]:
+                    self.store.replace_release(row)
+                lock_requests(rows)
+
+            with patch.object(release_reviews, "lock_requests", side_effect=retry_before_lock):
+                undone = self._post("undo_rejection", number=another)
             self.assertEqual(undone.status_code, 200, undone.text)
             self.assertEqual(self._post("reject", number=another, reason="Keep the current build").status_code, 409)
         row.invalidate_recordset()
@@ -2471,8 +2478,13 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(rejected.decision, "reject")
         self.assertFalse(reopened.decision)
         self.assertEqual((reopened.build, reopened["testing_id"]), (rejected.build, rejected["testing_id"]))
-        self.assertEqual(row.stands, Stands.CANCELLED)
+        self.assertEqual(row["replaced_by_id"]["stands"], Stands.CANCELLED)
         self.assertFalse(records(self.env, MoveRequest).search_count([("release_review_id", "=", reopened.id)]))
+        intent = self._testing_request(BUILD)
+        intent.write({"stands": Stands.DONE, "answer": {"release_review": {"review": another, "decision": "reject"}}})
+        self.assertEqual(release_reviews.request_review(self.env(user=self.client.ids[0], su=False), intent.ids[0]), reopened)
+        published = release_reviews.publish_review(self.env, self.product, self.reading, "New invoice layout", intent=intent)
+        self.assertEqual(published, reopened)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=self.reading),

@@ -265,7 +265,6 @@ def publish_review(
                 ("product_id", "=", product.id),
                 ("build", "=", proof.build),
                 ("decision", "!=", False),
-                ("rejection_undone_at", "=", False),
                 ("production_use", "=", production_use),
                 ("client_id", "=", product["client_id"].id),
             ],
@@ -311,6 +310,8 @@ def publish_review(
 
 
 def reusable_decision(review: ReleaseReview) -> bool:
+    if review["reopened_review_id"]:
+        return False
     if review.decision == "reject" or not uses_standing_acceptance(review):
         return True
     move = review._request()  # pyright: ignore[reportPrivateUsage]
@@ -726,7 +727,7 @@ def can_undo_rejection(review: ReleaseReview, actor: int) -> bool:
     return bool(
         review.decision == "reject"
         and not review.temporary_hotfix
-        and not review.rejection_undone_at
+        and not review["reopened_review_id"]
         and review["decided_by_id"].id == actor
         and not review._refusal(accepting=False)  # pyright: ignore[reportPrivateUsage]
         and not was_review_testing_replaced(review)
@@ -734,25 +735,30 @@ def can_undo_rejection(review: ReleaseReview, actor: int) -> bool:
 
 
 def cancel_earlier_acceptance(store: RequestStore, review: ReleaseReview, actor: int) -> None:
-    pending = records(review.env, MoveRequest).search(
-        [
-            ("product_id", "=", review["product_id"].id),
-            ("release_client_id", "=", review["client_id"].id),
-            ("lane", "=", "production"),
-            ("build", "=", review.build),
-            ("stands", "in", [Stands.WAITING, Stands.WORKING]),
-            "|",
-            ("release_review_id", "!=", False),
-            ("rollback_to_id", "!=", False),
-        ]
+    moves = records(review.env, MoveRequest)
+    unsettled = fields.Domain("stands", "in", [Stands.WAITING, Stands.WORKING])
+    earlier = (
+        fields.Domain(
+            [
+                ("product_id", "=", review["product_id"].id),
+                ("release_client_id", "=", review["client_id"].id),
+                ("lane", "=", "production"),
+                ("build", "=", review.build),
+                "|",
+                ("release_review_id", "!=", False),
+                ("rollback_to_id", "!=", False),
+            ]
+        )
+        & unsettled
     )
-    lock_requests(pending)
-    for row in pending.filtered_domain([("stands", "in", [Stands.WAITING, Stands.WORKING])]):
-        if row.stands == Stands.WORKING or row.release_switch_sent or row["rollback_to_id"]:
-            raise ReviewNotReady("Work on this release has already started.", "Lane worker")
-        store.cancel_locked(row, actor)
-        if row.stands != Stands.CANCELLED:
-            raise ReviewNotReady("Wait for the previous release to finish cancelling.", "Lane worker")
+    while pending := moves.search(earlier):
+        lock_requests(pending)
+        for row in pending.filtered_domain(unsettled):
+            if row.stands == Stands.WORKING or row.release_switch_sent or row["rollback_to_id"]:
+                raise ReviewNotReady("Work on this release has already started.", "Lane worker")
+            store.cancel_locked(row, actor)
+            if row.stands != Stands.CANCELLED:
+                raise ReviewNotReady("Wait for the previous release to finish cancelling.", "Lane worker")
 
 
 def undo_rejection(env: api.Environment, number: int) -> Reply:
@@ -766,17 +772,16 @@ def undo_rejection(env: api.Environment, number: int) -> Reply:
         if not can_undo_rejection(review, actor):
             raise Refused(RELEASE_UNDO_ENDED)
         cancel_earlier_acceptance(store, review, actor)
-        review.rejection_undone_at = datetime.now(UTC).replace(tzinfo=None)
         reopened = review.copy(
             {
                 "decision": False,
                 "reason": False,
                 "decided_by_id": False,
                 "decided_at": False,
-                "notice_id": False,
                 "release_now": False,
             }
         )
+        review["reopened_review_id"] = reopened.id
         return Reply(status=200, body={"review": reopened.ids[0], "decision": None, "reopened": True, "next_actor": "Client"})
 
 
@@ -886,6 +891,8 @@ def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_wor
 
 def invitation_review(row: MoveRequest, number: int) -> ReleaseReview:
     review = records(row.env(su=True), ReleaseReview).browse(number).exists()
+    while reopened := review["reopened_review_id"]:
+        review = reopened
     if not review or review["product_id"] != row["product_id"] or not can_read_invitation(row.env, review):
         raise NotFound("No release review is available for this request.")
     return review
@@ -963,11 +970,14 @@ def project_review_answer(env: api.Environment, number: int, answer: dict[str, J
     saved = answer.get("release_review")
     if (
         not isinstance(saved, dict)
-        or type(saved.get("review")) is not int
-        or saved.get("decision")
+        or type(review_number := saved.get("review")) is not int
         or saved.get("waiting") not in (None, "Checking the release review.", "Awaiting approval")
     ):
         return answer
+    if saved.get("decision"):
+        review = records(env, ReleaseReview).sudo().browse(review_number).exists()
+        if not review["reopened_review_id"]:
+            return answer
     try:
         reply = call_operation(env, "release_status", {"number": number, "request": True}, seconds=45)
         status = reply.body if isinstance(reply.body, dict) else {}
@@ -981,7 +991,7 @@ def project_review_answer(env: api.Environment, number: int, answer: dict[str, J
             "Awaiting approval" if status.get("next_actor") else "Could not confirm the release review."
         )
         projected["release_review"] = {
-            "review": saved["review"],
+            "review": status.get("review", review_number),
             "waiting": waiting,
             "next_actor": status.get("next_actor") or "Testing operator",
         }
@@ -993,20 +1003,21 @@ def review_status(env: api.Environment, number: int, *, from_request: bool = Fal
         review = request_review(env, number) if from_request else review_for(env, number)
         if from_request and review.decision:
             return Reply(status=200, body=decision_state(review, env))
-        if from_request and not review["notice_id"]:
+        if from_request and not review["notice_id"] and not review.search_count([("reopened_review_id", "=", review.id)], limit=1):
             return Reply(
                 status=409,
                 body={"error": "The Client has no readable notification destination.", "next_actor": "Control administrator"},
             )
         if wait := review_wait(review, env):
-            return Reply(status=409, body=wait)
+            return Reply(status=409, body=wait | {"review": review.ids[0]} if from_request else wait)
         if review.temporary_hotfix:
             return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
         reading = observe(review.env, review["product_id"], str(review.build))
         if from_request and review.decision:
             return Reply(status=200, body=decision_state(review, env))
         match_review(review, reading)
-        return Reply(status=200, body={"next_actor": str(review["client_id"].name)})
+        ready: dict[str, JsonValue] = {"next_actor": str(review["client_id"].name)}
+        return Reply(status=200, body=ready | {"review": review.ids[0]} if from_request else ready)
     except NotFound as error:
         return Reply(status=404, body={"error": error.description})
     except (ReviewNotReady, RefreshWaiting) as error:
