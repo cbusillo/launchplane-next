@@ -25,13 +25,14 @@ from launchplane.git_host import (
     MergeRefused,
     Publication,
 )
-from launchplane.judge import Work
+from launchplane.judge import Condition, Work
 from launchplane.record import Stands
+from launchplane.running import LaneAnswer, RunningAnswer
 from launchplane.workflow import Publisher
 
 from .. import hosts, inventory, merges, preview_idle
 from ..event_intake import pending_wakes
-from ..preview_idle import preview_link
+from ..preview_idle import PreviewReading, preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
 from ..requests import LaneRegistration, MoveRequest, records
 
@@ -101,7 +102,7 @@ class TestMerges(TransactionCase):
 
     def _open_review(self) -> merges.MergeReceipt:
         self.request.session.uid = self.admin.ids[0]
-        with patch.object(merges, "preview_build", return_value=BUILD):
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
         self.assertEqual(result.outcome, "client_review", result.reason)
         if result.review is None:
@@ -119,7 +120,7 @@ class TestMerges(TransactionCase):
     def _approved(self) -> merges.MergeReceipt:
         client = self._assign_client()
         review = self._open_review()
-        with patch.object(merges, "preview_build", return_value=BUILD):
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertEqual(self._decide(client, review).outcome, "approved")
         return review
 
@@ -148,7 +149,7 @@ class TestMerges(TransactionCase):
 
     def test_the_client_reviews_only_after_the_tested_build_reaches_the_preview(self) -> None:
         self._assign_client()
-        with patch.object(merges, "preview_build", return_value="other-build"):
+        with patch.object(merges, "read_preview", return_value=PreviewReading("other-build")):
             result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
         self.assertEqual(result.next_actor, "Preview worker")
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
@@ -157,7 +158,10 @@ class TestMerges(TransactionCase):
 
     def test_a_paused_preview_asks_the_administrator_to_open_it(self) -> None:
         self._assign_client()
-        with patch.object(merges, "preview_build", return_value=""), patch.object(merges, "is_paused_preview", return_value=True):
+        with (
+            patch.object(merges, "read_preview", return_value=PreviewReading("")),
+            patch.object(merges, "is_paused_preview", return_value=True),
+        ):
             result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
         self.assertEqual(result.next_actor, "Administrator")
         self.assertFalse(pending_wakes(self.env.registry))
@@ -181,12 +185,51 @@ class TestMerges(TransactionCase):
             }
         )
         host = hosts.Host(None, "fixture", "tcp://fixture.example:2376", Path("/fixture"))
-        with patch.object(merges, "preview_build", return_value=""), patch.object(preview_idle, "lane_host", return_value=host):
+        paused = LaneAnswer(
+            product=FIXTURE.product,
+            lane=lane,
+            condition=Condition.PAUSED,
+            work=None,
+            a_move_is_at_work=False,
+            in_maintenance=True,
+            in_maintenance_since=None,
+            findings=[],
+            problems=[],
+            release_under_way=[],
+            left_unfinished=[],
+            parts={},
+        )
+        observation = RunningAnswer(
+            read_at=datetime.now(UTC),
+            instances=[],
+            background_services=[],
+            data_sets=[],
+            networks=[],
+            web_addresses=[],
+            lanes=[paused],
+            requests=[],
+            cancels=[],
+        )
+        snapshot = inventory.Snapshot(
+            observation.model_dump_json().encode(), {}, {(FIXTURE.product, lane): self.product.id}, {}, {}, {}
+        )
+        wakes = [("lane_id", "=", registration.id), ("work", "=", Work.END_MAINTENANCE)]
+        with (
+            patch.object(hosts, "lane_host", return_value=host),
+            patch.object(preview_idle, "lane_host", return_value=host),
+            patch.object(inventory, "read_from_host", return_value=replace(snapshot, lanes={})) as read,
+        ):
+            self._decide(client, review)
+            read.side_effect = inventory.InventoryUnavailable("Fixture unavailable")
+            self._decide(client, review, approve=False)
+            self.assertFalse(moves.search_count(wakes))
+            read.side_effect = None
+            read.return_value = snapshot
             answers = [self._decide(client, review, approve=approve) for approve in (True, False)]
         self.assertEqual([result.status for result in answers], [HTTPStatus.CONFLICT, HTTPStatus.CONFLICT])
         self.assertFalse(review["approved_by_id"] or review["declined_by_id"] or review.finished)
-        self.assertEqual(moves.search_count([("lane_id", "=", registration.id), ("work", "=", Work.END_MAINTENANCE)]), 1)
-        with patch.object(merges, "preview_build", return_value=BUILD):
+        self.assertEqual(moves.search_count(wakes), 1)
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
 
     def test_an_odoo_clients_review_uses_the_products_declared_publisher(self) -> None:
@@ -212,7 +255,7 @@ class TestMerges(TransactionCase):
         self.product.public_address = "https://merge-site.example"
         records(self.env, LaneRegistration).create({"product_id": self.product.id, "name": "production"})
         self.product.production_use = PRELAUNCH
-        with patch.object(merges, "preview_build", return_value=BUILD):
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             result = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
         self.assertIsNone(result.review)
         self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
@@ -234,7 +277,7 @@ class TestMerges(TransactionCase):
         later = replace(CHANGE, number=CHANGE.number + 1)
         self.host.change.return_value = later
         admin = self.env(user=self.admin.ids[0], su=False)
-        with patch.object(merges, "preview_build", return_value=BUILD):
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             other = merges.prepare_client_review(admin, FIXTURE.product, later.number)
             if other.review is None:
                 raise AssertionError(other.reason)
@@ -249,7 +292,7 @@ class TestMerges(TransactionCase):
         client = self._assign_client()
         review = self._open_review()
         for serving, submitted in ((BUILD, "wrong"), ("new", BUILD), ("", BUILD), (None, BUILD)):
-            with patch.object(merges, "preview_build", return_value=serving):
+            with patch.object(merges, "read_preview", return_value=PreviewReading(serving)):
                 self.assertEqual(self._decide(client, review, build=submitted).status, HTTPStatus.CONFLICT)
         self.assertFalse(review["approved_by_id"])
         self.assertFalse(self._merge().landed)
@@ -258,14 +301,14 @@ class TestMerges(TransactionCase):
     def test_decline_and_reassignment_never_supply_approval(self) -> None:
         client = self._assign_client()
         review = self._open_review()
-        with patch.object(merges, "preview_build", return_value=BUILD):
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertEqual(self._decide(client, review, approve=False).outcome, "declined")
             self.assertEqual(self._decide(client, review).status, HTTPStatus.CONFLICT)
         self.assertEqual(self._merge().status, HTTPStatus.CONFLICT)
         fresh = self._open_review()
         self.assertNotEqual(fresh, review)
         self.assertFalse(fresh["approved_by_id"])
-        with patch.object(merges, "preview_build", return_value=BUILD):
+        with patch.object(merges, "read_preview", return_value=PreviewReading(BUILD)):
             self.assertEqual(self._decide(client, fresh).outcome, "approved")
         self.product["client_id"] = self.env.ref("base.public_user")["partner_id"].id
         self.assertEqual(self._decide(client, fresh).status, HTTPStatus.NOT_FOUND)

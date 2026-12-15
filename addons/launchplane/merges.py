@@ -34,7 +34,7 @@ from . import hosts, inventory
 from .controllers import browser_problem, current, json_response, prefers_html
 from .event_intake import keep_wake
 from .people import has_group, is_director_client, visible_products
-from .preview_idle import is_paused_preview, pending_idle_pause, preview_link, queue_wake
+from .preview_idle import PreviewReading, describe_preview, is_paused_preview, pending_idle_pause, preview_link, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
 from .store import RequestStore
@@ -183,16 +183,16 @@ def matches_review(host: MergeHost, review: MergeReceipt, change: Change, base: 
     return review.target == change.target and host.same_change(str(review.base), str(review.head), base, change.head)
 
 
-def preview_build(env: api.Environment, product: Product, number: int) -> str | None:
+def read_preview(env: api.Environment, product: Product, number: int) -> PreviewReading:
     lane = str(product.name), f"preview-{number}"
     try:
         target = hosts.lane_host(env, *lane)
         if target is None:
-            return None
+            return PreviewReading(None)
         snapshot = inventory.read_from_host(env, visible_products(env), target)
     except ContainerHostError, inventory.InventoryUnavailable:
-        return None
-    return snapshot.serving_builds.get(lane, "") if snapshot.lanes.get(lane) == product.id else ""
+        return PreviewReading(None)
+    return describe_preview(env, product, lane[1], snapshot)
 
 
 def needs_open_preview(env: api.Environment, product: Product, number: int) -> bool:
@@ -266,7 +266,7 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
             base = host.merge_base(change)
             existing = current_review(env, fixture, number)
             unchanged = bool(existing and not existing.finished and matches_review(host, existing, change, base))
-        serving = preview_build(env, row, number)
+        serving = read_preview(env, row, number).build
         if serving is None:
             return waiting("The preview host did not answer. Retry when it responds.", "Launchplane")
         if serving != publication.build:
@@ -557,9 +557,8 @@ def record_decision(env: api.Environment, number: int, *, approve: bool) -> Resu
     return Result("declined", "The Client declined this preview.", "Change author", status=HTTPStatus.OK)
 
 
-def wait_for_preview(env: api.Environment, product: Product, number: int, *, host_answered: bool) -> Result:
-    lane = f"preview-{number}"
-    if host_answered and is_paused_preview(env, product.ids[0], lane) and queue_wake(env, product, lane):
+def wait_for_preview(env: api.Environment, product: Product, number: int, *, paused: bool) -> Result:
+    if paused and queue_wake(env, product, f"preview-{number}"):
         return waiting(PREVIEW_WAKING, "Preview worker")
     return waiting(PREVIEW_NOT_READY, "Client")
 
@@ -577,10 +576,10 @@ def decide_review(env: api.Environment, number: int, head: str, build: str, *, a
         if review.finished:
             return waiting(REVIEW_ENDED, "Client")
         product = review["product_id"].with_env(env)
-        serving = preview_build(env, product, review.change)
-        if not serving:
-            return wait_for_preview(env, product, review.change, host_answered=serving is not None)
-        if serving != build:
+        observed = read_preview(env, product, review.change)
+        if not observed.build:
+            return wait_for_preview(env, product, review.change, paused=observed.paused)
+        if observed.build != build:
             return waiting(CHANGED_PREVIEW)
         with env.registry.cursor() as cursor:
             return record_decision(env(cr=cursor), number, approve=approve)

@@ -64,6 +64,12 @@ class PreviewComment:
         return f"{link}\n\n{status}\n\n<details><summary>Technical details</summary>\n\nBuild `{digest}`\n\n</details>"
 
 
+@dataclass(frozen=True)
+class PreviewReading:
+    build: str | None
+    paused: bool = False
+
+
 def pending_idle_pause(env: api.Environment, product: int, lane: str) -> bool:
     return bool(
         records(env, MoveRequest).search_count(
@@ -131,6 +137,7 @@ def queue_idle_pause(store: RequestStore, product: str, lane: str, cutoff: datet
 def pending_preview_move(env: api.Environment, product: int, lane: str) -> MoveRequest:
     return records(env, MoveRequest).search(
         [("product_id", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WAITING, Stands.WORKING])],
+        order="id desc",
         limit=1,
     )
 
@@ -344,12 +351,19 @@ def preview_product(env: api.Environment, product: str, lane: str) -> Product:
 
 
 def preview_state(env: api.Environment, product: Product, lane: str) -> tuple[bool, bool]:
-    snapshot = inventory.read_snapshot(env)
+    observed = describe_preview(env, product, lane, inventory.read_snapshot(env))
+    return bool(observed.build), observed.paused
+
+
+def describe_preview(env: api.Environment, product: Product, lane: str, snapshot: inventory.Snapshot) -> PreviewReading:
     key = str(product.name), lane
     if snapshot.lanes.get(key) != product.id:
-        return False, False
+        return PreviewReading("")
+    build = snapshot.serving_builds.get(key, "")
+    if build:
+        return PreviewReading(build)
     reading = RunningAnswer.model_validate_json(snapshot.body)
-    return bool(snapshot.serving_builds.get(key)), paused_preview(env, reading, product.ids[0], key)
+    return PreviewReading("", paused_preview(env, reading, product.ids[0], key))
 
 
 def paused_preview(env: api.Environment, reading: RunningAnswer, product_id: int, key: tuple[str, str]) -> bool:
