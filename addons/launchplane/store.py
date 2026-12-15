@@ -1872,19 +1872,23 @@ class RequestStore:
             if not row:
                 return None
             lock_requests(row)
-            if row.stands not in ENDED and not row.cancel_asked_at:
-                now = datetime.now(UTC).replace(tzinfo=None)
-                values: dict[str, Any] = {
-                    "cancel_asked_at": now,
-                    "cancel_asked_by_id": by,
-                    "cancel_asked_by": self.gate.clean(env["res.users"].browse(by)["login"] or None),
-                    "retry_at": False,
-                }
-                if row.stands == "waiting":
-                    row.record_end(Stands.CANCELLED, values | {"answer": PutBack().model_dump()}, at=now)
-                else:
-                    row.write(values)
+            self.cancel_locked(row, by)
             return as_request(row)
+
+    def cancel_locked(self, row: MoveRequest, by: int) -> None:
+        if row.stands in ENDED or row.cancel_asked_at:
+            return
+        now = datetime.now(UTC).replace(tzinfo=None)
+        values: dict[str, Any] = {
+            "cancel_asked_at": now,
+            "cancel_asked_by_id": by,
+            "cancel_asked_by": self.gate.clean(row.env["res.users"].browse(by)["login"] or None),
+            "retry_at": False,
+        }
+        if row.stands == Stands.WAITING:
+            row.record_end(Stands.CANCELLED, values | {"answer": PutBack().model_dump()}, at=now)
+        else:
+            row.write(values)
 
     def cancel_asked(self, request: int) -> bool:
         with self.transaction() as env:

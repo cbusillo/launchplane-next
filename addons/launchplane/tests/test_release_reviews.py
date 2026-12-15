@@ -70,10 +70,10 @@ from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, client_time, records
-from ..reviews import ReleaseReview
+from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
-from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, set_testing_hold, try_lane_turn
+from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, lock_requests, set_testing_hold, try_lane_turn
 from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
@@ -2402,6 +2402,92 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(answer.status_code, 200, answer.text)
         self.assertEqual((answer.json()["reason"], answer.json()["request"]), (reason, None))
 
+    def test_host_failure_during_rejection_leaves_one_incident_on_director_home(self) -> None:
+        director = self._director()
+        director.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
+        note = "My unsaved rejection note"
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "rejection_store", side_effect=ContainerHostError("Private host detail")),
+        ):
+            for _ in range(2):
+                reply = self._post("reject", reason=note)
+                self.assertEqual(reply.status_code, 503)
+                self.assertTrue(reply.json().get("incident_reported"))
+                self.assertNotIn("Private host detail", reply.text)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        self.assertFalse(review.decision)
+        self.assertFalse(review.reason)
+
+        self._sign_in(director)
+        self.assertEqual(self._home_product()["incidents"], review["testing_id"].ids)
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self.assertEqual(self._post("reject", reason=note).status_code, 200)
+        self._sign_in(director)
+        self.assertFalse(self._home_product()["incidents"])
+
+    def _home_product(self) -> dict[str, Any]:
+        dashboard = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            "/web/dataset/call_kw",
+            json={"params": {"model": "launchplane.product", "method": "home_dashboard", "args": [], "kwargs": {}}},
+        ).json()["result"]
+        return next(row for row in dashboard["rows"] if row["id"] == self.product.id)
+
+    def test_rejection_outage_links_to_the_reviewed_products_helpdesk_after_alerting(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        client = self.client["partner_id"]
+        client["tz"] = "America/New_York"
+        testing = review["testing_id"]
+        testing["release_client_id"] = self.other["partner_id"].id
+        self.assertFalse(testing.with_user(self.client).has_access("read"))
+        other = records(self.env, Product).create(
+            {"name": "another-product", "client_id": self.client["partner_id"].id, "responsible_id": self.env.uid}
+        )
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", wraps=self._socket) as operation,
+            patch.object(release_reviews, "rejection_store", side_effect=ContainerHostError("Host unavailable")),
+        ):
+            with patch.object(release_reviews, "record_rejection_incident", return_value=False):
+                unconfirmed = self._post("reject", reason="Keep this version", accept="text/html")
+            operation.reset_mock()
+            reported = self._post("reject", reason="Keep this version", accept="text/html")
+        operation.assert_called_once()
+        self.assertEqual(reported.status_code, 503)
+        pending = document_fromstring(reported.content)
+        sent = pending.find(".//section/p/time")
+        created = review["create_date"]
+        if sent is None or not isinstance(created, datetime):
+            raise AssertionError("The release card did not show when it was sent.")
+        self.assertEqual(sent.text_content(), client_time(client, created, compact=True))
+        alert = pending.find(".//*[@role='alert']")
+        if alert is None:
+            raise AssertionError("The rejection page had no alert.")
+        (contact,) = (href for link in alert.findall(".//a") if (href := link.get("href")) and href != "/release-reviews")
+        self.assertNotIn(contact, unconfirmed.text)
+        form = self.url_open(contact)  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+        self.assertEqual(form.status_code, 200)
+        page = document_fromstring(form.content)
+        teams = [value for option in page.findall(".//select[@name='team']/option") if (value := option.get("value"))]
+        self.assertEqual(teams, [str(self.product["team_id"].id)])
+        filing = page.find(".//input[@name='filing_key']")
+        if filing is None:
+            raise AssertionError("The product contact link did not open a ticket form.")
+        refused = self.url_open(  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+            "/submitted/ticket",
+            data={
+                "csrf_token": self.csrf_token(),
+                "filing_key": filing.get("value"),
+                "product": self.product.id,
+                "team": other["team_id"].id,
+                "subject": "Could not reject a release",
+                "description": "The site did not answer.",
+            },
+        )
+        self.assertEqual(refused.status_code, 400)
+
     def test_standing_product_is_absent_from_review_page_and_refuses_decision(self) -> None:
         self._sign_in(self.client)
         page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
@@ -2471,7 +2557,8 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(perform_for_actor(self.env(user=actor), call).status, 401)
         decide.assert_not_called()
 
-    def test_rejecting_a_second_review_blocks_the_queued_build(self) -> None:
+    def test_undo_rejection_does_not_resume_the_earlier_accepted_build(self) -> None:
+        source = "https://github.com/fixture/site/pull/7"
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
@@ -2480,15 +2567,57 @@ class TestReleaseReviews(HttpCase):
             accepted = self._post("accept")
             self.assertEqual(accepted.status_code, 202, accepted.text)
             another = release_reviews.prepare_review(self.env, self.product, BUILD, "Another invitation")
+            records(self.env, ReleaseReview).browse(another).source_link = source
             refused = self._post("accept", number=another)
             self.assertEqual(self._post("reject", number=another, reason="Keep the current build").status_code, 200)
         self.assertEqual(refused.status_code, 409, refused.text)
         row = records(self.env, MoveRequest).browse(accepted.json()["request"])
         self.assertEqual(row.stands, "waiting")
         self.product.write({"releases_held": True})
-        self.assertIn("rejected", self.store.release_permission(str(row.generation)) or "")
+        self.assertEqual(self.store.release_permission(str(row.generation)), RELEASE_REJECTED)
         self.product.write({"releases_held": False})
-        self.assertIn("rejected", self.store.release_permission(str(row.generation)) or "")
+        self.assertEqual(self.store.release_permission(str(row.generation)), RELEASE_REJECTED)
+
+        row.write({"stands": Stands.WORKING})
+        with patch.object(release_reviews, "call_operation", self._socket):
+            busy = self._post("undo_rejection", number=another)
+            self.assertEqual(busy.status_code, 409, busy.text)
+
+            def retry_before_lock(rows: models.BaseModel) -> None:
+                if row.id in rows.ids and not row["replaced_by_id"]:
+                    row.record_end(Stands.FAILED)
+                    row.flush_recordset(["stands"])
+                    self.store.replace_release(row)
+                lock_requests(rows)
+
+            with patch.object(release_reviews, "lock_requests", side_effect=retry_before_lock):
+                undone = self._post("undo_rejection", number=another)
+            self.assertEqual(undone.status_code, 200, undone.text)
+            self.assertEqual(self._post("reject", number=another, reason="Keep the current build").status_code, 409)
+        row.invalidate_recordset()
+        rejected = records(self.env, ReleaseReview).browse(another)
+        reopened = records(self.env, ReleaseReview).browse(undone.json()["review"])
+        self.assertEqual(rejected.decision, "reject")
+        self.assertFalse(reopened.decision)
+        self.assertEqual((reopened.build, reopened["testing_id"]), (rejected.build, rejected["testing_id"]))
+        self.assertEqual(row["replaced_by_id"]["stands"], Stands.CANCELLED)
+        self.assertFalse(records(self.env, MoveRequest).search_count([("release_review_id", "=", reopened.id)]))
+        intent = self._testing_request(BUILD)
+        intent.write(
+            {
+                "stands": Stands.DONE,
+                "release_source": source,
+                "answer": {"release_review": {"review": another, "decision": "reject"}},
+            }
+        )
+        self.assertEqual(release_reviews.request_review(self.env(user=self.client.ids[0], su=False), intent.ids[0]), reopened)
+        published = release_reviews.publish_review(self.env, self.product, self.reading, "New invoice layout", intent=intent)
+        self.assertEqual(published, reopened)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            self.assertEqual(self._post("accept", number=reopened.ids[0]).status_code, 202)
 
     def test_rejection_is_refused_after_dispatch_even_without_a_host_reply(self) -> None:
         self._sign_in(self.client)

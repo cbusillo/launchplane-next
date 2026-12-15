@@ -2,10 +2,11 @@
     <t t-name="launchplane.HomeNav" t-inherit="web.NavBar" t-inherit-mode="extension">
         <xpath expr="//div[hasclass('o_menu_systray')]" position="before">
             <nav class="lp_home_nav" aria-label="Launchplane shortcuts">
-                <a href="/odoo/launchplane-products">Products</a>
-                <a href="/release-reviews">Releases</a>
+                <t t-set="nativeSections" t-value="this.ui.isSmall ? [] : this.currentAppSections.map((section) => section.xmlid)"/>
+                <a t-if="!nativeSections.includes('launchplane.menu_products')" href="/odoo/launchplane-products">Products</a>
+                <a t-if="!nativeSections.includes('launchplane.menu_release_reviews')" href="/release-reviews">Releases</a>
                 <a href="/odoo/helpdesk-tickets">Helpdesk</a>
-                <a href="/odoo/launchplane-hosts">Hosts</a>
+                <a t-if="!nativeSections.includes('launchplane.menu_hosts')" href="/odoo/launchplane-hosts">Hosts</a>
             </nav>
         </xpath>
     </t>
@@ -76,6 +77,10 @@
                 <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
                 <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/>
                 <span class="lp_home_muted"><t t-out="cell.request.actor"/> acts next</span>
+            </p>
+            <p t-foreach="row.incidents || []" t-as="incident" t-key="incident" class="lp_home_request">
+                <a t-attf-href="/odoo/launchplane-requests/{{incident}}">A host did not answer when checking a release rejection</a>
+                <span class="lp_home_muted">Director acts next</span>
             </p>
             <div t-att-id="'lp_home_detail_' + group + '_' + row.id" t-att-hidden="this.state.open !== row.id" class="lp_home_detail">
                 <div t-foreach="row.facts || []" t-as="fact" t-key="fact_index" class="lp_home_fact" t-att-data-tone="fact.tone">

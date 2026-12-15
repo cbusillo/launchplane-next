@@ -11,7 +11,7 @@ The home screen is a dashboard, not a to-do list.
 - Under the product name, Prelaunch and First live release identify sites still preparing for real use. The production check shows whether the site answers independently.
 - A row opens in place. It shows what needs deciding (a fact line plus buttons), production history, health (uptime, last verified backup, last check), and links.
 - On a phone, products needing a look come first, worst first, as cards. Everything else is one line each under Calm.
-- Home keeps Odoo's full top bar and app navigation. Products, Releases, Helpdesk, and Hosts are shortcuts in the top bar. Odoo's activity clock carries personal to-dos.
+- Home keeps Odoo's full top bar and app navigation. Helpdesk has a shortcut. Products, Releases, and Hosts have shortcuts when their app menu entries are absent from the bar. Odoo's activity clock carries personal to-dos.
 
 The accepted mockup is revision 4 on the [Launchplane home mockups](https://claude.ai/artifact/2kB77Fh5Um8dHU6g2zRBny#artboard-A4Bad) canvas. Rows 1 to 4 there show what was tried and rejected.
 
