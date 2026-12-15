@@ -1,6 +1,7 @@
 import logging
 import signal
 from contextlib import ExitStack
+from pathlib import Path
 from threading import Event, Thread
 from types import FrameType
 from typing import TYPE_CHECKING, cast
@@ -57,15 +58,15 @@ class LaneWorker(Command):
             if window.stopped:
                 number = window.request()
                 if number is None:
-                    log.error("The lane worker stopped at its crash limit. No single request could be identified.")
-                else:
-                    log.error("The lane worker stopped at its crash limit while handling request %s.", number)
+                    raise SystemExit("The lane worker reached its crash limit without a single recurring request. Restarting.")
+                log.error("The lane worker stopped at its crash limit while handling request %s.", number)
                 return
             load_server_wide_modules()
-            LaneWorker.serve(database, rehearsal=rehearsal)
+            while LaneWorker.serve(database, rehearsal=rehearsal):
+                log.info("Host credentials changed. Reopening lane worker connections.")
 
     @staticmethod
-    def serve(database: str, *, rehearsal: bool = False) -> None:
+    def serve(database: str, *, rehearsal: bool = False) -> bool:
         if TYPE_CHECKING:
             from ..boundary import process_secrets
             from ..event_intake import run_wakes
@@ -103,20 +104,24 @@ class LaneWorker(Command):
                 source_events = Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True)
                 source_events.start()
                 shutdown.callback(source_events.join)
+                public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
+                public_checks.start()
+                shutdown.callback(public_checks.join)
                 shutdown.callback(stopped.set)
-                Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True).start()
             workers: dict[int | None, list[Thread]] = {}
+            credentials: dict[Path, Path] = {}
             unreachable: set[int] = set()
-            while not stopped.is_set():
+            while not stopped.is_set() and not any(current.resolve() != installed for current, installed in credentials.items()):
                 if source_events is not None and not source_events.is_alive():
                     raise SystemExit("The source event processor stopped unexpectedly. Check the worker log.")
                 hosts = discover_hosts(registry, set(workers), unreachable)
                 for target in hosts:
                     try:
+                        installed = target.credentials.resolve()
                         host = target.connect(process_secrets)
                     except ContainerHostError:
                         continue
-                    shutdown.callback(host.client.close)
+                    shutdown.callback(host.close)
                     store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
                     proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
                     lanes = BedLanes(host, proxy, store, rehearsal=rehearsal)
@@ -126,6 +131,8 @@ class LaneWorker(Command):
                         shutdown.callback(thread.join)
                     shutdown.callback(worker.stop)
                     workers[target.id] = threads
+                    credentials[target.credentials] = installed
                 if any(not thread.is_alive() for threads in workers.values() for thread in threads):
                     raise SystemExit("An executor thread stopped unexpectedly. Check the worker log.")
                 stopped.wait(SECONDS_BETWEEN_LOOKS)
+            return not stopped.is_set()

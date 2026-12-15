@@ -394,6 +394,13 @@ class ContainerHost:
         client = docker.DockerClient(base_url=address, tls=tls, version=DOCKER_API_VERSION, timeout=ANSWER_TIMEOUT_SECONDS)
         return cls(client, address, secrets=secrets, storage_root=storage_root, restricted=role in ("web", "inventory"))
 
+    def close(self) -> None:
+        try:
+            if self.guest_backup is not None:
+                self.guest_backup.session.close()
+        finally:
+            self.client.close()
+
     def list_marked(self, kind: Literal["containers", "volumes"], lane: Lane | str | None, *, secrets_only: bool = False) -> object:
         if isinstance(lane, str):
             marks: str | list[str] = f"{PRODUCT_LABEL}={lane}"
