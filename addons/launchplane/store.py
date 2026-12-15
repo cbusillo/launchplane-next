@@ -146,6 +146,26 @@ def waits_for_release_window(row: MoveRequest) -> bool:
     return row.lane == "production" and row.waiting_for == "Release window" and not row.release_switch_sent
 
 
+def was_review_testing_replaced(review: ReleaseReview) -> bool:
+    invited = review["invited_at"]
+    if not isinstance(invited, datetime):
+        return False
+    return bool(
+        records(review.env, MoveRequest).search_count(
+            [
+                ("product_id", "=", review["product_id"].id),
+                ("lane", "=", "testing"),
+                ("id", "!=", review["testing_id"].id),
+                ("work", "in", [Work.MOVE, Work.REFRESH]),
+                ("stands", "=", Stands.DONE),
+                ("release_verdict", "=", Verdict.COMMITTED),
+                ("ended_at", ">", invited),
+            ],
+            limit=1,
+        )
+    )
+
+
 def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: MoveRequest | None = None) -> tuple[str, str] | None:
     requests = records(env, MoveRequest)
     active = requests.search(
@@ -168,7 +188,13 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
     if intent.retry_at:
         return "Waiting for the requested release review to open.", str(intent.waiting_for or "Lane worker")
     review = current_review(records(env, ReleaseReview), product, product["client_id"])
-    if review and not uses_standing_acceptance(review) and not review.decision and not review.temporary_hotfix:
+    if (
+        review
+        and not uses_standing_acceptance(review)
+        and not review.decision
+        and not review.temporary_hotfix
+        and not was_review_testing_replaced(review)
+    ):
         from .release_reviews import review_backup_expired, review_wait
 
         waiting = review_wait(review, env, include_lane_work=False)
