@@ -8,6 +8,7 @@ from markupsafe import Markup
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
 from odoo.http import request
+from odoo.orm.utils import SUPERUSER_ID
 from werkzeug.exceptions import Forbidden, NotFound
 
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
@@ -185,7 +186,7 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
     with reading.store.transaction() as transaction:
         product = reading.store.registration(transaction, reading.proof.product, reading.proof.registration)
         review_lock(product)
-        review = publish_review(transaction, product, reading, changes)
+        review = publish_review(transaction(user=env.uid, su=True), product, reading, changes)
         return review.ids[0]
 
 
@@ -1015,17 +1016,41 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
     )
 
 
-def release_title(row: ReleaseReview) -> str:
+def linked_release_title(row: ReleaseReview) -> str:
     if not row.source_link:
         return ""
     try:
         source = RequestStore.description(row["product_id"]).publishing_source
-        if source is None:
-            return ""
-        body = linked_change_body(source.repository, str(row.source_link))
-        return note_title(client_note(body or ""))
+        if source is not None:
+            body = linked_change_body(source.repository, str(row.source_link))
+            if body is not None:
+                return note_title(client_note(body))
     except GitHostError, ProductError:
         return ""
+    return ""
+
+
+@dataclass(frozen=True)
+class ReleaseNote:
+    title: str
+    summary: str
+
+
+def release_note(row: ReleaseReview) -> ReleaseNote:
+    summary = str(row.changes or "").strip()
+    if row.temporary_hotfix:
+        return ReleaseNote("", summary)
+    saved_title = note_title(summary)
+    title = linked_release_title(row) or saved_title
+    if title == saved_title:
+        summary = summary.partition("\n")[2].strip()
+    return ReleaseNote(title, summary)
+
+
+def human_name(user: models.BaseModel) -> str:
+    if not user or user.id == SUPERUSER_ID or has_group(user.env(user=user.ids[0], su=False), "launchplane.group_agent"):
+        return ""
+    return str(user["name"] or "")
 
 
 def render_review(*, number: int | None = None, reply: Reply | None = None) -> http.Response:
@@ -1050,7 +1075,10 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
     decided = {row.id: decision_request(row) for row in shown if row.decision}
     context = {
         "reviews": shown,
-        "titles": {row.ids[0]: release_title(row) for row in shown},
+        "notes": {row.ids[0]: release_note(row) for row in shown},
+        "requesters": {row.ids[0]: human_name(row["asked_by_id"]) for row in shown},
+        "senders": {row.ids[0]: human_name(row["relayed_by_id"]) for row in shown},
+        "client_time": client_time,
         "error": client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
         "requests": {number: move.id for number, move in decided.items()},
         "retry_rejections": {row.id for row in shown if can_retry_rejection(row, current.env.uid)},

@@ -213,15 +213,16 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=self.reading),
         ):
-            opening = (datetime.now(UTC) + timedelta(days=1)).replace(hour=22, minute=0, second=0, microsecond=0)
+            opening = (datetime.now(UTC) + timedelta(days=1)).replace(hour=22, minute=0, second=0, microsecond=123456)
             with patch.object(ReleaseReview, "_release_at", return_value=opening):
                 scheduled = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             self.assertEqual(scheduled.status_code, 200)
             scheduled_review = document_fromstring(scheduled.content)
             self.assertFalse(scheduled_review.findall(".//section/aside"))
             self.assertTrue(scheduled_review.findall(".//button[@value='release_now']"))
-            (release_time,) = scheduled_review.findall(".//time[@datetime]")
-            self.assertEqual(release_time.get("datetime"), opening.isoformat())
+            release_time = scheduled_review.find(f".//time[@datetime='{opening.replace(microsecond=0).isoformat()}']")
+            if release_time is None:
+                raise AssertionError("The card has no scheduled release time.")
             local = opening.astimezone(ZoneInfo("America/New_York"))
             self.assertIn(local.strftime("%I:%M %p").lstrip("0"), release_time.text_content())
             contact.write({"launchplane_release_calendar_id": False})
@@ -2406,7 +2407,7 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(response.status_code, 404)
         self.assertIn("error", response.json())
 
-    def test_release_heading_uses_the_linked_pull_requests_current_note(self) -> None:
+    def test_linked_release_uses_the_live_name_or_falls_back_to_its_own_note(self) -> None:
         self.product.description = ODOO_DESCRIPTION
         source = self.store.description(self.product).publishing_source
         if source is None:
@@ -2434,9 +2435,22 @@ class TestReleaseReviews(HttpCase):
             detail.drop_tree()
             self.assertNotIn(number_label, page.text_content())
 
+            updated_title = "Order totals now include taxes and shipping"
+            updated_summary = "The checkout recap shows each charge."
+            review.changes = f"{updated_title}\n{updated_summary}"
+            change.body = f"## Client test notes\n{updated_title}\nOur idea"
+            updated = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(updated.findtext(".//section/h2"), updated_title)
+            self.assertEqual(updated.text_content().count(updated_title), 1)
+            self.assertIn(updated_summary, updated.text_content())
+
+            stored_title = "The repair form adds a pickup field."
+            review.changes = stored_title
             change.body = "## Engineering\nPrivate heading"
             missing = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
-            self.assertNotEqual(missing.findtext(".//section/h2"), title)
+            self.assertEqual(missing.findtext(".//section/h2"), stored_title)
+            self.assertEqual(missing.text_content().count(stored_title), 1)
+            self.assertIsNone(missing.find(".//section/h3"))
             self.assertNotIn("Private heading", missing.text_content())
             self.assertTrue(missing.findall(".//button[@value='accept']"))
 
@@ -2449,6 +2463,71 @@ class TestReleaseReviews(HttpCase):
             review.source_link = "https://github.com/other/site/pull/37"
             self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
             reader.assert_not_called()
+
+    def test_release_summary_omits_the_first_line_used_as_its_heading(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.source_link = "https://github.com/owner/site/issues/41"
+        title = "The repair form shows a pickup date"
+        summary = "This also updates the printout."
+        review.changes = f"{title}\n{summary}"
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(page.findtext(".//section/h2"), title)
+        self.assertEqual(page.text_content().count(title), 1)
+        self.assertIn(summary, page.text_content())
+
+    def test_release_card_shows_the_opener_and_times_in_the_client_contact_zone(self) -> None:
+        reviews = records(self.env, ReleaseReview)
+        reviews.browse(self.number).unlink()
+        opener = self.env.ref("base.user_admin")
+        with (
+            patch.object(release_reviews, "observe", return_value=self.reading),
+            patch.object(release_reviews, "try_lane_turn", return_value=True),
+        ):
+            number = release_reviews.prepare_review(opener.env(user=opener, su=False), self.product, BUILD, "New layout")
+        review = reviews.browse(number)
+        sent = datetime(2026, 12, 15, 6, 33, 47, 123456, tzinfo=UTC)
+        self.env.cr.execute(  # pyright: ignore[reportUnknownMemberType]
+            "UPDATE launchplane_release_review SET create_date = %s WHERE id = %s", (sent.replace(tzinfo=None), number)
+        )
+        review.invalidate_recordset(["create_date"])
+        contact = self.client["partner_id"]
+        contact.tz = "America/New_York"
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(fields.Datetime, "now", return_value=sent.replace(tzinfo=None)),
+        ):
+            page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            card = page.find(".//section")
+            if card is None:
+                raise AssertionError("The release card is missing.")
+            self.assertIn(opener["name"], card.text_content())
+            time = page.find(".//section//time")
+            if time is None:
+                raise AssertionError("The card has no sent time.")
+            self.assertEqual(" ".join(time.text_content().split()), "Dec 15, 1:33 AM")
+            self.assertEqual(datetime.fromisoformat(time.get("datetime", "")), sent.replace(microsecond=0))
+
+            contact.tz = "America/Los_Angeles"
+            # noinspection PyUnnecessaryCast
+            agent = cast(models.BaseModel, new_test_user(self.env, login="release-card-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+            for actor in (self.env.ref("base.user_root"), agent):
+                review.write({"asked_by_id": actor.id})
+                page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+                self.assertNotIn(actor["name"], page.text_content())
+                local_time = page.findtext(".//section//time", default="")
+                self.assertEqual(" ".join(local_time.split()), "Dec 14, 10:33 PM")
+
+        contact.tz = False
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(fields.Datetime, "now", return_value=sent.replace(year=2027, tzinfo=None)),
+        ):
+            page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+        local_time = page.findtext(".//section//time", default="")
+        self.assertEqual(" ".join(local_time.split()), "Dec 15, 2026, 6:33 AM UTC")
 
     def test_a_new_build_replaces_the_only_open_invitation(self) -> None:
         newer = f"fixture@sha256:{'c' * 64}"
@@ -2813,6 +2892,10 @@ class TestReleaseReviews(HttpCase):
                     decided=Verdict.COMMITTED,
                 )
                 notice.assert_called_once()
+                page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+                self.assertIsNotNone(page.find(".//section/h3"))
+                self.assertEqual(page.findtext(".//section/div"), values["reason"])
+                self.assertNotEqual(page.findtext(".//section/h2"), values["reason"])
                 active = source.model_copy(update={"build": BASELINE, "generation": row.generation, "data_set": "hotfix-data"})
 
                 def confirm(_env: api.Environment, _product: Product) -> tuple[RunningInstance, bool]:
