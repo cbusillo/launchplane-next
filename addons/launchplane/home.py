@@ -20,6 +20,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
+from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import confirm_outcome, post_notice
 from launchplane.host_backup import control_backup_subject, read_status
@@ -290,6 +291,18 @@ def request_problem(label: str, move: MoveRequest) -> Surface:
     return Surface(label, reason, move.ids[0], move.next_actor or "Control administrator")
 
 
+def move_surface(move: MoveRequest) -> Surface | None:
+    if not move:
+        return None
+    if move.waiting_for == OutsideWriterWaiting.operator and move.next_actor == move.waiting_for:
+        return request_problem("Waiting", move)
+    if move.overdue or move.needs_operator:
+        return request_problem("Stuck", move)
+    if move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH):
+        return Surface("Deploying")
+    return None
+
+
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
     address = check.address if check else None
     paused = check and check.paused
@@ -297,10 +310,8 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
         return Surface("Paused")
     if not paused and address and address.answers is False and not address.shows_back_soon_page:
         return Surface("Down", "Site unreachable")
-    if move and (move.overdue or move.needs_operator):
-        return request_problem("Stuck", move)
-    if move and move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH):
-        return Surface("Deploying")
+    if surface := move_surface(move):
+        return surface
     if unread:
         return Surface("Stuck", "Host check unavailable")
     if failed:
