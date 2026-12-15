@@ -63,7 +63,7 @@
                             <p t-if="no_window">We can’t find a time after hours in the next 15 days. Ask us to check your business hours.</p>
                             <p t-elif="scheduled">If you accept now, the release is scheduled for
                                 <time t-att-datetime="release_schedules[row.id].isoformat()" t-out="release_times[row.id]"/>.</p>
-                            <p t-else="">You’re outside business hours now. If you accept now, the release starts right away.</p>
+                            <p t-else="">If you accept now, the release starts right away.</p>
                         </t>
                         <p>Your answer applies to this exact version.</p>
                         <form method="post" t-attf-action="/release-reviews/#{row.id}/decision">
