@@ -336,6 +336,14 @@ def check_publisher(asked: Asked, description: Product, source: Publisher | None
             raise Refused("The publisher changed during verification. Retry the move.")
 
 
+def lane_request_domain(product_id: int, lane: str) -> fields.Domain:
+    return fields.Domain([("product_id", "=", product_id), ("lane", "=", lane)])
+
+
+def active_lane_request_domain(product: str, lane: str) -> fields.Domain:
+    return fields.Domain([("product", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WORKING, Stands.WAITING])])
+
+
 def check_event(env: api.Environment, product: ProductRecord, asked: Asked, event: EventAdmission, active: MoveRequest) -> None:
     if not event_lane_allowed(asked):
         raise Refused("Source events can only move testing or numbered previews, or retire a numbered preview.")
@@ -345,7 +353,7 @@ def check_event(env: api.Environment, product: ProductRecord, asked: Asked, even
     if isinstance(observed.route.file, Unread):
         raise Refused("Waiting for the preview or testing route to be read.")
     requests = records(env, MoveRequest)
-    domain = fields.Domain([("product_id", "=", product.ids[0]), ("lane", "=", asked.lane)])
+    domain = lane_request_domain(product.ids[0], asked.lane)
     last = requests.search(domain, order="id desc", limit=1)
     if asked.work == Work.RETIRE:
         if (
@@ -374,8 +382,8 @@ def check_event(env: api.Environment, product: ProductRecord, asked: Asked, even
         proof = requests.search(domain & fields.Domain("generation", "=", serving.generation), limit=1)
         if proof and str(proof.run) == str(publication.run):
             raise EventUnchanged()
-    if PREVIEW.fullmatch(asked.lane) and not active and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
-        check_preview_limit(env, product, asked.lane)
+    if PREVIEW.fullmatch(asked.lane):
+        check_preview_limit(env, product, asked.lane, active=bool(active), last=last)
 
 
 def reopen_preview(env: api.Environment, product: str, product_id: int, source: Publisher, lane: str) -> None:
@@ -405,9 +413,21 @@ def reserved_previews(env: api.Environment, product_id: int) -> set[str]:
     }
 
 
-def check_preview_limit(env: api.Environment, product: ProductRecord, lane: str) -> None:
+def check_preview_limit(
+    env: api.Environment, product: ProductRecord, lane: str, *, active: bool | None = None, last: MoveRequest | None = None
+) -> None:
+    requests = records(env, MoveRequest)
+    if active is None:
+        active = bool(requests.search_count(active_lane_request_domain(str(product.name), lane), limit=1))
+    if active:
+        return
+    if last is None:
+        last = requests.search(lane_request_domain(product.ids[0], lane), order="id desc", limit=1)
+    if last and (last.work != Work.RETIRE or last.stands != Stands.DONE):
+        return
     if len(reserved_previews(env, product.ids[0]) - {lane}) >= PREVIEW_LIMIT:
-        raise Refused("Five previews are already reserved. Waiting for a preview to retire.")
+        reason = "All five preview slots are in use. One preview needs to close before this one can open."
+        raise Refused(reason)
 
 
 class RequestStore:
@@ -1191,8 +1211,7 @@ class RequestStore:
             if routine:
                 refuse_routine_move(env, product)
             model = records(env, MoveRequest)
-            lane = [("product", "=", asked.product), ("lane", "=", asked.lane)]
-            active = model.search([*lane, ("stands", "in", ["working", "waiting"])], order="id")
+            active = model.search(active_lane_request_domain(asked.product, asked.lane), order="id")
             lock_requests(active)
             if event is not None:
                 active = active.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
