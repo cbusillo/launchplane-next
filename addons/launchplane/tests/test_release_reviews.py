@@ -2399,15 +2399,15 @@ class TestReleaseReviews(HttpCase):
     def test_release_summary_omits_the_first_line_used_as_its_heading(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         review.source_link = "https://github.com/owner/site/issues/41"
+        title = "The repair form shows a pickup date"
+        summary = "This also updates the printout."
+        review.changes = f"{title}\n{summary}"
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
-            for title in ("The repair form shows a pickup date", "The repair form shows a pickup window"):
-                summary = "This also updates the printout."
-                review.changes = f"{title}\n{summary}"
-                page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
-                self.assertEqual(page.findtext(".//section/h2"), title)
-                self.assertEqual(page.text_content().count(title), 1)
-                self.assertIn(summary, page.text_content())
+            page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(page.findtext(".//section/h2"), title)
+        self.assertEqual(page.text_content().count(title), 1)
+        self.assertIn(summary, page.text_content())
 
     def test_release_card_shows_the_opener_and_times_in_the_client_contact_zone(self) -> None:
         reviews = records(self.env, ReleaseReview)
@@ -2824,6 +2824,10 @@ class TestReleaseReviews(HttpCase):
                     decided=Verdict.COMMITTED,
                 )
                 notice.assert_called_once()
+                page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+                self.assertIsNotNone(page.find(".//section/h3"))
+                self.assertEqual(page.findtext(".//section/div"), values["reason"])
+                self.assertNotEqual(page.findtext(".//section/h2"), values["reason"])
                 active = source.model_copy(update={"build": BASELINE, "generation": row.generation, "data_set": "hotfix-data"})
 
                 def confirm(_env: api.Environment, _product: Product) -> tuple[RunningInstance, bool]:

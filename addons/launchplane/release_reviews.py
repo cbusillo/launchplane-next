@@ -1038,10 +1038,13 @@ class ReleaseNote:
 
 def release_note(row: ReleaseReview) -> ReleaseNote:
     summary = str(row.changes or "").strip()
-    first_line, _, remainder = summary.partition("\n")
-    saved_title = first_line.strip()
+    if row.temporary_hotfix:
+        return ReleaseNote("", summary)
+    saved_title = note_title(summary)
     title = linked_release_title(row) or saved_title
-    return ReleaseNote(title, remainder.strip() if title == saved_title else summary)
+    if title == saved_title:
+        summary = summary.partition("\n")[2].strip()
+    return ReleaseNote(title, summary)
 
 
 def human_name(user: models.BaseModel) -> str:
