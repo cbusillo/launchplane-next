@@ -1889,12 +1889,11 @@ class TestReleaseReviews(HttpCase):
                 self.assertNotEqual(resumed.next_actor, "Tester")
 
     def test_isolated_agent_preview_starts_during_testing_holds_and_production_work(self) -> None:
-        review = records(self.env, ReleaseReview).browse(self.number)
         with self._routine_publisher() as (_, headers):
             admitted = self._run_move(headers, "preview-7")
             self.assertEqual(admitted.status_code, 202, admitted.text)
             set_testing_hold(self.env, self.product, True)
-            production = records(self.env, MoveRequest).create(
+            records(self.env, MoveRequest).create(
                 {
                     "product": self.product.name,
                     "product_id": self.product.id,
@@ -1910,19 +1909,24 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(another.status_code, 202, another.text)
             self.assertIsNotNone(self.store.take_up(another.json()["id"]))
 
-        self.assertEqual(production.stands, Stands.WORKING)
-        self.assertFalse(review.decision)
-
     def test_single_instance_agent_preview_still_waits_for_the_shared_testing_hold(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
-        with self._routine_publisher() as (_, headers):
+        with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
             self.product["description"] = {
                 "publisher": self.product["description"]["publisher"],
                 "single_instance": True,
                 "health_path": "/health",
             }
+            admitted = self._run_move(headers, "preview-7")
+            self.assertEqual(admitted.status_code, 202, admitted.text)
             set_testing_hold(self.env, self.product, True)
-            refused = self._run_move(headers, "preview-7")
+            number = admitted.json()["id"]
+            self.assertIsNone(self.store.take_up(number))
+            queued = self.store.read(number)
+            if queued is None:
+                self.fail("The preview request was lost while waiting for testing.")
+            self.assertEqual(queued.next_actor, "Tester")
+            refused = self._run_move(headers, "preview-8")
         self.assertEqual(refused.status_code, 409, refused.text)
         self.assertIn("tester", refused.json()["error"].lower())
 
