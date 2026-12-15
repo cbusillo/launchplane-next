@@ -95,7 +95,7 @@ class LaneWorker(Command):
                 log.info("Host connection settings changed. Reopening lane worker connections.")
 
     @staticmethod
-    def serve(database: str, cancelled: Event, *, rehearsal: bool = False) -> bool:
+    def serve(database: str, cancelled: Event | None = None, *, rehearsal: bool = False) -> bool:
         if TYPE_CHECKING:
             from ..boundary import process_secrets
             from ..event_intake import run_housekeeping, run_wakes
@@ -120,6 +120,7 @@ class LaneWorker(Command):
 
         # noinspection PyUnnecessaryCast
         registry = cast(Registry, Registry(database))
+        cancelled = cancelled or stopping_requested()
         with running_executor(), ExitStack() as shutdown, ExitStack() as stop_workers:
             stopped = Event()
             processors: tuple[Thread, ...] = ()
