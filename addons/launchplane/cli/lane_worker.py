@@ -82,8 +82,9 @@ class LaneWorker(Command):
                 return
             load_server_wide_modules()
             cancelled = stopping_requested()
-            while not cancelled.is_set() and LaneWorker.serve(database, cancelled, rehearsal=rehearsal):
-                log.info("Host credentials changed. Reopening lane worker connections.")
+            reopen = LaneWorker.serve(database, cancelled, rehearsal=rehearsal)
+        if reopen and not cancelled.is_set():
+            raise SystemExit("Host credentials changed. Reopening lane worker connections.")
 
     @staticmethod
     def serve(database: str, cancelled: Event, *, rehearsal: bool = False) -> bool:
@@ -118,16 +119,17 @@ class LaneWorker(Command):
                 source_events = Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True)
                 source_events.start()
                 shutdown.callback(source_events.join)
-                public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
-                public_checks.start()
-                shutdown.callback(public_checks.join)
                 shutdown.callback(stopped.set)
+                Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True).start()
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[Path, tuple[int, int, int, int] | None] = {}
             unreachable: set[int] = set()
-            while not cancelled.is_set() and not any(credential_stamp(path) != stamp for path, stamp in credentials.items()):
+            while not stopped.is_set():
                 if source_events is not None and not source_events.is_alive():
                     raise SystemExit("The source event processor stopped unexpectedly. Check the worker log.")
+                if cancelled.is_set() or any(credential_stamp(path) != stamp for path, stamp in credentials.items()):
+                    break
+
                 hosts = discover_hosts(registry, set(workers), unreachable)
                 for target in hosts:
                     try:

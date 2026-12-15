@@ -156,18 +156,20 @@ class TestSavedOutcome(TransactionCase):
             lane_worker.LaneWorker.run([])
         serve.assert_not_called()
 
-    def test_a_credential_rollover_reopens_the_worker_without_spending_the_crash_budget(self) -> None:
+    def test_a_credential_rollover_restarts_after_exiting_the_crash_window_cleanly(self) -> None:
+        window = MagicMock()
+        window.__enter__.return_value = CrashWindow(running=True)
         with (
             patch.object(lane_worker.config, "parse_config"),
-            patch.object(lane_worker, "load_server_wide_modules") as load_modules,
+            patch.object(lane_worker, "load_server_wide_modules"),
             patch.object(lane_worker, "stopping_requested", return_value=Event()),
-            patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(running=True))) as restart_window,
-            patch.object(lane_worker.LaneWorker, "serve", side_effect=[True, False]) as serve,
+            patch.object(executor, "restart_window", return_value=window),
+            patch.object(lane_worker.LaneWorker, "serve", return_value=True),
+            cast(TestCase, self).assertRaises(SystemExit) as failure,
         ):
             lane_worker.LaneWorker.run([])
-        self.assertEqual(serve.call_count, 2)
-        restart_window.assert_called_once()
-        load_modules.assert_called_once()
+        window.__exit__.assert_called_once_with(None, None, None)
+        self.assertTrue(failure.exception.code)
 
     def test_renewed_host_credentials_close_the_old_worker_and_its_transports(self) -> None:
         with TemporaryDirectory() as directory:
