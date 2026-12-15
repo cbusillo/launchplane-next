@@ -542,12 +542,12 @@ class TestPreviewReview(HttpCase):
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         path = "/change-reviews/999999"
         browser = self.url_open(path, headers={"Accept": "text/html"})  # pyright: ignore[reportUnknownMemberType]
-        api = self.url_open(path, headers={"Accept": "application/json"})  # pyright: ignore[reportUnknownMemberType]
+        script = self.url_open(path, headers={"Accept": "application/json"})  # pyright: ignore[reportUnknownMemberType]
         self.assertEqual(browser.status_code, 404)
         self.assertTrue(browser.headers["Content-Type"].startswith("text/html"))
         self.assertIn("/change-reviews", [link.get("href") for link in html.fromstring(browser.content).iter("a")])
-        self.assertEqual(api.status_code, 404)
-        self.assertIn("error", api.json())
+        self.assertEqual(script.status_code, 404)
+        self.assertIn("error", script.json())
 
     def test_preview_wake_failure_gives_browsers_a_retry_link_and_keeps_json_for_scripts(self) -> None:
         login = "preview-wake"

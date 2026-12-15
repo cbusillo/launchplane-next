@@ -746,7 +746,8 @@ def lane_work_wait(blocker: MoveRequest, env: api.Environment) -> ReviewNotReady
 
 def review_wait(review: ReleaseReview, env: api.Environment, *, include_lane_work: bool = True) -> dict[str, JsonValue] | None:
     if review["product_id"]["client_id"] != review["client_id"] or uses_standing_acceptance(review):
-        return {"error": REVIEW_CLIENT_CHANGED, "next_actor": "Release requester"}
+        changed: dict[str, JsonValue] = {"error": REVIEW_CLIENT_CHANGED, "next_actor": "Release requester"}
+        return changed
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         return {"error": refusal, "next_actor": refusal_actor(refusal)}
     if review.temporary_hotfix:
@@ -945,7 +946,7 @@ def release_schedule(review: ReleaseReview, now: datetime) -> datetime | None:
         return None
 
 
-def client_release_message(reason: JsonValue, actor: JsonValue = None, *, decision_status: int | None = None) -> str:
+def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_status: int | None = None) -> str:
     if not isinstance(reason, str) or not reason:
         return ""
     if decision_status == HTTPStatus.SERVICE_UNAVAILABLE or reason == RELEASE_UNAVAILABLE:
@@ -1002,19 +1003,22 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         number: client_release_message(reading.get("error"), reading.get("next_actor")) for number, reading in readiness.items()
     }
     body = reply.body if reply and isinstance(reply.body, dict) else {}
+    release_times: dict[int, str] = {}
+    for row in pending:
+        at = schedules[row.id]
+        if at is not None and at > now:
+            release_times[row.ids[0]] = client_time(row["client_id"], at)
     context = {
         "reviews": shown,
         "error": client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
         "requests": {row.id: decision_request(row).id for row in shown if row.decision},
         "refusals": refusals,
         "reject_refusals": {
-            row.id: client_release_message(row._refusal(accepting=False))  # pyright: ignore[reportPrivateUsage]
+            row.id: client_release_message(row._refusal(accepting=False), None)  # pyright: ignore[reportPrivateUsage]
             for row in pending
         },
         "release_schedules": schedules,
-        "release_times": {
-            row.id: client_time(row["client_id"], at) for row in pending if (at := schedules[row.id]) is not None and at > now
-        },
+        "release_times": release_times,
     }
     response = request.render("launchplane.release_review_page", context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
     response.headers["Cache-Control"] = "no-store"
