@@ -58,7 +58,7 @@ from launchplane.steps import Outcome, PrepareBuild, RestoreDataSet, Switch, Swi
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
-from .. import hotfix, moves, release_reviews, requests, rollback, self_move
+from .. import event_intake, hotfix, moves, preview_idle, release_reviews, requests, rollback, self_move, snapshot_retention
 from .. import inventory as monitor
 from .. import models as lane_models
 from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
@@ -2422,11 +2422,28 @@ class TestReleaseReviews(HttpCase):
 
         self._sign_in(director)
         self.assertEqual(self._home_product()["incidents"], review["testing_id"].ids)
+        self._check_rejection_hosts(ContainerHostError("Still unavailable"))
+        self.assertEqual(self._home_product()["incidents"], review["testing_id"].ids)
+        self._check_rejection_hosts(self.store)
+        self.assertFalse(self._home_product()["incidents"])
+        review.invalidate_recordset()
+        self.assertFalse(review.decision)
+        self.assertFalse(review.reason)
         self._sign_in(self.client)
         with patch.object(release_reviews, "call_operation", self._socket):
             self.assertEqual(self._post("reject", reason=note).status_code, 200)
         self._sign_in(director)
         self.assertFalse(self._home_product()["incidents"])
+
+    def _check_rejection_hosts(self, result: RequestStore | Exception) -> None:
+        stopped = Event()
+        with (
+            patch.object(preview_idle, "refresh_idle_previews"),
+            patch.object(snapshot_retention, "prune_snapshots"),
+            patch.object(stopped, "wait", side_effect=lambda _seconds: stopped.set()),
+            patch.object(release_reviews, "decision_reason_store", side_effect=[result]),
+        ):
+            event_intake.run_housekeeping(self.env.registry, stopped)
 
     def _home_product(self) -> dict[str, Any]:
         dashboard = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
