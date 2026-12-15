@@ -701,6 +701,7 @@ def record_rejection_incident(env: api.Environment, number: int) -> bool:
 
 
 def unavailable_decision(env: api.Environment, number: int, decision: str, error: Exception) -> Reply:
+    body: dict[str, JsonValue] = {"error": "Could not confirm the release. Retry this review."}
     if decision == "reject" and isinstance(error, (ContainerHostError, DockerException, OSError)):
         try:
             alerted = record_rejection_incident(env, number)
@@ -710,8 +711,8 @@ def unavailable_decision(env: api.Environment, number: int, decision: str, error
             _logger.warning("Could not record the host failure for release review %s", number)
             alerted = False
         if alerted:
-            return Reply(status=503, body={"error": DECISION_UNAVAILABLE, "incident_reported": True})
-    return Reply(status=503, body={"error": DECISION_UNAVAILABLE})
+            body["incident_reported"] = True
+    return Reply(status=503, body=body)
 
 
 def save_decision(
