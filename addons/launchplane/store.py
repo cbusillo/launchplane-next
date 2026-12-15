@@ -31,6 +31,7 @@ from launchplane.instance import (
     RunningInstance,
     Unread,
     Verdict,
+    new_generation,
     web_address_of,
 )
 from launchplane.judge import Work
@@ -847,6 +848,11 @@ class RequestStore:
             refusal = BackupRefusal(str(row.release_backup_refusal)) if row.release_backup_refusal else None
             return refusal, bool(row.release_backup_reopened)
 
+    def release_backup_capture(self, generation: str) -> str | None:
+        with self.transaction() as env:
+            row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
+            return str(row.release_backup_capture) if row.release_backup_capture else None
+
     def release_backup_task(self, generation: str) -> str | None:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1).ensure_one()
@@ -860,13 +866,21 @@ class RequestStore:
             release.release_backup_task = task
 
     def record_release_backup_wait(
-        self, attempt: int, refusal: BackupRefusal | None, *, reopened: bool = False, resuming: bool = False
+        self,
+        attempt: int,
+        refusal: BackupRefusal | None,
+        *,
+        reopened: bool = False,
+        resuming: bool = False,
+        discard_capture: bool = False,
     ) -> None:
         with self.open_attempt(attempt) as row:
             release = row["request_id"]
             if release.stands != Stands.WORKING:
                 raise Interrupted("This release request has been replaced.")
-            values = {"release_backup_refusal": refusal or False, "release_backup_reopened": reopened}
+            values: dict[str, object] = {"release_backup_refusal": refusal or False, "release_backup_reopened": reopened}
+            if discard_capture:
+                values.update(release_backup_task=False, release_backup_capture=new_generation())
             if resuming:
                 values.update(error=False, waiting_for=False, waiting_since=False, wait_error_digest=False, needs_operator=False)
             release.write(values)
