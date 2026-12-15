@@ -70,10 +70,10 @@ from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import MoveRequest, client_time, records
-from ..reviews import ReleaseReview
+from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
-from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, set_testing_hold, try_lane_turn
+from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, lock_requests, set_testing_hold, try_lane_turn
 from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
@@ -2446,7 +2446,8 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(perform_for_actor(self.env(user=actor), call).status, 401)
         decide.assert_not_called()
 
-    def test_rejecting_a_second_review_blocks_the_queued_build(self) -> None:
+    def test_undo_rejection_does_not_resume_the_earlier_accepted_build(self) -> None:
+        source = "https://github.com/fixture/site/pull/7"
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
@@ -2455,15 +2456,57 @@ class TestReleaseReviews(HttpCase):
             accepted = self._post("accept")
             self.assertEqual(accepted.status_code, 202, accepted.text)
             another = release_reviews.prepare_review(self.env, self.product, BUILD, "Another invitation")
+            records(self.env, ReleaseReview).browse(another).source_link = source
             refused = self._post("accept", number=another)
             self.assertEqual(self._post("reject", number=another, reason="Keep the current build").status_code, 200)
         self.assertEqual(refused.status_code, 409, refused.text)
         row = records(self.env, MoveRequest).browse(accepted.json()["request"])
         self.assertEqual(row.stands, "waiting")
         self.product.write({"releases_held": True})
-        self.assertIn("rejected", self.store.release_permission(str(row.generation)) or "")
+        self.assertEqual(self.store.release_permission(str(row.generation)), RELEASE_REJECTED)
         self.product.write({"releases_held": False})
-        self.assertIn("rejected", self.store.release_permission(str(row.generation)) or "")
+        self.assertEqual(self.store.release_permission(str(row.generation)), RELEASE_REJECTED)
+
+        row.write({"stands": Stands.WORKING})
+        with patch.object(release_reviews, "call_operation", self._socket):
+            busy = self._post("undo_rejection", number=another)
+            self.assertEqual(busy.status_code, 409, busy.text)
+
+            def retry_before_lock(rows: models.BaseModel) -> None:
+                if row.id in rows.ids and not row["replaced_by_id"]:
+                    row.record_end(Stands.FAILED)
+                    row.flush_recordset(["stands"])
+                    self.store.replace_release(row)
+                lock_requests(rows)
+
+            with patch.object(release_reviews, "lock_requests", side_effect=retry_before_lock):
+                undone = self._post("undo_rejection", number=another)
+            self.assertEqual(undone.status_code, 200, undone.text)
+            self.assertEqual(self._post("reject", number=another, reason="Keep the current build").status_code, 409)
+        row.invalidate_recordset()
+        rejected = records(self.env, ReleaseReview).browse(another)
+        reopened = records(self.env, ReleaseReview).browse(undone.json()["review"])
+        self.assertEqual(rejected.decision, "reject")
+        self.assertFalse(reopened.decision)
+        self.assertEqual((reopened.build, reopened["testing_id"]), (rejected.build, rejected["testing_id"]))
+        self.assertEqual(row["replaced_by_id"]["stands"], Stands.CANCELLED)
+        self.assertFalse(records(self.env, MoveRequest).search_count([("release_review_id", "=", reopened.id)]))
+        intent = self._testing_request(BUILD)
+        intent.write(
+            {
+                "stands": Stands.DONE,
+                "release_source": source,
+                "answer": {"release_review": {"review": another, "decision": "reject"}},
+            }
+        )
+        self.assertEqual(release_reviews.request_review(self.env(user=self.client.ids[0], su=False), intent.ids[0]), reopened)
+        published = release_reviews.publish_review(self.env, self.product, self.reading, "New invoice layout", intent=intent)
+        self.assertEqual(published, reopened)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            self.assertEqual(self._post("accept", number=reopened.ids[0]).status_code, 202)
 
     def test_rejection_is_refused_after_dispatch_even_without_a_host_reply(self) -> None:
         self._sign_in(self.client)
