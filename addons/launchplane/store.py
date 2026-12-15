@@ -372,7 +372,7 @@ def check_event(env: api.Environment, product: ProductRecord, asked: Asked, even
         if proof and str(proof.run) == str(publication.run):
             raise EventUnchanged()
     if PREVIEW.fullmatch(asked.lane) and not active and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
-        check_preview_limit(env, product, asked.lane)
+        check_preview_limit(reserved_previews(env, product.ids[0]) - {asked.lane})
 
 
 def reopen_preview(env: api.Environment, product: str, product_id: int, source: Publisher, lane: str) -> None:
@@ -402,8 +402,8 @@ def reserved_previews(env: api.Environment, product_id: int) -> set[str]:
     }
 
 
-def check_preview_limit(env: api.Environment, product: ProductRecord, lane: str) -> None:
-    if len(reserved_previews(env, product.ids[0]) - {lane}) >= PREVIEW_LIMIT:
+def check_preview_limit(reserved: set[str]) -> None:
+    if len(reserved) >= PREVIEW_LIMIT:
         raise Refused("All five preview slots are in use. One preview needs to close before this one can open.")
 
 

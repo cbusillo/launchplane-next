@@ -187,6 +187,29 @@ class TestMerges(TransactionCase):
             retry = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
             self.assertEqual(retry.next_actor, "Preview worker")
 
+    def test_a_preview_with_a_slot_can_update_when_manual_moves_exceed_the_limit(self) -> None:
+        self._assign_client()
+        lanes = records(self.env, LaneRegistration).create(
+            [
+                {"product_id": self.product.id, "name": f"preview-{number}"}
+                for number in range(CHANGE.number, CHANGE.number + store.PREVIEW_LIMIT + 1)
+            ]
+        )
+        records(self.env, MoveRequest).create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": lanes[0].name,
+                "lane_id": lanes[0].id,
+                "work": Work.MOVE,
+                "stands": Stands.DONE,
+            }
+        )
+        admin = self.env(user=self.admin.ids[0], su=False)
+        with patch.object(merges, "preview_build", return_value="previous-build"):
+            result = merges.prepare_client_review(admin, FIXTURE.product, CHANGE.number)
+        self.assertEqual(result.next_actor, "Preview worker")
+
     def test_a_paused_preview_asks_the_administrator_to_open_it(self) -> None:
         self._assign_client()
         with patch.object(merges, "preview_build", return_value=""), patch.object(merges, "is_paused_preview", return_value=True):
