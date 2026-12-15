@@ -599,7 +599,7 @@ def can_undo_decline(review: MergeReceipt, actor: int) -> bool:
         review.finished
         and review["declined_by_id"].id == actor
         and not review.landed
-        and review == current_review(review.env, str(review.repository), review.change)
+        and review.ids == current_review(review.env, str(review.repository), review.change).ids
     )
 
 
