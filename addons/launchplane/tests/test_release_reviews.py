@@ -2739,7 +2739,9 @@ class TestReleaseReviews(HttpCase):
             second.write({"stands": Stands.CANCELLED, "release_verdict": Verdict.NONE})
             cancelled = self._post("reject", number=review.ids[0], reason=reason)
             self.assertEqual(cancelled.json()["request"], second.id)
-            second.write({"stands": Stands.FAILED, "release_verdict": Verdict.NONE, "cancel_asked_at": fields.Datetime.now()})
+            second.write(
+                {"stands": Stands.FAILED, "release_verdict": Verdict.NONE, "cancel_asked_at": datetime.now(UTC).replace(tzinfo=None)}
+            )
             self.assertFalse(rollback.can_retry_rejection(review, self.client.ids[0]))
             second.write({"cancel_asked_at": False, "release_switch_sent": True})
             after_switch = self._post("reject", number=review.ids[0], reason=reason.replace("\n", "\r\n"))
