@@ -3,7 +3,6 @@ director_questions,Director reads and asks questions,launchplane.question,launch
 director_decisions,Director reads decisions,launchplane.decision,launchplane.group_director,r,
 director_turns,Director reads private turns,launchplane.turn,launchplane.group_director,r,
 director_answer,Director fills the answer form,launchplane.answer,launchplane.group_director,crud,
-director_release_incidents,Director reads and resolves release incidents,launchplane.release.incident,launchplane.group_director,ru,
 agent_ask,Agent submits a question,launchplane.question,launchplane.group_agent,c,
 agent_questions,Agent reads their questions,launchplane.question,launchplane.group_agent,r,"[('create_uid', '=', user.id)]"
 agent_propose,Agent submits a proposal,launchplane.decision,launchplane.group_agent,c,

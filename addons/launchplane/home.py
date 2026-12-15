@@ -42,7 +42,7 @@ from .people import has_group, is_watch_viewer
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
-from .reviews import ReleaseIncident
+from .reviews import ReleaseReview
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
@@ -476,10 +476,18 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
 
 
 def open_incidents(env: api.Environment, products: list[int]) -> dict[int, list[int]]:
+    if not is_director_session(env):
+        return {}
+    reviews = (
+        records(env, ReleaseReview)
+        .sudo()
+        .search([("product_id", "in", products), ("rejection_host_failed_at", "!=", False), ("decision", "=", False)])
+    )
     incidents: dict[int, list[int]] = defaultdict(list)
-    if is_director_session(env):
-        for incident in records(env, ReleaseIncident).search([("product_id", "in", products)]):
-            incidents[incident["product_id"].id].append(incident.ids[0])
+    for review in reviews:
+        product = review["product_id"]
+        if review["client_id"] == product["client_id"] and not review._refusal(accepting=False):  # pyright: ignore[reportPrivateUsage]
+            incidents[product.id].append(review["testing_id"].id)
     return incidents
 
 

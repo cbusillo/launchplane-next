@@ -2293,7 +2293,7 @@ class TestReleaseReviews(HttpCase):
 
     def test_host_failure_during_rejection_leaves_one_incident_on_director_home(self) -> None:
         director = self._director()
-        director.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").id)]})
+        director.write({"group_ids": [fields.Command.link(self.env.ref("launchplane.group_director").ids[0])]})
         note = "My unsaved rejection note"
         self._sign_in(self.client)
         with (
@@ -2303,20 +2303,26 @@ class TestReleaseReviews(HttpCase):
             for _ in range(2):
                 reply = self._post("reject", reason=note)
                 self.assertEqual(reply.status_code, 503)
+                self.assertTrue(reply.json().get("incident_reported"))
                 self.assertNotIn("Private host detail", reply.text)
         review = records(self.env, ReleaseReview).browse(self.number)
         self.assertFalse(review.decision)
         self.assertFalse(review.reason)
 
         self._sign_in(director)
+        self.assertEqual(self._home_product()["incidents"], review["testing_id"].ids)
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            self.assertEqual(self._post("reject", reason=note).status_code, 200)
+        self._sign_in(director)
+        self.assertFalse(self._home_product()["incidents"])
+
+    def _home_product(self) -> dict[str, Any]:
         dashboard = self.url_open(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             "/web/dataset/call_kw",
             json={"params": {"model": "launchplane.product", "method": "home_dashboard", "args": [], "kwargs": {}}},
         ).json()["result"]
-        row = next(row for row in dashboard["rows"] if row["id"] == self.product.id)
-        self.assertEqual(len(row.get("incidents", [])), 1)
-        self.assertNotIn(note, str(row["incidents"]))
-        self.assertNotIn("Private host detail", str(row["incidents"]))
+        return next(row for row in dashboard["rows"] if row["id"] == self.product.id)
 
     def test_standing_product_is_absent_from_review_page_and_refuses_decision(self) -> None:
         self._sign_in(self.client)

@@ -1,3 +1,4 @@
+import logging
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -9,6 +10,7 @@ from odoo import api, fields, http, models
 from odoo.exceptions import AccessError
 from odoo.http import request
 from odoo.orm.utils import SUPERUSER_ID
+from psycopg2 import Error as DatabaseError
 from werkzeug.exceptions import Forbidden, NotFound
 
 from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
@@ -53,7 +55,6 @@ from .reviews import (
     RELEASE_SWITCHING,
     RELEASE_USE_CHANGED,
     REVIEW_REPLACED,
-    ReleaseIncident,
     ReleaseReview,
     client_reviews,
     current_review,
@@ -67,11 +68,11 @@ from .store import RequestStore, lock_lane, lock_requests, try_lane_turn
 REVIEW_LIMIT = 4000
 RELEASE_UNAVAILABLE = "Could not confirm the release."
 DECISION_UNAVAILABLE = "Could not confirm the release decision. Retry this review."
-REJECTION_HOST_UNAVAILABLE = "Could not reach a host to check the rejection."
 RELEASE_INPUT = "Choose Accept, Release now, or Reject. Enter a reason for Release now or Reject."
 REVIEW_CLIENT_CHANGED = "The product's Client review changed. Request a new release review."
 CLIENT_CHANGED = "Ask again for a release to the product's current Client."
 HOTFIX_LIVE = "This temporary hotfix has already shipped. Choose Accept or Reject."
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -694,9 +695,8 @@ def record_rejection_incident(env: api.Environment, number: int) -> bool:
         review = review_for(client, number)
         if review.decision or review._refusal(accepting=False):  # pyright: ignore[reportPrivateUsage]
             return False
-        incidents = records(transaction, ReleaseIncident)
-        if not incidents.search_count([("review_id", "=", number)], limit=1):
-            incidents.create({"review_id": number})
+        if not review.rejection_host_failed_at:
+            review.rejection_host_failed_at = datetime.now(UTC).replace(tzinfo=None)
         return True
 
 
@@ -704,10 +704,13 @@ def unavailable_decision(env: api.Environment, number: int, decision: str, error
     if decision == "reject" and isinstance(error, (ContainerHostError, DockerException, OSError)):
         try:
             alerted = record_rejection_incident(env, number)
-        except NotFound, RecordError:
+        except AccessError, NotFound:
+            alerted = False
+        except DatabaseError, RecordError:
+            _logger.warning("Could not record the host failure for release review %s", number)
             alerted = False
         if alerted:
-            return Reply(status=503, body={"error": REJECTION_HOST_UNAVAILABLE, "next_actor": "Director"})
+            return Reply(status=503, body={"error": DECISION_UNAVAILABLE, "incident_reported": True})
     return Reply(status=503, body={"error": DECISION_UNAVAILABLE})
 
 
