@@ -1511,6 +1511,17 @@ class TestReleaseReviews(HttpCase):
         guest.check_snapshot.assert_called_once()
         source.system_information.assert_not_called()
 
+    def test_a_later_database_release_still_refuses_a_shared_testing_and_production_host(self) -> None:
+        product = self.proof.product
+        target = LaneBuild(product=product, lane="production", build=BUILD)
+        lane = LaneReading(product, "production", LaneRoute(None, None))
+        scratch = Mock(address="tcp://testing.example", system_information=Mock(return_value={"ID": "same-host"}))
+        production = Mock(address="tcp://production.example", system_information=Mock(return_value={"ID": "same-host"}))
+        lanes = BedLanes(scratch, Mock(), self.store)
+        with cast(TestCase, self).assertRaises(RefreshWaiting):
+            lanes.check_release_backup(production, target, lane, self.production_source, self.proof, NOBODY)
+        production.open_guest_backup.assert_not_called()
+
     def test_only_a_first_bot_release_waits_for_a_declared_outside_writer(self) -> None:
         source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path("/private/outside-writer")))
         lanes = BedLanes(source, Mock(), self.store)
@@ -2593,20 +2604,20 @@ class TestReleaseReviews(HttpCase):
             lanes.backup_for_refresh(request, NOBODY)
         self.assertIn("more than 24 hours old", str(stopped.exception))
 
-    def test_waiting_does_not_age_the_tested_backup_beyond_the_invitation(self) -> None:
+    def test_an_accepted_release_uses_the_checked_restore_after_its_pbs_archive_is_pruned(self) -> None:
         invited = datetime.now(UTC) - FRESHNESS - timedelta(days=1)
         snapshot = replace(self.proof.snapshot, created=invited - timedelta(hours=1))
         proof = replace(self.proof, snapshot=snapshot, invited_at=invited)
+        self.backup["captured_at"] = snapshot.created.replace(tzinfo=None)
         lanes = object.__new__(BedLanes)
         lanes.store = self.store
-        lanes.scratch = Mock()
         guest = Mock()
-        guest.checked_archives.return_value = [snapshot]
-        with (
-            patch.object(lanes, "production_pbs", return_value=nullcontext(guest)),
-            patch.object(self.store, "can_use_replica", return_value=True),
-        ):
+        guest.checked_archives.return_value = []
+        with patch.object(lanes, "production_pbs", return_value=nullcontext(guest)):
             lanes.require_invitation_backup(proof)
+            self.backup["replica_problem"] = "The testing restore failed its data check."
+            with cast(TestCase, self).assertRaises(RefreshWaiting):
+                lanes.require_invitation_backup(proof)
         self.assertTrue(snapshot.needs_refresh_at(datetime.now(UTC)))
 
     def test_decision_socket_requires_credentials(self) -> None:
@@ -3502,31 +3513,30 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(accepted.review_id, fixture.target["release_review_id"].id)
             lanes = object.__new__(BedLanes)
             lanes.store = self.store
-            guest = Mock()
             if not isinstance(fixture.reading.proof, InvitationBackup):
                 raise AssertionError("The rollback fixture has no testing restore.")
-            guest.checked_archives.return_value = [fixture.reading.proof.snapshot]
-            with patch.object(lanes, "production_pbs", return_value=nullcontext(guest)):
-                check = Mock()
-                self.assertEqual(
-                    lanes.require_release_start(accepted, fixture.active, str(request.generation), check), fixture.reading.proof
+            check = Mock()
+            self.assertEqual(
+                lanes.require_release_start(accepted, fixture.active, str(request.generation), check), fixture.reading.proof
+            )
+            check.assert_called_once()
+            with cast(TestCase, self).assertRaises(Stopped):
+                lanes.require_release_start(
+                    accepted, fixture.active.model_copy(update={"generation": "another"}), str(request.generation), check
                 )
-                check.assert_called_once()
-                with cast(TestCase, self).assertRaises(Stopped):
-                    lanes.require_release_start(
-                        accepted, fixture.active.model_copy(update={"generation": "another"}), str(request.generation), check
-                    )
-                check.assert_called_once()
-                with cast(TestCase, self).assertRaisesRegex(Stopped, "predates the production release"):
-                    lanes.require_release_start(
-                        accepted, fixture.active.model_copy(update={"data_set": "another"}), str(request.generation), check
-                    )
-                guest.checked_archives.return_value = []
-                with (
-                    patch.object(lanes, "testing_for_invitation", side_effect=Stopped("The earlier build needs testing.")),
-                    cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "tested backup is no longer verified"),
-                ):
-                    lanes.require_release_start(accepted, fixture.active, str(request.generation), check)
+            check.assert_called_once()
+            with cast(TestCase, self).assertRaisesRegex(Stopped, "predates the production release"):
+                lanes.require_release_start(
+                    accepted, fixture.active.model_copy(update={"data_set": "another"}), str(request.generation), check
+                )
+            self.store.checked_replica(
+                fixture.reading.proof.registration, fixture.reading.proof.snapshot, "The testing restore failed its data check."
+            )
+            with (
+                patch.object(lanes, "testing_for_invitation", side_effect=Stopped("The earlier build needs testing.")),
+                cast(TestCase, self).assertRaises(RefreshWaiting),
+            ):
+                lanes.require_release_start(accepted, fixture.active, str(request.generation), check)
             self.assertEqual(request["release_client_id"], self.product["client_id"])
             request.with_user(self.client).check_access("read")
             self.assertIsNone(self.store.release_permission(str(request.generation)))

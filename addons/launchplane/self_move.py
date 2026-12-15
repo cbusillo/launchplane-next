@@ -536,7 +536,9 @@ class BedLanes(Lanes):
         in_maintenance: bool = False,
     ) -> None:
         try:
-            if first and not shared_bot_host:
+            if isinstance(proof, InvitationBackup) and source.address == self.scratch.address:
+                raise RefreshWaiting("Testing and production need separate writable LXC storage.", "Storage operator")
+            if isinstance(proof, InvitationBackup) or (first and not shared_bot_host):
                 self.require_separate_production(source)
             guest = source.open_guest_backup()
             if guest is not None and (first_database or (serving is not None and serving.data_set is not None)):
@@ -757,14 +759,7 @@ class BedLanes(Lanes):
         return proof
 
     def require_invitation_backup(self, proof: InvitationBackup) -> None:
-        with self.production_pbs(proof.product) as guest:
-            found = next((copy for copy in guest.checked_archives(proof.registration) if copy.name == proof.snapshot.name), None)
-        if (
-            found is None
-            or not proof.snapshot.matches(found)
-            or found.needs_refresh_at(proof.invited_at)
-            or not self.store.can_use_replica(proof.registration, found)
-        ):
+        if proof.snapshot.needs_refresh_at(proof.invited_at) or not self.store.can_use_replica(proof.registration, proof.snapshot):
             raise RefreshWaiting("The invitation's tested backup is no longer verified.", "Storage operator")
 
     @override
