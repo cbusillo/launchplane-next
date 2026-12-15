@@ -27,7 +27,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
 from launchplane.gate import Answer
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
@@ -430,6 +430,8 @@ class BedLanes(Lanes):
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
+            capture = self.release_capture(witness, wait, reopened=reopened)
+            owns_maintenance = self.owns_maintenance(route, witness)
 
             check_host_backup = release_backup_check(
                 lambda: self.check_release_backup(
@@ -441,6 +443,8 @@ class BedLanes(Lanes):
                     witness,
                     first=first,
                     first_database=first and description.database is not None,
+                    capture=capture,
+                    in_maintenance=owns_maintenance,
                 ),
                 save_wait,
             )
@@ -470,6 +474,9 @@ class BedLanes(Lanes):
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
                     recover_backup=recovering,
+                    backup_capture=capture,
+                    save_deferral=save_wait,
+                    release_reopening=partial(save_wait, discard_capture=True),
                     resume_backup=partial(save_wait, wait, resuming=True) if reopened else None,
                     original=original,
                     original_instance=(
@@ -490,6 +497,13 @@ class BedLanes(Lanes):
                     save_wait(error.refusal, reopened=True)
                 raise
 
+    def release_capture(self, witness: Witness, wait: BackupRefusal | None, *, reopened: bool) -> str | None:
+        capture = self.store.release_backup_capture(witness.generation)
+        if not reopened or capture is not None:
+            return capture
+        self.store.record_release_backup_wait(witness.attempt, wait, reopened=True, discard_capture=True)
+        return self.store.release_backup_capture(witness.generation)
+
     def check_release_backup(
         self,
         source: ContainerHost,
@@ -501,6 +515,8 @@ class BedLanes(Lanes):
         *,
         first: bool = False,
         first_database: bool = False,
+        capture: str | None = None,
+        in_maintenance: bool = False,
     ) -> None:
         try:
             if first:
@@ -510,7 +526,9 @@ class BedLanes(Lanes):
                 guest.bind_data_volume(source.lane_storage().filesystem())
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
-        self.require_guest_release_backup(guest, target, lane, serving, proof.registration, witness, first=first)
+        self.require_guest_release_backup(
+            guest, target, lane, serving, proof.registration, witness, first=first, capture=capture, in_maintenance=in_maintenance
+        )
 
     def require_guest_release_backup(
         self,
@@ -522,6 +540,8 @@ class BedLanes(Lanes):
         witness: Witness,
         *,
         first: bool = False,
+        capture: str | None = None,
+        in_maintenance: bool = False,
     ) -> None:
         data = lane.data_set(serving.data_set) if serving else None
         if not first and (
@@ -539,8 +559,9 @@ class BedLanes(Lanes):
             registration=registration,
             release_build=target.build,
             release_settings=target.settings_revision,
+            capture=capture,
         )
-        site_state = "Production is closed." if first else "Production still serves."
+        site_state = "Production is closed." if first or in_maintenance else "Production still serves."
         try:
             if guest is None:
                 raise RefreshWaiting("The release backup requires the Proxmox connection in the executor.", "Storage operator")
@@ -548,12 +569,8 @@ class BedLanes(Lanes):
             result = guest.check_backup(task, facts) if task else guest.start_backup(facts)
             if isinstance(result, str):
                 self.store.record_release_backup_task(witness.attempt, result)
-            if isinstance(result, Snapshot) and data is None:
-                name = f"lp-{witness.generation}"
-                queued = guest.snapshot(name, facts)
-                if queued and guest.task(queued).status != "stopped":
-                    raise RefreshWaiting(f"The release is waiting for its LXC snapshot. {site_state}", "Launchplane")
-                guest.check_snapshot(name, facts, queued)
+            if isinstance(result, Snapshot):
+                self.check_release_storage(guest, facts, in_maintenance=in_maintenance, site_state=site_state)
         except GuestBackupTaskFailed:
             raise
         except (GuestBackupError, OSError) as error:
@@ -562,15 +579,21 @@ class BedLanes(Lanes):
             raise RefreshWaiting(f"The release is waiting for its PBS backup. {site_state}", "Launchplane")
 
     @staticmethod
+    def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool, site_state: str) -> None:
+        if facts.data_set and not in_maintenance and guest.heavy_tasks():
+            raise RefreshWaiting(f"The release is waiting for storage jobs. {site_state}", "Launchplane")
+        if not facts.data_set:
+            name = facts.snapshot_name
+            try:
+                guest.check_snapshot(name, facts, guest.snapshot(name, facts, wait_for_storage=True))
+            except GuestSnapshotPending as error:
+                raise RefreshWaiting(str(error), "Launchplane") from error
+
+    @staticmethod
     def interrupted_backup_wait(
         route: LaneRoute, verdict: Verdict, witness: Witness, check_host_backup: Callable[[], None]
     ) -> BackupRefusal | None:
-        if (
-            verdict is Verdict.NONE
-            and route.in_maintenance
-            and route.installed_by.partition(" ")[0] == witness.generation
-            and not witness.cancel_asked()
-        ):
+        if verdict is Verdict.NONE and BedLanes.owns_maintenance(route, witness) and not witness.cancel_asked():
             try:
                 check_host_backup()
             except HostBackupWaiting as error:
@@ -579,8 +602,11 @@ class BedLanes(Lanes):
 
     @staticmethod
     def release_can_start(route: LaneRoute, verdict: Verdict, witness: Witness) -> bool:
-        owns_maintenance = route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation
-        return verdict is Verdict.NONE and not owns_maintenance and not witness.cancel_asked()
+        return verdict is Verdict.NONE and not BedLanes.owns_maintenance(route, witness) and not witness.cancel_asked()
+
+    @staticmethod
+    def owns_maintenance(route: LaneRoute, witness: Witness) -> bool:
+        return route.in_maintenance and route.installed_by.partition(" ")[0] == witness.generation
 
     def original_release_instance(
         self,
