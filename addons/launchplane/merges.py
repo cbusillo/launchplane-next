@@ -283,24 +283,25 @@ def prepare_client_review(env: api.Environment, product: str, number: int) -> Re
         return unknown(str(error))
 
 
-def client_review(env: api.Environment, number: int | None = None) -> MergeReceipt:
+def client_review(env: api.Environment, number: int | None = None, *, preview: tuple[int, int] | None = None) -> MergeReceipt:
     receipts = merge_receipts(env)
     if env.su or current.session.uid != env.uid or "Authorization" in current.httprequest.headers:
         return receipts.browse()
     if not env.user["active"] or not has_group(env, "launchplane.group_client") or has_group(env, "launchplane.group_agent"):
         return receipts.browse()
     partner = env.user["partner_id"].id
-    scope = fields.Domain(
-        [
-            ("tree", "=", False),
-            ("client_id", "=", partner),
-            ("product_id.client_id", "=", partner),
-            ("product_id.production_use", "!=", PRELAUNCH),
-        ]
-    )
+    scope: list[tuple[str, str, str | int | bool]] = [
+        ("tree", "=", False),
+        ("client_id", "=", partner),
+        ("product_id.client_id", "=", partner),
+        ("product_id.production_use", "!=", PRELAUNCH),
+    ]
     if number is not None:
-        scope &= fields.Domain("id", "=", number)
-    return receipts.search(scope, order="id desc")
+        scope.append(("id", "=", number))
+    if preview is not None:
+        product, change = preview
+        scope.extend([("product_id", "=", product), ("change", "=", change)])
+    return receipts.search(fields.Domain(scope), order="id desc")
 
 
 def check_readiness(host: MergeHost, change: Change, *, preview: bool) -> Result | None:
@@ -621,12 +622,19 @@ def review_note(review: MergeReceipt) -> str | None:
         return None
 
 
+def note_title(note: str | None) -> str:
+    return (note or "").partition("\n")[0].strip()
+
+
 def show_review(review: MergeReceipt, result: Result | None = None) -> http.Response:
+    note = review_note(review)
     return http.request.render(  # pyright: ignore[reportUnknownMemberType]
         "launchplane.client_change_review",
         {
             "review": review,
-            "note": review_note(review),
+            "note": note,
+            "title": note_title(note),
+            "description": note.partition("\n")[2].strip() if note else "",
             "active": not review.finished and not review["approved_by_id"],
             "link": ""
             if RequestStore.description(review["product_id"]).single_instance
@@ -707,7 +715,8 @@ class Changes(http.Controller):
     @http.route("/change-reviews", type="http", auth="user", methods=["GET"])
     def reviews(self) -> http.Response:
         pending = client_review(current.env).filtered_domain([("finished", "=", False), ("approved_by_id", "=", False)])
-        return http.request.render("launchplane.client_change_reviews", {"reviews": pending})  # pyright: ignore[reportUnknownMemberType]
+        titles = {review.ids[0]: note_title(review_note(review)) for review in pending}
+        return http.request.render("launchplane.client_change_reviews", {"reviews": pending, "titles": titles})  # pyright: ignore[reportUnknownMemberType]
 
     @http.route("/change-reviews/<int:number>/approve", type="http", auth="user", methods=["POST"], csrf=True)
     def approve(self, number: int, head: str = "", build: str = "", screen: str = "", **_other: str) -> http.Response:

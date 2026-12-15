@@ -14,6 +14,7 @@ from launchplane.act import Lanes, RefreshWaiting, Scope, Stopped
 from launchplane.backup import FRESHNESS
 from launchplane.control_release import DIGEST
 from launchplane.docker_answers import ContainerHostError
+from launchplane.git_host import GitHostError, linked_change_body
 from launchplane.instance import LaneReading, RunningInstance, Verdict
 from launchplane.judge import Work
 from launchplane.odoo import Odoo
@@ -38,6 +39,7 @@ from .boundary import process_secrets
 from .client import is_client
 from .controllers import browser_problem, current, has_browser_session, json_response
 from .hosts import default_host_record, lane_host
+from .merges import client_note, note_title
 from .moves import SLUG, admit_accepted, release_blocker, release_work
 from .operations import OperationsUnavailable, Reply, call_operation
 from .people import has_group, is_director, is_director_client, production_id
@@ -457,7 +459,7 @@ def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
             "message_type": "comment",
             "subtype_id": review.env.ref("mail.mt_comment").id,
             "partner_ids": [fields.Command.link(partner.ids[0])],
-            "body": Markup('<p>%s: %s <a href="/release-reviews">See release %s</a>.</p>')
+            "body": Markup('<p>%s: %s <a href="/release-reviews">See the release</a>.</p>')
             % (
                 review["product_id"].display_name,
                 (
@@ -465,7 +467,6 @@ def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
                     if review.temporary_hotfix
                     else "A new release is ready. Have a look and decide if it goes live."
                 ),
-                review.id,
             ),
         }
     )
@@ -991,6 +992,19 @@ def client_release_message(reason: JsonValue, actor: JsonValue, *, decision_stat
     )
 
 
+def release_title(row: ReleaseReview) -> str | None:
+    if not row.source_link:
+        return None
+    try:
+        source = RequestStore.description(row["product_id"]).publishing_source
+        if source is None:
+            return None
+        body = linked_change_body(source.repository, str(row.source_link))
+        return note_title(client_note(body)) if body is not None else None
+    except GitHostError, ProductError:
+        return None
+
+
 def render_review(*, number: int | None = None, reply: Reply | None = None) -> http.Response:
     browser_session()
     reviews = review_for(current.env, number) if number is not None else client_reviews(current.env)
@@ -1010,6 +1024,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
             release_times[row.ids[0]] = client_time(row["client_id"], at)
     context = {
         "reviews": shown,
+        "titles": {row.ids[0]: release_title(row) for row in shown},
         "error": client_release_message(body.get("error"), body.get("next_actor"), decision_status=reply.status if reply else None),
         "requests": {row.id: decision_request(row).id for row in shown if row.decision},
         "refusals": refusals,

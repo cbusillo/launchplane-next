@@ -506,14 +506,27 @@ class TestPreviewReview(HttpCase):
                 "## Engineering\nInternal checks\n\n[link]: /internal-only"
             )
             page = self._page(path)
-            self.assertIn(note, page.text_content())
+            self.assertEqual(page.findtext(".//h1"), note)
+            listed = self._page("/change-reviews")
+            self.assertEqual([link.text_content().strip() for link in listed.iter("a") if link.get("href") == path], [note])
+            number_label = f"Change {CHANGE.number}"
+            details = page.find(".//details")
+            if details is None:
+                raise AssertionError("The preview lost its technical details.")
+            self.assertIsNone(details.get("open"))
+            self.assertIn(number_label, details.text_content())
+            details.drop_tree()
+            self.assertNotIn(number_label, page.text_content())
+            self.assertNotIn(number_label, listed.text_content())
             self.assertNotIn("Internal summary", page.text_content())
             self.assertNotIn("Internal checks", page.text_content())
             self.assertNotIn("/internal-only", page.text_content())
             self.assertIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in page.iter("a")])
             updated = "Check the new total."
             pull["body"] = f"## Client test notes\n1. Open [Orders](/orders).\n2. {updated}\n\n```\n## Shipping\n```"
-            edited = self._page(path).text_content()
+            edited_page = self._page(path)
+            self.assertIn("/orders", edited_page.findtext(".//h1", ""))
+            edited = edited_page.text_content()
             self.assertIn("/orders", edited)
             self.assertIn(f"2. {updated}", edited)
             self.assertIn("## Shipping", edited)

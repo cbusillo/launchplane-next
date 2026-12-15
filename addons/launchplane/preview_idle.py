@@ -404,11 +404,15 @@ class PreviewEntry(http.Controller):
             serving = paused = False
         if serving:
             return http.request.redirect(public_lane_url(web_address_of(product, lane)), local=False)  # pyright: ignore[reportUnknownMemberType]
+        from .merges import client_review, note_title, review_note
+
+        review = client_review(current.env, preview=(row.ids[0], number))[:1]
         working = lane_is_working(current.env, row.ids[0], lane)
         return http.request.render(  # pyright: ignore[reportUnknownMemberType]
             "launchplane.preview_entry",
             {
                 "product": row.display_name,
+                "title": note_title(review_note(review)) if review else "",
                 "preview": number,
                 "link": preview_link(product, number),
                 "paused": paused and not working,

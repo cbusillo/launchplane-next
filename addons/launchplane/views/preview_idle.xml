@@ -2,7 +2,8 @@
     <template id="preview_entry" name="Preview">
         <t t-call="portal.portal_layout">
             <div class="lp_preview_entry container py-4">
-                <h1><t t-out="product"/> preview <t t-out="preview"/></h1>
+                <h1 t-if="title" class="text-break" t-out="title"/>
+                <h1 t-else=""><t t-out="product"/> preview</h1>
                 <t t-if="paused">
                     <p>This preview went to sleep because nobody was using it. Nothing was lost.</p>
                     <form method="post" t-attf-action="#{link}/wake" t-att-data-preview-wake="wake_on_visit">
@@ -16,6 +17,10 @@
                     <p t-else="">The preview isn’t available right now. Try again in a few minutes. If it’s still unavailable, tell us in <a href="/my/tickets">Helpdesk</a>.</p>
                     <a t-att-href="link">Check again</a>
                 </t>
+                <details class="mt-3">
+                    <summary>Technical details</summary>
+                    <p>Change <t t-out="preview"/></p>
+                </details>
             </div>
         </t>
     </template>

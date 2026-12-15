@@ -95,7 +95,9 @@ Merge reads the default branch's classic branch protection when enabled and its 
 
 For a fixture with a separate Client, wait for the change’s CI to pass and weigh the independent review. Then select **Prepare final Client review**. The numbered preview serves the pull request’s own verified build. Other changes can merge throughout review.
 
-Put a plain description of the change and what to look at under `## Client test notes` in the pull request. **What changed** reads that section each time the review opens, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
+Put the change's name in everyday words on the first line under `## Client test notes` in the pull request. That is the heading the Client sees. For example, write "Order totals now include shipping." Then say where it came from ("Justin asked for this" or "Our idea") and what to try. Launchplane reads the section live, up to the next level-one or level-two heading. A missing or unavailable note leaves both decisions available.
+
+When a release request names a pull request in its `release_source`, link directly to the pull request in the product's publishing repository. The release screen reads the same first line live. The release summary still describes what the whole release includes.
 
 The Client opens **Changes to look at**. When the preview has a web page, **Open the preview** also wakes it after an idle pause.
 

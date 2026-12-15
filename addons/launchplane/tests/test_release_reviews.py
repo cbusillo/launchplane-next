@@ -12,6 +12,7 @@ from re import escape
 from runpy import run_path
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -2206,6 +2207,45 @@ class TestReleaseReviews(HttpCase):
         self.assertFalse(document.findall(".//form[@action]//button[@value='accept']"))
         self.assertEqual(response.status_code, 404)
         self.assertIn("error", response.json())
+
+    def test_release_heading_uses_the_linked_pull_requests_current_note(self) -> None:
+        self.product.description = ODOO_DESCRIPTION
+        source = self.store.description(self.product).publishing_source
+        if source is None:
+            raise AssertionError("The release fixture has no publishing repository.")
+        review = records(self.env, ReleaseReview).browse(self.number)
+        change = SimpleNamespace(number=37, base=SimpleNamespace(repo=SimpleNamespace(full_name=source.repository)), body=None)
+        review.source_link = f"https://github.com/{source.repository}/pull/{change.number}"
+        client = Mock()
+        reader = Mock(return_value=nullcontext(client))
+        client.rest.pulls.get.return_value.parsed_data = change
+        self._sign_in(self.client)
+        with patch.object(git_host, "reader", reader), patch.object(release_reviews, "call_operation", self._socket):
+            title = "Order totals now include shipping"
+            change.body = f"Private heading\n## Client test notes\n{title}\nOur idea"
+            page = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            self.assertEqual(page.findtext(".//section/h2"), title)
+            self.assertIn(str(review.changes), page.text_content())
+            client.rest.pulls.get.assert_called_once_with(*source.repository.split("/"), change.number)
+            detail = page.find(".//section/details")
+            if detail is None:
+                raise AssertionError("The release lost its technical details.")
+            self.assertIsNone(detail.get("open"))
+            number_label = f"Release {self.number}"
+            self.assertIn(number_label, detail.text_content())
+            detail.drop_tree()
+            self.assertNotIn(number_label, page.text_content())
+
+            change.body = "## Engineering\nPrivate heading"
+            missing = document_fromstring(self.url_open("/release-reviews").content)  # pyright: ignore[reportUnknownMemberType]
+            self.assertNotEqual(missing.findtext(".//section/h2"), title)
+            self.assertNotIn("Private heading", missing.text_content())
+            self.assertTrue(missing.findall(".//button[@value='accept']"))
+
+            reader.reset_mock()
+            review.source_link = "https://github.com/other/site/pull/37"
+            self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType]
+            reader.assert_not_called()
 
     def test_a_new_build_replaces_the_only_open_invitation(self) -> None:
         newer = f"fixture@sha256:{'c' * 64}"
