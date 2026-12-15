@@ -180,7 +180,7 @@ def test_interruption_after_candidate_writes_never_replays_stale_testing_files()
     lanes.pause_writer("bot", "production", resume)
     transfer.assert_not_called()
     lanes.resume_writer(previous, BOT, resume)
-    transfer.assert_called_once_with(release.host, testing.host)
+    transfer.assert_called_once_with(release.host, testing.host, returning=True)
 
 
 def test_destination_only_files_stop_the_transfer_before_any_write() -> None:
@@ -199,6 +199,30 @@ def test_destination_only_files_stop_the_transfer_before_any_write() -> None:
     with pytest.raises(Stopped):
         transfer_state("bot", source, target)
     writer.put_archive.assert_not_called()
+
+
+def test_returning_rehearsal_state_replaces_consumed_checkpoint_and_keeps_current_files() -> None:
+    from contextlib import nullcontext
+
+    from launchplane.bot_handoff import contents, transfer_state
+    from launchplane.container_host import BOT_CHECKPOINT, BOT_STATE_ARCHIVE, ContainerHost
+    from launchplane.docker_answers import tar_of
+
+    source, target = Mock(spec=ContainerHost), Mock(spec=ContainerHost)
+    reader, writer = Mock(), Mock()
+    source.bot_files.return_value = nullcontext(reader)
+    target.bot_files.return_value = nullcontext(writer)
+    current = tar_of("current-state", b"candidate wrote this")
+    stale = tar_of(BOT_CHECKPOINT.name, b"consumed checkpoint")
+    reader.get_archive.return_value = iter([current]), {}
+    writer.get_archive.side_effect = [(iter([stale]), {}), (iter([current]), {})]
+    writer.wait.return_value = {"StatusCode": 0}
+    transfer_state("bot", source, target, returning=True)
+    writer.start.assert_called_once()
+    stage, archive = writer.put_archive.call_args.args
+    assert stage == str(BOT_STATE_ARCHIVE.parent)
+    assert contents(archive) == {BOT_STATE_ARCHIVE.name: current}
+    assert [call[0] for call in writer.method_calls] == ["get_archive", "put_archive", "start", "wait", "get_archive"]
 
 
 def test_a_new_request_cannot_restart_from_stale_state_after_both_bots_exit() -> None:
