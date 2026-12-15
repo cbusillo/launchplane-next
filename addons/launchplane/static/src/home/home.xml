@@ -76,7 +76,7 @@
             <p t-foreach="problems" t-as="cell" t-key="cell.column" class="lp_home_request">
                 <span t-if="group === 'desktop' || problems.length > 1" class="lp_home_muted" t-out="cell.column"/>
                 <a t-attf-href="/odoo/launchplane-requests/{{cell.request.id}}" t-out="cell.request.reason"/>
-                <span class="lp_home_muted"><t t-out="cell.request.actor"/> acts next</span>
+                <span t-if="cell.request.actor" class="lp_home_muted"><t t-out="cell.request.actor"/> acts next</span>
             </p>
             <p t-foreach="row.incidents || []" t-as="incident" t-key="incident" class="lp_home_request">
                 <a t-attf-href="/odoo/launchplane-requests/{{incident}}">A host did not answer when checking a release rejection</a>
