@@ -30,7 +30,7 @@ from launchplane.public_check import Outcome, Result
 from launchplane.record import Gate
 from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
-from .. import decisions, event_intake, home, inventory, preview_idle, reports, requests
+from .. import decisions, event_intake, home, inventory, preview_idle, reports
 from .. import models as lane_models
 from ..boundary import process_secrets
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
@@ -88,7 +88,7 @@ class TestHome(TransactionCase):
         with patch.object(store, "transaction", return_value=nullcontext(self.env)):
             store.leave_open(move["attempt_ids"].ids[0], str(waiting), waiting_for=waiting.actor)
         move.waiting_since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
-        with patch.object(requests, "executor_running", return_value=True):
+        with patch.object(home, "executor_running", return_value=True):
             surface = home.lane_surface(None, False, move, home.DataHealth(False, "", ""), move.browse())
         self.assertEqual(surface, home.Surface("Waiting", str(waiting), move.ids[0], waiting.actor))
 

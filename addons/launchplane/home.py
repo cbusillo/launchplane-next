@@ -37,6 +37,7 @@ from .controllers import product_form_path
 from .decisions import Question, is_director_session
 from .description import product_description
 from .event_intake import oldest_wake
+from .executor import executor_running
 from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer
@@ -294,8 +295,8 @@ def request_problem(label: str, move: MoveRequest) -> Surface:
 def move_surface(move: MoveRequest) -> Surface | None:
     if not move:
         return None
-    if move.waiting_for == OutsideWriterWaiting.operator and move.next_actor == move.waiting_for:
-        return request_problem("Waiting", move)
+    if move.waiting_for == OutsideWriterWaiting.operator and executor_running():
+        return Surface("Waiting", str(OutsideWriterWaiting()), move.ids[0], OutsideWriterWaiting.operator)
     if move.overdue or move.needs_operator:
         return request_problem("Stuck", move)
     if move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH):
