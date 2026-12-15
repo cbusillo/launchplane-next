@@ -378,7 +378,7 @@ class BedLanes(Lanes):
     def release_lanes(
         self, name: str, description: Product, connection: ProductionStorage, source: ContainerHost, proxy: TraefikProxy
     ) -> Lanes:
-        if not description.single_instance:
+        if not description.single_instance or source is self.scratch:
             return Lanes(source, proxy, lambda _product: description)
         self.verify_rehearsal(name, connection, source)
         return Rehearsal(source, proxy, lambda _product: description, self, partial(transfer_state, name))
@@ -412,6 +412,8 @@ class BedLanes(Lanes):
         first_remainders: frozenset[str] = self.store.ended_first_releases(proof.registration) if first else frozenset()
         with connection.open(self.scratch) as source:
             description = accepted.description
+            if accepted.settings_change and source is not self.scratch:
+                raise Stopped("The production bot's settings need its ordinary single host.")
             proxy = replace(connection.proxy(source), prelaunch=accepted.prelaunch, first_live_release=accepted.first_live_release)
             production = self.release_lanes(target.product, description, connection, source, proxy)
             address = web_address_of(target.product, target.lane)
@@ -443,6 +445,7 @@ class BedLanes(Lanes):
                     witness,
                     first=first,
                     first_database=first and description.database is not None,
+                    shared_bot_host=description.single_instance and source is self.scratch,
                     capture=capture,
                     in_maintenance=owns_maintenance,
                 ),
@@ -515,11 +518,12 @@ class BedLanes(Lanes):
         *,
         first: bool = False,
         first_database: bool = False,
+        shared_bot_host: bool = False,
         capture: str | None = None,
         in_maintenance: bool = False,
     ) -> None:
         try:
-            if first:
+            if first and not shared_bot_host:
                 self.require_separate_production(source)
             guest = source.open_guest_backup()
             if guest is not None and (first_database or (serving is not None and serving.data_set is not None)):

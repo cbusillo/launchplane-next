@@ -7,7 +7,7 @@ from launchplane import copying, maintenance, plan, steps
 from launchplane.backup import BackupFacts
 from launchplane.copying import Copying
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict, WrittenRoute
-from launchplane.judge import Work, bot_mount, is_loaded_as_written, judge
+from launchplane.judge import Work, bot_mount_of, is_loaded_as_written, judge
 from launchplane.plan import Move
 from launchplane.steps import Done, GiveUp, MoveResult, Outcome, Stop, Wait
 
@@ -344,7 +344,7 @@ def guest_recovery_refusal(move: Move) -> steps.OperatorWait | None:
         or (not move.lane.route.in_maintenance and move.lane.active != original)
     ):
         return steps.OperatorWait("The earlier instance could not be confirmed for recovery.")
-    expected = (bot_mount(move.lane.product),) if move.product.single_instance else ()
+    expected = (bot_mount_of(original),) if move.product.single_instance else ()
     if (
         move.lane.data_sets
         or move.original.single_instance != move.product.single_instance

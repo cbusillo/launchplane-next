@@ -33,7 +33,7 @@ from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped, Take
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
-from launchplane.guest_backup import GuestBackupError, GuestBackupTaskFailed
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     DataSet,
@@ -49,9 +49,11 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.product import Database
+from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
-from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Refused, Stands
+from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, Refused, Stands, key_digest
 from launchplane.secret_boundary import JsonValue
+from launchplane.sizing import SIZE_SETTING
 from launchplane.steps import Outcome, PrepareBuild, RestoreDataSet, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
@@ -1375,6 +1377,72 @@ class TestReleaseReviews(HttpCase):
         source.lane_storage.assert_not_called()
         guest.start_backup.assert_called_once()
         guest.check_snapshot.assert_called_once()
+
+    def test_first_ordinary_bot_release_checks_the_shared_guests_backup_and_snapshot(self) -> None:
+        product = self.proof.product
+        target = LaneBuild(product=product, lane="production", build=BUILD)
+        lane = LaneReading(product, "production", LaneRoute(None, None))
+        proof = FirstProductionInvitation(self.proof.registration, product, BUILD, self.proof.invited_at)
+        guest = Mock(spec=GuestBackup)
+        source = Mock(spec=ContainerHost, open_guest_backup=Mock(return_value=guest))
+        guest.start_backup.return_value = self.proof.snapshot
+        lanes = BedLanes(source, Mock(), self.store)
+        description = ProductDescription(single_instance=True, health_path="/health")
+        release = lanes.release_lanes(product, description, Mock(), source, Mock())
+        self.assertIs(release.host, source)
+        with patch.object(self.store, "release_backup_task", return_value=None):
+            lanes.check_release_backup(
+                source, target, lane, None, proof, Mock(generation="ordinary-bot"), first=True, shared_bot_host=True
+            )
+        guest.start_backup.assert_called_once()
+        guest.check_snapshot.assert_called_once()
+        source.system_information.assert_not_called()
+
+    def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
+        description = ProductDescription(single_instance=True, health_path="/health")
+        self.product["description"] = description.model_dump(mode="json")
+        lane = self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": "production"})
+        original = records(self.env, MoveRequest).search([("generation", "=", self.reading.original)], limit=1)
+        review = records(self.env, ReleaseReview).browse(self.number)
+        review.write({"build": BASELINE, "backup_id": False, "decision": "accept", "decided_at": review.invited_at})
+        review["decided_by_id"] = self.client
+        original.write(
+            {
+                "lane_id": lane.id,
+                "accepted_build": BASELINE,
+                "accepted_description": description.model_dump(mode="json"),
+                "release_review_id": review.id,
+                "asked_by_id": self.client.id,
+                "invited_at": review.invited_at,
+                "release_verdict": Verdict.COMMITTED,
+                "answer": {"outcome": Outcome.SWITCHED, "build": BASELINE},
+            }
+        )
+        director = self._director()
+        name, number = str(self.product.name), original.ids[0]
+        key = key_digest("settings-fixture")
+        if key is None:
+            raise AssertionError("The fixture idempotency key is invalid.")
+        with TestCase.assertRaises(cast(TestCase, self), Refused):
+            self.store.admit_bot_settings(name, number, "next", key, self.client.ids[0])
+        asked = self.store.admit_bot_settings(name, number, "next", key, director.ids[0])
+        self.assertEqual(self.store.admit_bot_settings(name, number, "next", key, director.ids[0]), asked)
+        with TestCase.assertRaises(cast(TestCase, self), Refused):
+            self.store.admit_bot_settings(name, number, "different", key, director.ids[0])
+        release = self.store.accepted_release(asked.generation)
+        if release is None:
+            raise AssertionError("The request did not authorize its settings move.")
+        self.assertTrue(release.settings_change)
+        self.assertEqual(release.invitation.build, BASELINE)
+        self.assertEqual(release.baseline_generation, original.generation)
+        self.assertEqual(release.description.bot_settings, "next")
+        self.assertNotIn("bot_settings", lane["settings"] or {})
+        self.assertIsNone(self.store.release_permission(asked.generation))
+        lane["settings"] = {"bot_settings": "next"}
+        self.assertEqual(self.store.set_settings(name, "production", {SIZE_SETTING: None}), {"bot_settings": "next"})
+        original["lane_id"] = False
+        rollback_values = rollback.rollback_proof(self.store, self.env, self.product, original, None)
+        self.assertEqual(ProductDescription.model_validate(rollback_values["accepted_description"]).bot_settings, "next")
 
     def test_reassigning_the_client_while_testing_requires_a_new_release_request(self) -> None:
         row = self._testing_request(BUILD)

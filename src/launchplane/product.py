@@ -5,7 +5,7 @@ from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 
-from launchplane.instance import BOT_STATE, DEFAULT_HTTP_PORT, Run, events_port_for
+from launchplane.instance import BOT_SETTINGS_NAME, BOT_STATE, DEFAULT_HTTP_PORT, Run, events_port_for
 from launchplane.odoo import Odoo
 from launchplane.sizing import MIB, ODOO_BASE_MIB, ODOO_WORKER_MIB, SIZE_SETTING, Limit, OdooSize, Size
 from launchplane.steps import Check, Stop
@@ -36,6 +36,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
     odoo: Odoo | None = None
     sizing: Size | None = Field(default=None, exclude_if=lambda size: size is None)
     testing_settings: dict[str, object] = Field(default_factory=dict, exclude=True)
+    bot_settings: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
 
     def with_lane_size(self, settings: dict[str, object]) -> Product:
         data = settings.get(SIZE_SETTING)
@@ -116,6 +117,7 @@ class Product(BaseModel, extra="forbid", frozen=True):
                 files=BOT_STATE,
                 limit=app,
                 size_mark=mark,
+                bot_settings=self.bot_settings,
             )
         if self.odoo is None:
             return Run(limit=app, size_mark=mark)

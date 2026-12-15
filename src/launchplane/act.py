@@ -716,7 +716,7 @@ class Lanes:
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 paused = self.pause_writer(target.product, target.lane, by)
                 previous = previous or paused
-            if isinstance(action, steps.Check) and previous is not None:
+            if isinstance(action, steps.Check) and previous is not None and self.shares_bot_state(previous.lane, target.lane):
                 action = replace(action, planned=True)
             return take(action, by)
 
@@ -734,6 +734,10 @@ class Lanes:
         if previous and result.outcome is steps.Outcome.CHECK_FAILED:
             self.resume_writer(previous, product, witness)
         return result
+
+    @staticmethod
+    def shares_bot_state(source: str | None, target: str) -> bool:
+        return (source == "production") == (target == "production")
 
     def writer(self, name: str) -> RunningInstance | None:
         host = self.host.read_for_move(name)

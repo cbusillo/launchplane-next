@@ -44,6 +44,7 @@ from launchplane.instance import (
     Verdict,
     WrittenRoute,
     background_service_container_of,
+    production_bot_volume,
     rehearsal_volume,
 )
 from launchplane.job_egress import egress_name
@@ -126,7 +127,7 @@ class PretendHost:
         files = None if use is None else use.files
         path = target.run.files
         if path == BOT_STATE:
-            files = rehearsal_volume(target.product)
+            files = production_bot_volume(target.product) if target.lane == "production" else rehearsal_volume(target.product)
         self.instances[container] = RunningInstance(
             product=target.product,
             lane=target.lane,
