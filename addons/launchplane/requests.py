@@ -251,7 +251,15 @@ class MoveRequest(models.Model):
         self.write((vals or {}) | {"stands": stands.value, "ended_at": ended_at})
 
     @api.depends(  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
-        "stands", "ended_at", "retry_at", "next_actor", "lane", "rollback_of_id", "release_verdict", "release_client_id.tz"
+        "stands",
+        "ended_at",
+        "retry_at",
+        "next_actor",
+        "waiting_for",
+        "lane",
+        "rollback_of_id",
+        "release_verdict",
+        "release_client_id.tz",
     )
     def _compute_client_progress(self) -> None:
         for row in self:
@@ -264,13 +272,14 @@ class MoveRequest(models.Model):
             event = "The earlier version went back onto your live site" if self["rollback_of_id"] else "This release went live"
             return f"{event} {client_time(contact, self.ended_at)}." if isinstance(self.ended_at, datetime) else f"{event}."
         if phase in (Stands.WAITING, Stands.WORKING):
-            if self.next_actor == "Release window" and isinstance(self.retry_at, datetime):
+            actor = self.next_actor or self.waiting_for
+            if actor == "Release window" and isinstance(self.retry_at, datetime):
                 return f"This release is scheduled for {client_time(contact, self.retry_at)}."
-            if self.next_actor == "Client":
+            if actor == "Client":
                 return "Waiting for a release decision. Open Releases to see what needs your answer."
-            if self.next_actor == "Launchplane":
+            if actor == "Launchplane":
                 return "Launchplane is checking the update. Nothing needed from you."
-            if self.next_actor and self.next_actor != "Lane worker":
+            if actor and actor != "Lane worker":
                 return "This is waiting for our team. Nothing needed from you."
         progress: dict[str, str] = {
             Stands.WAITING: "Waiting its turn. Nothing needed from you.",

@@ -243,6 +243,22 @@ class TestReleaseReviews(HttpCase):
         self.assertIn(timestamp, production.client_progress or "")
         self.assertNotIn(timestamp, testing.client_progress or "")
 
+    def test_request_shows_its_scheduled_time_without_a_raw_diagnostic(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        row: MoveRequest = review["baseline_id"]
+        release = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(hours=2)
+        row.write(
+            {
+                "stands": Stands.WAITING,
+                "retry_at": release,
+                "waiting_for": "Release window",
+                "release_client_id": self.client["partner_id"].id,
+            }
+        )
+        with patch.object(requests, "executor_running", return_value=True):
+            self.assertFalse(row.wait_reason)
+            self.assertIn(client_time(self.client["partner_id"], release), row.client_progress or "")
+
     def test_release_any_time_quiets_the_notice_and_accept_starts_the_release(self) -> None:
         self.client["partner_id"].write({"launchplane_release_any_time": True})
         self._sign_in(self.client)
