@@ -850,7 +850,7 @@ class RequestStore:
             release = row["request_id"]
             if release.stands != Stands.WORKING:
                 raise Interrupted("This release request has been replaced.")
-            values = {"release_backup_refusal": refusal or False, "release_backup_reopened": reopened}
+            values: dict[str, object] = {"release_backup_refusal": refusal or False, "release_backup_reopened": reopened}
             if discard_capture:
                 values.update(release_backup_task=False, release_backup_capture=new_generation())
             if resuming:
