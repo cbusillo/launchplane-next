@@ -330,6 +330,7 @@ class Move:
     resume_backup: bool = False
     replacement_data_set: str | None = None
     backup_registration: int | None = None
+    backup_capture: str | None = None
     first_production: bool = False
     first_remainders: frozenset[str] = frozenset()
     first_live_release: bool = False

@@ -8,7 +8,7 @@ After an accepted product release passes its public check, the worker keeps its 
 
 When a merge is interrupted, leave the site behind the back-soon page. The request resumes the merge against the same checked snapshot and the same saved changes. It checks the base before restarting the build. After the site opens, returning to an earlier build uses the data in the base at that time. If the earlier build cannot serve that data, the Director decides how to recover. [Production recovery](../DIRECTION.md#purpose)
 
-The copy needs the existing Proxmox pool token for the LXC snapshot and PBS backup. Release work waits for heavy storage jobs. Recheck the overlay on a disposable guest after upgrading Proxmox and before using it for another release. Use the full-size proof for the product's expected back-soon window. [Overlay and recheck decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696)
+The copy needs the existing Proxmox pool token for the LXC snapshot and PBS backup. Release work waits for heavy storage jobs while the site stays open. If storage forces the site to reopen before the merge, Launchplane takes a fresh PBS backup and snapshot on retry. Recheck the overlay on a disposable guest after upgrading Proxmox and before using it for another release. Use the full-size proof for the product's expected back-soon window. [Overlay and recheck decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696)
 
 ## Attach a disposable bed
 

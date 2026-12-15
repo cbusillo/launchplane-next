@@ -55,6 +55,7 @@ class Cleanup(NamedTuple):
     registration: int
     current: str
     older: dict[str, ReleaseWindow]
+    capture: str | None
 
 
 def pending_snapshots(registry: Registry, finished: dict[int, str]) -> list[Cleanup]:
@@ -89,7 +90,8 @@ def pending_snapshots(registry: Registry, finished: dict[int, str]) -> list[Clea
                 if older:
                     target = host_connection(host)
                     if target.guest is not None:
-                        pending.append(Cleanup(target, str(product.name), product.ids[0], generation, older))
+                        capture = str(current.release_backup_capture) if current.release_backup_capture else None
+                        pending.append(Cleanup(target, str(product.name), product.ids[0], generation, older, capture))
                 else:
                     finished[product.ids[0]] = generation
             except ContainerHostError, Refused, ValueError:
@@ -98,7 +100,7 @@ def pending_snapshots(registry: Registry, finished: dict[int, str]) -> list[Clea
 
 
 def prune_snapshots(registry: Registry, stopped: Event, finished: dict[int, str]) -> None:
-    for target, product, registration, current, older in pending_snapshots(registry, finished):
+    for target, product, registration, current, older, capture in pending_snapshots(registry, finished):
         if stopped.is_set():
             return
         try:
@@ -108,7 +110,7 @@ def prune_snapshots(registry: Registry, stopped: Event, finished: dict[int, str]
                 if guest is None:
                     continue
                 with closing(guest.session):
-                    if guest.prune_snapshots(product, registration, current, older):
+                    if guest.prune_snapshots(product, registration, current, older, capture=capture):
                         finished[registration] = current
         except ContainerHostError, DockerException, GuestBackupError, OSError, ValueError:
             _logger.warning("Could not remove old release snapshots for %s. The worker will retry.", product)

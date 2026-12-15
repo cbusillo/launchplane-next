@@ -403,6 +403,20 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
 
 
+def keep_latest_opening(row: MoveRequest, now: datetime) -> bool:
+    if not row.retry_at or row.retry_at > now:
+        return False
+    latest = row.search(
+        [("product_id", "=", row["product_id"].id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
+        order="ended_at desc,id desc",
+        limit=1,
+    )
+    if latest != row:
+        row.retry_at = False
+        return False
+    return True
+
+
 def reconcile_opening(store: RequestStore) -> None:
     now = datetime.now(UTC).replace(tzinfo=None)
     with store.transaction() as env:
@@ -415,28 +429,23 @@ def reconcile_opening(store: RequestStore) -> None:
         if not row:
             return
         number, name = row.ids[0], str(row.product)
+    with store.turn(name, "testing") as held, store.transaction() as env:
+        row = records(env, MoveRequest).browse(number)
+        if not held or not keep_latest_opening(row, now):
+            return
+        observed_after = store.last_turn_attempt(row["product_id"], "testing").id
+    with store.transaction() as env:
+        row = records(env, MoveRequest).browse(number)
+        opening = read_opening(row, str(row.build), inviting=True)
     with store.turn(name, "testing") as held:
         if not held:
             return
         with store.transaction() as env:
             row = records(env, MoveRequest).browse(number)
-            if not row.retry_at or row.retry_at > now:
-                return
-            latest = row.search(
-                [("product_id", "=", row["product_id"].id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
-                order="ended_at desc,id desc",
-                limit=1,
-            )
-            if latest != row:
-                row.retry_at = False
-                return
-            opening = read_opening(row, str(row.build), inviting=True)
-        with store.transaction() as env:
-            row = records(env, MoveRequest).browse(number)
             review_lock(row["product_id"])
             lock_lane(env, name, "testing")
             lock_requests(row)
-            if row.retry_at and row.retry_at <= now:
+            if keep_latest_opening(row, now) and store.last_turn_attempt(row["product_id"], "testing").id == observed_after:
                 save_opening(row, opening, store)
 
 
@@ -724,11 +733,15 @@ def match_review(review: ReleaseReview, reading: ReleaseReading) -> ReleaseInvit
     return replace(proof, invited_at=invited.replace(tzinfo=UTC))
 
 
-def check_review_age(review: ReleaseReview) -> None:
+def review_backup_expired(review: ReleaseReview) -> bool:
     if not review["backup_id"]:
-        return
+        return False
     captured = review["backup_id"]["captured_at"]
-    if not isinstance(captured, datetime) or captured.replace(tzinfo=UTC) + FRESHNESS < datetime.now(UTC):
+    return not isinstance(captured, datetime) or captured.replace(tzinfo=UTC) + FRESHNESS < datetime.now(UTC)
+
+
+def check_review_age(review: ReleaseReview) -> None:
+    if review_backup_expired(review):
         raise ReviewNotReady("The tested backup is too old. Refresh testing before a new review.", "Testing operator")
 
 
