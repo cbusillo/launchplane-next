@@ -15,7 +15,15 @@ UPGRADE = Path(__file__).resolve().parents[1] / "deploy/odoo/upgrade-offline"
 def installed_control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     tools = tmp_path / "bin"
     tools.mkdir()
-    executable(tools / "flock", "")
+    executable(
+        tools / "flock",
+        """if [[ $1 == -u ]]; then
+    echo unlocked
+else
+    echo locked
+fi >> "$MOUNT_ROOT/locks"
+""",
+    )
     executable(tools / "sync", "")
     executable(
         tools / "findmnt",
@@ -42,7 +50,12 @@ case "$1:$*" in
     compose:*"config --format json")
         printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
     exec:*"-i worker /venv/bin/python - "*)
+        printf 'pbs\n' >> "$MOUNT_ROOT/locks"
         if [[ -n ${RESTART_ON_EXEC:-} ]]; then touch "$MOUNT_ROOT/restarted"; fi
+        if [[ -n ${PBS_TASK:-} ]]; then
+            if [[ " $* " == *" $PBS_TASK "* ]]; then exit 1; fi
+            printf 'PBS task %s\n' "$PBS_TASK"
+        fi
         exit "${BACKUP_EXIT:-75}" ;;
     update:*) ;;
     stop:*) exit 91 ;;
@@ -70,6 +83,17 @@ esac
 
 def upgrade(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([UPGRADE, *args], capture_output=True, text=True, check=False)  # noqa: S603
+
+
+@pytest.fixture
+def pbs_control(installed_control: Path) -> Path:
+    (installed_control / "private").mkdir()
+    (installed_control / "private/production-sign-in.json").write_text("{}")
+    (installed_control / "executor-tls/control").mkdir(parents=True)
+    (installed_control / "production").mkdir()
+    (installed_control / "production/control-backup.py").touch()
+    shutil.copy2(UPGRADE.parent / "production/host_files.py", installed_control / "production")
+    return installed_control
 
 
 @pytest.mark.parametrize("mode", [(), ("--new",)])
@@ -134,19 +158,17 @@ esac
     assert not (state / "activating").exists()
 
 
-@pytest.mark.parametrize(("backup_exit", "worker_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True)])
+@pytest.mark.parametrize(
+    ("backup_exit", "worker_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True), (0, True, True)]
+)
 def test_unfinished_pbs_backup_leaves_the_control_site_open(
-    installed_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, worker_restarted: bool, delay: bool
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, worker_restarted: bool, delay: bool
 ) -> None:
+    installed_control = pbs_control
     candidate = "sha256:" + "2" * 64
     monkeypatch.setenv("BACKUP_EXIT", str(backup_exit))
     if worker_restarted:
         monkeypatch.setenv("RESTART_ON_EXEC", "1")
-    (installed_control / "private").mkdir()
-    (installed_control / "private/production-sign-in.json").write_text("{}")
-    (installed_control / "executor-tls/control").mkdir(parents=True)
-    (installed_control / "production").mkdir()
-    (installed_control / "production/control-backup.py").touch()
     result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
     assert result.returncode == (75 if delay else 1)
     assert not list((installed_control / "offline-backups").glob("upgrade-*"))
@@ -154,9 +176,25 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
     calls = (installed_control / "calls").read_text().splitlines()
     [executed] = [call for call in calls if call.startswith("exec -i worker /venv/bin/python - ")]
     assert f"{os.environ['SERVING']} {candidate}" in executed
-    assert executed.endswith("r750/database r750/filestore")
+    assert "r750/database r750/filestore" in executed
     assert "stop door" not in calls
     assert (installed_control / "private/release-status/needs-person").exists() == (not delay)
+    if backup_exit == 0:
+        assert not (installed_control / "offline-backups/control-backup").exists()
+    locks = (installed_control / "locks").read_text().splitlines()
+    assert locks[locks.index("pbs") - 1 : locks.index("pbs") + 2] == ["unlocked", "pbs", "locked"]
+
+
+def test_late_pbs_failure_is_observed_on_the_next_nightly_attempt(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    installed_control = pbs_control
+    monkeypatch.setenv("PBS_TASK", "UPID:slow-pbs")
+    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
+
+    assert upgrade(*args).returncode == 75
+    assert upgrade(*args).returncode == 1
+    assert upgrade(*args).returncode == 75
+    assert (installed_control / "private/release-status/needs-person").is_file()
+    assert not (installed_control / "offline-backups/pending").exists()
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
