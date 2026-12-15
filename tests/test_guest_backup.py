@@ -200,7 +200,9 @@ def test_control_backup_retires_only_its_snapshots_older_than_two_healthy_releas
         patch.object(guest, "confirm_removal"),
     ):
         check_release(guest, facts, [], ["serving", "previous"])
-    exchange.assert_called_once_with("DELETE", f"{guest.guest}/snapshot/{snapshots[0]['name']}")
+    old_name = snapshots[0]["name"]
+    assert isinstance(old_name, str)
+    exchange.assert_called_once_with("DELETE", f"{guest.guest}/snapshot/{old_name}")
 
 
 def test_restore_stream_reads_only_the_checked_archives_data_set(guest: GuestBackup, facts: BackupFacts) -> None:

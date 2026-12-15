@@ -90,8 +90,8 @@ def check_release(
     if healthy:
         try:
             prune_snapshots(guest, facts, healthy)
-        except (GuestBackupError, ValueError) as error:
-            sys.stderr.write(f"Could not finish removing older control snapshots ({type(error).__name__}).\n")
+        except (GuestBackupError, ValueError) as cleanup_error:
+            sys.stderr.write(f"Could not finish removing older control snapshots ({type(cleanup_error).__name__}).\n")
 
 
 def main(

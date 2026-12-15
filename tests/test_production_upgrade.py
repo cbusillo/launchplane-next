@@ -85,6 +85,17 @@ def upgrade(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([UPGRADE, *args], capture_output=True, text=True, check=False)  # noqa: S603
 
 
+@pytest.fixture
+def pbs_control(installed_control: Path) -> Path:
+    (installed_control / "private").mkdir()
+    (installed_control / "private/production-sign-in.json").write_text("{}")
+    (installed_control / "executor-tls/control").mkdir(parents=True)
+    (installed_control / "production").mkdir()
+    (installed_control / "production/control-backup.py").touch()
+    shutil.copy2(UPGRADE.parent / "production/host_files.py", installed_control / "production")
+    return installed_control
+
+
 @pytest.mark.parametrize("mode", [(), ("--new",)])
 def test_manual_production_upgrade_cannot_select_another_image(installed_control: Path, mode: tuple[str, ...]) -> None:
     result = upgrade(*mode, "sha256:" + "2" * 64)
@@ -151,18 +162,13 @@ esac
     ("backup_exit", "worker_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True), (0, True, True)]
 )
 def test_unfinished_pbs_backup_leaves_the_control_site_open(
-    installed_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, worker_restarted: bool, delay: bool
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, worker_restarted: bool, delay: bool
 ) -> None:
+    installed_control = pbs_control
     candidate = "sha256:" + "2" * 64
     monkeypatch.setenv("BACKUP_EXIT", str(backup_exit))
     if worker_restarted:
         monkeypatch.setenv("RESTART_ON_EXEC", "1")
-    (installed_control / "private").mkdir()
-    (installed_control / "private/production-sign-in.json").write_text("{}")
-    (installed_control / "executor-tls/control").mkdir(parents=True)
-    (installed_control / "production").mkdir()
-    (installed_control / "production/control-backup.py").touch()
-    shutil.copy2(UPGRADE.parent / "production/host_files.py", installed_control / "production")
     result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
     assert result.returncode == (75 if delay else 1)
     assert not list((installed_control / "offline-backups").glob("upgrade-*"))
@@ -179,13 +185,8 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
     assert locks[locks.index("pbs") - 1 : locks.index("pbs") + 2] == ["unlocked", "pbs", "locked"]
 
 
-def test_late_pbs_failure_is_observed_on_the_next_nightly_attempt(installed_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (installed_control / "private").mkdir()
-    (installed_control / "private/production-sign-in.json").write_text("{}")
-    (installed_control / "executor-tls/control").mkdir(parents=True)
-    (installed_control / "production").mkdir()
-    (installed_control / "production/control-backup.py").touch()
-    shutil.copy2(UPGRADE.parent / "production/host_files.py", installed_control / "production")
+def test_late_pbs_failure_is_observed_on_the_next_nightly_attempt(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    installed_control = pbs_control
     monkeypatch.setenv("PBS_TASK", "UPID:slow-pbs")
     args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
 
