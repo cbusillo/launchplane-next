@@ -19,7 +19,7 @@ from launchplane.judge import Condition, Work
 from launchplane.product import Product, ProductError
 from launchplane.record import Asked, Kept, Stands
 from launchplane.steps import MaintenanceOutcome, Outcome, Retire, RetireOutcome
-from launchplane.telling import NOBODY
+from launchplane.telling import NOBODY, Witness
 from tests.pretend_host import (
     EARLIER,
     GENERATION,
@@ -668,6 +668,14 @@ def test_an_outside_session_that_did_not_resume_is_not_counted_and_testing_retur
     assert "did not replay" in (result.error or "")
     assert proxy.host.instances["testing"].state is InstanceState.RUNNING
     assert "site-production-0" not in proxy.host.instances
+
+
+def test_a_retry_after_placing_outside_files_still_requires_a_resumed_session_without_the_folder() -> None:
+    lanes, proxy = outside_release(lambda _target, _by: None)
+    lanes.outside = None
+    result = lanes.move(PRODUCTION_B, GENERATION, 2, Witness(outside_placed=True))
+    assert result.outcome == Outcome.SWITCHED
+    assert proxy.planned == [result.container_receiving_visitors]
 
 
 def test_a_testing_handoff_cannot_stop_production() -> None:

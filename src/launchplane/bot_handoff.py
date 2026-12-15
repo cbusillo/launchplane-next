@@ -17,7 +17,7 @@ from launchplane.guest_backup import GuestBinding
 from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, RunningInstance, rehearsal_volume
 from launchplane.product import Product
 from launchplane.steps import FreshNames, MoveResult
-from launchplane.telling import STATE_RETURNED, STATE_SENT, Witness
+from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, STATE_RETURNED, STATE_SENT, Witness
 
 
 class Transfer(Protocol):
@@ -226,46 +226,53 @@ def transfer_state(product: str, source: InstanceHost, target: InstanceHost, *, 
         raise Stopped("The saved bot state could not be transferred. The original was kept.") from None
 
 
-OUTSIDE_READY: Final = "Ready for the outside writer to stop: testing is paused and the release backup is checked"
-OUTSIDE_PLACED: Final = "Placed the outside writer's files and matched them with its snapshot"
 OUTSIDE_POLL_SECONDS: Final = 0.5
 
 
 # The operator stops the outside writer only after the ready notice, then renames a complete `stopped` folder into place:
-# `state.tar` from the stopped writer and `SHA256SUMS` read from its snapshot.
+# `state.tar` from the stopped writer and `SHA256SUMS` read from its snapshot. What this request already announced and
+# placed is read from its own record, never from leftovers on the host.
 def take_outside_state(
     folder: Path, host: ContainerHost, target: LaneBuild, by: Witness, *, sleep: Callable[[float], None] = time.sleep
 ) -> None:
+    if by.outside_placed:
+        return
     stopped = folder / "stopped"
     try:
         private = host.bot_inputs(target)
         volume = host.bot_volume(target.product, private, production=host.uses_production_inputs(target.product, target.lane))
         placed = volume_files(host, volume)
-        if placed:
-            if not stopped.is_dir() or digests(placed) != outside_files(stopped)[1]:
-                raise Stopped("The production bot already holds other files. They were kept and nothing was started.")
-            by.tell(OUTSIDE_PLACED, None)
-            return
+        if placed and not (by.outside_ready and stopped.is_dir() and digests(placed) == outside_files(stopped)[1]):
+            raise Stopped(
+                "The production bot state holds files from an earlier attempt. They were kept and nothing was started. "
+                "Restart the outside writer, remove that state volume on the host, and request the release again."
+            )
+        if not placed:
+            place_outside_state(stopped, host, volume, by, sleep)
+    except DockerException, tarfile.TarError, OSError:
+        raise Stopped("The outside writer's files could not be placed. Nothing was started.") from None
+    by.tell(OUTSIDE_PLACED, None)
+
+
+def place_outside_state(stopped: Path, host: ContainerHost, volume: str, by: Witness, sleep: Callable[[float], None]) -> None:
+    if not by.outside_ready:
         if stopped.exists():
             raise Stopped(
                 "The outside writer's files were placed before Launchplane was ready. "
                 "Remove them, then stop the writer again after the ready notice."
             )
         by.tell(OUTSIDE_READY, None)
-        while not stopped.is_dir():
-            by.hold()
-            if by.cancel_asked():
-                raise Stopped("The release was cancelled while waiting for the outside writer. Nothing was started.")
-            sleep(OUTSIDE_POLL_SECONDS)
-        archive, manifest = outside_files(stopped)
-        with host.bot_files(volume, writing=True) as writer:
-            if not writer.put_archive(BOT_STATE, archive):  # pyright: ignore[reportUnknownMemberType]
-                raise Stopped("Docker refused the outside writer's files. Nothing was started.")
-        if digests(volume_files(host, volume)) != manifest:
-            raise Stopped("The production bot's files do not match the outside writer's snapshot. Nothing was started.")
-    except DockerException, tarfile.TarError, OSError:
-        raise Stopped("The outside writer's files could not be placed. Nothing was started.") from None
-    by.tell(OUTSIDE_PLACED, None)
+    while not stopped.is_dir():
+        by.hold()
+        if by.cancel_asked():
+            raise Stopped("The release was cancelled while waiting for the outside writer. Nothing was started.")
+        sleep(OUTSIDE_POLL_SECONDS)
+    archive, manifest = outside_files(stopped)
+    with host.bot_files(volume, writing=True) as writer:
+        if not writer.put_archive(BOT_STATE, archive):  # pyright: ignore[reportUnknownMemberType]
+            raise Stopped("Docker refused the outside writer's files. Nothing was started.")
+    if digests(volume_files(host, volume)) != manifest:
+        raise Stopped("The production bot's files do not match the outside writer's snapshot. Nothing was started.")
 
 
 def volume_files(host: ContainerHost, volume: str) -> dict[str, bytes]:
@@ -280,6 +287,8 @@ def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
         lines = (stopped / "SHA256SUMS").read_text().splitlines()
     except FileNotFoundError:
         raise Stopped("The outside writer's stopped folder needs state.tar and SHA256SUMS. Nothing was started.") from None
+    except UnicodeError:
+        raise Stopped("The outside writer's SHA256SUMS is not plain text. Nothing was started.") from None
     manifest: dict[str, str] = {}
     for line in lines:
         match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)

@@ -25,6 +25,8 @@ from launchplane.telling import (
     CAPACITY_CHECK,
     LOOKS,
     NOBODY,
+    OUTSIDE_PLACED,
+    OUTSIDE_READY,
     STATE_RETURNED,
     STATE_SENT,
     Answered,
@@ -189,6 +191,11 @@ def previous_handoff(kept: Kept | None) -> tuple[tuple[str, ...], bool]:
     return tuple(stops), sent
 
 
+def outside_handoff(kept: Kept | None) -> tuple[bool, bool]:
+    told: set[str] = {event.did for event in kept.events if not event.error} if kept else set()
+    return OUTSIDE_READY in told, OUTSIDE_PLACED in told
+
+
 # Several threads each take the oldest request of a lane none of them is on, so a lane has one worker and its requests
 # run in the order they came, while different lanes are worked at once.
 class Worker:
@@ -317,6 +324,7 @@ class Worker:
 
         kept = self.record.read(request.id) if again else None
         stopped, state_sent = previous_handoff(kept)
+        outside_ready, outside_placed = outside_handoff(kept)
         look = self.reading_back(kept, attempt) if kept else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
         return Witness(
@@ -331,6 +339,8 @@ class Worker:
             wait_for_read=wait_for_read,
             previous_stops=stopped,
             state_sent=state_sent,
+            outside_ready=outside_ready,
+            outside_placed=outside_placed,
             capacity_checks=(
                 frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
                 if kept

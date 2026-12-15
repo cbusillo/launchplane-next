@@ -721,7 +721,9 @@ class Lanes:
                 if self.outside is not None and isinstance(action, steps.StartInstance):
                     self.outside(action.target, by)
             if isinstance(action, steps.Check) and (
-                self.outside is not None or (previous is not None and self.shares_bot_state(previous.lane, target.lane))
+                self.outside is not None
+                or by.outside_placed
+                or (previous is not None and self.shares_bot_state(previous.lane, target.lane))
             ):
                 action = replace(action, planned=True)
             return take(action, by)
