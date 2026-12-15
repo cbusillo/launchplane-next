@@ -382,7 +382,6 @@ class TestReleaseReviews(HttpCase):
             self.assertTrue(row.retry_at)
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             (form,) = document_fromstring(page.content).xpath(".//form[button[@value='release_now']]")
-            self.assertIn("offline briefly", form.text_content())
             self.assertIsNotNone(form.find(".//textarea[@name='reason'][@required]"))
             reason = "The store closed early."
             with patch.object(release_reviews, "observe") as observe:
@@ -432,6 +431,8 @@ class TestReleaseReviews(HttpCase):
             self.product.write({"releases_held": False})
             self._sign_in(self.other)
             self.assertEqual(self._post("release_now", reason="The store closed early.").status_code, 404)
+            self.other.write({"partner_id": self.client["partner_id"].id})
+            self.assertEqual(self._post("release_now", reason="The store closed early.").status_code, 409)
             review: ReleaseReview = row["release_review_id"]
             self.assertFalse(review.release_now)
             self.assertEqual(row.retry_at, opening)
