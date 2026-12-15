@@ -131,6 +131,8 @@ class TestSavedOutcome(TransactionCase):
         stopped = CrashWindow(running=True, crashes=early).restarting(CRASH_LIMIT + 1, lambda: (7, 111))
         self.assertTrue(stopped.stopped)
         self.assertEqual(stopped.request(), 7)
+        unread = CrashWindow(stopped=True, crashes=(*stopped.crashes, Crash(100.0, ())))
+        self.assertEqual(unread.request(), 7)
         restarted = stopped.restarting(CRASH_LIMIT + 1, lambda: ())
         self.assertTrue(restarted.running)
         self.assertFalse(restarted.crashes)
@@ -156,20 +158,28 @@ class TestSavedOutcome(TransactionCase):
             lane_worker.LaneWorker.run([])
         serve.assert_not_called()
 
-    def test_a_credential_rollover_restarts_after_exiting_the_crash_window_cleanly(self) -> None:
-        window = MagicMock()
-        window.__enter__.return_value = CrashWindow(running=True)
+    def test_a_credential_rollover_reopens_without_spending_the_crash_budget(self) -> None:
+        cancelled = Event()
+
+        observed: list[str] = []
+
+        def serve_once(*_args: object, **_kwargs: object) -> bool:
+            observed.append("connected")
+            if len(observed) == 2:
+                cancelled.set()
+            return True
+
         with (
             patch.object(lane_worker.config, "parse_config"),
-            patch.object(lane_worker, "load_server_wide_modules"),
-            patch.object(lane_worker, "stopping_requested", return_value=Event()),
-            patch.object(executor, "restart_window", return_value=window),
-            patch.object(lane_worker.LaneWorker, "serve", return_value=True),
-            cast(TestCase, self).assertRaises(SystemExit) as failure,
+            patch.object(lane_worker, "load_server_wide_modules") as load_modules,
+            patch.object(lane_worker, "stopping_requested", return_value=cancelled),
+            patch.object(executor, "restart_window", return_value=nullcontext(CrashWindow(running=True))) as restart_window,
+            patch.object(lane_worker.LaneWorker, "serve", side_effect=serve_once) as serve,
         ):
             lane_worker.LaneWorker.run([])
-        window.__exit__.assert_called_once_with(None, None, None)
-        self.assertTrue(failure.exception.code)
+        self.assertEqual(serve.call_count, 2)
+        restart_window.assert_called_once()
+        load_modules.assert_called_once()
 
     def test_renewed_host_credentials_close_the_old_worker_and_its_transports(self) -> None:
         with TemporaryDirectory() as directory:

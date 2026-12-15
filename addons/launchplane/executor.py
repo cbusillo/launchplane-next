@@ -36,9 +36,10 @@ class CrashWindow:
         return CrashWindow(running=not exhausted, stopped=exhausted, crashes=recent)
 
     def candidates(self) -> set[int]:
-        if not self.stopped or not self.crashes:
+        if not self.stopped:
             return set()
-        return set(self.crashes[0].requests).intersection(*(crash.requests for crash in self.crashes[1:]))
+        recorded = (set(crash.requests) for crash in self.crashes if crash.requests)
+        return next(recorded, set()).intersection(*recorded)
 
     def request(self) -> int | None:
         suspects = self.candidates()

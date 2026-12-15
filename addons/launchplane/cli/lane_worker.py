@@ -82,9 +82,8 @@ class LaneWorker(Command):
                 return
             load_server_wide_modules()
             cancelled = stopping_requested()
-            reopen = LaneWorker.serve(database, cancelled, rehearsal=rehearsal)
-        if reopen and not cancelled.is_set():
-            raise SystemExit("Host credentials changed. Reopening lane worker connections.")
+            while not cancelled.is_set() and LaneWorker.serve(database, cancelled, rehearsal=rehearsal):
+                log.info("Host connection settings changed. Reopening lane worker connections.")
 
     @staticmethod
     def serve(database: str, cancelled: Event, *, rehearsal: bool = False) -> bool:
@@ -119,8 +118,10 @@ class LaneWorker(Command):
                 source_events = Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True)
                 source_events.start()
                 shutdown.callback(source_events.join)
+                public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
+                public_checks.start()
+                shutdown.callback(public_checks.join)
                 shutdown.callback(stopped.set)
-                Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True).start()
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[Path, tuple[int, int, int, int] | None] = {}
             unreachable: set[int] = set()

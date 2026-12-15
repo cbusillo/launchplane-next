@@ -56,7 +56,7 @@ class Host:
 
     @property
     def credential_files(self) -> tuple[Path, ...]:
-        files = (self.credentials, self.credentials / "ca.pem")
+        files = (self.credentials, self.credentials / "ca.pem", self.credentials.parent / "guest.json")
         if self.guest is None:
             return files
         ca = self.credentials.parent / "proxmox-ca.pem"
