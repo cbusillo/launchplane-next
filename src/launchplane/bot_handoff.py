@@ -125,7 +125,30 @@ def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
     require_saved_session(files)
     if digests(files) != manifest:
         raise slip("state.tar does not match SHA256SUMS from the writer's snapshot. Make both from the same stopped state.")
+    require_one_writable_owner(archive)
     return archive, manifest
+
+
+# The bot takes the state folder's owner as its own, so every file must share that owner and let it write.
+def require_one_writable_owner(archive: bytes) -> None:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
+        found = {PurePosixPath(member.name): member for member in members}
+    root = found.get(PurePosixPath("."))
+    if root is None or not root.isdir():
+        raise slip("state.tar must include the state folder itself. Make it with tar -cf from inside the folder, naming '.'.")
+    owner = (root.uid, root.gid)
+    if root.uid == 0 or any((member.uid, member.gid) != owner for member in found.values()):
+        raise slip(
+            "Every file in state.tar must belong to the state folder's owner, which cannot be root. Make it with "
+            "tar --numeric-owner from the writer's own stopped state."
+        )
+    if not all(is_owner_writable(member) for member in found.values()):
+        raise slip("The bot could not write some files in state.tar. Keep their owner's read and write permission.")
+
+
+def is_owner_writable(member: tarfile.TarInfo) -> bool:
+    needed = 0o700 if member.isdir() else 0o600
+    return member.mode & needed == needed
 
 
 def stopped_contents(stopped: Path) -> tuple[bytes, list[str]]:
