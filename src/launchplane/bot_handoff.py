@@ -240,11 +240,13 @@ def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by:
             place_outside_state(archive, manifest, host, volume)
         elif digests(earlier) != manifest:
             raise OutsideWriterWaiting(
-                "The production bot state already holds other files, from an earlier attempt. Nothing was started. "
-                "Remove that state volume on the host to continue."
+                f"The production bot state volume {volume} holds files that differ from the stopped folder. "
+                "Nothing was started. Remove that volume on the host to continue."
             )
     except DockerException, tarfile.TarError, OSError:
         raise Stopped("The outside writer's files could not be placed. Nothing was started.") from None
+    if by.cancel_asked():
+        raise Stopped("The release was cancelled after the outside writer's files were checked. Nothing was started.")
     by.tell(OUTSIDE_PLACED, None)
 
 
@@ -265,7 +267,7 @@ def stopped_files(stopped: Path, by: Witness, *, earlier: bool) -> tuple[bytes, 
         if earlier:
             raise OutsideWriterWaiting(
                 "Waiting for the outside writer to stop and for the host operator to place its files. The production bot "
-                "state already holds files from an earlier attempt. They are kept only if they match the new folder exactly."
+                "state already holds files. They are kept only if they match the new stopped folder exactly."
             )
         raise OutsideWriterWaiting()
     return outside_files(stopped)

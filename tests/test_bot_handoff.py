@@ -523,13 +523,27 @@ def test_a_production_volume_holding_other_files_keeps_them_and_starts_nothing(t
     volume = [tar_with({"guilds/1.json": b"a bot already ran here"})]
     host, files = outside_host(volume)
     outside_bundle(tmp_path, OUTSIDE_FILES)
-    with pytest.raises(OutsideWriterWaiting, match="Remove that state volume"):
+    with pytest.raises(OutsideWriterWaiting, match="Remove that volume"):
         take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
     files.put_archive.assert_not_called()
 
     volume[0] = tar_with({})
     take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
     files.put_archive.assert_called_once()
+
+
+def test_a_cancel_that_arrives_while_the_files_are_checked_starts_nothing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, _ = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    told: list[str] = []
+    asked = Mock(side_effect=[False, True])
+    with pytest.raises(Stopped, match="cancelled"):
+        take_outside_state(
+            tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did), cancel_asked=asked, outside_ready=True)
+        )
+    assert not told
 
 
 def test_a_cancel_while_waiting_for_the_outside_writer_starts_nothing(tmp_path: Path) -> None:
