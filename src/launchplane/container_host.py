@@ -810,8 +810,14 @@ class ContainerHost:
         copies = self.client.containers.list(all=True, filters=filters, ignore_removed=True)
         if any(copy.status not in STOPPED for copy in copies):
             raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before reading its session.")
-        approved = bot_endpoints(self.bot_checkpoint(volume))
-        return self.ensure_testing_egress(container, approved, stopped_bot=True)
+        checkpoint = self.bot_checkpoint(volume)
+        # A production bot without its saved session would connect afresh on the live identity and cannot catch up.
+        if lane == "production" and not checkpoint:
+            raise ContainerHostRefused(
+                f"The production bot state {volume} has no saved session. Restore it from the guest's snapshot before "
+                "starting the bot. Nothing was started."
+            )
+        return self.ensure_testing_egress(container, bot_endpoints(checkpoint), stopped_bot=True)
 
     # Two copies on one Discord token take each other's session, and a shared bridge token reaches both copies' agent
     # sessions, whatever lane or product they were started for. Bot starts hold bot_starts, so two lanes cannot both pass.
