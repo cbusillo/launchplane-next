@@ -524,7 +524,7 @@ def test_keeping_the_moved_state_takes_and_checks_its_snapshot_or_names_the_stor
     assert waiting.value.actor == "Storage operator"
 
 
-def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_the_pbs_backup_is_checked() -> None:
+def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_pbs_has_verified_its_backup() -> None:
     from launchplane.backup import Snapshot
     from launchplane.bot_handoff import back_up_moved_state, moved_state
     from launchplane.steps import MoveResult, Outcome
@@ -532,6 +532,7 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_the_pbs_back
     facts = moved_state(RELEASE, 7, GENERATION)
     host = Mock(spec=ContainerHost)
     guest = host.open_guest_backup.return_value
+    guest.checked_archives.return_value = []
     switched = MoveResult(
         product="bot",
         lane="production",
@@ -546,7 +547,42 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_the_pbs_back
     assert waiting.value.actor == "Launchplane"
     guest.start_backup.assert_called_once_with(facts)
     guest.start_backup.return_value = Mock(spec=Snapshot)
-    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.UNCHANGED}))
+    with pytest.raises(RefreshWaiting, match="verification"):
+        back_up_moved_state(host, facts, switched)
+    guest.checked_archives.return_value = [Mock(spec=Snapshot, facts=facts)]
     guest.start_backup.reset_mock()
+    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.UNCHANGED}))
     back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.CHECK_FAILED}))
     guest.start_backup.assert_not_called()
+
+
+def test_a_storage_failure_while_opening_proxmox_waits_for_the_storage_operator() -> None:
+    from launchplane.bot_handoff import back_up_moved_state, keep_moved_state, moved_state
+    from launchplane.docker_answers import ContainerHostError
+    from launchplane.steps import MoveResult, Outcome
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    host = Mock(spec=ContainerHost)
+    host.open_guest_backup.side_effect = ContainerHostError("Proxmox did not answer.")
+    switched = MoveResult(
+        product="bot",
+        lane="production",
+        build=RELEASE.build,
+        web_address="production.bot.test",
+        outcome=Outcome.SWITCHED,
+        container_receiving_visitors="bot-production-0",
+    )
+    for attempt in (lambda: keep_moved_state(host, facts), lambda: back_up_moved_state(host, facts, switched)):
+        with pytest.raises(RefreshWaiting) as waiting:
+            attempt()
+        assert waiting.value.actor == "Storage operator"
+
+
+def test_a_moved_state_snapshot_is_pruned_like_its_release_once_later_releases_are_healthy() -> None:
+    from launchplane.bot_handoff import moved_state
+    from launchplane.guest_backup import GuestBackup, ReleaseWindow
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    row: dict[str, object] = {"name": facts.snapshot_name, "description": facts.model_dump_json(exclude_unset=True), "snaptime": 100}
+    window = ReleaseWindow(started=50, ended=150, build=RELEASE.build)
+    assert GuestBackup.release_snapshot(row, RELEASE.product, 7, {GENERATION: window}) == facts
