@@ -63,7 +63,8 @@ WRITER = 1000
 
 def owned(name: str, *, folder: bool = False, owner: int = WRITER, mode: int | None = None) -> tarfile.TarInfo:
     member = tarfile.TarInfo(name)
-    member.type = tarfile.DIRTYPE if folder else tarfile.REGTYPE
+    if folder:
+        member.type = tarfile.DIRTYPE
     member.uid = member.gid = owner
     member.mode = mode if mode is not None else (0o700 if folder else 0o600)
     return member
