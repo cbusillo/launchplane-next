@@ -166,7 +166,7 @@
             "kind": "Bot",
             "client": "Director",
             "preview": { "label": "", "what": "", "age": "" },
-            "testing": { "label": "Paused", "what": "Release 9", "age": "" },
+            "testing": { "label": "Healthy", "what": "Release 9", "age": "" },
             "production": { "label": "Healthy", "what": "Release 9", "age": "11 days ago" },
             "history": [
                 { "what": "Release 9", "when": "Nov 19" }

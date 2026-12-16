@@ -12,7 +12,7 @@ CAPACITY_CHECK: Final = "check deployment capacity for "
 UPDATE_DATA_LINE: Final = "update the data of "
 
 
-OUTSIDE_READY: Final = "wait for the outside writer to stop: testing is paused and the release backup is checked"
+OUTSIDE_READY: Final = "wait for the outside writer to stop: the release backup is checked"
 OUTSIDE_PLACED: Final = "Placed the outside writer's files and matched them with its snapshot"
 
 

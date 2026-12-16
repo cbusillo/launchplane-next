@@ -322,22 +322,15 @@ def said(asked: Asked) -> list[JsonValue]:
 
 
 @contextmanager
-def lane_turn(database_name: str, product: str, lane: str, *, exclusive: bool = False) -> Generator[Held | None]:
+def lane_turn(database_name: str, product: str, lane: str) -> Generator[Held | None]:
     try:
         connection = psycopg.connect(database_name, autocommit=True, connect_timeout=3)
     except psycopg.Error as error:
         raise RecordError("Could not connect to the request database to take a lane's turn.") from error
     with closing(connection), connection.cursor(row_factory=scalar_row) as cursor:
         try:
-            locks = [f"{product}/{lane}"]
-            if exclusive:
-                locks.append(f"{product}/")
-            taken = False
-            for key in locks:
-                cursor.execute("select pg_try_advisory_lock(hashtextextended(%s, 0))", [key])
-                taken = cursor.fetchone()
-                if not taken:
-                    break
+            cursor.execute("select pg_try_advisory_lock(hashtextextended(%s, 0))", [f"{product}/{lane}"])
+            taken = cursor.fetchone()
         except psycopg.Error as error:
             raise RecordError("Could not take the lane's turn in the request database.") from error
 

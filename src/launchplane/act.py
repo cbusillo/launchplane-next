@@ -38,13 +38,11 @@ from launchplane.instance import (
 )
 from launchplane.judge import (
     BACKGROUND_SERVICE_STEADY_SECONDS,
-    Condition,
     Judgement,
     WebAddressJudged,
     Work,
     is_loaded_as_written,
     judge,
-    paused_by,
     web_addresses_judged,
 )
 from launchplane.product import Product, ProductError
@@ -596,17 +594,7 @@ class Lanes:
 
         def observed_lane(product: str, lane: str) -> Judgement:
             description = describe_lane(product, lane).product if describe_lane else by_name(product)
-            current = reading.lane(product, lane)
-            result = judge(current, description, at_work.get((product, lane)))
-            if (
-                isinstance(description, Product)
-                and description.single_instance
-                and not result.work
-                and (inactive := current.active) is not None
-                and paused_by(inactive, reading.parts.instances, result.findings)
-            ):
-                return replace(result, condition=Condition.PAUSED)
-            return result
+            return judge(reading.lane(product, lane), description, at_work.get((product, lane)))
 
         judgements = [observed_lane(product, lane) for product, lane in observed]
         return Status(reading, judgements, web_addresses_judged(reading), requests, cancels)
@@ -719,7 +707,7 @@ class Lanes:
     def settle_move(
         self, target: LaneBuild, product: Product, decide: Decide[MoveResult], take: Take, witness: Witness
     ) -> MoveResult:
-        previous = self.previous_writer(target.product, witness) if product.single_instance else None
+        previous = self.previous_writer(target.product, target.lane, witness) if product.single_instance else None
 
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
@@ -728,11 +716,7 @@ class Lanes:
                 previous = previous or paused
                 if self.outside is not None and isinstance(action, steps.StartInstance):
                     self.outside(action.target, by)
-            if isinstance(action, steps.Check) and (
-                self.outside is not None
-                or by.outside_placed
-                or (previous is not None and self.shares_bot_state(previous.lane, target.lane))
-            ):
+            if isinstance(action, steps.Check) and (self.outside is not None or by.outside_placed or previous is not None):
                 action = replace(action, planned=True)
             return take(action, by)
 
@@ -746,22 +730,21 @@ class Lanes:
         except OutsideWriterWaiting:
             raise
         except Cancelled, Stopped, ContainerHostRefused:
-            if previous is not None and not self.writer(target.product):
+            if previous is not None and not self.writer(target.product, target.lane):
                 self.resume_writer(previous, product, witness)
             raise
         if previous and result.outcome is steps.Outcome.CHECK_FAILED:
             self.resume_writer(previous, product, witness)
         return result
 
-    @staticmethod
-    def shares_bot_state(source: str | None, target: str) -> bool:
-        return (source == "production") == (target == "production")
-
-    def writer(self, name: str) -> RunningInstance | None:
-        host = self.host.read_for_move(name, storage=False)
-        copies = [part for part in host.instances if part.product == name and part.state != InstanceState.STOPPED]
+    # Each lane of a bot has its own Discord identity, so a bot's writer is the one running copy in its lane.
+    def writer(self, name: str, lane: str) -> RunningInstance | None:
+        host = self.host.read_for_move((name, lane), storage=False)
+        copies = [
+            part for part in host.instances if part.product == name and part.lane == lane and part.state != InstanceState.STOPPED
+        ]
         if any(service.product == name for service in host.background_services) or len(copies) > 1:
-            raise Stopped(f"Confirm the single writer for {name}. The host reported conflicting copies.")
+            raise Stopped(f"Confirm the single writer for {lane} of {name}. The host reported conflicting copies.")
         if not copies:
             return None
         current = copies[0]
@@ -769,33 +752,35 @@ class Lanes:
             raise Stopped(f"Confirm the current writer {current.container} before moving {name}.")
         return current
 
-    def previous_writer(self, name: str, by: Witness) -> RunningInstance | None:
+    def previous_writer(self, name: str, lane: str, by: Witness) -> RunningInstance | None:
         if not by.previous_stops:
             return None
         candidates = {
             part.container: part
-            for part in self.host.read_for_move(name, storage=False).instances
-            if part.product == name and part.state == InstanceState.STOPPED and not part.is_update and not part.other_image
+            for part in self.host.read_for_move((name, lane), storage=False).instances
+            if part.product == name
+            and part.lane == lane
+            and part.state == InstanceState.STOPPED
+            and not part.is_update
+            and not part.other_image
         }
         return next((candidates[key] for key in by.previous_stops if key in candidates), None)
 
     def pause_writer(self, name: str, lane: str, by: Witness) -> RunningInstance | None:
-        current = self.writer(name)
-        if current and current.lane == "production" and lane != "production":
-            raise Stopped("A production writer is active. A non-production move cannot interrupt it.")
+        current = self.writer(name, lane)
         if current:
             by.hold()
             self.host.stop_part(current.container, by)
-            if active := self.writer(name):
+            if active := self.writer(name, lane):
                 raise Stopped(f"Could not confirm that {active.container} stopped. The next copy was not started.")
             by.tell(f"Confirmed {current.container} stopped before handoff", None)
         return current
 
     def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
-        if self.writer(previous.product):
+        if previous.lane is None or self.writer(previous.product, previous.lane):
             raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
-        if stopped not in self.host.read_for_move(previous.product, storage=False).instances:
+        if stopped not in self.host.read_for_move((previous.product, previous.lane), storage=False).instances:
             raise Stopped("The earlier instance changed. Check its identity before recovery.")
         by.hold()
         self.host.start_part(previous.container, by)
@@ -1116,8 +1101,6 @@ class Lanes:
         description = self.operation_product(product, witness.generation)
 
         def reopen(action: Action, by: Witness) -> Event:
-            if description.single_instance and isinstance(action, steps.StartStopped):
-                self.pause_writer(product, lane, by)
             return self.take(action, by, behind_back_soon=True)
 
         return settle(

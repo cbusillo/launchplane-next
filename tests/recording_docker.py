@@ -43,6 +43,10 @@ class RecordingContainer:
         if command in self.refuses:
             raise APIError(f"409 Conflict: cannot {command} {self.name}")
 
+    # Its fields already hold what Docker would answer now.
+    def reload(self) -> None:
+        pass
+
     def get_archive(self, path: str) -> tuple[list[bytes], dict[str, Any]]:
         if path not in self.files:
             raise NotFound(f"Could not find the file {path} in container {self.name}")

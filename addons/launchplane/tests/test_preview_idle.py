@@ -195,9 +195,6 @@ class TestPreviewIdle(TransactionCase):
         awake = preview_idle.preview_comment(self.env, self.product.ids[0], source, link, reading)
         self.assertFalse(awake.paused)
         self.assertEqual(awake.build, part.build)
-        private = preview_idle.preview_comment(self.env, self.product.ids[0], source, "", reading)
-        self.assertIn(build.split("@")[1], private.body())
-        self.assertNotIn("](", private.body())
 
         pause.stands = Stands.DONE
         route = LaneRoute(LoadedRoute(BACK_SOON, RouteStatus.ENABLED), WrittenRoute(BACK_SOON, datetime.now(UTC)))

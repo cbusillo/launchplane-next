@@ -14,6 +14,7 @@ from launchplane import container_host, job_egress
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.data_set import RULES_AS_READ, RULES_FILE, login_of
 from launchplane.docker_answers import (
+    LANE_LABEL,
     ContainerHostError,
     ContainerHostRefused,
     Listed,
@@ -714,14 +715,14 @@ def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_s
     assert host.bot_options(production, options).environment["AGENT_SESSION_TOKEN"] == changed
 
 
-def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_one_state_volume_cannot_switch_bot_or_server_on_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host, target = bot_host(tmp_path, monkeypatch)
     private = tmp_path / target.product / target.lane
     inputs = host.bot_inputs(target)
     assert inputs["DISCORD_TOKEN"] == (private / "DISCORD_TOKEN").read_text()
     assert set(inputs.values()) <= host.secrets_seen()
-    preview = target.model_copy(update={"lane": "preview-42"})
-    assert host.bot_inputs(preview) == inputs
+    with pytest.raises(ContainerHostRefused, match="testing lane and a production lane only"):
+        host.bot_inputs(target.model_copy(update={"lane": "preview-42"}))
     volumes = Mock()
     monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
     volumes.get.side_effect = NotFound("empty host")
@@ -735,10 +736,10 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
     volumes.create.side_effect = create_volume
     host.prepare_build(target)
     assert all(value not in str(volumes.get.return_value.attrs) for value in inputs.values())
-    host.prepare_build(preview)
+    host.prepare_build(target)
     monkeypatch.setattr(host, "bot_checkpoint", Mock(return_value=None))
     monkeypatch.setattr(host, "ensure_testing_egress", Mock(return_value="test-egress"))
-    options = host.bot_options(preview, host.instance_options(preview, "earlier", None, None))
+    options = host.bot_options(target, host.instance_options(target, "earlier", None, None))
     assert options.volumes == {volumes.get.return_value.attrs["Name"]: target.run.files}
     assert options.environment["DISCORD_BLUE_STATE_DIR"] == target.run.files
     assert "test-egress" in options.networks
@@ -754,7 +755,7 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
     for key in ("DISCORD_TOKEN", "DISCORD_BLUE_GUILD_ID"):
         (private / key).write_text("different-private-value")
         with pytest.raises(ContainerHostRefused) as refusal:
-            host.prepare_build(preview)
+            host.prepare_build(target)
         assert "different-private-value" not in str(refusal.value)
         with pytest.raises(ContainerHostRefused):
             host.start_part(earlier.name)
@@ -762,7 +763,7 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_
         (private / key).write_text(inputs[key])
     bridge = private / "AGENT_SESSION_TOKEN"
     bridge.write_text("rotated-bridge")
-    host.prepare_build(preview)
+    host.prepare_build(target)
     with pytest.raises(ContainerHostRefused):
         host.start_part(earlier.name)
     assert not earlier.calls
@@ -790,7 +791,7 @@ def test_a_saved_session_cannot_open_an_unrelated_destination(gateway: str) -> N
     assert container_host.bot_endpoints(json.dumps({"gateway": gateway}).encode()) == container_host.bot_endpoints(None)
 
 
-def test_new_preview_uses_the_saved_region_even_after_the_old_container_is_gone(
+def test_a_new_bot_copy_uses_the_saved_region_even_after_the_old_container_is_gone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host, target = bot_host(tmp_path, monkeypatch)
@@ -801,8 +802,7 @@ def test_new_preview_uses_the_saved_region_even_after_the_old_container_is_gone(
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
     connect = Mock(return_value="test-egress")
     monkeypatch.setattr(host, "ensure_testing_egress", connect)
-    preview = target.model_copy(update={"lane": "preview-42"})
-    host.bot_options(preview, host.instance_options(preview, "next", None, None))
+    host.bot_options(target, host.instance_options(target, "next", None, None))
     assert reader.removed and reader.status == "created"
     assert set(connect.call_args.args[1]) - set(container_host.bot_endpoints(None)) == {region}
 
@@ -811,20 +811,78 @@ def test_recovery_replaces_the_stopped_bots_outdated_gateway_but_never_a_running
     docker = RecordingDocker()
     host = ContainerHost(docker.as_client(), "test")
     checkpoint = json.dumps({"gateway": "wss://gateway-us-east1-d.discord.gg"}).encode()
-    bot = RecordingContainer("bot", {container_host.TESTING_STATE: "shop"}, [], {}, status="running")
+    bot = RecordingContainer("bot", {container_host.TESTING_STATE: "shop", LANE_LABEL: "testing"}, [], {}, status="running")
+    live = RecordingContainer("live", {container_host.TESTING_STATE: "shop", LANE_LABEL: "production"}, [], {}, status="running")
     helper = RecordingContainer(egress_name(bot.name), {EGRESS_STAMP: egress_revision(container_host.bot_endpoints(None))}, [], {})
-    docker.containers.by_name.update({bot.name: bot, helper.name: helper})
+    docker.containers.by_name.update({bot.name: bot, live.name: live, helper.name: helper})
     checkpoint_reader = Mock(return_value=checkpoint)
     monkeypatch.setattr(host, "bot_checkpoint", checkpoint_reader)
     monkeypatch.setattr(container_host, "routes_for", Mock(return_value=b"{}"))
     monkeypatch.setattr(host, "await_testing_egress", Mock())
     with pytest.raises(ContainerHostRefused):
-        host.bot_egress("shop", "private", bot.name)
+        host.bot_egress("shop", "testing", "private", bot.name)
     assert not helper.removed and not checkpoint_reader.called
     bot.status = "exited"
-    host.bot_egress("shop", "private", bot.name)
+    host.bot_egress("shop", "testing", "private", bot.name)
     assert helper.removed
     assert docker.containers.get(helper.name).labels[EGRESS_STAMP] == egress_revision(container_host.bot_endpoints(checkpoint))
+
+
+def test_a_bot_never_starts_while_its_discord_identity_runs_in_any_lane_or_product(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, target = bot_host(tmp_path, monkeypatch)
+    inputs = host.bot_inputs(target)
+    token, bridge = inputs["DISCORD_TOKEN"], inputs["AGENT_SESSION_TOKEN"]
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    other = RecordingContainer(
+        "other-production-0",
+        {container_host.TESTING_STATE: "other", LANE_LABEL: "production"},
+        [f"DISCORD_TOKEN={token}"],
+        {},
+        status="running",
+    )
+    cast(RecordingDocker, cast(object, host.client)).containers.by_name[other.name] = other
+    with pytest.raises(ContainerHostRefused, match="other-production-0 already runs with this bot's Discord identity"):
+        host.bot_options(target, host.instance_options(target, "candidate", None, None))
+    other.environment = ["DISCORD_TOKEN=another-identity", f"AGENT_SESSION_TOKEN={bridge}"]
+    with pytest.raises(ContainerHostRefused, match="agent-session bridge token"):
+        host.bot_options(target, host.instance_options(target, "candidate", None, None))
+    other.environment = ["DISCORD_TOKEN=another-identity", "AGENT_SESSION_TOKEN=another-bridge"]
+    host.bot_options(target, host.instance_options(target, "candidate", None, None))
+    other.environment = [f"DISCORD_TOKEN={token}"]
+    other.status = "exited"
+    host.bot_options(target, host.instance_options(target, "candidate", None, None))
+
+
+def test_a_bot_start_checks_its_identity_while_no_other_bot_can_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host, target = bot_host(tmp_path, monkeypatch)
+    held: list[bool] = []
+
+    def check(_private: dict[str, str], _starting: str) -> None:
+        held.append(host.bot_starts.locked())
+
+    monkeypatch.setattr(host, "refuse_running_identity", check)
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    monkeypatch.setattr(host, "run_part", Mock())
+    host.start_instance(target, "candidate", None)
+    assert held == [True] and not host.bot_starts.locked()
+
+
+def test_restarting_another_product_never_waits_for_a_bot_start() -> None:
+    from threading import Thread
+
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    site = RecordingContainer("site", {}, [], {}, status="exited")
+    docker.containers.by_name[site.name] = site
+    with host.bot_starts:
+        restart = Thread(target=host.start_part, args=(site.name,))
+        restart.start()
+        restart.join(timeout=5)
+    assert not restart.is_alive() and site.status == "running"
 
 
 def test_a_fresh_bot_volume_does_not_import_the_image_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

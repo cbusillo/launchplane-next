@@ -7,12 +7,13 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import Any, Final, Literal
 from uuid import NAMESPACE_OID, uuid5
 
@@ -92,7 +93,6 @@ from launchplane.instance import (
     BOT_STATE,
     INITIAL_BOT_SETTINGS,
     LANE_NETWORK,
-    PREVIEW,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -146,6 +146,7 @@ BOT_INPUTS: Final = (
     "DISCORD_TOKEN",
     "AGENT_SESSION_TOKEN",
 )
+BOT_IDENTITY: Final = {"DISCORD_TOKEN": "Discord identity", "AGENT_SESSION_TOKEN": "agent-session bridge token"}
 DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
 DATABASE_DEADLINE_SECONDS: Final = 60
@@ -363,6 +364,7 @@ class ContainerHost:
         self.sleep = sleep
         self.clock = clock
         self.restricted = restricted
+        self.bot_starts = Lock()
         self.guest_backup: GuestBackup | None = None
         self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
         self.secrets = secrets if secrets is not None else HostSecrets()
@@ -781,9 +783,9 @@ class ContainerHost:
             if not re.fullmatch(BOT_SETTINGS_NAME, bundle):
                 raise ContainerHostRefused("Invalid production bot settings name.")
             return self.read_private_inputs(product, lane, {key: key for key in BOT_INPUTS}, bundle=bundle)
-        if lane in ("testing", "production") or PREVIEW.fullmatch(lane):
+        if lane == "testing":
             return self.read_private_inputs(product, "testing", {key: key for key in BOT_INPUTS})
-        raise ContainerHostRefused("Bot settings belong to production, testing, or a numbered preview.")
+        raise ContainerHostRefused("A bot has a testing lane and a production lane only.")
 
     def bot_volume(self, product: str, private: dict[str, str], *, production: bool = False, create: bool = False) -> str:
         name = production_bot_volume(product) if production else bot_testing_volume(product)
@@ -800,12 +802,28 @@ class ContainerHost:
             raise ContainerHostRefused(f"Cannot match {name} to the {lane} bot and server. Check its private settings and state.")
         return name
 
-    def bot_egress(self, product: str, volume: str, container: str) -> str:
-        filters: dict[str, str | list[str] | bool] = {"label": f"{TESTING_STATE}={product}"}
-        if any(copy.status not in STOPPED for copy in self.client.containers.list(all=True, filters=filters)):
-            raise ContainerHostRefused("Confirm the earlier bot has stopped before reading its session.")
+    def bot_egress(self, product: str, lane: str, volume: str, container: str) -> str:
+        filters: dict[str, str | list[str] | bool] = {"label": [f"{TESTING_STATE}={product}", f"{LANE_LABEL}={lane}"]}
+        copies = self.client.containers.list(all=True, filters=filters, ignore_removed=True)
+        if any(copy.status not in STOPPED for copy in copies):
+            raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before reading its session.")
         approved = bot_endpoints(self.bot_checkpoint(volume))
         return self.ensure_testing_egress(container, approved, stopped_bot=True)
+
+    # Two copies on one Discord token take each other's session, and a shared bridge token reaches both copies' agent
+    # sessions, whatever lane or product they were started for. Bot starts hold bot_starts, so two lanes cannot both pass.
+    def refuse_running_identity(self, private: dict[str, str], starting: str) -> None:
+        filters: dict[str, str | list[str] | bool] = {"label": TESTING_STATE}
+        for copy in self.client.containers.list(all=True, filters=filters, ignore_removed=True):
+            if copy.name == starting or copy.status in STOPPED:
+                continue
+            environment = checked(DOCKER_CONTAINER_DETAILS, copy.attrs, "bot identity").config.environment or []
+            for key, name in BOT_IDENTITY.items():
+                if hmac.compare_digest((variable_value(environment, key) or "").encode(), private[key].encode()):
+                    raise ContainerHostRefused(
+                        f"{copy.name} already runs with this bot's {name}. Stop it or give this lane its own before "
+                        f"starting {starting}. Nothing was started."
+                    )
 
     def bot_checkpoint(self, volume: str) -> bytes | None:
         with self.bot_files(volume) as reader:
@@ -828,7 +846,8 @@ class ContainerHost:
         private = self.bot_inputs(target)
         production = target.lane == "production"
         volume = self.bot_volume(target.product, private, production=production)
-        egress = self.bot_egress(target.product, volume, options.container)
+        self.refuse_running_identity(private, options.container)
+        egress = self.bot_egress(target.product, target.lane, volume, options.container)
         settings = {BOT_SETTINGS_LABEL: target.run.bot_settings or INITIAL_BOT_SETTINGS} if production else {}
         return replace(
             options,
@@ -841,9 +860,13 @@ class ContainerHost:
     def start_instance(
         self, target: LaneBuild, container: str, use: DataSetUse | None, generation: str | None = None, by: Witness = NOBODY
     ) -> None:
-        with attempting(f"Starting the instance {container} from build {target.build}", self.address):
+        bot = target.run.files == BOT_STATE
+        with (
+            self.bot_starts if bot else nullcontext(),
+            attempting(f"Starting the instance {container} from build {target.build}", self.address),
+        ):
             ready = self.instance_options(target, container, use, generation)
-            if target.run.files == BOT_STATE:
+            if bot:
                 ready = self.bot_options(target, ready)
             self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by)
 
@@ -1402,28 +1425,32 @@ class ContainerHost:
     def start_part(self, container: str, by: Witness = NOBODY) -> None:
         with attempting(f"Starting {container}", self.address):
             found = self.client.containers.get(container)
-            if TESTING_STATE in found.labels:
-                product = found.labels[TESTING_STATE]
-                lane = found.labels.get(LANE_LABEL, "")
-                if found.labels.get(PRODUCT_LABEL) != product:
-                    raise ContainerHostRefused(f"Cannot confirm the bot's product on {container}.")
-                private = self.bot_lane_inputs(product, lane, found.labels.get(BOT_SETTINGS_LABEL))
-                volume = self.bot_volume(product, private, production=lane == "production")
-                match found.attrs.get("Mounts"):
-                    case [{"Type": "volume", "Name": name, "Destination": destination, "RW": True}] if (name, destination) == (
-                        volume,
-                        BOT_STATE,
-                    ):
-                        private["DISCORD_BLUE_STATE_DIR"] = BOT_STATE
-                    case _:
-                        raise ContainerHostRefused(f"Cannot confirm the bot state mount on {container}. Check its volume.")
-                environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "bot identity").config.environment or []
-                if any(variable_value(environment, key) != value for key, value in private.items()):
-                    raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
-                if found.status in STOPPED:
-                    self.bot_egress(product, volume, container)
-            with sent(by, "start", container, already=found.status == "running"):
-                found.start()
+            # Labels never change, so only a bot waits for bot_starts, and it reads its state again once it holds it.
+            with self.bot_starts if TESTING_STATE in found.labels else nullcontext():
+                if TESTING_STATE in found.labels:
+                    found.reload()
+                    product = found.labels[TESTING_STATE]
+                    lane = found.labels.get(LANE_LABEL, "")
+                    if found.labels.get(PRODUCT_LABEL) != product:
+                        raise ContainerHostRefused(f"Cannot confirm the bot's product on {container}.")
+                    private = self.bot_lane_inputs(product, lane, found.labels.get(BOT_SETTINGS_LABEL))
+                    volume = self.bot_volume(product, private, production=lane == "production")
+                    match found.attrs.get("Mounts"):
+                        case [{"Type": "volume", "Name": name, "Destination": destination, "RW": True}] if (name, destination) == (
+                            volume,
+                            BOT_STATE,
+                        ):
+                            private["DISCORD_BLUE_STATE_DIR"] = BOT_STATE
+                        case _:
+                            raise ContainerHostRefused(f"Cannot confirm the bot state mount on {container}. Check its volume.")
+                    environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "bot identity").config.environment or []
+                    if any(variable_value(environment, key) != value for key, value in private.items()):
+                        raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
+                    if found.status in STOPPED:
+                        self.refuse_running_identity(private, container)
+                        self.bot_egress(product, lane, volume, container)
+                with sent(by, "start", container, already=found.status == "running"):
+                    found.start()
 
     def stop_part(self, container: str, by: Witness = NOBODY) -> None:
         self.stop(container, RETIRE_GRACE_SECONDS, by)

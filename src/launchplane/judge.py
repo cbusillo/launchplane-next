@@ -124,7 +124,6 @@ class Standing(StrEnum):
 
 
 class Condition(StrEnum):
-    PAUSED = "paused"
     GOOD = "good"
     IN_MAINTENANCE = "in maintenance"
     ENTERING_MAINTENANCE = "entering maintenance"
@@ -576,19 +575,6 @@ def proxy_findings(lane: LaneReading) -> list[Found]:
             ]
         ),
     ]
-
-
-def paused_by(
-    inactive: RunningInstance, instances: Collection[RunningInstance], findings: Collection[Finding]
-) -> RunningInstance | None:
-    if inactive.state != InstanceState.STOPPED or any(
-        item.subject != inactive.container or item.kind not in (Kind.STOPPED, Kind.NOT_ANSWERING) for item in findings
-    ):
-        return None
-    active = [part for part in instances if part.product == inactive.product and part.state != InstanceState.STOPPED]
-    if len(active) != 1 or active[0].state != InstanceState.RUNNING or active[0].lane == inactive.lane:
-        return None
-    return active[0]
 
 
 def route_findings(lane: LaneReading, *, private: bool = False) -> list[Found]:
