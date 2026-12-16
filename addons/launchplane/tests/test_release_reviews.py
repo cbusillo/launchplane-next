@@ -1557,7 +1557,11 @@ class TestReleaseReviews(HttpCase):
         target = LaneBuild(product=self.proof.product, lane="production", build=BUILD)
         proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
         accepted = Mock(invitation=proof)
-        with TemporaryDirectory() as folder, patch.object(self_move.ProductionStorage, "for_product", return_value=None) as storage:
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(self_move.ProductionStorage, "for_product", return_value=None) as storage,
+            patch.object(self.store, "release_permission", return_value=None) as permission,
+        ):
             lanes = BedLanes(Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(folder))), Mock(), self.store)
             with cast(TestCase, self).assertRaises(OutsideWriterWaiting):
                 lanes.accepted_move(target, accepted, Witness(outside_ready=True))
@@ -1568,6 +1572,10 @@ class TestReleaseReviews(HttpCase):
             with cast(TestCase, self).assertRaisesRegex(Stopped, "backup source"):
                 lanes.accepted_move(target, accepted, Witness(outside_ready=True, cancel_asked=lambda: True))
             storage.assert_called_once()
+            permission.return_value = "The Client changed."
+            with cast(TestCase, self).assertRaisesRegex(Stopped, "backup source"):
+                lanes.accepted_move(target, accepted, Witness(outside_ready=True))
+            self.assertEqual(storage.call_count, 2)
 
     def test_only_a_first_bot_release_waits_for_a_declared_outside_writer(self) -> None:
         source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path("/private/outside-writer")))
