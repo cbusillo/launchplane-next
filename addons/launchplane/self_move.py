@@ -1258,8 +1258,9 @@ class BedLanes(Lanes):
             return None
         if original in by.failed_bot_restarts:
             if previous.state is not InstanceState.STOPPED:
-                by.hold()
-                production.host.stop_part(original, by)
+                raise NeedsOperator(
+                    "The earlier production bot failed its heartbeat. Confirm whether it stopped before recovering it."
+                )
             return "The earlier production bot failed its heartbeat on current data. The Director decides how to recover it."
         try:
             self.recover_bot_writer(production, lane, previous, by)
