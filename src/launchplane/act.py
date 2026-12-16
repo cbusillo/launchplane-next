@@ -71,6 +71,7 @@ from launchplane.test_settings import TestEndpoint
 
 MOST_STEPS: Final = 50
 LOG_TAIL_LINES: Final = 20
+DATA_UPDATE_EXIT: Final = "The update of the data, run in "
 INVENTORY_SECONDS: Final = 15
 INVENTORY_RESULT_SECONDS: Final = 1
 type Lane = tuple[str, str]
@@ -297,8 +298,8 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
     ran = host.run_once(action, by)
     if ran.succeeded:
         return None
-    job = "testing service check" if action.testing_endpoints else "update of the data"
-    why = f"The {job}, run in {action.container}, ended with code {ran.exit_code}."
+    prefix = "The testing service check, run in " if action.testing_endpoints else DATA_UPDATE_EXIT
+    why = f"{prefix}{action.container}, ended with code {ran.exit_code}."
     return steps.UpdateRefused(action.container, plan.failure_report(why, "\n".join(ran.output.splitlines()[-LOG_TAIL_LINES:])))
 
 

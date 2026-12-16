@@ -9,6 +9,7 @@ from launchplane.steps import Action, Command, Event, Sent, Verb
 
 type Tell = Callable[[str, str | None], None]
 CAPACITY_CHECK: Final = "check deployment capacity for "
+UPDATE_DATA_LINE: Final = "update the data of "
 
 
 STATE_SENT: Final = "Verified the bot state on the destination guest"
@@ -117,7 +118,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
         if step.found.databases
         else f"set aside the data set {step.found.data_set}"
     ),
-    steps.Update: lambda step: f"update the data of {step.use.data_set} in {step.container}",
+    steps.Update: lambda step: f"{UPDATE_DATA_LINE}{step.use.data_set} in {step.container}",
     steps.AwaitBackgroundService: lambda step: f"watch the background service {step.container} stay up",
     steps.StopPart: lambda step: f"stop {step.container}",
     steps.SetAside: lambda step: f"set aside the retired production data set {step.data_set}",

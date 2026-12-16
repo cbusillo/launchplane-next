@@ -22,6 +22,7 @@ NOT_FINISHED: Final = (
 # How often one release asks for one old copy to be deleted. One still refused then is left to the next that switches.
 MOST_DELETIONS: Final = 2
 COPIED_FROM: Final = "Kept: the lane's data was copied from it by an earlier release."
+MODULE_UPDATE_SUFFIX: Final = "-update"
 type Decided = plan.Step[MoveResult] | plan.StepBack | steps.CannotPutBack
 
 
@@ -56,7 +57,7 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
         return replace(step, first_process=True) if isinstance(step, steps.Check) else step
     if not move.product.update or any(isinstance(each, steps.Update) for each in move.done):
         return steps.StartInstance(move.target, move.fresh.container, use, move.generation)
-    return steps.Update(move.target, f"{move.fresh.container}-update", use, move.product.update, move.generation)
+    return steps.Update(move.target, f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}", use, move.product.update, move.generation)
 
 
 # What the release started on the copy goes first, through the gate, and the copy's server stops. Then the lane comes
