@@ -320,7 +320,7 @@ def publish_review(
     return review
 
 
-def reusable_decision(review: ReleaseReview, current: ReleaseReview, baseline: MoveRequest, intent: MoveRequest) -> bool:
+def reusable_decision(review: ReleaseReview, latest_review: ReleaseReview, baseline: MoveRequest, intent: MoveRequest) -> bool:
     if review["reopened_review_id"]:
         return False
     if review.decision == "reject":
@@ -334,7 +334,9 @@ def reusable_decision(review: ReleaseReview, current: ReleaseReview, baseline: M
         if not can_retry_before_switch(move):
             return False
         reviewed_baseline: MoveRequest = review["baseline_id"]
-        return review.ids == current.ids and reviewed_baseline.ids == baseline.ids and str(review.baseline) == str(baseline.build)
+        return (
+            review.ids == latest_review.ids and reviewed_baseline.ids == baseline.ids and str(review.baseline) == str(baseline.build)
+        )
     if review.production_use == LIVE:
         return move.stands in (Stands.WAITING, Stands.WORKING)
     if (
