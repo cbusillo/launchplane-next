@@ -163,6 +163,8 @@ class PretendHost:
 
     def read_for_move(self, lane: Lane | str, *, storage: bool = True) -> OnHost:
         host = self.read(None if isinstance(lane, str) else lane)
+        if not storage:
+            return host
         return replace(
             host, data_sets=[found.model_copy(update={"storage_ready": False, "storage_error": None}) for found in host.data_sets]
         )
