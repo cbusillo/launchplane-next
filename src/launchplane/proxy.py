@@ -47,6 +47,11 @@ ROUTES_FOLDER: Final = VOLUME_FOLDER / "routes"
 ENTRY_POINT: Final = "web"
 LOOPBACK: Final = "traefik"
 EVENTS_SUFFIX: Final = "-events"
+# A bot's production lane can also be reached from outside on its own port, by the source addresses its product names.
+BRIDGE: Final = "bridge"
+BRIDGE_PORT: Final = 8787
+BRIDGE_SUFFIX: Final = "-bridge"
+BRIDGE_RULE: Final = "PathPrefix(`/`)"
 PROBE_SUFFIX: Final = "-probe"
 PRODUCT_HTTPS_PORT: Final = 443
 PROBE_HEADER: Final = "X-Launchplane-Probe"
@@ -70,12 +75,13 @@ PROXY: Final = HelperContainer(
         f"--entrypoints.{ENTRY_POINT}.address=:{PRODUCT_HTTPS_PORT}",
         f"--entrypoints.{ENTRY_POINT}.http.tls=true",
         f"--entrypoints.{LOOPBACK}.address=127.0.0.1:8080",
+        f"--entrypoints.{BRIDGE}.address=:{BRIDGE_PORT}",
         "--api.insecure=true",
         f"--providers.file.directory={ROUTES_FOLDER}",
         "--providers.file.watch=true",
         *PREVIEW_ACCESS_LOG,
     ],
-    ports={PRODUCT_HTTPS_PORT: PRODUCT_HTTPS_PORT},
+    ports={PRODUCT_HTTPS_PORT: PRODUCT_HTTPS_PORT, BRIDGE_PORT: BRIDGE_PORT},
     volumes={"launchplane-proxy-routes": str(VOLUME_FOLDER)},
     quiet_networks=[LANE_NETWORK],
     outside_network="launchplane-proxy-outside",
@@ -183,11 +189,20 @@ def route_text(
     prelaunch: bool = False,
     private: bool = False,
     events: bool = False,
+    bridge: tuple[str, ...] = (),
 ) -> str:
     lane = lane_at_address(web_address)
     noindex = prelaunch or lane is None or lane[1] != "production"
     route = route_body(
-        web_address, container, generation or web_address, port, identified, events=events, noindex=noindex, private=private
+        web_address,
+        container,
+        generation or web_address,
+        port,
+        identified,
+        events=events,
+        noindex=noindex,
+        private=private,
+        bridge=bridge,
     )
     return f"# {generation} {attempt}\n{route}" if generation else route
 
@@ -246,6 +261,7 @@ def route_body(
     private: bool = False,
     visit_log: bool = True,
     noindex: bool = False,
+    bridge: tuple[str, ...] = (),
 ) -> str:
     router: dict[str, object] = {
         "rule": f"Host(`{web_address}`)",
@@ -259,13 +275,25 @@ def route_body(
         router["observability"] = {"accessLogs": True}
     routers = {web_address: router}
     services = {service: {"loadBalancer": {"servers": [{"url": instance_url(container, port)}]}}}
+    middlewares: dict[str, object] = {}
     http: dict[str, object] = {"routers": routers, "services": services}
-    if identified and container != BACK_SOON:
+    identifying = identified and container != BACK_SOON
+    if identifying:
         router["middlewares"] = [web_address]
         headers = {INSTANCE_HEADER: container}
         if noindex:
             headers["X-Robots-Tag"] = "noindex"
-        http["middlewares"] = {web_address: {"headers": {"customResponseHeaders": headers}}}
+        middlewares[web_address] = {"headers": {"customResponseHeaders": headers}}
+    if private and bridge and (lane := lane_at_address(web_address)) and lane[1] == "production":
+        door = web_address + BRIDGE_SUFFIX
+        routers[door] = router | {
+            "rule": BRIDGE_RULE,
+            "entryPoints": [BRIDGE],
+            "middlewares": [door, web_address] if identifying else [door],
+        }
+        middlewares[door] = {"ipAllowList": {"sourceRange": list(bridge)}}
+    if middlewares:
+        http["middlewares"] = middlewares
     if log_visits:
         routers[web_address + PROBE_SUFFIX] = router | {
             "rule": probe_rule(web_address, events),
@@ -304,6 +332,7 @@ def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
     seen: dict[str, list[LoadedRoute]] = {}
     events: dict[str, LoadedRouter] = {}
     probes: dict[str, LoadedRouter] = {}
+    doors: dict[str, LoadedRouter] = {}
     for key, router in sorted(routes.routers.items()):
         if not key.endswith(FROM_ROUTES_FILE):
             continue
@@ -314,6 +343,9 @@ def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
         if name.endswith(PROBE_SUFFIX):
             probes[name.removesuffix(PROBE_SUFFIX)] = router
             continue
+        if name.endswith(BRIDGE_SUFFIX):
+            doors[name.removesuffix(BRIDGE_SUFFIX)] = router
+            continue
         found = seen.setdefault(web_address_in(router), [])
         container, port = container_behind(router, routes.services)
         found.append(LoadedRoute(container, router.status, key, port, private=router.listeners == [LOOPBACK]))
@@ -321,6 +353,8 @@ def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
         seen[address] = [with_events_route(address, seen.get(address, []), router, routes.services)]
     for address, router in probes.items():
         check_probe_route(address, seen.get(address, []), router, routes.services, address in events)
+    for address, router in doors.items():
+        check_bridge_route(address, seen.get(address, []), router, routes.services)
     return {
         web_address: found[0] if len(found) == 1 else Conflicting(f"Where the proxy sends {web_address}", tuple(found))
         for web_address, found in seen.items()
@@ -338,6 +372,26 @@ def check_probe_route(
         or container_behind(router, services) != (main[0].container, main[0].port)
     ):
         raise ProxyError(f"The probe route for {address} does not match its lane.")
+
+
+# Whether the proxy has a bridge listener to load it on is not the lane's concern: only where it would send callers is.
+def check_bridge_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> None:
+    if (
+        len(main) != 1
+        or not main[0].private
+        or router.rule != BRIDGE_RULE
+        or container_behind(router, services) != (main[0].container, main[0].port)
+    ):
+        raise ProxyError(f"The bridge route for {address} does not match its lane.")
+
+
+def bridge_of(body: str, web_address: str) -> tuple[str, ...]:
+    try:
+        sources: object = json.loads(body)["http"]["middlewares"][web_address + BRIDGE_SUFFIX]["ipAllowList"]["sourceRange"]
+    except ValueError, KeyError, TypeError:
+        return ()
+    # noinspection PyUnnecessaryCast
+    return tuple(cast(list[str], sources)) if isinstance(sources, list) else ()
 
 
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:
@@ -358,6 +412,7 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
     stamp = first.removeprefix("# ") if first.startswith("# ") else ""
     generation = stamp.partition(" ")[0]
     if found and (port := int(found["port"])) <= 65535 and (found["container"] != BACK_SOON or port == DEFAULT_HTTP_PORT):
+        bridge = bridge_of(body, web_address)
         shapes = [(True, False, False), (True, False, True)]
         if port == DEFAULT_HTTP_PORT:
             shapes.append((False, False, False))
@@ -376,11 +431,12 @@ def written_route_from_file(text: str, web_address: str, written_at: datetime) -
                     visit_log=visit_log,
                     private=private,
                     noindex='"X-Robots-Tag"' in body,
+                    bridge=bridge,
                 )
                 for service in (generation or web_address, web_address)
                 for visit_log in (True, False)
             ):
-                return WrittenRoute(found["container"], written_at, text, stamp, port, identified, events, private)
+                return WrittenRoute(found["container"], written_at, text, stamp, port, identified, events, private, bridge)
     return Unread(asked=f"The routes file {route_file_of(web_address)}", why="it is not the route Launchplane writes")
 
 
@@ -693,9 +749,18 @@ class TraefikProxy:
         *,
         events: bool = False,
         private: bool = False,
+        bridge: tuple[str, ...] = (),
     ) -> Answer:
         text = route_text(
-            web_address, candidate, generation, attempt, port, events=events, private=private, prelaunch=self.prelaunch
+            web_address,
+            candidate,
+            generation,
+            attempt,
+            port,
+            events=events,
+            private=private,
+            prelaunch=self.prelaunch,
+            bridge=bridge,
         )
         return self.gate.switch(web_address, generation, attempt, candidate, text, route_file_of(web_address))
 
@@ -710,6 +775,7 @@ class TraefikProxy:
         *,
         events: bool = False,
         private: bool = False,
+        bridge: tuple[str, ...] = (),
     ) -> str:
         if container == BACK_SOON:
             self.host.ensure_helper(BACK_SOON_PAGE)
@@ -725,6 +791,7 @@ class TraefikProxy:
                 events=events,
                 private=private,
                 prelaunch=self.prelaunch or self.first_live_release,
+                bridge=bridge,
             )
         )
         return self.gate.edit(web_address, generation, attempt, read, text, route_file_of(web_address))

@@ -25,6 +25,8 @@ from launchplane.gate import DONE, GATE_FOLDER_NAME, Answer, GateError
 from launchplane.instance import BACK_SOON, Conflicting, LaneRoute, LoadedRoute, RouteStatus, Unread, Verdict, WrittenRoute
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import (
+    BRIDGE,
+    BRIDGE_SUFFIX,
     FROM_ROUTES_FILE,
     INSTANCE_HEADER,
     LOADED_ROUTES_URL,
@@ -714,3 +716,50 @@ def test_a_private_route_round_trips_and_a_public_listener_cannot_satisfy_the_wa
     host.loads_on_write = False
     with pytest.raises(ProxyError):
         TraefikProxy(host, load_deadline_seconds=0).await_route(address, "bot", private=True)
+
+
+STUDIO = ("192.0.2.7/32",)
+
+
+def test_a_bots_production_bridge_admits_only_its_sources_and_survives_maintenance() -> None:
+    address = "production.bot.test"
+    host = ProxyHost({WEB_ADDRESS: "unrelated"})
+    proxy = TraefikProxy(host)
+    proxy.switch(address, GENERATION, 1, "bot", 8787, private=True, bridge=STUDIO)
+
+    def door() -> dict[str, object]:
+        http = json.loads(routes_of(host)[address].partition("\n")[2])["http"]
+        assert http["middlewares"][address + BRIDGE_SUFFIX] == {"ipAllowList": {"sourceRange": list(STUDIO)}}
+        return http["routers"][address + BRIDGE_SUFFIX]
+
+    route = proxy.read().route_of(address)
+    assert route.bridge == STUDIO and is_loaded_as_written(route)
+    assert door()["entryPoints"] == [BRIDGE]
+    proxy.edit(address, "closing", 2, route.installed, BACK_SOON, private=True, bridge=route.bridge)
+    assert proxy.read().route_of(address).bridge == STUDIO
+    proxy.edit(address, "opening", 3, proxy.read().route_of(address).installed, "bot", 8787, private=True, bridge=STUDIO)
+    assert door()["service"] == "opening"
+
+
+@pytest.mark.parametrize(
+    ("address", "private", "bridge"),
+    [("testing.bot.test", True, STUDIO), ("production.bot.test", False, STUDIO), ("production.bot.test", True, ())],
+)
+def test_no_bridge_opens_for_testing_a_public_route_or_a_product_naming_no_sources(
+    address: str, private: bool, bridge: tuple[str, ...]
+) -> None:
+    host = ProxyHost({WEB_ADDRESS: "unrelated"})
+    TraefikProxy(host).switch(address, GENERATION, 1, "bot", private=private, bridge=bridge)
+    assert BRIDGE_SUFFIX not in routes_of(host)[address]
+    assert TraefikProxy(host).read().route_of(address).bridge == ()
+
+
+def test_a_bridge_router_sending_callers_to_another_instance_is_reported() -> None:
+    address = "production.bot.test"
+    host = ProxyHost({WEB_ADDRESS: "unrelated"})
+    TraefikProxy(host).switch(address, GENERATION, 1, "bot", private=True, bridge=STUDIO)
+    loaded = json.loads(host.loaded)
+    loaded["routers"][f"{address}{BRIDGE_SUFFIX}{FROM_ROUTES_FILE}"]["service"] = WEB_ADDRESS
+    host.loaded = json.dumps(loaded)
+    with pytest.raises(ProxyError, match="bridge route"):
+        lane_route(host, address)

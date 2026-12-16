@@ -296,6 +296,7 @@ class EditRoute:
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
     private: bool = False
+    bridge: tuple[str, ...] = ()
 
 
 # The rename of a release, asked of the gate for the candidate of one attempt. `Switched` is what it is once taken:
@@ -312,6 +313,7 @@ class Switch:
     after_merge: bool = False
     empty_data: bool = False
     private: bool = False
+    bridge: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

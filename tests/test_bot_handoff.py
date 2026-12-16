@@ -18,6 +18,13 @@ TESTING = LaneBuild(product="bot", lane="testing", build="image-a", run=BOT.run)
 RELEASE = TESTING.model_copy(update={"lane": "production", "build": "image-b"})
 
 
+def test_a_bridge_declared_on_a_product_that_is_not_a_bot_is_refused_instead_of_silently_staying_closed() -> None:
+    with pytest.raises(ValueError, match="bridge"):
+        Product.model_validate({"bridge": ["192.0.2.7/32"]})
+    assert BOT.model_copy(update={}).bridge_sources == ()
+    assert Product.model_validate({**BOT.model_dump(), "bridge": ["192.0.2.7"]}).bridge_sources == ("192.0.2.7/32",)
+
+
 def test_bot_state_rejects_files_that_escape_the_state_folder() -> None:
     from launchplane.bot_handoff import bot_state
     from launchplane.container_host import BOT_CHECKPOINT

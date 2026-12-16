@@ -289,7 +289,12 @@ def finish_step(move: Move, cancel: steps.Cancel | None) -> Decided:
     if isinstance(step, Done) and isinstance(step.answer, MoveResult) and step.answer.outcome is Outcome.PUBLIC_CHECK_FAILED:
         if protected:
             return steps.EditRoute(
-                move.lane.web_address, BACK_SOON, route.installed, was=route.written, private=move.product.single_instance
+                move.lane.web_address,
+                BACK_SOON,
+                route.installed,
+                was=route.written,
+                private=move.product.single_instance,
+                bridge=move.product.bridge_sources,
             )
         return step
     return (old_copy_step(move) or step) if isinstance(step, Done) else step

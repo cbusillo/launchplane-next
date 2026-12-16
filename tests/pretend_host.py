@@ -512,6 +512,7 @@ class PretendProxy:
         self.ports: dict[str, int] = {}
         self.events_for: set[str] = set()
         self.private: set[str] = set()
+        self.bridges: dict[str, tuple[str, ...]] = {}
         self.gate = PretendGate(self)
         self.unread: dict[str, Unread] = {}
         # While held, a written route stays unloaded and the proxy goes on sending visitors where it did.
@@ -545,6 +546,7 @@ class PretendProxy:
                     self.ports.get(to, 80),
                     events=to in self.events_for,
                     private=web_address in self.private,
+                    bridge=self.bridges.get(web_address, ()),
                 )
                 for web_address, to in self.written.items()
             }
@@ -611,6 +613,7 @@ class PretendProxy:
         *,
         events: bool = False,
         private: bool = False,
+        bridge: tuple[str, ...] = (),
     ) -> str:
         if container == BACK_SOON and self.host.refuses_helpers:
             raise ContainerHostRefused(f"Starting Launchplane's own container {BACK_SOON} was refused: pull access denied")
@@ -624,7 +627,7 @@ class PretendProxy:
             return ALREADY
         if attempt <= self.gate.of(generation).fenced or installed != read:
             return LOST
-        self.set_private(web_address, private)
+        self.set_private(web_address, private, bridge)
         if container is None:
             del self.written[web_address]
         else:
@@ -643,16 +646,18 @@ class PretendProxy:
         *,
         events: bool = False,
         private: bool = False,
+        bridge: tuple[str, ...] = (),
     ) -> GateAnswer:
         self.ports[candidate] = port
         if events:
             self.events_for.add(candidate)
         result = self.gate.switch(web_address, generation, attempt, candidate)
         if self.written.get(web_address) == candidate:
-            self.set_private(web_address, private)
+            self.set_private(web_address, private, bridge)
         return result
 
-    def set_private(self, address: str, private: bool) -> None:
+    def set_private(self, address: str, private: bool, bridge: tuple[str, ...] = ()) -> None:
+        self.bridges[address] = bridge
         if private:
             self.private.add(address)
         else:

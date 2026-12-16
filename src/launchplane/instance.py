@@ -263,6 +263,7 @@ class WrittenRoute:
     identified: bool = True
     events: bool = False
     private: bool = False
+    bridge: tuple[str, ...] = ()
 
 
 # What the proxy has loaded and what the routes file says are two observations. A file ahead of the proxy is a wait.
@@ -284,6 +285,10 @@ class LaneRoute:
     @property
     def events(self) -> bool:
         return isinstance(self.file, WrittenRoute) and self.file.events
+
+    @property
+    def bridge(self) -> tuple[str, ...]:
+        return self.file.bridge if isinstance(self.file, WrittenRoute) else ()
 
     @property
     def installed(self) -> str:

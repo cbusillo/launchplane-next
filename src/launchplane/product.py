@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from hashlib import sha256
+from ipaddress import IPv4Network, IPv6Network
 from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
@@ -37,6 +38,8 @@ class Product(BaseModel, extra="forbid", frozen=True):
     sizing: Size | None = Field(default=None, exclude_if=lambda size: size is None)
     testing_settings: dict[str, object] = Field(default_factory=dict, exclude=True)
     bot_settings: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
+    # The source addresses that may reach a bot's production lane on the proxy's bridge port. None keeps it closed.
+    bridge: tuple[IPv4Network | IPv6Network, ...] = Field(default=(), exclude_if=lambda value: not value)
 
     def with_lane_size(self, settings: dict[str, object]) -> Product:
         data = settings.get(SIZE_SETTING)
@@ -65,13 +68,15 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     @property
     def settings_revision(self) -> str:
-        facts = self.model_dump(mode="json", exclude={"publisher", SIZE_SETTING})
+        facts = self.model_dump(mode="json", exclude={"publisher", "bridge", SIZE_SETTING})
         return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
 
     @model_validator(mode="after")
     def check_odoo_description(self) -> Self:
         if self.single_instance and (self.database or self.background_service or self.health_path == "/"):
             raise ValueError("A single instance needs a private heartbeat path and no database or background service.")
+        if self.bridge and not self.single_instance:
+            raise ValueError("Only a single-instance product has a bridge port; remove bridge or declare single_instance.")
         if self.publisher is not None and self.odoo is not None:
             raise ValueError("Declare the Odoo publisher once, in odoo.")
         if self.odoo is not None and self.database is None:
@@ -144,6 +149,10 @@ class Product(BaseModel, extra="forbid", frozen=True):
             limit=app,
             size_mark=mark,
         )
+
+    @property
+    def bridge_sources(self) -> tuple[str, ...]:
+        return tuple(str(source) for source in self.bridge)
 
     def check(self, container: str, *, sized: bool = False) -> Check:
         return Check(

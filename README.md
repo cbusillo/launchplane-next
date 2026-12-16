@@ -442,6 +442,8 @@ To move a bot that runs outside Launchplane onto its first production release, t
 
 The proxy keeps single-instance routes on its loopback listener. Only the worker checks the private heartbeat.
 
+A bot's production lane can also take private callers, such as an agent-session bridge, on port 8787 of its host. Declare their source addresses as `bridge` in the product description, for example `"bridge": ["192.0.2.7/32"]`. Callers from any other address get 403, and a product without `bridge` opens nothing on that port. Testing never opens it. The port carries the bot's own web part, so the bot's token check still applies. The declaration takes effect at the next release or maintenance of the production lane. A host's proxy started before this change has no port 8787; remove the proxy container so Launchplane starts it again. That briefly interrupts every lane on the host. Plain `ws://` on the port suits a trusted private network only. The source check needs the caller's own address, so it does not work behind a router that rewrites addresses.
+
 The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. Never use the live bot in testing.
 
 ## Open, and who settles it
