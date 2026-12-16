@@ -488,8 +488,9 @@ class ContainerHost:
     def read(self, lane: Lane | None = None) -> OnHost:
         return read_whole(lambda: self.read_once(lane), self.address)
 
-    def read_for_move(self, lane: Lane | str) -> OnHost:
-        folders = self.storage is not None
+    # A writer check reads containers only. Reading storage there delays a bot past its session's resume window.
+    def read_for_move(self, lane: Lane | str, *, storage: bool = True) -> OnHost:
+        folders = storage and self.storage is not None
         return read_whole(lambda: self.read_once(lane, storage=folders), self.address)
 
     def require_inventory_time(self) -> None:

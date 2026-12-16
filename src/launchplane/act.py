@@ -81,7 +81,7 @@ class InstanceHost(Protocol):
     def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None: ...
     def prepare_build(self, target: LaneBuild) -> None: ...
     def read(self, lane: Lane | None = None) -> OnHost: ...
-    def read_for_move(self, lane: Lane | str) -> OnHost: ...
+    def read_for_move(self, lane: Lane | str, *, storage: bool = True) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
     def database_write_position(self, container: str) -> str: ...
     def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...], /) -> None: ...
@@ -758,7 +758,7 @@ class Lanes:
         return (source == "production") == (target == "production")
 
     def writer(self, name: str) -> RunningInstance | None:
-        host = self.host.read_for_move(name)
+        host = self.host.read_for_move(name, storage=False)
         copies = [part for part in host.instances if part.product == name and part.state != InstanceState.STOPPED]
         if any(service.product == name for service in host.background_services) or len(copies) > 1:
             raise Stopped(f"Confirm the single writer for {name}. The host reported conflicting copies.")
@@ -774,7 +774,7 @@ class Lanes:
             return None
         candidates = {
             part.container: part
-            for part in self.host.read_for_move(name).instances
+            for part in self.host.read_for_move(name, storage=False).instances
             if part.product == name and part.state == InstanceState.STOPPED and not part.is_update and not part.other_image
         }
         return next((candidates[key] for key in by.previous_stops if key in candidates), None)
@@ -795,7 +795,7 @@ class Lanes:
         if self.writer(previous.product):
             raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
-        if stopped not in self.host.read_for_move(previous.product).instances:
+        if stopped not in self.host.read_for_move(previous.product, storage=False).instances:
             raise Stopped("The earlier instance changed. Check its identity before recovery.")
         by.hold()
         self.host.start_part(previous.container, by)
