@@ -24,7 +24,7 @@ from launchplane.act import (
     settle,
 )
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.bot_handoff import Rehearsal, stopped_files, take_outside_state, transfer_state, verify_pair
+from launchplane.bot_handoff import Rehearsal, folder_state, stopped_files, take_outside_state, transfer_state, verify_pair
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
@@ -388,9 +388,14 @@ class BedLanes(Lanes):
         *,
         first: bool = False,
         announced: bool = False,
+        taking_over: bool = True,
     ) -> Lanes:
         if not description.single_instance or source is self.scratch:
-            folder = self.outside_folder(source, name, announced=announced) if first and description.single_instance else None
+            folder = (
+                self.outside_folder(source, name, announced=announced, needed=taking_over)
+                if first and description.single_instance
+                else None
+            )
             return Lanes(
                 source,
                 proxy,
@@ -400,14 +405,28 @@ class BedLanes(Lanes):
         self.verify_rehearsal(name, connection, source)
         return Rehearsal(source, proxy, lambda _product: description, self, partial(transfer_state, name))
 
+    # Without the folder Launchplane cannot know whether a writer outside it still holds the bot's token.
+    # A release that placed its files or is cancelled has no writer left to take over. Both stay true once set; a held
+    # release can be released again at any moment, so it keeps waiting for the folder.
     @staticmethod
-    def outside_folder(source: ContainerHost, name: str, *, announced: bool) -> Path | None:
+    def outside_folder(source: ContainerHost, name: str, *, announced: bool, needed: bool = True) -> Path | None:
         folder = source.outside_writer(name)
-        if folder is None and announced:
+        try:
+            if folder_state(folder):
+                return folder
+        except OutsideWriterWaiting:
+            if needed:
+                raise
+        if not needed:
+            return None
+        if announced:
             raise OutsideWriterWaiting(
                 "The outside-writer folder is gone after the ready notice. Put it back so the release can continue."
             )
-        return folder
+        raise OutsideWriterWaiting(
+            "Make the empty outside-writer folder beside production in this product's production settings. "
+            "A single-instance bot's first production release takes over from the writer that runs it now."
+        )
 
     # After the ready notice only the operator's folder can change. Its backup check already passed in this request.
     # A refused or held release takes the full path, which decides whether it ends or waits.
@@ -463,6 +482,7 @@ class BedLanes(Lanes):
                 proxy,
                 first=first,
                 announced=announced,
+                taking_over=not witness.outside_placed and not witness.cancel_asked(),
             )
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)

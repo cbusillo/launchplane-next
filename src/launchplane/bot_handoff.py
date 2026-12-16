@@ -4,6 +4,7 @@ import re
 import tarfile
 from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
+from stat import S_ISDIR
 from typing import Protocol, override
 
 from docker.errors import DockerException, NotFound
@@ -253,15 +254,16 @@ def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by:
 def stopped_files(stopped: Path, by: Witness, *, earlier: bool) -> tuple[bytes, dict[str, str]]:
     if by.cancel_asked():
         raise Stopped("The release was cancelled while waiting for the outside writer. Nothing was started.")
+    found = folder_state(stopped)
     if not by.outside_ready:
-        if stopped.exists():
+        if found is not None:
             raise OutsideWriterWaiting(
                 "The stopped folder was there before Launchplane was ready. Remove only that folder and keep outside-writer. "
                 "After the ready notice, stop the writer and make a new stopped folder from its final state."
             )
         by.tell(OUTSIDE_READY, None)
-    if not stopped.is_dir():
-        if stopped.exists():
+    if not found:
+        if found is not None:
             raise slip("stopped must be a folder the worker can open.")
         by.hold()
         if earlier:
@@ -271,6 +273,20 @@ def stopped_files(stopped: Path, by: Witness, *, earlier: bool) -> tuple[bytes, 
             )
         raise OutsideWriterWaiting()
     return outside_files(stopped)
+
+
+# Path.exists and Path.is_dir read a folder the worker cannot open as empty, which would give the notice and wait silently.
+# A link is not the operator's folder: its target may exist only on the host.
+def folder_state(path: Path) -> bool | None:
+    try:
+        return S_ISDIR(path.lstat().st_mode)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise OutsideWriterWaiting(
+            f"The worker cannot open the {path.parent.name} folder ({error.strerror}). Let the worker read and open it. "
+            "Nothing was started."
+        ) from None
 
 
 def place_outside_state(archive: bytes, manifest: dict[str, str], host: ContainerHost, volume: str) -> None:

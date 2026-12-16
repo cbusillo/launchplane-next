@@ -947,13 +947,12 @@ class ContainerHost:
             self.secrets.note([value])
         return values
 
-    # The host operator declares a writer outside Launchplane by making this folder before the first production release.
+    # The host operator hands a writer outside Launchplane over through this folder on the first production release.
     @staticmethod
-    def outside_writer(product: str) -> Path | None:
+    def outside_writer(product: str) -> Path:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", product):
             raise ContainerHostRefused("Invalid product for an outside writer.")
-        folder = private_files("production") / product / "outside-writer"
-        return folder if folder.is_dir() else None
+        return private_files("production") / product / "outside-writer"
 
     def initialize(self, step: Initialize, by: Witness) -> None:
         found, pair = step.found, step.found.data_set
