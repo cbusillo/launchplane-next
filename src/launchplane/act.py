@@ -734,10 +734,9 @@ class Lanes:
         own = web_address_of(target.product, target.lane)
         self.gate(by)
         seen = self.proxy.read()
-        if other := next(
-            (address for address in {*seen.written, *seen.loaded} if address != own and has_bridge(seen, address)), None
-        ):
-            raise Stopped(f"Only one bot on a host may declare bridge, and {other} already does. Nothing was started.")
+        others = sorted(address for address in {*seen.written, *seen.loaded} if address != own and has_bridge(seen, address))
+        if others:
+            raise Stopped(f"Only one bot on a host may declare bridge, and {others[0]} already does. Nothing was started.")
         if not self.proxy.has_bridge_listener():
             raise RefreshWaiting(
                 "The host's proxy has no port 8787 for bridge callers. Remove the launchplane-proxy container so Launchplane "
