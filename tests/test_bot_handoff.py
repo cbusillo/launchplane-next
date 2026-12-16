@@ -8,6 +8,7 @@ import pytest
 
 from launchplane.act import Lanes, OutsideWriterWaiting, RefreshWaiting, Stopped
 from launchplane.container_host import ContainerHost
+from launchplane.guest_backup import GuestBackup
 from launchplane.instance import LaneBuild
 from launchplane.product import Product
 from launchplane.telling import Witness
@@ -513,7 +514,8 @@ def test_keeping_the_moved_state_takes_and_checks_its_snapshot_or_names_the_stor
 
     facts = moved_state(RELEASE, 7, GENERATION)
     host = Mock(spec=ContainerHost)
-    guest = host.open_guest_backup.return_value
+    guest = Mock(spec=GuestBackup)
+    host.open_guest_backup.return_value = guest
     guest.snapshot.return_value = "UPID:snapshot"
     keep_moved_state(host, facts)
     guest.snapshot.assert_called_once_with(facts.snapshot_name, facts)
@@ -531,7 +533,8 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_pbs_has_veri
 
     facts = moved_state(RELEASE, 7, GENERATION)
     host = Mock(spec=ContainerHost)
-    guest = host.open_guest_backup.return_value
+    guest = Mock(spec=GuestBackup)
+    host.open_guest_backup.return_value = guest
     guest.checked_archives.return_value = []
     switched = MoveResult(
         product="bot",
