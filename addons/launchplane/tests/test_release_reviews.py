@@ -2652,7 +2652,7 @@ class TestReleaseReviews(HttpCase):
         seen = ProxySeen(True, True, {address: written}, {address: loaded})
         parts = OnHost([original], [], [])
         reading = Reading(datetime.now(UTC), seen, parts)
-        host = Mock(spec=ContainerHost, address="tcp://scratch.example", read_for_move=Mock(return_value=parts))
+        host = Mock(address="tcp://scratch.example", read_for_move=Mock(return_value=parts))
         proxy = TraefikProxy(host)
         gate = Mock()
         gate.verdict.return_value = Answer(Verdict.NONE)
