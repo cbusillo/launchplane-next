@@ -171,6 +171,7 @@ class Proxy(Protocol):
         *,
         events: bool = False,
         private: bool = False,
+        bridge: tuple[str, ...] = (),
     ) -> str: ...
     def switch(
         self,
@@ -182,6 +183,7 @@ class Proxy(Protocol):
         *,
         events: bool = False,
         private: bool = False,
+        bridge: tuple[str, ...] = (),
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
@@ -1199,6 +1201,7 @@ class Lanes:
                 action.port,
                 events=action.events,
                 private=action.private,
+                bridge=action.bridge,
             )
             return steps.Switched(action.container, answer == GateAnswer(Verdict.COMMITTED, action.container))
         if isinstance(action, steps.Discard):
@@ -1234,6 +1237,7 @@ class Lanes:
             action.port,
             events=action.events,
             private=action.private,
+            bridge=action.bridge,
         )
         if edit == LOST:
             return steps.Refused(action.web_address, "The gate left the route: it was not the one read.")
