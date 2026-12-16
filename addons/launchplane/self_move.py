@@ -409,7 +409,7 @@ class BedLanes(Lanes):
             )
         return folder
 
-    # After the ready notice only the operator's folder can change, so the backup is checked again once it is usable.
+    # After the ready notice only the operator's folder can change. Its backup check already passed in this request.
     # A refused or held release takes the full path, which decides whether it ends or waits.
     def check_outside_folder(self, name: str, witness: Witness) -> None:
         if self.store.release_permission(witness.generation) is not None:
