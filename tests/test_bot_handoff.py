@@ -407,6 +407,27 @@ def test_a_stopped_file_instead_of_a_folder_waits_for_the_operator(tmp_path: Pat
     files.put_archive.assert_not_called()
 
 
+def test_an_outside_writer_folder_the_worker_cannot_open_waits_with_its_reason_instead_of_reading_as_empty(
+    tmp_path: Path,
+) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    told: list[str] = []
+    folder = tmp_path / "outside-writer"
+    outside_bundle(folder, OUTSIDE_FILES)
+    folder.chmod(0)
+    try:
+        with pytest.raises(OutsideWriterWaiting, match="cannot open the outside-writer folder"):
+            take_outside_state(folder, host, RELEASE, Witness(tell=lambda did, _error: told.append(did)))
+        with pytest.raises(OutsideWriterWaiting, match="cannot open the outside-writer folder"):
+            take_outside_state(folder, host, RELEASE, Witness(outside_ready=True))
+    finally:
+        folder.chmod(0o700)
+    assert not told
+    files.put_archive.assert_not_called()
+
+
 def test_a_blank_line_in_the_manifest_is_not_a_slip(tmp_path: Path) -> None:
     from launchplane.bot_handoff import take_outside_state
 

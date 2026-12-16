@@ -1692,24 +1692,30 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(storage.call_count, 2)
 
     def test_only_a_first_bot_release_waits_for_a_declared_outside_writer(self) -> None:
-        source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path("/private/outside-writer")))
-        lanes = BedLanes(source, Mock(), self.store)
-        description = ProductDescription(single_instance=True, health_path="/health")
-        ordinary = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock())
-        self.assertIsNone(ordinary.outside)
-        source.outside_writer.assert_not_called()
-        first = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True)
-        self.assertIsNotNone(first.outside)
-        source.outside_writer.assert_called_once_with(self.proof.product)
+        from tempfile import TemporaryDirectory
 
-    def test_a_release_that_gave_the_ready_notice_waits_if_the_outside_writer_folder_disappears(self) -> None:
-        source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=None))
-        lanes = BedLanes(source, Mock(), self.store)
-        description = ProductDescription(single_instance=True, health_path="/health")
-        with cast(TestCase, self).assertRaises(OutsideWriterWaiting):
-            lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True, announced=True)
-        ordinary = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True)
-        self.assertIsNone(ordinary.outside)
+        with TemporaryDirectory() as folder:
+            source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(folder)))
+            lanes = BedLanes(source, Mock(), self.store)
+            description = ProductDescription(single_instance=True, health_path="/health")
+            ordinary = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock())
+            self.assertIsNone(ordinary.outside)
+            source.outside_writer.assert_not_called()
+            first = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True)
+            self.assertIsNotNone(first.outside)
+            source.outside_writer.assert_called_once_with(self.proof.product)
+
+    def test_a_first_bot_release_without_the_outside_writer_folder_waits_instead_of_starting_a_second_bot(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as settings:
+            source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(settings) / "outside-writer"))
+            lanes = BedLanes(source, Mock(), self.store)
+            description = ProductDescription(single_instance=True, health_path="/health")
+            with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "gone after the ready notice"):
+                lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True, announced=True)
+            with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
+                lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True)
 
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")

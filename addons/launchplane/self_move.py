@@ -24,7 +24,7 @@ from launchplane.act import (
     settle,
 )
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.bot_handoff import Rehearsal, stopped_files, take_outside_state, transfer_state, verify_pair
+from launchplane.bot_handoff import Rehearsal, folder_state, stopped_files, take_outside_state, transfer_state, verify_pair
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
@@ -400,22 +400,27 @@ class BedLanes(Lanes):
         self.verify_rehearsal(name, connection, source)
         return Rehearsal(source, proxy, lambda _product: description, self, partial(transfer_state, name))
 
+    # Without the folder Launchplane cannot know whether a writer outside it still holds the bot's token.
     @staticmethod
-    def outside_folder(source: ContainerHost, name: str, *, announced: bool) -> Path | None:
+    def outside_folder(source: ContainerHost, name: str, *, announced: bool) -> Path:
         folder = source.outside_writer(name)
-        if folder is None and announced:
+        if folder_state(folder):
+            return folder
+        if announced:
             raise OutsideWriterWaiting(
                 "The outside-writer folder is gone after the ready notice. Put it back so the release can continue."
             )
-        return folder
+        raise OutsideWriterWaiting(
+            "Make the empty outside-writer folder beside production in this product's production settings. "
+            "A single-instance bot's first production release takes over from the writer that runs it now."
+        )
 
     # After the ready notice only the operator's folder can change. Its backup check already passed in this request.
     # A refused or held release takes the full path, which decides whether it ends or waits.
     def check_outside_folder(self, name: str, witness: Witness) -> None:
         if self.store.release_permission(witness.generation) is not None:
             return
-        if (folder := self.outside_folder(self.scratch, name, announced=True)) is not None:
-            stopped_files(folder / "stopped", witness, earlier=False)
+        stopped_files(self.outside_folder(self.scratch, name, announced=True) / "stopped", witness, earlier=False)
 
     def verify_rehearsal(self, name: str, connection: ProductionStorage, source: ContainerHost) -> None:
         if not self.rehearsal or not connection.attached or not connection.attached.guest or connection.attached.name != name:
