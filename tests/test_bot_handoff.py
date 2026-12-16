@@ -1,6 +1,6 @@
 import io
 import tarfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -318,14 +318,82 @@ def test_outside_files_are_awaited_after_the_ready_notice_and_placed_only_when_t
     assert contents(files.put_archive.call_args.args[1]) == OUTSIDE_FILES
 
 
-def test_outside_files_placed_before_launchplane_was_ready_start_nothing(tmp_path: Path) -> None:
+def test_outside_files_placed_before_launchplane_was_ready_wait_without_the_ready_notice(tmp_path: Path) -> None:
     from launchplane.bot_handoff import take_outside_state
 
     host, files = outside_host([tar_with({})])
     outside_bundle(tmp_path, OUTSIDE_FILES)
-    with pytest.raises(Stopped, match="before Launchplane was ready"):
-        take_outside_state(tmp_path, host, RELEASE, Witness())
+    told: list[str] = []
+    with pytest.raises(OutsideWriterWaiting, match="before Launchplane was ready"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did)))
+    assert not told
     files.put_archive.assert_not_called()
+
+
+def gzipped(stopped: Path) -> None:
+    import gzip
+
+    archive = stopped / "state.tar"
+    archive.write_bytes(gzip.compress(archive.read_bytes()))
+
+
+def under_a_folder(stopped: Path) -> None:
+    (stopped / "state.tar").write_bytes(tar_with({f"state/{name}": data for name, data in OUTSIDE_FILES.items()}))
+
+
+def unreadable(stopped: Path) -> None:
+    (stopped / "state.tar").chmod(0)
+
+
+def with_a_stray_line(stopped: Path) -> None:
+    manifest = stopped / "SHA256SUMS"
+    manifest.write_text(manifest.read_text() + "sha256sum: guilds/2.json: No such file or directory\n")
+
+
+def with_a_missing_file(stopped: Path) -> None:
+    (stopped / "state.tar").write_bytes(tar_with({".discord-blue-handover.json": b"session"}))
+
+
+@pytest.mark.parametrize(
+    ("slip", "reason"),
+    [
+        (gzipped, "uncompressed tar"),
+        (under_a_folder, "inside a folder"),
+        (unreadable, "cannot read"),
+        (with_a_stray_line, "not a digest and a path"),
+        (with_a_missing_file, "does not match"),
+    ],
+)
+def test_a_slip_in_the_stopped_folder_waits_with_its_reason_until_it_is_fixed_in_place(
+    tmp_path: Path, slip: Callable[[Path], None], reason: str
+) -> None:
+    import shutil
+
+    from launchplane.bot_handoff import contents, take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    slip(tmp_path / "stopped")
+    with pytest.raises(OutsideWriterWaiting, match=reason) as waiting:
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    assert waiting.value.actor == OutsideWriterWaiting.operator
+    files.put_archive.assert_not_called()
+
+    shutil.rmtree(tmp_path / "stopped")
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    assert contents(files.put_archive.call_args.args[1]) == OUTSIDE_FILES
+
+
+def test_a_blank_line_in_the_manifest_is_not_a_slip(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    manifest = tmp_path / "stopped" / "SHA256SUMS"
+    manifest.write_text(manifest.read_text() + "\n")
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_called_once()
 
 
 def test_outside_files_that_differ_from_the_snapshot_manifest_are_never_placed(tmp_path: Path) -> None:
@@ -334,7 +402,7 @@ def test_outside_files_that_differ_from_the_snapshot_manifest_are_never_placed(t
     host, files = outside_host([tar_with({})])
     changed = OUTSIDE_FILES | {"guilds/1.json": b"written after the snapshot"}
     outside_bundle(tmp_path, changed, manifest=OUTSIDE_FILES)
-    with pytest.raises(Stopped, match="snapshot"):
+    with pytest.raises(OutsideWriterWaiting, match="snapshot"):
         take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
     files.put_archive.assert_not_called()
 
@@ -391,7 +459,7 @@ def test_a_manifest_that_is_not_text_starts_nothing(tmp_path: Path) -> None:
 
     outside_bundle(tmp_path, OUTSIDE_FILES)
     (tmp_path / "stopped" / "SHA256SUMS").write_bytes(b"\xff\xfe not text")
-    with pytest.raises(Stopped, match="plain text"):
+    with pytest.raises(OutsideWriterWaiting, match="plain text"):
         take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
     files.put_archive.assert_not_called()
 

@@ -298,7 +298,7 @@ def move_surface(move: MoveRequest) -> Surface | None:
     if not move:
         return None
     if move.waiting_for == OutsideWriterWaiting.operator and executor_running():
-        return Surface("Waiting", str(OutsideWriterWaiting()), move.ids[0], OutsideWriterWaiting.operator)
+        return Surface("Waiting", move.error or str(OutsideWriterWaiting()), move.ids[0], OutsideWriterWaiting.operator)
     if move.overdue or move.needs_operator:
         return request_problem("Stuck", move)
     if waits_for_release_window(move) and isinstance(move.retry_at, datetime):

@@ -253,9 +253,8 @@ def place_outside_state(stopped: Path, host: ContainerHost, volume: str, by: Wit
         raise Stopped("The release was cancelled while waiting for the outside writer. Nothing was started.")
     if not by.outside_ready:
         if stopped.exists():
-            raise Stopped(
-                "The outside writer's files were placed before Launchplane was ready. "
-                "Remove them, then stop the writer again after the ready notice."
+            raise OutsideWriterWaiting(
+                "The stopped folder was there before Launchplane was ready. Remove it, then place it again after the ready notice."
             )
         by.tell(OUTSIDE_READY, None)
     if not stopped.is_dir():
@@ -275,23 +274,42 @@ def volume_files(host: ContainerHost, volume: str) -> dict[str, bytes]:
         return contents(bot_state(chunks, require_checkpoint=False))
 
 
+# Nothing is placed while the stopped folder is wrong, so each slip waits for the operator to fix the folder in place.
 def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
     try:
-        archive = bot_state(iter([(stopped / "state.tar").read_bytes()]))
+        archive = bot_state(iter([(stopped / "state.tar").read_bytes()]), require_checkpoint=False)
         lines = (stopped / "SHA256SUMS").read_text().splitlines()
     except FileNotFoundError:
-        raise Stopped("The outside writer's stopped folder needs state.tar and SHA256SUMS. Nothing was started.") from None
+        raise slip("The stopped folder needs state.tar and SHA256SUMS.") from None
+    except PermissionError:
+        raise slip("The worker cannot read the stopped folder's files. Give the worker user read access.") from None
     except UnicodeError:
-        raise Stopped("The outside writer's SHA256SUMS is not plain text. Nothing was started.") from None
+        raise slip("SHA256SUMS is not plain text.") from None
+    except tarfile.ReadError:
+        raise slip("state.tar is not an uncompressed tar archive. Make it with tar -cf.") from None
+    except Stopped as error:
+        raise slip(str(error)) from None
     manifest: dict[str, str] = {}
-    for line in lines:
+    for line in filter(None, lines):
         match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
         if not match:
-            raise Stopped("The outside writer's SHA256SUMS has a line that is not a digest and a path. Nothing was started.")
+            raise slip("SHA256SUMS has a line that is not a digest and a path.")
         manifest[str(PurePosixPath(match[2]))] = match[1]
-    if digests(contents(archive)) != manifest:
-        raise Stopped("The outside writer's files do not match its snapshot manifest. Nothing was started.")
+    files = contents(archive)
+    if not files.get(BOT_CHECKPOINT.name):
+        nested = any(PurePosixPath(name).name == BOT_CHECKPOINT.name for name in files)
+        raise slip(
+            "state.tar keeps its files inside a folder. Make it from inside the stopped state folder."
+            if nested
+            else "state.tar has no saved session. Check that the writer stopped cleanly and saved one."
+        )
+    if digests(files) != manifest:
+        raise slip("state.tar does not match SHA256SUMS from the writer's snapshot. Make both from the same stopped state.")
     return archive, manifest
+
+
+def slip(why: str) -> OutsideWriterWaiting:
+    return OutsideWriterWaiting(f"{why} Nothing was placed. Fix the stopped folder in place.")
 
 
 def digests(files: dict[str, bytes]) -> dict[str, str]:

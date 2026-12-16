@@ -81,10 +81,15 @@ class TestHome(TransactionCase):
         return records(self.env, home.HomeProduct).with_user(admin).home_dashboard()
 
     def test_home_names_the_operator_while_the_outside_writer_is_waiting(self) -> None:
+        self._outside_writer_wait(OutsideWriterWaiting())
+
+    def test_home_shows_why_the_operators_stopped_folder_cannot_be_placed(self) -> None:
+        self._outside_writer_wait(OutsideWriterWaiting("SHA256SUMS is not plain text. Nothing was placed."))
+
+    def _outside_writer_wait(self, waiting: OutsideWriterWaiting) -> None:
         product = self._product("first-bot-release")
         move = self._move(product, stands="working")
         store = RequestStore(self.env.registry, Gate(process_secrets))
-        waiting = OutsideWriterWaiting()
         with patch.object(store, "transaction", return_value=nullcontext(self.env)):
             store.leave_open(move["attempt_ids"].ids[0], str(waiting), waiting_for=waiting.actor)
         move.waiting_since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
