@@ -363,12 +363,20 @@ def active_lane_request_domain(product: str, lane: str) -> fields.Domain:
     return fields.Domain([("product", "=", product), ("lane", "=", lane), ("stands", "in", [Stands.WORKING, Stands.WAITING])])
 
 
-def check_event(env: api.Environment, product: ProductRecord, asked: Asked, event: EventAdmission, active: MoveRequest) -> None:
-    if not event_lane_allowed(asked):
-        raise Refused("Source events can only move testing or numbered previews, or retire a numbered preview.")
+def check_event_requests(active: MoveRequest) -> None:
     if any(not automatic_request(row) for row in active):
         raise Refused("Waiting for the existing human or release-bound lane request.")
-    observed = event.read_lane()
+
+
+def check_event(
+    env: api.Environment,
+    product: ProductRecord,
+    asked: Asked,
+    publication: git_host.Publication | None,
+    observed: LaneReading,
+    active: MoveRequest,
+) -> None:
+    check_event_requests(active)
     if isinstance(observed.route.file, Unread):
         raise Refused("Waiting for the preview or testing route to be read.")
     requests = records(env, MoveRequest)
@@ -384,7 +392,6 @@ def check_event(env: api.Environment, product: ProductRecord, asked: Asked, even
         ):
             raise EventUnchanged()
         return
-    publication = event.publication
     if publication is None or publication.run != asked.run:
         raise Refused("A source event move needs its verified publishing attempt.")
     from .preview_idle import check_paused_preview
@@ -1214,6 +1221,7 @@ class RequestStore:
         agent: bool = False,
         event: EventAdmission | None = None,
     ) -> Request:
+        observation = self.observe_event(asked, verified_product_id, event) if event is not None else None
         with nullcontext(transaction) if transaction is not None else self.transaction() as env:
             if event is None and digest is not None:
                 lock_request_key(env, digest)
@@ -1224,7 +1232,7 @@ class RequestStore:
             routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
             protects_testing = event_testing or (agent and self.shares_testing(product, asked.lane))
             lock_admission(env, product, asked, protect_testing=protects_testing or bool(asked.release_changes))
-            if event is not None:
+            if observation is not None:
                 product.invalidate_recordset()
             description = self.description(product)
             check_publisher(asked, description, source)
@@ -1233,16 +1241,15 @@ class RequestStore:
             model = records(env, MoveRequest)
             active = model.search(active_lane_request_domain(asked.product, asked.lane), order="id")
             lock_requests(active)
-            if event is not None:
+            if observation is not None:
+                publication, lane, attempt = observation
                 active = active.filtered(lambda row: row.stands in (Stands.WORKING, Stands.WAITING))
-                if (
-                    source is None
-                    or source != description.publishing_source
-                    or (event.publication and build != event.publication.build)
-                ):
+                if source is None or source != description.publishing_source or (publication and build != publication.build):
                     raise Refused("The publisher or verified build changed before event admission.")
                 self.gate.refuse(*said(asked), build)
-                check_event(env, product, asked, event, active)
+                if self.event_attempt(product, asked.lane) != attempt:
+                    raise Refused("The lane changed while checking the source event. Waiting to read it again.")
+                check_event(env, product, asked, publication, lane, active)
             verified = asked.model_copy(update={"build": build})
             matching = active.filtered(
                 lambda r: (
@@ -1269,6 +1276,27 @@ class RequestStore:
             if event is None:
                 records(env, RequestKey).create({"digest": digest, "request_id": matching.id})
             return as_request(matching)
+
+    def observe_event(
+        self, asked: Asked, product_id: int | None, event: EventAdmission
+    ) -> tuple[git_host.Publication | None, LaneReading, tuple[int, str]]:
+        if not event_lane_allowed(asked):
+            raise Refused("Source events can only move testing or numbered previews, or retire a numbered preview.")
+        with self.transaction() as env:
+            product = self.registration(env, asked.product, product_id)
+            if asked.lane == "testing":
+                refuse_routine_move(env, product)
+            check_event_requests(records(env, MoveRequest).search(active_lane_request_domain(asked.product, asked.lane)))
+            attempt = self.event_attempt(product, asked.lane)
+        return event.publication, event.read_lane(), attempt
+
+    @classmethod
+    def event_attempt(cls, product: ProductRecord, lane: str) -> tuple[int, str]:
+        attempt = cls.last_turn_attempt(product, lane)
+        request: MoveRequest = attempt["request_id"]
+        if request and request.lane != lane and request.stands == Stands.WORKING and not attempt.ended:
+            raise Refused("Another lane of this product is changing. Waiting to read it again.")
+        return next(iter(attempt.ids), 0), str(attempt.ended or "")
 
     def new_request(
         self,
