@@ -51,12 +51,13 @@ def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by:
             earlier = contents(held)
             archive, manifest = stopped_files(folder / "stopped", by, earlier=bool(earlier))
             if not earlier:
-                place_outside_state(archive, manifest, host, volume)
-            elif digests(earlier) != manifest or why_not_writable(held):
+                place_outside_state(archive, host, volume)
+            elif digests(earlier) != manifest:
                 raise OutsideWriterWaiting(
-                    f"The production bot state volume {volume} holds files that differ from the stopped folder or that "
-                    "the bot could not write. Nothing was started. Remove that volume on the host to continue."
+                    f"The production bot state volume {volume} holds files that differ from the stopped folder. "
+                    "Nothing was started. Remove that volume on the host to continue."
                 )
+            settle_outside_state(archive, manifest, host, volume)
     except tarfile.TarError:
         raise Stopped("The production bot state volume could not be read as an archive. Nothing was started.") from None
     except OSError:
@@ -104,10 +105,18 @@ def folder_state(path: Path) -> bool | None:
         ) from None
 
 
-def place_outside_state(archive: bytes, manifest: dict[str, str], host: ContainerHost, volume: str) -> None:
+def place_outside_state(archive: bytes, host: ContainerHost, volume: str) -> None:
     with host.bot_files(volume, writing=True) as writer:
         if not writer.put_archive(BOT_STATE, archive):  # pyright: ignore[reportUnknownMemberType]
             raise Stopped("Docker refused the outside writer's files. Nothing was started.")
+
+
+# Docker extracts into a volume without changing the volume's own folder, which stays root's, and the bot would then run
+# as its image's user instead of the files' owner. The folder is given the owner the stopped writer's state folder had.
+def settle_outside_state(archive: bytes, manifest: dict[str, str], host: ContainerHost, volume: str) -> None:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
+        root = next(member for member in members if PurePosixPath(member.name) == PurePosixPath("."))
+    host.own_bot_state(volume, root.uid, root.gid)
     placed = volume_archive(host, volume)
     if digests(contents(placed)) != manifest:
         raise Stopped("The production bot's files do not match the outside writer's snapshot. Nothing was started.")
