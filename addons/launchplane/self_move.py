@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from typing import override
 
 from pydantic import TypeAdapter
@@ -23,7 +24,7 @@ from launchplane.act import (
     settle,
 )
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.bot_handoff import Rehearsal, take_outside_state, transfer_state, verify_pair
+from launchplane.bot_handoff import Rehearsal, stopped_files, take_outside_state, transfer_state, verify_pair
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
@@ -388,11 +389,7 @@ class BedLanes(Lanes):
         announced: bool = False,
     ) -> Lanes:
         if not description.single_instance or source is self.scratch:
-            folder = source.outside_writer(name) if first and description.single_instance else None
-            if folder is None and announced:
-                raise OutsideWriterWaiting(
-                    "The outside-writer folder is gone after the ready notice. Put it back so the release can continue."
-                )
+            folder = self.outside_folder(source, name, announced=announced) if first and description.single_instance else None
             return Lanes(
                 source,
                 proxy,
@@ -402,6 +399,20 @@ class BedLanes(Lanes):
         self.verify_rehearsal(name, connection, source)
         return Rehearsal(source, proxy, lambda _product: description, self, partial(transfer_state, name))
 
+    @staticmethod
+    def outside_folder(source: ContainerHost, name: str, *, announced: bool) -> Path | None:
+        folder = source.outside_writer(name)
+        if folder is None and announced:
+            raise OutsideWriterWaiting(
+                "The outside-writer folder is gone after the ready notice. Put it back so the release can continue."
+            )
+        return folder
+
+    # After the ready notice only the operator's folder can change, so the backup is checked again once it is usable.
+    def check_outside_folder(self, name: str, witness: Witness) -> None:
+        if (folder := self.outside_folder(self.scratch, name, announced=True)) is not None:
+            stopped_files(folder / "stopped", witness, earlier=False)
+
     def verify_rehearsal(self, name: str, connection: ProductionStorage, source: ContainerHost) -> None:
         if not self.rehearsal or not connection.attached or not connection.attached.guest or connection.attached.name != name:
             raise Stopped("The bot rehearsal requires its own attached release guest.")
@@ -410,13 +421,7 @@ class BedLanes(Lanes):
         except GuestBackupError as error:
             raise RefreshWaiting("The bot's throwaway guest could not be verified.", "Storage operator") from error
 
-    def accepted_move(
-        self,
-        target: LaneBuild,
-        accepted: AcceptedRelease,
-        witness: Witness,
-    ) -> MoveResult:
-        proof = accepted.invitation
+    def check_release_proof(self, target: LaneBuild, proof: ReleaseInvitation) -> None:
         if (
             target.lane != "production"
             or target.product != proof.product
@@ -424,6 +429,18 @@ class BedLanes(Lanes):
             or self.store.product_registration(target.product) != proof.registration
         ):
             raise Stopped("The backup proof belongs to a different release.")
+
+    def accepted_move(
+        self,
+        target: LaneBuild,
+        accepted: AcceptedRelease,
+        witness: Witness,
+    ) -> MoveResult:
+        proof = accepted.invitation
+        self.check_release_proof(target, proof)
+        announced = witness.outside_ready and not witness.outside_placed and not witness.cancel_asked()
+        if announced:
+            self.check_outside_folder(target.product, witness)
         connection = ProductionStorage.for_product(self.store, target.product)
         if connection is None:
             raise Stopped("Connect the production backup source before starting this release.")
@@ -441,7 +458,7 @@ class BedLanes(Lanes):
                 source,
                 proxy,
                 first=first,
-                announced=witness.outside_ready and not witness.outside_placed and not witness.cancel_asked(),
+                announced=announced,
             )
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)

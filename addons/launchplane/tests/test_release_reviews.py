@@ -1551,6 +1551,24 @@ class TestReleaseReviews(HttpCase):
             lanes.check_release_backup(production, target, lane, self.production_source, self.proof, NOBODY)
         production.open_guest_backup.assert_not_called()
 
+    def test_an_announced_release_looks_only_at_the_outside_writer_folder_until_it_is_usable(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        target = LaneBuild(product=self.proof.product, lane="production", build=BUILD)
+        proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
+        accepted = Mock(invitation=proof)
+        with TemporaryDirectory() as folder, patch.object(self_move.ProductionStorage, "for_product", return_value=None) as storage:
+            lanes = BedLanes(Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(folder))), Mock(), self.store)
+            with cast(TestCase, self).assertRaises(OutsideWriterWaiting):
+                lanes.accepted_move(target, accepted, Witness(outside_ready=True))
+            (Path(folder) / "stopped").mkdir()
+            with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "needs state.tar"):
+                lanes.accepted_move(target, accepted, Witness(outside_ready=True))
+            storage.assert_not_called()
+            with cast(TestCase, self).assertRaisesRegex(Stopped, "backup source"):
+                lanes.accepted_move(target, accepted, Witness(outside_ready=True, cancel_asked=lambda: True))
+            storage.assert_called_once()
+
     def test_only_a_first_bot_release_waits_for_a_declared_outside_writer(self) -> None:
         source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path("/private/outside-writer")))
         lanes = BedLanes(source, Mock(), self.store)
