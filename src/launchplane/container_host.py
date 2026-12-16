@@ -838,20 +838,38 @@ class ContainerHost:
                         "starting either. Nothing was started."
                     )
 
+    # The other lane's keys are read only to compare. One the worker cannot read cannot be shown to differ.
     def other_lane_identities(self, product: str, lane: str) -> Iterator[dict[str, str]]:
         other = "testing" if lane == "production" else "production"
-        folder = private_files(other) / product / other
-        if not folder.is_dir():
-            return
-        for found in [folder] if other == "testing" else sorted(path for path in folder.iterdir() if path.is_dir()):
-            values: dict[str, str] = {}
-            for key in BOT_IDENTITY:
-                try:
-                    values[key] = (found / key).read_text().rstrip("\r\n")
-                except OSError, UnicodeError:
+        base = private_files(other)
+        folder = base / product / other
+        try:
+            if not folder.exists():
+                return
+            folders = [folder] if other == "testing" else sorted(folder.iterdir())
+            for found in folders:
+                if found.resolve() != found or not found.is_dir():
                     continue
-            self.secrets.note(list(values.values()))
-            yield {key: value for key, value in values.items() if value}
+                yield self.identity_in(found)
+        except (OSError, UnicodeError) as error:
+            why = error.strerror if isinstance(error, OSError) else "not plain text"
+            raise ContainerHostRefused(
+                f"Could not read the {other} settings of {product} to confirm the lanes use different bot keys "
+                f"({why}). Let the worker read them. Nothing was started."
+            ) from None
+
+    def identity_in(self, folder: Path) -> dict[str, str]:
+        values: dict[str, str] = {}
+        for key in BOT_IDENTITY:
+            path = folder / key
+            if not path.exists() and not path.is_symlink():
+                continue
+            if path.resolve() != path or not path.is_file():
+                raise ContainerHostRefused(f"The bot key {key} in {folder.name} is not a plain file. Nothing was started.")
+            if value := path.read_text().rstrip("\r\n"):
+                values[key] = value
+        self.secrets.note(list(values.values()))
+        return values
 
     def bot_checkpoint(self, volume: str) -> bytes | None:
         with self.bot_files(volume) as reader:
@@ -1476,6 +1494,7 @@ class ContainerHost:
                     if any(variable_value(environment, key) != value for key, value in private.items()):
                         raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
                     if found.status in STOPPED:
+                        self.refuse_shared_lane_identity(product, lane, private)
                         self.refuse_running_identity(private, container)
                         self.bot_egress(product, lane, volume, container)
                 with sent(by, "start", container, already=found.status == "running"):

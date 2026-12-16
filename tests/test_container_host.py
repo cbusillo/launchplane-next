@@ -942,3 +942,52 @@ def test_testing_and_production_never_start_on_one_identity_even_while_the_other
     (lane / "initial" / shared).write_text((tmp_path / testing.product / "testing" / shared).read_text())
     with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
         host.bot_options(production, host.instance_options(production, "production-bot", None, None))
+
+
+def production_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, product: str) -> Path:
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
+    bundle = tmp_path / "production-settings" / product / "production" / "initial"
+    bundle.mkdir(parents=True)
+    for key in container_host.BOT_INPUTS:
+        (bundle / key).write_text(f"production-{key}")
+    return bundle
+
+
+def test_restarting_a_stopped_testing_bot_is_refused_once_production_holds_its_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    bundle = production_bundle(tmp_path, monkeypatch, testing.product)
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    options = host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
+    stopped = RecordingContainer(
+        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
+    )
+    stopped.mounts = [
+        {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
+    ]
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=stopped))
+    (bundle / "DISCORD_TOKEN").write_text((tmp_path / testing.product / "testing" / "DISCORD_TOKEN").read_text())
+    with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
+        host.start_part(stopped.name)
+    assert not stopped.calls
+
+
+def test_a_production_key_the_worker_cannot_read_or_that_is_a_link_refuses_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    bundle = production_bundle(tmp_path, monkeypatch, testing.product)
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    (bundle / "DISCORD_TOKEN").chmod(0)
+    try:
+        with pytest.raises(ContainerHostRefused, match="Could not read the production settings"):
+            host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
+    finally:
+        (bundle / "DISCORD_TOKEN").chmod(0o600)
+    (bundle / "DISCORD_TOKEN").unlink()
+    (bundle / "DISCORD_TOKEN").symlink_to(tmp_path / testing.product / "testing" / "DISCORD_TOKEN")
+    with pytest.raises(ContainerHostRefused, match="not a plain file"):
+        host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
