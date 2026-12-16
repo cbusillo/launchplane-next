@@ -327,9 +327,14 @@ def reusable_decision(review: ReleaseReview, current: ReleaseReview, baseline: M
         return True
     move = review._request()  # pyright: ignore[reportPrivateUsage]
     if not uses_standing_acceptance(review):
-        return move.stands != Stands.FAILED or (
-            review == current and review["baseline_id"] == baseline and review.baseline == baseline.build
-        )
+        if move.stands in (Stands.WAITING, Stands.WORKING) or (
+            move.stands == Stands.DONE and move.release_verdict == Verdict.COMMITTED
+        ):
+            return True
+        if not can_retry_before_switch(move):
+            return False
+        reviewed_baseline: MoveRequest = review["baseline_id"]
+        return review.ids == current.ids and reviewed_baseline.ids == baseline.ids and str(review.baseline) == str(baseline.build)
     if review.production_use == LIVE:
         return move.stands in (Stands.WAITING, Stands.WORKING)
     if (
@@ -570,17 +575,23 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     return opened_review(review, intent)
 
 
+def can_retry_before_switch(row: MoveRequest) -> bool:
+    if row.release_switch_sent:
+        return False
+    if row.stands == Stands.FAILED:
+        return row.release_verdict == Verdict.NONE
+    return row.stands == Stands.CANCELLED and (row.release_verdict == Verdict.ABANDONED or not row["attempt_ids"])
+
+
 def retry_accepted_release(store: RequestStore, review: ReleaseReview) -> None:
-    failed = decision_request(review)
-    if review.temporary_hotfix or failed.stands != Stands.FAILED:
+    previous = decision_request(review)
+    if review.temporary_hotfix or not can_retry_before_switch(previous):
         return
-    if failed.release_verdict != Verdict.NONE or failed.release_switch_sent:
-        raise ReviewNotReady("Confirm what is serving production before retrying this release.", "Production operator")
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         raise ReviewNotReady(refusal, refusal_actor(refusal))
     if blocker := release_work(review, lock=True)[:1]:
         raise lane_work_wait(blocker, review.env)
-    row = store.replace_release(failed)
+    row = store.replace_release(previous)
     store.wait_for_release_hours(row, datetime.now(UTC).replace(tzinfo=None))
 
 

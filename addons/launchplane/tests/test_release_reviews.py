@@ -729,7 +729,21 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(review["baseline_id"], baseline)
         self.assertFalse(failed["replaced_by_id"])
 
-    def test_a_failed_release_with_an_unknown_switch_names_the_production_operator(self) -> None:
+    def test_a_new_request_reuses_acceptance_after_cancellation_before_switching(self) -> None:
+        cancelled = self._accept_release()
+        self.assertIsNotNone(self.store.cancel(cancelled.ids[0], self.env.uid))
+        self.assertEqual(cancelled.stands, Stands.CANCELLED)
+        intent = self._testing_request(BUILD)
+        self._finish_testing(intent, self.reading)
+        result = intent["saved_answer"]["release_review"]
+        self.assertNotEqual(result.get("request"), cancelled.id, result)
+        self.assertIn("request", result, result)
+        retried = records(self.env, MoveRequest).browse(result["request"])
+        self.assertEqual(retried.stands, Stands.WAITING)
+        self.assertEqual(retried["release_review_id"], cancelled["release_review_id"])
+        self.assertEqual(cancelled["replaced_by_id"], retried)
+
+    def test_an_unknown_switch_needs_a_new_client_review(self) -> None:
         failed = self._accept_release()
         attempt = self.store.take_up(failed.ids[0])
         if attempt is None:
@@ -738,7 +752,10 @@ class TestReleaseReviews(HttpCase):
         intent = self._testing_request(BUILD)
         self._finish_testing(intent, self.reading)
         result = intent["saved_answer"]["release_review"]
-        self.assertEqual(result.get("next_actor"), "Production operator", result)
+        self.assertIn("review", result, result)
+        review = records(self.env, ReleaseReview).browse(result["review"])
+        self.assertNotEqual(review, failed["release_review_id"])
+        self.assertFalse(review.decision)
         self.assertNotIn("request", result)
         self.assertFalse(failed["replaced_by_id"])
 
