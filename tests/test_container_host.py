@@ -668,7 +668,7 @@ def test_bot_inputs_refuse_unpublished_builds_other_lanes_and_incomplete_deliver
 
 
 def test_a_timeout_preparing_a_bot_volume_leaves_the_request_retryable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    host, target = rehearsal(tmp_path, monkeypatch)
+    host, target = bot_host(tmp_path, monkeypatch)
     volumes = Mock()
     volumes.get.side_effect = ReadTimeout("scratch timed out")
     monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
