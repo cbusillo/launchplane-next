@@ -20,8 +20,19 @@ from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
 from launchplane.record import Event, Held, Interrupted, Kept, RecordError, Reply, Request, Stands, WorkerRecord, put_back_told
 from launchplane.secret_boundary import Secrets, cleaned
-from launchplane.steps import Command, MaintenanceOutcome, MaintenanceResult, MoveResult, Outcome, RetireOutcome, RetireResult, Sent
+from launchplane.steps import (
+    Command,
+    MaintenanceOutcome,
+    MaintenanceResult,
+    MoveResult,
+    Outcome,
+    RetireOutcome,
+    RetireResult,
+    Sent,
+    Verb,
+)
 from launchplane.telling import (
+    BOT_RESTART_REFUSED,
     CAPACITY_CHECK,
     LOOKS,
     NOBODY,
@@ -176,14 +187,29 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
     return Ending(Stands.FAILED, error=why)
 
 
-def previous_stops(kept: Kept | None) -> tuple[str, ...]:
-    stops: list[str] = []
-    if kept:
-        for event in kept.events:
-            command = event.command
-            if command is not None and command.verb == "stop" and (event.is_own or event.has_no_answer):
-                stops.append(command.container)
-    return tuple(stops)
+def parts_commanded(kept: Kept | None, verb: Verb) -> tuple[str, ...]:
+    if kept is None:
+        return ()
+    parts: list[str] = []
+    for event in kept.events:
+        command = event.command
+        if command is None or command.verb != verb:
+            continue
+        if event.is_own or event.has_no_answer:
+            parts.append(command.container)
+    return tuple(parts)
+
+
+def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
+    return (
+        frozenset(
+            event.did.removeprefix(BOT_RESTART_REFUSED)
+            for event in kept.events
+            if event.error is not None and event.did.startswith(BOT_RESTART_REFUSED)
+        )
+        if kept
+        else frozenset[str]()
+    )
 
 
 def outside_handoff(kept: Kept | None) -> tuple[bool, bool]:
@@ -318,7 +344,7 @@ class Worker:
             self.record.refuse_cancel(request.id, why)
 
         kept = self.record.read(request.id) if again else None
-        stopped = previous_stops(kept)
+        stopped = parts_commanded(kept, "stop")
         outside_ready, outside_placed = outside_handoff(kept)
         look = self.reading_back(kept, attempt) if kept else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
@@ -357,9 +383,14 @@ class Worker:
             try:
                 fenced = self.lanes.fence(*lane).verdict
                 if fenced is Verdict.NONE and came_to.stands is Stands.FAILED:
-                    came_to = self.cleaned_up(came_to, lane, witness)
+                    came_to = self.cleaned_up(request.id, came_to, lane, witness)
             except STOPPED as error:
-                return self.left_open(attempt, f"{came_to.error or 'It was done.'} It is not ended yet: {error}")
+                return self.left_open(
+                    attempt,
+                    f"{came_to.error or 'It was done.'} It is not ended yet: {error}",
+                    needs_operator=isinstance(error, NeedsOperator),
+                    waiting_for=error.actor if isinstance(error, RefreshWaiting) else None,
+                )
             came_to = replace(came_to, verdict=fenced)
             if fenced is not Verdict.NONE and not came_to.write_refused:
                 why = f"The gate answers {fenced} for this release, so it is not ended on: {came_to.error or 'done'}"
@@ -378,7 +409,15 @@ class Worker:
         return self.cancel_carried_to_the_gate(request, attempt)
 
     # The failure stands whatever cleaning up after it could not read or was refused, and its error says which.
-    def cleaned_up(self, came_to: Ending, lane: tuple[str, str, str, int], witness: Witness) -> Ending:
+    def cleaned_up(self, request: int, came_to: Ending, lane: tuple[str, str, str, int], witness: Witness) -> Ending:
+        if lane[1] == "production":
+            kept = self.record.read(request)
+            witness = replace(
+                witness,
+                previous_stops=parts_commanded(kept, "stop"),
+                previous_starts=parts_commanded(kept, "start"),
+                failed_bot_restarts=failed_bot_restarts(kept),
+            )
         try:
             left = "; ".join(self.lanes.clean_up(*lane, witness, logins=not came_to.write_refused))
         except LoginRemovalRefused as error:
@@ -398,8 +437,8 @@ class Worker:
 
     # No ending is written. The request is taken up again by itself, after a while and
     # ahead of newer work on its lane, which stays this worker's until then.
-    def left_open(self, attempt: int, why: str, *, needs_operator: bool = False) -> bool:
-        self.record.leave_open(attempt, why, needs_operator=needs_operator)
+    def left_open(self, attempt: int, why: str, *, needs_operator: bool = False, waiting_for: str | None = None) -> bool:
+        self.record.leave_open(attempt, why, needs_operator=needs_operator, waiting_for=waiting_for)
         return True
 
     def ending_of(self, request: Request, attempt: int, witness: Witness, again: bool) -> Ending:

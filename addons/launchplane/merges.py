@@ -128,6 +128,8 @@ def fixture_source(env: api.Environment, fixture: MergeFixture, product: str, *,
     source = description.publishing_source
     if source is None or source.repository.casefold() != fixture.repository.casefold():
         raise MergeRefused("This bed workflow needs the registered fixture's publisher.")
+    if description.single_instance and not internal:
+        raise MergeRefused("A bot has no preview for a Client to review. Ask the Director how this bot's Client sees changes.")
     if row.production_use == PRELAUNCH:
         if not internal:
             raise MergeRefused("Prelaunch uses standing acceptance. Merge the checked change without a Client review.")
@@ -736,9 +738,7 @@ def show_review(review: MergeReceipt, result: Result | None = None) -> http.Resp
             "active": not review.finished and not review["approved_by_id"],
             "declined": declined,
             "undo_decline": declined and review["declined_by_id"].id == current.env.uid,
-            "link": ""
-            if RequestStore.description(review["product_id"]).single_instance
-            else preview_link(str(review["product_id"].name), review.change),
+            "link": preview_link(str(review["product_id"].name), review.change),
             "answer": client_answer(result) if result else None,
         },
     )

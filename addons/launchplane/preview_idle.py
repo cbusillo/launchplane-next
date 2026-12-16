@@ -54,11 +54,11 @@ class PreviewComment:
     paused: bool = False
 
     def body(self) -> str:
-        link = f"[Open the preview](<{self.link}>)" if self.link else "Private preview"
+        link = f"[Open the preview](<{self.link}>)"
         if not self.build:
             return f"{link} · Preview unavailable"
         status = "It was asleep when we last checked." if self.paused else "It was awake when we last checked."
-        if self.paused and self.link:
+        if self.paused:
             status += " Open it to wake it up."
         digest = self.build.partition("@")[2]
         return f"{link}\n\n{status}\n\n<details><summary>Technical details</summary>\n\nBuild `{digest}`\n\n</details>"
@@ -277,12 +277,8 @@ def preview_comments(
     rows = records(env, Product).search([("name", "in", sorted({product for product, _ in registered}))])
     products = {str(row.name): row for row in rows}
     sources: dict[str, Publisher] = {}
-    private: set[str] = set()
     for product, row in products.items():
-        description = RequestStore.description(row)
-        if description.single_instance:
-            private.add(product)
-        source = description.publishing_source
+        source = RequestStore.description(row).publishing_source
         if source and (configured := publisher_for(env, source.repository)) and configured[0] == row:
             sources[product] = source
     if not sources:
@@ -304,7 +300,7 @@ def preview_comments(
         except ContainerHostError:
             continue
         change = int(number[1])
-        link = "" if product in private else str(base).rstrip("/") + preview_link(product, change)
+        link = str(base).rstrip("/") + preview_link(product, change)
         comments[source.repository, change] = preview_comment(env, products[product].ids[0], source, link, lane_reading)
     return comments
 
@@ -341,10 +337,8 @@ def preview_part(env: api.Environment, product: int, lane: LaneReading) -> tuple
 def preview_product(env: api.Environment, product: str, lane: str) -> Product:
     rows = records(env, Product)
     row = rows.search([("name", "=", product)], limit=1)
-    if (
-        not row
-        or RequestStore.description(row).single_instance
-        or not records(env, LaneRegistration).sudo().search_count([("product_id", "=", row.id), ("name", "=", lane)], limit=1)
+    if not row or not records(env, LaneRegistration).sudo().search_count(
+        [("product_id", "=", row.id), ("name", "=", lane)], limit=1
     ):
         return rows.browse()
     return row

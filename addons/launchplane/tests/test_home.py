@@ -689,15 +689,13 @@ class TestHome(TransactionCase):
         self.assertEqual(stuck["request"]["id"], wake.id)
         self.assertEqual(stuck["url"], paused["url"])
 
-    def test_a_private_bot_has_no_site_or_wake_link_when_its_preview_is_paused(self) -> None:
+    def test_a_private_bot_has_no_site_link(self) -> None:
         product = self._product("private-bot")
         product.write({"description": {"single_instance": True, "health_path": "/health", "port": 8787}})
-        lane = "preview-7"
-        records(self.env, LaneRegistration).create({"product_id": product.id, "name": lane})
         observed = LaneAnswer(
             product=str(product.name),
-            lane=lane,
-            condition=Condition.PAUSED,
+            lane="testing",
+            condition=Condition.GOOD,
             work=None,
             a_move_is_at_work=False,
             in_maintenance=False,
@@ -708,7 +706,6 @@ class TestHome(TransactionCase):
             left_unfinished=[],
             parts={},
         )
-        check = home.LaneCheck(observed, None, None, datetime.now(UTC), serving=False, paused=True)
         address = WebAddressJudged(
             web_address=web_address_of(str(product.name), "testing"),
             product=str(product.name),
@@ -720,18 +717,10 @@ class TestHome(TransactionCase):
             says="",
             standing=Standing.GOOD,
         )
-        testing = replace(
-            check,
-            address=address,
-            lane=observed.model_copy(update={"lane": "testing", "condition": Condition.GOOD}),
-            serving=True,
-            paused=False,
-        )
-        state = home.Observed(checks={(product.ids[0], lane): check, (product.ids[0], "testing"): testing})
+        testing = home.LaneCheck(observed, address, None, datetime.now(UTC), serving=True, paused=False)
+        state = home.Observed(checks={(product.ids[0], "testing"): testing})
         row = home.product_row(product, state, {}, {}, {}, {}, lane_models.DataHealth(False, "", ""), None)
         self.assertFalse(row["testing"]["url"])
-        self.assertFalse(row["previews"][0]["url"])
-        self.assertFalse(preview_idle.preview_product(self.env, str(product.name), lane))
 
     def test_bad_day_keeps_failed_move_down_site_and_check_age_distinct(self) -> None:
         now = datetime.now(UTC)

@@ -88,7 +88,7 @@ def outside_host(volume: list[bytes]) -> tuple[ContainerHost, Mock]:
 
     from launchplane.container_host import ContainerHost
 
-    host: Mock = Mock(spec=ContainerHost)
+    host: Mock = Mock(spec=ContainerHost, address="scratch")
     files = Mock()
     host.bot_files.return_value = nullcontext(files)
 
@@ -125,6 +125,26 @@ def test_outside_files_are_awaited_after_the_ready_notice_and_placed_only_when_t
     take_outside_state(tmp_path, host, RELEASE, Witness(tell=witness.tell, outside_ready=True))
     assert told == [OUTSIDE_READY, OUTSIDE_PLACED]
     assert contents(files.put_archive.call_args.args[1]) == OUTSIDE_FILES
+
+
+def test_an_outside_bundle_can_be_read_again_after_the_docker_read_times_out(tmp_path: Path) -> None:
+    from requests import ReadTimeout
+
+    from launchplane.bot_handoff import take_outside_state
+    from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
+
+    host, files = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    witness = Witness(outside_ready=True)
+    archived = files.get_archive.side_effect
+    files.get_archive.side_effect = ReadTimeout("scratch timed out")
+    with pytest.raises(ContainerHostError) as failure:
+        take_outside_state(tmp_path, host, RELEASE, witness)
+    assert not isinstance(failure.value, ContainerHostRefused)
+    files.put_archive.assert_not_called()
+    files.get_archive.side_effect = archived
+    take_outside_state(tmp_path, host, RELEASE, witness)
+    files.put_archive.assert_called_once()
 
 
 def test_outside_files_placed_before_launchplane_was_ready_wait_without_the_ready_notice(tmp_path: Path) -> None:
@@ -440,6 +460,6 @@ def test_checking_for_a_writer_reads_no_storage_so_the_handoff_fits_the_resume_w
     host = Mock(spec=ContainerHost)
     host.read_for_move.return_value = OnHost(instances=[], data_sets=[], background_services=[])
     lanes = Lanes(host, Mock(), lambda _: BOT)
-    lanes.writer("bot")
-    lanes.previous_writer("bot", Witness(previous_stops=("testing",)))
+    lanes.writer("bot", "production")
+    lanes.previous_writer("bot", "production", Witness(previous_stops=("testing",)))
     assert [call.kwargs for call in host.read_for_move.call_args_list] == [{"storage": False}, {"storage": False}]
