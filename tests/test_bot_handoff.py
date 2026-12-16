@@ -2,6 +2,7 @@ import io
 import tarfile
 from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -576,7 +577,29 @@ def test_a_group_other_than_the_folders_does_not_stop_the_owner_from_writing(tmp
     files.put_archive.assert_called_once()
 
 
-def test_files_docker_placed_under_another_owner_start_nothing_and_are_never_reused(tmp_path: Path) -> None:
+def test_the_placed_volume_takes_the_stopped_states_owner_before_its_files_are_checked(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    volume = [tar_with({})]
+    host, files = outside_host(volume)
+
+    def placed_by_docker(_path: str, _archive: bytes) -> bool:
+        volume[0] = state_tar(OUTSIDE_FILES, owner=0)
+        return True
+
+    def owned_by_the_writer(_volume: str, uid: int, gid: int) -> None:
+        volume[0] = state_tar(OUTSIDE_FILES, owner=uid)
+        assert gid == WRITER
+
+    files.put_archive.side_effect = placed_by_docker
+    owner = cast(Mock, host.own_bot_state)
+    owner.side_effect = owned_by_the_writer
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    assert owner.call_args.args[1:] == (WRITER, WRITER)
+
+
+def test_placed_files_the_bot_still_could_not_write_start_nothing(tmp_path: Path) -> None:
     from launchplane.bot_handoff import take_outside_state
 
     volume = [tar_with({})]
@@ -588,10 +611,10 @@ def test_files_docker_placed_under_another_owner_start_nothing_and_are_never_reu
 
     files.put_archive.side_effect = placed_as_root
     outside_bundle(tmp_path, OUTSIDE_FILES)
-    with pytest.raises(Stopped, match="not usable"):
-        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
-    with pytest.raises(OutsideWriterWaiting, match="Remove that volume"):
-        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    for _attempt in range(2):
+        with pytest.raises(Stopped, match="not usable"):
+            take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_called_once()
 
 
 def test_a_root_owned_folder_that_holds_only_folders_does_not_stop_the_bot_from_writing(tmp_path: Path) -> None:
