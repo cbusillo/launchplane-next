@@ -10,6 +10,7 @@ from launchplane.act import OutsideWriterWaiting, Stopped
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
 from launchplane.instance import BOT_STATE, LaneBuild
+from launchplane.outside_writer import why_not_writable
 from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, Witness
 
 
@@ -132,28 +133,6 @@ def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
     if why := why_not_writable(archive):
         raise slip(f"{why} Make state.tar with tar --numeric-owner from inside the writer's own stopped state folder.")
     return archive, manifest
-
-
-# The bot takes the state folder's owner as its own user, so it needs that folder, every folder above each file, and
-# each file to belong to that owner with the owner's read and write permission.
-def why_not_writable(archive: bytes) -> str | None:
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
-        found = {PurePosixPath(member.name): member for member in members}
-    root = found.get(PurePosixPath("."))
-    if root is None or not root.isdir():
-        return "The state must include its folder itself, named '.'."
-    if any(not (parent in found and found[parent].isdir()) for path in found for parent in path.parents):
-        return "The state must include every folder that holds a file."
-    if root.uid == 0 or any(member.uid != root.uid for member in found.values()):
-        return "Every file must belong to the state folder's owner, which cannot be root."
-    if not all(is_owner_writable(member) for member in found.values()):
-        return "Every file must keep its owner's read and write permission."
-    return None
-
-
-def is_owner_writable(member: tarfile.TarInfo) -> bool:
-    needed = 0o700 if member.isdir() else 0o600
-    return member.mode & needed == needed
 
 
 def stopped_contents(stopped: Path) -> tuple[bytes, list[str]]:
