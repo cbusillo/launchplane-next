@@ -111,8 +111,9 @@ def no_production_data(testing: LaneReading, witness: Witness) -> MoveResult:
     )
 
 
-def release_backup_check(check: Callable[[], None], record_wait: Callable[[BackupRefusal], None]) -> Callable[..., None]:
-    checked = False
+def release_backup_check(
+    check: Callable[[], None], record_wait: Callable[[BackupRefusal], None], *, checked: bool = False
+) -> Callable[..., None]:
 
     def check_once(*, before_close: bool = False) -> None:
         nonlocal checked
@@ -497,6 +498,9 @@ class BedLanes(Lanes):
                     in_maintenance=owns_maintenance,
                 ),
                 save_wait,
+                # The ready notice follows this request's passing check. Checking again after the outside writer stops
+                # would spend the bot's window for resuming its saved session.
+                checked=witness.outside_ready,
             )
 
             recovering = (wait if not reopened else None) or self.interrupted_backup_wait(route, verdict, witness, check_host_backup)

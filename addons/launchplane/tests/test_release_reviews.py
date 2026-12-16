@@ -2559,6 +2559,11 @@ class TestReleaseReviews(HttpCase):
             tested.assert_called_with(self.proof)
             testing.assert_not_called()
 
+    def test_a_release_past_its_ready_notice_starts_without_checking_its_backup_again(self) -> None:
+        verify = Mock()
+        release_backup_check(verify, Mock(), checked=True)(before_close=True)
+        verify.assert_not_called()
+
     def test_pbs_failure_defers_an_in_window_release_and_invalid_tasks_stop_before_close(self) -> None:
         waiting = Mock()
         verify = Mock(side_effect=RefreshWaiting("PBS could not answer.", "Storage operator"))
