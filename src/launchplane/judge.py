@@ -59,6 +59,7 @@ class Kind(StrEnum):
     PROXY_STOPPED = "the proxy is not running"
     ROUTE_NOT_LOADED = "the proxy has not loaded the routes file"
     ROUTE_DISABLED = "the proxy reports the route not enabled"
+    BRIDGE_CLOSED = "the proxy has not opened the declared bridge"
     ROUTE_UNREAD = "the routes file is not one Launchplane writes"
     ROUTES_CONFLICT = "the proxy has more than one route for the web address"
     PUBLIC_PAGE = "public page verification"
@@ -588,7 +589,7 @@ def bridge_findings(route: LaneRoute, web_address: str) -> list[Found]:
         f"The proxy reports the bridge of {web_address} on port 8787 {loaded.bridge or 'not loaded'}, so its callers reach "
         "nothing. A proxy started before bots took bridge callers has no port 8787: remove it so Launchplane starts it again"
     )
-    return [Found(Weight.WRONG, web_address, Kind.ROUTE_DISABLED, why)]
+    return [Found(Weight.WRONG, web_address, Kind.BRIDGE_CLOSED, why)]
 
 
 def route_findings(lane: LaneReading, *, private: bool = False) -> list[Found]:

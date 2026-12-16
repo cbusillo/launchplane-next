@@ -22,6 +22,7 @@ from launchplane.instance import (
     InstanceState,
     LaneBuild,
     LaneReading,
+    LoadedRoute,
     OnHost,
     PageFailure,
     PageState,
@@ -471,6 +472,12 @@ def settle[Answer](
         done.append(taken_and_told(step, take, witness, back=back))
 
 
+# A bridge counts whether its routes file says it or the proxy has one loaded from a file Launchplane cannot read.
+def has_bridge(seen: ProxySeen, address: str) -> bool:
+    loaded = seen.loaded.get(address)
+    return bool(seen.route_of(address).bridge) or (isinstance(loaded, LoadedRoute) and loaded.bridge is not None)
+
+
 class Lanes:
     def __init__(
         self,
@@ -645,7 +652,7 @@ class Lanes:
         product = self.operation_product(target.product, generation)
         if backup is not None and target.settings_revision != product.settings_revision:
             raise Stopped("The accepted release settings no longer match the requested settings.")
-        self.refuse_unusable_bridge(target, product)
+        self.refuse_unusable_bridge(target, product, witness)
         self.check_deployment_room(
             target.product,
             target.lane,
@@ -720,14 +727,18 @@ class Lanes:
         return result
 
     # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
-    def refuse_unusable_bridge(self, target: LaneBuild, product: Product) -> None:
+    # A stopped proxy is started first, as the move would, so its listener and every loaded bridge can be read.
+    def refuse_unusable_bridge(self, target: LaneBuild, product: Product, by: Witness) -> None:
         if not product.bridge or target.lane != "production":
             return
         own = web_address_of(target.product, target.lane)
+        self.gate(by)
         seen = self.proxy.read()
-        if other := next((address for address in seen.written if address != own and seen.route_of(address).bridge), None):
+        if other := next(
+            (address for address in {*seen.written, *seen.loaded} if address != own and has_bridge(seen, address)), None
+        ):
             raise Stopped(f"Only one bot on a host may declare bridge, and {other} already does. Nothing was started.")
-        if seen.runs and not self.proxy.has_bridge_listener():
+        if not self.proxy.has_bridge_listener():
             raise RefreshWaiting(
                 "The host's proxy has no port 8787 for bridge callers. Remove the launchplane-proxy container so Launchplane "
                 "starts it again; that briefly interrupts every lane on the host. Nothing was started.",

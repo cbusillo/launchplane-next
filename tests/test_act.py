@@ -710,3 +710,38 @@ def test_a_bridged_release_waits_for_the_host_operator_while_the_proxy_has_no_br
     assert not proxy.host.instances
     proxy.bridge_listener = True
     assert lanes.move(BOT_RELEASE, GENERATION, 1).outcome == Outcome.SWITCHED
+
+
+def test_a_stopped_proxy_is_started_before_its_bridge_listener_is_judged() -> None:
+    from launchplane.act import RefreshWaiting
+
+    proxy = PretendProxy(PretendHost(), running=False)
+    proxy.bridge_listener = False
+    with pytest.raises(RefreshWaiting, match="port 8787"):
+        lanes_on(proxy, BRIDGED_BOT).move(BOT_RELEASE, GENERATION, 1)
+    assert proxy.running and not proxy.host.instances
+
+
+def test_a_bridge_the_proxy_loaded_from_a_file_launchplane_cannot_read_still_owns_the_port() -> None:
+    proxy = PretendProxy(PretendHost())
+    proxy.loaded["production.other.test"] = LoadedRoute("other-bot", RouteStatus.ENABLED, private=True, bridge=RouteStatus.ENABLED)
+    with pytest.raises(Stopped, match="Only one bot on a host"):
+        lanes_on(proxy, BRIDGED_BOT).move(BOT_RELEASE, GENERATION, 1)
+    assert not proxy.host.instances
+
+
+def test_a_bridge_the_proxy_never_opened_reads_wrong_without_blocking_a_release_that_drops_it() -> None:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, BRIDGED_BOT)
+    lanes.move(BOT_RELEASE, EARLIER, 1)
+    proxy.bridge_listener = False
+    proxy.await_route("production.site.test", proxy.written["production.site.test"], port=BRIDGED_BOT.port, private=True)
+    [lane] = lanes.read_status().lanes
+    assert lane.condition is not Condition.GOOD
+
+    def unbridged(_product: str) -> Product:
+        return Product(single_instance=True, health_path="/health")
+
+    lanes.read_product = unbridged
+    released = lanes.move(BOT_RELEASE.model_copy(update={"build": "site:c"}), GENERATION, 1)
+    assert released.outcome == Outcome.SWITCHED

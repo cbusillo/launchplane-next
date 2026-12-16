@@ -782,7 +782,7 @@ def test_a_declared_bridge_the_proxy_has_not_enabled_keeps_the_lane_from_reading
     proxy = TraefikProxy(host)
     proxy.switch(address, GENERATION, 1, "bot", 8787, private=True, bridge=STUDIO)
     lane = LaneReading("bot", "production", proxy.read().route_of(address))
-    assert not [finding for finding in route_findings(lane, private=True) if finding.kind is Kind.ROUTE_DISABLED]
+    assert not [finding for finding in route_findings(lane, private=True) if finding.kind is Kind.BRIDGE_CLOSED]
     loaded = json.loads(host.loaded)
     loaded["routers"][f"{address}{BRIDGE_SUFFIX}{FROM_ROUTES_FILE}"]["status"] = status
     host.loaded = json.dumps(loaded)
@@ -791,7 +791,7 @@ def test_a_declared_bridge_the_proxy_has_not_enabled_keeps_the_lane_from_reading
     [disabled] = [
         finding
         for finding in route_findings(LaneReading("bot", "production", route), private=True)
-        if finding.kind is Kind.ROUTE_DISABLED
+        if finding.kind is Kind.BRIDGE_CLOSED
     ]
     assert "8787" in disabled.sentence
 
