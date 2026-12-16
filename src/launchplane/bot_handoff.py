@@ -15,7 +15,6 @@ from launchplane.docker_answers import ContainerHostError, tar_of
 from launchplane.guest_backup import GuestBinding
 from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, RunningInstance, rehearsal_volume
 from launchplane.product import Product
-from launchplane.record import Interrupted
 from launchplane.steps import FreshNames, MoveResult
 from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, STATE_RETURNED, STATE_SENT, Witness
 
@@ -261,8 +260,6 @@ def place_outside_state(stopped: Path, host: ContainerHost, volume: str, by: Wit
         by.tell(OUTSIDE_READY, None)
     if not stopped.is_dir():
         by.hold()
-        if by.stopping():
-            raise Interrupted("The worker stopped while waiting for the outside writer. The next attempt waits again.")
         raise OutsideWriterWaiting()
     archive, manifest = outside_files(stopped)
     with host.bot_files(volume, writing=True) as writer:
