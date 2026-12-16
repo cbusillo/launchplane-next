@@ -679,6 +679,16 @@ def test_a_timeout_preparing_a_bot_volume_leaves_the_request_retryable(tmp_path:
     volumes.create.assert_not_called()
 
 
+def stopped_bot(options: container_host.RunOptions) -> RecordingContainer:
+    bot = RecordingContainer(
+        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
+    )
+    bot.mounts = [
+        {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
+    ]
+    return bot
+
+
 def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -709,12 +719,7 @@ def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_s
     volumes.get.return_value.attrs = {"Labels": kwargs["labels"], "Driver": kwargs["driver"]}
     monkeypatch.setattr(host, "bot_egress", Mock(return_value="prod-egress"))
     options = host.bot_options(production, host.instance_options(production, "older-bot", None, None))
-    earlier = RecordingContainer(
-        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
-    )
-    earlier.mounts = [
-        {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
-    ]
+    earlier = stopped_bot(options)
     monkeypatch.setattr(host.client.containers, "get", Mock(return_value=earlier))
     changed = "revised-production-fixture"
     (folder / "AGENT_SESSION_TOKEN").write_text(changed)
@@ -961,17 +966,12 @@ def test_restarting_a_stopped_testing_bot_is_refused_once_production_holds_its_k
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
     monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
     options = host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
-    stopped = RecordingContainer(
-        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
-    )
-    stopped.mounts = [
-        {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
-    ]
-    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=stopped))
+    resting = stopped_bot(options)
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=resting))
     (bundle / "DISCORD_TOKEN").write_text((tmp_path / testing.product / "testing" / "DISCORD_TOKEN").read_text())
     with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
-        host.start_part(stopped.name)
-    assert not stopped.calls
+        host.start_part(resting.name)
+    assert not resting.calls
 
 
 def test_a_production_key_the_worker_cannot_read_or_that_is_a_link_refuses_the_start(
