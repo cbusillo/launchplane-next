@@ -7,7 +7,6 @@ from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools import SQL
 
-from launchplane.backup import FRESHNESS
 from launchplane.instance import Verdict
 from launchplane.judge import Work
 from launchplane.record import Stands
@@ -102,19 +101,6 @@ def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[
     env, product_ids = products.env, products.ids
     receipts = records(env, Backup).search([("product_id", "in", product_ids)])
     live = live_backups(receipts, observed) if receipts and observed is not None else {}
-    pending = records(env, MoveRequest).search(
-        [("product_id", "in", product_ids), ("stands", "in", ["working", "waiting"]), ("accepted_backup_id", "!=", False)]
-    )
-    overdue: set[int] = set()
-    for request in pending:
-        product = request["product_id"].id
-        invited = request.invited_at
-        health = live.get(product)
-        if not isinstance(invited, datetime) or not any(
-            request["accepted_backup_id"].id == backup.receipt_id and invited.replace(tzinfo=UTC) - backup.captured_at <= FRESHNESS
-            for backup in (health.verified if health is not None else [])
-        ):
-            overdue.add(product)
     held = records(env, LaneRegistration).search(
         [("product_id", "in", product_ids), ("name", "=", "testing"), ("hold_since", "!=", False)]
     )
@@ -131,7 +117,7 @@ def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[
             result[key] = DataHealth(key in holds, "Backup unread", "")
             continue
         age = health.verified[0].captured_at if health.verified else None
-        needs_backup = not health.verified or health.testing_replica_missing or key in overdue
+        needs_backup = not health.verified or health.testing_replica_missing
         described: dict[str, Any] = product["description"] or {}
         status = "Backup overdue" if described.get("database") and needs_backup else ""
         result[key] = DataHealth(key in holds, status, human_age(age) if isinstance(age, datetime) else "")
