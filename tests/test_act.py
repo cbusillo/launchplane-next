@@ -2,10 +2,10 @@ from collections.abc import Callable
 
 import pytest
 
-from launchplane.act import MOST_STEPS, Lanes, OutsideWriterWaiting, Stopped, Waiting
+from launchplane.act import MOST_STEPS, CouldNotPutBack, Lanes, OutsideWriterWaiting, Stopped, Waiting
 from launchplane.container_host import Lane
 from launchplane.docker_answers import ContainerHostError
-from launchplane.gate import GateError
+from launchplane.gate import GateError, Verdict
 from launchplane.instance import (
     BACK_SOON,
     InstanceState,
@@ -639,12 +639,7 @@ def test_an_earlier_bot_that_reconnects_without_its_session_does_not_count_as_re
     assert proxy.host.instances["a"].state is InstanceState.STOPPED
 
 
-@pytest.mark.parametrize(
-    "interruption", [Waiting("Releases are held."), ContainerHostError("Docker timed out."), GateError("No answer.")]
-)
-def test_an_unswitched_bot_candidate_is_stopped_and_the_earlier_bot_resumes_when_the_move_stops_early(
-    interruption: Exception,
-) -> None:
+def interrupted_bot_move(interruption: Exception) -> PretendProxy:
     _, proxy = lanes_serving(BUILD_A, "a")
     lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
 
@@ -655,9 +650,49 @@ def test_an_unswitched_bot_candidate_is_stopped_and_the_earlier_bot_resumes_when
     proxy.while_checking = interrupted
     with pytest.raises(type(interruption)):
         lanes.move(BUILD_B, GENERATION, 1)
+    proxy.while_checking = lambda _container: None
+    return proxy
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        Waiting("Releases are held."),
+        ContainerHostError("Docker timed out."),
+        GateError("No answer."),
+        CouldNotPutBack("Docker refused to remove the candidate."),
+    ],
+)
+def test_an_unswitched_bot_candidate_is_stopped_and_the_earlier_bot_resumes_when_the_move_stops_early(
+    interruption: Exception,
+) -> None:
+    proxy = interrupted_bot_move(interruption)
     assert proxy.host.instances["a"].state is InstanceState.RUNNING
     assert proxy.host.instances["site-testing-0"].state is InstanceState.STOPPED
     assert proxy.host.actions[-3:] == ["stop site-testing-0", "start a", "check a/health"]
+
+
+def test_a_switch_still_on_its_way_cannot_land_on_a_candidate_stopped_by_an_early_return() -> None:
+    proxy = interrupted_bot_move(Waiting("Releases are held."))
+    late = proxy.gate.switch(WEB_ADDRESS, GENERATION, 1, "site-testing-0")
+    assert late.verdict is not Verdict.COMMITTED
+    assert proxy.written.get(WEB_ADDRESS) != "site-testing-0"
+
+
+def test_a_retry_after_an_early_return_recovers_the_earlier_bot_not_its_own_stopped_candidate() -> None:
+    proxy = interrupted_bot_move(Waiting("Releases are held."))
+    lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
+
+    def fails_unless_earlier(container: str) -> None:
+        if container != "a":
+            proxy.failing.add(container)
+
+    proxy.while_checking = fails_unless_earlier
+    retry = Witness(generation=GENERATION, attempt=2, previous_stops=("a", "site-testing-0"))
+    result = lanes.move(BUILD_B, GENERATION, 2, retry)
+    assert result.outcome == Outcome.CHECK_FAILED
+    assert proxy.host.instances["a"].state is InstanceState.RUNNING
+    assert proxy.host.actions[-2:] == ["start a", "check a/health"]
 
 
 def test_a_bot_candidate_the_gate_switched_to_keeps_running_when_the_move_stops_after_the_switch() -> None:
