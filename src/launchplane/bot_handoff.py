@@ -134,8 +134,9 @@ def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
     return archive, manifest
 
 
-# The bot takes the state folder's owner as its own user, so it needs that folder, every folder above each file, and
-# each file to belong to that owner with the owner's read and write permission.
+# The bot takes the state folder's owner as its own user, so each file and each folder that holds a file must belong
+# to that owner with its read and write permission. A folder holding only folders, such as the `.config` the image's
+# entrypoint makes as root, needs neither.
 def why_not_writable(archive: bytes) -> str | None:
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
         found = {PurePosixPath(member.name): member for member in members}
@@ -144,10 +145,14 @@ def why_not_writable(archive: bytes) -> str | None:
         return "The state must include its folder itself, named '.'."
     if any(not (parent in found and found[parent].isdir()) for path in found for parent in path.parents):
         return "The state must include every folder that holds a file."
-    if root.uid == 0 or any(member.uid != root.uid for member in found.values()):
-        return "Every file must belong to the state folder's owner, which cannot be root."
-    if not all(is_owner_writable(member) for member in found.values()):
-        return "Every file must keep its owner's read and write permission."
+    if root.uid == 0:
+        return "The state folder's owner cannot be root."
+    files = [path for path, member in found.items() if not member.isdir()]
+    written = [found[path] for path in files] + [found[parent] for parent in {path.parent for path in files}]
+    if any(member.uid != root.uid for member in written):
+        return "Every file, and every folder that holds one, must belong to the state folder's owner."
+    if not all(is_owner_writable(member) for member in written):
+        return "Every file, and every folder that holds one, must keep its owner's read and write permission."
     return None
 
 

@@ -592,3 +592,36 @@ def test_files_docker_placed_under_another_owner_start_nothing_and_are_never_reu
         take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
     with pytest.raises(OutsideWriterWaiting, match="Remove that volume"):
         take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+
+
+def test_a_root_owned_folder_that_holds_only_folders_does_not_stop_the_bot_from_writing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        archive.addfile(owned("./", folder=True))
+        archive.addfile(owned("./.config/", folder=True, owner=0, mode=0o755))
+        archive.addfile(owned("./.config/discord-blue/", folder=True))
+        archive.addfile(owned("./guilds/", folder=True))
+        for name, data in OUTSIDE_FILES.items():
+            member = owned(f"./{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    (tmp_path / "stopped" / "state.tar").write_bytes(payload.getvalue())
+    host, files = outside_host([tar_with({})])
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_called_once()
+
+
+def test_a_root_owned_folder_that_holds_a_file_waits_for_the_operator(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    def root_guilds(name: str) -> tarfile.TarInfo:
+        return owned(name, owner=0) if name == "./guilds/1.json" else owned(name)
+
+    host, files = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES, owners=root_guilds)
+    with pytest.raises(OutsideWriterWaiting, match="belong to"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_not_called()
