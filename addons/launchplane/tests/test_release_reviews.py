@@ -1705,7 +1705,7 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(first.outside)
             source.outside_writer.assert_called_once_with(self.proof.product)
 
-    def test_a_first_bot_release_that_placed_its_files_or_was_cancelled_never_waits_for_the_folder(self) -> None:
+    def test_only_a_first_bot_release_still_taking_over_its_outside_writer_waits_for_the_folder(self) -> None:
         from tempfile import TemporaryDirectory
 
         from launchplane.proxy import TraefikProxy
@@ -1737,8 +1737,8 @@ class TestReleaseReviews(HttpCase):
                 ):
                     with cast(TestCase, self).assertRaises(Reached):
                         lanes.accepted_move(target, accepted, witness)
-                permission.return_value = "The Client changed."
-                with cast(TestCase, self).assertRaises(Reached):
+                permission.return_value = "Releases are on hold."
+                with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
                     lanes.accepted_move(target, accepted, Witness())
 
     def test_a_first_bot_release_without_the_outside_writer_folder_waits_instead_of_starting_a_second_bot(self) -> None:

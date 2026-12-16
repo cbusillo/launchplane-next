@@ -406,7 +406,8 @@ class BedLanes(Lanes):
         return Rehearsal(source, proxy, lambda _product: description, self, partial(transfer_state, name))
 
     # Without the folder Launchplane cannot know whether a writer outside it still holds the bot's token.
-    # A release that placed its files, is cancelled or lost its permission has no writer left to take over.
+    # A release that placed its files or is cancelled has no writer left to take over. Both stay true once set; a held
+    # release can be released again at any moment, so it keeps waiting for the folder.
     @staticmethod
     def outside_folder(source: ContainerHost, name: str, *, announced: bool, needed: bool = True) -> Path | None:
         folder = source.outside_writer(name)
@@ -481,9 +482,7 @@ class BedLanes(Lanes):
                 proxy,
                 first=first,
                 announced=announced,
-                taking_over=not witness.outside_placed
-                and not witness.cancel_asked()
-                and self.store.release_permission(witness.generation) is None,
+                taking_over=not witness.outside_placed and not witness.cancel_asked(),
             )
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)
