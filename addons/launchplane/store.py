@@ -974,7 +974,9 @@ class RequestStore:
         model = records(env, MoveRequest)
         lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")], limit=1)
         if not lane:
-            lane = records(env, LaneRegistration).create({"product_id": product.id, "name": "production"})
+            lane = records(env, LaneRegistration).create(
+                {"product_id": product.id, "name": "production", "host_id": product["host_id"].id or False}
+            )
         row = model.create(
             self.accepted_values(env, proof, self.description(product))
             | {
