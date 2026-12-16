@@ -252,6 +252,14 @@ class BotCheckpoint(BaseModel):
     gateway: str
 
 
+def has_saved_session(checkpoint: bytes | None) -> bool:
+    try:
+        BotCheckpoint.model_validate_json(checkpoint or b"")
+    except ValidationError:
+        return False
+    return True
+
+
 def bot_endpoints(checkpoint: bytes | None) -> tuple[TestEndpoint, ...]:
     cold = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
     if not checkpoint:
@@ -812,10 +820,10 @@ class ContainerHost:
             raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before reading its session.")
         checkpoint = self.bot_checkpoint(volume)
         # A production bot without its saved session would connect afresh on the live identity and cannot catch up.
-        if lane == "production" and not checkpoint:
+        if lane == "production" and not has_saved_session(checkpoint):
             raise ContainerHostRefused(
-                f"The production bot state {volume} has no saved session. Restore it from the guest's snapshot before "
-                "starting the bot. Nothing was started."
+                f"The production bot state {volume} holds no readable saved session. Put the bot's saved state back "
+                "before starting it. Nothing was started."
             )
         return self.ensure_testing_egress(container, bot_endpoints(checkpoint), stopped_bot=True)
 

@@ -918,7 +918,7 @@ def test_checking_the_previous_writer_includes_every_lane_and_skips_unrelated_pr
     assert {part.container for part in host.read_for_move("bot").instances} == {"preview", "testing"}
 
 
-@pytest.mark.parametrize("saved", [None, b""])
+@pytest.mark.parametrize("saved", [None, b"", b'{"gateway": "wss://gateway.disc'])
 def test_a_production_bot_never_connects_without_a_saved_session_even_on_a_recreated_empty_volume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bytes | None
 ) -> None:
@@ -933,7 +933,7 @@ def test_a_production_bot_never_connects_without_a_saved_session_even_on_a_recre
     connect = Mock(return_value="egress")
     monkeypatch.setattr(host, "ensure_testing_egress", connect)
     monkeypatch.setattr(host, "bot_checkpoint", Mock(return_value=saved))
-    with pytest.raises(ContainerHostRefused, match="no saved session"):
+    with pytest.raises(ContainerHostRefused, match="no readable saved session"):
         host.bot_options(production, host.instance_options(production, "candidate", None, None))
     connect.assert_not_called()
     host.bot_options(testing, host.instance_options(testing, "fresh-testing", None, None))
