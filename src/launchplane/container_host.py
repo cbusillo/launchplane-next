@@ -92,7 +92,6 @@ from launchplane.instance import (
     BOT_STATE,
     INITIAL_BOT_SETTINGS,
     LANE_NETWORK,
-    PREVIEW,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -146,6 +145,7 @@ BOT_INPUTS: Final = (
     "DISCORD_TOKEN",
     "AGENT_SESSION_TOKEN",
 )
+BOT_IDENTITY: Final = {"DISCORD_TOKEN": "Discord identity", "AGENT_SESSION_TOKEN": "agent-session bridge token"}
 DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
 DATABASE_DEADLINE_SECONDS: Final = 60
@@ -781,9 +781,9 @@ class ContainerHost:
             if not re.fullmatch(BOT_SETTINGS_NAME, bundle):
                 raise ContainerHostRefused("Invalid production bot settings name.")
             return self.read_private_inputs(product, lane, {key: key for key in BOT_INPUTS}, bundle=bundle)
-        if lane in ("testing", "production") or PREVIEW.fullmatch(lane):
+        if lane == "testing":
             return self.read_private_inputs(product, "testing", {key: key for key in BOT_INPUTS})
-        raise ContainerHostRefused("Bot settings belong to production, testing, or a numbered preview.")
+        raise ContainerHostRefused("A bot has a testing lane and a production lane only.")
 
     def bot_volume(self, product: str, private: dict[str, str], *, production: bool = False, create: bool = False) -> str:
         name = production_bot_volume(product) if production else bot_testing_volume(product)
@@ -800,12 +800,26 @@ class ContainerHost:
             raise ContainerHostRefused(f"Cannot match {name} to the {lane} bot and server. Check its private settings and state.")
         return name
 
-    def bot_egress(self, product: str, volume: str, container: str) -> str:
-        filters: dict[str, str | list[str] | bool] = {"label": f"{TESTING_STATE}={product}"}
+    def bot_egress(self, product: str, lane: str, volume: str, container: str) -> str:
+        filters: dict[str, str | list[str] | bool] = {"label": [f"{TESTING_STATE}={product}", f"{LANE_LABEL}={lane}"]}
         if any(copy.status not in STOPPED for copy in self.client.containers.list(all=True, filters=filters)):
-            raise ContainerHostRefused("Confirm the earlier bot has stopped before reading its session.")
+            raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before reading its session.")
         approved = bot_endpoints(self.bot_checkpoint(volume))
         return self.ensure_testing_egress(container, approved, stopped_bot=True)
+
+    # Two copies on one Discord token take each other's session, and a shared bridge token reaches both copies' agent
+    # sessions, whatever lane or product they were started for.
+    def refuse_running_identity(self, private: dict[str, str], starting: str) -> None:
+        for copy in self.client.containers.list(all=True, filters={"label": TESTING_STATE}):
+            if copy.name == starting or copy.status in STOPPED:
+                continue
+            environment = checked(DOCKER_CONTAINER_DETAILS, copy.attrs, "bot identity").config.environment or []
+            for key, name in BOT_IDENTITY.items():
+                if hmac.compare_digest((variable_value(environment, key) or "").encode(), private[key].encode()):
+                    raise ContainerHostRefused(
+                        f"{copy.name} already runs with this bot's {name}. Stop it or give this lane its own before "
+                        f"starting {starting}. Nothing was started."
+                    )
 
     def bot_checkpoint(self, volume: str) -> bytes | None:
         with self.bot_files(volume) as reader:
@@ -828,7 +842,8 @@ class ContainerHost:
         private = self.bot_inputs(target)
         production = target.lane == "production"
         volume = self.bot_volume(target.product, private, production=production)
-        egress = self.bot_egress(target.product, volume, options.container)
+        self.refuse_running_identity(private, options.container)
+        egress = self.bot_egress(target.product, target.lane, volume, options.container)
         settings = {BOT_SETTINGS_LABEL: target.run.bot_settings or INITIAL_BOT_SETTINGS} if production else {}
         return replace(
             options,
@@ -1421,7 +1436,8 @@ class ContainerHost:
                 if any(variable_value(environment, key) != value for key, value in private.items()):
                     raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
                 if found.status in STOPPED:
-                    self.bot_egress(product, volume, container)
+                    self.refuse_running_identity(private, container)
+                    self.bot_egress(product, lane, volume, container)
             with sent(by, "start", container, already=found.status == "running"):
                 found.start()
 

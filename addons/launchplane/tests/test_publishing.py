@@ -292,12 +292,11 @@ class TestPublishing(TransactionCase):
                 event=store.EventAdmission(publication, unread),
             )
 
-    def test_source_event_waits_while_another_lane_of_a_single_instance_product_changes(self) -> None:
+    def test_a_bot_gets_no_preview_from_a_source_event_and_testing_still_moves(self) -> None:
         self.site["description"] = {"publisher": self.source, "single_instance": True, "port": 8787, "health_path": "/health"}
-        preview = self.event_move("preview-7")
-        self.assertIsNotNone(self.store.take_up(preview.id))
-        with self.raises(Refused):
-            self.event_move("testing")
+        with cast(TestCase, self).assertRaisesRegex(Refused, "testing lane and a production lane only"):
+            self.event_move("preview-7")
+        self.assertIsNotNone(self.store.take_up(self.event_move("testing").id))
 
     def test_source_replay_and_retirement_allow_the_same_build_after_reopening(self) -> None:
         from ..requests import MoveRequest

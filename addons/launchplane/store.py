@@ -293,15 +293,12 @@ class PreviewMoveNeedsWake(Refused):
         super().__init__("The preview is waking. Retry this move when it opens.")
 
 
-def require_awake_preview(env: api.Environment, product: ProductRecord, asked: Asked, description: Product, *, event: bool) -> None:
+def check_preview(env: api.Environment, product: ProductRecord, asked: Asked, description: Product, *, event: bool) -> None:
     from .preview_idle import is_paused_preview
 
-    if (
-        not event
-        and asked.work == Work.MOVE
-        and not description.single_instance
-        and is_paused_preview(env, product.ids[0], asked.lane)
-    ):
+    if description.single_instance and PREVIEW.fullmatch(asked.lane):
+        raise Refused("A bot has a testing lane and a production lane only.")
+    if not event and asked.work == Work.MOVE and is_paused_preview(env, product.ids[0], asked.lane):
         raise PreviewMoveNeedsWake(product.ids[0])
 
 
@@ -978,7 +975,7 @@ class RequestStore:
                 {
                     "product_id": product.id,
                     "name": "production",
-                    "host_id": self.uses_exclusive_turn(product) and product["host_id"].id,
+                    "host_id": self.is_bot(product) and product["host_id"].id,
                 }
             )
         row = model.create(
@@ -1256,7 +1253,7 @@ class RequestStore:
                 return previous
             event_testing = event is not None and asked.lane == "testing"
             routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
-            protects_testing = event_testing or (agent and self.shares_testing(product, asked.lane))
+            protects_testing = event_testing or (agent and self.shares_testing(asked.lane))
             lock_admission(env, product, asked, protect_testing=protects_testing or bool(asked.release_changes))
             if observation is not None:
                 product.invalidate_recordset()
@@ -1295,7 +1292,7 @@ class RequestStore:
                 )
             )[:1]
             if not matching:
-                require_awake_preview(env, product, asked, description, event=event is not None)
+                check_preview(env, product, asked, description, event=event is not None)
                 waiting = replace_waiting(active, asked.work, agent=agent)
                 matching = self.new_request(env, asked, product, description, by, build, event=event is not None, agent_move=routine)
                 waiting.filtered(lambda r: r["product_id"] == product).replaced_by_id = matching
@@ -1433,27 +1430,23 @@ class RequestStore:
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
         # noinspection PyUnnecessaryCast
         parameters = cast(dict[str, str], connection_info_for(self.registry.db_name)[1])
-        with self.transaction() as env:
-            registered = records(env, ProductRecord).search([("name", "=", product)], limit=1)
-            exclusive = self.uses_exclusive_turn(registered)
-        return lane_turn(make_dsn(**parameters), product, lane, exclusive=exclusive)
+        return lane_turn(make_dsn(**parameters), product, lane)
 
+    # An unreadable description counts as a bot, so its lanes stay on one host and it gets no preview.
     @staticmethod
-    def uses_exclusive_turn(product: ProductRecord) -> bool:
+    def is_bot(product: ProductRecord) -> bool:
         try:
             return bool(product and RequestStore.description(product).single_instance)
         except ProductError:
             return True
 
     @staticmethod
-    def shares_testing(product: ProductRecord, lane: str) -> bool:
-        return not PREVIEW.fullmatch(lane) or RequestStore.uses_exclusive_turn(product)
+    def shares_testing(lane: str) -> bool:
+        return not PREVIEW.fullmatch(lane)
 
     @staticmethod
     def last_turn_attempt(product: ProductRecord, lane: str) -> AttemptRecord:
-        scope = fields.Domain("request_id.product_id", "=", product.id)
-        if not RequestStore.uses_exclusive_turn(product):
-            scope &= fields.Domain("request_id.lane", "=", lane)
+        scope = fields.Domain("request_id.product_id", "=", product.id) & fields.Domain("request_id.lane", "=", lane)
         return records(product.env, AttemptRecord).search(scope, order="id desc", limit=1)
 
     def check_writer_host(self, name: str) -> None:
@@ -1472,7 +1465,7 @@ class RequestStore:
             waiting_for = None
             if row.agent_move and row.stands == Stands.WAITING:
                 product: ProductRecord = row["product_id"]
-                if self.shares_testing(product, str(row.lane)):
+                if self.shares_testing(str(row.lane)):
                     lock_testing_admission(env, product)
                     waiting_for = routine_move_wait(env, product, current=row)
             lock_requests(row)

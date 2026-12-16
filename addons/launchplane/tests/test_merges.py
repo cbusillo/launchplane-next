@@ -261,7 +261,7 @@ class TestMerges(TransactionCase):
         paused = LaneAnswer(
             product=FIXTURE.product,
             lane=lane,
-            condition=Condition.PAUSED,
+            condition=Condition.IN_MAINTENANCE,
             work=None,
             a_move_is_at_work=False,
             in_maintenance=True,

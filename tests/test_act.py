@@ -549,20 +549,20 @@ def test_changing_a_port_on_the_same_build_rechecks_and_switches_the_backend() -
     )
 
 
-def test_single_instance_checks_the_next_lane_only_after_the_previous_writer_stops() -> None:
-    proxy = PretendProxy(PretendHost())
+def test_a_bot_is_checked_only_after_its_lanes_previous_copy_stops_and_other_lanes_keep_running() -> None:
+    _, proxy = lanes_serving(BUILD_A, "a")
     lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
-    proxy.host.place(BUILD_A.model_copy(update={"lane": "preview-9"}), "preview")
+    proxy.host.place(BUILD_A.model_copy(update={"lane": "production"}), "production")
     proxy.host.place(BUILD_B.model_copy(update={"product": "other"}), "other")
 
     def only_testing(container: str) -> None:
-        assert proxy.host.instances["preview"].state is InstanceState.STOPPED
+        assert proxy.host.instances["a"].state is InstanceState.STOPPED
         assert proxy.host.instances[container].state is InstanceState.RUNNING
 
     proxy.while_checking = only_testing
     result = lanes.move(BUILD_B, GENERATION, 1)
     assert result.outcome == Outcome.SWITCHED
-    assert proxy.host.instances["other"].state is InstanceState.RUNNING
+    assert proxy.host.instances["other"].state is proxy.host.instances["production"].state is InstanceState.RUNNING
     assert f"check {result.container_receiving_visitors}/health" in proxy.host.actions
     assert proxy.planned == [result.container_receiving_visitors]
     assert WEB_ADDRESS in proxy.private
@@ -590,13 +590,12 @@ def test_a_same_build_move_repairs_an_exposed_bot_route() -> None:
 
 
 def test_unconfirmed_stop_blocks_the_next_connection() -> None:
-    proxy = PretendProxy(PretendHost())
+    _, proxy = lanes_serving(BUILD_A, "a")
     lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
-    proxy.host.place(BUILD_A.model_copy(update={"lane": "preview-9"}), "preview")
     proxy.host.stop_part = lambda container, by=NOBODY: None
-    with pytest.raises(Stopped, match="preview"):
+    with pytest.raises(Stopped, match="Could not confirm that a stopped"):
         lanes.move(BUILD_B, GENERATION, 1)
-    assert list(proxy.host.instances) == ["preview"]
+    assert list(proxy.host.instances) == ["a"]
 
 
 def test_failed_heartbeat_rechecks_the_previous_writer_after_discarding_the_candidate() -> None:
@@ -608,21 +607,6 @@ def test_failed_heartbeat_rechecks_the_previous_writer_after_discarding_the_cand
     assert result.error and "Connection refused" in result.error
     assert proxy.host.instances["a"].state is InstanceState.RUNNING
     assert proxy.host.actions[-2:] == ["start a", "check a/health"]
-
-
-def test_paused_status_requires_another_running_lane_and_does_not_hide_a_crash() -> None:
-    _, proxy = lanes_serving(BUILD_A, "a")
-    bot = Product(single_instance=True, health_path="/health")
-    lanes = lanes_on(proxy, bot)
-    proxy.host.place(BUILD_A.model_copy(update={"run": bot.run}), "a")
-    proxy.private.add(WEB_ADDRESS)
-    proxy.await_route(WEB_ADDRESS, "a", private=True)
-    proxy.host.stop_part("a")
-    assert lanes.read_status().lanes[0].condition != Condition.PAUSED
-    proxy.host.place(BUILD_B.model_copy(update={"lane": "preview-9"}), "preview")
-    checks = {result.lane.lane: result.condition for result in lanes.read_status().lanes}
-    assert checks["testing"] == Condition.PAUSED
-    assert checks["preview-9"] != Condition.PAUSED
 
 
 def test_a_second_failed_heartbeat_stops_recovery_on_current_state() -> None:
@@ -645,12 +629,12 @@ def outside_release(waited: Callable[[LaneBuild, object], None]) -> tuple[Lanes,
 PRODUCTION_B = BUILD_B.model_copy(update={"lane": "production"})
 
 
-def test_an_outside_writer_is_awaited_after_testing_pauses_and_before_production_starts() -> None:
+def test_an_outside_writer_is_awaited_before_production_starts_while_testing_keeps_running() -> None:
     seen: list[str] = []
 
     def waited(target: LaneBuild, _by: object) -> None:
         assert target.lane == "production"
-        assert proxy.host.instances["testing"].state is InstanceState.STOPPED
+        assert proxy.host.instances["testing"].state is InstanceState.RUNNING
         assert list(proxy.host.instances) == ["testing"]
         seen.append(target.build)
 
@@ -660,7 +644,7 @@ def test_an_outside_writer_is_awaited_after_testing_pauses_and_before_production
     assert proxy.planned == [result.container_receiving_visitors]
 
 
-def test_an_outside_session_that_did_not_resume_is_not_counted_and_testing_returns() -> None:
+def test_an_outside_session_that_did_not_resume_is_not_counted_and_testing_keeps_running() -> None:
     lanes, proxy = outside_release(lambda _target, _by: None)
     proxy.unreplayed.add("site-production-0")
     result = lanes.move(PRODUCTION_B, GENERATION, 1)
@@ -670,14 +654,14 @@ def test_an_outside_session_that_did_not_resume_is_not_counted_and_testing_retur
     assert "site-production-0" not in proxy.host.instances
 
 
-def test_yielding_for_the_outside_writer_leaves_testing_paused_and_production_unstarted() -> None:
+def test_yielding_for_the_outside_writer_leaves_testing_running_and_production_unstarted() -> None:
     def await_operator(_target: LaneBuild, _by: object) -> None:
         raise OutsideWriterWaiting()
 
     lanes, proxy = outside_release(await_operator)
     with pytest.raises(OutsideWriterWaiting):
         lanes.move(PRODUCTION_B, GENERATION, 1)
-    assert proxy.host.instances["testing"].state is InstanceState.STOPPED
+    assert proxy.host.instances["testing"].state is InstanceState.RUNNING
     assert list(proxy.host.instances) == ["testing"]
 
 
@@ -689,11 +673,12 @@ def test_a_retry_after_placing_outside_files_still_requires_a_resumed_session_wi
     assert proxy.planned == [result.container_receiving_visitors]
 
 
-def test_a_testing_handoff_cannot_stop_production() -> None:
+def test_a_testing_bot_moves_while_the_production_bot_keeps_running() -> None:
     proxy = PretendProxy(PretendHost())
-    lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
-    proxy.host.place(BUILD_A.model_copy(update={"lane": "production"}), "production")
-    with pytest.raises(Stopped, match="production"):
-        lanes.move(BUILD_B, GENERATION, 1)
+    bot = Product(single_instance=True, health_path="/health")
+    lanes = lanes_on(proxy, bot)
+    proxy.host.place(BUILD_A.model_copy(update={"lane": "production", "run": bot.run}), "production")
+    result = lanes.move(BUILD_B, GENERATION, 1)
+    assert result.outcome == Outcome.SWITCHED
     assert proxy.host.instances["production"].state == InstanceState.RUNNING
-    assert not proxy.host.actions
+    assert "stop production" not in proxy.host.actions
