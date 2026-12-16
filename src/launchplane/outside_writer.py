@@ -18,11 +18,12 @@ import tarfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
+from typing import Final
 
-STOP_SECONDS = 150
-START_SECONDS = 240
+STOP_SECONDS: Final = 150
+START_SECONDS: Final = 240
 # The Launchplane worker reads the stopped folder as this user.
-WORKER_OWNER = "1000:1000"
+WORKER_OWNER: Final = "1000:1000"
 
 type Run = Callable[[Sequence[str], bytes | None], bytes]
 
@@ -98,15 +99,17 @@ def snapshot_files(host: Host, guest: str, state: str, snapshot: str) -> dict[st
 
 def archive_files(archive: bytes) -> dict[str, str]:
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
-        return {
-            str(PurePosixPath(member.name)): hashlib.sha256(data.read()).hexdigest()
-            for member in members
-            if member.isfile() and (data := members.extractfile(member))
-        }
+        files: dict[str, str] = {}
+        for member in members:
+            data = members.extractfile(member) if member.isfile() else None
+            if data is not None:
+                files[str(PurePosixPath(member.name))] = hashlib.sha256(data.read()).hexdigest()
+        return files
 
 
-# The bot takes the state folder's owner as its own user, so it needs that folder, every folder above each file, and
-# each file to belong to that owner with the owner's read and write permission.
+# The bot takes the state folder's owner as its own user, so each file and each folder that holds a file must belong
+# to that owner with its read and write permission. A folder holding only folders, such as the `.config` the image's
+# entrypoint makes as root, needs neither.
 def why_not_writable(archive: bytes) -> str | None:
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
         found = {PurePosixPath(member.name): member for member in members}
@@ -115,10 +118,14 @@ def why_not_writable(archive: bytes) -> str | None:
         return "The state must include its folder itself, named '.'."
     if any(not (parent in found and found[parent].isdir()) for path in found for parent in path.parents):
         return "The state must include every folder that holds a file."
-    if root.uid == 0 or any(member.uid != root.uid for member in found.values()):
-        return "Every file must belong to the state folder's owner, which cannot be root."
-    if not all(is_owner_writable(member) for member in found.values()):
-        return "Every file must keep its owner's read and write permission."
+    if root.uid == 0:
+        return "The state folder's owner cannot be root."
+    files = [path for path, member in found.items() if not member.isdir()]
+    written = [found[path] for path in files] + [found[parent] for parent in {path.parent for path in files}]
+    if any(member.uid != root.uid for member in written):
+        return "Every file, and every folder that holds one, must belong to the state folder's owner."
+    if not all(is_owner_writable(member) for member in written):
+        return "Every file, and every folder that holds one, must keep its owner's read and write permission."
     return None
 
 
@@ -232,8 +239,8 @@ def parsed(argv: Sequence[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Sequence[str] = sys.argv[1:]) -> int:
-    arguments = parsed(argv)
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = parsed(sys.argv[1:] if argv is None else argv)
     if os.geteuid() != 0:
         sys.stderr.write("Run as root on the Proxmox host.\n")
         return 2

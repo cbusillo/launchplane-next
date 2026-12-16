@@ -218,7 +218,9 @@ def test_return_keeps_what_the_new_bot_wrote_and_restarts_the_writer(tmp_path: P
     proxmox.replicas = 0
     proxmox.volume = "/var/lib/docker/volumes/launchplane-production-state-bot/_data"
     answer = returned(proxmox, tmp_path)
-    kept = Path(str(answer["kept"]))
+    kept = answer["kept"]
+    assert isinstance(kept, str)
+    kept = Path(kept)
     with tarfile.open(kept) as archive:
         assert "./guilds/2.json" in archive.getnames()
     assert kept.stat().st_mode & 0o777 == 0o600
