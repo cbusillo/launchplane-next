@@ -298,6 +298,25 @@ class TestPublishing(TransactionCase):
             self.event_move("preview-7")
         self.assertIsNotNone(self.store.take_up(self.event_move("testing").id))
 
+    def test_a_preview_source_event_cannot_take_a_single_instance_bots_turn_while_its_release_waits(self) -> None:
+        release = self.env["launchplane.request"].create(
+            {
+                "product": "site",
+                "product_id": self.site.id,
+                "lane": "production",
+                "work": Work.MOVE.value,
+                "build": self.image,
+                "stands": "waiting",
+                "release_asked_by_id": self.env.uid,
+            }
+        )
+        self.assertEqual(self.event_move("preview-7").lane, "preview-7")
+        self.site["description"] = {"publisher": self.source, "single_instance": True, "port": 8787, "health_path": "/health"}
+        with self.raises(Refused):
+            self.event_move("preview-8")
+        release.write({"stands": "done"})
+        self.assertEqual(self.event_move("preview-8").lane, "preview-8")
+
     def test_source_replay_and_retirement_allow_the_same_build_after_reopening(self) -> None:
         from ..requests import MoveRequest
 
