@@ -441,7 +441,7 @@ class BedLanes(Lanes):
                 source,
                 proxy,
                 first=first,
-                announced=witness.outside_ready and not witness.outside_placed,
+                announced=witness.outside_ready and not witness.outside_placed and not witness.cancel_asked(),
             )
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)

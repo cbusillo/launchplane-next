@@ -254,8 +254,8 @@ def place_outside_state(stopped: Path, host: ContainerHost, volume: str, by: Wit
     if not by.outside_ready:
         if stopped.exists():
             raise OutsideWriterWaiting(
-                "The stopped folder was there before Launchplane was ready. Remove it. After the ready notice, "
-                "stop the writer and make a new stopped folder from its final state."
+                "The stopped folder was there before Launchplane was ready. Remove only that folder and keep outside-writer. "
+                "After the ready notice, stop the writer and make a new stopped folder from its final state."
             )
         by.tell(OUTSIDE_READY, None)
     if not stopped.is_dir():
