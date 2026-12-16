@@ -1238,26 +1238,40 @@ class BedLanes(Lanes):
                     logins=logins,
                     first_production=bool(accepted and accepted.first_production),
                 )
-                if accepted and accepted.description.single_instance and by.previous_stops:
-                    self.restore_stopped_bot(production, product, generation, by)
+                if (
+                    accepted
+                    and accepted.description.single_instance
+                    and by.previous_stops
+                    and (problem := self.restore_stopped_bot(production, product, generation, by))
+                ):
+                    left.append(problem)
                 return left
         return super().clean_up(product, lane, generation, attempt, by, logins=logins)
 
-    def restore_stopped_bot(self, production: Lanes, name: str, generation: str, by: Witness) -> None:
+    def restore_stopped_bot(self, production: Lanes, name: str, generation: str, by: Witness) -> str | None:
         original, _ = self.store.release_recovery(generation)
         if original not in by.previous_stops:
-            return
+            return None
         lane = production.read(Scope(lane=(name, "production"), storage=False)).lane(name, "production")
         previous = current_production(lane)
-        if previous.container != original or previous.state != InstanceState.STOPPED:
-            return
+        if previous.container != original:
+            return None
         description = self.store.released_product(previous)
         if not description.single_instance:
             raise NeedsOperator("Confirm the original production bot's release before restarting it.")
         try:
-            production.resume_writer(previous, description, by)
+            match previous.state:
+                case InstanceState.STOPPED:
+                    production.resume_writer(previous, description, by)
+                case InstanceState.RUNNING:
+                    production.verify_restarted_writer(previous, description, by)
+                case _:
+                    raise RefreshWaiting("Waiting to confirm whether the original production bot is running.", "Production operator")
+        except Waiting:
+            raise
         except (Stopped, ContainerHostRefused) as error:
-            raise NeedsOperator(f"The original production bot could not be restarted: {error}") from error
+            return f"The original production bot could not be recovered. The Director decides how to recover it. {error}"
+        return None
 
     @contextmanager
     def production_lane(self, product: str, generation: str) -> Generator[Lanes | None]:

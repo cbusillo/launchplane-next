@@ -799,8 +799,12 @@ class Lanes:
             raise Stopped("The earlier instance changed. Check its identity before recovery.")
         by.hold()
         self.host.start_part(previous.container, by)
+        self.verify_restarted_writer(previous, product, by)
+
+    def verify_restarted_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
         result = self.check(product.check(previous.container), with_log=False)
         if isinstance(result, steps.CheckRefused):
+            by.hold()
             self.host.stop_part(previous.container, by)
             raise Stopped(f"The earlier build also failed its heartbeat on current data. {result.report}")
         by.tell(f"Verified the earlier build on {previous.lane} after the failed handoff", None)

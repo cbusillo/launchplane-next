@@ -2584,10 +2584,39 @@ class TestReleaseReviews(HttpCase):
             sleep(0.01)
 
     def test_a_reassigned_client_refuses_the_release_and_restarts_its_stopped_production_bot(self) -> None:
+        host, heartbeat, record = self._refuse_bot()
+        host.start_part.assert_called_once()
+        heartbeat.assert_called_once()
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+        self.assertIn("Client no longer authorizes", record.end.call_args.args[3])
+
+    def test_a_refused_release_checks_the_original_bot_after_a_lost_restart_reply(self) -> None:
+        host, heartbeat, record = self._refuse_bot(state=InstanceState.RUNNING)
+        host.start_part.assert_not_called()
+        heartbeat.assert_called_once()
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+
+    def test_a_refused_release_does_not_repeat_a_restart_that_failed_its_heartbeat(self) -> None:
+        from launchplane.proxy import CheckFailed
+
+        host, _, record = self._refuse_bot(check_error=CheckFailed("The fixture heartbeat failed."))
+        host.start_part.assert_called_once()
+        host.stop_part.assert_called_once()
+        record.leave_open.assert_not_called()
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+        self.assertIn("The fixture heartbeat failed", record.end.call_args.args[3])
+
+    def _refuse_bot(
+        self, *, state: InstanceState = InstanceState.STOPPED, check_error: Exception | None = None
+    ) -> tuple[Mock, Mock, Mock]:
         from launchplane.act import Lanes
         from launchplane.gate import Answer
         from launchplane.instance import OnHost, ProxySeen, Reading
         from launchplane.proxy import TraefikProxy
+        from launchplane.record import Event as RequestEvent
+        from launchplane.record import Kept
+        from launchplane.record import Reply as CommandReply
+        from launchplane.steps import Command
 
         row = self._accept_release()
         generation = str(row.generation)
@@ -2602,7 +2631,7 @@ class TestReleaseReviews(HttpCase):
         records(self.env, ReleaseReview).browse(self.number)["backup_id"] = False
         self.product["client_id"] = self.other["partner_id"]
         original = self.production_source.model_copy(
-            update={"state": InstanceState.STOPPED, "data_set": None, "settings_revision": description.settings_revision}
+            update={"state": state, "data_set": None, "settings_revision": description.settings_revision}
         )
         self.store.release_recovery(generation, original.container)
         address = instance.web_address_of(self.proof.product, "production")
@@ -2620,22 +2649,31 @@ class TestReleaseReviews(HttpCase):
         connection.open.return_value = nullcontext(host)
         connection.proxy.return_value = proxy
         lanes = BedLanes(host, proxy, self.store)
-        record = Mock(read=Mock(return_value=None))
+        request = requests.as_request(row)
+        command = Command(verb="stop", container=original.container)
+        stop = RequestEvent(
+            id=1,
+            at=datetime.now(UTC),
+            attempt=2,
+            did=command.line,
+            error=None,
+            command=command,
+            outcome=CommandReply(made=True),
+        )
+        kept = Kept(**request.model_dump(), attempts=[], events=[stop])
+        record = Mock(read=Mock(return_value=kept))
         worker = Worker(record, lanes, host)
-        by = Witness(generation=generation, attempt=2, previous_stops=(original.container,))
+        by = Witness(generation=generation, attempt=2)
         with (
             patch.object(ProductionStorage, "for_product", return_value=connection),
             patch.object(TraefikProxy, "gate", new_callable=PropertyMock, return_value=gate),
-            patch.object(TraefikProxy, "heartbeat") as heartbeat,
+            patch.object(TraefikProxy, "heartbeat", side_effect=check_error) as heartbeat,
             patch.object(Lanes, "read", return_value=reading),
             patch.object(Lanes, "clean_up", return_value=[]),
             patch.object(self.store, "released_product", return_value=description),
         ):
-            self.assertTrue(worker.ended_or_left_open(requests.as_request(row), 2, by, again=True))
-        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
-        self.assertIn("Client no longer authorizes", record.end.call_args.args[3])
-        host.start_part.assert_called_once_with(original.container, by)
-        heartbeat.assert_called_once()
+            self.assertTrue(worker.ended_or_left_open(request, 2, by, again=True))
+        return host, heartbeat, record
 
     def test_initial_release_refuses_a_checked_copy_of_displaced_production_data(self) -> None:
         lanes = object.__new__(BedLanes)

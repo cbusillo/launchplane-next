@@ -357,12 +357,13 @@ class Worker:
             try:
                 fenced = self.lanes.fence(*lane).verdict
                 if fenced is Verdict.NONE and came_to.stands is Stands.FAILED:
-                    came_to = self.cleaned_up(came_to, lane, witness)
+                    came_to = self.cleaned_up(request.id, came_to, lane, witness)
             except STOPPED as error:
                 return self.left_open(
                     attempt,
                     f"{came_to.error or 'It was done.'} It is not ended yet: {error}",
                     needs_operator=isinstance(error, NeedsOperator),
+                    waiting_for=error.actor if isinstance(error, RefreshWaiting) else None,
                 )
             came_to = replace(came_to, verdict=fenced)
             if fenced is not Verdict.NONE and not came_to.write_refused:
@@ -382,7 +383,9 @@ class Worker:
         return self.cancel_carried_to_the_gate(request, attempt)
 
     # The failure stands whatever cleaning up after it could not read or was refused, and its error says which.
-    def cleaned_up(self, came_to: Ending, lane: tuple[str, str, str, int], witness: Witness) -> Ending:
+    def cleaned_up(self, request: int, came_to: Ending, lane: tuple[str, str, str, int], witness: Witness) -> Ending:
+        if lane[1] == "production":
+            witness = replace(witness, previous_stops=previous_stops(self.record.read(request)))
         try:
             left = "; ".join(self.lanes.clean_up(*lane, witness, logins=not came_to.write_refused))
         except LoginRemovalRefused as error:
@@ -402,8 +405,8 @@ class Worker:
 
     # No ending is written. The request is taken up again by itself, after a while and
     # ahead of newer work on its lane, which stays this worker's until then.
-    def left_open(self, attempt: int, why: str, *, needs_operator: bool = False) -> bool:
-        self.record.leave_open(attempt, why, needs_operator=needs_operator)
+    def left_open(self, attempt: int, why: str, *, needs_operator: bool = False, waiting_for: str | None = None) -> bool:
+        self.record.leave_open(attempt, why, needs_operator=needs_operator, waiting_for=waiting_for)
         return True
 
     def ending_of(self, request: Request, attempt: int, witness: Witness, again: bool) -> Ending:
