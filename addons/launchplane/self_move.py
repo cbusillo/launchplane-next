@@ -24,7 +24,14 @@ from launchplane.act import (
     settle,
 )
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.bot_handoff import folder_state, stopped_files, take_outside_state
+from launchplane.bot_handoff import (
+    back_up_moved_state,
+    folder_state,
+    keep_moved_state,
+    moved_state,
+    stopped_files,
+    take_outside_state,
+)
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged
@@ -388,6 +395,7 @@ class BedLanes(Lanes):
         first: bool = False,
         announced: bool = False,
         taking_over: bool = True,
+        moved: BackupFacts | None = None,
     ) -> Lanes:
         if description.single_instance and source is not self.scratch:
             raise Stopped("A bot's production lane must stay on the host of its testing lane.")
@@ -400,8 +408,21 @@ class BedLanes(Lanes):
             source,
             proxy,
             lambda _product: description,
-            outside=None if folder is None else partial(take_outside_state, folder, source),
+            outside=None if folder is None else partial(take_outside_state, folder, source, keep=self.keeping(source, moved)),
         )
+
+    @staticmethod
+    def keeping(source: ContainerHost, moved: BackupFacts | None) -> Callable[[], None]:
+        return (lambda: None) if moved is None else partial(keep_moved_state, source, moved)
+
+    # A bot's first production release takes over a writer outside Launchplane, so its state arrives during the release.
+    @staticmethod
+    def moved_state_of(target: LaneBuild, accepted: AcceptedRelease, witness: Witness) -> BackupFacts | None:
+        description = accepted.description
+        if not (accepted.first_production and description.single_instance):
+            return None
+        taken = target.model_copy(update={"settings_revision": description.settings_revision})
+        return moved_state(taken, accepted.invitation.registration, witness.generation)
 
     # Before the ready notice nothing has started, so a refused release ends here instead of waiting for the folder.
     def end_refused_takeover(self, accepted: AcceptedRelease, generation: str) -> None:
@@ -470,6 +491,7 @@ class BedLanes(Lanes):
         with connection.open(self.scratch) as source:
             description = accepted.description
             proxy = replace(connection.proxy(source), prelaunch=accepted.prelaunch, first_live_release=accepted.first_live_release)
+            moved = self.moved_state_of(target, accepted, witness)
             production = self.release_lanes(
                 target.product,
                 description,
@@ -478,6 +500,7 @@ class BedLanes(Lanes):
                 first=first,
                 announced=announced,
                 taking_over=taking_over,
+                moved=moved,
             )
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)
@@ -532,7 +555,7 @@ class BedLanes(Lanes):
                     save_wait(None)
 
             try:
-                return production.move_with_backup(
+                result = production.move_with_backup(
                     candidate,
                     witness.generation,
                     witness.attempt,
@@ -565,6 +588,8 @@ class BedLanes(Lanes):
                     clear_unpublished_copy(source, restored, serving.container if serving else "", witness.generation)
                     save_wait(error.refusal, reopened=True)
                 raise
+            back_up_moved_state(source, moved, result)
+            return result
 
     def release_capture(self, witness: Witness, wait: BackupRefusal | None, *, reopened: bool) -> str | None:
         capture = self.store.release_backup_capture(witness.generation)
