@@ -315,7 +315,7 @@ class TestPublishing(TransactionCase):
         self.site["description"] = {"publisher": self.source, "single_instance": True, "port": 8787, "health_path": "/health"}
         with self.raises(Refused):
             self.event_move("preview-8")
-        release.stands = "done"
+        release.write({"stands": "done"})
         self.assertEqual(self.event_move("preview-8").lane, "preview-8")
 
     def test_source_replay_and_retirement_allow_the_same_build_after_reopening(self) -> None:
