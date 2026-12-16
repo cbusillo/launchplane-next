@@ -859,7 +859,11 @@ def test_a_bot_never_starts_while_its_discord_identity_runs_in_any_lane_or_produ
 def test_a_bot_start_checks_its_identity_while_no_other_bot_can_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host, target = bot_host(tmp_path, monkeypatch)
     held: list[bool] = []
-    monkeypatch.setattr(host, "refuse_running_identity", lambda _private, _starting: held.append(host.bot_starts.locked()))
+
+    def check(_private: dict[str, str], _starting: str) -> None:
+        held.append(host.bot_starts.locked())
+
+    monkeypatch.setattr(host, "refuse_running_identity", check)
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
     monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
     monkeypatch.setattr(host, "run_part", Mock())
