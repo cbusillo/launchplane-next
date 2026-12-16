@@ -2,15 +2,14 @@ import hashlib
 import io
 import re
 import tarfile
-import time
 from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
-from typing import Final, Protocol, override
+from typing import Protocol, override
 
 from docker.errors import DockerException, NotFound
 from pydantic import TypeAdapter
 
-from launchplane.act import Decide, InstanceHost, Lanes, ProductReader, Proxy, Stopped, Take, fresh_names
+from launchplane.act import Decide, InstanceHost, Lanes, OutsideWriterWaiting, ProductReader, Proxy, Stopped, Take, fresh_names
 from launchplane.container_host import BOT_CHECKPOINT, BOT_STATE_ARCHIVE, ContainerHost
 from launchplane.docker_answers import ContainerHostError, tar_of
 from launchplane.guest_backup import GuestBinding
@@ -227,15 +226,10 @@ def transfer_state(product: str, source: InstanceHost, target: InstanceHost, *, 
         raise Stopped("The saved bot state could not be transferred. The original was kept.") from None
 
 
-OUTSIDE_POLL_SECONDS: Final = 0.5
-
-
 # The operator stops the outside writer only after the ready notice, then renames a complete `stopped` folder into place:
 # `state.tar` from the stopped writer and `SHA256SUMS` read from its snapshot. What this request already announced and
 # placed is read from its own record, never from leftovers on the host.
-def take_outside_state(
-    folder: Path, host: ContainerHost, target: LaneBuild, by: Witness, *, sleep: Callable[[float], None] = time.sleep
-) -> None:
+def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by: Witness) -> None:
     if by.outside_placed:
         return
     stopped = folder / "stopped"
@@ -249,13 +243,15 @@ def take_outside_state(
                 "Restart the outside writer, remove that state volume on the host, and request the release again."
             )
         if not placed:
-            place_outside_state(stopped, host, volume, by, sleep)
+            place_outside_state(stopped, host, volume, by)
     except DockerException, tarfile.TarError, OSError:
         raise Stopped("The outside writer's files could not be placed. Nothing was started.") from None
     by.tell(OUTSIDE_PLACED, None)
 
 
-def place_outside_state(stopped: Path, host: ContainerHost, volume: str, by: Witness, sleep: Callable[[float], None]) -> None:
+def place_outside_state(stopped: Path, host: ContainerHost, volume: str, by: Witness) -> None:
+    if by.cancel_asked():
+        raise Stopped("The release was cancelled while waiting for the outside writer. Nothing was started.")
     if not by.outside_ready:
         if stopped.exists():
             raise Stopped(
@@ -263,13 +259,11 @@ def place_outside_state(stopped: Path, host: ContainerHost, volume: str, by: Wit
                 "Remove them, then stop the writer again after the ready notice."
             )
         by.tell(OUTSIDE_READY, None)
-    while not stopped.is_dir():
+    if not stopped.is_dir():
         by.hold()
         if by.stopping():
             raise Interrupted("The worker stopped while waiting for the outside writer. The next attempt waits again.")
-        if by.cancel_asked():
-            raise Stopped("The release was cancelled while waiting for the outside writer. Nothing was started.")
-        sleep(OUTSIDE_POLL_SECONDS)
+        raise OutsideWriterWaiting()
     archive, manifest = outside_files(stopped)
     with host.bot_files(volume, writing=True) as writer:
         if not writer.put_archive(BOT_STATE, archive):  # pyright: ignore[reportUnknownMemberType]

@@ -225,6 +225,13 @@ class RefreshWaiting(Waiting):
         self.actor = actor
 
 
+class OutsideWriterWaiting(RefreshWaiting):
+    operator = "Host operator"
+
+    def __init__(self) -> None:
+        super().__init__("Waiting for the outside writer to stop and for the host operator to place its files.", self.operator)
+
+
 class HostBackupWaiting(RefreshWaiting):
     def __init__(self, refusal: BackupRefusal, *, recovered: bool = False) -> None:
         super().__init__(refusal.reason, "Launchplane" if refusal is BackupRefusal.STORAGE else "Infrastructure operator")
@@ -735,6 +742,8 @@ class Lanes:
                 handoff if product.single_instance else take,
                 witness,
             )
+        except OutsideWriterWaiting:
+            raise
         except Cancelled, Stopped, ContainerHostRefused:
             if previous is not None and not self.writer(target.product):
                 self.resume_writer(previous, product, witness)

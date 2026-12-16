@@ -3,14 +3,16 @@ import hmac
 import json
 import secrets
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from odoo.tests import HttpCase, tagged  # pyright: ignore[reportUnknownVariableType]
 
 from launchplane.event_hint import EVENT_PATH
+from launchplane.git_host import PreviewChange, PreviewChanges, Publication
 from launchplane.host_secrets import HostSecrets
 from launchplane.judge import Work
 from launchplane.record import Gate, Stands
@@ -18,7 +20,7 @@ from launchplane.record import Gate, Stands
 from .. import event_intake
 from ..reports import Product
 from ..requests import MoveRequest, records
-from ..store import RequestStore
+from ..store import PreviewPaused, RequestStore
 
 
 @tagged("post_install", "-at_install")  # pyright: ignore[reportUntypedClassDecorator]
@@ -131,7 +133,23 @@ class TestSourceEvents(HttpCase):
                     [second] = event_intake.pending_wakes(self.env.registry)
                     event_intake.finish_wake(self.env.registry, first, "")
                     self.assertEqual(event_intake.pending_wakes(self.env.registry), [second])
-                    event_intake.finish_wake(self.env.registry, second, "Waiting for the paused preview")
+                    changed = Publication(124, 1, "ghcr.io/owner/event")
+                    previews = PreviewChanges([PreviewChange(7, "a" * 40, True)], set(), set())
+                    client = Mock()
+                    repository = client.rest.repos.get.return_value.parsed_data
+                    repository.configure_mock(id=second.repository_id, full_name=second.repository, default_branch="main")
+                    with (
+                        patch.object(event_intake.git_host, "reader", return_value=nullcontext(client)),
+                        patch.object(event_intake.EventSource, "previews", return_value=previews),
+                        patch.object(event_intake.EventSource, "testing", return_value=None),
+                        patch.object(event_intake, "open_preview_publication", return_value=changed),
+                        patch.object(event_intake, "admit_event", side_effect=PreviewPaused(True)),
+                        patch.object(event_intake, "WAKE_RETRY", timedelta()),
+                    ):
+                        reason = event_intake.reconcile(self.env.registry, second, Event())
+                        event_intake.finish_wake(self.env.registry, second, reason)
+                        self.assertFalse(event_intake.pending_wakes(self.env.registry))
+                        self.assertIsNone(event_intake.oldest_wake(self.env))
                     wake = records(self.env, MoveRequest).create(
                         {"product": product.name, "product_id": product.id, "lane": "preview-7", "work": Work.END_MAINTENANCE}
                     )

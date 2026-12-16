@@ -27,7 +27,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Work
 from launchplane.proxy import PROXY, route_body, route_text
-from launchplane.record import Asked, Gate, RecordError, Refused, Stands
+from launchplane.record import Asked, Gate, RecordError, Stands
 from launchplane.telling import Witness
 from launchplane.workflow import Publisher
 
@@ -35,7 +35,7 @@ from .. import preview_idle
 from ..hosts import Host
 from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
-from ..store import EventAdmission, PreviewPaused, RequestStore, check_event
+from ..store import PreviewPaused, RequestStore, check_event
 
 
 class TestPreviewIdle(TransactionCase):
@@ -207,10 +207,12 @@ class TestPreviewIdle(TransactionCase):
         self.assertTrue(paused.paused)
         self.assertEqual(paused.build, awake.build)
         asked = Asked(product=product, lane=self.lane, work=Work.MOVE, run=1)
-        with cast(TestCase, self).assertRaises(PreviewPaused):
-            check_event(self.env, self.product, asked, EventAdmission(Publication(1, 1, build), lambda: reading), move.browse())
-        with cast(TestCase, self).assertRaises(Refused):
-            check_event(self.env, self.product, asked, EventAdmission(Publication(1, 1, later), lambda: reading), move.browse())
+        with cast(TestCase, self).assertRaises(PreviewPaused) as current:
+            check_event(self.env, self.product, asked, Publication(1, 1, build), reading, move.browse())
+        self.assertFalse(current.exception.newer_build)
+        with cast(TestCase, self).assertRaises(PreviewPaused) as newer:
+            check_event(self.env, self.product, asked, Publication(1, 1, later), reading, move.browse())
+        self.assertTrue(newer.exception.newer_build)
 
         unavailable = preview_idle.preview_comment(
             self.env, self.product.ids[0], source, link, LaneReading(product, self.lane, LaneRoute(None, None))

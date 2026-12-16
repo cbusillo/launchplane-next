@@ -20,6 +20,7 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import ProgrammingError
 from psycopg2.errors import QueryCanceled
 
+from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.down_alert import confirm_outcome, post_notice
 from launchplane.host_backup import control_backup_subject, read_status
@@ -36,13 +37,14 @@ from .controllers import product_form_path
 from .decisions import Question, is_director_session
 from .description import product_description
 from .event_intake import oldest_wake
+from .executor import executor_running
 from .hosts import default_host_record
 from .models import DataHealth, data_health, human_age, latest_moves
 from .people import has_group, is_watch_viewer
 from .preview_idle import is_idle_pause, latest_preview_move, preview_link
 from .reports import LIVE, PRODUCTION_USES, Product
 from .requests import PREVIEW, LaneRegistration, MoveRequest, records
-from .reviews import ReleaseReview
+from .reviews import open_rejection_incidents
 
 type LaneKey = tuple[int, str]
 PUBLIC_CHECK_INTERVAL = 30
@@ -290,6 +292,24 @@ def request_problem(label: str, move: MoveRequest) -> Surface:
     return Surface(label, reason, move.ids[0], move.next_actor or "Control administrator")
 
 
+def move_surface(move: MoveRequest) -> Surface | None:
+    from .store import waits_for_release_window
+
+    if not move:
+        return None
+    if move.waiting_for == OutsideWriterWaiting.operator and executor_running():
+        return Surface("Waiting", str(OutsideWriterWaiting()), move.ids[0], OutsideWriterWaiting.operator)
+    if move.overdue or move.needs_operator:
+        return request_problem("Stuck", move)
+    if waits_for_release_window(move) and isinstance(move.retry_at, datetime):
+        if not executor_running():
+            return request_problem("Stuck", move)
+        return Surface("Scheduled", move.client_progress or "", move.ids[0])
+    if move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH):
+        return Surface("Deploying")
+    return None
+
+
 def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data: DataHealth, failed: MoveRequest | None) -> Surface:
     address = check.address if check else None
     paused = check and check.paused
@@ -297,10 +317,9 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
         return Surface("Paused")
     if not paused and address and address.answers is False and not address.shows_back_soon_page:
         return Surface("Down", "Site unreachable")
-    if move and (move.overdue or move.needs_operator):
-        return request_problem("Stuck", move)
-    if move and move.stands == Stands.WORKING and move.work in (Work.MOVE, Work.REFRESH):
-        return Surface("Deploying")
+    surface = move_surface(move)
+    if surface and surface.label != "Scheduled":
+        return surface
     if unread:
         return Surface("Stuck", "Host check unavailable")
     if failed:
@@ -311,7 +330,7 @@ def lane_surface(check: LaneCheck | None, unread: bool, move: MoveRequest, data:
         return Surface("Stuck", "Check unconfirmed" if not check.serving else "Lane check failed")
     if data.held:
         return Surface("Staff testing")
-    return Surface("Healthy" if check else "")
+    return surface or Surface("Healthy" if check else "")
 
 
 def lane_card(
@@ -478,16 +497,9 @@ def _open_questions(env: api.Environment, products: list[int]) -> dict[str, Any]
 def open_incidents(env: api.Environment, products: list[int]) -> dict[int, list[int]]:
     if not is_director_session(env):
         return {}
-    reviews = (
-        records(env, ReleaseReview)
-        .sudo()
-        .search([("product_id", "in", products), ("rejection_host_failed_at", "!=", False), ("decision", "=", False)])
-    )
     incidents: dict[int, list[int]] = defaultdict(list)
-    for review in reviews:
-        product = review["product_id"]
-        if review["client_id"] == product["client_id"] and not review._refusal(accepting=False):  # pyright: ignore[reportPrivateUsage]
-            incidents[product.id].append(review["testing_id"].id)
+    for review in open_rejection_incidents(env, products):
+        incidents[review["product_id"].id].append(review["testing_id"].id)
     return incidents
 
 
