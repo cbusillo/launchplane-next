@@ -435,9 +435,27 @@ def test_a_new_request_never_takes_an_earlier_requests_leftover_files_and_bundle
     outside_bundle(tmp_path, OUTSIDE_FILES)
     host, files = outside_host([tar_with(OUTSIDE_FILES)])
     told: list[str] = []
-    with pytest.raises(Stopped, match="earlier attempt"):
+    with pytest.raises(OutsideWriterWaiting, match="before Launchplane was ready"):
         take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did)))
     assert not told
+    files.put_archive.assert_not_called()
+
+
+def test_a_new_request_keeps_an_earlier_attempts_files_only_when_they_match_the_files_placed_after_its_notice(
+    tmp_path: Path,
+) -> None:
+    from launchplane.bot_handoff import take_outside_state
+    from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY
+
+    host, files = outside_host([tar_with(OUTSIDE_FILES)])
+    told: list[str] = []
+    with pytest.raises(OutsideWriterWaiting, match="already holds"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did)))
+    assert told == [OUTSIDE_READY]
+
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did), outside_ready=True))
+    assert told == [OUTSIDE_READY, OUTSIDE_PLACED]
     files.put_archive.assert_not_called()
 
 
@@ -502,10 +520,30 @@ def test_the_worker_restores_the_outside_handoff_from_its_own_request_record() -
 def test_a_production_volume_holding_other_files_keeps_them_and_starts_nothing(tmp_path: Path) -> None:
     from launchplane.bot_handoff import take_outside_state
 
-    host, files = outside_host([tar_with({"guilds/1.json": b"a bot already ran here"})])
-    with pytest.raises(Stopped, match="kept"):
-        take_outside_state(tmp_path, host, RELEASE, Witness())
+    volume = [tar_with({"guilds/1.json": b"a bot already ran here"})]
+    host, files = outside_host(volume)
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    with pytest.raises(OutsideWriterWaiting, match="Remove that volume"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
     files.put_archive.assert_not_called()
+
+    volume[0] = tar_with({})
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_called_once()
+
+
+def test_a_cancel_that_arrives_while_the_files_are_checked_starts_nothing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, _ = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    told: list[str] = []
+    asked = Mock(side_effect=[False, True])
+    with pytest.raises(Stopped, match="cancelled"):
+        take_outside_state(
+            tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did), cancel_asked=asked, outside_ready=True)
+        )
+    assert not told
 
 
 def test_a_cancel_while_waiting_for_the_outside_writer_starts_nothing(tmp_path: Path) -> None:
