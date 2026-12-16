@@ -62,6 +62,7 @@ from launchplane.worker import Worker, of_every_attempt
 from .. import event_intake, hotfix, moves, preview_idle, release_reviews, requests, rollback, self_move, snapshot_retention
 from .. import inventory as monitor
 from .. import models as lane_models
+from ..backup_work import ProductionStorage
 from ..backups import AcceptedRelease, FirstProductionInvitation, InvitationBackup, ReleaseInvitation, WebsiteInvitation, receipt
 from ..boundary import process_secrets
 from ..controllers import current
@@ -665,6 +666,119 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The worker could not take the Live release.")
         self.store.end(attempt.attempt, Stands.FAILED, None, "The private check failed.", decided=Verdict.NONE)
         self._finish_production(request_release("retry-live"))
+
+    def _accept_release(self) -> MoveRequest:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            accepted = self._post("accept")
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        return records(self.env, MoveRequest).browse(accepted.json()["request"])
+
+    def _request_release_again(self, key: str) -> MoveRequest:
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="Next build")
+        return records(self.env, MoveRequest).browse(self.store.admit(asked, self.env.uid, key, agent=True).id)
+
+    def test_client_acceptance_survives_repeated_failures_before_switching(self) -> None:
+        queued = self._accept_release()
+        review: ReleaseReview = queued["release_review_id"]
+        accepted_at = review["decided_at"]
+        for attempt_number in range(2):
+            failed = queued
+            taken = self.store.take_up(failed.ids[0])
+            if taken is None:
+                raise AssertionError("The worker could not take the accepted production request.")
+            self.store.end(taken.attempt, Stands.FAILED, None, "The production backup failed.", decided=Verdict.NONE)
+
+            testing = self._request_release_again(f"client-retry-{attempt_number}")
+            self._finish_testing(testing, self.reading)
+            result = testing["saved_answer"]["release_review"]
+            self.assertIn("request", result, result)
+            queued = records(self.env, MoveRequest).browse(result["request"])
+            self.assertNotEqual(queued, failed)
+            self.assertEqual(queued["release_review_id"], review)
+            self.assertEqual(queued["asked_by_id"], self.client)
+            self.assertEqual(queued.build, BUILD)
+            self.assertEqual(review["decided_at"], accepted_at)
+            self.assertIsNone(self.store.release_permission(str(queued.generation)))
+        self._finish_production(queued)
+
+    def test_a_failed_release_gets_a_new_review_after_production_changes(self) -> None:
+        failed = self._accept_release()
+        attempt = self.store.take_up(failed.ids[0])
+        if attempt is None:
+            raise AssertionError("The worker could not take the accepted production request.")
+        self.store.end(attempt.attempt, Stands.FAILED, None, "The production backup failed.", decided=Verdict.NONE)
+        baseline = records(self.env, MoveRequest).create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": "production",
+                "build": BASELINE,
+                "work": Work.MOVE,
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+            }
+        )
+        intent = self._request_release_again("changed-production")
+        self._finish_testing(intent, replace(self.reading, original=str(baseline.generation)))
+        result = intent["saved_answer"]["release_review"]
+        self.assertIn("review", result, result)
+        review = records(self.env, ReleaseReview).browse(result["review"])
+        self.assertNotEqual(review, failed["release_review_id"])
+        self.assertFalse(review.decision)
+        self.assertEqual(review["baseline_id"], baseline)
+        self.assertFalse(failed["replaced_by_id"])
+
+    def test_routine_refresh_does_not_requeue_a_cancelled_production_release(self) -> None:
+        earlier_intent = self._testing_request(BUILD)
+        earlier_intent.record_end(Stands.DONE)
+        cancelled = self._accept_release()
+        self.assertIsNotNone(self.store.cancel(cancelled.ids[0], self.env.uid))
+        refresh = self._testing_request(BUILD, refresh=True)
+        self._finish_testing(refresh, self.reading)
+        self.assertFalse(cancelled["replaced_by_id"])
+        production = records(self.env, MoveRequest).search([("release_review_id", "=", cancelled["release_review_id"].id)])
+        self.assertEqual(production, cancelled)
+
+    def test_testing_move_requested_before_cancellation_does_not_revive_the_release(self) -> None:
+        cancelled = self._accept_release()
+        earlier_intent = self._testing_request(BUILD)
+        self.assertIsNotNone(self.store.cancel(cancelled.ids[0], self.env.uid))
+        self._finish_testing(earlier_intent, self.reading)
+        self.assertFalse(cancelled["replaced_by_id"])
+
+    def test_a_new_request_reuses_acceptance_after_cancellation_before_switching(self) -> None:
+        cancelled = self._accept_release()
+        self.assertIsNotNone(self.store.cancel(cancelled.ids[0], self.env.uid))
+        self.assertEqual(cancelled.stands, Stands.CANCELLED)
+        intent = self._request_release_again("after-cancel")
+        self._finish_testing(intent, self.reading)
+        result = intent["saved_answer"]["release_review"]
+        self.assertNotEqual(result.get("request"), cancelled.id, result)
+        self.assertIn("request", result, result)
+        retried = records(self.env, MoveRequest).browse(result["request"])
+        self.assertEqual(retried.stands, Stands.WAITING)
+        self.assertEqual(retried["release_review_id"], cancelled["release_review_id"])
+        self.assertEqual(cancelled["replaced_by_id"], retried)
+
+    def test_an_unknown_switch_needs_a_new_client_review(self) -> None:
+        failed = self._accept_release()
+        attempt = self.store.take_up(failed.ids[0])
+        if attempt is None:
+            raise AssertionError("The worker could not take the accepted production request.")
+        self.assertIsNotNone(self.store.give_up(failed.ids[0], attempt.attempt, interrupted=True))
+        intent = self._request_release_again("unknown-switch")
+        self._finish_testing(intent, self.reading)
+        result = intent["saved_answer"]["release_review"]
+        self.assertIn("review", result, result)
+        review = records(self.env, ReleaseReview).browse(result["review"])
+        self.assertNotEqual(review, failed["release_review_id"])
+        self.assertFalse(review.decision)
+        self.assertNotIn("request", result)
+        self.assertFalse(failed["replaced_by_id"])
 
     def _refresh_without_release_intent(self) -> None:
         refresh = self._testing_request(BUILD, refresh=True)
@@ -3187,6 +3301,40 @@ class TestReleaseReviews(HttpCase):
         lanes = BedLanes(Mock(), Mock(), self.store)
         with cast(TestCase, self).assertRaises(Stopped):
             lanes.move(LaneBuild(product=str(self.product.name), lane="production", build=BUILD), str(row.generation), 1)
+
+    def _attached_product_host(self, prepared: Mock) -> models.BaseModel:
+        attached = prepared.return_value
+        attached.name = "bot-fixture"
+        attached.address = "tcp://bot.example:2376"
+        host = self.env["launchplane.host"].create({"name": attached.name})
+        self.product.write({"host_id": host.id})
+        return host
+
+    def test_first_bot_release_uses_the_products_host_without_a_hand_seeded_production_lane(self) -> None:
+        self.product["description"] = {"single_instance": True, "health_path": "/health", "port": 8787}
+        with patch.object(Host, "prepared") as prepared:
+            host = self._attached_product_host(prepared)
+            storage = ProductionStorage.for_product(self.store, str(self.product.name))
+            self.assertEqual(cast(ProductionStorage, storage).address, prepared.return_value.address)
+            review = records(self.env, ReleaseReview).browse(self.number)
+            proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
+            row = self.store.keep_accepted(review, proof, self.client.ids[0])
+            self.assertEqual(row["lane_id"]["host_id"], host)
+
+    def test_a_database_product_never_takes_its_testing_host_as_production(self) -> None:
+        with patch.object(Host, "prepared") as prepared:
+            self._attached_product_host(prepared)
+            self.assertIsNone(ProductionStorage.for_product(self.store, str(self.product.name)))
+            review = records(self.env, ReleaseReview).browse(self.number)
+            row = self.store.keep_accepted(review, self.proof, self.client.ids[0])
+            self.assertFalse(row["lane_id"]["host_id"])
+
+    def test_a_registered_production_lane_keeps_its_own_host_assignment(self) -> None:
+        self.product["description"] = {"single_instance": True, "health_path": "/health", "port": 8787}
+        self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": "production"})
+        with patch.object(Host, "prepared") as prepared:
+            self._attached_product_host(prepared)
+            self.assertIsNone(ProductionStorage.for_product(self.store, str(self.product.name)))
 
     def _checked_release(self, review: ReleaseReview, proof: ReleaseInvitation, data_set: str | None) -> MoveRequest:
         review.write({"decision": "accept", "decided_by_id": self.client.id, "decided_at": proof.invited_at.replace(tzinfo=None)})
