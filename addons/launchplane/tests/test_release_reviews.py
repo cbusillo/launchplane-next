@@ -1644,7 +1644,7 @@ class TestReleaseReviews(HttpCase):
         guest.start_backup.return_value = self.proof.snapshot
         lanes = BedLanes(source, Mock(), self.store)
         description = ProductDescription(single_instance=True, health_path="/health")
-        release = lanes.release_lanes(product, description, Mock(), source, Mock())
+        release = lanes.release_lanes(product, description, source, Mock())
         self.assertIs(release.host, source)
         with patch.object(self.store, "release_backup_task", return_value=None):
             lanes.check_release_backup(
@@ -1698,10 +1698,10 @@ class TestReleaseReviews(HttpCase):
             source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(folder)))
             lanes = BedLanes(source, Mock(), self.store)
             description = ProductDescription(single_instance=True, health_path="/health")
-            ordinary = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock())
+            ordinary = lanes.release_lanes(self.proof.product, description, source, Mock())
             self.assertIsNone(ordinary.outside)
             source.outside_writer.assert_not_called()
-            first = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True)
+            first = lanes.release_lanes(self.proof.product, description, source, Mock(), first=True)
             self.assertIsNotNone(first.outside)
             source.outside_writer.assert_called_once_with(self.proof.product)
 
@@ -1749,9 +1749,9 @@ class TestReleaseReviews(HttpCase):
             lanes = BedLanes(source, Mock(), self.store)
             description = ProductDescription(single_instance=True, health_path="/health")
             with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "gone after the ready notice"):
-                lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True, announced=True)
+                lanes.release_lanes(self.proof.product, description, source, Mock(), first=True, announced=True)
             with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
-                lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True)
+                lanes.release_lanes(self.proof.product, description, source, Mock(), first=True)
 
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")

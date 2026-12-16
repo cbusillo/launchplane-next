@@ -27,8 +27,6 @@ from launchplane.telling import (
     NOBODY,
     OUTSIDE_PLACED,
     OUTSIDE_READY,
-    STATE_RETURNED,
-    STATE_SENT,
     Answered,
     Said,
     Witness,
@@ -178,17 +176,14 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
     return Ending(Stands.FAILED, error=why)
 
 
-def previous_handoff(kept: Kept | None) -> tuple[tuple[str, ...], bool]:
-    sent = False
+def previous_stops(kept: Kept | None) -> tuple[str, ...]:
     stops: list[str] = []
     if kept:
         for event in kept.events:
-            if not event.error and event.did in (STATE_SENT, STATE_RETURNED):
-                sent = event.did == STATE_SENT
             command = event.command
             if command is not None and command.verb == "stop" and (event.is_own or event.has_no_answer):
                 stops.append(command.container)
-    return tuple(stops), sent
+    return tuple(stops)
 
 
 def outside_handoff(kept: Kept | None) -> tuple[bool, bool]:
@@ -323,7 +318,7 @@ class Worker:
             self.record.refuse_cancel(request.id, why)
 
         kept = self.record.read(request.id) if again else None
-        stopped, state_sent = previous_handoff(kept)
+        stopped = previous_stops(kept)
         outside_ready, outside_placed = outside_handoff(kept)
         look = self.reading_back(kept, attempt) if kept else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
@@ -338,7 +333,6 @@ class Worker:
             write=written,
             wait_for_read=wait_for_read,
             previous_stops=stopped,
-            state_sent=state_sent,
             outside_ready=outside_ready,
             outside_placed=outside_placed,
             capacity_checks=(

@@ -640,7 +640,7 @@ def test_a_container_listed_and_not_described_is_an_error_not_one_that_holds_no_
         logins_held(Listed(container_summaries([container("shop-testing-1", "web", [])]), {}))
 
 
-def rehearsal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ContainerHost, LaneBuild]:
+def bot_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ContainerHost, LaneBuild]:
     monkeypatch.setenv("LAUNCHPLANE_TEST_SETTINGS_DIR", str(tmp_path))
     host = ContainerHost(RecordingDocker().as_client(), "test")
     private = tmp_path / TARGET.product / TARGET.lane
@@ -655,7 +655,7 @@ def rehearsal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Containe
 def test_bot_inputs_refuse_unpublished_builds_other_lanes_and_incomplete_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    host, target = rehearsal(tmp_path, monkeypatch)
+    host, target = bot_host(tmp_path, monkeypatch)
     private = tmp_path / target.product / target.lane
     for lane in ("production", "../testing"):
         with pytest.raises(ContainerHostRefused):
@@ -670,7 +670,7 @@ def test_bot_inputs_refuse_unpublished_builds_other_lanes_and_incomplete_deliver
 def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    host, testing = rehearsal(tmp_path, monkeypatch)
+    host, testing = bot_host(tmp_path, monkeypatch)
     monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
     production = testing.model_copy(update={"lane": "production"})
     with pytest.raises(ContainerHostRefused):
@@ -715,7 +715,7 @@ def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_s
 
 
 def test_one_state_volume_cannot_switch_bot_or_server_on_preview_or_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    host, target = rehearsal(tmp_path, monkeypatch)
+    host, target = bot_host(tmp_path, monkeypatch)
     private = tmp_path / target.product / target.lane
     inputs = host.bot_inputs(target)
     assert inputs["DISCORD_TOKEN"] == (private / "DISCORD_TOKEN").read_text()
@@ -793,7 +793,7 @@ def test_a_saved_session_cannot_open_an_unrelated_destination(gateway: str) -> N
 def test_new_preview_uses_the_saved_region_even_after_the_old_container_is_gone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    host, target = rehearsal(tmp_path, monkeypatch)
+    host, target = bot_host(tmp_path, monkeypatch)
     region = Endpoint(hostname="gateway-us-east1-d.discord.gg")
     saved = json.dumps({"gateway": f"wss://{region.hostname}/?v=10&encoding=json"}).encode()
     reader = RecordingContainer("reader", {}, [], {str(container_host.BOT_CHECKPOINT): saved})
@@ -828,7 +828,7 @@ def test_recovery_replaces_the_stopped_bots_outdated_gateway_but_never_a_running
 
 
 def test_a_fresh_bot_volume_does_not_import_the_image_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    host, target = rehearsal(tmp_path, monkeypatch)
+    host, target = bot_host(tmp_path, monkeypatch)
     create = Mock()
     monkeypatch.setattr(host.client.containers, "create", create)
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))

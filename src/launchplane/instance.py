@@ -29,7 +29,7 @@ BOT_SETTINGS_NAME: Final = r"[a-z0-9][a-z0-9-]{0,30}"
 INITIAL_BOT_SETTINGS: Final = "initial"
 
 
-def rehearsal_volume(product: str) -> str:
+def testing_bot_volume(product: str) -> str:
     return f"launchplane-testing-state-{product}"
 
 
@@ -86,7 +86,6 @@ class RunningInstance(BaseModel, frozen=True):
     # The image it runs, where its build names a digest and the host has another image for that digest, or none.
     other_image: str | None = None
     settings_revision: str | None = Field(default=None, exclude=True)
-    bot_rehearsal: bool = Field(default=False, exclude_if=lambda value: not value)
     # The build run once to update a copy of the lane's data. It is no web part: it answers nobody and is sent nobody.
     is_update: bool = False
     size_mark: str | None = Field(default=None, exclude=True)

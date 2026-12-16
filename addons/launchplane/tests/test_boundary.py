@@ -208,6 +208,8 @@ class TestSavedOutcome(TransactionCase):
             cancelled.wait.side_effect = poll
             with (
                 patch.object(lane_worker, "Registry"),
+                patch.object(lane_worker, "Thread", return_value=Mock(is_alive=Mock(return_value=True))),
+                patch.object(lane_worker, "start_processors"),
                 patch.object(executor, "running_executor", return_value=nullcontext()),
                 patch.object(hosts, "discover_hosts", side_effect=[[target, other], []]),
                 patch.object(self_move, "BedLanes"),
@@ -216,7 +218,7 @@ class TestSavedOutcome(TransactionCase):
             ):
                 for thread in threads:
                     thread.join.side_effect = lambda: self.assertEqual(stop.call_count, len(threads))
-                self.assertTrue(lane_worker.LaneWorker.serve("fixture", cancelled, rehearsal=True))
+                self.assertTrue(lane_worker.LaneWorker.serve("fixture", cancelled))
             for thread in threads:
                 thread.join.assert_called_once()
             guest.session.close.assert_called_once()

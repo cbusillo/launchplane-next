@@ -1456,20 +1456,15 @@ class RequestStore:
             scope &= fields.Domain("request_id.lane", "=", lane)
         return records(product.env, AttemptRecord).search(scope, order="id desc", limit=1)
 
-    def check_writer_host(self, name: str, *, rehearsal: bool = False) -> bool:
+    def check_writer_host(self, name: str) -> None:
         with self.transaction() as env:
             product = self.registration(env, name)
             if not self.description(product).single_instance:
-                return False
+                return
             lanes = records(env, LaneRegistration).search([("product_id", "=", product.id)])
-            paired = rehearsal and any(
-                lane.name == "production" and not self.matches_host(lane["host_id"].id or False) for lane in lanes
-            )
-            assigned = {lane["host_id"].id or False for lane in lanes if not paired or lane.name != "production"}
-            assigned.add(product["host_id"].id or False)
+            assigned = {lane["host_id"].id or False for lane in lanes} | {product["host_id"].id or False}
             if not all(self.matches_host(host) for host in assigned):
                 raise ProductError("Keep all test lanes on the same host so the previous writer can be checked.")
-            return paired
 
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:
