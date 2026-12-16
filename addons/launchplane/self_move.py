@@ -13,6 +13,7 @@ from launchplane.act import (
     HostBackupWaiting,
     Lanes,
     NeedsOperator,
+    OutsideWriterWaiting,
     RefreshWaiting,
     ReleaseWriteCheck,
     Scope,
@@ -384,9 +385,14 @@ class BedLanes(Lanes):
         proxy: TraefikProxy,
         *,
         first: bool = False,
+        announced: bool = False,
     ) -> Lanes:
         if not description.single_instance or source is self.scratch:
             folder = source.outside_writer(name) if first and description.single_instance else None
+            if folder is None and announced:
+                raise OutsideWriterWaiting(
+                    "The outside-writer folder is gone after the ready notice. Put it back so the release can continue."
+                )
             return Lanes(
                 source,
                 proxy,
@@ -428,7 +434,15 @@ class BedLanes(Lanes):
             if accepted.settings_change and source is not self.scratch:
                 raise Stopped("The production bot's settings need its ordinary single host.")
             proxy = replace(connection.proxy(source), prelaunch=accepted.prelaunch, first_live_release=accepted.first_live_release)
-            production = self.release_lanes(target.product, description, connection, source, proxy, first=first)
+            production = self.release_lanes(
+                target.product,
+                description,
+                connection,
+                source,
+                proxy,
+                first=first,
+                announced=witness.outside_ready and not witness.outside_placed,
+            )
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)

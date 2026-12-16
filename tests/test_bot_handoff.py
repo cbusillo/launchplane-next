@@ -341,8 +341,18 @@ def under_a_folder(stopped: Path) -> None:
     (stopped / "state.tar").write_bytes(tar_with({f"state/{name}": data for name, data in OUTSIDE_FILES.items()}))
 
 
-def unreadable(stopped: Path) -> None:
-    (stopped / "state.tar").chmod(0)
+def a_folder_for_state_tar(stopped: Path) -> None:
+    (stopped / "state.tar").unlink()
+    (stopped / "state.tar").mkdir()
+
+
+def with_a_duplicate_line(stopped: Path) -> None:
+    manifest = stopped / "SHA256SUMS"
+    manifest.write_text(manifest.read_text() + f"{'0' * 64}  ./guilds/1.json\n")
+
+
+def with_an_empty_session(stopped: Path) -> None:
+    (stopped / "state.tar").write_bytes(tar_with(OUTSIDE_FILES | {".discord-blue-handover.json": b""}))
 
 
 def with_a_stray_line(stopped: Path) -> None:
@@ -359,7 +369,9 @@ def with_a_missing_file(stopped: Path) -> None:
     [
         (gzipped, "uncompressed tar"),
         (under_a_folder, "inside a folder"),
-        (unreadable, "cannot read"),
+        (a_folder_for_state_tar, "cannot read"),
+        (with_a_duplicate_line, "twice"),
+        (with_an_empty_session, "no saved session"),
         (with_a_stray_line, "not a digest and a path"),
         (with_a_missing_file, "does not match"),
     ],
@@ -383,6 +395,16 @@ def test_a_slip_in_the_stopped_folder_waits_with_its_reason_until_it_is_fixed_in
     outside_bundle(tmp_path, OUTSIDE_FILES)
     take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
     assert contents(files.put_archive.call_args.args[1]) == OUTSIDE_FILES
+
+
+def test_a_stopped_file_instead_of_a_folder_waits_for_the_operator(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    (tmp_path / "stopped").write_text("not a folder")
+    with pytest.raises(OutsideWriterWaiting, match="must be a folder"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_not_called()
 
 
 def test_a_blank_line_in_the_manifest_is_not_a_slip(tmp_path: Path) -> None:
