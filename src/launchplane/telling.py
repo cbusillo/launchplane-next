@@ -49,6 +49,7 @@ class Witness:
     wait_for_read: Callable[[], None] | None = None
     capacity_checks: frozenset[str] = frozenset()
     previous_stops: tuple[str, ...] = ()
+    previous_starts: tuple[str, ...] = ()
     outside_ready: bool = False
     outside_placed: bool = False
 

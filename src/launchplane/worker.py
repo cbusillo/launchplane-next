@@ -20,7 +20,17 @@ from launchplane.product import ProductError
 from launchplane.proxy import ProxyError
 from launchplane.record import Event, Held, Interrupted, Kept, RecordError, Reply, Request, Stands, WorkerRecord, put_back_told
 from launchplane.secret_boundary import Secrets, cleaned
-from launchplane.steps import Command, MaintenanceOutcome, MaintenanceResult, MoveResult, Outcome, RetireOutcome, RetireResult, Sent
+from launchplane.steps import (
+    Command,
+    MaintenanceOutcome,
+    MaintenanceResult,
+    MoveResult,
+    Outcome,
+    RetireOutcome,
+    RetireResult,
+    Sent,
+    Verb,
+)
 from launchplane.telling import (
     CAPACITY_CHECK,
     LOOKS,
@@ -176,14 +186,16 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
     return Ending(Stands.FAILED, error=why)
 
 
-def previous_stops(kept: Kept | None) -> tuple[str, ...]:
-    stops: list[str] = []
-    if kept:
-        for event in kept.events:
-            command = event.command
-            if command is not None and command.verb == "stop" and (event.is_own or event.has_no_answer):
-                stops.append(command.container)
-    return tuple(stops)
+def parts_commanded(kept: Kept | None, verb: Verb) -> tuple[str, ...]:
+    return (
+        tuple(
+            command.container
+            for event in kept.events
+            if (command := event.command) is not None and command.verb == verb and (event.is_own or event.has_no_answer)
+        )
+        if kept
+        else ()
+    )
 
 
 def outside_handoff(kept: Kept | None) -> tuple[bool, bool]:
@@ -318,7 +330,7 @@ class Worker:
             self.record.refuse_cancel(request.id, why)
 
         kept = self.record.read(request.id) if again else None
-        stopped = previous_stops(kept)
+        stopped = parts_commanded(kept, "stop")
         outside_ready, outside_placed = outside_handoff(kept)
         look = self.reading_back(kept, attempt) if kept else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
@@ -385,7 +397,8 @@ class Worker:
     # The failure stands whatever cleaning up after it could not read or was refused, and its error says which.
     def cleaned_up(self, request: int, came_to: Ending, lane: tuple[str, str, str, int], witness: Witness) -> Ending:
         if lane[1] == "production":
-            witness = replace(witness, previous_stops=previous_stops(self.record.read(request)))
+            kept = self.record.read(request)
+            witness = replace(witness, previous_stops=parts_commanded(kept, "stop"), previous_starts=parts_commanded(kept, "start"))
         try:
             left = "; ".join(self.lanes.clean_up(*lane, witness, logins=not came_to.write_refused))
         except LoginRemovalRefused as error:

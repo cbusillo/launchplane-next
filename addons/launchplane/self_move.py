@@ -1254,7 +1254,7 @@ class BedLanes(Lanes):
             return None
         lane = production.read(Scope(lane=(name, "production"), storage=False)).lane(name, "production")
         previous = current_production(lane)
-        if previous.container != original:
+        if previous.container != original or (previous.state is InstanceState.RUNNING and original not in by.previous_starts):
             return None
         description = self.store.released_product(previous)
         if not description.single_instance:

@@ -2591,7 +2591,7 @@ class TestReleaseReviews(HttpCase):
         self.assertIn("Client no longer authorizes", record.end.call_args.args[3])
 
     def test_a_refused_release_checks_the_original_bot_after_a_lost_restart_reply(self) -> None:
-        host, heartbeat, record = self._refuse_bot(state=InstanceState.RUNNING)
+        host, heartbeat, record = self._refuse_bot(restart_sent=True)
         host.start_part.assert_not_called()
         heartbeat.assert_called_once()
         self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
@@ -2606,9 +2606,7 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
         self.assertIn("The fixture heartbeat failed", record.end.call_args.args[3])
 
-    def _refuse_bot(
-        self, *, state: InstanceState = InstanceState.STOPPED, check_error: Exception | None = None
-    ) -> tuple[Mock, Mock, Mock]:
+    def _refuse_bot(self, *, restart_sent: bool = False, check_error: Exception | None = None) -> tuple[Mock, Mock, Mock]:
         from launchplane.act import Lanes
         from launchplane.gate import Answer
         from launchplane.instance import OnHost, ProxySeen, Reading
@@ -2631,7 +2629,11 @@ class TestReleaseReviews(HttpCase):
         records(self.env, ReleaseReview).browse(self.number)["backup_id"] = False
         self.product["client_id"] = self.other["partner_id"]
         original = self.production_source.model_copy(
-            update={"state": state, "data_set": None, "settings_revision": description.settings_revision}
+            update={
+                "state": InstanceState.RUNNING if restart_sent else InstanceState.STOPPED,
+                "data_set": None,
+                "settings_revision": description.settings_revision,
+            }
         )
         self.store.release_recovery(generation, original.container)
         address = instance.web_address_of(self.proof.product, "production")
@@ -2660,7 +2662,11 @@ class TestReleaseReviews(HttpCase):
             command=command,
             outcome=CommandReply(made=True),
         )
-        kept = Kept(**request.model_dump(), attempts=[], events=[stop])
+        events = [stop]
+        if restart_sent:
+            start = Command(verb="start", container=original.container)
+            events.append(stop.model_copy(update={"id": 2, "did": start.line, "command": start, "outcome": None}))
+        kept = Kept(**request.model_dump(), attempts=[], events=events)
         record = Mock(read=Mock(return_value=kept))
         worker = Worker(record, lanes, host)
         by = Witness(generation=generation, attempt=2)
