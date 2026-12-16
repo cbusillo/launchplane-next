@@ -19,7 +19,7 @@ import launchplane.git_host as git_host
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import ContainerHostError
 from launchplane.event_hint import BODY_LIMIT, EVENT_PATH, WakeHint, signed_body, wake_hint
-from launchplane.git_host import EventSource, GitHostError, PreviewChange, Publication
+from launchplane.git_host import EventSource, GitHostError, PreviewChange, PreviewChanges, Publication
 from launchplane.instance import LaneReading, Reading
 from launchplane.judge import Work
 from launchplane.product import ProductError
@@ -219,16 +219,24 @@ def reconcile(registry: Registry, wake: Wake, stopped: Event) -> str:
         record, source = match
         product, product_id = str(record.name), record.ids[0]
         registered = {int(number[1]) for lane in reserved_previews(env, product_id) if (number := PREVIEW.fullmatch(lane))}
+        bot = RequestStore.is_bot(record)
     with git_host.reader(source.repository, events=True) as client:
         git = EventSource(client, source, wake.repository_id)
-        return reconcile_publications(registry, git, product, product_id, registered, stopped)
+        return reconcile_publications(registry, git, product, product_id, registered, stopped, previews=not bot)
 
 
 def reconcile_publications(
-    registry: Registry, git: EventSource, product: str, product_id: int, registered: set[int], stopped: Event
+    registry: Registry,
+    git: EventSource,
+    product: str,
+    product_id: int,
+    registered: set[int],
+    stopped: Event,
+    *,
+    previews: bool = True,
 ) -> str:
-    previews = git.previews(registered)
-    waiting = [f"Waiting to confirm whether preview-{number} closed." for number in sorted(previews.unconfirmed)]
+    changes = git.previews(registered) if previews else PreviewChanges([], set(), set())
+    waiting = [f"Waiting to confirm whether preview-{number} closed." for number in sorted(changes.unconfirmed)]
     sleeping = False
 
     def deliver(lane: str, publication: Publication | None) -> None:
@@ -244,9 +252,9 @@ def reconcile_publications(
         except Refused as error:
             waiting.append(str(error))
 
-    for number in sorted(previews.closed):
+    for number in sorted(changes.closed):
         deliver(f"preview-{number}", None)
-    own_changes = (row for row in previews.opened if row.same_repository)
+    own_changes = (row for row in changes.opened if row.same_repository)
     for change in sorted(own_changes, key=lambda row: (row.number not in registered, row.number)):
         if build := open_preview_publication(registry, product, product_id, git, change, waiting):
             deliver(f"preview-{change.number}", build)

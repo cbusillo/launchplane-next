@@ -20,7 +20,7 @@ from launchplane.instance import InstanceState, LaneReading, OnHost, Reading, Un
 from launchplane.judge import Condition, Kind, Standing, serving_data_set
 from launchplane.proxy import ProxyError, TraefikProxy
 from launchplane.record import Gate, RecordError
-from launchplane.running import RunningAnswer, mark_paused_bots, running_answer
+from launchplane.running import RunningAnswer, running_answer
 from launchplane.secret_boundary import JsonValue, cleaned, cleaned_body
 
 from .boundary import process_secrets
@@ -161,14 +161,13 @@ def summarize_host(snapshot: Snapshot, renewal: str, expiry: str, issuer_expiry:
     discovered = {name for name, _ in snapshot.lanes} - registered
     products = ", ".join(sorted(registered | {f"{name} (unregistered)" for name in discovered}))
     checked = relative_time(datetime.fromisoformat(answer["read_at"]), datetime.now(UTC))
-    paused = {(row["product"], row["lane"]) for row in answer["lanes"] if row["condition"] == Condition.PAUSED}
-    problems = [line for lane in answer["lanes"] if lane["condition"] != Condition.PAUSED for line in card_problems(lane)]
+    problems = [line for lane in answer["lanes"] for line in card_problems(lane)]
     if not executor_running():
         problems.insert(0, "The lane worker is stopped. Control administrator acts next.")
     if renewal:
         problems.insert(0, renewal)
     inactive = any(
-        check["answers"] is False and not check["shows_back_soon_page"] and (check["product"], check["lane"]) in owned - paused
+        check["answers"] is False and not check["shows_back_soon_page"] and (check["product"], check["lane"]) in owned
         for check in answer["web_addresses"]
     )
     condition = "Down" if inactive else "Stuck" if problems else "Healthy"
@@ -275,10 +274,6 @@ def read_hosts(env: api.Environment, products: set[int] | None) -> Snapshot:
     for answer in answers:
         lanes.update((key, value) for key, value in answer.lanes.items() if value is not None)
         data_sets.update((key, value) for key, value in answer.data_sets.items() if value is not None)
-    if not failures:
-        combined = RunningAnswer.model_validate(body)
-        mark_paused_bots(combined, lanes)
-        body["lanes"] = [lane.model_dump(mode="json") for lane in combined.lanes]
     return Snapshot(
         json.dumps(body).encode(),
         {key: value for answer in answers for key, value in answer.owners.items()},

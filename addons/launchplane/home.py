@@ -265,7 +265,7 @@ def observe(snapshot: inventory.Snapshot | None) -> Observed:
             and address.standing is Standing.GOOD
             and snapshot.serving_builds.get(key)
         )
-        paused = lane.condition == Condition.PAUSED or (
+        paused = (
             lane.lane.startswith("preview-")
             and any(finding.kind is Kind.ROUTE_DISABLED for finding in lane.findings)
             and any(

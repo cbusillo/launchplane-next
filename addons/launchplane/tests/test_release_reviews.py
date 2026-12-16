@@ -985,10 +985,6 @@ class TestReleaseReviews(HttpCase):
     def test_reopening_retries_if_testing_moves_while_the_hosts_are_read(self) -> None:
         self._assert_opening_retries_during_move("testing")
 
-    def test_reopening_retries_if_a_single_instance_preview_moves_while_the_hosts_are_read(self) -> None:
-        self.product["description"] = {"single_instance": True, "health_path": "/health", "port": 8787}
-        self._assert_opening_retries_during_move("preview-7")
-
     def _assert_opening_retries_during_move(self, lane: str) -> None:
         name = str(self.product.name)
         intent = self._testing_request(BUILD)
@@ -2246,7 +2242,7 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(another.status_code, 202, another.text)
             self.assertIsNotNone(self.store.take_up(another.json()["id"]))
 
-    def test_single_instance_agent_preview_still_waits_for_the_shared_testing_hold(self) -> None:
+    def test_an_agent_cannot_open_a_preview_for_a_bot(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).decision = "reject"
         with self._routine_publisher() as (_, headers), patch.object(requests, "executor_running", return_value=True):
             self.product["description"] = {
@@ -2254,18 +2250,9 @@ class TestReleaseReviews(HttpCase):
                 "single_instance": True,
                 "health_path": "/health",
             }
-            admitted = self._run_move(headers, "preview-7")
-            self.assertEqual(admitted.status_code, 202, admitted.text)
-            set_testing_hold(self.env, self.product, True)
-            number = admitted.json()["id"]
-            self.assertIsNone(self.store.take_up(number))
-            queued = self.store.read(number)
-            if queued is None:
-                self.fail("The preview request was lost while waiting for testing.")
-            self.assertEqual(queued.next_actor, "Tester")
-            refused = self._run_move(headers, "preview-8")
+            refused = self._run_move(headers, "preview-7")
         self.assertEqual(refused.status_code, 409, refused.text)
-        self.assertIn("tester", refused.json()["error"].lower())
+        self.assertIn("testing lane and a production lane only", refused.json()["error"])
 
     def test_routine_admission_and_pickup_wait_for_release_opening(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
