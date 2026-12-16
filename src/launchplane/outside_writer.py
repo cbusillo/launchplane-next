@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -38,8 +39,13 @@ def run_on_host(command: Sequence[str], given: bytes | None = None) -> bytes:
 
 
 class Host:
-    def __init__(self, run: Run = run_on_host, clock: Callable[[], float] = time.monotonic, pause: float = 0.5) -> None:
-        self.run, self.clock, self.pause = run, clock, pause
+    def __init__(
+        self, run: Run = run_on_host, clock: Callable[[], float] = time.monotonic, pause: float = 0.5, settle: float = 10
+    ) -> None:
+        self.run, self.clock, self.pause, self.settle_seconds = run, clock, pause, settle
+
+    def settle(self) -> None:
+        time.sleep(self.settle_seconds)
 
     def inside(self, guest: str, script: str, given: bytes | None = None) -> bytes:
         return self.run(["pct", "exec", guest, "--", "sh", "-ec", script], given)
@@ -55,17 +61,19 @@ class Host:
             time.sleep(self.pause)
 
 
-# Stopped means Swarm wants no copy, runs no task and the guest runs no container of the service. Each read names the
-# service exactly: Docker's name filter also matches longer names.
+# Stopped means Swarm wants no copy, runs no task and the guest runs no container of the service, a stopping one
+# included. Each is its own read, so a failed one stops the step instead of counting as none.
 def writer_copies(host: Host, guest: str, service: str) -> tuple[str, int, int]:
     quoted = shlex.quote(service)
-    desired, tasks, containers = host.text(
-        guest,
-        f"docker service inspect --format '{{{{.Spec.Mode.Replicated.Replicas}}}}' {quoted}; "
-        f"docker service ps --filter desired-state=running --quiet {quoted} | wc -l; "
-        f"docker ps -q --filter label=com.docker.swarm.service.name={quoted} | wc -l",
-    ).split()
-    return desired, int(tasks), int(containers)
+    desired = host.text(guest, f"docker service inspect --format '{{{{.Spec.Mode.Replicated.Replicas}}}}' {quoted}")
+    tasks = host.text(guest, f"docker service ps --filter desired-state=running --quiet {quoted}").split()
+    containers = host.text(guest, f"docker ps -q --filter label=com.docker.swarm.service.name={quoted}").split()
+    return desired, len(tasks), len(containers)
+
+
+# Docker's name filters also match longer names, and a service ID works for some commands only, so the exact name is read.
+def service_name(host: Host, guest: str, service: str) -> str:
+    return host.text(guest, f"docker service inspect --format '{{{{.Spec.Name}}}}' {shlex.quote(service)}")
 
 
 def is_writer_stopped(host: Host, guest: str, service: str) -> bool:
@@ -129,7 +137,8 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
             "Hold every deployment that could start the writer again, then pass --deploys-held. Launchplane cannot see that "
             "writer, so a deploy that restarts it puts a second bot on the live identity."
         )
-    writer, service, state, control = arguments.writer_guest, arguments.service, arguments.state, arguments.control_guest
+    writer, state, control = arguments.writer_guest, arguments.state, arguments.control_guest
+    service = service_name(host, writer, arguments.service)
     folder = arguments.folder.rstrip("/")
     if host.text(control, f"test -d {shlex.quote(folder)} && test ! -e {shlex.quote(folder)}/stopped && echo ready") != "ready":
         raise Refused(f"{folder} must exist on the control guest without a stopped folder. Wait for the ready notice.")
@@ -144,15 +153,15 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
         raise Refused(f"The stopped state does not match snapshot {snapshot}. Check that {service} stayed stopped.")
     if why := why_not_writable(archive):
         raise Refused(f"{why} Fix the owners in {state} on the stopped writer, then run hand-over again.")
-    incoming = f"{folder}/.incoming"
-    owner, group = arguments.worker_owner.split(":")
-    host.inside(
-        control, f"umask 077; rm -rf {shlex.quote(incoming)}; install -d -m 700 -o {owner} -g {group} {shlex.quote(incoming)}"
-    )
+    # Each run stages in its own new folder, and the rename refuses an existing stopped folder.
+    incoming = shlex.quote(f"{folder}/.incoming-{os.getpid()}-{int(time.time())}")
+    owner = arguments.worker_owner
+    host.inside(control, f"umask 077; mkdir {incoming} && chown {owner} {incoming}")
     for name, content in (("state.tar", archive), ("SHA256SUMS", manifest_text(final))):
-        path = shlex.quote(f"{incoming}/{name}")
-        host.inside(control, f"umask 077; cat > {path} && chown {owner}:{group} {path}", content)
-    host.inside(control, f"mv -T {shlex.quote(incoming)} {shlex.quote(folder)}/stopped")
+        path = f"{incoming}/{name}"
+        host.inside(control, f"umask 077; cat > {path} && chown {owner} {path}", content)
+    stopped_folder = shlex.quote(f"{folder}/stopped")
+    host.inside(control, f"test ! -e {stopped_folder} && mv -T {incoming} {stopped_folder}")
     return {
         "writer_stopped_s": round(stopped - began, 2),
         "handed_over_s": round(host.clock() - began, 2),
@@ -161,16 +170,24 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     }
 
 
-# The folder is set aside first: a bot's first release never starts without it, so no attempt can start once it is gone.
+# The production settings and the outside-writer folder are set aside first. A production bot cannot start without its
+# settings, so no attempt of the first release, a retry after placing included, can start once they are gone. A start
+# already past reading them shows as a container within the settle time.
 def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
-    writer, service, control, bot = arguments.writer_guest, arguments.service, arguments.control_guest, arguments.bot_guest
+    writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
+    service = service_name(host, writer, arguments.service)
     folder, product = arguments.folder.rstrip("/"), arguments.product
     stamp = int(time.time())
-    set_aside = f"{folder}.returned-{stamp}"
-    host.inside(control, f"if test -e {shlex.quote(folder)}; then mv -T {shlex.quote(folder)} {shlex.quote(set_aside)}; fi")
+    paths = (folder, str(PurePosixPath(folder).parent / "production"))
+    set_aside = [f"{path}.returned-{stamp}" for path in paths]
+    for path, aside in zip(paths, set_aside, strict=True):
+        host.inside(control, f"if test -e {shlex.quote(path)}; then mv -T {shlex.quote(path)} {shlex.quote(aside)}; fi")
     labels = f"--filter label=launchplane.product={shlex.quote(product)} --filter label=launchplane.lane=production"
-    if running := host.text(bot, f"docker ps -q {labels}"):
-        raise Refused(f"A production bot of {product} still runs ({running}). Nothing was started. Wait for its request to end.")
+    for settled in (False, True):
+        if settled:
+            host.settle()
+        if found := host.text(bot, f"docker ps -aq {labels}"):
+            raise Refused(f"A production bot of {product} is still on its host ({found}). Nothing was started.")
     kept = keep_production_state(host, bot, product, Path(arguments.keep_in) / f"{product}-production-state-{stamp}.tar")
     began = host.clock()
     host.inside(writer, f"docker service scale --detach {shlex.quote(service)}=1 >/dev/null")
@@ -179,14 +196,20 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
 
 
 def keep_production_state(host: Host, bot: str, product: str, kept: Path) -> str | None:
-    volume = shlex.quote(f"launchplane-production-state-{product}")
-    found = host.text(bot, f"docker volume inspect --format '{{{{.Mountpoint}}}}' {volume} 2>/dev/null || true")
-    if not found:
+    volume = f"launchplane-production-state-{product}"
+    if volume not in host.text(bot, f"docker volume ls -q --filter name={shlex.quote(volume)}").split():
         return None
+    found = host.text(bot, f"docker volume inspect --format '{{{{.Mountpoint}}}}' {shlex.quote(volume)}")
     archive = host.inside(bot, f"tar --numeric-owner -C {shlex.quote(found)} -cf - .")
-    kept.write_bytes(archive)
-    kept.chmod(0o600)
+    with os.fdopen(os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+        file.write(archive)
     return str(kept)
+
+
+def numeric_owner(text: str) -> str:
+    if not re.fullmatch(r"[0-9]+:[0-9]+", text):
+        raise argparse.ArgumentTypeError("Give the worker's owner as numbers, UID:GID.")
+    return text
 
 
 def parsed(argv: Sequence[str]) -> argparse.Namespace:
@@ -201,7 +224,7 @@ def parsed(argv: Sequence[str]) -> argparse.Namespace:
     over = commands.choices["hand-over"]
     over.add_argument("--state", required=True, help="the writer's state folder inside its guest")
     over.add_argument("--deploys-held", action="store_true", help="every deployment that could restart the writer is held")
-    over.add_argument("--worker-owner", default=WORKER_OWNER)
+    over.add_argument("--worker-owner", default=WORKER_OWNER, type=numeric_owner)
     back = commands.choices["return"]
     back.add_argument("--bot-guest", required=True, help="Proxmox ID of the bot's production guest")
     back.add_argument("--product", required=True)

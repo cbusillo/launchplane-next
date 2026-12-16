@@ -40,6 +40,9 @@ class ProxmoxHost:
         self.candidates = ""
         self.volume = ""
         self.sent: list[str] = []
+        self.failing: set[str] = set()
+        self.racing = False
+        self.aside: list[str] = []
 
     def run(self, command: Sequence[str], given: bytes | None) -> bytes:
         self.sent.append(command[-1] if command[0] == "pct" and command[1] == "exec" else " ".join(command[:2]))
@@ -54,26 +57,30 @@ class ProxmoxHost:
         return self.inside(command[-1], given)
 
     def inside(self, script: str, given: bytes | None) -> bytes:
+        if script in self.failing:
+            raise Refused(f"{script} failed")
         answers = {
-            "docker service inspect": self.service,
+            "docker service inspect --format '{{.Spec.Name}}'": lambda: b"writer",
+            "docker service inspect --format '{{.Spec.Mode": lambda: str(self.replicas).encode(),
+            "docker service ps": lambda: b"task\n" * self.replicas,
+            "docker ps -q --filter label=com.docker.swarm": lambda: b"container\n" * self.replicas,
             "docker service scale": lambda: self.scale(script),
             "test -d": lambda: b"ready" if self.folder["exists"] and not self.folder["stopped"] else b"",
             "findmnt": lambda: b"guests/ct/subvol-117-disk-0 /",
             "tar --numeric-owner -C /srv": lambda: self.live,
             "tar --numeric-owner -C /var": lambda: state_tar(FILES | {"guilds/2.json": b"written by the new bot"}),
-            "if test -e": lambda: self.mark("exists", False),
-            "docker ps -q --filter label=launchplane.product": self.candidates.encode,
+            "if test -e": lambda: self.set_aside(script),
+            "docker ps -aq --filter label=launchplane.product": self.candidates.encode,
+            "docker volume ls": lambda: b"launchplane-production-state-bot" if self.volume else b"",
             "docker volume inspect": self.volume.encode,
+            "test ! -e": self.rename,
         }
+        if script.startswith("umask 077; mkdir") and self.racing:
+            self.folder["stopped"] = True
         if "cat >" in script and given is not None:
-            self.written[script.split("cat > ")[1].split(" ")[0]] = given
+            self.written[script.split("cat > ")[1].split(" ")[0].rsplit("/", 1)[1]] = given
             return b""
-        if script.startswith("mv -T") and script.endswith("/stopped"):
-            return self.mark("stopped", True)
-        return next((answer() for start, answer in answers.items() if script.startswith(start) or start in script), b"")
-
-    def service(self) -> bytes:
-        return f"{self.replicas}\n{self.replicas}\n{self.replicas}".encode()
+        return next((answer() for start, answer in answers.items() if script.startswith(start)), b"")
 
     def scale(self, script: str) -> bytes:
         if "=0" in script and self.stops:
@@ -82,8 +89,15 @@ class ProxmoxHost:
             self.replicas = 1
         return b""
 
-    def mark(self, what: str, value: bool) -> bytes:
-        self.folder[what] = value
+    def set_aside(self, script: str) -> bytes:
+        self.aside.append(script.split("mv -T ")[1].split(" ")[0])
+        self.folder["exists"] = False
+        return b""
+
+    def rename(self) -> bytes:
+        if self.folder["stopped"]:
+            raise Refused("stopped exists")
+        self.folder["stopped"] = True
         return b""
 
 
@@ -94,7 +108,7 @@ def ticking() -> Host:
         now[0] += 10
         return now[0]
 
-    return Host(clock=clock, pause=0)
+    return Host(clock=clock, pause=0, settle=0)
 
 
 def over(*extra: str) -> list[str]:
@@ -131,11 +145,11 @@ def test_hand_over_retires_the_writer_and_places_its_snapshot_checked_state_in_o
     proxmox = ProxmoxHost(tmp_path)
     answer = handed(proxmox, "--deploys-held")
     assert proxmox.replicas == 0 and proxmox.folder["stopped"]
-    assert proxmox.written[f"{FOLDER}/.incoming/state.tar"] == proxmox.live
-    sums = proxmox.written[f"{FOLDER}/.incoming/SHA256SUMS"].decode().splitlines()
+    assert proxmox.written["state.tar"] == proxmox.live
+    sums = proxmox.written["SHA256SUMS"].decode().splitlines()
     assert sorted(line.split("  ")[1] for line in sums) == ["./.discord-blue-handover.json", "./guilds/1.json"]
     assert proxmox.sent.index("pct snapshot") < next(i for i, sent in enumerate(proxmox.sent) if sent.startswith("tar"))
-    assert proxmox.sent[-1].endswith("/stopped") and answer["files"] == 2
+    assert proxmox.sent[-1].startswith("test ! -e") and answer["files"] == 2
 
 
 def test_a_writer_that_does_not_stop_is_never_handed_over(tmp_path: Path) -> None:
@@ -192,10 +206,11 @@ def test_return_sets_the_folder_aside_first_and_never_restarts_the_writer_beside
     proxmox = ProxmoxHost(tmp_path)
     proxmox.replicas = 0
     proxmox.candidates = "candidate-id"
-    with pytest.raises(Refused, match="still runs"):
+    with pytest.raises(Refused, match="still on its host"):
         returned(proxmox, tmp_path)
-    assert not proxmox.folder["exists"] and proxmox.replicas == 0
-    assert proxmox.sent[0].startswith("if test -e")
+    assert proxmox.replicas == 0
+    assert [path.rsplit("/", 1)[1] for path in proxmox.aside] == ["outside-writer", "production"]
+    assert proxmox.sent[1].startswith("if test -e") and proxmox.sent[2].startswith("if test -e")
 
 
 def test_return_keeps_what_the_new_bot_wrote_and_restarts_the_writer(tmp_path: Path) -> None:
@@ -208,3 +223,23 @@ def test_return_keeps_what_the_new_bot_wrote_and_restarts_the_writer(tmp_path: P
         assert "./guilds/2.json" in archive.getnames()
     assert kept.stat().st_mode & 0o777 == 0o600
     assert proxmox.replicas == 1
+
+
+def test_a_failed_read_of_the_writer_never_counts_as_stopped(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.failing.add("docker ps -q --filter label=com.docker.swarm.service.name=writer")
+    with pytest.raises(Refused, match="failed"):
+        handed(proxmox, "--deploys-held")
+    assert not proxmox.written and not proxmox.folder["stopped"]
+
+
+def test_a_hand_over_never_replaces_a_stopped_folder_another_run_placed_meanwhile(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.racing = True
+    with pytest.raises(Refused, match="stopped exists"):
+        handed(proxmox, "--deploys-held")
+
+
+def test_the_worker_owner_must_be_numbers_before_anything_runs() -> None:
+    with pytest.raises(SystemExit):
+        parsed(over("--deploys-held", "--worker-owner", "1000:1000; reboot"))
