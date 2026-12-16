@@ -162,6 +162,7 @@ class Proxy(Protocol):
         *,
         events: bool = False,
         private: bool = False,
+        bridge: tuple[str, ...] = (),
     ) -> str: ...
     def switch(
         self,
@@ -173,6 +174,7 @@ class Proxy(Protocol):
         *,
         events: bool = False,
         private: bool = False,
+        bridge: tuple[str, ...] = (),
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...

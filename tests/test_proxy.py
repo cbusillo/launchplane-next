@@ -718,7 +718,7 @@ def test_a_private_route_round_trips_and_a_public_listener_cannot_satisfy_the_wa
         TraefikProxy(host, load_deadline_seconds=0).await_route(address, "bot", private=True)
 
 
-STUDIO = ("192.0.2.7/32",)
+STUDIO = ("192.0.2.7",)
 
 
 def test_a_bots_production_bridge_admits_only_its_sources_and_survives_maintenance() -> None:
@@ -754,12 +754,13 @@ def test_no_bridge_opens_for_testing_a_public_route_or_a_product_naming_no_sourc
     assert TraefikProxy(host).read().route_of(address).bridge == ()
 
 
-def test_a_bridge_router_sending_callers_to_another_instance_is_reported() -> None:
+@pytest.mark.parametrize(("field", "value"), [("service", WEB_ADDRESS), ("entryPoints", ["web"])])
+def test_a_bridge_router_sending_callers_elsewhere_or_listening_publicly_is_reported(field: str, value: object) -> None:
     address = "production.bot.test"
     host = ProxyHost({WEB_ADDRESS: "unrelated"})
     TraefikProxy(host).switch(address, GENERATION, 1, "bot", private=True, bridge=STUDIO)
     loaded = json.loads(host.loaded)
-    loaded["routers"][f"{address}{BRIDGE_SUFFIX}{FROM_ROUTES_FILE}"]["service"] = WEB_ADDRESS
+    loaded["routers"][f"{address}{BRIDGE_SUFFIX}{FROM_ROUTES_FILE}"][field] = value
     host.loaded = json.dumps(loaded)
     with pytest.raises(ProxyError, match="bridge route"):
         lane_route(host, address)

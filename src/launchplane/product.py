@@ -1,7 +1,7 @@
 import json
 from dataclasses import replace
 from hashlib import sha256
-from ipaddress import IPv4Network, IPv6Network
+from ipaddress import IPv4Address
 from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
@@ -38,8 +38,9 @@ class Product(BaseModel, extra="forbid", frozen=True):
     sizing: Size | None = Field(default=None, exclude_if=lambda size: size is None)
     testing_settings: dict[str, object] = Field(default_factory=dict, exclude=True)
     bot_settings: str | None = Field(default=None, pattern=f"^{BOT_SETTINGS_NAME}$", exclude_if=lambda value: value is None)
-    # The source addresses that may reach a bot's production lane on the proxy's bridge port. None keeps it closed.
-    bridge: tuple[IPv4Network | IPv6Network, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # The callers that may reach a bot's production lane on the proxy's bridge port, by exact IPv4 address: Docker hands
+    # IPv6 and host-local callers to the proxy from its own network's gateway, which a range could take in.
+    bridge: tuple[IPv4Address, ...] = Field(default=(), exclude_if=lambda value: not value)
 
     def with_lane_size(self, settings: dict[str, object]) -> Product:
         data = settings.get(SIZE_SETTING)

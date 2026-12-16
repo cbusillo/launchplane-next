@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from importlib.resources import files
+from ipaddress import IPv4Address
 from math import ceil
 from pathlib import PurePosixPath
 from typing import Final, Literal, Protocol, cast
@@ -76,6 +77,7 @@ PROXY: Final = HelperContainer(
         f"--entrypoints.{ENTRY_POINT}.http.tls=true",
         f"--entrypoints.{LOOPBACK}.address=127.0.0.1:8080",
         f"--entrypoints.{BRIDGE}.address=:{BRIDGE_PORT}",
+        f"--entrypoints.{BRIDGE}.observability.accessLogs=false",
         "--api.insecure=true",
         f"--providers.file.directory={ROUTES_FOLDER}",
         "--providers.file.watch=true",
@@ -379,6 +381,9 @@ def check_bridge_route(address: str, main: list[LoadedRoute], router: LoadedRout
     if (
         len(main) != 1
         or not main[0].private
+        or not (lane := lane_at_address(address))
+        or lane[1] != "production"
+        or router.listeners != [BRIDGE]
         or router.rule != BRIDGE_RULE
         or container_behind(router, services) != (main[0].container, main[0].port)
     ):
@@ -388,10 +393,13 @@ def check_bridge_route(address: str, main: list[LoadedRoute], router: LoadedRout
 def bridge_of(body: str, web_address: str) -> tuple[str, ...]:
     try:
         sources: object = json.loads(body)["http"]["middlewares"][web_address + BRIDGE_SUFFIX]["ipAllowList"]["sourceRange"]
+        if not isinstance(sources, list):
+            return ()
+        # A source the product could not have declared leaves nothing to compare, so the file reads as not Launchplane's.
+        # noinspection PyUnnecessaryCast
+        return tuple(str(IPv4Address(source)) for source in cast(list[object], sources) if isinstance(source, str))
     except ValueError, KeyError, TypeError:
         return ()
-    # noinspection PyUnnecessaryCast
-    return tuple(cast(list[str], sources)) if isinstance(sources, list) else ()
 
 
 def with_events_route(address: str, main: list[LoadedRoute], router: LoadedRouter, services: Mapping[str, object]) -> LoadedRoute:

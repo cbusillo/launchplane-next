@@ -19,10 +19,15 @@ RELEASE = TESTING.model_copy(update={"lane": "production", "build": "image-b"})
 
 
 def test_a_bridge_declared_on_a_product_that_is_not_a_bot_is_refused_instead_of_silently_staying_closed() -> None:
+    with pytest.raises(ValueError, match="Only a single-instance product"):
+        Product.model_validate({"bridge": ["192.0.2.7"]})
+    assert Product.model_validate({**BOT.model_dump(), "bridge": ["192.0.2.7"]}).bridge_sources == ("192.0.2.7",)
+
+
+@pytest.mark.parametrize("source", ["192.0.2.0/24", "2001:db8::7"])
+def test_a_bridge_names_exact_ipv4_callers_because_docker_hands_ipv6_and_ranges_its_gateway(source: str) -> None:
     with pytest.raises(ValueError, match="bridge"):
-        Product.model_validate({"bridge": ["192.0.2.7/32"]})
-    assert BOT.model_copy(update={}).bridge_sources == ()
-    assert Product.model_validate({**BOT.model_dump(), "bridge": ["192.0.2.7"]}).bridge_sources == ("192.0.2.7/32",)
+        Product.model_validate({**BOT.model_dump(), "bridge": [source]})
 
 
 def test_bot_state_rejects_files_that_escape_the_state_folder() -> None:
