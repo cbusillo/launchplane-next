@@ -712,15 +712,25 @@ class Lanes:
                 deferred = event
             return event
 
-        result = self.settle_move(target, product, next_step, take_step, witness)
+        result = self.settle_move(target, product, next_step, take_step, witness, generation=generation, earlier=original)
         if deferred is not None:
             self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result
 
+    # A recovered bot is checked as its own accepted release described it, not as the failed candidate does.
     def settle_move(
-        self, target: LaneBuild, product: Product, decide: Decide[MoveResult], take: Take, witness: Witness
+        self,
+        target: LaneBuild,
+        product: Product,
+        decide: Decide[MoveResult],
+        take: Take,
+        witness: Witness,
+        *,
+        generation: str,
+        earlier: Product | None = None,
     ) -> MoveResult:
         previous = self.previous_writer(target.product, target.lane, witness) if product.single_instance else None
+        recovery = earlier or product
 
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
@@ -742,13 +752,28 @@ class Lanes:
             )
         except OutsideWriterWaiting:
             raise
-        except Cancelled, Stopped, ContainerHostRefused:
-            if previous is not None and not self.writer(target.product, target.lane):
-                self.resume_writer(previous, product, witness)
+        except Cancelled, Stopped, ContainerHostError, ProxyError:
+            if previous is not None:
+                self.return_to_previous(target, generation, previous, recovery, witness)
             raise
         if previous and result.outcome is steps.Outcome.CHECK_FAILED:
-            self.resume_writer(previous, product, witness)
+            self.resume_writer(previous, recovery, witness)
         return result
+
+    # A candidate the gate never switched to holds the lane's Discord identity without being accepted there, so it stops
+    # before the earlier copy reconnects. A switched candidate is the lane's release and stays.
+    def return_to_previous(
+        self, target: LaneBuild, generation: str, previous: RunningInstance, product: Product, by: Witness
+    ) -> None:
+        current = self.writer(target.product, target.lane)
+        if current is not None and current.container == previous.container:
+            return
+        if current is not None:
+            if self.gate(by).verdict(web_address_of(target.product, target.lane), generation).verdict is Verdict.COMMITTED:
+                return
+            by.hold()
+            self.host.stop_part(current.container, by)
+        self.resume_writer(previous, product, by)
 
     # Each lane of a bot has its own Discord identity, so a bot's writer is the one running copy in its lane.
     def writer(self, name: str, lane: str) -> RunningInstance | None:
@@ -800,7 +825,7 @@ class Lanes:
         self.verify_restarted_writer(previous, product, by)
 
     def verify_restarted_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
-        result = self.check(product.check(previous.container), with_log=False)
+        result = self.check(replace(product.check(previous.container), planned=True), with_log=False)
         if isinstance(result, steps.CheckRefused):
             by.tell(f"{BOT_RESTART_REFUSED}{previous.container}", result.report)
             by.hold()
