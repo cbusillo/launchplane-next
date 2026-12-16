@@ -388,9 +388,14 @@ class BedLanes(Lanes):
         *,
         first: bool = False,
         announced: bool = False,
+        taking_over: bool = True,
     ) -> Lanes:
         if not description.single_instance or source is self.scratch:
-            folder = self.outside_folder(source, name, announced=announced) if first and description.single_instance else None
+            folder = (
+                self.outside_folder(source, name, announced=announced, needed=taking_over)
+                if first and description.single_instance
+                else None
+            )
             return Lanes(
                 source,
                 proxy,
@@ -401,11 +406,18 @@ class BedLanes(Lanes):
         return Rehearsal(source, proxy, lambda _product: description, self, partial(transfer_state, name))
 
     # Without the folder Launchplane cannot know whether a writer outside it still holds the bot's token.
+    # A release that placed its files, is cancelled or lost its permission has no writer left to take over.
     @staticmethod
-    def outside_folder(source: ContainerHost, name: str, *, announced: bool) -> Path:
+    def outside_folder(source: ContainerHost, name: str, *, announced: bool, needed: bool = True) -> Path | None:
         folder = source.outside_writer(name)
-        if folder_state(folder):
-            return folder
+        try:
+            if folder_state(folder):
+                return folder
+        except OutsideWriterWaiting:
+            if needed:
+                raise
+        if not needed:
+            return None
         if announced:
             raise OutsideWriterWaiting(
                 "The outside-writer folder is gone after the ready notice. Put it back so the release can continue."
@@ -420,7 +432,8 @@ class BedLanes(Lanes):
     def check_outside_folder(self, name: str, witness: Witness) -> None:
         if self.store.release_permission(witness.generation) is not None:
             return
-        stopped_files(self.outside_folder(self.scratch, name, announced=True) / "stopped", witness, earlier=False)
+        if (folder := self.outside_folder(self.scratch, name, announced=True)) is not None:
+            stopped_files(folder / "stopped", witness, earlier=False)
 
     def verify_rehearsal(self, name: str, connection: ProductionStorage, source: ContainerHost) -> None:
         if not self.rehearsal or not connection.attached or not connection.attached.guest or connection.attached.name != name:
@@ -468,6 +481,9 @@ class BedLanes(Lanes):
                 proxy,
                 first=first,
                 announced=announced,
+                taking_over=not witness.outside_placed
+                and not witness.cancel_asked()
+                and self.store.release_permission(witness.generation) is None,
             )
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)

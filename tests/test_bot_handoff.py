@@ -428,6 +428,20 @@ def test_an_outside_writer_folder_the_worker_cannot_open_waits_with_its_reason_i
     files.put_archive.assert_not_called()
 
 
+def test_a_stopped_link_is_never_taken_for_the_operators_folder(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    told: list[str] = []
+    (tmp_path / "stopped").symlink_to("/run/host-only/stopped")
+    with pytest.raises(OutsideWriterWaiting, match="before Launchplane was ready"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did)))
+    with pytest.raises(OutsideWriterWaiting, match="must be a folder"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    assert not told
+    files.put_archive.assert_not_called()
+
+
 def test_a_blank_line_in_the_manifest_is_not_a_slip(tmp_path: Path) -> None:
     from launchplane.bot_handoff import take_outside_state
 

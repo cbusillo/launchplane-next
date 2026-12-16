@@ -1705,6 +1705,42 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(first.outside)
             source.outside_writer.assert_called_once_with(self.proof.product)
 
+    def test_a_first_bot_release_that_placed_its_files_or_was_cancelled_never_waits_for_the_folder(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        from launchplane.proxy import TraefikProxy
+
+        class Reached(Exception):
+            pass
+
+        target = LaneBuild(product=self.proof.product, lane="production", build=BUILD)
+        proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
+        description = ProductDescription(single_instance=True, health_path="/health")
+        accepted = Mock(invitation=proof, description=description, first_production=True, settings_change=False)
+        with TemporaryDirectory() as settings:
+            scratch = Mock(spec=ContainerHost, outside_writer=Mock(return_value=Path(settings) / "outside-writer"))
+            connection = Mock(spec=self_move.ProductionStorage)
+            connection.open.return_value = nullcontext(scratch)
+            connection.proxy.return_value = TraefikProxy(scratch)
+            lanes = BedLanes(scratch, Mock(), self.store)
+            with (
+                patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
+                patch.object(self.store, "release_permission", return_value=None) as permission,
+                patch.object(lanes, "release_route", side_effect=Reached),
+            ):
+                with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
+                    lanes.accepted_move(target, accepted, Witness())
+                for witness in (
+                    Witness(outside_ready=True, outside_placed=True),
+                    Witness(outside_ready=True, cancel_asked=lambda: True),
+                    Witness(cancel_asked=lambda: True),
+                ):
+                    with cast(TestCase, self).assertRaises(Reached):
+                        lanes.accepted_move(target, accepted, witness)
+                permission.return_value = "The Client changed."
+                with cast(TestCase, self).assertRaises(Reached):
+                    lanes.accepted_move(target, accepted, Witness())
+
     def test_a_first_bot_release_without_the_outside_writer_folder_waits_instead_of_starting_a_second_bot(self) -> None:
         from tempfile import TemporaryDirectory
 

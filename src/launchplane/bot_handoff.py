@@ -276,9 +276,10 @@ def stopped_files(stopped: Path, by: Witness, *, earlier: bool) -> tuple[bytes, 
 
 
 # Path.exists and Path.is_dir read a folder the worker cannot open as empty, which would give the notice and wait silently.
+# A link is not the operator's folder: its target may exist only on the host.
 def folder_state(path: Path) -> bool | None:
     try:
-        return S_ISDIR(path.stat().st_mode)
+        return S_ISDIR(path.lstat().st_mode)
     except FileNotFoundError:
         return None
     except OSError as error:
