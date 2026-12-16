@@ -666,6 +666,39 @@ class TestReleaseReviews(HttpCase):
         self.store.end(attempt.attempt, Stands.FAILED, None, "The private check failed.", decided=Verdict.NONE)
         self._finish_production(request_release("retry-live"))
 
+    def test_client_acceptance_survives_repeated_failures_before_switching(self) -> None:
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            accepted = self._post("accept")
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        queued = records(self.env, MoveRequest).browse(accepted.json()["request"])
+        review: ReleaseReview = queued["release_review_id"]
+        accepted_at = review["decided_at"]
+        asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="Next build")
+        for attempt_number in range(2):
+            failed = queued
+            taken = self.store.take_up(failed.ids[0])
+            if taken is None:
+                raise AssertionError("The worker could not take the accepted production request.")
+            self.store.end(taken.attempt, Stands.FAILED, None, "The production backup failed.", decided=Verdict.NONE)
+
+            requested = self.store.admit(asked, self.env.uid, f"client-retry-{attempt_number}", agent=True)
+            testing = records(self.env, MoveRequest).browse(requested.id)
+            self._finish_testing(testing, self.reading)
+            result = testing["saved_answer"]["release_review"]
+            self.assertIn("request", result, result)
+            queued = records(self.env, MoveRequest).browse(result["request"])
+            self.assertNotEqual(queued, failed)
+            self.assertEqual(queued["release_review_id"], review)
+            self.assertEqual(queued["asked_by_id"], self.client)
+            self.assertEqual(queued.build, BUILD)
+            self.assertEqual(review["decided_at"], accepted_at)
+            self.assertIsNone(self.store.release_permission(str(queued.generation)))
+        self._finish_production(queued)
+
     def _refresh_without_release_intent(self) -> None:
         refresh = self._testing_request(BUILD, refresh=True)
         self._finish_testing(refresh, AssertionError("A routine testing refresh must not request production."))

@@ -210,6 +210,8 @@ The review records who decided, their choice and any reason. The same release ch
 
 A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
 
+If a Client-accepted release fails before sending the switch, request the same build again from testing. Launchplane keeps the Client's decision and runs the production checks again.
+
 An unanswered review expires 24 hours after the original invitation. Testing can move on and the release requester can send a fresh review. The Client can undo a rejection during the original review window.
 
 Until a Client release is committed, an explicit [Prelaunch](#words) release uses the Director's standing acceptance and the same production checks. Launchplane records the build and queues the release without asking the Client. If a hold stopped the request before standing acceptance was recorded, clear it and request the release again.

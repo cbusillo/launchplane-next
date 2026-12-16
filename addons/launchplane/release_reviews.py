@@ -556,11 +556,33 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
             review = publish_review(env, product, opening.reading, str(intent.release_changes), intent)
             if uses_standing_acceptance(review):
                 return release_with_standing_acceptance(store, review, opening.reading)
+            if review.decision == "accept":
+                retry_accepted_release(store, review, opening.reading)
+                return decision_state(review, env)
     except ReviewNotReady as error:
         return {"waiting": str(error), "next_actor": error.actor}
     except (Refused, CarriesASecret) as error:
         return {"waiting": str(error), "next_actor": "Release requester"}
     return opened_review(review, intent)
+
+
+def retry_accepted_release(store: RequestStore, review: ReleaseReview, reading: ReleaseReading) -> None:
+    failed = decision_request(review)
+    if (
+        review.temporary_hotfix
+        or failed.stands != Stands.FAILED
+        or failed.release_verdict != Verdict.NONE
+        or failed.release_switch_sent
+    ):
+        return
+    if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
+        raise ReviewNotReady(refusal, refusal_actor(refusal))
+    if (review["baseline_id"].generation, review.baseline) != (reading.original, reading.baseline):
+        raise ReviewNotReady("Production changed. Request a new release review.", "Release requester")
+    if blocker := release_work(review, lock=True)[:1]:
+        raise lane_work_wait(blocker, review.env)
+    row = store.replace_release(failed)
+    store.wait_for_release_hours(row, datetime.now(UTC).replace(tzinfo=None))
 
 
 def release_with_standing_acceptance(store: RequestStore, review: ReleaseReview, reading: ReleaseReading) -> dict[str, JsonValue]:
