@@ -1705,7 +1705,7 @@ class TestReleaseReviews(HttpCase):
             self.assertIsNotNone(first.outside)
             source.outside_writer.assert_called_once_with(self.proof.product)
 
-    def test_only_a_first_bot_release_still_taking_over_its_outside_writer_waits_for_the_folder(self) -> None:
+    def test_only_a_first_bot_release_still_taking_over_on_its_one_host_waits_for_the_folder(self) -> None:
         from tempfile import TemporaryDirectory
 
         from launchplane.proxy import TraefikProxy
@@ -1737,9 +1737,22 @@ class TestReleaseReviews(HttpCase):
                 ):
                     with cast(TestCase, self).assertRaises(Reached):
                         lanes.accepted_move(target, accepted, witness)
-                permission.return_value = "Releases are on hold."
-                with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "beside production"):
+                permission.return_value = RELEASE_HELD
+                with cast(TestCase, self).assertRaisesRegex(RefreshWaiting, RELEASE_HELD):
                     lanes.accepted_move(target, accepted, Witness())
+                permission.return_value = "The Client changed."
+                with cast(TestCase, self).assertRaisesRegex(Stopped, "The Client changed."):
+                    lanes.accepted_move(target, accepted, Witness())
+                with cast(TestCase, self).assertRaisesRegex(OutsideWriterWaiting, "gone after the ready notice"):
+                    lanes.accepted_move(target, accepted, Witness(outside_ready=True))
+            other = Mock(spec=ContainerHost)
+            connection.open.return_value = nullcontext(other)
+            with (
+                patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
+                patch.object(self.store, "release_permission", return_value=None),
+                cast(TestCase, self).assertRaisesRegex(Stopped, "host of its testing lane"),
+            ):
+                lanes.accepted_move(target, accepted, Witness())
 
     def test_a_first_bot_release_without_the_outside_writer_folder_waits_instead_of_starting_a_second_bot(self) -> None:
         from tempfile import TemporaryDirectory

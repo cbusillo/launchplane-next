@@ -388,6 +388,8 @@ class BedLanes(Lanes):
         announced: bool = False,
         taking_over: bool = True,
     ) -> Lanes:
+        if description.single_instance and source is not self.scratch:
+            raise Stopped("A bot's production lane must stay on the host of its testing lane.")
         folder = (
             self.outside_folder(source, name, announced=announced, needed=taking_over)
             if first and description.single_instance
@@ -399,6 +401,11 @@ class BedLanes(Lanes):
             lambda _product: description,
             outside=None if folder is None else partial(take_outside_state, folder, source),
         )
+
+    # Before the ready notice nothing has started, so a refused release ends here instead of waiting for the folder.
+    def end_refused_takeover(self, accepted: AcceptedRelease, generation: str) -> None:
+        if accepted.first_production and accepted.description.single_instance:
+            self.require_release_close(self.store.release_permission(generation))
 
     # Without the folder Launchplane cannot know whether a writer outside it still holds the bot's token.
     # A release that placed its files or is cancelled has no writer left to take over. Both stay true once set; a held
@@ -456,10 +463,11 @@ class BedLanes(Lanes):
             raise Stopped("Connect the production backup source before starting this release.")
         first = accepted.first_production
         first_remainders: frozenset[str] = self.store.ended_first_releases(proof.registration) if first else frozenset()
+        taking_over = not witness.outside_placed and not witness.cancel_asked()
+        if taking_over and not announced:
+            self.end_refused_takeover(accepted, witness.generation)
         with connection.open(self.scratch) as source:
             description = accepted.description
-            if accepted.settings_change and source is not self.scratch:
-                raise Stopped("The production bot's settings need its ordinary single host.")
             proxy = replace(connection.proxy(source), prelaunch=accepted.prelaunch, first_live_release=accepted.first_live_release)
             production = self.release_lanes(
                 target.product,
@@ -468,7 +476,7 @@ class BedLanes(Lanes):
                 proxy,
                 first=first,
                 announced=announced,
-                taking_over=not witness.outside_placed and not witness.cancel_asked(),
+                taking_over=taking_over,
             )
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)
@@ -499,7 +507,7 @@ class BedLanes(Lanes):
                     witness,
                     first=first,
                     first_database=first and description.database is not None,
-                    shared_bot_host=description.single_instance and source is self.scratch,
+                    shared_bot_host=description.single_instance,
                     capture=capture,
                     in_maintenance=owns_maintenance,
                 ),

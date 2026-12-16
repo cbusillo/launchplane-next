@@ -29,7 +29,7 @@ BOT_SETTINGS_NAME: Final = r"[a-z0-9][a-z0-9-]{0,30}"
 INITIAL_BOT_SETTINGS: Final = "initial"
 
 
-def testing_bot_volume(product: str) -> str:
+def bot_testing_volume(product: str) -> str:
     return f"launchplane-testing-state-{product}"
 
 

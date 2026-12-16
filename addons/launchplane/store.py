@@ -1464,7 +1464,7 @@ class RequestStore:
             lanes = records(env, LaneRegistration).search([("product_id", "=", product.id)])
             assigned = {lane["host_id"].id or False for lane in lanes} | {product["host_id"].id or False}
             if not all(self.matches_host(host) for host in assigned):
-                raise ProductError("Keep all test lanes on the same host so the previous writer can be checked.")
+                raise ProductError("Keep all of a bot's lanes on one host so its previous writer can be checked.")
 
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:

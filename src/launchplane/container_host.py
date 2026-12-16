@@ -103,11 +103,11 @@ from launchplane.instance import (
     RunningInstance,
     Unread,
     background_service_container_of,
+    bot_testing_volume,
     data_network_name,
     data_volume_name,
     new_password,
     production_bot_volume,
-    testing_bot_volume,
 )
 from launchplane.job_egress import (
     EGRESS_OUTSIDE,
@@ -786,7 +786,7 @@ class ContainerHost:
         raise ContainerHostRefused("Bot settings belong to production, testing, or a numbered preview.")
 
     def bot_volume(self, product: str, private: dict[str, str], *, production: bool = False, create: bool = False) -> str:
-        name = production_bot_volume(product) if production else testing_bot_volume(product)
+        name = production_bot_volume(product) if production else bot_testing_volume(product)
         lane = "production" if production else "testing"
         binding = hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256")
         labels = {TESTING_STATE: product, f"launchplane.{lane}-binding": binding.hex()}
