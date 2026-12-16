@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 from docker.errors import APIError, NotFound
-from requests import Response
+from requests import ReadTimeout, Response
 
 from launchplane import container_host, job_egress
 from launchplane.container_host import ContainerHost, PartStopped
@@ -665,6 +665,17 @@ def test_bot_inputs_refuse_unpublished_builds_other_lanes_and_incomplete_deliver
     (private / "AGENT_SESSION_TOKEN").unlink()
     with pytest.raises(ContainerHostRefused):
         host.bot_inputs(target)
+
+
+def test_a_timeout_preparing_a_bot_volume_leaves_the_request_retryable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host, target = rehearsal(tmp_path, monkeypatch)
+    volumes = Mock()
+    volumes.get.side_effect = ReadTimeout("scratch timed out")
+    monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
+    with pytest.raises(ContainerHostError) as failure:
+        host.prepare_build(target)
+    assert not isinstance(failure.value, ContainerHostRefused)
+    volumes.create.assert_not_called()
 
 
 def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_settings(

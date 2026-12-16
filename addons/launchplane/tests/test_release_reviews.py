@@ -15,7 +15,7 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 from zoneinfo import ZoneInfo
 
 from lxml.html import document_fromstring
@@ -2569,6 +2569,60 @@ class TestReleaseReviews(HttpCase):
             if monotonic() >= deadline:
                 self.fail("PostgreSQL did not release the worker turn after disconnect.")
             sleep(0.01)
+
+    def test_a_reassigned_client_refuses_the_release_and_restarts_its_stopped_production_bot(self) -> None:
+        from launchplane.act import Lanes
+        from launchplane.gate import Answer
+        from launchplane.instance import OnHost, ProxySeen, Reading
+        from launchplane.proxy import TraefikProxy
+
+        row = self._accept_release()
+        generation = str(row.generation)
+        description = ProductDescription(single_instance=True, health_path="/health")
+        row.write(
+            {
+                "accepted_description": description.model_dump(mode="json"),
+                "accepted_backup_id": False,
+                "accepted_testing_data_set": False,
+            }
+        )
+        records(self.env, ReleaseReview).browse(self.number)["backup_id"] = False
+        self.product["client_id"] = self.other["partner_id"]
+        original = self.production_source.model_copy(
+            update={"state": InstanceState.STOPPED, "data_set": None, "settings_revision": description.settings_revision}
+        )
+        self.store.release_recovery(generation, original.container)
+        address = instance.web_address_of(self.proof.product, "production")
+        written = WrittenRoute(original.container, datetime.now(UTC), private=True)
+        loaded = LoadedRoute(original.container, RouteStatus.ENABLED, private=True)
+        seen = ProxySeen(True, True, {address: written}, {address: loaded})
+        parts = OnHost([original], [], [])
+        reading = Reading(datetime.now(UTC), seen, parts)
+        host = Mock(spec=ContainerHost, address="tcp://scratch.example", read_for_move=Mock(return_value=parts))
+        proxy = TraefikProxy(host)
+        gate = Mock()
+        gate.verdict.return_value = Answer(Verdict.NONE)
+        gate.fence.return_value = Answer(Verdict.NONE)
+        connection = Mock(spec=ProductionStorage)
+        connection.open.return_value = nullcontext(host)
+        connection.proxy.return_value = proxy
+        lanes = BedLanes(host, proxy, self.store)
+        record = Mock(read=Mock(return_value=None))
+        worker = Worker(record, lanes, host)
+        by = Witness(generation=generation, attempt=2, previous_stops=(original.container,))
+        with (
+            patch.object(ProductionStorage, "for_product", return_value=connection),
+            patch.object(TraefikProxy, "gate", new_callable=PropertyMock, return_value=gate),
+            patch.object(TraefikProxy, "heartbeat") as heartbeat,
+            patch.object(Lanes, "read", return_value=reading),
+            patch.object(Lanes, "clean_up", return_value=[]),
+            patch.object(self.store, "released_product", return_value=description),
+        ):
+            self.assertTrue(worker.ended_or_left_open(requests.as_request(row), 2, by, again=True))
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+        self.assertIn("Client no longer authorizes", record.end.call_args.args[3])
+        host.start_part.assert_called_once_with(original.container, by)
+        heartbeat.assert_called_once()
 
     def test_initial_release_refuses_a_checked_copy_of_displaced_production_data(self) -> None:
         lanes = object.__new__(BedLanes)

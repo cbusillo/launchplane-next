@@ -27,13 +27,14 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.bot_handoff import Rehearsal, folder_state, stopped_files, take_outside_state, transfer_state, verify_pair
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import is_control
-from launchplane.docker_answers import ContainerHostError, ReplicaDamaged
+from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged
 from launchplane.gate import Answer
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.host_backup import BackupRefusal
 from launchplane.instance import (
     BACK_SOON,
     FirstStartState,
+    InstanceState,
     LaneBuild,
     LaneReading,
     LaneRoute,
@@ -1258,20 +1259,37 @@ class BedLanes(Lanes):
         if lane == "production":
             accepted = self.store.accepted_release(generation)
             with self.production_lane(product, generation) as production:
-                return (
-                    production.clean_up(
-                        product,
-                        lane,
-                        generation,
-                        attempt,
-                        by,
-                        logins=logins,
-                        first_production=bool(accepted and accepted.first_production),
-                    )
-                    if production
-                    else []
+                if production is None:
+                    return []
+                left = production.clean_up(
+                    product,
+                    lane,
+                    generation,
+                    attempt,
+                    by,
+                    logins=logins,
+                    first_production=bool(accepted and accepted.first_production),
                 )
+                if accepted and accepted.description.single_instance and by.previous_stops:
+                    self.restore_stopped_bot(production, product, generation, by)
+                return left
         return super().clean_up(product, lane, generation, attempt, by, logins=logins)
+
+    def restore_stopped_bot(self, production: Lanes, name: str, generation: str, by: Witness) -> None:
+        original, _ = self.store.release_recovery(generation)
+        if original not in by.previous_stops:
+            return
+        lane = production.read(Scope(lane=(name, "production"), storage=False)).lane(name, "production")
+        previous = current_production(lane)
+        if previous.container != original or previous.state != InstanceState.STOPPED:
+            return
+        description = self.store.released_product(previous)
+        if not description.single_instance:
+            raise NeedsOperator("Confirm the original production bot's release before restarting it.")
+        try:
+            production.resume_writer(previous, description, by)
+        except (Stopped, ContainerHostRefused) as error:
+            raise NeedsOperator(f"The original production bot could not be restarted: {error}") from error
 
     @contextmanager
     def production_lane(self, product: str, generation: str) -> Generator[Lanes | None]:

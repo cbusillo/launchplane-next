@@ -365,7 +365,11 @@ class Worker:
                 if fenced is Verdict.NONE and came_to.stands is Stands.FAILED:
                     came_to = self.cleaned_up(came_to, lane, witness)
             except STOPPED as error:
-                return self.left_open(attempt, f"{came_to.error or 'It was done.'} It is not ended yet: {error}")
+                return self.left_open(
+                    attempt,
+                    f"{came_to.error or 'It was done.'} It is not ended yet: {error}",
+                    needs_operator=isinstance(error, NeedsOperator),
+                )
             came_to = replace(came_to, verdict=fenced)
             if fenced is not Verdict.NONE and not came_to.write_refused:
                 why = f"The gate answers {fenced} for this release, so it is not ended on: {came_to.error or 'done'}"

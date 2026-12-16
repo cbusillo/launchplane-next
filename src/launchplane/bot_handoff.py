@@ -12,7 +12,7 @@ from pydantic import TypeAdapter
 
 from launchplane.act import Decide, InstanceHost, Lanes, OutsideWriterWaiting, ProductReader, Proxy, Stopped, Take, fresh_names
 from launchplane.container_host import BOT_CHECKPOINT, BOT_STATE_ARCHIVE, ContainerHost
-from launchplane.docker_answers import ContainerHostError, tar_of
+from launchplane.docker_answers import ContainerHostError, attempting, tar_of
 from launchplane.guest_backup import GuestBinding
 from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, RunningInstance, rehearsal_volume
 from launchplane.product import Product
@@ -233,19 +233,22 @@ def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by:
     if by.outside_placed:
         return
     try:
-        private = host.bot_inputs(target)
-        volume = host.bot_volume(target.product, private, production=host.uses_production_inputs(target.product, target.lane))
-        earlier = volume_files(host, volume)
-        archive, manifest = stopped_files(folder / "stopped", by, earlier=bool(earlier))
-        if not earlier:
-            place_outside_state(archive, manifest, host, volume)
-        elif digests(earlier) != manifest:
-            raise OutsideWriterWaiting(
-                f"The production bot state volume {volume} holds files that differ from the stopped folder. "
-                "Nothing was started. Remove that volume on the host to continue."
-            )
-    except DockerException, tarfile.TarError, OSError:
-        raise Stopped("The outside writer's files could not be placed. Nothing was started.") from None
+        with attempting("Placing the outside writer's state", host.address):
+            private = host.bot_inputs(target)
+            volume = host.bot_volume(target.product, private, production=host.uses_production_inputs(target.product, target.lane))
+            earlier = volume_files(host, volume)
+            archive, manifest = stopped_files(folder / "stopped", by, earlier=bool(earlier))
+            if not earlier:
+                place_outside_state(archive, manifest, host, volume)
+            elif digests(earlier) != manifest:
+                raise OutsideWriterWaiting(
+                    f"The production bot state volume {volume} holds files that differ from the stopped folder. "
+                    "Nothing was started. Remove that volume on the host to continue."
+                )
+    except tarfile.TarError:
+        raise Stopped("The production bot state volume could not be read as an archive. Nothing was started.") from None
+    except OSError:
+        raise ContainerHostError("Could not read the outside writer's state from scratch. Launchplane will retry.") from None
     if by.cancel_asked():
         raise Stopped("The release was cancelled after the outside writer's files were checked. Nothing was started.")
     by.tell(OUTSIDE_PLACED, None)

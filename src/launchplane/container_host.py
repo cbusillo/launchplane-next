@@ -801,12 +801,15 @@ class ContainerHost:
         lane = "production" if production else "testing"
         binding = hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256")
         labels = {TESTING_STATE: product, f"launchplane.{lane}-binding": binding.hex()}
-        try:
-            volume = self.client.volumes.get(name)
-        except NotFound:
-            if not create:
-                raise ContainerHostRefused(f"Bot state {name} is missing. Check the original volume before restarting.") from None
-            volume = self.client.volumes.create(name, driver="local", labels=labels)
+        with attempting(f"Opening the {lane} bot state volume {name}", self.address):
+            try:
+                volume = self.client.volumes.get(name)
+            except NotFound:
+                if not create:
+                    raise ContainerHostRefused(
+                        f"Bot state {name} is missing. Check the original volume before restarting."
+                    ) from None
+                volume = self.client.volumes.create(name, driver="local", labels=labels)
         if volume.attrs.get("Labels") != labels or volume.attrs.get("Driver") != "local" or volume.attrs.get("Options"):
             raise ContainerHostRefused(f"Cannot match {name} to the {lane} bot and server. Check its private settings and state.")
         return name
