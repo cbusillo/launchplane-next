@@ -739,7 +739,7 @@ class Lanes:
 
     # Each lane of a bot has its own Discord identity, so a bot's writer is the one running copy in its lane.
     def writer(self, name: str, lane: str) -> RunningInstance | None:
-        host = self.host.read_for_move(name, storage=False)
+        host = self.host.read_for_move((name, lane), storage=False)
         copies = [
             part for part in host.instances if part.product == name and part.lane == lane and part.state != InstanceState.STOPPED
         ]
@@ -757,7 +757,7 @@ class Lanes:
             return None
         candidates = {
             part.container: part
-            for part in self.host.read_for_move(name, storage=False).instances
+            for part in self.host.read_for_move((name, lane), storage=False).instances
             if part.product == name
             and part.lane == lane
             and part.state == InstanceState.STOPPED
@@ -780,7 +780,7 @@ class Lanes:
         if previous.lane is None or self.writer(previous.product, previous.lane):
             raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
-        if stopped not in self.host.read_for_move(previous.product, storage=False).instances:
+        if stopped not in self.host.read_for_move((previous.product, previous.lane), storage=False).instances:
             raise Stopped("The earlier instance changed. Check its identity before recovery.")
         by.hold()
         self.host.start_part(previous.container, by)

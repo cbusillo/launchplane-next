@@ -296,7 +296,7 @@ class PreviewMoveNeedsWake(Refused):
 def check_preview(env: api.Environment, product: ProductRecord, asked: Asked, description: Product, *, event: bool) -> None:
     from .preview_idle import is_paused_preview
 
-    if description.single_instance and PREVIEW.fullmatch(asked.lane):
+    if description.single_instance and asked.work == Work.MOVE and asked.lane not in ("testing", "production"):
         raise Refused("A bot has a testing lane and a production lane only.")
     if not event and asked.work == Work.MOVE and is_paused_preview(env, product.ids[0], asked.lane):
         raise PreviewMoveNeedsWake(product.ids[0])
@@ -1316,9 +1316,6 @@ class RequestStore:
     @classmethod
     def event_attempt(cls, product: ProductRecord, lane: str) -> tuple[int, str]:
         attempt = cls.last_turn_attempt(product, lane)
-        request: MoveRequest = attempt["request_id"]
-        if request and request.lane != lane and request.stands == Stands.WORKING and not attempt.ended:
-            raise Refused("Another lane of this product is changing. Waiting to read it again.")
         return next(iter(attempt.ids), 0), str(attempt.ended or "")
 
     def new_request(
@@ -1457,7 +1454,7 @@ class RequestStore:
             lanes = records(env, LaneRegistration).search([("product_id", "=", product.id)])
             assigned = {lane["host_id"].id or False for lane in lanes} | {product["host_id"].id or False}
             if not all(self.matches_host(host) for host in assigned):
-                raise ProductError("Keep all of a bot's lanes on one host so its previous writer can be checked.")
+                raise ProductError("Keep all of a bot's lanes on one host so its identity guard sees every copy.")
 
     def take_up(self, request: int) -> Taken | None:
         with self.transaction() as env:

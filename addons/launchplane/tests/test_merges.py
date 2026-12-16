@@ -140,6 +140,15 @@ class TestMerges(TransactionCase):
         self.assertIsNone(result.review)
         self.assertEqual(result.status, HTTPStatus.CONFLICT)
 
+    def test_a_bots_change_asks_the_director_instead_of_waiting_for_a_preview(self) -> None:
+        self._assign_client()
+        bot = {"single_instance": True, "health_path": "/health", "port": 8787}
+        self.product.write({"description": dict(self.product["description"]) | bot})
+        result = merges.prepare_client_review(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, CHANGE.number)
+        self.assertIsNone(result.review)
+        self.assertIn("no preview for a Client to review", result.reason)
+        self.assertFalse(pending_wakes(self.env.registry))
+
     def test_an_unreadable_preview_does_not_request_another_deployment(self) -> None:
         self._assign_client()
         admin = self.env(user=self.admin.ids[0], su=False)
@@ -731,7 +740,6 @@ class TestPreviewReview(HttpCase):
     def test_review_shows_only_the_current_client_note_and_works_without_it(self) -> None:
         login = "preview-client"
         review = self._review_fixture(login)
-        product = review["product_id"]
         path = f"/change-reviews/{review.id}"
         self.authenticate(login, login)  # pyright: ignore[reportUnknownMemberType]
         host = MergeHost(Mock(), FIXTURE)
@@ -786,11 +794,6 @@ class TestPreviewReview(HttpCase):
                 actions = [form.action for form in fallback.forms]
                 self.assertIn(f"{path}/approve", actions)
                 self.assertIn(f"{path}/decline", actions)
-
-            product.write({"description": {"single_instance": True, "health_path": "/health", "port": 8787}})
-            private_preview = self._page(path)
-            self.assertNotIn(preview_link(FIXTURE.product, CHANGE.number), [link.get("href") for link in private_preview.iter("a")])
-            self.assertIn(f"{path}/approve", [form.action for form in private_preview.forms])
 
     def test_the_client_can_withdraw_a_decline_without_approving_the_change(self) -> None:
         login = "preview-undo"

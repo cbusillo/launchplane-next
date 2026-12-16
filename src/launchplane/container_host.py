@@ -7,12 +7,13 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import Any, Final, Literal
 from uuid import NAMESPACE_OID, uuid5
 
@@ -363,6 +364,7 @@ class ContainerHost:
         self.sleep = sleep
         self.clock = clock
         self.restricted = restricted
+        self.bot_starts = Lock()
         self.guest_backup: GuestBackup | None = None
         self.connect_guest_backup: Callable[[], GuestBackup | None] | None = None
         self.secrets = secrets if secrets is not None else HostSecrets()
@@ -802,15 +804,17 @@ class ContainerHost:
 
     def bot_egress(self, product: str, lane: str, volume: str, container: str) -> str:
         filters: dict[str, str | list[str] | bool] = {"label": [f"{TESTING_STATE}={product}", f"{LANE_LABEL}={lane}"]}
-        if any(copy.status not in STOPPED for copy in self.client.containers.list(all=True, filters=filters)):
+        copies = self.client.containers.list(all=True, filters=filters, ignore_removed=True)
+        if any(copy.status not in STOPPED for copy in copies):
             raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before reading its session.")
         approved = bot_endpoints(self.bot_checkpoint(volume))
         return self.ensure_testing_egress(container, approved, stopped_bot=True)
 
     # Two copies on one Discord token take each other's session, and a shared bridge token reaches both copies' agent
-    # sessions, whatever lane or product they were started for.
+    # sessions, whatever lane or product they were started for. Bot starts hold bot_starts, so two lanes cannot both pass.
     def refuse_running_identity(self, private: dict[str, str], starting: str) -> None:
-        for copy in self.client.containers.list(all=True, filters={"label": TESTING_STATE}):
+        filters: dict[str, str | list[str] | bool] = {"label": TESTING_STATE}
+        for copy in self.client.containers.list(all=True, filters=filters, ignore_removed=True):
             if copy.name == starting or copy.status in STOPPED:
                 continue
             environment = checked(DOCKER_CONTAINER_DETAILS, copy.attrs, "bot identity").config.environment or []
@@ -856,9 +860,13 @@ class ContainerHost:
     def start_instance(
         self, target: LaneBuild, container: str, use: DataSetUse | None, generation: str | None = None, by: Witness = NOBODY
     ) -> None:
-        with attempting(f"Starting the instance {container} from build {target.build}", self.address):
+        bot = target.run.files == BOT_STATE
+        with (
+            self.bot_starts if bot else nullcontext(),
+            attempting(f"Starting the instance {container} from build {target.build}", self.address),
+        ):
             ready = self.instance_options(target, container, use, generation)
-            if target.run.files == BOT_STATE:
+            if bot:
                 ready = self.bot_options(target, ready)
             self.run_part(ready, use, lambda on: self.logins.make(container, on, by), by)
 
@@ -1415,7 +1423,7 @@ class ContainerHost:
         return True
 
     def start_part(self, container: str, by: Witness = NOBODY) -> None:
-        with attempting(f"Starting {container}", self.address):
+        with self.bot_starts, attempting(f"Starting {container}", self.address):
             found = self.client.containers.get(container)
             if TESTING_STATE in found.labels:
                 product = found.labels[TESTING_STATE]

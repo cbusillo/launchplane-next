@@ -843,7 +843,7 @@ def test_a_bot_never_starts_while_its_discord_identity_runs_in_any_lane_or_produ
         {},
         status="running",
     )
-    cast(RecordingDocker, host.client).containers.by_name[other.name] = other
+    cast(RecordingDocker, cast(object, host.client)).containers.by_name[other.name] = other
     with pytest.raises(ContainerHostRefused, match="other-production-0 already runs with this bot's Discord identity"):
         host.bot_options(target, host.instance_options(target, "candidate", None, None))
     other.environment = ["DISCORD_TOKEN=another-identity", f"AGENT_SESSION_TOKEN={bridge}"]
@@ -854,6 +854,17 @@ def test_a_bot_never_starts_while_its_discord_identity_runs_in_any_lane_or_produ
     other.environment = [f"DISCORD_TOKEN={token}"]
     other.status = "exited"
     host.bot_options(target, host.instance_options(target, "candidate", None, None))
+
+
+def test_a_bot_start_checks_its_identity_while_no_other_bot_can_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host, target = bot_host(tmp_path, monkeypatch)
+    held: list[bool] = []
+    monkeypatch.setattr(host, "refuse_running_identity", lambda _private, _starting: held.append(host.bot_starts.locked()))
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    monkeypatch.setattr(host, "run_part", Mock())
+    host.start_instance(target, "candidate", None)
+    assert held == [True] and not host.bot_starts.locked()
 
 
 def test_a_fresh_bot_volume_does_not_import_the_image_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

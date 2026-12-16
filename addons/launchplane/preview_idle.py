@@ -54,11 +54,11 @@ class PreviewComment:
     paused: bool = False
 
     def body(self) -> str:
-        link = f"[Open the preview](<{self.link}>)" if self.link else "Private preview"
+        link = f"[Open the preview](<{self.link}>)"
         if not self.build:
             return f"{link} · Preview unavailable"
         status = "It was asleep when we last checked." if self.paused else "It was awake when we last checked."
-        if self.paused and self.link:
+        if self.paused:
             status += " Open it to wake it up."
         digest = self.build.partition("@")[2]
         return f"{link}\n\n{status}\n\n<details><summary>Technical details</summary>\n\nBuild `{digest}`\n\n</details>"
