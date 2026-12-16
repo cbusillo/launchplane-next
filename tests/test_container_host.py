@@ -867,6 +867,20 @@ def test_a_bot_start_checks_its_identity_while_no_other_bot_can_start(tmp_path: 
     assert held == [True] and not host.bot_starts.locked()
 
 
+def test_restarting_another_product_never_waits_for_a_bot_start() -> None:
+    from threading import Thread
+
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test")
+    site = RecordingContainer("site", {}, [], {}, status="exited")
+    docker.containers.by_name[site.name] = site
+    with host.bot_starts:
+        restart = Thread(target=host.start_part, args=(site.name,))
+        restart.start()
+        restart.join(timeout=5)
+    assert not restart.is_alive() and site.status == "running"
+
+
 def test_a_fresh_bot_volume_does_not_import_the_image_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host, target = bot_host(tmp_path, monkeypatch)
     create = Mock()

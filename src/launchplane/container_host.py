@@ -1423,31 +1423,34 @@ class ContainerHost:
         return True
 
     def start_part(self, container: str, by: Witness = NOBODY) -> None:
-        with self.bot_starts, attempting(f"Starting {container}", self.address):
+        with attempting(f"Starting {container}", self.address):
             found = self.client.containers.get(container)
-            if TESTING_STATE in found.labels:
-                product = found.labels[TESTING_STATE]
-                lane = found.labels.get(LANE_LABEL, "")
-                if found.labels.get(PRODUCT_LABEL) != product:
-                    raise ContainerHostRefused(f"Cannot confirm the bot's product on {container}.")
-                private = self.bot_lane_inputs(product, lane, found.labels.get(BOT_SETTINGS_LABEL))
-                volume = self.bot_volume(product, private, production=lane == "production")
-                match found.attrs.get("Mounts"):
-                    case [{"Type": "volume", "Name": name, "Destination": destination, "RW": True}] if (name, destination) == (
-                        volume,
-                        BOT_STATE,
-                    ):
-                        private["DISCORD_BLUE_STATE_DIR"] = BOT_STATE
-                    case _:
-                        raise ContainerHostRefused(f"Cannot confirm the bot state mount on {container}. Check its volume.")
-                environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "bot identity").config.environment or []
-                if any(variable_value(environment, key) != value for key, value in private.items()):
-                    raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
-                if found.status in STOPPED:
-                    self.refuse_running_identity(private, container)
-                    self.bot_egress(product, lane, volume, container)
-            with sent(by, "start", container, already=found.status == "running"):
-                found.start()
+            # Labels never change, so only a bot waits for bot_starts, and it reads its state again once it holds it.
+            with self.bot_starts if TESTING_STATE in found.labels else nullcontext():
+                if TESTING_STATE in found.labels:
+                    found.reload()
+                    product = found.labels[TESTING_STATE]
+                    lane = found.labels.get(LANE_LABEL, "")
+                    if found.labels.get(PRODUCT_LABEL) != product:
+                        raise ContainerHostRefused(f"Cannot confirm the bot's product on {container}.")
+                    private = self.bot_lane_inputs(product, lane, found.labels.get(BOT_SETTINGS_LABEL))
+                    volume = self.bot_volume(product, private, production=lane == "production")
+                    match found.attrs.get("Mounts"):
+                        case [{"Type": "volume", "Name": name, "Destination": destination, "RW": True}] if (name, destination) == (
+                            volume,
+                            BOT_STATE,
+                        ):
+                            private["DISCORD_BLUE_STATE_DIR"] = BOT_STATE
+                        case _:
+                            raise ContainerHostRefused(f"Cannot confirm the bot state mount on {container}. Check its volume.")
+                    environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "bot identity").config.environment or []
+                    if any(variable_value(environment, key) != value for key, value in private.items()):
+                        raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
+                    if found.status in STOPPED:
+                        self.refuse_running_identity(private, container)
+                        self.bot_egress(product, lane, volume, container)
+                with sent(by, "start", container, already=found.status == "running"):
+                    found.start()
 
     def stop_part(self, container: str, by: Witness = NOBODY) -> None:
         self.stop(container, RETIRE_GRACE_SECONDS, by)
