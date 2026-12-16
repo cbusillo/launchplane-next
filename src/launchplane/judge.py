@@ -29,8 +29,8 @@ from launchplane.instance import (
     Stamp,
     Unread,
     WrittenRoute,
+    bot_testing_volume,
     production_bot_volume,
-    rehearsal_volume,
     web_address_of,
 )
 from launchplane.job_egress import egress_name
@@ -192,11 +192,11 @@ def subjects_of(found: DataSet | None) -> set[str]:
 
 
 def bot_mount(product: str, *, production: bool = False) -> Mount:
-    return Mount(source=production_bot_volume(product) if production else rehearsal_volume(product), path=BOT_STATE)
+    return Mount(source=production_bot_volume(product) if production else bot_testing_volume(product), path=BOT_STATE)
 
 
 def bot_mount_of(part: RunningInstance) -> Mount:
-    return bot_mount(part.product, production=part.lane == "production" and not part.bot_rehearsal)
+    return bot_mount(part.product, production=part.lane == "production")
 
 
 @dataclass(frozen=True)

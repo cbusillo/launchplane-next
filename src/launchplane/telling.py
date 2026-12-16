@@ -12,8 +12,6 @@ CAPACITY_CHECK: Final = "check deployment capacity for "
 UPDATE_DATA_LINE: Final = "update the data of "
 
 
-STATE_SENT: Final = "Verified the bot state on the destination guest"
-STATE_RETURNED: Final = "Verified the current bot state back on the previous guest"
 OUTSIDE_READY: Final = "wait for the outside writer to stop: testing is paused and the release backup is checked"
 OUTSIDE_PLACED: Final = "Placed the outside writer's files and matched them with its snapshot"
 
@@ -51,7 +49,6 @@ class Witness:
     wait_for_read: Callable[[], None] | None = None
     capacity_checks: frozenset[str] = frozenset()
     previous_stops: tuple[str, ...] = ()
-    state_sent: bool = False
     outside_ready: bool = False
     outside_placed: bool = False
 

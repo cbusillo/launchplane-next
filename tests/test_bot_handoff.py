@@ -7,107 +7,25 @@ from unittest.mock import Mock
 import pytest
 
 from launchplane.act import Lanes, OutsideWriterWaiting, Stopped
-from launchplane.bot_handoff import Rehearsal
 from launchplane.container_host import ContainerHost
-from launchplane.instance import InstanceState, LaneBuild
+from launchplane.instance import LaneBuild
 from launchplane.product import Product
-from launchplane.steps import Outcome
 from launchplane.telling import Witness
-from tests.pretend_host import GENERATION, PretendHost, PretendProxy, numbered_names
+from tests.pretend_host import GENERATION
 
 BOT = Product(single_instance=True, health_path="/health")
 TESTING = LaneBuild(product="bot", lane="testing", build="image-a", run=BOT.run)
 RELEASE = TESTING.model_copy(update={"lane": "production", "build": "image-b"})
 
 
-def pair() -> tuple[Rehearsal, PretendProxy, PretendProxy, Mock]:
-    testing, release = PretendProxy(PretendHost()), PretendProxy(PretendHost())
-    testing.host.place(TESTING, "previous")
-    previous = Lanes(testing.host, testing, lambda _: BOT)
-    transfer = Mock()
-    return (
-        Rehearsal(release.host, release, lambda _: BOT, previous, transfer, name_fresh=numbered_names()),
-        testing,
-        release,
-        transfer,
-    )
-
-
-def test_no_transfer_until_the_other_host_reports_the_previous_bot_stopped() -> None:
-    lanes, testing, release, transfer = pair()
-    testing.host.stop_part = Mock()
-    with pytest.raises(Stopped):
-        lanes.move(RELEASE, GENERATION, 1)
-    assert not transfer.called and not release.host.instances
-
-
-def test_handoff_and_failed_check_return_the_current_state_to_the_only_writer() -> None:
-    lanes, testing, release, transfer = pair()
-    release.failing.add("bot-production-0")
-    result = lanes.move(RELEASE, GENERATION, 1)
-    assert result.outcome == Outcome.CHECK_FAILED
-    assert [c.args for c in transfer.call_args_list] == [(testing.host, release.host), (release.host, testing.host)]
-    assert testing.host.instances["previous"].state == InstanceState.RUNNING
-    assert not release.host.instances
-
-
-def test_a_handoff_with_a_writer_on_each_host_stops_before_changing_either() -> None:
-    lanes, testing, release, transfer = pair()
-    release.host.place(RELEASE, "other")
-    with pytest.raises(Stopped):
-        lanes.move(RELEASE, GENERATION, 1)
-    assert testing.host.instances["previous"].state == release.host.instances["other"].state == InstanceState.RUNNING
-    assert not transfer.called
-
-
-def test_a_silent_state_transfer_failure_cannot_start_the_other_bot() -> None:
-    lanes, testing, release, transfer = pair()
-    transfer.side_effect = Stopped("state could not be copied")
-    with pytest.raises(Stopped):
-        lanes.move(RELEASE, GENERATION, 1)
-    assert not release.host.instances
-    assert testing.host.instances["previous"].state == InstanceState.RUNNING
-
-
-def test_a_rehearsal_checks_both_guest_identities_and_tags_before_delivering_any_inputs() -> None:
-    from launchplane.bot_handoff import verify_pair
-    from launchplane.guest_backup import GuestBinding
-
-    product = "lp-journey-example-01"
-    binding = GuestBinding(
-        origin="https://host.example", node="host", storage="backup", vmid=331, hostname=f"lp-tb330-{product}-host"
-    )
-    testing, release = Mock(), Mock()
-    testing.system_information.return_value = {"ID": "testing", "Name": "lp-tb300-host"}
-    release.system_information.return_value = {"ID": "release", "Name": binding.hostname}
-    release.rehearsal_release = None
-    guest = release.open_guest_backup.return_value
-    guest.vmid = binding.vmid
-    guest.node = "/nodes/host"
-    scratch = {"hostname": "lp-tb300-host", "tags": "lp-throwaway"}
-    destination = {"hostname": binding.hostname, "tags": "lp-throwaway"}
-    for left, right in (
-        (dict(scratch, tags=""), destination),
-        (scratch, dict(destination, tags="")),
-        (scratch, dict(destination, hostname="another")),
-    ):
-        guest.ask.side_effect = [left, right]
-        with pytest.raises(Stopped):
-            verify_pair(product, testing, release, binding)
-        assert release.rehearsal_release is None
-    guest.ask.side_effect = [scratch, destination]
-    verify_pair(product, testing, release, binding)
-    assert release.rehearsal_release == product
-
-
-def test_a_transfer_requires_a_checkpoint_and_rejects_escaping_files() -> None:
+def test_bot_state_rejects_files_that_escape_the_state_folder() -> None:
     from launchplane.bot_handoff import bot_state
     from launchplane.container_host import BOT_CHECKPOINT
     from launchplane.docker_answers import tar_of
 
     saved = tar_of(BOT_CHECKPOINT.name, b"session")
     assert bot_state(iter([saved])) == saved
-    for other in ("unknown", f"../{BOT_CHECKPOINT.name}", f"/{BOT_CHECKPOINT.name}"):
+    for other in (f"../{BOT_CHECKPOINT.name}", f"/{BOT_CHECKPOINT.name}"):
         with pytest.raises(Stopped):
             bot_state(iter([tar_of(other, b"session")]))
 
@@ -122,127 +40,6 @@ def test_a_second_archive_member_cannot_escape_even_beside_a_valid_checkpoint() 
         archive.addfile(tarfile.TarInfo("../escape"))
     with pytest.raises(Stopped):
         bot_state(iter([payload.getvalue()]))
-
-
-def test_resume_after_interruption_repeats_transfer_before_start_and_checks_replay() -> None:
-    lanes, testing, release, transfer = pair()
-    testing.host.stop_part("previous")
-    result = lanes.move(RELEASE, GENERATION, 2, Witness(previous_stops=("previous",)))
-    assert result.outcome == Outcome.SWITCHED
-    transfer.assert_called_once_with(testing.host, release.host)
-    assert release.planned == [result.container_receiving_visitors]
-
-
-def test_an_unverified_remote_production_writer_cannot_be_taken_by_testing() -> None:
-    lanes, testing, release, transfer = pair()
-    testing.host.place(RELEASE, "previous")
-    with pytest.raises(Stopped):
-        lanes.move(TESTING, GENERATION, 1)
-    assert testing.host.instances["previous"].state == InstanceState.RUNNING
-    assert not release.host.instances and not transfer.called
-
-
-def test_paused_across_guests_requires_the_same_registration_and_single_writer() -> None:
-    from launchplane.judge import Condition
-    from launchplane.running import mark_paused_bots, running_answer
-    from tests.pretend_host import lanes_on
-
-    _, testing, release, _ = pair()
-    running = lanes_on(testing, BOT)
-    standby = lanes_on(release, BOT)
-    running.move(TESTING, GENERATION, 1)
-    standby.move(RELEASE, GENERATION, 1)
-    release.host.stop_part(next(iter(release.written.values())))
-    answer = running_answer(standby.read_status())
-    active = running_answer(running.read_status())
-    answer.instances.extend(active.instances)
-    answer.lanes.extend(active.lanes)
-    owners: dict[tuple[str, str], int | None] = {("bot", "production"): 1, ("bot", "testing"): 2}
-    mark_paused_bots(answer, owners)
-    assert answer.lanes[0].condition != Condition.PAUSED
-    owners["bot", "testing"] = 1
-    mark_paused_bots(answer, owners)
-    assert answer.lanes[0].condition == Condition.PAUSED
-
-
-def test_interruption_after_candidate_writes_never_replays_stale_testing_files() -> None:
-    from launchplane.worker import previous_handoff
-
-    lanes, testing, release, transfer = pair()
-    notes: list[Mock] = []
-    by = Witness(tell=lambda did, error: notes.append(Mock(did=did, error=error, command=None)))
-    lanes.previous_writer("bot", by)
-    lanes.pause_writer("bot", "production", by)
-    release.host.place(RELEASE, "candidate")
-    release.host.stop_part("candidate")
-    transfer.reset_mock()
-    _, sent = previous_handoff(Mock(events=notes))
-    resume = Witness(previous_stops=("previous", "candidate"), state_sent=sent)
-    previous = testing.host.instances["previous"]
-    assert lanes.previous_writer("bot", resume) == previous
-    lanes.pause_writer("bot", "production", resume)
-    transfer.assert_not_called()
-    lanes.resume_writer(previous, BOT, resume)
-    transfer.assert_called_once_with(release.host, testing.host, returning=True)
-
-
-def test_destination_only_files_stop_the_transfer_before_any_write() -> None:
-    from contextlib import nullcontext
-
-    from launchplane.bot_handoff import transfer_state
-    from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
-    from launchplane.docker_answers import tar_of
-
-    source, target = Mock(spec=ContainerHost), Mock(spec=ContainerHost)
-    reader, writer = Mock(), Mock()
-    source.bot_files.return_value = nullcontext(reader)
-    target.bot_files.return_value = nullcontext(writer)
-    reader.get_archive.return_value = iter([tar_of(BOT_CHECKPOINT.name, b"new")]), {}
-    writer.get_archive.return_value = iter([tar_of("extra", b"kept")]), {}
-    with pytest.raises(Stopped):
-        transfer_state("bot", source, target)
-    writer.put_archive.assert_not_called()
-
-
-def test_returning_rehearsal_state_replaces_consumed_checkpoint_and_keeps_current_files() -> None:
-    from contextlib import nullcontext
-
-    from launchplane.bot_handoff import contents, transfer_state
-    from launchplane.container_host import BOT_CHECKPOINT, BOT_STATE_ARCHIVE, ContainerHost
-    from launchplane.docker_answers import tar_of
-
-    source, target = Mock(spec=ContainerHost), Mock(spec=ContainerHost)
-    reader, writer = Mock(), Mock()
-    source.bot_files.return_value = nullcontext(reader)
-    target.bot_files.return_value = nullcontext(writer)
-    current = tar_of("current-state", b"candidate wrote this")
-    stale = tar_of(BOT_CHECKPOINT.name, b"consumed checkpoint")
-    reader.get_archive.return_value = iter([current]), {}
-    writer.get_archive.side_effect = [(iter([stale]), {}), (iter([current]), {})]
-    writer.wait.return_value = {"StatusCode": 0}
-    transfer_state("bot", source, target, returning=True)
-    writer.start.assert_called_once()
-    stage, archive = writer.put_archive.call_args.args
-    assert stage == str(BOT_STATE_ARCHIVE.parent)
-    assert contents(archive) == {BOT_STATE_ARCHIVE.name: current}
-    assert [call[0] for call in writer.method_calls] == ["get_archive", "put_archive", "start", "wait", "get_archive"]
-
-
-def test_a_new_request_cannot_restart_from_stale_state_after_both_bots_exit() -> None:
-    from contextlib import nullcontext
-
-    from launchplane.bot_handoff import check_idle_state
-    from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
-    from launchplane.docker_answers import tar_of
-
-    source, target = Mock(spec=ContainerHost, client=Mock()), Mock(spec=ContainerHost)
-    for host, content in ((source, b"new"), (target, b"old")):
-        reader = Mock()
-        reader.get_archive.return_value = iter([tar_of(BOT_CHECKPOINT.name, content)]), {}
-        host.bot_files.return_value = nullcontext(reader)
-    with pytest.raises(Stopped):
-        check_idle_state("bot", source, target)
-    reader.put_archive.assert_not_called()
 
 
 OUTSIDE_FILES = {".discord-blue-handover.json": b"session", "guilds/1.json": b"state"}

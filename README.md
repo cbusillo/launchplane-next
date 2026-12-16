@@ -442,7 +442,7 @@ To move a bot that runs outside Launchplane onto its first production release, t
 
 The proxy keeps single-instance routes on its loopback listener. Only the worker checks the private heartbeat.
 
-The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. The throwaway Journey is the only exception to the one-host setup. Its `--rehearsal` worker can hand the testing identity to a separate verified throwaway guest. Acceptance, the snapshot and the PBS check still apply. Backups cover the release guest before handoff, excluding newer testing state. If both bots have stopped with different files and no handoff in progress, keep both copies and use a fresh isolated bed. Never use the live bot here.
+The host operator supplies the approved testing files. A configured binding in another service does not populate a lane. Never use the live bot in testing.
 
 ## Open, and who settles it
 

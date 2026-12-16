@@ -43,7 +43,6 @@ from launchplane.data_set import (
     variable_value,
 )
 from launchplane.docker_answers import (
-    BOT_REHEARSAL_LABEL,
     BUILD_LABEL,
     COPY_OF_LABEL,
     DATA_SET_LABEL,
@@ -104,11 +103,11 @@ from launchplane.instance import (
     RunningInstance,
     Unread,
     background_service_container_of,
+    bot_testing_volume,
     data_network_name,
     data_volume_name,
     new_password,
     production_bot_volume,
-    rehearsal_volume,
 )
 from launchplane.job_egress import (
     EGRESS_OUTSIDE,
@@ -246,7 +245,6 @@ def database_options(
 
 
 BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
-BOT_STATE_ARCHIVE: Final = PurePosixPath("/rehearsal-state.tar")
 
 
 class BotCheckpoint(BaseModel):
@@ -361,7 +359,6 @@ class ContainerHost:
         restricted: bool = False,
     ) -> None:
         self.client = client
-        self.rehearsal_release: str | None = None
         self.address = address
         self.sleep = sleep
         self.clock = clock
@@ -771,12 +768,7 @@ class ContainerHost:
         self.images.ensure(target.build, published=target.published)
         if target.run.files == BOT_STATE:
             private = self.bot_inputs(target)
-            self.bot_volume(
-                target.product, private, production=self.uses_production_inputs(target.product, target.lane), create=True
-            )
-
-    def uses_production_inputs(self, product: str, lane: str) -> bool:
-        return lane == "production" and product != self.rehearsal_release
+            self.bot_volume(target.product, private, production=target.lane == "production", create=True)
 
     def bot_inputs(self, target: LaneBuild) -> dict[str, str]:
         if not target.published or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", target.build):
@@ -784,20 +776,17 @@ class ContainerHost:
         return self.bot_lane_inputs(target.product, target.lane, target.run.bot_settings)
 
     def bot_lane_inputs(self, product: str, lane: str, settings: str | None) -> dict[str, str]:
-        if self.uses_production_inputs(product, lane):
+        if lane == "production":
             bundle = settings or INITIAL_BOT_SETTINGS
             if not re.fullmatch(BOT_SETTINGS_NAME, bundle):
                 raise ContainerHostRefused("Invalid production bot settings name.")
             return self.read_private_inputs(product, lane, {key: key for key in BOT_INPUTS}, bundle=bundle)
         if lane in ("testing", "production") or PREVIEW.fullmatch(lane):
-            return self.rehearsal_inputs(product)
+            return self.read_private_inputs(product, "testing", {key: key for key in BOT_INPUTS})
         raise ContainerHostRefused("Bot settings belong to production, testing, or a numbered preview.")
 
-    def rehearsal_inputs(self, product: str) -> dict[str, str]:
-        return self.read_private_inputs(product, "testing", {key: key for key in BOT_INPUTS})
-
     def bot_volume(self, product: str, private: dict[str, str], *, production: bool = False, create: bool = False) -> str:
-        name = production_bot_volume(product) if production else rehearsal_volume(product)
+        name = production_bot_volume(product) if production else bot_testing_volume(product)
         lane = "production" if production else "testing"
         binding = hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256")
         labels = {TESTING_STATE: product, f"launchplane.{lane}-binding": binding.hex()}
@@ -823,35 +812,24 @@ class ContainerHost:
             return self.container_file(reader, BOT_CHECKPOINT)
 
     @contextmanager
-    def bot_files(self, volume: str, *, writing: bool = False, replacing: bool = False) -> Generator[Container]:
-        command = [
-            "-ec",
-            'test -f "$2" && find "$1" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -xf "$2" -C "$1"',
-            "replace-rehearsal-state",
-            BOT_STATE,
-            str(BOT_STATE_ARCHIVE),
-        ]
+    def bot_files(self, volume: str, *, writing: bool = False) -> Generator[Container]:
         reader = self.client.containers.create(
             TRAEFIK_IMAGE,
-            command if replacing else None,
-            entrypoint="/bin/sh" if replacing else None,
             network_mode="none",
-            read_only=not replacing,
+            read_only=True,
             mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=not writing, no_copy=True)],
         )
         try:
             yield reader
         finally:
-            reader.remove(force=replacing)
+            reader.remove()
 
     def bot_options(self, target: LaneBuild, options: RunOptions) -> RunOptions:
         private = self.bot_inputs(target)
-        production = self.uses_production_inputs(target.product, target.lane)
+        production = target.lane == "production"
         volume = self.bot_volume(target.product, private, production=production)
         egress = self.bot_egress(target.product, volume, options.container)
         settings = {BOT_SETTINGS_LABEL: target.run.bot_settings or INITIAL_BOT_SETTINGS} if production else {}
-        if target.lane == "production" and not production:
-            settings[BOT_REHEARSAL_LABEL] = "true"
         return replace(
             options,
             labels=options.labels | settings | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
@@ -1430,7 +1408,7 @@ class ContainerHost:
                 if found.labels.get(PRODUCT_LABEL) != product:
                     raise ContainerHostRefused(f"Cannot confirm the bot's product on {container}.")
                 private = self.bot_lane_inputs(product, lane, found.labels.get(BOT_SETTINGS_LABEL))
-                volume = self.bot_volume(product, private, production=self.uses_production_inputs(product, lane))
+                volume = self.bot_volume(product, private, production=lane == "production")
                 match found.attrs.get("Mounts"):
                     case [{"Type": "volume", "Name": name, "Destination": destination, "RW": True}] if (name, destination) == (
                         volume,
