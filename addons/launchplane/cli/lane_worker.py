@@ -63,8 +63,7 @@ class LaneWorker(Command):
     @staticmethod
     def run(args: list[str]) -> None:
         host_operations = "--host-operations" in args
-        rehearsal = "--rehearsal" in args
-        args = [option for option in args if option not in ("--host-operations", "--rehearsal")]
+        args = [option for option in args if option != "--host-operations"]
         config.parse_config(args, setup_logging=True)
         if TYPE_CHECKING:
             from ..executor import restart_window
@@ -91,11 +90,11 @@ class LaneWorker(Command):
                 return
             load_server_wide_modules()
             cancelled = stopping_requested()
-            while not cancelled.is_set() and LaneWorker.serve(database, cancelled, rehearsal=rehearsal):
+            while not cancelled.is_set() and LaneWorker.serve(database, cancelled):
                 log.info("Host connection settings changed. Reopening lane worker connections.")
 
     @staticmethod
-    def serve(database: str, cancelled: Event | None = None, *, rehearsal: bool = False) -> bool:
+    def serve(database: str, cancelled: Event | None = None) -> bool:
         if TYPE_CHECKING:
             from ..boundary import process_secrets
             from ..event_intake import run_housekeeping, run_wakes
@@ -123,14 +122,12 @@ class LaneWorker(Command):
         cancelled = cancelled or stopping_requested()
         with running_executor(), ExitStack() as shutdown, ExitStack() as stop_workers:
             stopped = Event()
-            processors: tuple[Thread, ...] = ()
-            if not rehearsal:
-                processors = (
-                    Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True),
-                    Thread(target=run_housekeeping, args=(registry, stopped), name="housekeeping", daemon=True),
-                )
-                public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
-                start_processors((*processors, public_checks), stopped, shutdown)
+            processors = (
+                Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True),
+                Thread(target=run_housekeeping, args=(registry, stopped), name="housekeeping", daemon=True),
+            )
+            public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
+            start_processors((*processors, public_checks), stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}
             unreachable: set[int] = set()
@@ -150,7 +147,7 @@ class LaneWorker(Command):
                     shutdown.callback(host.close)
                     store = RequestStore(registry, Gate(host), host_id=target.id, default=target.is_default)
                     proxy = TraefikProxy(host, attached_address=None if target.is_default else target.address)
-                    lanes = BedLanes(host, proxy, store, rehearsal=rehearsal)
+                    lanes = BedLanes(host, proxy, store)
                     worker = Worker(store, lanes, host)
                     threads = worker.start()
                     for thread in threads:
