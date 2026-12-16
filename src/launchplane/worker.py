@@ -188,15 +188,10 @@ def retirement_ending(answer: RetireResult, named: str | None, kept: Kept | None
 
 
 def parts_commanded(kept: Kept | None, verb: Verb) -> tuple[str, ...]:
-    return (
-        tuple(
-            command.container
-            for event in kept.events
-            if (command := event.command) is not None and command.verb == verb and (event.is_own or event.has_no_answer)
-        )
-        if kept
-        else ()
-    )
+    if kept is None:
+        return ()
+    commands = (event.command for event in kept.events if event.is_own or event.has_no_answer)
+    return tuple(command.container for command in commands if command is not None and command.verb == verb)
 
 
 def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:

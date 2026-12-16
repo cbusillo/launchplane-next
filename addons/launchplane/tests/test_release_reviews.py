@@ -2690,10 +2690,11 @@ class TestReleaseReviews(HttpCase):
         record = Mock(read=Mock(return_value=kept))
         worker = Worker(record, lanes, host)
         by = Witness(generation=generation, attempt=2)
+        heartbeat = Mock(side_effect=check_error)
         with (
             patch.object(ProductionStorage, "for_product", return_value=connection),
             patch.object(TraefikProxy, "gate", new_callable=PropertyMock, return_value=gate),
-            patch.object(TraefikProxy, "heartbeat", side_effect=check_error) as heartbeat,
+            patch.object(TraefikProxy, "heartbeat", heartbeat),
             patch.object(Lanes, "read", return_value=reading),
             patch.object(Lanes, "clean_up", return_value=[]),
             patch.object(self.store, "released_product", return_value=description),
