@@ -30,7 +30,7 @@ from requests import Response
 
 import launchplane.git_host as git_host
 import launchplane.instance as instance
-from launchplane.act import HostBackupWaiting, RefreshWaiting, Stopped, Take
+from launchplane.act import HostBackupWaiting, OutsideWriterWaiting, RefreshWaiting, Stopped, Take
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -1675,6 +1675,15 @@ class TestReleaseReviews(HttpCase):
         first = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True)
         self.assertIsNotNone(first.outside)
         source.outside_writer.assert_called_once_with(self.proof.product)
+
+    def test_a_release_that_gave_the_ready_notice_waits_if_the_outside_writer_folder_disappears(self) -> None:
+        source = Mock(spec=ContainerHost, outside_writer=Mock(return_value=None))
+        lanes = BedLanes(source, Mock(), self.store)
+        description = ProductDescription(single_instance=True, health_path="/health")
+        with cast(TestCase, self).assertRaises(OutsideWriterWaiting):
+            lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True, announced=True)
+        ordinary = lanes.release_lanes(self.proof.product, description, Mock(), source, Mock(), first=True)
+        self.assertIsNone(ordinary.outside)
 
     def test_production_settings_request_keeps_the_serving_build_and_requires_the_director(self) -> None:
         description = ProductDescription(single_instance=True, health_path="/health")

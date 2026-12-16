@@ -229,8 +229,8 @@ class RefreshWaiting(Waiting):
 class OutsideWriterWaiting(RefreshWaiting):
     operator = "Host operator"
 
-    def __init__(self) -> None:
-        super().__init__("Waiting for the outside writer to stop and for the host operator to place its files.", self.operator)
+    def __init__(self, why: str = "Waiting for the outside writer to stop and for the host operator to place its files.") -> None:
+        super().__init__(why, self.operator)
 
 
 class HostBackupWaiting(RefreshWaiting):
