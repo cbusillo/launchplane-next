@@ -14,6 +14,8 @@ from odoo.tests import HttpCase, TransactionCase
 from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVariableType]
 from psycopg2 import OperationalError
 
+from launchplane.act import run_update
+from launchplane.docker_answers import CommandResult
 from launchplane.git_host import (
     Change,
     CheckedChange,
@@ -25,16 +27,20 @@ from launchplane.git_host import (
     MergeRefused,
     Publication,
 )
+from launchplane.instance import DataSetUse, LaneBuild
 from launchplane.judge import Condition, Work
 from launchplane.record import Stands
 from launchplane.running import LaneAnswer, RunningAnswer
+from launchplane.steps import Update
+from launchplane.telling import Witness, told
+from launchplane.updating import MODULE_UPDATE_SUFFIX
 from launchplane.workflow import Publisher
 
 from .. import hosts, inventory, merges, preview_idle, store
 from ..event_intake import pending_wakes
 from ..preview_idle import PreviewReading, preview_link
 from ..reports import FIRST_LIVE_RELEASE, PRELAUNCH, Product
-from ..requests import LaneRegistration, MoveRequest, records
+from ..requests import AttemptRecord, EventRecord, LaneRegistration, MoveRequest, records
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -515,6 +521,44 @@ class TestMerges(TransactionCase):
         self.assertEqual(result.outcome, "already_merged")
         self.assertEqual(result.head, HEAD)
         self.host.merge.assert_not_called()
+
+    def _record_preview_update(self, build: str, code: int, *, suffix: str = MODULE_UPDATE_SUFFIX) -> None:
+        lane = f"preview-{CHANGE.number}"
+        target = LaneBuild(product=FIXTURE.product, lane=lane, build=build)
+        update = Update(target, f"fixture{suffix}", DataSetUse("copy", "network", "db"), ("odoo", "-u", "fixture"))
+        request = records(self.env, MoveRequest).create(
+            {
+                "product": target.product,
+                "product_id": self.product.id,
+                "lane": target.lane,
+                "build": build,
+                "work": Work.MOVE,
+                "stands": Stands.FAILED if code else Stands.DONE,
+            }
+        )
+        attempt = records(self.env, AttemptRecord).create({"request_id": request.id})
+        command_host = Mock()
+        command_host.run_once.return_value = CommandResult(code, "")
+        did, error = told(update, run_update(command_host, update, Witness()) or update)
+        records(self.env, EventRecord).create({"attempt_id": attempt.id, "did": did, "error": error})
+
+    def test_a_failed_preview_module_update_blocks_merge_until_the_update_passes(self) -> None:
+        admin = self.env(user=self.admin.ids[0], su=False)
+        self._record_preview_update(f"{SOURCE.image}@sha256:{'b' * 64}", 1)
+        self._record_preview_update(BUILD, 1, suffix="-scrub-check")
+        self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number).outcome, "ready")
+
+        self._record_preview_update(BUILD, 1)
+        readiness = merges.run(admin, FIXTURE.product, CHANGE.number)
+        self.assertEqual(readiness.outcome, "waiting")
+        self.assertTrue(readiness.reason)
+        self.assertTrue(readiness.next_actor)
+        self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number, HEAD, "Internal").outcome, "waiting")
+        self.host.merge.assert_not_called()
+        self.assertFalse(merges.in_flight(self.receipts, FIXTURE))
+
+        self._record_preview_update(BUILD, 0)
+        self.assertEqual(merges.run(admin, FIXTURE.product, CHANGE.number).outcome, "ready")
 
     def test_unchanged_open_change_allows_retry_after_the_observation_window(self) -> None:
         admin = self.env(user=self.admin.ids[0], su=False)

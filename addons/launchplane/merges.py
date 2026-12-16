@@ -37,7 +37,7 @@ from .people import has_group, is_director_client, visible_products
 from .preview_idle import PreviewReading, describe_preview, pending_idle_pause, preview_link, queue_wake
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, records
-from .store import RequestStore, check_preview_limit
+from .store import RequestStore, check_preview_limit, preview_update_failed
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
@@ -386,7 +386,7 @@ def settle_unmerged(receipt: MergeReceipt, change: Change) -> None:
 
 
 def run_merge(
-    env: api.Environment, host: MergeHost, source: Publisher, number: int, head: str, reason: str, review: MergeReceipt
+    env: api.Environment, host: MergeHost, product: int, source: Publisher, number: int, head: str, reason: str, review: MergeReceipt
 ) -> Result:
     receipts = merge_receipts(env)
     repository = [("repository", "=", str(host.fixture.repository_id))]
@@ -409,7 +409,7 @@ def run_merge(
             return waiting("The change merged without a recorded test tree. Check the landing.")
         result = reconcile(host, change, head, pending)
     else:
-        result = evaluate_attempt(receipts, host, source, change, head, reason, review)
+        result = evaluate_attempt(receipts, host, product, source, change, head, reason, review)
     return replace(result, head=result.head or change.head, title=change.title)
 
 
@@ -489,13 +489,25 @@ def reserve_merge(
 
 
 def evaluate_attempt(
-    receipts: MergeReceipt, host: MergeHost, source: Publisher, change: Change, head: str, reason: str, review: MergeReceipt
+    receipts: MergeReceipt,
+    host: MergeHost,
+    product: int,
+    source: Publisher,
+    change: Change,
+    head: str,
+    reason: str,
+    review: MergeReceipt,
 ) -> Result:
     if head and head != change.head:
         return waiting("Changed head. Open the current change before merging.", "Change author")
     checked = ready_change(host, source, change, client=bool(review))
     if isinstance(checked, Result):
         return checked
+    if preview_update_failed(receipts.env, product, change.number, checked.publication.build):
+        return waiting(
+            "The preview's module update failed. Check the preview request and retry the preview once the cause is fixed.",
+            "Change author or administrator",
+        )
     if review:
         if not matches_review(host, review, change, change.base):
             return waiting("The approved change differs or could not be compared. Prepare a new preview review.")
@@ -542,7 +554,7 @@ def run(env: api.Environment, product: str, number: int, head: str = "", reason:
             if not review["approved_by_id"]:
                 return waiting_on_review(review)
         with env.registry.cursor() as journal, fixture_host(fixture) as host:
-            return run_merge(env(cr=journal), host, source, number, head, reason, review)
+            return run_merge(env(cr=journal), host, row.ids[0], source, number, head, reason, review)
     except MergeRefused as error:
         return waiting(str(error))
     except ProductError as error:

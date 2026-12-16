@@ -15,7 +15,7 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import NeedsOperator, ReleaseWriteCheck
+from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
@@ -61,8 +61,8 @@ from launchplane.record import (
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING, Size
 from launchplane.steps import Command, Initialize, Outcome, PutBack, Sent, Stop
-from launchplane.telling import named
-from launchplane.updating import NOT_FINISHED
+from launchplane.telling import UPDATE_DATA_LINE, named
+from launchplane.updating import MODULE_UPDATE_SUFFIX, NOT_FINISHED
 from launchplane.worker import SECONDS_BEFORE_TAKING_UP_AGAIN
 from launchplane.workflow import Publisher
 
@@ -357,6 +357,26 @@ def check_publisher(asked: Asked, description: Product, source: Publisher | None
 
 def lane_request_domain(product_id: int, lane: str) -> fields.Domain:
     return fields.Domain([("product_id", "=", product_id), ("lane", "=", lane)])
+
+
+def preview_update_failed(env: api.Environment, product: int, change: int, build: str) -> bool:
+    events = records(env, EventRecord).sudo()
+    outcome = fields.Domain("saved_error", "=", False) | fields.Domain("saved_error", "=like", f"{DATA_UPDATE_EXIT}%")
+    update = events.search(
+        fields.Domain(
+            [
+                ("attempt_id.request_id.product_id", "=", product),
+                ("attempt_id.request_id.lane", "=", f"preview-{change}"),
+                ("attempt_id.request_id.work", "=", Work.MOVE),
+                ("attempt_id.request_id.build", "=", build),
+                ("saved_did", "=like", f"{UPDATE_DATA_LINE}%{MODULE_UPDATE_SUFFIX}"),
+            ]
+        )
+        & outcome,
+        order="id desc",
+        limit=1,
+    )
+    return bool(update.saved_error)
 
 
 def active_lane_request_domain(product: str, lane: str) -> fields.Domain:
