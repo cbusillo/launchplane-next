@@ -666,7 +666,7 @@ class TestReleaseReviews(HttpCase):
         self.store.end(attempt.attempt, Stands.FAILED, None, "The private check failed.", decided=Verdict.NONE)
         self._finish_production(request_release("retry-live"))
 
-    def test_client_acceptance_survives_repeated_failures_before_switching(self) -> None:
+    def _accept_release(self) -> MoveRequest:
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
@@ -674,7 +674,10 @@ class TestReleaseReviews(HttpCase):
         ):
             accepted = self._post("accept")
         self.assertEqual(accepted.status_code, 202, accepted.text)
-        queued = records(self.env, MoveRequest).browse(accepted.json()["request"])
+        return records(self.env, MoveRequest).browse(accepted.json()["request"])
+
+    def test_client_acceptance_survives_repeated_failures_before_switching(self) -> None:
+        queued = self._accept_release()
         review: ReleaseReview = queued["release_review_id"]
         accepted_at = review["decided_at"]
         asked = Asked(product=str(self.product.name), lane="testing", work=Work.MOVE, build=BUILD, release_changes="Next build")
@@ -698,6 +701,46 @@ class TestReleaseReviews(HttpCase):
             self.assertEqual(review["decided_at"], accepted_at)
             self.assertIsNone(self.store.release_permission(str(queued.generation)))
         self._finish_production(queued)
+
+    def test_a_failed_release_gets_a_new_review_after_production_changes(self) -> None:
+        failed = self._accept_release()
+        attempt = self.store.take_up(failed.ids[0])
+        if attempt is None:
+            raise AssertionError("The worker could not take the accepted production request.")
+        self.store.end(attempt.attempt, Stands.FAILED, None, "The production backup failed.", decided=Verdict.NONE)
+        baseline = records(self.env, MoveRequest).create(
+            {
+                "product": self.product.name,
+                "product_id": self.product.id,
+                "lane": "production",
+                "build": BASELINE,
+                "work": Work.MOVE,
+                "stands": Stands.DONE,
+                "release_verdict": Verdict.COMMITTED,
+            }
+        )
+        intent = self._testing_request(BUILD)
+        self._finish_testing(intent, replace(self.reading, original=str(baseline.generation)))
+        result = intent["saved_answer"]["release_review"]
+        self.assertIn("review", result, result)
+        review = records(self.env, ReleaseReview).browse(result["review"])
+        self.assertNotEqual(review, failed["release_review_id"])
+        self.assertFalse(review.decision)
+        self.assertEqual(review["baseline_id"], baseline)
+        self.assertFalse(failed["replaced_by_id"])
+
+    def test_a_failed_release_with_an_unknown_switch_names_the_production_operator(self) -> None:
+        failed = self._accept_release()
+        attempt = self.store.take_up(failed.ids[0])
+        if attempt is None:
+            raise AssertionError("The worker could not take the accepted production request.")
+        self.assertIsNotNone(self.store.give_up(failed.ids[0], attempt.attempt, interrupted=True))
+        intent = self._testing_request(BUILD)
+        self._finish_testing(intent, self.reading)
+        result = intent["saved_answer"]["release_review"]
+        self.assertEqual(result.get("next_actor"), "Production operator", result)
+        self.assertNotIn("request", result)
+        self.assertFalse(failed["replaced_by_id"])
 
     def _refresh_without_release_intent(self) -> None:
         refresh = self._testing_request(BUILD, refresh=True)

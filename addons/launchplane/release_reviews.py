@@ -280,7 +280,7 @@ def publish_review(
             ],
             limit=1,
         )
-        if decided and reusable_decision(decided) and not decided._superseded():  # pyright: ignore[reportPrivateUsage]
+        if decided and reusable_decision(decided, pending, baseline) and not decided._superseded():  # pyright: ignore[reportPrivateUsage]
             return decided
     if (
         pending
@@ -320,12 +320,16 @@ def publish_review(
     return review
 
 
-def reusable_decision(review: ReleaseReview) -> bool:
+def reusable_decision(review: ReleaseReview, current: ReleaseReview, baseline: MoveRequest) -> bool:
     if review["reopened_review_id"]:
         return False
-    if review.decision == "reject" or not uses_standing_acceptance(review):
+    if review.decision == "reject":
         return True
     move = review._request()  # pyright: ignore[reportPrivateUsage]
+    if not uses_standing_acceptance(review):
+        return move.stands != Stands.FAILED or (
+            review == current and review["baseline_id"] == baseline and review.baseline == baseline.build
+        )
     if review.production_use == LIVE:
         return move.stands in (Stands.WAITING, Stands.WORKING)
     if (
@@ -557,7 +561,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
             if uses_standing_acceptance(review):
                 return release_with_standing_acceptance(store, review, opening.reading)
             if review.decision == "accept":
-                retry_accepted_release(store, review, opening.reading)
+                retry_accepted_release(store, review)
                 return decision_state(review, env)
     except ReviewNotReady as error:
         return {"waiting": str(error), "next_actor": error.actor}
@@ -566,19 +570,14 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
     return opened_review(review, intent)
 
 
-def retry_accepted_release(store: RequestStore, review: ReleaseReview, reading: ReleaseReading) -> None:
+def retry_accepted_release(store: RequestStore, review: ReleaseReview) -> None:
     failed = decision_request(review)
-    if (
-        review.temporary_hotfix
-        or failed.stands != Stands.FAILED
-        or failed.release_verdict != Verdict.NONE
-        or failed.release_switch_sent
-    ):
+    if review.temporary_hotfix or failed.stands != Stands.FAILED:
         return
+    if failed.release_verdict != Verdict.NONE or failed.release_switch_sent:
+        raise ReviewNotReady("Confirm what is serving production before retrying this release.", "Production operator")
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         raise ReviewNotReady(refusal, refusal_actor(refusal))
-    if (review["baseline_id"].generation, review.baseline) != (reading.original, reading.baseline):
-        raise ReviewNotReady("Production changed. Request a new release review.", "Release requester")
     if blocker := release_work(review, lock=True)[:1]:
         raise lane_work_wait(blocker, review.env)
     row = store.replace_release(failed)
