@@ -47,14 +47,15 @@ def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by:
         with attempting("Placing the outside writer's state", host.address):
             private = host.bot_inputs(target)
             volume = host.bot_volume(target.product, private, production=target.lane == "production")
-            earlier = volume_files(host, volume)
+            held = volume_archive(host, volume)
+            earlier = contents(held)
             archive, manifest = stopped_files(folder / "stopped", by, earlier=bool(earlier))
             if not earlier:
                 place_outside_state(archive, manifest, host, volume)
-            elif digests(earlier) != manifest:
+            elif digests(earlier) != manifest or why_not_writable(held):
                 raise OutsideWriterWaiting(
-                    f"The production bot state volume {volume} holds files that differ from the stopped folder. "
-                    "Nothing was started. Remove that volume on the host to continue."
+                    f"The production bot state volume {volume} holds files that differ from the stopped folder or that "
+                    "the bot could not write. Nothing was started. Remove that volume on the host to continue."
                 )
     except tarfile.TarError:
         raise Stopped("The production bot state volume could not be read as an archive. Nothing was started.") from None
@@ -107,14 +108,17 @@ def place_outside_state(archive: bytes, manifest: dict[str, str], host: Containe
     with host.bot_files(volume, writing=True) as writer:
         if not writer.put_archive(BOT_STATE, archive):  # pyright: ignore[reportUnknownMemberType]
             raise Stopped("Docker refused the outside writer's files. Nothing was started.")
-    if digests(volume_files(host, volume)) != manifest:
+    placed = volume_archive(host, volume)
+    if digests(contents(placed)) != manifest:
         raise Stopped("The production bot's files do not match the outside writer's snapshot. Nothing was started.")
+    if why := why_not_writable(placed):
+        raise Stopped(f"The production bot's placed files are not usable. {why} Nothing was started.")
 
 
-def volume_files(host: ContainerHost, volume: str) -> dict[str, bytes]:
+def volume_archive(host: ContainerHost, volume: str) -> bytes:
     with host.bot_files(volume) as reader:
         chunks, _ = reader.get_archive(f"{BOT_STATE}/.")  # pyright: ignore[reportUnknownMemberType]
-        return contents(bot_state(chunks))
+        return bot_state(chunks)
 
 
 # Nothing is placed while the stopped folder is wrong, so each slip waits for the operator to fix the folder in place.
@@ -125,25 +129,26 @@ def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
     require_saved_session(files)
     if digests(files) != manifest:
         raise slip("state.tar does not match SHA256SUMS from the writer's snapshot. Make both from the same stopped state.")
-    require_one_writable_owner(archive)
+    if why := why_not_writable(archive):
+        raise slip(f"{why} Make state.tar with tar --numeric-owner from inside the writer's own stopped state folder.")
     return archive, manifest
 
 
-# The bot takes the state folder's owner as its own, so every file must share that owner and let it write.
-def require_one_writable_owner(archive: bytes) -> None:
+# The bot takes the state folder's owner as its own user, so it needs that folder, every folder above each file, and
+# each file to belong to that owner with the owner's read and write permission.
+def why_not_writable(archive: bytes) -> str | None:
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
         found = {PurePosixPath(member.name): member for member in members}
     root = found.get(PurePosixPath("."))
     if root is None or not root.isdir():
-        raise slip("state.tar must include the state folder itself. Make it with tar -cf from inside the folder, naming '.'.")
-    owner = (root.uid, root.gid)
-    if root.uid == 0 or any((member.uid, member.gid) != owner for member in found.values()):
-        raise slip(
-            "Every file in state.tar must belong to the state folder's owner, which cannot be root. Make it with "
-            "tar --numeric-owner from the writer's own stopped state."
-        )
+        return "The state must include its folder itself, named '.'."
+    if any(not (parent in found and found[parent].isdir()) for path in found for parent in path.parents):
+        return "The state must include every folder that holds a file."
+    if root.uid == 0 or any(member.uid != root.uid for member in found.values()):
+        return "Every file must belong to the state folder's owner, which cannot be root."
     if not all(is_owner_writable(member) for member in found.values()):
-        raise slip("The bot could not write some files in state.tar. Keep their owner's read and write permission.")
+        return "Every file must keep its owner's read and write permission."
+    return None
 
 
 def is_owner_writable(member: tarfile.TarInfo) -> bool:

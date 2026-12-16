@@ -1,7 +1,7 @@
 import io
 import tarfile
 from collections.abc import Callable, Iterator
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import Mock
 
 import pytest
@@ -69,6 +69,28 @@ def owned(name: str, *, folder: bool = False, owner: int = WRITER, mode: int | N
     return member
 
 
+def state_tar(
+    files: dict[str, bytes],
+    *,
+    owners: Callable[[str], tarfile.TarInfo] | None = None,
+    owner: int = WRITER,
+    root: bool = True,
+    folders: bool = True,
+) -> bytes:
+    payload = io.BytesIO()
+    held = {str(parent) for name in files for parent in PurePosixPath(name).parents if str(parent) != "."}
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        if root:
+            archive.addfile(owned("./", folder=True, owner=owner))
+        for name in sorted(held) if folders else ():
+            archive.addfile(owned(f"./{name}/", folder=True, owner=owner))
+        for name, data in files.items():
+            member = owners(f"./{name}") if owners else owned(f"./{name}", owner=owner)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    return payload.getvalue()
+
+
 def outside_bundle(
     folder: Path,
     files: dict[str, bytes],
@@ -77,20 +99,13 @@ def outside_bundle(
     owners: Callable[[str], tarfile.TarInfo] | None = None,
     owner: int = WRITER,
     root: bool = True,
+    folders: bool = True,
 ) -> None:
     import hashlib
 
     stopped = folder / "stopped"
     stopped.mkdir(parents=True)
-    payload = io.BytesIO()
-    with tarfile.open(fileobj=payload, mode="w") as archive:
-        if root:
-            archive.addfile(owned("./", folder=True, owner=owner))
-        for name, data in files.items():
-            member = owners(f"./{name}") if owners else owned(f"./{name}", owner=owner)
-            member.size = len(data)
-            archive.addfile(member, io.BytesIO(data))
-    (stopped / "state.tar").write_bytes(payload.getvalue())
+    (stopped / "state.tar").write_bytes(state_tar(files, owners=owners, owner=owner, root=root, folders=folders))
     lines = (f"{hashlib.sha256(data).hexdigest()}  ./{name}\n" for name, data in (manifest or files).items())
     (stopped / "SHA256SUMS").write_text("".join(lines))
 
@@ -333,7 +348,7 @@ def test_a_new_request_keeps_an_earlier_attempts_files_only_when_they_match_the_
     from launchplane.bot_handoff import take_outside_state
     from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY
 
-    host, files = outside_host([tar_with(OUTSIDE_FILES)])
+    host, files = outside_host([state_tar(OUTSIDE_FILES)])
     told: list[str] = []
     with pytest.raises(OutsideWriterWaiting, match="already holds"):
         take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did)))
@@ -371,7 +386,7 @@ def test_a_retry_after_placing_but_before_recording_it_continues_without_writing
     from launchplane.telling import OUTSIDE_PLACED
 
     outside_bundle(tmp_path, OUTSIDE_FILES)
-    host, files = outside_host([tar_with(OUTSIDE_FILES)])
+    host, files = outside_host([state_tar(OUTSIDE_FILES)])
     told: list[str] = []
     take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did), outside_ready=True))
     assert told == [OUTSIDE_PLACED]
@@ -487,6 +502,10 @@ def test_checking_for_a_writer_reads_no_storage_so_the_handoff_fits_the_resume_w
     assert [call.kwargs for call in host.read_for_move.call_args_list] == [{"storage": False}, {"storage": False}]
 
 
+def without_a_folder_that_holds_a_file(folder: Path) -> None:
+    outside_bundle(folder, OUTSIDE_FILES, folders=False)
+
+
 def without_the_state_folder(folder: Path) -> None:
     outside_bundle(folder, OUTSIDE_FILES, root=False)
 
@@ -514,7 +533,8 @@ def read_only(folder: Path) -> None:
 @pytest.mark.parametrize(
     ("bundle", "reason"),
     [
-        (without_the_state_folder, "state folder itself"),
+        (without_the_state_folder, "folder itself"),
+        (without_a_folder_that_holds_a_file, "every folder"),
         (owned_by_root, "cannot be root"),
         (with_another_owner, "belong to"),
         (read_only, "write"),
@@ -539,3 +559,35 @@ def test_outside_files_shifted_to_one_owner_by_an_unprivileged_guest_are_placed(
     outside_bundle(tmp_path, OUTSIDE_FILES, owner=101000)
     take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
     files.put_archive.assert_called_once()
+
+
+def test_a_group_other_than_the_folders_does_not_stop_the_owner_from_writing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    def another_group(name: str) -> tarfile.TarInfo:
+        member = owned(name)
+        member.gid = WRITER + 1
+        return member
+
+    host, files = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES, owners=another_group)
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_called_once()
+
+
+def test_files_docker_placed_under_another_owner_start_nothing_and_are_never_reused(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    volume = [tar_with({})]
+    host, files = outside_host(volume)
+
+    def placed_as_root(_path: str, _archive: bytes) -> bool:
+        volume[0] = state_tar(OUTSIDE_FILES, owner=0)
+        return True
+
+    files.put_archive.side_effect = placed_as_root
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    with pytest.raises(Stopped, match="not usable"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    with pytest.raises(OutsideWriterWaiting, match="Remove that volume"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
