@@ -1251,7 +1251,7 @@ class RequestStore:
             product = self.registration(env, asked.product, verified_product_id, release_client)
             if event is None and (previous := self.replay(env, digest, asked, product, by)):
                 return previous
-            event_testing = event is not None and asked.lane == "testing"
+            event_testing = event is not None and self.shares_testing(product, asked.lane)
             routine = event_testing or (agent and (asked.run is not None or bool(asked.release_changes)))
             protects_testing = event_testing or (agent and self.shares_testing(asked.lane))
             lock_admission(env, product, asked, protect_testing=protects_testing or bool(asked.release_changes))
@@ -1307,7 +1307,7 @@ class RequestStore:
             raise Refused("Source events can only move testing or numbered previews, or retire a numbered preview.")
         with self.transaction() as env:
             product = self.registration(env, asked.product, product_id)
-            if asked.lane == "testing":
+            if self.shares_testing(product, asked.lane):
                 refuse_routine_move(env, product)
             check_event_requests(records(env, MoveRequest).search(active_lane_request_domain(asked.product, asked.lane)))
             attempt = self.event_attempt(product, asked.lane)
