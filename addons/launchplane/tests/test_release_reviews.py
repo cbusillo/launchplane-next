@@ -15,7 +15,7 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 from zoneinfo import ZoneInfo
 
 from lxml.html import document_fromstring
@@ -2569,6 +2569,125 @@ class TestReleaseReviews(HttpCase):
             if monotonic() >= deadline:
                 self.fail("PostgreSQL did not release the worker turn after disconnect.")
             sleep(0.01)
+
+    def test_a_reassigned_client_refuses_the_release_and_restarts_its_stopped_production_bot(self) -> None:
+        host, heartbeat, record = self._refuse_bot()
+        host.start_part.assert_called_once()
+        heartbeat.assert_called_once()
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+        self.assertIn("Client no longer authorizes", record.end.call_args.args[3])
+
+    def test_a_refused_release_checks_the_original_bot_after_a_lost_restart_reply(self) -> None:
+        host, heartbeat, record = self._refuse_bot(restart_sent=True)
+        host.start_part.assert_not_called()
+        heartbeat.assert_called_once()
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+
+    def test_a_refused_release_does_not_repeat_a_restart_that_failed_its_heartbeat(self) -> None:
+        from launchplane.proxy import CheckFailed
+
+        host, _, record = self._refuse_bot(check_error=CheckFailed("The fixture heartbeat failed."))
+        host.start_part.assert_called_once()
+        host.stop_part.assert_called_once()
+        record.leave_open.assert_not_called()
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+        self.assertIn("The fixture heartbeat failed", record.end.call_args.args[3])
+
+    def test_cleanup_does_not_restart_the_bot_after_the_move_already_refused_its_heartbeat(self) -> None:
+        host, heartbeat, record = self._refuse_bot(already_failed=True)
+        host.start_part.assert_not_called()
+        heartbeat.assert_not_called()
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+        self.assertIn("failed its heartbeat on current data", record.end.call_args.args[3])
+
+    def _refuse_bot(
+        self, *, restart_sent: bool = False, already_failed: bool = False, check_error: Exception | None = None
+    ) -> tuple[Mock, Mock, Mock]:
+        from launchplane.act import Lanes
+        from launchplane.gate import Answer
+        from launchplane.instance import OnHost, ProxySeen, Reading
+        from launchplane.proxy import TraefikProxy
+        from launchplane.record import Event as RequestEvent
+        from launchplane.record import Kept
+        from launchplane.record import Reply as CommandReply
+        from launchplane.steps import Command
+        from launchplane.telling import BOT_RESTART_REFUSED
+
+        row = self._accept_release()
+        generation = str(row.generation)
+        description = ProductDescription(single_instance=True, health_path="/health")
+        row.write(
+            {
+                "accepted_description": description.model_dump(mode="json"),
+                "accepted_backup_id": False,
+                "accepted_testing_data_set": False,
+            }
+        )
+        records(self.env, ReleaseReview).browse(self.number)["backup_id"] = False
+        self.product["client_id"] = self.other["partner_id"]
+        original = self.production_source.model_copy(
+            update={
+                "state": InstanceState.RUNNING if restart_sent else InstanceState.STOPPED,
+                "data_set": None,
+                "settings_revision": description.settings_revision,
+            }
+        )
+        self.store.release_recovery(generation, original.container)
+        address = instance.web_address_of(self.proof.product, "production")
+        written = WrittenRoute(original.container, datetime.now(UTC), private=True)
+        loaded = LoadedRoute(original.container, RouteStatus.ENABLED, private=True)
+        seen = ProxySeen(True, True, {address: written}, {address: loaded})
+        parts = OnHost([original], [], [])
+        reading = Reading(datetime.now(UTC), seen, parts)
+        host = Mock(address="tcp://scratch.example", read_for_move=Mock(return_value=parts))
+        proxy = TraefikProxy(host)
+        gate = Mock()
+        gate.verdict.return_value = Answer(Verdict.NONE)
+        gate.fence.return_value = Answer(Verdict.NONE)
+        connection = Mock(spec=ProductionStorage)
+        connection.open.return_value = nullcontext(host)
+        connection.proxy.return_value = proxy
+        lanes = BedLanes(host, proxy, self.store)
+        request = requests.as_request(row)
+        command = Command(verb="stop", container=original.container)
+        stop = RequestEvent(
+            id=1,
+            at=datetime.now(UTC),
+            attempt=2,
+            did=command.line,
+            error=None,
+            command=command,
+            outcome=CommandReply(made=True),
+        )
+        events = [stop]
+        if restart_sent:
+            start = Command(verb="start", container=original.container)
+            events.append(stop.model_copy(update={"id": 2, "did": start.line, "command": start, "outcome": None}))
+        if already_failed:
+            events.append(
+                RequestEvent(
+                    id=3,
+                    at=datetime.now(UTC),
+                    attempt=2,
+                    did=f"{BOT_RESTART_REFUSED}{original.container}",
+                    error="The fixture bot failed its recovery heartbeat.",
+                )
+            )
+        kept = Kept(**request.model_dump(), attempts=[], events=events)
+        record = Mock(read=Mock(return_value=kept))
+        worker = Worker(record, lanes, host)
+        by = Witness(generation=generation, attempt=2)
+        heartbeat = Mock(side_effect=check_error)
+        with (
+            patch.object(ProductionStorage, "for_product", return_value=connection),
+            patch.object(TraefikProxy, "gate", new_callable=PropertyMock, return_value=gate),
+            patch.object(TraefikProxy, "heartbeat", heartbeat),
+            patch.object(Lanes, "read", return_value=reading),
+            patch.object(Lanes, "clean_up", return_value=[]),
+            patch.object(self.store, "released_product", return_value=description),
+        ):
+            self.assertTrue(worker.ended_or_left_open(request, 2, by, again=True))
+        return host, heartbeat, record
 
     def test_initial_release_refuses_a_checked_copy_of_displaced_production_data(self) -> None:
         lanes = object.__new__(BedLanes)

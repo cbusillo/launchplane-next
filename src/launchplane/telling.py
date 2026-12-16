@@ -10,6 +10,7 @@ from launchplane.steps import Action, Command, Event, Sent, Verb
 type Tell = Callable[[str, str | None], None]
 CAPACITY_CHECK: Final = "check deployment capacity for "
 UPDATE_DATA_LINE: Final = "update the data of "
+BOT_RESTART_REFUSED: Final = "check the restarted bot "
 
 
 OUTSIDE_READY: Final = "wait for the outside writer to stop: the release backup is checked"
@@ -49,6 +50,8 @@ class Witness:
     wait_for_read: Callable[[], None] | None = None
     capacity_checks: frozenset[str] = frozenset()
     previous_stops: tuple[str, ...] = ()
+    previous_starts: tuple[str, ...] = ()
+    failed_bot_restarts: frozenset[str] = frozenset[str]()
     outside_ready: bool = False
     outside_placed: bool = False
 
