@@ -54,7 +54,6 @@ class Witness:
     state_sent: bool = False
     outside_ready: bool = False
     outside_placed: bool = False
-    stopping: Callable[[], bool] = lambda: False
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

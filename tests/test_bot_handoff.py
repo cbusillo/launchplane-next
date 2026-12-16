@@ -437,11 +437,26 @@ def test_a_cancel_before_pickup_does_not_place_the_newly_arrived_bundle(tmp_path
     files.put_archive.assert_not_called()
 
 
-def test_a_stopping_worker_leaves_the_outside_wait_without_starting_anything(tmp_path: Path) -> None:
+def test_a_stopping_worker_records_the_outside_wait_without_starting_anything(tmp_path: Path) -> None:
     from launchplane.bot_handoff import take_outside_state
-    from launchplane.record import Interrupted
+    from launchplane.judge import Work
+    from launchplane.worker import Worker
 
     host, files = outside_host([tar_with({})])
-    with pytest.raises(Interrupted):
-        take_outside_state(tmp_path, host, RELEASE, Witness(stopping=lambda: True))
+    record, lanes = Mock(), Mock()
+    record.cancel_asked.return_value = False
+    worker = Worker(record, lanes, Mock())
+    request = Mock(
+        id=1, generation=GENERATION, product=RELEASE.product, lane=RELEASE.lane, work=Work.MOVE, build=RELEASE.build, run=None
+    )
+    witness = worker.witness_of(request, 1, lambda: True, again=False)
+
+    def move(*_args: object, **_kwargs: object) -> None:
+        worker.stop()
+        take_outside_state(tmp_path, host, RELEASE, witness)
+
+    lanes.move.side_effect = move
+    assert worker.ended_or_left_open(request, 1, witness, again=False)
+    assert record.leave_open.call_args.kwargs["waiting_for"] == "Host operator"
+    record.end.assert_not_called()
     files.put_archive.assert_not_called()
