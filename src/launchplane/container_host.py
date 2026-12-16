@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Set
+from collections.abc import Awaitable, Callable, Collection, Generator, Iterator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
@@ -828,6 +828,31 @@ class ContainerHost:
                         f"starting {starting}. Nothing was started."
                     )
 
+    # A testing key that can reach the live bot breaks testing's isolation whether or not the other lane runs now.
+    def refuse_shared_lane_identity(self, product: str, lane: str, private: dict[str, str]) -> None:
+        for other in self.other_lane_identities(product, lane):
+            for key, name in BOT_IDENTITY.items():
+                if key in other and hmac.compare_digest(other[key].encode(), private[key].encode()):
+                    raise ContainerHostRefused(
+                        f"The testing and production lanes of {product} share the {name}. Give testing its own before "
+                        "starting either. Nothing was started."
+                    )
+
+    def other_lane_identities(self, product: str, lane: str) -> Iterator[dict[str, str]]:
+        other = "testing" if lane == "production" else "production"
+        folder = private_files(other) / product / other
+        if not folder.is_dir():
+            return
+        for found in [folder] if other == "testing" else sorted(path for path in folder.iterdir() if path.is_dir()):
+            values: dict[str, str] = {}
+            for key in BOT_IDENTITY:
+                try:
+                    values[key] = (found / key).read_text().rstrip("\r\n")
+                except OSError, UnicodeError:
+                    continue
+            self.secrets.note(list(values.values()))
+            yield {key: value for key, value in values.items() if value}
+
     def bot_checkpoint(self, volume: str) -> bytes | None:
         with self.bot_files(volume) as reader:
             return self.container_file(reader, BOT_CHECKPOINT)
@@ -849,6 +874,7 @@ class ContainerHost:
         private = self.bot_inputs(target)
         production = target.lane == "production"
         volume = self.bot_volume(target.product, private, production=production)
+        self.refuse_shared_lane_identity(target.product, target.lane, private)
         self.refuse_running_identity(private, options.container)
         egress = self.bot_egress(target.product, target.lane, volume, options.container)
         settings = {BOT_SETTINGS_LABEL: target.run.bot_settings or INITIAL_BOT_SETTINGS} if production else {}
