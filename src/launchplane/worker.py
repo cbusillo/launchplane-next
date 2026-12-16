@@ -341,7 +341,6 @@ class Worker:
             state_sent=state_sent,
             outside_ready=outside_ready,
             outside_placed=outside_placed,
-            stopping=lambda: self.stopping,
             capacity_checks=(
                 frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
                 if kept

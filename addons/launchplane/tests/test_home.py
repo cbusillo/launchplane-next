@@ -32,6 +32,7 @@ from launchplane.running import InstanceAnswer, LaneAnswer, RunningAnswer
 
 from .. import decisions, event_intake, home, inventory, preview_idle, reports, requests
 from .. import models as lane_models
+from ..backups import Backup, BackupHealth, BackupReading
 from ..boundary import process_secrets
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
@@ -223,6 +224,35 @@ class TestHome(TransactionCase):
             row = next(row for row in self._dashboard()["rows"] if row["id"] == product.id)
             self.assertEqual(row["backup_status"], "Backup unread")
             self.assertEqual(row["testing"]["label"], "Backup overdue")
+
+    def test_testing_backup_stays_current_after_a_refresh_during_a_scheduled_release(self) -> None:
+        product = self._product("refreshed-while-scheduled")
+        product.write({"production_use": reports.LIVE, "description": {"database": {"image": "postgres:16"}}})
+        now = datetime.now(UTC)
+        receipts = records(self.env, Backup).create(
+            [
+                {
+                    "product_id": product.id,
+                    "snapshot": f"production@{copy}",
+                    "guid": copy,
+                    "facts": {"data_set": "production"},
+                    "captured_at": (now - ago).replace(tzinfo=None),
+                    "received_at": now.replace(tzinfo=None),
+                }
+                for copy, ago in (("reviewed", timedelta(hours=1)), ("restored", timedelta(minutes=5)))
+            ]
+        )
+        reviewed, restored = receipts
+        release = self._move(product, stands="waiting", invited_at=now.replace(tzinfo=None))
+        release["accepted_backup_id"] = reviewed
+        observed = inventory.read_hosts(self.env, set())
+        current = BackupReading(receipt_id=restored.ids[0], captured_at=now - timedelta(minutes=5), received_at=now)
+        with patch.object(
+            lane_models, "live_backups", return_value={product.id: BackupHealth(verified=[current], testing_replica_missing=False)}
+        ):
+            health = lane_models.data_health(product, observed)[product.ids[0]]
+            self.assertFalse(health.status)
+            self.assertTrue(health.backup_age)
 
     def _external_host(self, name: str = "external-host") -> models.BaseModel:
         with TemporaryDirectory() as root, patch.dict(os.environ, {"LAUNCHPLANE_CONTAINER_HOST_CREDENTIALS": root}):
