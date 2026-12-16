@@ -189,6 +189,39 @@ class TestPublishing(TransactionCase):
             )
         self.assertEqual(self.env["launchplane.request"].search_count([("product", "=", "site")]), 0)
 
+    def test_testing_source_event_reads_the_host_before_locking_review_or_lane(self) -> None:
+        from launchplane.git_host import Publication
+
+        def locks() -> object:
+            cursor = self.env.cr
+            cursor.execute(  # pyright: ignore[reportUnknownMemberType]
+                """
+                SELECT locktype, mode, classid, objid FROM pg_locks
+                WHERE pid = pg_backend_pid() AND locktype = 'advisory'
+                ORDER BY locktype, mode, classid, objid
+                """
+            )
+            return cursor.fetchall()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
+        before = locks()
+
+        def read_lane() -> LaneReading:
+            self.assertEqual(locks(), before)
+            return LaneReading("site", "testing", LaneRoute(None, None))
+
+        publication = Publication(7, 1, self.image)
+        asked = self.asked.model_copy(update={"run": publication.run})
+        admitted = self.store.keep(
+            asked,
+            self.env.uid,
+            None,
+            self.image,
+            Publisher(**self.source),
+            self.site.ids[0],
+            event=store.EventAdmission(publication, read_lane),
+        )
+        self.assertEqual(admitted.build, self.image)
+
     def test_source_move_waits_for_the_tester_and_does_not_replace_an_agents_move(self) -> None:
         store.set_testing_hold(self.env, self.site, True)
         with self.raises(Refused):
@@ -200,6 +233,33 @@ class TestPublishing(TransactionCase):
             self.event_move("testing")
         self.assertEqual(records(self.env, store.MoveRequest).browse(agent.id).stands, "waiting")
 
+    def test_source_event_retries_after_an_attempt_completes_during_the_host_read(self) -> None:
+        from launchplane.git_host import Publication
+
+        earlier = self.event_move("testing", run=6)
+        taken = self.store.take_up(earlier.id)
+        if taken is None:
+            raise AssertionError("The earlier testing move did not start.")
+        attempt = taken.attempt
+
+        def read_lane() -> LaneReading:
+            self.assertTrue(self.store.end(attempt, store.Stands.DONE, {"build": self.image}, None))
+            return LaneReading("site", "testing", LaneRoute(None, None))
+
+        publication = Publication(7, 1, self.image)
+        asked = self.asked.model_copy(update={"run": publication.run})
+        with self.raises(Refused):
+            self.store.keep(
+                asked,
+                self.env.uid,
+                None,
+                self.image,
+                Publisher(**self.source),
+                self.site.ids[0],
+                event=store.EventAdmission(publication, read_lane),
+            )
+        self.assertEqual(self.event_move("testing", run=7).run, 7)
+
     def test_a_source_testing_move_waits_if_staff_hold_testing_after_admission(self) -> None:
         request = self.event_move("testing")
         store.set_testing_hold(self.env, self.site, True)
@@ -210,6 +270,34 @@ class TestPublishing(TransactionCase):
         store.set_testing_hold(self.env, self.site, False)
         waiting.retry_at = False
         self.assertIsNotNone(self.store.take_up(request.id))
+
+    def test_source_event_does_not_read_an_unreachable_host_while_testing_is_held(self) -> None:
+        from launchplane.git_host import Publication
+
+        store.set_testing_hold(self.env, self.site, True)
+        publication = Publication(7, 1, self.image)
+        asked = self.asked.model_copy(update={"run": publication.run})
+
+        def unread() -> LaneReading:
+            raise AssertionError("The host was read while staff held testing.")
+
+        with self.raises(Refused):
+            self.store.keep(
+                asked,
+                self.env.uid,
+                None,
+                self.image,
+                Publisher(**self.source),
+                self.site.ids[0],
+                event=store.EventAdmission(publication, unread),
+            )
+
+    def test_source_event_waits_while_another_lane_of_a_single_instance_product_changes(self) -> None:
+        self.site["description"] = {"publisher": self.source, "single_instance": True, "port": 8787, "health_path": "/health"}
+        preview = self.event_move("preview-7")
+        self.assertIsNotNone(self.store.take_up(preview.id))
+        with self.raises(Refused):
+            self.event_move("testing")
 
     def test_source_replay_and_retirement_allow_the_same_build_after_reopening(self) -> None:
         from ..requests import MoveRequest
