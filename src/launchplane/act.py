@@ -148,6 +148,7 @@ class AskedGate(Protocol):
 
 class Proxy(Protocol):
     def is_running(self) -> bool: ...
+    def has_bridge_listener(self) -> bool: ...
     def start(self) -> None: ...
     def read(self) -> ProxySeen: ...
     def await_route(
@@ -644,6 +645,7 @@ class Lanes:
         product = self.operation_product(target.product, generation)
         if backup is not None and target.settings_revision != product.settings_revision:
             raise Stopped("The accepted release settings no longer match the requested settings.")
+        self.refuse_unusable_bridge(target, product)
         self.check_deployment_room(
             target.product,
             target.lane,
@@ -716,6 +718,21 @@ class Lanes:
         if deferred is not None:
             self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result
+
+    # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
+    def refuse_unusable_bridge(self, target: LaneBuild, product: Product) -> None:
+        if not product.bridge or target.lane != "production":
+            return
+        own = web_address_of(target.product, target.lane)
+        seen = self.proxy.read()
+        if other := next((address for address in seen.written if address != own and seen.route_of(address).bridge), None):
+            raise Stopped(f"Only one bot on a host may declare bridge, and {other} already does. Nothing was started.")
+        if seen.runs and not self.proxy.has_bridge_listener():
+            raise RefreshWaiting(
+                "The host's proxy has no port 8787 for bridge callers. Remove the launchplane-proxy container so Launchplane "
+                "starts it again; that briefly interrupts every lane on the host. Nothing was started.",
+                "Host operator",
+            )
 
     def settle_move(
         self, target: LaneBuild, product: Product, decide: Decide[MoveResult], take: Take, witness: Witness

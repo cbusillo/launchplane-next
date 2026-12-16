@@ -26,6 +26,7 @@ from launchplane.instance import BACK_SOON, Conflicting, LaneRoute, LoadedRoute,
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import (
     BRIDGE,
+    BRIDGE_LISTENER_URL,
     BRIDGE_SUFFIX,
     FROM_ROUTES_FILE,
     INSTANCE_HEADER,
@@ -135,6 +136,7 @@ class ProxyHost(HelperHost):
         self.reads_answer = True
         self.log = "error while building configuration"
         self.refused_commands: set[str] = set()
+        self.bridge_listener = True
 
     def load(self) -> None:
         self.loaded = loaded_from(self.files)
@@ -158,6 +160,10 @@ class ProxyHost(HelperHost):
             return result
         elif command[-1] == LOADED_ROUTES_URL:
             return CommandResult(exit_code=0, output=self.loaded) if self.reads_answer else CommandResult(1, "Connection refused")
+        elif command[-1] == BRIDGE_LISTENER_URL:
+            return (
+                CommandResult(0, "") if self.bridge_listener else CommandResult(1, "server returned error: HTTP/1.1 404 Not Found")
+            )
         else:
             answered = next(self.answers)
             return CommandResult(exit_code=0 if answered else 1, output="" if answered else "Connection refused")
@@ -764,3 +770,34 @@ def test_a_bridge_router_sending_callers_elsewhere_or_listening_publicly_is_repo
     host.loaded = json.dumps(loaded)
     with pytest.raises(ProxyError, match="bridge route"):
         lane_route(host, address)
+
+
+@pytest.mark.parametrize("status", ["disabled", "warning"])
+def test_a_declared_bridge_the_proxy_has_not_enabled_keeps_the_lane_from_reading_green(status: str) -> None:
+    from launchplane.instance import LaneReading
+    from launchplane.judge import Kind, route_findings
+
+    address = "production.bot.test"
+    host = ProxyHost({WEB_ADDRESS: "unrelated"})
+    proxy = TraefikProxy(host)
+    proxy.switch(address, GENERATION, 1, "bot", 8787, private=True, bridge=STUDIO)
+    lane = LaneReading("bot", "production", proxy.read().route_of(address))
+    assert not [finding for finding in route_findings(lane, private=True) if finding.kind is Kind.ROUTE_DISABLED]
+    loaded = json.loads(host.loaded)
+    loaded["routers"][f"{address}{BRIDGE_SUFFIX}{FROM_ROUTES_FILE}"]["status"] = status
+    host.loaded = json.dumps(loaded)
+    route = proxy.read().route_of(address)
+    assert is_loaded_as_written(route)
+    [disabled] = [
+        finding
+        for finding in route_findings(LaneReading("bot", "production", route), private=True)
+        if finding.kind is Kind.ROUTE_DISABLED
+    ]
+    assert "8787" in disabled.sentence
+
+
+def test_the_proxy_says_whether_it_listens_for_bridge_callers() -> None:
+    host = ProxyHost({WEB_ADDRESS: "unrelated"})
+    assert TraefikProxy(host).has_bridge_listener()
+    host.bridge_listener = False
+    assert not TraefikProxy(host).has_bridge_listener()

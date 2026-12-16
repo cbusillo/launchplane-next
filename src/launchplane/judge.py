@@ -574,7 +574,21 @@ def proxy_findings(lane: LaneReading) -> list[Found]:
                 )
             ]
         ),
+        *bridge_findings(route, web_address),
     ]
+
+
+def bridge_findings(route: LaneRoute, web_address: str) -> list[Found]:
+    loaded = route.loaded
+    if not route.bridge or not isinstance(loaded, LoadedRoute) or not is_loaded_as_written(route):
+        return []
+    if loaded.bridge == RouteStatus.ENABLED:
+        return []
+    why = (
+        f"The proxy reports the bridge of {web_address} on port 8787 {loaded.bridge or 'not loaded'}, so its callers reach "
+        "nothing. A proxy started before bots took bridge callers has no port 8787: remove it so Launchplane starts it again"
+    )
+    return [Found(Weight.WRONG, web_address, Kind.ROUTE_DISABLED, why)]
 
 
 def route_findings(lane: LaneReading, *, private: bool = False) -> list[Found]:

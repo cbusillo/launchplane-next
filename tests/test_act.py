@@ -682,3 +682,31 @@ def test_a_testing_bot_moves_while_the_production_bot_keeps_running() -> None:
     assert result.outcome == Outcome.SWITCHED
     assert proxy.host.instances["production"].state == InstanceState.RUNNING
     assert "stop production" not in proxy.host.actions
+
+
+BRIDGED_BOT = Product.model_validate({"single_instance": True, "health_path": "/health", "bridge": ["192.0.2.7"]})
+BOT_RELEASE = BUILD_B.model_copy(update={"lane": "production", "run": BRIDGED_BOT.run})
+
+
+def test_a_second_bot_declaring_bridge_on_one_host_is_refused_before_anything_starts() -> None:
+    proxy = PretendProxy(PretendHost())
+    proxy.bridges["production.other.test"] = ("192.0.2.8",)
+    proxy.written["production.other.test"] = "other-bot"
+    lanes = lanes_on(proxy, BRIDGED_BOT)
+    with pytest.raises(Stopped, match="Only one bot on a host"):
+        lanes.move(BOT_RELEASE, GENERATION, 1)
+    assert not proxy.host.instances
+
+
+def test_a_bridged_release_waits_for_the_host_operator_while_the_proxy_has_no_bridge_port() -> None:
+    from launchplane.act import RefreshWaiting
+
+    proxy = PretendProxy(PretendHost())
+    proxy.bridge_listener = False
+    lanes = lanes_on(proxy, BRIDGED_BOT)
+    with pytest.raises(RefreshWaiting, match="port 8787") as waiting:
+        lanes.move(BOT_RELEASE, GENERATION, 1)
+    assert waiting.value.actor == "Host operator"
+    assert not proxy.host.instances
+    proxy.bridge_listener = True
+    assert lanes.move(BOT_RELEASE, GENERATION, 1).outcome == Outcome.SWITCHED
