@@ -1393,18 +1393,16 @@ class RequestStore:
             return [as_request(row, links=links) for row in rows]
 
     def next_up(self) -> list[Request]:
+        from .release_reviews import reconcile_opening
+
+        reconcile_opening(self)
         with self.transaction() as env:
             rows = records(env, MoveRequest).search([*self.on_host(), ("stands", "in", ["working", "waiting"])], order="id")
             now = datetime.now(UTC).replace(tzinfo=None)
             heads = [next_on_lane(lane) for lane in rows.grouped(lambda r: (r.product, r.lane)).values()]
             ready = [row for row in heads if not row.retry_at or row.retry_at <= now]
             ready.sort(key=lambda row: (row.retry_at or row["create_date"], row.id))
-            result = [as_request(row) for row in ready]
-        if not result:
-            from .release_reviews import reconcile_opening
-
-            reconcile_opening(self)
-        return result
+            return [as_request(row) for row in ready]
 
     def turn(self, product: str, lane: str) -> AbstractContextManager[Held | None]:
         # noinspection PyUnnecessaryCast

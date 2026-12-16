@@ -426,8 +426,8 @@ def read_opening(intent: MoveRequest, build: str, *, inviting: bool) -> Opening:
         return Opening(number, reason="Could not confirm testing and production for a review.", actor="Testing operator", retry=True)
 
 
-def keep_latest_opening(row: MoveRequest, now: datetime) -> bool:
-    if not row.retry_at or row.retry_at > now:
+def keep_latest_opening(row: MoveRequest, *, due_by: datetime | None = None) -> bool:
+    if not row.retry_at or (due_by is not None and row.retry_at > due_by):
         return False
     latest = row.search(
         [("product_id", "=", row["product_id"].id), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False)],
@@ -441,22 +441,33 @@ def keep_latest_opening(row: MoveRequest, now: datetime) -> bool:
 
 
 def reconcile_opening(store: RequestStore) -> None:
+    try:
+        retry_due_opening(store)
+    except Exception as error:  # noqa: BLE001
+        _logger.warning("Could not retry opening a release review (%s). Lane work can continue.", type(error).__name__)
+
+
+def retry_due_opening(store: RequestStore) -> None:
     now = datetime.now(UTC).replace(tzinfo=None)
     with store.transaction() as env:
-        rows = records(env, MoveRequest)
-        row = rows.search(
+        due = records(env, MoveRequest).search(
             [*store.on_host(), ("stands", "=", Stands.DONE), ("saved_release_changes", "!=", False), ("retry_at", "<=", now)],
             order="retry_at,id",
-            limit=1,
         )
-        if not row:
-            return
-        number, name = row.ids[0], str(row.product)
-    with store.turn(name, "testing") as held, store.transaction() as env:
-        row = records(env, MoveRequest).browse(number)
-        if not held or not keep_latest_opening(row, now):
-            return
-        observed_after = store.last_turn_attempt(row["product_id"], "testing").id
+        candidates = [(row.ids[0], str(row.product)) for row in due]
+    for number, name in candidates:
+        with store.turn(name, "testing") as held, store.transaction() as env:
+            row = records(env, MoveRequest).browse(number)
+            if not held or not keep_latest_opening(row, due_by=now):
+                continue
+            retry = datetime.now(UTC).replace(tzinfo=None, microsecond=0) + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN)
+            row.retry_at = retry
+            observed_after = next(iter(store.last_turn_attempt(row["product_id"], "testing").ids), 0)
+        reopen_after_read(store, number, name, retry, observed_after)
+        return
+
+
+def reopen_after_read(store: RequestStore, number: int, name: str, retry: datetime, observed_after: int) -> None:
     with store.transaction() as env:
         row = records(env, MoveRequest).browse(number)
         opening = read_opening(row, str(row.build), inviting=True)
@@ -468,8 +479,13 @@ def reconcile_opening(store: RequestStore) -> None:
             review_lock(row["product_id"])
             lock_lane(env, name, "testing")
             lock_requests(row)
-            if keep_latest_opening(row, now) and store.last_turn_attempt(row["product_id"], "testing").id == observed_after:
-                save_opening(row, opening, store)
+            has_proof = opening.reading is not None or opening.refresh is not None
+            if (
+                (has_proof or row.retry_at == retry)
+                and keep_latest_opening(row)
+                and next(iter(store.last_turn_attempt(row["product_id"], "testing").ids), 0) == observed_after
+            ):
+                save_opening(row, opening, store, claimed_retry=retry)
 
 
 def notify_client(review: ReleaseReview, intent: MoveRequest) -> int | None:
@@ -579,11 +595,18 @@ def opened_review(review: ReleaseReview, intent: MoveRequest) -> dict[str, JsonV
     return {"review": review.ids[0]}
 
 
-def save_opening(row: MoveRequest, opening: Opening, store: RequestStore) -> None:
+def save_opening(row: MoveRequest, opening: Opening, store: RequestStore, *, claimed_retry: datetime | None = None) -> None:
     intent = records(row.env, MoveRequest).browse(opening.intent)
     if intent.stands != Stands.DONE or intent["product_id"] != row["product_id"]:
         return
-    result = store.gate.clean(opening_result(store, opening, intent))
+    result = opening_result(store, opening, intent)
+    if (
+        claimed_retry is not None
+        and intent.retry_at != claimed_retry
+        and not {"review", "standing_acceptance", "refresh"} & result.keys()
+    ):
+        return
+    result = store.gate.clean(result)
     client = intent["release_client_id"]
     intent.retry_at = (
         datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=SECONDS_BEFORE_TAKING_UP_AGAIN) if opening.retry else False

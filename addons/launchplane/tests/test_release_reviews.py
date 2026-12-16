@@ -1246,7 +1246,7 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(current_review["asked_by_id"], self.env.user)
         self.assertFalse(older._is_current())  # pyright: ignore[reportPrivateUsage]
 
-    def test_reconcile_opens_after_host_returns_and_replay_reports_the_decision(self) -> None:
+    def test_review_opening_retries_while_another_lane_is_working(self) -> None:
         records(self.env, ReleaseReview).browse(self.number).unlink()
         asked = Asked(
             product=str(self.product.name),
@@ -1261,14 +1261,43 @@ class TestReleaseReviews(HttpCase):
         self._finish_testing(row, ContainerHostError("Host temporarily gone"))
         self.assertTrue(row.retry_at)
         self.assertFalse(records(self.env, ReleaseReview).search([("product_id", "=", self.product.id)]))
-        row.retry_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        due = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        row.retry_at = due
+        other = records(self.env, Product).create(
+            {"name": "another-release", "client_id": self.client["partner_id"].id, "responsible_id": self.env.uid}
+        )
+        first = self.store.admit(asked.model_copy(update={"product": other.name}), self.env.uid, "first-retry")
+        earlier = records(self.env, MoveRequest).browse(first.id)
+        self._finish_testing(earlier, ContainerHostError("Host temporarily gone"))
+        earlier.retry_at = due - timedelta(seconds=1)
+        preview = self.store.admit(
+            Asked(product=asked.product, lane="preview-7", work=Work.MOVE, build=BUILD), self.env.uid, "busy-preview"
+        )
+        self.assertIsNotNone(self.store.take_up(preview.id))
+
+        def read_while_another_retry_starts(*_args: object, **_kwargs: object) -> ReleaseReading:
+            row.retry_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1)
+            return replace(self.reading, testing=str(row.generation))
+
+        def read_displaced_production(*_args: object, **_kwargs: object) -> ReleaseReading:
+            return replace(read_while_another_retry_starts(), original="displaced")
+
         with (
-            patch.object(self.store, "turn", return_value=nullcontext(True)),
-            patch.object(release_reviews, "observe", return_value=replace(self.reading, testing=str(row.generation))),
+            self.store.turn(str(other.name), "testing") as other_turn,
+            self.store.turn(asked.product, "preview-7") as preview_turn,
+            patch.object(release_reviews, "observe") as observe,
         ):
-            self.store.next_up()
+            self.assertIsNotNone(other_turn)
+            self.assertIsNotNone(preview_turn)
+            observe.side_effect = read_displaced_production
+            self.assertIn(preview.id, [request.id for request in self.store.next_up()])
+            self.assertTrue(row.retry_at, "A stale read cleared the newer retry.")
+            row.retry_at = due
+            observe.side_effect = read_while_another_retry_starts
+            self.assertIn(preview.id, [request.id for request in self.store.next_up()])
         replay = self.store.admit(asked, self.env.uid, "reconcile")
         result = (replay.answer or {})["release_review"]
+        self.assertIn("review", result)
         review = records(self.env, ReleaseReview).browse(result["review"])
         self.assertTrue(review["notice_id"])
         row.invalidate_recordset()
