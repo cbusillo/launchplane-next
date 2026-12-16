@@ -38,7 +38,9 @@ class ProductionStorage:
             registration = env["launchplane.lane.registration"].search(
                 [("product_id", "=", registered.id), ("name", "=", "production")], limit=1
             )
-            if assigned := registration["host_id"] or registered["host_id"]:
+            # A single-instance product keeps every lane on its own host (README decision 12).
+            shared = not registration and store.uses_exclusive_turn(registered)
+            if assigned := registration["host_id"] or (registered["host_id"] if shared else None):
                 host = host_connection(assigned)
                 return cls(host.address, host.storage_root, host.credentials, "executor", host)
         return None

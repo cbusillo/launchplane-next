@@ -3149,19 +3149,39 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(Stopped):
             lanes.move(LaneBuild(product=str(self.product.name), lane="production", build=BUILD), str(row.generation), 1)
 
-    def test_first_release_uses_the_products_host_without_a_hand_seeded_production_lane(self) -> None:
+    def _attached_product_host(self, prepared: Mock) -> models.BaseModel:
+        attached = prepared.return_value
+        attached.name = "bot-fixture"
+        attached.address = "tcp://bot.example:2376"
+        host = self.env["launchplane.host"].create({"name": attached.name})
+        self.product.write({"host_id": host.id})
+        return host
+
+    def test_first_bot_release_uses_the_products_host_without_a_hand_seeded_production_lane(self) -> None:
+        self.product["description"] = {"single_instance": True, "health_path": "/health", "port": 8787}
         with patch.object(Host, "prepared") as prepared:
-            attached = prepared.return_value
-            attached.name = "bot-fixture"
-            attached.address = "tcp://bot.example:2376"
-            host = self.env["launchplane.host"].create({"name": attached.name})
-            self.product.write({"host_id": host.id})
+            host = self._attached_product_host(prepared)
             storage = ProductionStorage.for_product(self.store, str(self.product.name))
-            self.assertIsNotNone(storage)
-            self.assertEqual(cast(ProductionStorage, storage).address, attached.address)
+            self.assertEqual(cast(ProductionStorage, storage).address, prepared.return_value.address)
+            review = records(self.env, ReleaseReview).browse(self.number)
+            proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
+            row = self.store.keep_accepted(review, proof, self.client.ids[0])
+            self.assertEqual(row["lane_id"]["host_id"], host)
+
+    def test_a_database_product_never_takes_its_testing_host_as_production(self) -> None:
+        with patch.object(Host, "prepared") as prepared:
+            self._attached_product_host(prepared)
+            self.assertIsNone(ProductionStorage.for_product(self.store, str(self.product.name)))
             review = records(self.env, ReleaseReview).browse(self.number)
             row = self.store.keep_accepted(review, self.proof, self.client.ids[0])
-            self.assertEqual(row["lane_id"]["host_id"], host)
+            self.assertFalse(row["lane_id"]["host_id"])
+
+    def test_a_registered_production_lane_keeps_its_own_host_assignment(self) -> None:
+        self.product["description"] = {"single_instance": True, "health_path": "/health", "port": 8787}
+        self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": "production"})
+        with patch.object(Host, "prepared") as prepared:
+            self._attached_product_host(prepared)
+            self.assertIsNone(ProductionStorage.for_product(self.store, str(self.product.name)))
 
     def _checked_release(self, review: ReleaseReview, proof: ReleaseInvitation, data_set: str | None) -> MoveRequest:
         review.write({"decision": "accept", "decided_by_id": self.client.id, "decided_at": proof.invited_at.replace(tzinfo=None)})
