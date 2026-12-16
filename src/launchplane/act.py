@@ -66,7 +66,18 @@ from launchplane.steps import (
     Stop,
     TooLate,
 )
-from launchplane.telling import CAPACITY_CHECK, NOBODY, OF_A_PART, TO_PUT_BACK, Said, Witness, named, observed_for_deletion, told
+from launchplane.telling import (
+    BOT_RESTART_REFUSED,
+    CAPACITY_CHECK,
+    NOBODY,
+    OF_A_PART,
+    TO_PUT_BACK,
+    Said,
+    Witness,
+    named,
+    observed_for_deletion,
+    told,
+)
 from launchplane.test_settings import TestEndpoint
 
 MOST_STEPS: Final = 50
@@ -804,6 +815,7 @@ class Lanes:
     def verify_restarted_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
         result = self.check(product.check(previous.container), with_log=False)
         if isinstance(result, steps.CheckRefused):
+            by.tell(f"{BOT_RESTART_REFUSED}{previous.container}", result.report)
             by.hold()
             self.host.stop_part(previous.container, by)
             raise Stopped(f"The earlier build also failed its heartbeat on current data. {result.report}")

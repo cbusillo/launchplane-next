@@ -1256,22 +1256,34 @@ class BedLanes(Lanes):
         previous = current_production(lane)
         if previous.container != original or (previous.state is InstanceState.RUNNING and original not in by.previous_starts):
             return None
-        description = self.store.released_product(previous)
-        if not description.single_instance:
-            raise NeedsOperator("Confirm the original production bot's release before restarting it.")
+        if original in by.failed_bot_restarts:
+            if previous.state is not InstanceState.STOPPED:
+                by.hold()
+                production.host.stop_part(original, by)
+            return "The earlier production bot failed its heartbeat on current data. The Director decides how to recover it."
         try:
-            match previous.state:
-                case InstanceState.STOPPED:
-                    production.resume_writer(previous, description, by)
-                case InstanceState.RUNNING:
-                    production.verify_restarted_writer(previous, description, by)
-                case _:
-                    raise RefreshWaiting("Waiting to confirm whether the original production bot is running.", "Production operator")
+            self.recover_bot_writer(production, lane, previous, by)
         except Waiting:
             raise
         except (Stopped, ContainerHostRefused) as error:
             return f"The original production bot could not be recovered. The Director decides how to recover it. {error}"
         return None
+
+    def recover_bot_writer(self, production: Lanes, lane: LaneReading, previous: RunningInstance, by: Witness) -> None:
+        description = self.store.released_product(previous)
+        if not description.single_instance:
+            raise NeedsOperator("Confirm the original production bot's release before restarting it.")
+        match previous.state:
+            case InstanceState.STOPPED:
+                production.resume_writer(previous, description, by)
+            case InstanceState.RUNNING:
+                if lane.background_services or any(
+                    part.container != previous.container and part.state is not InstanceState.STOPPED for part in lane.instances
+                ):
+                    raise NeedsOperator("Confirm the original production bot is the only writer before checking its heartbeat.")
+                production.verify_restarted_writer(previous, description, by)
+            case _:
+                raise RefreshWaiting("Waiting to confirm whether the original production bot is running.", "Production operator")
 
     @contextmanager
     def production_lane(self, product: str, generation: str) -> Generator[Lanes | None]:

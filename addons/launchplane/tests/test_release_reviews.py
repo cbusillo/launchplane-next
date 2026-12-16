@@ -2606,7 +2606,16 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
         self.assertIn("The fixture heartbeat failed", record.end.call_args.args[3])
 
-    def _refuse_bot(self, *, restart_sent: bool = False, check_error: Exception | None = None) -> tuple[Mock, Mock, Mock]:
+    def test_cleanup_does_not_restart_the_bot_after_the_move_already_refused_its_heartbeat(self) -> None:
+        host, heartbeat, record = self._refuse_bot(already_failed=True)
+        host.start_part.assert_not_called()
+        heartbeat.assert_not_called()
+        self.assertEqual(record.end.call_args.args[1], Stands.FAILED)
+        self.assertIn("failed its heartbeat on current data", record.end.call_args.args[3])
+
+    def _refuse_bot(
+        self, *, restart_sent: bool = False, already_failed: bool = False, check_error: Exception | None = None
+    ) -> tuple[Mock, Mock, Mock]:
         from launchplane.act import Lanes
         from launchplane.gate import Answer
         from launchplane.instance import OnHost, ProxySeen, Reading
@@ -2615,6 +2624,7 @@ class TestReleaseReviews(HttpCase):
         from launchplane.record import Kept
         from launchplane.record import Reply as CommandReply
         from launchplane.steps import Command
+        from launchplane.telling import BOT_RESTART_REFUSED
 
         row = self._accept_release()
         generation = str(row.generation)
@@ -2666,6 +2676,16 @@ class TestReleaseReviews(HttpCase):
         if restart_sent:
             start = Command(verb="start", container=original.container)
             events.append(stop.model_copy(update={"id": 2, "did": start.line, "command": start, "outcome": None}))
+        if already_failed:
+            events.append(
+                RequestEvent(
+                    id=3,
+                    at=datetime.now(UTC),
+                    attempt=2,
+                    did=f"{BOT_RESTART_REFUSED}{original.container}",
+                    error="The fixture bot failed its recovery heartbeat.",
+                )
+            )
         kept = Kept(**request.model_dump(), attempts=[], events=events)
         record = Mock(read=Mock(return_value=kept))
         worker = Worker(record, lanes, host)

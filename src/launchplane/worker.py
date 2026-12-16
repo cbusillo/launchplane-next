@@ -32,6 +32,7 @@ from launchplane.steps import (
     Verb,
 )
 from launchplane.telling import (
+    BOT_RESTART_REFUSED,
     CAPACITY_CHECK,
     LOOKS,
     NOBODY,
@@ -195,6 +196,18 @@ def parts_commanded(kept: Kept | None, verb: Verb) -> tuple[str, ...]:
         )
         if kept
         else ()
+    )
+
+
+def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
+    return (
+        frozenset(
+            event.did.removeprefix(BOT_RESTART_REFUSED)
+            for event in kept.events
+            if event.error is not None and event.did.startswith(BOT_RESTART_REFUSED)
+        )
+        if kept
+        else frozenset[str]()
     )
 
 
@@ -398,7 +411,12 @@ class Worker:
     def cleaned_up(self, request: int, came_to: Ending, lane: tuple[str, str, str, int], witness: Witness) -> Ending:
         if lane[1] == "production":
             kept = self.record.read(request)
-            witness = replace(witness, previous_stops=parts_commanded(kept, "stop"), previous_starts=parts_commanded(kept, "start"))
+            witness = replace(
+                witness,
+                previous_stops=parts_commanded(kept, "stop"),
+                previous_starts=parts_commanded(kept, "start"),
+                failed_bot_restarts=failed_bot_restarts(kept),
+            )
         try:
             left = "; ".join(self.lanes.clean_up(*lane, witness, logins=not came_to.write_refused))
         except LoginRemovalRefused as error:
