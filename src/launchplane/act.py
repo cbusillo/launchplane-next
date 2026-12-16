@@ -712,9 +712,7 @@ class Lanes:
                 deferred = event
             return event
 
-        result = self.settle_move(
-            target, product, next_step, take_step, witness, ran=(generation, attempt), earlier=original
-        )
+        result = self.settle_move(target, product, next_step, take_step, witness, ran=(generation, attempt), earlier=original)
         if deferred is not None:
             self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result
