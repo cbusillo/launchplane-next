@@ -280,7 +280,7 @@ def publish_review(
             ],
             limit=1,
         )
-        if decided and reusable_decision(decided, pending, baseline) and not decided._superseded():  # pyright: ignore[reportPrivateUsage]
+        if decided and reusable_decision(decided, pending, baseline, intent) and not decided._superseded():  # pyright: ignore[reportPrivateUsage]
             return decided
     if (
         pending
@@ -320,16 +320,16 @@ def publish_review(
     return review
 
 
-def reusable_decision(review: ReleaseReview, current: ReleaseReview, baseline: MoveRequest) -> bool:
+def reusable_decision(review: ReleaseReview, current: ReleaseReview, baseline: MoveRequest, intent: MoveRequest) -> bool:
     if review["reopened_review_id"]:
         return False
     if review.decision == "reject":
         return True
     move = review._request()  # pyright: ignore[reportPrivateUsage]
     if not uses_standing_acceptance(review):
-        if move.stands in (Stands.WAITING, Stands.WORKING) or (
-            move.stands == Stands.DONE and move.release_verdict == Verdict.COMMITTED
-        ):
+        if not is_new_release_intent(intent, move):
+            return True
+        if move.stands == Stands.DONE and move.release_verdict == Verdict.COMMITTED:
             return True
         if not can_retry_before_switch(move):
             return False
@@ -566,7 +566,7 @@ def opening_result(store: RequestStore, opening: Opening, intent: MoveRequest) -
             if uses_standing_acceptance(review):
                 return release_with_standing_acceptance(store, review, opening.reading)
             if review.decision == "accept":
-                retry_accepted_release(store, review)
+                retry_accepted_release(store, review, intent)
                 return decision_state(review, env)
     except ReviewNotReady as error:
         return {"waiting": str(error), "next_actor": error.actor}
@@ -583,9 +583,17 @@ def can_retry_before_switch(row: MoveRequest) -> bool:
     return row.stands == Stands.CANCELLED and (row.release_verdict == Verdict.ABANDONED or not row["attempt_ids"])
 
 
-def retry_accepted_release(store: RequestStore, review: ReleaseReview) -> None:
+def is_new_release_intent(intent: MoveRequest, previous: MoveRequest) -> bool:
+    if not previous:
+        return True
+    asked = intent["create_date"]
+    ended = previous.ended_at
+    return intent.ids[0] > previous.ids[0] and isinstance(asked, datetime) and isinstance(ended, datetime) and asked > ended
+
+
+def retry_accepted_release(store: RequestStore, review: ReleaseReview, intent: MoveRequest) -> None:
     previous = decision_request(review)
-    if review.temporary_hotfix or not can_retry_before_switch(previous):
+    if review.temporary_hotfix or not can_retry_before_switch(previous) or not is_new_release_intent(intent, previous):
         return
     if refusal := review._refusal(accepting=True):  # pyright: ignore[reportPrivateUsage]
         raise ReviewNotReady(refusal, refusal_actor(refusal))
