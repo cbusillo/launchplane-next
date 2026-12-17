@@ -52,11 +52,7 @@ def serving(target: LaneBuild = BUILD_A, source: str | None = None) -> tuple[Lan
     return lanes, proxy, proxy.written[web_address_of(target.product, target.lane)]
 
 
-@pytest.mark.parametrize("refuse", [None, "overlay", "seal", "plain"])
-def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: pytest.MonkeyPatch, refuse: str | None) -> None:
-    lanes, proxy, old = serving()
-    original = proxy.host.instances[old].data_set
-    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK_UPDATING.settings_revision})
+def mount_release_overlays(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy) -> None:
     copy_data = proxy.host.clone_data_set
 
     def make_overlay(step: CloneDataSet) -> None:
@@ -65,6 +61,49 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
         proxy.host.data_sets[step.destination] = mounted.model_copy(update={"overlay_state": "mounted"})
 
     monkeypatch.setattr(proxy.host, "clone_data_set", make_overlay)
+
+
+def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, _ = serving()
+    mount_release_overlays(monkeypatch, proxy)
+    first_release = lanes.move(BUILD_B, GENERATION, 1, first())
+    second_release = lanes.move(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1))
+    first_instance = first_release.container_receiving_visitors
+    second_instance = second_release.container_receiving_visitors
+
+    assert first_release.outcome is second_release.outcome is Outcome.SWITCHED
+    assert first_release.data_set == second_release.data_set
+    assert isinstance(first_instance, str)
+    assert isinstance(second_instance, str)
+    assert login_of(first_instance) != login_of(second_instance)
+
+
+def test_an_overlay_update_carries_the_source_data_set_whose_logins_must_survive(monkeypatch: pytest.MonkeyPatch) -> None:
+    lanes, proxy, old = serving()
+    mount_release_overlays(monkeypatch, proxy)
+    source = proxy.host.instances[old].data_set
+    uses: list[DataSetUse] = []
+    run_once = proxy.host.run_once
+
+    def note_update(update: Update, by: Witness) -> CommandResult:
+        uses.append(update.use)
+        return run_once(update, by)
+
+    monkeypatch.setattr(proxy.host, "run_once", note_update)
+    result = lanes.move(BUILD_B, GENERATION, 1, first())
+
+    assert result.outcome is Outcome.SWITCHED
+    assert source is not None
+    [use] = uses
+    assert use.data_set != source and use.release_copy_of == source
+
+
+@pytest.mark.parametrize("refuse", [None, "overlay", "seal", "plain"])
+def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: pytest.MonkeyPatch, refuse: str | None) -> None:
+    lanes, proxy, old = serving()
+    original = proxy.host.instances[old].data_set
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK_UPDATING.settings_revision})
+    mount_release_overlays(monkeypatch, proxy)
     operation = proxy.host.overlay_step
     wait = Mock()
 

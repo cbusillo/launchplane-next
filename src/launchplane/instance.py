@@ -161,6 +161,10 @@ class DataSet(BaseModel, frozen=True):
     commit_seen: bool | Unread | None = None
 
     @property
+    def release_copy_of(self) -> str | None:
+        return self.copy_of if self.release_copy else None
+
+    @property
     def writers_stopped(self) -> bool:
         return not self.initializer and all(database.state == InstanceState.STOPPED for database in self.databases)
 
@@ -223,6 +227,7 @@ class DataSetUse:
     database_container: str
     files: str | None = None
     database_address: str | None = None
+    release_copy_of: str | None = None
 
 
 # What the gate has decided for a generation, and the only thing it is told apart by from then on.
