@@ -462,7 +462,7 @@ def test_checking_for_a_writer_reads_no_storage_so_the_handoff_fits_the_resume_w
     host.read_for_move.return_value = OnHost(instances=[], data_sets=[], background_services=[])
     lanes = Lanes(host, Mock(), lambda _: BOT)
     lanes.writer("bot", "production")
-    lanes.previous_writer("bot", "production", Witness(previous_stops=("testing",)))
+    lanes.previous_writer("bot", "production", GENERATION, Witness(previous_stops=("testing",)))
     assert [call.kwargs for call in host.read_for_move.call_args_list] == [{"storage": False}, {"storage": False}]
 
 
