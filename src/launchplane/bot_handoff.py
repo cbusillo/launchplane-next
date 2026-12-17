@@ -122,7 +122,10 @@ def settle_outside_state(archive: bytes, manifest: dict[str, str], host: Contain
     if digests(contents(placed)) != manifest:
         raise Stopped("The production bot's files do not match the outside writer's snapshot. Nothing was started.")
     if why := why_not_writable(placed):
-        raise Stopped(f"The production bot's placed files are not usable. {why} Nothing was started.")
+        raise Stopped(
+            f"The production bot's placed files are not usable. {why} Nothing was started. Remove the volume {volume} on the "
+            "host and request the release again."
+        )
 
 
 def volume_archive(host: ContainerHost, volume: str) -> bytes:
