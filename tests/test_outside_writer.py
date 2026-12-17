@@ -1,5 +1,7 @@
 import io
 import json
+import shutil
+import subprocess
 import tarfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -49,12 +51,25 @@ class ProxmoxHost:
         self.aside: list[str] = []
         self.mount = b"guests/ct/subvol-117-disk-0 / zfs"
         self.keys = {"DISCORD_TOKEN": "live-token", "DISCORD_BLUE_GUILD_ID": "1"}
+        self.settings = snapshots / "settings" / "bot"
+        self.write_keys("\n")
         self.labels: dict[str, str] | None = {TESTING_STATE: "bot", "launchplane.production-binding": state_binding(self.keys)}
         self.mountpoint = str(snapshots)
         self.fence_holds = True
 
+    def write_keys(self, ending: str) -> None:
+        bundle = self.settings / "production" / "initial"
+        bundle.mkdir(parents=True, exist_ok=True)
+        for name, value in self.keys.items():
+            (bundle / name).write_text(value + ending)
+
     def run(self, command: Sequence[str], given: bytes | None) -> bytes:
         self.sent.append(command[-1] if command[0] == "pct" and command[1] == "exec" else " ".join(command[:2]))
+        if command[:2] == ["pct", "exec"] and command[-1].startswith("for found in "):
+            # The control guest's own shell reads its settings folder.
+            return subprocess.run(command[-3:], capture_output=True, check=True).stdout if command[2] == "300" else b""  # noqa: S603 the script under test
+        if command[:2] == ["pct", "exec"] and command[-1].startswith("docker volume inspect --format '{{json .Labels}}'"):
+            return json.dumps(self.labels if command[2] == "301" else None).encode()
         if command[:2] == ["pct", "snapshot"]:
             root = self.snapshots / ".zfs" / "snapshot" / command[3] / STATE.lstrip("/")
             for name, data in self.final.items():
@@ -79,8 +94,6 @@ class ProxmoxHost:
             "tar --numeric-owner -C /srv": lambda: self.live,
             "tar --numeric-owner -C /var": lambda: state_tar(FILES | {"guilds/2.json": b"written by the new bot"}),
             "if test -e": lambda: self.set_aside(script),
-            "for found in /opt/launchplane/production-settings/bot/production/*/": lambda: self.settings(),
-            "docker volume inspect --format '{{json .Labels}}'": lambda: json.dumps(self.labels).encode(),
             'touch "$(docker volume inspect': self.fence,
             "test -f": lambda: b"fenced" if self.fenced and self.fence_holds else b"",
             "docker ps -q --filter label=launchplane.product": self.candidates.encode,
@@ -101,9 +114,6 @@ class ProxmoxHost:
         elif "=1" in script:
             self.replicas = 1
         return b""
-
-    def settings(self) -> bytes:
-        return f"{self.keys['DISCORD_TOKEN']}\t{self.keys['DISCORD_BLUE_GUILD_ID']}\n".encode() if self.keys else b""
 
     def fence(self) -> bytes:
         self.fenced = True
@@ -260,20 +270,20 @@ def back(tmp_path: Path, product: str = "bot", folder: str = FOLDER) -> list[str
     ]
 
 
-def returned(proxmox: ProxmoxHost, tmp_path: Path, *extra: str) -> dict[str, object]:
+def returned(proxmox: ProxmoxHost, tmp_path: Path, product: str = "bot", folder: str = "") -> dict[str, object]:
     host = ticking()
     host.run = proxmox.run
-    return return_to_writer(host, parsed(back(tmp_path, *extra)))
+    return return_to_writer(host, parsed(back(tmp_path, product, folder or str(proxmox.settings / "outside-writer"))))
 
 
 @pytest.mark.parametrize(
     ("product", "folder", "mismatch"),
     [
-        ("bot", FOLDER, "a rehearsal volume bound to other keys"),
-        ("bot", FOLDER, "no production volume on the guest"),
-        ("bot", FOLDER, "a volume of another product"),
-        ("bot", FOLDER, "a control guest without the settings"),
-        ("other", FOLDER, ""),
+        ("bot", "", "a rehearsal volume bound to other keys"),
+        ("bot", "", "no production volume on the guest"),
+        ("bot", "", "a volume of another product"),
+        ("bot", "", "a control guest without the settings"),
+        ("other", "", ""),
         ("bot", "/opt/launchplane/production-settings/other/outside-writer", ""),
         ("bot", "/opt/launchplane/production-settings/bot/production", ""),
     ],
@@ -291,11 +301,19 @@ def test_return_changes_nothing_unless_the_folder_product_and_bot_guest_belong_t
         "a volume of another product": labels | {TESTING_STATE: "other"},
     }.get(mismatch, labels)
     if mismatch == "a control guest without the settings":
-        proxmox.keys = {}
+        shutil.rmtree(proxmox.settings / "production")
     with pytest.raises(Refused, match="Nothing was changed"):
         returned(proxmox, tmp_path, product, folder)
     assert not proxmox.aside and not proxmox.fenced and proxmox.replicas == 0
     assert not any(sent.startswith(("touch", "docker stop")) for sent in proxmox.sent)
+
+
+def test_return_reads_keys_saved_with_windows_line_endings_as_launchplane_does(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.write_keys("\r\n")
+    returned(proxmox, tmp_path)
+    assert proxmox.fenced and proxmox.replicas == 1
 
 
 def test_return_never_restarts_the_writer_unless_the_fence_reads_back_on_the_bots_state(tmp_path: Path) -> None:

@@ -218,7 +218,7 @@ def require_same_bot(host: Host, control: str, bot: str, product: str, folder: s
     read = (
         f"for found in {settings}/production/*/ {settings}/production.returned-*/*/; do "
         'if test -f "$found/DISCORD_TOKEN" && test -f "$found/DISCORD_BLUE_GUILD_ID"; then '
-        'printf "%s\\t%s\\n" "$(cat "$found/DISCORD_TOKEN")" "$(cat "$found/DISCORD_BLUE_GUILD_ID")"; fi; done'
+        'printf "%s\\t%s\\n" "$(tr -d "\\r" <"$found/DISCORD_TOKEN")" "$(tr -d "\\r" <"$found/DISCORD_BLUE_GUILD_ID")"; fi; done'
     )
     keys = [line.split("\t") for line in host.text(control, read).splitlines()]
     bindings = {hmac.digest(pair[0].encode(), pair[1].encode(), "sha256").hex() for pair in keys if len(pair) == 2}
@@ -228,8 +228,7 @@ def require_same_bot(host: Host, control: str, bot: str, product: str, folder: s
     if labels.get(STATE_LABEL) != product or labels.get(BINDING_LABEL) not in bindings:
         raise Refused(
             f"Guest {bot} holds no production state of {product} bound to the keys in {where.parent} on guest {control}. "
-            "Nothing was changed. If the release is still waiting for the stopped writer's files, nothing was placed: "
-            "cancel the release in Launchplane, then start the writer with docker service scale."
+            "Nothing was changed. Check the product, the folder and both guests."
         )
 
 
