@@ -13,6 +13,7 @@ activating=$PWD/offline-backups/activating
 runner=$PWD/offline-backups/runner
 release_status=$PWD/private/release-status
 backup_receipt=$PWD/offline-backups/control-backup
+backup_container=launchplane-control-backup
 
 read_upgrade() {
     marker=$activating
@@ -135,14 +136,14 @@ require_control_backup() {
     if [[ ! -f $helper ]]; then helper=production/control-backup.py; fi
     healthy=$(production_files healthy-images "$PWD/offline-backups") || healthy=
     flock -u 9
-    docker run --rm -i --pull never --init --name launchplane-control-backup --entrypoint /venv/bin/python \
+    docker run --rm -i --pull never --init --name "$backup_container" --entrypoint /venv/bin/python \
         --mount "type=bind,source=$PWD/executor-tls/proxmox.token,target=/run/launchplane/proxmox.token,readonly" \
         --mount "type=bind,source=$PWD/executor-tls/control,target=/run/launchplane/control,readonly" \
         -e LAUNCHPLANE_PROXMOX_TOKEN_FILE=/run/launchplane/proxmox.token \
         "$source_image" - "$host" "$source_image" "$candidate" "${settings%% *}" \
         "$database" "$files" "$generation" "$task" "$healthy" < "$helper" 9>&- |
         read_backup_output "$key" "$generation" 9>&- || result=$?
-    if (( result == 125 )); then result=75; fi
+    if (( result == 125 )) && [[ -n $(docker ps -aq --filter "name=^/$backup_container$") ]]; then result=75; fi
     if (( result == 0 )); then rm -f "$backup_receipt"; fi
     take_lock
     if read_upgrade; then return 75; fi
@@ -157,6 +158,19 @@ require_control_backup() {
         mark_backup_refused
     fi
     return "$result"
+}
+
+clear_backup_container() {
+    local found
+    found=$(docker ps -a --filter "name=^/$backup_container$" --format '{{.ID}} {{.State}}') || return
+    case "$found" in
+        "") return ;;
+        *" created"|*" exited") docker rm "${found%% *}" >/dev/null ;;
+        *)
+            echo 'Waiting for the previous control backup check to finish.'
+            return 75
+            ;;
+    esac
 }
 
 save_backup_receipt() {
@@ -247,6 +261,7 @@ else
         exit 1
     fi
     if "$production_release"; then
+        clear_backup_container
         if ! control_data_paths; then
             if [[ -d executor-tls/control ]]; then mark_backup_refused; fi
             exit 1

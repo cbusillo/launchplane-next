@@ -40,6 +40,11 @@ case "$1:$*" in
     compose:*"ps -aq door") echo door ;;
     compose:*"ps -q db") echo db ;;
     compose:*"ps -q worker") echo worker ;;
+    ps:*"name=^/launchplane-control-backup$"*)
+        if [[ -n ${BACKUP_CONTAINER:-} ]]; then
+            if [[ "$2" == -aq ]]; then echo previous; else echo "previous $BACKUP_CONTAINER"; fi
+        fi ;;
+    rm:"rm previous") ;;
     inspect:*'.Mounts'*'/volumes/data/filestore'*) echo "$MOUNT_ROOT/filestore" ;;
     inspect:*'.Mounts'*'/var/lib/postgresql/data'*) echo "$MOUNT_ROOT/database" ;;
     inspect:*'State.StartedAt'*'State.FinishedAt'*)
@@ -162,7 +167,7 @@ esac
 
 @pytest.mark.parametrize(
     ("backup_exit", "web_restarted", "delay"),
-    [(1, False, False), (75, False, True), (125, False, True), (1, True, True), (0, True, True)],
+    [(1, False, False), (75, False, True), (125, False, False), (1, True, True), (0, True, True)],
 )
 def test_unfinished_pbs_backup_leaves_the_control_site_open(
     pbs_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, web_restarted: bool, delay: bool
@@ -173,7 +178,7 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
     if web_restarted:
         monkeypatch.setenv("RESTART_ON_EXEC", "1")
     result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
-    assert result.returncode == (75 if delay else 1)
+    assert result.returncode == (75 if delay else backup_exit)
     assert not list((installed_control / "offline-backups").glob("upgrade-*"))
     assert not (installed_control / "offline-backups/pending").exists()
     calls = (installed_control / "calls").read_text().splitlines()
@@ -209,6 +214,22 @@ def test_changed_control_backup_binding_does_not_reuse_the_previous_task(pbs_con
     (pbs_control / "executor-tls/control/guest.json").write_text('{"vmid": 302}')
     assert upgrade(*args).returncode == 75
     assert not (pbs_control / "private/release-status/needs-person").exists()
+
+
+def test_control_release_waits_for_a_running_backup_and_clears_a_never_started_check(
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = pbs_control / "calls"
+    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+    monkeypatch.setenv("BACKUP_CONTAINER", "running")
+
+    assert upgrade(*args).returncode == 75
+    assert "run --rm" not in calls.read_text()
+
+    monkeypatch.setenv("BACKUP_CONTAINER", "created")
+    assert upgrade(*args).returncode == 75
+    commands = calls.read_text()
+    assert commands.index("rm previous\n") < commands.index("run --rm")
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
