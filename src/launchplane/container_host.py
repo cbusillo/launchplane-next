@@ -918,12 +918,12 @@ class ContainerHost:
         volume = self.bot_volume(target.product, private, production=production)
         self.refuse_shared_lane_identity(target.product, target.lane, private)
         self.refuse_running_identity(private, options.container)
-        egress = self.bot_egress(target.product, target.lane, volume, options.container)
-        settings = {BOT_SETTINGS_LABEL: target.run.bot_settings or INITIAL_BOT_SETTINGS} if production else {}
         image = checked(DOCKER_IMAGE_DETAILS, self.client.images.get(target.build).attrs, "description of the bot image").config
         start = [*(image.entrypoint or []), *(options.command or image.command or [])]
         if not start:
             raise ContainerHostRefused(f"The bot build {target.build} names no command to start. Nothing was started.")
+        egress = self.bot_egress(target.product, target.lane, volume, options.container)
+        settings = {BOT_SETTINGS_LABEL: target.run.bot_settings or INITIAL_BOT_SETTINGS} if production else {}
         return replace(
             options,
             entrypoint=list(FRESH_BOT_START),
@@ -1523,6 +1523,8 @@ class ContainerHost:
                     environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "bot identity").config.environment or []
                     if any(variable_value(environment, key) != value for key, value in private.items()):
                         raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
+                    if found.attrs.get("Config", {}).get("Entrypoint") != list(FRESH_BOT_START):
+                        raise ContainerHostRefused(f"{container} would not start fresh. Replace it with a new move of its build.")
                     if found.status in STOPPED:
                         self.refuse_shared_lane_identity(product, lane, private)
                         self.refuse_running_identity(private, container)
