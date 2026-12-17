@@ -16,6 +16,7 @@ from launchplane.outside_writer import MOST_STATE_BYTES, WRITER_STATE, Host, Ref
 
 STATE = "/srv/writer/state"
 FOLDER = "/opt/launchplane/production-settings/bot/outside-writer"
+DISCORD_BLUE = "ghcr.io/cbusillo/discord-blue:main@sha256:" + "0" * 64
 FILES = {".discord-blue-handover.json": b"session", "guilds/1.json": b"state"}
 
 
@@ -59,10 +60,8 @@ class ProxmoxHost:
         self.labels: dict[str, str] | None = {TESTING_STATE: "bot", "launchplane.production-binding": state_binding(self.keys)}
         self.mountpoint = str(snapshots)
         self.fence_holds = True
-        self.spec: dict[str, object] = {
-            "Image": "ghcr.io/cbusillo/discord-blue:main@sha256:" + "0" * 64,
-            "Mounts": [{"Type": "bind", "Source": STATE, "Target": WRITER_STATE}],
-        }
+        self.image = DISCORD_BLUE
+        self.mounts = [("bind", STATE, WRITER_STATE)]
         self.shape: Callable[[Path], None] = lambda _root: None
 
     def write_keys(self, ending: str) -> None:
@@ -94,7 +93,8 @@ class ProxmoxHost:
         if script in self.failing:
             raise Refused(f"{script} failed")
         answers = {
-            "docker service inspect --format '{{json .Spec.TaskTemplate.ContainerSpec}}'": lambda: json.dumps(self.spec).encode(),
+            "docker service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}'": self.image.encode,
+            "docker service inspect --format '{{range": lambda: "".join("\t".join(mount) + "\n" for mount in self.mounts).encode(),
             "stat -c %u:%g": lambda: b"1000:1000",
             "docker service inspect --format '{{.Spec.Name}}'": lambda: b"writer",
             "docker service inspect --format '{{.Spec.Mode": lambda: str(self.replicas).encode(),
@@ -195,19 +195,19 @@ def test_the_writers_state_folder_is_the_one_launchplanes_bots_mount() -> None:
 
 
 @pytest.mark.parametrize(
-    ("spec", "refusal"),
+    ("image", "mounts", "refusal"),
     [
-        ({"Image": "ghcr.io/cbusillo/other-bot@sha256:" + "0" * 64}, "not Discord Blue"),
-        ({"Mounts": [{"Type": "bind", "Source": "/srv/other/state", "Target": WRITER_STATE}]}, "not /srv/writer/state"),
-        ({"Mounts": [{"Type": "bind", "Source": STATE, "Target": "/data"}]}, "not /srv/writer/state"),
-        ({"Mounts": []}, "not /srv/writer/state"),
+        ("ghcr.io/cbusillo/other-bot@sha256:" + "0" * 64, [("bind", STATE, WRITER_STATE)], "not Discord Blue"),
+        (DISCORD_BLUE, [("bind", "/srv/other/state", WRITER_STATE)], "not /srv/writer/state"),
+        (DISCORD_BLUE, [("bind", STATE, "/data")], "not /srv/writer/state"),
+        (DISCORD_BLUE, [], "not /srv/writer/state"),
     ],
 )
 def test_hand_over_never_stops_a_service_that_is_not_discord_blue_on_the_given_state(
-    tmp_path: Path, spec: dict[str, object], refusal: str
+    tmp_path: Path, image: str, mounts: list[tuple[str, str, str]], refusal: str
 ) -> None:
     proxmox = ProxmoxHost(tmp_path)
-    proxmox.spec |= spec
+    proxmox.image, proxmox.mounts = image, mounts
     with pytest.raises(Refused, match=refusal):
         handed(proxmox, "--deploys-held")
     assert still_running(proxmox) and "pct snapshot" not in proxmox.sent
@@ -215,7 +215,7 @@ def test_hand_over_never_stops_a_service_that_is_not_discord_blue_on_the_given_s
 
 def test_hand_over_finds_the_state_of_a_writer_that_keeps_it_on_a_named_volume(tmp_path: Path) -> None:
     proxmox = ProxmoxHost(tmp_path)
-    proxmox.spec["Mounts"] = [{"Type": "volume", "Source": "discord-blue-state", "Target": WRITER_STATE}]
+    proxmox.mounts = [("volume", "discord-blue-state", WRITER_STATE)]
     proxmox.volume = STATE
     handed(proxmox, "--deploys-held")
     assert proxmox.replicas == 0 and proxmox.folder["stopped"]

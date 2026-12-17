@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from stat import S_ISSOCK
-from typing import Final, cast
+from typing import Final
 
 STOP_SECONDS: Final = 150
 START_SECONDS: Final = 240
@@ -36,6 +36,8 @@ WRITER_IMAGE: Final = "ghcr.io/cbusillo/discord-blue"
 WRITER_STATE: Final = "/var/lib/discord-blue"
 # The Launchplane worker checks the state in memory, up to this size of its archive.
 MOST_STATE_BYTES: Final = 32 * 1024 * 1024
+# One line per mount of a service: its type, source and target, separated by tabs.
+MOUNTS: Final = "{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{.Type}}\t{{.Source}}\t{{.Target}}\n{{end}}"
 
 type Run = Callable[[Sequence[str], bytes | None], bytes]
 
@@ -112,30 +114,18 @@ def state_in_snapshots(host: Host, guest: str, state: str) -> tuple[Path, PurePo
 # both name Discord Blue and the folder given, so a wrong --service never stops another service or hands over files
 # that a still-running Discord Blue keeps writing.
 def require_writer_of(host: Host, guest: str, service: str, state: str) -> None:
-    read = f"docker service inspect --format '{{{{json .Spec.TaskTemplate.ContainerSpec}}}}' {shlex.quote(service)}"
-    try:
-        found: object = json.loads(host.text(guest, read))
-    except ValueError:
-        found = None
-    if not isinstance(found, dict):
-        raise Refused(f"The settings of {service} on guest {guest} could not be read. The writer was not stopped.")
-    spec = cast("dict[str, object]", found)
-    image = str(spec.get("Image") or "")
+    quoted = shlex.quote(service)
+    image = host.text(guest, f"docker service inspect --format '{{{{.Spec.TaskTemplate.ContainerSpec.Image}}}}' {quoted}")
     if repository(image) != WRITER_IMAGE:
         raise Refused(f"{service} on guest {guest} runs {image}, not Discord Blue. The writer was not stopped. Check --service.")
-    mounts = [mount for mount in state_mounts(spec.get("Mounts")) if mount.get("Target") == WRITER_STATE]
-    source = writer_folder(host, guest, mounts[0]) if len(mounts) == 1 else "no single folder"
+    mounts = host.text(guest, f"docker service inspect --format '{MOUNTS}' {quoted}").splitlines()
+    found = [line.split("\t") for line in mounts if line.endswith(f"\t{WRITER_STATE}")]
+    source = writer_folder(host, guest, found[0][0], found[0][1]) if len(found) == 1 else "no single folder"
     if PurePosixPath(source) != PurePosixPath(state):
         raise Refused(
             f"{service} on guest {guest} keeps Discord Blue's state in {source}, not {state}. The writer was not stopped. "
             "Check --service and --state."
         )
-
-
-# Docker reports JSON, so every key is a string.
-def state_mounts(found: object) -> list[dict[str, object]]:
-    listed = cast("list[object]", found) if isinstance(found, list) else []
-    return [cast("dict[str, object]", mount) for mount in listed if isinstance(mount, dict)]
 
 
 def repository(image: str) -> str:
@@ -144,13 +134,12 @@ def repository(image: str) -> str:
     return f"{folder}/{name.partition(':')[0]}" if folder else name.partition(":")[0]
 
 
-def writer_folder(host: Host, guest: str, mount: dict[str, object]) -> str:
-    if mount.get("Type") == "bind":
-        return str(mount.get("Source", ""))
-    if mount.get("Type") == "volume":
-        quoted = shlex.quote(str(mount.get("Source", "")))
-        return host.text(guest, f"docker volume inspect --format '{{{{.Mountpoint}}}}' {quoted}")
-    return f"a {mount.get('Type')} mount"
+def writer_folder(host: Host, guest: str, kind: str, source: str) -> str:
+    if kind == "bind":
+        return source
+    if kind == "volume":
+        return host.text(guest, f"docker volume inspect --format '{{{{.Mountpoint}}}}' {shlex.quote(source)}")
+    return f"a {kind} mount"
 
 
 def snapshot_archive(
