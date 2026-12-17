@@ -9,7 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from launchplane.act import OutsideWriterWaiting, RefreshWaiting, Stopped
 from launchplane.backup import BackupFacts, Snapshot
-from launchplane.container_host import ContainerHost
+from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestSnapshotPending
 from launchplane.instance import BOT_STATE, LaneBuild
@@ -199,8 +199,8 @@ def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
     archive, lines = stopped_contents(stopped)
     manifest = manifest_of(lines)
     files = contents(archive)
-    if not files:
-        raise slip("state.tar holds no files. Make it from inside the writer's own stopped state folder.")
+    if not set(files) - {BOT_CHECKPOINT.name}:
+        raise slip("state.tar holds no bot files. Make it from inside the writer's own stopped state folder.")
     if digests(files) != manifest:
         raise slip("state.tar does not match SHA256SUMS from the writer's snapshot. Make both from the same stopped state.")
     if why := why_not_writable(archive):

@@ -198,6 +198,15 @@ class DockerContainerConfig(BaseModel, extra="ignore", frozen=True):
     environment: list[str] | None = Field(alias="Env")
 
 
+class DockerImageConfig(BaseModel, extra="ignore", frozen=True):
+    entrypoint: list[str] | None = Field(default=None, alias="Entrypoint")
+    command: list[str] | None = Field(default=None, alias="Cmd")
+
+
+class DockerImageDetails(BaseModel, extra="ignore", frozen=True):
+    config: DockerImageConfig = Field(alias="Config")
+
+
 class DockerContainerState(BaseModel, extra="ignore", frozen=True):
     running: bool = Field(alias="Running")
     restarting: bool = Field(alias="Restarting")
@@ -219,6 +228,7 @@ class DockerSystemTime(BaseModel, extra="ignore", frozen=True):
 
 
 DOCKER_CONTAINER_DETAILS: Final[TypeAdapter[DockerContainerDetails]] = TypeAdapter(DockerContainerDetails)
+DOCKER_IMAGE_DETAILS: Final = TypeAdapter(DockerImageDetails)
 DOCKER_SYSTEM_TIME: Final = TypeAdapter(DockerSystemTime)
 DOCKER_CONTAINER_LIST: Final = TypeAdapter(list[DockerContainerSummary])
 DOCKER_NETWORK_LIST: Final = TypeAdapter(list[DockerNetworkSummary])

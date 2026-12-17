@@ -792,27 +792,39 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_restart(tmp_path: Path,
     assert earlier.status == "running"
 
 
-def run_fresh_state(state: Path, lane: str) -> int:
+def run_in_shell(script: str, *arguments: str) -> int:
     import subprocess
 
-    checkpoint = state / container_host.BOT_CHECKPOINT.name
-    script = [str(checkpoint), lane, str(state)]
-    return subprocess.run(["sh", "-c", container_host.FRESH_BOT_STATE, "fresh", *script], check=False).returncode  # noqa: S603, S607
+    return subprocess.run(["sh", "-c", script, *arguments], check=False).returncode  # noqa: S603, S607
 
 
-def test_every_bot_start_removes_the_saved_session_so_discord_blue_never_tries_to_resume(tmp_path: Path) -> None:
+def test_every_bot_container_removes_its_saved_session_before_its_image_starts(tmp_path: Path) -> None:
     checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
     checkpoint.write_text('{"gateway": "wss://gateway-us-east1-d.discord.gg"}')
+    started = tmp_path / "started"
+    _, _, script = container_host.FRESH_BOT_START
+    assert run_in_shell(script, str(checkpoint), "touch", str(started)) == 0
+    assert not checkpoint.exists() and started.exists()
+
+
+def test_a_production_bot_needs_a_file_besides_its_saved_session(tmp_path: Path) -> None:
+    checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
+    checkpoint.write_text("{}")
+    (tmp_path / ".config" / "discord-blue").mkdir(parents=True)
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 1
     (tmp_path / "agent-sessions.json").write_text("{}")
-    assert run_fresh_state(tmp_path, "production") == 0
-    assert not checkpoint.exists()
-    assert (tmp_path / "agent-sessions.json").exists()
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 0
 
 
-def test_a_production_bot_refuses_an_emptied_state_volume_and_testing_may_start_empty(tmp_path: Path) -> None:
-    (tmp_path / container_host.BOT_CHECKPOINT.name).write_text("{}")
-    assert run_fresh_state(tmp_path, "production") == 3
-    assert run_fresh_state(tmp_path, "testing") == 0
+def test_a_bot_starts_through_its_images_own_command_after_the_fresh_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host, target = bot_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
+    monkeypatch.setattr(host, "ensure_testing_egress", Mock(return_value="egress"))
+    options = host.bot_options(target, host.instance_options(target, "fresh", None, None))
+    assert (options.entrypoint, options.command) == (
+        list(container_host.FRESH_BOT_START),
+        [str(container_host.BOT_CHECKPOINT), "/entry", "serve"],
+    )
 
 
 def test_a_stopped_bots_outdated_connection_is_replaced_but_never_a_running_ones(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1012,8 +1024,8 @@ def test_a_production_bot_never_connects_on_an_emptied_state_volume(tmp_path: Pa
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
     connect = Mock(return_value="egress")
     monkeypatch.setattr(host, "ensure_testing_egress", connect)
-    monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=3))
-    with pytest.raises(ContainerHostRefused, match="is empty"):
+    monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=1))
+    with pytest.raises(ContainerHostRefused, match="no bot files"):
         host.bot_options(production, host.instance_options(production, "candidate", None, None))
     connect.assert_not_called()
     monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=0))

@@ -156,10 +156,16 @@ class RecordingNetworks:
         self.made[name] = {"Name": name, "Internal": options.get("internal", False), "Options": options.get("options"), "Labels": {}}
 
 
+@dataclass(frozen=True)
+class RecordingImage:
+    id: str
+    attrs: dict[str, Any] = field(default_factory=lambda: {"Config": {"Entrypoint": ["/entry"], "Cmd": ["serve"]}})
+
+
 class RecordingImages:
     @staticmethod
-    def get(image: str) -> str:
-        return image
+    def get(image: str) -> RecordingImage:
+        return RecordingImage(image)
 
 
 @dataclass

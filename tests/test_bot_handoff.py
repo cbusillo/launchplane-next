@@ -230,6 +230,10 @@ def with_a_stray_line(stopped: Path) -> None:
 
 
 def with_a_missing_file(stopped: Path) -> None:
+    (stopped / "state.tar").write_bytes(tar_with({"guilds/1.json": b"state"}))
+
+
+def with_only_the_saved_session(stopped: Path) -> None:
     (stopped / "state.tar").write_bytes(tar_with({".discord-blue-handover.json": b"session"}))
 
 
@@ -240,7 +244,8 @@ def with_a_missing_file(stopped: Path) -> None:
         (under_a_folder, "does not match"),
         (a_folder_for_state_tar, "cannot read"),
         (with_a_duplicate_line, "twice"),
-        (with_no_files, "holds no files"),
+        (with_no_files, "no bot files"),
+        (with_only_the_saved_session, "no bot files"),
         (with_a_stray_line, "not a digest and a path"),
         (with_a_missing_file, "does not match"),
     ],

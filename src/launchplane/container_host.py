@@ -48,6 +48,7 @@ from launchplane.docker_answers import (
     COPY_OF_LABEL,
     DATA_SET_LABEL,
     DOCKER_CONTAINER_DETAILS,
+    DOCKER_IMAGE_DETAILS,
     DOCKER_NETWORK,
     DOCKER_SYSTEM_TIME,
     DOCKER_VOLUME_LIST,
@@ -216,6 +217,7 @@ class RunOptions:
     restart: RestartPolicy = STAYS_STOPPED_WHEN_STOPPED
     user: str | None = None
     limit: Limit | None = None
+    entrypoint: list[str] | None = None
 
 
 def endpoints(networks: dict[str, list[str]]) -> dict[str, EndpointConfig]:
@@ -246,10 +248,12 @@ def database_options(
 
 
 # Discord Blue resumes a session saved less than a minute before, and reports itself unhealthy until restarted when
-# Discord refuses. Every bot starts fresh instead: its saved session is removed before it starts.
+# Discord refuses. Every bot starts fresh instead: its container removes the saved session before the image's own start,
+# so a start by Docker after a reboot is fresh too.
 BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
 BOT_ENDPOINTS: Final = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
-FRESH_BOT_STATE: Final = 'rm -f "$1" || exit 2; [ "$2" = testing ] || [ -n "$(ls -A "$3")" ] || exit 3'
+FRESH_BOT_START: Final = ("sh", "-c", 'rm -f "$0" && exec "$@"')
+HAS_BOT_FILES: Final = 'find "$0" -type f ! -path "$1" | grep -q .'
 
 
 def part_options(target: LaneBuild, container: str, part: Part, networks: list[str], command: list[str] | None) -> RunOptions:
@@ -713,6 +717,7 @@ class ContainerHost:
             ports={f"{inside}/tcp": outside for inside, outside in options.ports.items()},
             restart_policy=restart,
             user=options.user,
+            entrypoint=options.entrypoint,
             nano_cpus=limit.nano_cpus if limit else None,
             mem_limit=limit.memory if limit else None,
             memswap_limit=limit.memory if limit else None,
@@ -795,18 +800,17 @@ class ContainerHost:
         copies = self.client.containers.list(all=True, filters=filters, ignore_removed=True)
         if any(copy.status not in STOPPED for copy in copies):
             raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before starting the next.")
-        self.start_bot_fresh(volume, lane)
+        if lane == "production":
+            self.require_bot_files(volume)
         return self.ensure_testing_egress(container, BOT_ENDPOINTS, stopped_bot=True)
 
     # A production bot on an emptied volume would serve the live identity without the state it moved with.
-    def start_bot_fresh(self, volume: str, lane: str) -> None:
-        status = self.run_on_bot_state(volume, ["sh", "-c", FRESH_BOT_STATE, "fresh", str(BOT_CHECKPOINT), lane, BOT_STATE])
-        if status == 3:
+    def require_bot_files(self, volume: str) -> None:
+        if self.run_on_bot_state(volume, ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT)], writing=False):
             raise ContainerHostRefused(
-                f"The production bot state {volume} is empty. Put the bot's state back before starting it. Nothing was started."
+                f"The production bot state {volume} holds no bot files Launchplane could read. Put the bot's state back "
+                "before starting it. Nothing was started."
             )
-        if status:
-            raise ContainerHostRefused(f"Could not clear the saved session in {volume}. Nothing was started.")
 
     # Two copies on one Discord token take each other's session, and a shared bridge token reaches both copies' agent
     # sessions, whatever lane or product they were started for. Bot starts hold bot_starts, so two lanes cannot both pass.
@@ -881,10 +885,10 @@ class ContainerHost:
 
     def own_bot_state(self, volume: str, uid: int, gid: int) -> None:
         with attempting(f"Giving the bot state {volume} its owner", self.address):
-            if self.run_on_bot_state(volume, ["chown", f"{uid}:{gid}", BOT_STATE]):
+            if self.run_on_bot_state(volume, ["chown", f"{uid}:{gid}", BOT_STATE], writing=True):
                 raise ContainerHostRefused(f"Could not give the bot state {volume} its owner. Nothing was started.")
 
-    def run_on_bot_state(self, volume: str, command: list[str]) -> int:
+    def run_on_bot_state(self, volume: str, command: list[str], *, writing: bool) -> int:
         with attempting(f"Preparing the bot state {volume}", self.address):
             helper = self.client.containers.create(
                 TRAEFIK_IMAGE,
@@ -893,7 +897,7 @@ class ContainerHost:
                 user="0",
                 network_mode="none",
                 read_only=True,
-                mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=False, no_copy=True)],
+                mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=not writing, no_copy=True)],
             )
             try:
                 helper.start()
@@ -909,8 +913,14 @@ class ContainerHost:
         self.refuse_running_identity(private, options.container)
         egress = self.bot_egress(target.product, target.lane, volume, options.container)
         settings = {BOT_SETTINGS_LABEL: target.run.bot_settings or INITIAL_BOT_SETTINGS} if production else {}
+        image = checked(DOCKER_IMAGE_DETAILS, self.client.images.get(target.build).attrs, "description of the bot image").config
+        start = [*(image.entrypoint or []), *(options.command or image.command or [])]
+        if not start:
+            raise ContainerHostRefused(f"The bot build {target.build} names no command to start. Nothing was started.")
         return replace(
             options,
+            entrypoint=list(FRESH_BOT_START),
+            command=[str(BOT_CHECKPOINT), *start],
             labels=options.labels | settings | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
             volumes={volume: BOT_STATE},
             environment=options.environment | private | {"DISCORD_BLUE_STATE_DIR": BOT_STATE},
