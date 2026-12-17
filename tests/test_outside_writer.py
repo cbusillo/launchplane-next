@@ -1,10 +1,14 @@
 import io
+import json
+import shutil
+import subprocess
 import tarfile
 from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
+from launchplane.container_host import TESTING_STATE, state_binding
 from launchplane.outside_writer import Host, Refused, hand_over, parsed, return_to_writer
 
 STATE = "/srv/writer/state"
@@ -45,9 +49,27 @@ class ProxmoxHost:
         self.failing: set[str] = set()
         self.racing = False
         self.aside: list[str] = []
+        self.mount = b"guests/ct/subvol-117-disk-0 / zfs"
+        self.keys = {"DISCORD_TOKEN": "live-token", "DISCORD_BLUE_GUILD_ID": "1"}
+        self.settings = snapshots / "settings" / "bot"
+        self.write_keys("\n")
+        self.labels: dict[str, str] | None = {TESTING_STATE: "bot", "launchplane.production-binding": state_binding(self.keys)}
+        self.mountpoint = str(snapshots)
+        self.fence_holds = True
+
+    def write_keys(self, ending: str) -> None:
+        bundle = self.settings / "production" / "initial"
+        bundle.mkdir(parents=True, exist_ok=True)
+        for name, value in self.keys.items():
+            (bundle / name).write_text(value + ending)
 
     def run(self, command: Sequence[str], given: bytes | None) -> bytes:
         self.sent.append(command[-1] if command[0] == "pct" and command[1] == "exec" else " ".join(command[:2]))
+        if command[:2] == ["pct", "exec"] and command[-1].startswith("for found in "):
+            # The control guest's own shell reads its settings folder.
+            return subprocess.run(command[-3:], capture_output=True, check=True).stdout if command[2] == "300" else b""  # noqa: S603 the script under test
+        if command[:2] == ["pct", "exec"] and command[-1].startswith("docker volume inspect --format '{{json .Labels}}'"):
+            return json.dumps(self.labels if command[2] == "301" else None).encode()
         if command[:2] == ["pct", "snapshot"]:
             root = self.snapshots / ".zfs" / "snapshot" / command[3] / STATE.lstrip("/")
             for name, data in self.final.items():
@@ -55,7 +77,7 @@ class ProxmoxHost:
                 (root / name).write_bytes(data)
             return b""
         if command[:2] == ["zfs", "get"]:
-            return f"{self.snapshots}\n".encode()
+            return f"{self.mountpoint}\n".encode()
         return self.inside(command[-1], given)
 
     def inside(self, script: str, given: bytes | None) -> bytes:
@@ -68,11 +90,12 @@ class ProxmoxHost:
             "docker ps -q --filter label=com.docker.swarm": lambda: b"container\n" * self.replicas,
             "docker service scale": lambda: self.scale(script),
             "test -d": lambda: b"ready" if self.folder["exists"] and not self.folder["stopped"] else b"",
-            "findmnt": lambda: b"guests/ct/subvol-117-disk-0 /",
+            "findmnt": lambda: self.mount,
             "tar --numeric-owner -C /srv": lambda: self.live,
             "tar --numeric-owner -C /var": lambda: state_tar(FILES | {"guilds/2.json": b"written by the new bot"}),
             "if test -e": lambda: self.set_aside(script),
-            "docker volume create": self.fence,
+            'touch "$(docker volume inspect': self.fence,
+            "test -f": lambda: b"fenced" if self.fenced and self.fence_holds else b"",
             "docker ps -q --filter label=launchplane.product": self.candidates.encode,
             "docker stop": self.stop_candidates,
             "docker volume inspect": self.volume.encode,
@@ -165,6 +188,45 @@ def test_hand_over_retires_the_writer_and_places_its_snapshot_checked_state_in_o
     assert proxmox.sent[-1].startswith("test ! -e") and answer["files"] == 2
 
 
+def test_hand_over_reads_a_safety_snapshot_of_the_writers_state_before_stopping_it(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    answer = handed(proxmox, "--deploys-held")
+    stopping = proxmox.sent.index("docker service scale --detach writer=0 >/dev/null")
+    assert proxmox.sent[:stopping].count("pct snapshot") == 1 and proxmox.sent[stopping:].count("pct snapshot") == 1
+    safety = answer["safety_snapshot"]
+    assert isinstance(safety, str) and safety != answer["snapshot"]
+    assert (tmp_path / ".zfs" / "snapshot" / safety / STATE.lstrip("/") / "guilds/1.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("mount", "mountpoint"),
+    [
+        (b"/dev/sdb1[/writer/state] /srv/writer ext4", ""),
+        (b"/dev/zd16 /srv/writer ext4", ""),
+        (b"guests/ct/subvol-117-disk-0 / overlay", ""),
+        (b"guests/ct/subvol-117-disk-0[/writer/state] /srv/writer zfs", ""),
+        (b"guests/ct/subvol-117-disk-0 / zfs", "legacy"),
+    ],
+)
+def test_a_state_folder_off_its_own_zfs_dataset_is_refused_while_the_writer_still_runs(
+    tmp_path: Path, mount: bytes, mountpoint: str
+) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.mount = mount
+    proxmox.mountpoint = mountpoint or proxmox.mountpoint
+    with pytest.raises(Refused, match=r"ZFS|not mounted"):
+        handed(proxmox, "--deploys-held")
+    assert proxmox.replicas == 1 and "pct snapshot" not in proxmox.sent
+
+
+def test_a_safety_snapshot_without_the_writers_files_is_refused_while_the_writer_still_runs(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.final = {}
+    with pytest.raises(Refused, match="holds no files"):
+        handed(proxmox, "--deploys-held")
+    assert proxmox.replicas == 1
+
+
 def test_a_writer_that_does_not_stop_is_never_handed_over(tmp_path: Path) -> None:
     proxmox = ProxmoxHost(tmp_path)
     proxmox.stops = False
@@ -189,7 +251,7 @@ def test_state_the_bot_could_not_write_is_refused_before_anything_reaches_launch
     assert not proxmox.written and not proxmox.folder["stopped"]
 
 
-def back(tmp_path: Path) -> list[str]:
+def back(tmp_path: Path, product: str = "bot", folder: str = FOLDER) -> list[str]:
     return [
         "return",
         "--writer-guest",
@@ -199,20 +261,69 @@ def back(tmp_path: Path) -> list[str]:
         "--control-guest",
         "300",
         "--folder",
-        FOLDER,
+        folder,
         "--bot-guest",
         "301",
         "--product",
-        "bot",
+        product,
         "--keep-in",
         str(tmp_path),
     ]
 
 
-def returned(proxmox: ProxmoxHost, tmp_path: Path) -> dict[str, object]:
+def returned(proxmox: ProxmoxHost, tmp_path: Path, product: str = "bot", folder: str = "") -> dict[str, object]:
     host = ticking()
     host.run = proxmox.run
-    return return_to_writer(host, parsed(back(tmp_path)))
+    return return_to_writer(host, parsed(back(tmp_path, product, folder or str(proxmox.settings / "outside-writer"))))
+
+
+@pytest.mark.parametrize(
+    ("product", "folder", "mismatch"),
+    [
+        ("bot", "", "a rehearsal volume bound to other keys"),
+        ("bot", "", "no production volume on the guest"),
+        ("bot", "", "a volume of another product"),
+        ("bot", "", "a control guest without the settings"),
+        ("other", "", ""),
+        ("bot", "/opt/launchplane/production-settings/other/outside-writer", ""),
+        ("bot", "/opt/launchplane/production-settings/bot/production", ""),
+    ],
+)
+def test_return_changes_nothing_unless_the_folder_product_and_bot_guest_belong_together(
+    tmp_path: Path, product: str, folder: str, mismatch: str
+) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    labels = proxmox.labels or {}
+    proxmox.labels = {
+        "a rehearsal volume bound to other keys": labels
+        | {"launchplane.production-binding": state_binding(proxmox.keys | {"DISCORD_TOKEN": "bed-token"})},
+        "no production volume on the guest": None,
+        "a volume of another product": labels | {TESTING_STATE: "other"},
+    }.get(mismatch, labels)
+    if mismatch == "a control guest without the settings":
+        shutil.rmtree(proxmox.settings / "production")
+    with pytest.raises(Refused, match="Nothing was changed"):
+        returned(proxmox, tmp_path, product, folder)
+    assert not proxmox.aside and not proxmox.fenced and proxmox.replicas == 0
+    assert not any(sent.startswith(("touch", "docker stop")) for sent in proxmox.sent)
+
+
+def test_return_reads_keys_saved_with_windows_line_endings_as_launchplane_does(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.write_keys("\r\n")
+    returned(proxmox, tmp_path)
+    assert proxmox.fenced and proxmox.replicas == 1
+
+
+def test_return_never_restarts_the_writer_unless_the_fence_reads_back_on_the_bots_state(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.fence_holds = False
+    with pytest.raises(Refused, match="fence"):
+        returned(proxmox, tmp_path)
+    assert proxmox.replicas == 0
 
 
 def test_return_fences_the_bots_state_before_stopping_it_and_then_restarts_the_writer(tmp_path: Path) -> None:
@@ -225,10 +336,10 @@ def test_return_fences_the_bots_state_before_stopping_it_and_then_restarts_the_w
     assert [path.rsplit("/", 1)[1] for path in proxmox.aside] == ["outside-writer", "production"]
     order = [
         next(i for i, sent in enumerate(proxmox.sent) if sent.startswith(step))
-        for step in ("if test -e", "docker volume create", "docker stop", "docker service scale")
+        for step in ("if test -e", "touch", "docker stop", "docker service scale")
     ]
     assert order == sorted(order)
-    assert f'/{BOT_RETURNED.name}"' in next(sent for sent in proxmox.sent if sent.startswith("docker volume create"))
+    assert f'/{BOT_RETURNED.name}"' in next(sent for sent in proxmox.sent if sent.startswith("touch"))
     assert proxmox.replicas == 1
 
 

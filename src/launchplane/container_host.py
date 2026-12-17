@@ -138,6 +138,13 @@ ANSWER_TIMEOUT_SECONDS: Final = 5
 RETIRE_GRACE_SECONDS: Final = 30
 BOT_GRACE_SECONDS: Final = 120
 TESTING_STATE: Final = "launchplane.testing-state"
+
+
+# A bot's state volume is bound to its token and server, so a token rotation or another server cannot reuse it.
+def state_binding(private: dict[str, str]) -> str:
+    return hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256").hex()
+
+
 BOT_SETTINGS_LABEL: Final = "launchplane.bot-settings"
 BOT_INPUTS: Final = (
     "DISCORD_BLUE_GUILD_ID",
@@ -799,8 +806,7 @@ class ContainerHost:
     def bot_volume(self, product: str, private: dict[str, str], *, production: bool = False, create: bool = False) -> str:
         name = production_bot_volume(product) if production else bot_testing_volume(product)
         lane = "production" if production else "testing"
-        binding = hmac.digest(private["DISCORD_TOKEN"].encode(), private["DISCORD_BLUE_GUILD_ID"].encode(), "sha256")
-        labels = {TESTING_STATE: product, f"launchplane.{lane}-binding": binding.hex()}
+        labels = {TESTING_STATE: product, f"launchplane.{lane}-binding": state_binding(private)}
         with attempting(f"Opening the {lane} bot state volume {name}", self.address):
             try:
                 volume = self.client.volumes.get(name)

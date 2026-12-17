@@ -7,6 +7,7 @@
 # return:    stop the new bot and start the writer again. A fence in the bot's state keeps any later start from connecting.
 import argparse
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -24,6 +25,9 @@ STOP_SECONDS: Final = 150
 START_SECONDS: Final = 240
 # The bot's container refuses to start once its state holds this file. Launchplane's bot start checks the same name.
 FENCE: Final = ".launchplane-returned"
+# Launchplane marks each bot's state volumes with the product.
+STATE_LABEL: Final = "launchplane.testing-state"
+BINDING_LABEL: Final = "launchplane.production-binding"
 # The Launchplane worker reads the stopped folder as this user.
 WORKER_OWNER: Final = "1000:1000"
 
@@ -82,11 +86,26 @@ def is_writer_running(host: Host, guest: str, service: str) -> bool:
     return writer_copies(host, guest, service) == ("1", 1, 1)
 
 
-def snapshot_files(host: Host, guest: str, state: str, snapshot: str) -> dict[str, str]:
-    host.run(["pct", "snapshot", guest, snapshot, "--description", f"Final state of {state} before the hand-over."], None)
-    source, target = host.text(guest, f"findmnt -n -T {shlex.quote(state)} -o SOURCE,TARGET").split()
+# The snapshot's files are read on the host from the dataset that holds the state folder. A bind mount or a block
+# device has no such snapshot folder, so it is refused while the writer still runs.
+def state_in_snapshots(host: Host, guest: str, state: str) -> tuple[Path, PurePosixPath]:
+    found = host.text(guest, f"findmnt -n -T {shlex.quote(state)} -o SOURCE,TARGET,FSTYPE").split()
+    if len(found) != 3 or found[2] != "zfs" or "[" in found[0] or found[0].startswith("/"):
+        raise Refused(
+            f"{state} is not on a ZFS dataset of guest {guest} ({' '.join(found)}), so its snapshot cannot be read. "
+            "The writer was not stopped."
+        )
+    source, target, _ = found
     mountpoint = host.run(["zfs", "get", "-H", "-o", "value", "mountpoint", source], None).decode().strip()
-    root = Path(mountpoint) / ".zfs" / "snapshot" / snapshot / PurePosixPath(state).relative_to(target)
+    if not mountpoint.startswith("/"):
+        raise Refused(f"The dataset {source} that holds {state} is not mounted on the host. The writer was not stopped.")
+    return Path(mountpoint), PurePosixPath(state).relative_to(target)
+
+
+def snapshot_files(host: Host, guest: str, state: tuple[Path, PurePosixPath], snapshot: str, why: str) -> dict[str, str]:
+    host.run(["pct", "snapshot", guest, snapshot, "--description", why], None)
+    mountpoint, inside = state
+    root = mountpoint / ".zfs" / "snapshot" / snapshot / inside
     return {
         str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(root.rglob("*"))
@@ -154,12 +173,17 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     folder = arguments.folder.rstrip("/")
     if host.text(control, f"test -d {shlex.quote(folder)} && test ! -e {shlex.quote(folder)}/stopped && echo ready") != "ready":
         raise Refused(f"{folder} must exist on the control guest without a stopped folder. Wait for the ready notice.")
+    located = state_in_snapshots(host, writer, state)
+    stamp = int(time.time())
+    safety = f"lp-before-handover-{stamp}"
+    if not snapshot_files(host, writer, located, safety, f"State of {state} while the writer still ran."):
+        raise Refused(f"Snapshot {safety} holds no files in {state}. Check --state. The writer was not stopped.")
     began = host.clock()
     host.inside(writer, f"docker service scale --detach {shlex.quote(service)}=0 >/dev/null")
     host.until(lambda: is_writer_stopped(host, writer, service), STOP_SECONDS, f"{service} did not stop. Nothing was handed over.")
     stopped = host.clock()
-    snapshot = f"lp-handover-{int(time.time())}"
-    final = snapshot_files(host, writer, state, snapshot)
+    snapshot = f"lp-handover-{stamp}"
+    final = snapshot_files(host, writer, located, snapshot, f"Final state of {state} before the hand-over.")
     archive = host.inside(writer, f"tar --numeric-owner -C {shlex.quote(state)} -cf - .")
     if archive_files(archive) != final:
         raise Refused(f"The stopped state does not match snapshot {snapshot}. Check that {service} stayed stopped.")
@@ -177,9 +201,35 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     return {
         "writer_stopped_s": round(stopped - began, 2),
         "handed_over_s": round(host.clock() - began, 2),
+        "safety_snapshot": safety,
         "snapshot": snapshot,
         "files": len(final),
     }
+
+
+# The production state volume carries the binding of the bot's token and server, the same identity the outside writer
+# runs as. Only a volume bound to the keys in this folder's production settings is that bot's. A wrong product, folder,
+# control guest or bot guest would otherwise fence a volume no bot uses and restart the writer beside the real bot.
+def require_same_bot(host: Host, control: str, bot: str, product: str, folder: str) -> None:
+    where = PurePosixPath(folder)
+    if (where.name, where.parent.name) != ("outside-writer", product):
+        raise Refused(f"{folder} is not the outside-writer folder of {product}. Nothing was changed.")
+    settings = shlex.quote(str(where.parent))
+    read = (
+        f"for found in {settings}/production/*/ {settings}/production.returned-*/*/; do "
+        'if test -f "$found/DISCORD_TOKEN" && test -f "$found/DISCORD_BLUE_GUILD_ID"; then '
+        'printf "%s\\t%s\\n" "$(tr -d "\\r" <"$found/DISCORD_TOKEN")" "$(tr -d "\\r" <"$found/DISCORD_BLUE_GUILD_ID")"; fi; done'
+    )
+    keys = [line.split("\t") for line in host.text(control, read).splitlines()]
+    bindings = {hmac.digest(pair[0].encode(), pair[1].encode(), "sha256").hex() for pair in keys if len(pair) == 2}
+    volume = shlex.quote(f"launchplane-production-state-{product}")
+    found = host.text(bot, f"docker volume inspect --format '{{{{json .Labels}}}}' {volume} 2>/dev/null || echo null")
+    labels: dict[str, object] = json.loads(found) or {}
+    if labels.get(STATE_LABEL) != product or labels.get(BINDING_LABEL) not in bindings:
+        raise Refused(
+            f"Guest {bot} holds no production state of {product} bound to the keys in {where.parent} on guest {control}. "
+            "Nothing was changed. Check the product, the folder and both guests."
+        )
 
 
 # The production settings and the outside-writer folder are set aside, so no later attempt reads the bot's keys. A
@@ -189,6 +239,7 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
     writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
     service = service_name(host, writer, arguments.service)
     folder, product = arguments.folder.rstrip("/"), arguments.product
+    require_same_bot(host, control, bot, product, folder)
     stamp = int(time.time())
     paths = (folder, str(PurePosixPath(folder).parent / "production"))
     set_aside = [f"{path}.returned-{stamp}" for path in paths]
@@ -196,7 +247,9 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
         host.inside(control, f"if test -e {shlex.quote(path)}; then mv -T {shlex.quote(path)} {shlex.quote(aside)}; fi")
     volume = shlex.quote(f"launchplane-production-state-{product}")
     found = f"$(docker volume inspect --format '{{{{.Mountpoint}}}}' {volume})"
-    host.inside(bot, f'docker volume create {volume} >/dev/null && touch "{found}/{FENCE}"')
+    host.inside(bot, f'touch "{found}/{FENCE}"')
+    if host.text(bot, f'test -f "{found}/{FENCE}" && echo fenced') != "fenced":
+        raise Refused(f"The fence is not on {volume} on guest {bot}. The writer was not started.")
     labels = f"--filter label=launchplane.product={shlex.quote(product)} --filter label=launchplane.lane=production"
     if running := host.text(bot, f"docker ps -q {labels}").split():
         host.inside(bot, f"docker stop {shlex.join(running)} >/dev/null")
@@ -223,6 +276,12 @@ def numeric_owner(text: str) -> str:
     return text
 
 
+def product_name(text: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", text):
+        raise argparse.ArgumentTypeError("Give the product's Launchplane name.")
+    return text
+
+
 def parsed(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Hand a bot over from its outside writer, or return to it.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -238,7 +297,7 @@ def parsed(argv: Sequence[str]) -> argparse.Namespace:
     over.add_argument("--worker-owner", default=WORKER_OWNER, type=numeric_owner)
     back = commands.choices["return"]
     back.add_argument("--bot-guest", required=True, help="Proxmox ID of the bot's production guest")
-    back.add_argument("--product", required=True)
+    back.add_argument("--product", required=True, type=product_name)
     back.add_argument("--keep-in", default="/root", help="where the production state volume's files are kept on this host")
     return parser.parse_args(argv)
 
