@@ -24,6 +24,8 @@ STOP_SECONDS: Final = 150
 START_SECONDS: Final = 240
 # The bot's container refuses to start once its state holds this file. Launchplane's bot start checks the same name.
 FENCE: Final = ".launchplane-returned"
+# Launchplane marks each bot's state volumes with the product.
+STATE_LABEL: Final = "launchplane.testing-state"
 # The Launchplane worker reads the stopped folder as this user.
 WORKER_OWNER: Final = "1000:1000"
 
@@ -182,6 +184,16 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     }
 
 
+# A bot's production lane stays on the host of its testing lane, so the guest that holds the product's testing state is
+# its guest. A wrong product or guest would fence a volume no bot uses and restart the writer beside the real bot.
+def require_same_bot(host: Host, bot: str, product: str, folder: str) -> None:
+    if PurePosixPath(folder).parent.name != product:
+        raise Refused(f"{folder} is not the outside-writer folder of {product}. Nothing was changed.")
+    labeled = host.text(bot, f"docker volume ls --quiet --filter label={STATE_LABEL}={shlex.quote(product)}").split()
+    if f"launchplane-testing-state-{product}" not in labeled:
+        raise Refused(f"Guest {bot} holds no bot state of {product}, so it is not that bot's guest. Nothing was changed.")
+
+
 # The production settings and the outside-writer folder are set aside, so no later attempt reads the bot's keys. A
 # start already past reading them meets the fence: the bot's container checks for it before it connects. Only then is
 # every running copy stopped, so none can connect once the writer runs again.
@@ -189,6 +201,7 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
     writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
     service = service_name(host, writer, arguments.service)
     folder, product = arguments.folder.rstrip("/"), arguments.product
+    require_same_bot(host, bot, product, folder)
     stamp = int(time.time())
     paths = (folder, str(PurePosixPath(folder).parent / "production"))
     set_aside = [f"{path}.returned-{stamp}" for path in paths]
@@ -197,6 +210,8 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
     volume = shlex.quote(f"launchplane-production-state-{product}")
     found = f"$(docker volume inspect --format '{{{{.Mountpoint}}}}' {volume})"
     host.inside(bot, f'docker volume create {volume} >/dev/null && touch "{found}/{FENCE}"')
+    if host.text(bot, f'test -f "{found}/{FENCE}" && echo fenced') != "fenced":
+        raise Refused(f"The fence is not on {volume} on guest {bot}. The writer was not started.")
     labels = f"--filter label=launchplane.product={shlex.quote(product)} --filter label=launchplane.lane=production"
     if running := host.text(bot, f"docker ps -q {labels}").split():
         host.inside(bot, f"docker stop {shlex.join(running)} >/dev/null")
@@ -223,6 +238,12 @@ def numeric_owner(text: str) -> str:
     return text
 
 
+def product_name(text: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", text):
+        raise argparse.ArgumentTypeError("Give the product's Launchplane name.")
+    return text
+
+
 def parsed(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Hand a bot over from its outside writer, or return to it.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -238,7 +259,7 @@ def parsed(argv: Sequence[str]) -> argparse.Namespace:
     over.add_argument("--worker-owner", default=WORKER_OWNER, type=numeric_owner)
     back = commands.choices["return"]
     back.add_argument("--bot-guest", required=True, help="Proxmox ID of the bot's production guest")
-    back.add_argument("--product", required=True)
+    back.add_argument("--product", required=True, type=product_name)
     back.add_argument("--keep-in", default="/root", help="where the production state volume's files are kept on this host")
     return parser.parse_args(argv)
 
