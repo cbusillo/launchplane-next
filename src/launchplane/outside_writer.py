@@ -1,0 +1,265 @@
+# The host operator's two steps around a bot's first production release, when the bot moves off a writer that runs
+# outside Launchplane as a Docker Swarm service in its own guest. Run as root on the Proxmox host that holds the writer's
+# guest, the Launchplane control guest and the bot's production guest, with `python3 -I`. It uses the standard library
+# only, so it runs from a plain copy of this file.
+#
+# hand-over: after Launchplane's ready notice, retire the writer and give Launchplane its final state.
+# return:    after a first release that did not resume, put the writer back. Never while the release can still start.
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path, PurePosixPath
+from typing import Final
+
+STOP_SECONDS: Final = 150
+START_SECONDS: Final = 240
+# The Launchplane worker reads the stopped folder as this user.
+WORKER_OWNER: Final = "1000:1000"
+
+type Run = Callable[[Sequence[str], bytes | None], bytes]
+
+
+class Refused(Exception):
+    pass
+
+
+def run_on_host(command: Sequence[str], given: bytes | None = None) -> bytes:
+    done = subprocess.run(list(command), input=given, capture_output=True, check=False)  # noqa: S603
+    if done.returncode:
+        raise Refused(f"{shlex.join(command)} failed: {done.stderr.decode(errors='replace').strip()}")
+    return done.stdout
+
+
+class Host:
+    def __init__(
+        self, run: Run = run_on_host, clock: Callable[[], float] = time.monotonic, pause: float = 0.5, settle: float = 10
+    ) -> None:
+        self.run, self.clock, self.pause, self.settle_seconds = run, clock, pause, settle
+
+    def settle(self) -> None:
+        time.sleep(self.settle_seconds)
+
+    def inside(self, guest: str, script: str, given: bytes | None = None) -> bytes:
+        return self.run(["pct", "exec", guest, "--", "sh", "-ec", script], given)
+
+    def text(self, guest: str, script: str) -> str:
+        return self.inside(guest, script).decode().strip()
+
+    def until(self, check: Callable[[], bool], seconds: float, why: str) -> None:
+        deadline = self.clock() + seconds
+        while not check():
+            if self.clock() >= deadline:
+                raise Refused(why)
+            time.sleep(self.pause)
+
+
+# Stopped means Swarm wants no copy, runs no task and the guest runs no container of the service, a stopping one
+# included. Each is its own read, so a failed one stops the step instead of counting as none.
+def writer_copies(host: Host, guest: str, service: str) -> tuple[str, int, int]:
+    quoted = shlex.quote(service)
+    desired = host.text(guest, f"docker service inspect --format '{{{{.Spec.Mode.Replicated.Replicas}}}}' {quoted}")
+    tasks = host.text(guest, f"docker service ps --filter desired-state=running --quiet {quoted}").split()
+    containers = host.text(guest, f"docker ps -q --filter label=com.docker.swarm.service.name={quoted}").split()
+    return desired, len(tasks), len(containers)
+
+
+# Docker's name filters also match longer names, and a service ID works for some commands only, so the exact name is read.
+def service_name(host: Host, guest: str, service: str) -> str:
+    return host.text(guest, f"docker service inspect --format '{{{{.Spec.Name}}}}' {shlex.quote(service)}")
+
+
+def is_writer_stopped(host: Host, guest: str, service: str) -> bool:
+    return writer_copies(host, guest, service) == ("0", 0, 0)
+
+
+def is_writer_running(host: Host, guest: str, service: str) -> bool:
+    return writer_copies(host, guest, service) == ("1", 1, 1)
+
+
+def snapshot_files(host: Host, guest: str, state: str, snapshot: str) -> dict[str, str]:
+    host.run(["pct", "snapshot", guest, snapshot, "--description", f"Final state of {state} before the hand-over."], None)
+    source, target = host.text(guest, f"findmnt -n -T {shlex.quote(state)} -o SOURCE,TARGET").split()
+    mountpoint = host.run(["zfs", "get", "-H", "-o", "value", "mountpoint", source], None).decode().strip()
+    root = Path(mountpoint) / ".zfs" / "snapshot" / snapshot / PurePosixPath(state).relative_to(target)
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and not path.is_symlink()
+    }
+
+
+def archive_files(archive: bytes) -> dict[str, str]:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
+        files: dict[str, str] = {}
+        for member in members:
+            data = members.extractfile(member) if member.isfile() else None
+            if data is not None:
+                files[str(PurePosixPath(member.name))] = hashlib.sha256(data.read()).hexdigest()
+        return files
+
+
+# The bot takes the state folder's owner as its own user. It must be able to replace every file and add to every folder
+# it owns. A folder another user owns may only lead to deeper folders, as the `.config` the image's entrypoint makes as
+# root does, so it must hold no file, hold at least one folder and let anyone pass through.
+def why_not_writable(archive: bytes) -> str | None:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
+        listed = [(PurePosixPath(member.name), member) for member in members]
+    found = dict(listed)
+    root = found.get(PurePosixPath("."))
+    if len(found) != len(listed):
+        return "The state lists a path twice."
+    if root is None or not root.isdir():
+        return "The state must include its folder itself, named '.'."
+    if any(not (parent in found and found[parent].isdir()) for path in found for parent in path.parents):
+        return "The state must include every folder that holds a file."
+    if root.uid == 0:
+        return "The state folder's owner cannot be root."
+    if any(not member.isdir() and member.uid != root.uid for member in found.values()):
+        return "Every file must belong to the state folder's owner."
+    if not all(is_owner_writable(member) for member in found.values() if member.uid == root.uid):
+        return "Every file and folder of the state folder's owner must keep its owner's read and write permission."
+    if not all(is_passage(path, found) for path, member in found.items() if member.isdir() and member.uid != root.uid):
+        return "A folder of another owner may only lead to deeper folders, holding no file, and must let anyone pass."
+    return None
+
+
+def is_passage(folder: PurePosixPath, found: dict[PurePosixPath, tarfile.TarInfo]) -> bool:
+    inside = [member for path, member in found.items() if path.parent == folder and path != folder]
+    return bool(inside) and all(member.isdir() for member in inside) and found[folder].mode & 0o001 == 0o001
+
+
+def is_owner_writable(member: tarfile.TarInfo) -> bool:
+    needed = 0o700 if member.isdir() else 0o600
+    return member.mode & needed == needed
+
+
+def manifest_text(files: dict[str, str]) -> bytes:
+    return "".join(f"{digest}  ./{name}\n" for name, digest in sorted(files.items())).encode()
+
+
+def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
+    if not arguments.deploys_held:
+        raise Refused(
+            "Hold every deployment that could start the writer again, then pass --deploys-held. Launchplane cannot see that "
+            "writer, so a deploy that restarts it puts a second bot on the live identity."
+        )
+    writer, state, control = arguments.writer_guest, arguments.state, arguments.control_guest
+    service = service_name(host, writer, arguments.service)
+    folder = arguments.folder.rstrip("/")
+    if host.text(control, f"test -d {shlex.quote(folder)} && test ! -e {shlex.quote(folder)}/stopped && echo ready") != "ready":
+        raise Refused(f"{folder} must exist on the control guest without a stopped folder. Wait for the ready notice.")
+    began = host.clock()
+    host.inside(writer, f"docker service scale --detach {shlex.quote(service)}=0 >/dev/null")
+    host.until(lambda: is_writer_stopped(host, writer, service), STOP_SECONDS, f"{service} did not stop. Nothing was handed over.")
+    stopped = host.clock()
+    snapshot = f"lp-handover-{int(time.time())}"
+    final = snapshot_files(host, writer, state, snapshot)
+    archive = host.inside(writer, f"tar --numeric-owner -C {shlex.quote(state)} -cf - .")
+    if archive_files(archive) != final:
+        raise Refused(f"The stopped state does not match snapshot {snapshot}. Check that {service} stayed stopped.")
+    if why := why_not_writable(archive):
+        raise Refused(f"{why} Fix the owners in {state} on the stopped writer, then run hand-over again.")
+    # Each run stages in its own new folder, and the rename refuses an existing stopped folder.
+    incoming = shlex.quote(f"{folder}/.incoming-{os.getpid()}-{int(time.time())}")
+    owner = arguments.worker_owner
+    host.inside(control, f"umask 077; mkdir {incoming} && chown {owner} {incoming}")
+    for name, content in (("state.tar", archive), ("SHA256SUMS", manifest_text(final))):
+        path = f"{incoming}/{name}"
+        host.inside(control, f"umask 077; cat > {path} && chown {owner} {path}", content)
+    stopped_folder = shlex.quote(f"{folder}/stopped")
+    host.inside(control, f"test ! -e {stopped_folder} && mv -T {incoming} {stopped_folder}")
+    return {
+        "writer_stopped_s": round(stopped - began, 2),
+        "handed_over_s": round(host.clock() - began, 2),
+        "snapshot": snapshot,
+        "files": len(final),
+    }
+
+
+# The production settings and the outside-writer folder are set aside first. A production bot cannot start without its
+# settings, so no attempt of the first release, a retry after placing included, can start once they are gone. A start
+# already past reading them shows as a container within the settle time.
+def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
+    writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
+    service = service_name(host, writer, arguments.service)
+    folder, product = arguments.folder.rstrip("/"), arguments.product
+    stamp = int(time.time())
+    paths = (folder, str(PurePosixPath(folder).parent / "production"))
+    set_aside = [f"{path}.returned-{stamp}" for path in paths]
+    for path, aside in zip(paths, set_aside, strict=True):
+        host.inside(control, f"if test -e {shlex.quote(path)}; then mv -T {shlex.quote(path)} {shlex.quote(aside)}; fi")
+    labels = f"--filter label=launchplane.product={shlex.quote(product)} --filter label=launchplane.lane=production"
+    for settled in (False, True):
+        if settled:
+            host.settle()
+        if found := host.text(bot, f"docker ps -aq {labels}"):
+            raise Refused(f"A production bot of {product} is still on its host ({found}). Nothing was started.")
+    kept = keep_production_state(host, bot, product, Path(arguments.keep_in) / f"{product}-production-state-{stamp}.tar")
+    began = host.clock()
+    host.inside(writer, f"docker service scale --detach {shlex.quote(service)}=1 >/dev/null")
+    host.until(lambda: is_writer_running(host, writer, service), START_SECONDS, f"{service} did not start again.")
+    return {"folder_set_aside": set_aside, "kept": kept, "writer_running_s": round(host.clock() - began, 2)}
+
+
+def keep_production_state(host: Host, bot: str, product: str, kept: Path) -> str | None:
+    volume = f"launchplane-production-state-{product}"
+    if volume not in host.text(bot, f"docker volume ls -q --filter name={shlex.quote(volume)}").split():
+        return None
+    found = host.text(bot, f"docker volume inspect --format '{{{{.Mountpoint}}}}' {shlex.quote(volume)}")
+    archive = host.inside(bot, f"tar --numeric-owner -C {shlex.quote(found)} -cf - .")
+    with os.fdopen(os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+        file.write(archive)
+    return str(kept)
+
+
+def numeric_owner(text: str) -> str:
+    if not re.fullmatch(r"[0-9]+:[0-9]+", text):
+        raise argparse.ArgumentTypeError("Give the worker's owner as numbers, UID:GID.")
+    return text
+
+
+def parsed(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Hand a bot over from its outside writer, or return to it.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("hand-over", "return"):
+        command = commands.add_parser(name)
+        command.add_argument("--writer-guest", required=True, help="Proxmox ID of the outside writer's guest")
+        command.add_argument("--service", required=True, help="the writer's Docker Swarm service")
+        command.add_argument("--control-guest", required=True, help="Proxmox ID of the Launchplane control guest")
+        command.add_argument("--folder", required=True, help="the outside-writer folder inside the control guest")
+    over = commands.choices["hand-over"]
+    over.add_argument("--state", required=True, help="the writer's state folder inside its guest")
+    over.add_argument("--deploys-held", action="store_true", help="every deployment that could restart the writer is held")
+    over.add_argument("--worker-owner", default=WORKER_OWNER, type=numeric_owner)
+    back = commands.choices["return"]
+    back.add_argument("--bot-guest", required=True, help="Proxmox ID of the bot's production guest")
+    back.add_argument("--product", required=True)
+    back.add_argument("--keep-in", default="/root", help="where the production state volume's files are kept on this host")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = parsed(sys.argv[1:] if argv is None else argv)
+    if os.geteuid() != 0:
+        sys.stderr.write("Run as root on the Proxmox host.\n")
+        return 2
+    try:
+        answer = (hand_over if arguments.command == "hand-over" else return_to_writer)(Host(), arguments)
+    except Refused as error:
+        sys.stderr.write(f"{error}\n")
+        return 1
+    sys.stdout.write(f"{json.dumps(answer)}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

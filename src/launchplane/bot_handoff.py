@@ -13,6 +13,7 @@ from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestSnapshotPending
 from launchplane.instance import BOT_STATE, LaneBuild
+from launchplane.outside_writer import why_not_writable
 from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, Witness
 
@@ -204,41 +205,6 @@ def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
     if why := why_not_writable(archive):
         raise slip(f"{why} Make state.tar with tar --numeric-owner from inside the writer's own stopped state folder.")
     return archive, manifest
-
-
-# The bot takes the state folder's owner as its own user. It must be able to replace every file and add to every folder
-# it owns. A folder another user owns may only lead to deeper folders, as the `.config` the image's entrypoint makes as
-# root does, so it must hold no file, hold at least one folder and let anyone pass through.
-def why_not_writable(archive: bytes) -> str | None:
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
-        listed = [(PurePosixPath(member.name), member) for member in members]
-    found = dict(listed)
-    root = found.get(PurePosixPath("."))
-    if len(found) != len(listed):
-        return "The state lists a path twice."
-    if root is None or not root.isdir():
-        return "The state must include its folder itself, named '.'."
-    if any(not (parent in found and found[parent].isdir()) for path in found for parent in path.parents):
-        return "The state must include every folder that holds a file."
-    if root.uid == 0:
-        return "The state folder's owner cannot be root."
-    if any(not member.isdir() and member.uid != root.uid for member in found.values()):
-        return "Every file must belong to the state folder's owner."
-    if not all(is_owner_writable(member) for member in found.values() if member.uid == root.uid):
-        return "Every file and folder of the state folder's owner must keep its owner's read and write permission."
-    if not all(is_passage(path, found) for path, member in found.items() if member.isdir() and member.uid != root.uid):
-        return "A folder of another owner may only lead to deeper folders, holding no file, and must let anyone pass."
-    return None
-
-
-def is_passage(folder: PurePosixPath, found: dict[PurePosixPath, tarfile.TarInfo]) -> bool:
-    inside = [member for path, member in found.items() if path.parent == folder and path != folder]
-    return bool(inside) and all(member.isdir() for member in inside) and found[folder].mode & 0o001 == 0o001
-
-
-def is_owner_writable(member: tarfile.TarInfo) -> bool:
-    needed = 0o700 if member.isdir() else 0o600
-    return member.mode & needed == needed
 
 
 def stopped_contents(stopped: Path) -> tuple[bytes, list[str]]:
