@@ -45,6 +45,7 @@ class ProxmoxHost:
         self.failing: set[str] = set()
         self.racing = False
         self.aside: list[str] = []
+        self.mount = b"guests/ct/subvol-117-disk-0 / zfs"
 
     def run(self, command: Sequence[str], given: bytes | None) -> bytes:
         self.sent.append(command[-1] if command[0] == "pct" and command[1] == "exec" else " ".join(command[:2]))
@@ -68,7 +69,7 @@ class ProxmoxHost:
             "docker ps -q --filter label=com.docker.swarm": lambda: b"container\n" * self.replicas,
             "docker service scale": lambda: self.scale(script),
             "test -d": lambda: b"ready" if self.folder["exists"] and not self.folder["stopped"] else b"",
-            "findmnt": lambda: b"guests/ct/subvol-117-disk-0 /",
+            "findmnt": lambda: self.mount,
             "tar --numeric-owner -C /srv": lambda: self.live,
             "tar --numeric-owner -C /var": lambda: state_tar(FILES | {"guilds/2.json": b"written by the new bot"}),
             "if test -e": lambda: self.set_aside(script),
@@ -163,6 +164,35 @@ def test_hand_over_retires_the_writer_and_places_its_snapshot_checked_state_in_o
     assert sorted(line.split("  ")[1] for line in sums) == ["./.discord-blue-handover.json", "./guilds/1.json"]
     assert proxmox.sent.index("pct snapshot") < next(i for i, sent in enumerate(proxmox.sent) if sent.startswith("tar"))
     assert proxmox.sent[-1].startswith("test ! -e") and answer["files"] == 2
+
+
+def test_hand_over_reads_a_safety_snapshot_of_the_writers_state_before_stopping_it(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    answer = handed(proxmox, "--deploys-held")
+    stopping = proxmox.sent.index("docker service scale --detach writer=0 >/dev/null")
+    assert proxmox.sent[:stopping].count("pct snapshot") == 1 and proxmox.sent[stopping:].count("pct snapshot") == 1
+    assert answer["safety_snapshot"] != answer["snapshot"]
+    assert (tmp_path / ".zfs" / "snapshot" / str(answer["safety_snapshot"]) / STATE.lstrip("/") / "guilds/1.json").exists()
+
+
+@pytest.mark.parametrize(
+    "mount",
+    [b"/dev/sdb1[/writer/state] /srv/writer ext4", b"/dev/zd16 /srv/writer ext4", b"guests/ct/subvol-117-disk-0 / overlay"],
+)
+def test_a_state_folder_off_its_own_zfs_dataset_is_refused_while_the_writer_still_runs(tmp_path: Path, mount: bytes) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.mount = mount
+    with pytest.raises(Refused, match="ZFS"):
+        handed(proxmox, "--deploys-held")
+    assert proxmox.replicas == 1 and "pct snapshot" not in proxmox.sent
+
+
+def test_a_safety_snapshot_without_the_writers_files_is_refused_while_the_writer_still_runs(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.final = {}
+    with pytest.raises(Refused, match="holds no files"):
+        handed(proxmox, "--deploys-held")
+    assert proxmox.replicas == 1
 
 
 def test_a_writer_that_does_not_stop_is_never_handed_over(tmp_path: Path) -> None:

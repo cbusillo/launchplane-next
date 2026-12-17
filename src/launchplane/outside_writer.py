@@ -82,11 +82,26 @@ def is_writer_running(host: Host, guest: str, service: str) -> bool:
     return writer_copies(host, guest, service) == ("1", 1, 1)
 
 
-def snapshot_files(host: Host, guest: str, state: str, snapshot: str) -> dict[str, str]:
-    host.run(["pct", "snapshot", guest, snapshot, "--description", f"Final state of {state} before the hand-over."], None)
-    source, target = host.text(guest, f"findmnt -n -T {shlex.quote(state)} -o SOURCE,TARGET").split()
+# The snapshot's files are read on the host from the dataset that holds the state folder. A bind mount or a block
+# device has no such snapshot folder, so it is refused while the writer still runs.
+def state_in_snapshots(host: Host, guest: str, state: str) -> tuple[Path, PurePosixPath]:
+    found = host.text(guest, f"findmnt -n -T {shlex.quote(state)} -o SOURCE,TARGET,FSTYPE").split()
+    if len(found) != 3 or found[2] != "zfs" or "[" in found[0] or found[0].startswith("/"):
+        raise Refused(
+            f"{state} is not on a ZFS dataset of guest {guest} ({' '.join(found)}), so its snapshot cannot be read. "
+            "The writer was not stopped."
+        )
+    source, target, _ = found
     mountpoint = host.run(["zfs", "get", "-H", "-o", "value", "mountpoint", source], None).decode().strip()
-    root = Path(mountpoint) / ".zfs" / "snapshot" / snapshot / PurePosixPath(state).relative_to(target)
+    if not mountpoint.startswith("/"):
+        raise Refused(f"The dataset {source} that holds {state} is not mounted on the host. The writer was not stopped.")
+    return Path(mountpoint), PurePosixPath(state).relative_to(target)
+
+
+def snapshot_files(host: Host, guest: str, state: tuple[Path, PurePosixPath], snapshot: str, why: str) -> dict[str, str]:
+    host.run(["pct", "snapshot", guest, snapshot, "--description", why], None)
+    mountpoint, inside = state
+    root = mountpoint / ".zfs" / "snapshot" / snapshot / inside
     return {
         str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(root.rglob("*"))
@@ -154,12 +169,17 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     folder = arguments.folder.rstrip("/")
     if host.text(control, f"test -d {shlex.quote(folder)} && test ! -e {shlex.quote(folder)}/stopped && echo ready") != "ready":
         raise Refused(f"{folder} must exist on the control guest without a stopped folder. Wait for the ready notice.")
+    located = state_in_snapshots(host, writer, state)
+    stamp = int(time.time())
+    safety = f"lp-before-handover-{stamp}"
+    if not snapshot_files(host, writer, located, safety, f"State of {state} while the writer still ran."):
+        raise Refused(f"Snapshot {safety} holds no files in {state}. Check --state. The writer was not stopped.")
     began = host.clock()
     host.inside(writer, f"docker service scale --detach {shlex.quote(service)}=0 >/dev/null")
     host.until(lambda: is_writer_stopped(host, writer, service), STOP_SECONDS, f"{service} did not stop. Nothing was handed over.")
     stopped = host.clock()
-    snapshot = f"lp-handover-{int(time.time())}"
-    final = snapshot_files(host, writer, state, snapshot)
+    snapshot = f"lp-handover-{stamp}"
+    final = snapshot_files(host, writer, located, snapshot, f"Final state of {state} before the hand-over.")
     archive = host.inside(writer, f"tar --numeric-owner -C {shlex.quote(state)} -cf - .")
     if archive_files(archive) != final:
         raise Refused(f"The stopped state does not match snapshot {snapshot}. Check that {service} stayed stopped.")
@@ -177,6 +197,7 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     return {
         "writer_stopped_s": round(stopped - began, 2),
         "handed_over_s": round(host.clock() - began, 2),
+        "safety_snapshot": safety,
         "snapshot": snapshot,
         "files": len(final),
     }
