@@ -13,6 +13,7 @@ activating=$PWD/offline-backups/activating
 runner=$PWD/offline-backups/runner
 release_status=$PWD/private/release-status
 backup_receipt=$PWD/offline-backups/control-backup
+backup_container=launchplane-control-backup
 
 read_upgrade() {
     marker=$activating
@@ -117,15 +118,15 @@ production_files() {
 
 require_control_backup() {
     local inputs healthy helper=$runner/control-backup.py result=0
-    local database files settings worker starting
+    local database files settings started binding host
     local key receipt_key generation task
     control_backup_inputs || result=$?
     if (( result )); then
         if (( result != 75 )); then mark_backup_refused; fi
         return "$result"
     fi
-    inputs=$(printf '%s\n' "$worker" "$starting" "$database" "$files" "$settings")
-    key=$(printf '%s\0' "$source_image" "$candidate" "$database" "$files" "$settings" | sha256sum)
+    inputs=$(printf '%s\n' "$started" "$database" "$files" "$settings" "$binding" "$host")
+    key=$(printf '%s\0' "$source_image" "$candidate" "$database" "$files" "$settings" "$binding" "$host" | sha256sum)
     key=${key%% *}
     if [[ ! -s $backup_receipt ]] || ! read -r receipt_key generation task < "$backup_receipt" || [[ $receipt_key != "$key" ]]; then
         generation=$(openssl rand -hex 12)
@@ -135,15 +136,20 @@ require_control_backup() {
     if [[ ! -f $helper ]]; then helper=production/control-backup.py; fi
     healthy=$(production_files healthy-images "$PWD/offline-backups") || healthy=
     flock -u 9
-    docker exec -i "$worker" /venv/bin/python - "$(hostname -s)" "$source_image" "$candidate" "${settings%% *}" \
+    docker run --rm -i --pull never --init --name "$backup_container" --entrypoint /venv/bin/python \
+        --mount "type=bind,source=$PWD/executor-tls/proxmox.token,target=/run/launchplane/proxmox.token,readonly" \
+        --mount "type=bind,source=$PWD/executor-tls/control,target=/run/launchplane/control,readonly" \
+        -e LAUNCHPLANE_PROXMOX_TOKEN_FILE=/run/launchplane/proxmox.token \
+        "$source_image" - "$host" "$source_image" "$candidate" "${settings%% *}" \
         "$database" "$files" "$generation" "$task" "$healthy" < "$helper" 9>&- |
         read_backup_output "$key" "$generation" 9>&- || result=$?
+    if (( result == 125 )) && [[ -n $(docker ps -aq --filter "name=^/$backup_container$") ]]; then result=75; fi
     if (( result == 0 )); then rm -f "$backup_receipt"; fi
     take_lock
     if read_upgrade; then return 75; fi
     if [[ $(docker compose ps -aq odoo) != "$web" ]] ||
         ! control_data_paths || ! control_backup_inputs ||
-        [[ $(printf '%s\n' "$worker" "$starting" "$database" "$files" "$settings") != "$inputs" ]]; then
+        [[ $(printf '%s\n' "$started" "$database" "$files" "$settings" "$binding" "$host") != "$inputs" ]]; then
         echo 'The serving control or its data changed during the release backup. This release will retry.' >&2
         return 75
     fi
@@ -152,6 +158,23 @@ require_control_backup() {
         mark_backup_refused
     fi
     return "$result"
+}
+
+clear_backup_container() {
+    local found
+    found=$(docker ps -a --filter "name=^/$backup_container$" --format '{{.ID}} {{.State}}') || return
+    case "$found" in
+        "") return ;;
+        *" created"|*" exited"|*" dead") docker rm "${found%% *}" >/dev/null ;;
+        *" running"|*" restarting"|*" removing")
+            echo 'Waiting for the previous control backup check to finish. This release will retry.'
+            return 75
+            ;;
+        *)
+            echo 'The previous control backup container needs a host operator. Check its Docker state.' >&2
+            return 1
+            ;;
+    esac
 }
 
 save_backup_receipt() {
@@ -171,25 +194,21 @@ read_backup_output() {
 }
 
 control_backup_inputs() {
-    worker=$(docker compose ps -q worker)
-    starting=$(backup_executor "$worker") || return 75
+    if ! started=$(docker inspect --format '{{.State.StartedAt}} {{.State.FinishedAt}}' "$web"); then
+        echo 'Waiting to identify the control web container for the release backup.' >&2
+        return 75
+    fi
     if ! database=$(findmnt -n -o SOURCE --target "$database_path") ||
         ! files=$(findmnt -n -o SOURCE --target "$filestore_path") ||
         ! settings=$(sha256sum private/production-sign-in.json); then
         echo 'Could not confirm the storage holding the mounted control database and filestore.' >&2
         return 1
     fi
-}
-
-backup_executor() {
-    local status
-    if [[ -n $1 ]] &&
-        status=$(docker inspect --format '{{.State.Running}} {{.State.StartedAt}}' "$1" 2>/dev/null) &&
-        [[ $status == "true "* ]]; then
-        printf '%s\n' "$status"
-    else
-        echo 'Waiting for the serving control executor to check its release backup.' >&2
-        return 75
+    if [[ ! -f executor-tls/proxmox.token ]] ||
+        ! binding=$(sha256sum executor-tls/control/{guest.json,proxmox-ca.pem}) ||
+        ! host=$(hostname -s); then
+        echo 'The control release needs its installed guest binding, Proxmox CA and backup token.' >&2
+        return 1
     fi
 }
 
@@ -246,6 +265,12 @@ else
         exit 1
     fi
     if "$production_release"; then
+        cleanup_result=0
+        clear_backup_container || cleanup_result=$?
+        if (( cleanup_result )); then
+            if (( cleanup_result != 75 )); then mark_backup_refused; fi
+            exit "$cleanup_result"
+        fi
         if ! control_data_paths; then
             if [[ -d executor-tls/control ]]; then mark_backup_refused; fi
             exit 1

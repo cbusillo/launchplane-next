@@ -247,6 +247,8 @@ class LoadedRoute:
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
     private: bool = False
+    # The status of the lane's bridge router on its own port, where one is loaded.
+    bridge: RouteStatus | None = field(default=None, compare=False)
 
     def __str__(self) -> str:
         return f"the router {self.router} to {self.container}, {self.status}"
