@@ -798,3 +798,28 @@ def test_the_proxy_says_whether_it_listens_for_bridge_callers() -> None:
     assert TraefikProxy(host).has_bridge_listener()
     host.bridge_listener = False
     assert not TraefikProxy(host).has_bridge_listener()
+
+
+def test_a_fresh_bot_whose_discord_ack_comes_after_its_web_part_answers_passes_within_the_heartbeat_deadline() -> None:
+    host = ProxyHost({})
+    now = 0.0
+    polls: list[float] = []
+
+    def answer(container: str, command: list[str]) -> CommandResult:
+        assert container == PROXY_NAME and command[-1].endswith("/health")
+        polls.append(now)
+        gateway = {"reason": "recent_ack" if now >= 20 else "connecting"}
+        return CommandResult(0, json.dumps({"status": "ok", "components": {"discord": {"status": "ok", "gateway": gateway}}}))
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    host.run_in = answer
+    TraefikProxy(host, sleep=advance, clock=lambda: now).heartbeat("candidate", "/health", 8787, wait=True)
+    assert polls[-1] >= 20
+    now = 0.0
+    host.run_in = lambda container, command: CommandResult(0, json.dumps({"status": "ok"}))
+    with pytest.raises(CheckFailed, match="no recent Discord acknowledgement"):
+        TraefikProxy(host, sleep=advance, clock=lambda: now).heartbeat("candidate", "/health", 8787, wait=True)
+    assert now >= 90
