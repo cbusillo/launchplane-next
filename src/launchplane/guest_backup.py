@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from typing import Final, NamedTuple
 from urllib.parse import quote, urlsplit
 
@@ -70,6 +70,7 @@ class GuestTask(BaseModel):
     exitstatus: str | None = None
     type: str | None = None
     id: str | None = None
+    endtime: int | None = None
 
 
 class Verification(BaseModel):
@@ -261,6 +262,15 @@ class GuestBackup:
         if not isinstance(data, list):
             raise GuestBackupError("Proxmox did not return its active storage jobs.")
         return TypeAdapter(list[GuestTask]).validate_python(data)
+
+    # Proxmox filters its task list by when a task started, so a long backup that failed recently is found by its end.
+    def failed_backups(self, seconds: int) -> list[GuestTask]:
+        data = self.ask("GET", f"{self.node}/tasks", vmid=self.vmid, typefilter="vzdump", errors=1, limit=50)
+        if not isinstance(data, list):
+            raise GuestBackupError("Proxmox did not return the guest's failed backups.")
+        since = int(time()) - seconds
+        tasks = TypeAdapter(list[GuestTask]).validate_python(data)
+        return [task for task in tasks if task.endtime is None or task.endtime >= since]
 
     def heavy_tasks(self) -> list[GuestTask]:
         return [task for task in self.active_tasks() if task.type in HEAVY_TASKS]
