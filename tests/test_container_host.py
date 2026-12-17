@@ -679,6 +679,16 @@ def test_a_timeout_preparing_a_bot_volume_leaves_the_request_retryable(tmp_path:
     volumes.create.assert_not_called()
 
 
+def stopped_bot(options: container_host.RunOptions) -> RecordingContainer:
+    bot = RecordingContainer(
+        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
+    )
+    bot.mounts = [
+        {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
+    ]
+    return bot
+
+
 def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -709,12 +719,7 @@ def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_s
     volumes.get.return_value.attrs = {"Labels": kwargs["labels"], "Driver": kwargs["driver"]}
     monkeypatch.setattr(host, "bot_egress", Mock(return_value="prod-egress"))
     options = host.bot_options(production, host.instance_options(production, "older-bot", None, None))
-    earlier = RecordingContainer(
-        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
-    )
-    earlier.mounts = [
-        {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
-    ]
+    earlier = stopped_bot(options)
     monkeypatch.setattr(host.client.containers, "get", Mock(return_value=earlier))
     changed = "revised-production-fixture"
     (folder / "AGENT_SESSION_TOKEN").write_text(changed)
@@ -916,6 +921,92 @@ def test_checking_the_previous_writer_includes_every_lane_and_skips_unrelated_pr
         target = TARGET.model_copy(update={"lane": lane, "product": product})
         host.create(host.instance_options(target, name, None, None))
     assert {part.container for part in host.read_for_move("bot").instances} == {"preview", "testing"}
+
+
+@pytest.mark.parametrize("shared", list(container_host.BOT_IDENTITY))
+def test_testing_and_production_never_start_on_one_identity_even_while_the_other_lane_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: str
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
+    lane = tmp_path / "production-settings" / testing.product / "production"
+    for bundle in ("initial", "rotated"):
+        (lane / bundle).mkdir(parents=True)
+        for key in container_host.BOT_INPUTS:
+            (lane / bundle / key).write_text(f"production-{bundle}-{key}")
+    production = testing.model_copy(update={"lane": "production"})
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
+    host.bot_options(production, host.instance_options(production, "production-bot", None, None))
+
+    (lane / "rotated" / shared).write_text((tmp_path / testing.product / "testing" / shared).read_text())
+    with pytest.raises(ContainerHostRefused, match="testing and production lanes") as refused:
+        host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
+    assert "invented" not in str(refused.value)
+    (lane / "initial" / shared).write_text((tmp_path / testing.product / "testing" / shared).read_text())
+    with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
+        host.bot_options(production, host.instance_options(production, "production-bot", None, None))
+
+
+def production_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, product: str) -> Path:
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
+    bundle = tmp_path / "production-settings" / product / "production" / "initial"
+    bundle.mkdir(parents=True)
+    for key in container_host.BOT_INPUTS:
+        (bundle / key).write_text(f"production-{key}")
+    return bundle
+
+
+def test_restarting_a_stopped_testing_bot_is_refused_once_production_holds_its_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    bundle = production_bundle(tmp_path, monkeypatch, testing.product)
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    options = host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
+    resting = stopped_bot(options)
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=resting))
+    (bundle / "DISCORD_TOKEN").write_text((tmp_path / testing.product / "testing" / "DISCORD_TOKEN").read_text())
+    with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
+        host.start_part(resting.name)
+    assert not resting.calls
+
+
+def test_a_production_key_the_worker_cannot_read_or_that_is_a_link_refuses_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    bundle = production_bundle(tmp_path, monkeypatch, testing.product)
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    (bundle / "DISCORD_TOKEN").chmod(0)
+    try:
+        with pytest.raises(ContainerHostRefused, match="Could not read the production settings"):
+            host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
+    finally:
+        (bundle / "DISCORD_TOKEN").chmod(0o600)
+    (bundle / "DISCORD_TOKEN").unlink()
+    (bundle / "DISCORD_TOKEN").symlink_to(tmp_path / testing.product / "testing" / "DISCORD_TOKEN")
+    with pytest.raises(ContainerHostRefused, match="not a plain file"):
+        host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
+
+
+def test_giving_the_bot_state_its_owner_runs_once_as_root_without_a_network_and_refuses_a_failure() -> None:
+    client = Mock()
+    host = ContainerHost(client, "test")
+    made = client.containers.create.return_value
+    made.wait.return_value = {"StatusCode": 0}
+    host.own_bot_state("state", 1000, 1001)
+    args, kwargs = client.containers.create.call_args
+    assert args[1] == ["1000:1001", container_host.BOT_STATE]
+    assert (kwargs["entrypoint"], kwargs["user"], kwargs["network_mode"]) == (["chown"], "0", "none")
+    made.remove.assert_called_once_with(force=True)
+    made.wait.return_value = {"StatusCode": 1}
+    with pytest.raises(ContainerHostRefused, match="its owner"):
+        host.own_bot_state("state", 1000, 1001)
+    assert made.remove.call_count == 2
 
 
 @pytest.mark.parametrize("saved", [None, b"", b'{"gateway": "wss://gateway.disc'])
