@@ -64,6 +64,23 @@ if missing := sorted(installed_modules - loaded_modules):
     raise SystemExit(f"The installed modules could not be loaded: {', '.join(missing)}.")
 """
 
+# An earlier build may be checked on data a newer build updated. It must load every installed module and find a
+# column for every field it stores, or it serves errors from data it cannot read.
+STORED_COLUMNS: Final = """\
+env.cr.execute("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema()")
+present = set(env.cr.fetchall())
+unread = sorted(
+    f"{model._table}.{field.name}"
+    for model in (env[name] for name in env.registry)
+    if model._auto and not model._abstract
+    for field in model._fields.values()
+    if field.store and field.column_type and (model._table, field.name) not in present
+)
+if unread:
+    raise SystemExit(f"The database has no column for these stored fields: {', '.join(unread[:20])}.")
+"""
+CURRENT_SCHEMA: Final = CHECK_REGISTRY + STORED_COLUMNS
+
 TESTING_FILES_CHECK: Final = """\
 from pathlib import Path
 
@@ -542,11 +559,11 @@ ODOO
 
     @property
     def check(self) -> tuple[str, ...]:
-        return self.check_data(self.modules)
+        return self.check_data(self.modules, schema=True)
 
-    def check_data(self, modules: list[str]) -> tuple[str, ...]:
+    def check_data(self, modules: list[str], *, schema: bool = False) -> tuple[str, ...]:
         expected = {"modules": modules, "attachment": self.attachment, "sha256": self.sha256}
-        script = CHECK.format(want=json.dumps(expected))
+        script = (CURRENT_SCHEMA if schema else "") + CHECK.format(want=json.dumps(expected))
         return "sh", "-c", f"exec {self.shell} <<'CHECK'\n{script}CHECK\n"
 
     @property

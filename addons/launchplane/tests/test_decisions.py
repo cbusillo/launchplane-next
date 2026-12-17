@@ -21,7 +21,7 @@ from odoo.tools import SQL
 from psycopg2 import errorcodes, errors
 from werkzeug.datastructures import Headers
 
-from launchplane.odoo import DATABASE_SCAN, MODEL_CREDENTIALS, SCRUB_URLS
+from launchplane.odoo import CURRENT_SCHEMA, DATABASE_SCAN, MODEL_CREDENTIALS, SCRUB_URLS
 from launchplane.record import CarriesASecret
 from launchplane.secret_scan import CONFIG, GITLEAKS, LineCounter, SecretScanUnavailable, scan_fields
 
@@ -199,6 +199,22 @@ class TestDecisions(TransactionCase):
                 "ir_config_parameter.value",
             ],
         )
+
+    def test_a_build_check_refuses_data_with_a_module_or_column_the_build_cannot_load(self) -> None:
+        def check() -> None:
+            with TemporaryDirectory() as folder:
+                script = Path(folder) / "schema.py"
+                script.write_text(CURRENT_SCHEMA)
+                run_path(str(script), init_globals={"env": self.env})
+
+        check()
+        with self.env.cr.savepoint(flush=False):
+            self.env.cr.execute("ALTER TABLE res_partner DROP COLUMN comment")  # pyright: ignore[reportUnknownMemberType]
+            with TestCase.assertRaisesRegex(self, SystemExit, "res_partner.comment"):
+                check()
+        self.env["ir.module.module"].create({"name": "launchplane_newer_build_fixture", "state": "installed"})
+        with TestCase.assertRaisesRegex(self, SystemExit, "launchplane_newer_build_fixture"):
+            check()
 
     def test_scrub_preserves_media_markup_and_removes_the_copied_access_values(self) -> None:
         self.env.cr.execute("CREATE TEMP TABLE launchplane_media_probe (body text, embedding jsonb)")  # pyright: ignore[reportUnknownMemberType]
