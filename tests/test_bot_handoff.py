@@ -878,13 +878,25 @@ def test_a_file_reached_through_a_passable_root_folder_is_accepted() -> None:
 
 
 def test_a_failed_pbs_backup_of_the_moved_state_is_not_started_again_at_every_retry() -> None:
+    from time import time
+
     import requests
 
     from launchplane.bot_handoff import back_up_moved_state, moved_state
     from launchplane.steps import MoveResult, Outcome
 
     guest = GuestBackup(requests.Session(), "https://pve.example.invalid", "bed", "pbs", 301)
-    failed = [{"upid": "UPID:bed:1:vzdump:301:root@pam:", "type": "vzdump", "id": "301", "status": "job errors"}]
+    # The failed backup started long ago and ended a minute ago.
+    failed = [
+        {
+            "upid": "UPID:bed:1:vzdump:301:root@pam:",
+            "type": "vzdump",
+            "id": "301",
+            "status": "job errors",
+            "starttime": int(time()) - 3600,
+            "endtime": int(time()) - 60,
+        }
+    ]
     started: list[str] = []
 
     def proxmox(method: str, path: str, **fields: str | int) -> object:
@@ -892,7 +904,9 @@ def test_a_failed_pbs_backup_of_the_moved_state_is_not_started_again_at_every_re
             started.append(path)
             return "UPID:bed:2:vzdump:301:root@pam:"
         if path.endswith("/tasks"):
-            return failed if fields.get("errors") else []
+            # As Proxmox does, `since` is compared with when a task started.
+            asked = (fields.get("errors"), fields.get("vmid"), fields.get("typefilter")) == (1, 301, "vzdump")
+            return [task for task in failed if asked and int(task["starttime"]) >= int(fields.get("since", 0))]
         return []
 
     host = Mock(spec=ContainerHost)
@@ -911,7 +925,7 @@ def test_a_failed_pbs_backup_of_the_moved_state_is_not_started_again_at_every_re
                 back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched)
             assert wait.value.actor == "Storage operator"
         assert not started
-        failed.clear()
+        failed[0]["endtime"] = int(time()) - 16 * 60
         with pytest.raises(RefreshWaiting, match="waiting for the new guest's PBS backup"):
             back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched)
         assert started == ["/nodes/bed/vzdump"]
