@@ -66,11 +66,11 @@ if missing := sorted(installed_modules - loaded_modules):
 
 # An earlier build may be checked on data a newer build updated. It must load every installed module and find each
 # field it stores where and as it stores it, or it serves errors from data it cannot read. Odoo's own update converts a
-# column whose type is not the field's, so the same comparison finds what an update would have had to change.
+# column whose type is not the field's, so the same comparison finds what an update would have had to change. A
+# many-to-many field reads both columns of its relation table.
 STORED_COLUMNS: Final = """\
 env.cr.execute("SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_schema = current_schema()")
 present = {(table, column): kind for table, column, kind in env.cr.fetchall()}
-tables = {table for table, _column in present}
 unread = sorted(
     f"{model._table}.{field.name}"
     for model in (env[name] for name in env.registry)
@@ -79,7 +79,7 @@ unread = sorted(
     if field.store
     and (
         (field.column_type and present.get((model._table, field.name)) != field.column_type[0])
-        or (field.type == "many2many" and field.relation not in tables)
+        or (field.type == "many2many" and not {(field.relation, field.column1), (field.relation, field.column2)} <= present.keys())
     )
 )
 if unread:

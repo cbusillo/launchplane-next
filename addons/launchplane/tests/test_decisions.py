@@ -212,6 +212,7 @@ class TestDecisions(TransactionCase):
             ("ALTER TABLE res_partner DROP COLUMN comment", "res_partner.comment"),
             ("ALTER TABLE res_partner ALTER COLUMN comment TYPE varchar", "res_partner.comment"),
             ("DROP TABLE res_partner_res_partner_category_rel", "res_partner.category_id"),
+            ("ALTER TABLE res_partner_res_partner_category_rel RENAME COLUMN partner_id TO contact_id", "res_partner.category_id"),
         ):
             with self.subTest(change=change), self.env.cr.savepoint(flush=False) as changed:
                 self.env.cr.execute(change)  # pyright: ignore[reportUnknownMemberType]
