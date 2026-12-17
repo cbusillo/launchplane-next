@@ -918,6 +918,22 @@ def test_checking_the_previous_writer_includes_every_lane_and_skips_unrelated_pr
     assert {part.container for part in host.read_for_move("bot").instances} == {"preview", "testing"}
 
 
+def test_giving_the_bot_state_its_owner_runs_once_as_root_without_a_network_and_refuses_a_failure() -> None:
+    client = Mock()
+    host = ContainerHost(client, "test")
+    made = client.containers.create.return_value
+    made.wait.return_value = {"StatusCode": 0}
+    host.own_bot_state("state", 1000, 1001)
+    args, kwargs = client.containers.create.call_args
+    assert args[1] == ["1000:1001", container_host.BOT_STATE]
+    assert (kwargs["entrypoint"], kwargs["user"], kwargs["network_mode"]) == (["chown"], "0", "none")
+    made.remove.assert_called_once_with(force=True)
+    made.wait.return_value = {"StatusCode": 1}
+    with pytest.raises(ContainerHostRefused, match="its owner"):
+        host.own_bot_state("state", 1000, 1001)
+    assert made.remove.call_count == 2
+
+
 @pytest.mark.parametrize("saved", [None, b"", b'{"gateway": "wss://gateway.disc'])
 def test_a_production_bot_never_connects_without_a_saved_session_even_on_a_recreated_empty_volume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bytes | None
