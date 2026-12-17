@@ -824,8 +824,8 @@ class ContainerHost:
 
     # A production bot on an emptied volume would serve the live identity without the state it moved with.
     def require_bot_files(self, volume: str) -> None:
-        checked = ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT), str(BOT_RETURNED)]
-        status = self.run_on_bot_state(volume, checked, writing=False)
+        script = ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT), str(BOT_RETURNED)]
+        status = self.run_on_bot_state(volume, script, writing=False)
         if status == 2:
             raise ContainerHostRefused(
                 f"The production bot state {volume} was returned to its outside writer. Remove that volume on the host "
