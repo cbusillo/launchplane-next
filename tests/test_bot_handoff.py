@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import cast
 from unittest.mock import Mock, patch
+from urllib.parse import quote
 
 import pytest
 
@@ -893,6 +894,62 @@ def test_a_file_reached_through_a_passable_root_folder_is_accepted() -> None:
     assert why_not_writable(state_with(*config, files=nested)) is None
 
 
+# Proxmox's task list as its own code filters it: `errors` leaves out only tasks that ended OK, and `since` is compared
+# with when a task started. Each task's status answers as its own status call does.
+def pve_tasks(tasks: list[dict[str, str | int]], started: list[str]) -> Callable[..., object]:
+    def proxmox(method: str, path: str, **fields: str | int) -> object:
+        if method == "POST":
+            started.append(path)
+            return "UPID:bed:2:vzdump:301:root@pam:"
+        if path.endswith("/tasks"):
+            asked = (fields.get("vmid"), fields.get("typefilter")) == (301, "vzdump")
+            return [
+                task
+                for task in tasks
+                if asked
+                and not (fields.get("errors") and task["status"] == "OK")
+                and int(task["starttime"]) >= int(fields.get("since", 0))
+            ]
+        if path.endswith("/status"):
+            task = next(task for task in tasks if path.endswith(f"/{quote(str(task['upid']), safe='')}/status"))
+            return {"type": "vzdump", "id": "301", "status": "stopped", "exitstatus": task["status"]}
+        return []
+
+    return proxmox
+
+
+def test_a_moved_backup_task_that_ended_without_a_checked_archive_pauses_like_a_failed_one() -> None:
+    from time import time
+
+    import requests
+
+    from launchplane.bot_handoff import back_up_moved_state, moved_state
+
+    guest = GuestBackup(requests.Session(), "https://pve.example.invalid", "bed", "pbs", 301)
+    # PBS dropped the archive after the task ended OK, so no checked archive answers for it.
+    recorded = "UPID:bed:1:vzdump:301:root@pam:"
+    ended = {"status": "OK", "starttime": int(time()) - 3600, "endtime": int(time()) - 60}
+    tasks: list[dict[str, str | int]] = [{"upid": recorded, "type": "vzdump", "id": "301", **ended}]
+    started: list[str] = []
+    by = Witness(moved_backup_task=recorded)
+    with patch.object(guest, "ask", side_effect=pve_tasks(tasks, started)), patch.object(guest, "bind_folder"):
+        for _retry in range(2):
+            with pytest.raises(RefreshWaiting, match="no checked archive") as wait:
+                back_up_moved_state(host_of(guest), moved_state(RELEASE, 7, GENERATION), switched_bot(), by)
+            assert wait.value.actor == "Storage operator"
+        assert not started
+        tasks[0]["endtime"] = int(time()) - 16 * 60
+        with pytest.raises(RefreshWaiting, match="waiting for the new guest's PBS backup"):
+            back_up_moved_state(host_of(guest), moved_state(RELEASE, 7, GENERATION), switched_bot(), by)
+        assert started == ["/nodes/bed/vzdump"]
+
+
+def host_of(guest: GuestBackup) -> ContainerHost:
+    host: Mock = Mock(spec=ContainerHost)
+    host.open_guest_backup.return_value = guest
+    return host
+
+
 def test_a_failed_pbs_backup_of_the_moved_state_is_not_started_again_at_every_retry() -> None:
     from time import time
 
@@ -914,17 +971,7 @@ def test_a_failed_pbs_backup_of_the_moved_state_is_not_started_again_at_every_re
         }
     ]
     started: list[str] = []
-
-    def proxmox(method: str, path: str, **fields: str | int) -> object:
-        if method == "POST":
-            started.append(path)
-            return "UPID:bed:2:vzdump:301:root@pam:"
-        if path.endswith("/tasks"):
-            # As Proxmox does, `since` is compared with when a task started.
-            asked = (fields.get("errors"), fields.get("vmid"), fields.get("typefilter")) == (1, 301, "vzdump")
-            return [task for task in failed if asked and int(task["starttime"]) >= int(fields.get("since", 0))]
-        return []
-
+    proxmox = pve_tasks(failed, started)
     host = Mock(spec=ContainerHost)
     host.open_guest_backup.return_value = guest
     switched = MoveResult(

@@ -264,13 +264,15 @@ class GuestBackup:
         return TypeAdapter(list[GuestTask]).validate_python(data)
 
     # Proxmox filters its task list by when a task started, so a long backup that failed recently is found by its end.
-    def failed_backups(self, seconds: int) -> list[GuestTask]:
-        data = self.ask("GET", f"{self.node}/tasks", vmid=self.vmid, typefilter="vzdump", errors=1, limit=50)
+    # A task that ended OK counts as failed too when its caller found no checked archive from it.
+    def failed_backups(self, seconds: int, *, unproven: str | None = None) -> list[GuestTask]:
+        data = self.ask("GET", f"{self.node}/tasks", vmid=self.vmid, typefilter="vzdump", limit=50)
         if not isinstance(data, list):
             raise GuestBackupError("Proxmox did not return the guest's failed backups.")
         since = int(time()) - seconds
         tasks = TypeAdapter(list[GuestTask]).validate_python(data)
-        return [task for task in tasks if task.endtime is None or task.endtime >= since]
+        failed = (task for task in tasks if task.status != "OK" or (unproven is not None and task.upid == unproven))
+        return [task for task in failed if task.endtime is None or task.endtime >= since]
 
     def heavy_tasks(self) -> list[GuestTask]:
         return [task for task in self.active_tasks() if task.type in HEAVY_TASKS]

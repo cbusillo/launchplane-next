@@ -128,14 +128,16 @@ def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: 
 # The archive counts as the release's own backup does: only once the PBS task this request started ended OK. An
 # archive PBS shows while its task still runs, or one a failed task wrote, never counts.
 def moved_backup(guest: GuestBackup, facts: BackupFacts, by: Witness) -> Snapshot | None:
+    unproven = None
     if by.moved_backup_task:
         try:
             return guest.check_backup(by.moved_backup_task, facts)
         except GuestBackupTaskFailed:
-            pass
-    if failed := guest.failed_backups(FAILED_BACKUP_PAUSE):
+            unproven = by.moved_backup_task
+    if failed := guest.failed_backups(FAILED_BACKUP_PAUSE, unproven=unproven):
+        why = failed[0].status if failed[0].status != "OK" else "it ended with no checked archive"
         raise RefreshWaiting(
-            f"The bot serves its moved state. A PBS backup of its guest failed ({failed[0].status}). Launchplane "
+            f"The bot serves its moved state. A PBS backup of its guest failed ({why}). Launchplane "
             f"starts the next one {FAILED_BACKUP_PAUSE // 60} minutes after the last failure.",
             "Storage operator",
         )
