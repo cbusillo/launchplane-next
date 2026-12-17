@@ -90,6 +90,8 @@ def pbs_control(installed_control: Path) -> Path:
     (installed_control / "private").mkdir()
     (installed_control / "private/production-sign-in.json").write_text("{}")
     (installed_control / "executor-tls/control").mkdir(parents=True)
+    for path in ("proxmox.token", "control/guest.json", "control/proxmox-ca.pem"):
+        (installed_control / "executor-tls" / path).touch()
     (installed_control / "production").mkdir()
     (installed_control / "production/control-backup.py").touch()
     shutil.copy2(UPGRADE.parent / "production/host_files.py", installed_control / "production")
@@ -159,7 +161,8 @@ esac
 
 
 @pytest.mark.parametrize(
-    ("backup_exit", "web_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True), (0, True, True)]
+    ("backup_exit", "web_restarted", "delay"),
+    [(1, False, False), (75, False, True), (125, False, True), (1, True, True), (0, True, True)],
 )
 def test_unfinished_pbs_backup_leaves_the_control_site_open(
     pbs_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, web_restarted: bool, delay: bool
@@ -196,6 +199,16 @@ def test_late_pbs_failure_is_observed_on_the_next_nightly_attempt(pbs_control: P
     assert upgrade(*args).returncode == 75
     assert (installed_control / "private/release-status/needs-person").is_file()
     assert not (installed_control / "offline-backups/pending").exists()
+
+
+def test_changed_control_backup_binding_does_not_reuse_the_previous_task(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PBS_TASK", "UPID:slow-pbs")
+    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+
+    assert upgrade(*args).returncode == 75
+    (pbs_control / "executor-tls/control/guest.json").write_text('{"vmid": 302}')
+    assert upgrade(*args).returncode == 75
+    assert not (pbs_control / "private/release-status/needs-person").exists()
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
