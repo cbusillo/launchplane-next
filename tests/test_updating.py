@@ -159,14 +159,21 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
 def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     monkeypatch: pytest.MonkeyPatch, failed: bool, proven: bool
 ) -> None:
+    product = TK_UPDATING.model_copy(update={"health_path": "/web/health"})
     original = BUILD_A.model_copy(
         update={
             "product": CONTROL_PRODUCT,
             "lane": "production",
-            "settings_revision": TK_UPDATING.settings_revision,
+            "settings_revision": product.settings_revision,
         }
     )
     lanes, proxy, old = serving(original)
+
+    def read_product(_name: str) -> Product:
+        return product
+
+    lanes.read_product = read_product
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": product.settings_revision})
     earlier = proxy.host.instances[old]
     target = original.model_copy(update={"build": BUILD_B.build})
     mount_release_overlays(monkeypatch, proxy)
@@ -196,6 +203,7 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     barrier.receipt.side_effect = lambda: receipt
     barrier.reopen_database.side_effect = reopen
     monkeypatch.setattr(proxy, "why_web_address_fails", post_switch)
+    monkeypatch.setattr(lanes, "control_barrier", Mock(return_value=barrier))
 
     def release() -> steps.MoveResult:
         return lanes.move_with_backup(
@@ -205,9 +213,8 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
             first(),
             backup=(11, Mock()),
             check_host_backup=Mock(),
-            original=TK_UPDATING,
+            original=product,
             original_instance=earlier,
-            write_barrier=barrier,
         )
 
     if not proven:
@@ -222,6 +229,17 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     assert (result.container_receiving_visitors == old) == failed
     assert result.data_set == earlier.data_set
     barrier.open_door.assert_called_once_with(returned=failed)
+
+
+def test_a_control_release_cannot_fall_back_to_the_ordinary_wal_check() -> None:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, TK_UPDATING)
+    target = BUILD_A.model_copy(update={"product": CONTROL_PRODUCT, "lane": "production"})
+
+    with pytest.raises(Stopped, match="on its host with the NGINX write barrier"):
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(11, Mock()), check_host_backup=Mock())
+
+    assert not proxy.host.actions
 
 
 def test_persistent_snapshot_wait_defers_the_backup_for_recovery() -> None:

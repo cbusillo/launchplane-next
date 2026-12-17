@@ -1,7 +1,9 @@
 import os
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, flock
+from functools import partial
 from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -42,6 +44,10 @@ class BarrierUnproven(Exception):
     pass
 
 
+class BarrierBusy(BarrierUnproven):
+    pass
+
+
 def nginx_in_maintenance(hostname: str, port: int = 8780) -> bool:
     try:
         with closing(HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)) as connection:
@@ -57,6 +63,17 @@ class BarrierReceipt(BaseModel, extra="forbid", frozen=True):
     database: str
     proof: str = ""
     phase: Literal["arming", "fenced", "checked", "returning"] = "arming"
+
+
+@dataclass(frozen=True)
+class ControlDoor:
+    deployment: Path
+    hostname: str
+    port: int = 8780
+
+    def barrier(self, host: ContainerHost, generation: str) -> ControlWriteBarrier:
+        closed = self.deployment / "private/release-status/closed"
+        return ControlWriteBarrier(host, closed, generation, partial(nginx_in_maintenance, self.hostname, self.port))
 
 
 class ControlWriteBarrier:
@@ -129,7 +146,7 @@ class ControlWriteBarrier:
             try:
                 flock(lock, LOCK_EX | LOCK_NB)
             except OSError as error:
-                raise BarrierUnproven("Another operation is changing the control write barrier.") from error
+                raise BarrierBusy("Another operation is changing the control write barrier.") from error
             yield
 
     def arm(self, database: str) -> None:

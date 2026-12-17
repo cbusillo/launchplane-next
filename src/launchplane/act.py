@@ -8,8 +8,8 @@ from time import monotonic
 from typing import Any, Final, Protocol
 
 from launchplane import copying, maintenance, plan, steps, updating
-from launchplane.container_host import PartStopped
-from launchplane.control_barrier import BarrierReceipt, BarrierUnproven, ControlWriteBarrier
+from launchplane.container_host import ContainerHost, PartStopped
+from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST
@@ -493,9 +493,11 @@ class Lanes:
         read_working: Callable[[], dict[Lane, Work]] = lambda: {},
         read_move_product: Callable[[str], Product] | None = None,
         outside: Callable[[LaneBuild, Witness], None] | None = None,
+        control_door: ControlDoor | None = None,
     ) -> None:
         self.host = host
         self.outside = outside
+        self.control_door = control_door
         self.proxy = proxy
         self.read_product = read_product
         self.read_move_product = read_move_product
@@ -650,10 +652,10 @@ class Lanes:
         original: Product | None = None,
         original_instance: RunningInstance | None = None,
         writes: ReleaseWriteCheck | None = None,
-        write_barrier: ControlWriteBarrier | None = None,
         forward: Callable[[], str | None] | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
+        write_barrier = self.control_barrier(target, generation, backed=backup is not None)
         self.require_control_barrier(
             write_barrier,
             target,
@@ -746,6 +748,13 @@ class Lanes:
         self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result
 
+    def control_barrier(self, target: LaneBuild, generation: str, *, backed: bool) -> ControlWriteBarrier | None:
+        if not backed or (target.product, target.lane) != (CONTROL_PRODUCT, "production"):
+            return None
+        if self.control_door is None or not isinstance(self.host, ContainerHost):
+            raise Stopped("Run the production control release on its host with the NGINX write barrier.")
+        return self.control_door.barrier(self.host, generation)
+
     @staticmethod
     def require_control_barrier(
         barrier: ControlWriteBarrier | None,
@@ -760,6 +769,8 @@ class Lanes:
     ) -> None:
         if barrier is None:
             return
+        if product.health_path != "/web/health":
+            raise Stopped("The control write barrier needs the database-free /web/health route check.")
         if generations != (barrier.generation, barrier.generation):
             raise Stopped("The write barrier belongs to another release request.")
         if (
@@ -776,13 +787,32 @@ class Lanes:
     @classmethod
     def control_release_state(
         cls, barrier: ControlWriteBarrier | None, move: plan.Move, writes: ReleaseWriteCheck | None, earlier: RunningInstance | None
-    ) -> tuple[steps.OpenControlDatabase | None, bool]:
+    ) -> tuple[steps.OpenControlDatabase | steps.Check | None, bool]:
         if barrier is None:
             return None, bool(writes and writes.verified)
         receipt = barrier.receipt()
+        if receipt is not None and receipt.phase == "fenced" and move.gate.verdict is not Verdict.COMMITTED:
+            raise BarrierUnproven("The database is fenced and the control switch was not confirmed.")
         if move.gate.verdict is Verdict.COMMITTED and move.lane.route.in_maintenance:
             cls.require_control_predecessor(move, earlier)
-        return cls.open_checked_control(move, receipt), receipt is not None and receipt.phase == "returning"
+        checked = cls.open_checked_control(move, receipt)
+        if checked is None and receipt is not None and receipt.phase == "checked":
+            return cls.check_open_control_database(move), False
+        return checked, receipt is not None and receipt.phase == "returning"
+
+    @staticmethod
+    def check_open_control_database(move: plan.Move) -> steps.Check | None:
+        candidate = move.lane.active
+        if candidate is None or candidate.container != move.gate.candidate or move.lane.web_address_failure is not None:
+            return None
+        for event in reversed(move.done):
+            if isinstance(event, steps.OpenControlDatabase):
+                break
+            if isinstance(event, steps.CheckRefused) and event.container == candidate.container:
+                raise BarrierUnproven(f"The switched control build failed on current data. {event.report}")
+            if isinstance(event, steps.Check) and event.container == candidate.container:
+                return None
+        return move.product.check(candidate.container, sized=bool(candidate.size_mark))
 
     @staticmethod
     def require_control_predecessor(move: plan.Move, earlier: RunningInstance | None) -> None:
@@ -835,6 +865,8 @@ class Lanes:
     def keep_control_in_maintenance(self, target: LaneBuild, witness: Witness) -> Generator[None]:
         try:
             yield
+        except BarrierBusy as error:
+            raise Waiting(str(error)) from error
         except BarrierUnproven as error:
             address = web_address_of(target.product, target.lane)
             route = self.proxy.read().route_of(address)
