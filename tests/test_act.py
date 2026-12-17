@@ -564,7 +564,6 @@ def test_a_bot_is_checked_only_after_its_lanes_previous_copy_stops_and_other_lan
     assert result.outcome == Outcome.SWITCHED
     assert proxy.host.instances["other"].state is proxy.host.instances["production"].state is InstanceState.RUNNING
     assert f"check {result.container_receiving_visitors}/health" in proxy.host.actions
-    assert proxy.planned == [result.container_receiving_visitors]
     assert WEB_ADDRESS in proxy.private
 
 
@@ -618,7 +617,7 @@ def test_a_second_failed_heartbeat_stops_recovery_on_current_state() -> None:
     assert all(part.state is InstanceState.STOPPED for part in proxy.host.instances.values())
 
 
-def test_recovery_checks_the_earlier_bot_at_its_own_accepted_heartbeat_and_requires_its_catch_up() -> None:
+def test_recovery_checks_the_earlier_bot_at_its_own_accepted_heartbeat() -> None:
     _, proxy = lanes_serving(BUILD_A, "a")
     earlier = Product(single_instance=True, health_path="/health")
     lanes = lanes_on(proxy, earlier.model_copy(update={"health_path": "/v2/health"}))
@@ -626,17 +625,6 @@ def test_recovery_checks_the_earlier_bot_at_its_own_accepted_heartbeat_and_requi
     result = lanes.move_with_backup(BUILD_B, GENERATION, 1, NOBODY, original=earlier)
     assert result.outcome == Outcome.CHECK_FAILED
     assert proxy.host.actions[-2:] == ["start a", "check a/health"]
-    assert proxy.planned[-1] == "a"
-
-
-def test_an_earlier_bot_that_reconnects_without_its_session_does_not_count_as_recovered() -> None:
-    _, proxy = lanes_serving(BUILD_A, "a")
-    lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
-    proxy.failing.add("site-testing-0")
-    proxy.unreplayed.add("a")
-    with pytest.raises(Stopped, match="earlier build"):
-        lanes.move(BUILD_B, GENERATION, 1)
-    assert proxy.host.instances["a"].state is InstanceState.STOPPED
 
 
 def interrupted_bot_move(interruption: Exception) -> PretendProxy:
@@ -736,15 +724,13 @@ def test_an_outside_writer_is_awaited_before_production_starts_while_testing_kee
     lanes, proxy = outside_release(waited)
     result = lanes.move(PRODUCTION_B, GENERATION, 1)
     assert (result.outcome, seen) == (Outcome.SWITCHED, ["site:b"])
-    assert proxy.planned == [result.container_receiving_visitors]
 
 
-def test_an_outside_session_that_did_not_resume_is_not_counted_and_testing_keeps_running() -> None:
+def test_a_moved_bot_that_fails_its_heartbeat_is_removed_and_testing_keeps_running() -> None:
     lanes, proxy = outside_release(lambda _target, _by: None)
-    proxy.unreplayed.add("site-production-0")
+    proxy.failing.add("site-production-0")
     result = lanes.move(PRODUCTION_B, GENERATION, 1)
     assert result.outcome == Outcome.CHECK_FAILED
-    assert "did not replay" in (result.error or "")
     assert proxy.host.instances["testing"].state is InstanceState.RUNNING
     assert "site-production-0" not in proxy.host.instances
 
@@ -760,12 +746,11 @@ def test_yielding_for_the_outside_writer_leaves_testing_running_and_production_u
     assert list(proxy.host.instances) == ["testing"]
 
 
-def test_a_retry_after_placing_outside_files_still_requires_a_resumed_session_without_the_folder() -> None:
-    lanes, proxy = outside_release(lambda _target, _by: None)
+def test_a_retry_after_placing_outside_files_starts_without_the_folder() -> None:
+    lanes, _ = outside_release(lambda _target, _by: None)
     lanes.outside = None
     result = lanes.move(PRODUCTION_B, GENERATION, 2, Witness(outside_placed=True))
     assert result.outcome == Outcome.SWITCHED
-    assert proxy.planned == [result.container_receiving_visitors]
 
 
 def test_a_testing_bot_moves_while_the_production_bot_keeps_running() -> None:

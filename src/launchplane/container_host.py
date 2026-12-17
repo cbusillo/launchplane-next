@@ -23,7 +23,7 @@ from docker.models.containers import Container
 from docker.tls import TLSConfig
 from docker.types import EndpointConfig
 from docker.types import Mount as DockerMount
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from launchplane.backup import BackupFacts
 from launchplane.data_set import (
@@ -245,32 +245,11 @@ def database_options(
     )
 
 
+# Discord Blue resumes a session saved less than a minute before, and reports itself unhealthy until restarted when
+# Discord refuses. Every bot starts fresh instead: its saved session is removed before it starts.
 BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
-
-
-class BotCheckpoint(BaseModel):
-    gateway: str
-
-
-def has_saved_session(checkpoint: bytes | None) -> bool:
-    try:
-        BotCheckpoint.model_validate_json(checkpoint or b"")
-    except ValidationError:
-        return False
-    return True
-
-
-def bot_endpoints(checkpoint: bytes | None) -> tuple[TestEndpoint, ...]:
-    cold = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
-    if not checkpoint:
-        return cold
-    try:
-        gateway = BotCheckpoint.model_validate_json(checkpoint).gateway
-    except ValidationError:
-        return cold
-    if match := re.fullmatch(r"wss://(gateway-[a-z0-9-]{1,54}[a-z0-9]\.discord\.gg)(?::443)?/?(?:\?[^#\s]*)?", gateway):
-        return *cold, TestEndpoint(hostname=match[1])
-    return cold
+BOT_ENDPOINTS: Final = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
+FRESH_BOT_STATE: Final = 'rm -f "$1" || exit 2; [ "$2" = testing ] || [ -n "$(ls -A "$3")" ] || exit 3'
 
 
 def part_options(target: LaneBuild, container: str, part: Part, networks: list[str], command: list[str] | None) -> RunOptions:
@@ -495,10 +474,8 @@ class ContainerHost:
     def read(self, lane: Lane | None = None) -> OnHost:
         return read_whole(lambda: self.read_once(lane), self.address)
 
-    # A writer check reads containers only. Reading storage there delays a bot past its session's resume window.
-    def read_for_move(self, lane: Lane | str, *, storage: bool = True) -> OnHost:
-        folders = storage and self.storage is not None
-        return read_whole(lambda: self.read_once(lane, storage=folders), self.address)
+    def read_for_move(self, lane: Lane | str) -> OnHost:
+        return read_whole(lambda: self.read_once(lane, storage=self.storage is not None), self.address)
 
     def require_inventory_time(self) -> None:
         if self.inventory_deadline is not None:
@@ -817,15 +794,19 @@ class ContainerHost:
         filters: dict[str, str | list[str] | bool] = {"label": [f"{TESTING_STATE}={product}", f"{LANE_LABEL}={lane}"]}
         copies = self.client.containers.list(all=True, filters=filters, ignore_removed=True)
         if any(copy.status not in STOPPED for copy in copies):
-            raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before reading its session.")
-        checkpoint = self.bot_checkpoint(volume)
-        # A production bot without its saved session would connect afresh on the live identity and cannot catch up.
-        if lane == "production" and not has_saved_session(checkpoint):
+            raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before starting the next.")
+        self.start_bot_fresh(volume, lane)
+        return self.ensure_testing_egress(container, BOT_ENDPOINTS, stopped_bot=True)
+
+    # A production bot on an emptied volume would serve the live identity without the state it moved with.
+    def start_bot_fresh(self, volume: str, lane: str) -> None:
+        status = self.run_on_bot_state(volume, ["sh", "-c", FRESH_BOT_STATE, "fresh", str(BOT_CHECKPOINT), lane, BOT_STATE])
+        if status == 3:
             raise ContainerHostRefused(
-                f"The production bot state {volume} holds no readable saved session. Put the bot's saved state back "
-                "before starting it. Nothing was started."
+                f"The production bot state {volume} is empty. Put the bot's state back before starting it. Nothing was started."
             )
-        return self.ensure_testing_egress(container, bot_endpoints(checkpoint), stopped_bot=True)
+        if status:
+            raise ContainerHostRefused(f"Could not clear the saved session in {volume}. Nothing was started.")
 
     # Two copies on one Discord token take each other's session, and a shared bridge token reaches both copies' agent
     # sessions, whatever lane or product they were started for. Bot starts hold bot_starts, so two lanes cannot both pass.
@@ -885,10 +866,6 @@ class ContainerHost:
         self.secrets.note(list(values.values()))
         return values
 
-    def bot_checkpoint(self, volume: str) -> bytes | None:
-        with self.bot_files(volume) as reader:
-            return self.container_file(reader, BOT_CHECKPOINT)
-
     @contextmanager
     def bot_files(self, volume: str, *, writing: bool = False) -> Generator[Container]:
         reader = self.client.containers.create(
@@ -904,21 +881,25 @@ class ContainerHost:
 
     def own_bot_state(self, volume: str, uid: int, gid: int) -> None:
         with attempting(f"Giving the bot state {volume} its owner", self.address):
-            owner = self.client.containers.create(
+            if self.run_on_bot_state(volume, ["chown", f"{uid}:{gid}", BOT_STATE]):
+                raise ContainerHostRefused(f"Could not give the bot state {volume} its owner. Nothing was started.")
+
+    def run_on_bot_state(self, volume: str, command: list[str]) -> int:
+        with attempting(f"Preparing the bot state {volume}", self.address):
+            helper = self.client.containers.create(
                 TRAEFIK_IMAGE,
-                [f"{uid}:{gid}", BOT_STATE],
-                entrypoint=["chown"],
+                command[1:],
+                entrypoint=command[:1],
                 user="0",
                 network_mode="none",
                 read_only=True,
                 mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=False, no_copy=True)],
             )
             try:
-                owner.start()
-                if owner.wait(timeout=60).get("StatusCode") != 0:
-                    raise ContainerHostRefused(f"Could not give the bot state {volume} its owner. Nothing was started.")
+                helper.start()
+                return helper.wait(timeout=60).get("StatusCode", 1)
             finally:
-                owner.remove(force=True)
+                helper.remove(force=True)
 
     def bot_options(self, target: LaneBuild, options: RunOptions) -> RunOptions:
         private = self.bot_inputs(target)

@@ -161,10 +161,8 @@ class PretendHost:
         if endpoints:
             self.attach(container, egress_name(container), quiet=True)
 
-    def read_for_move(self, lane: Lane | str, *, storage: bool = True) -> OnHost:
+    def read_for_move(self, lane: Lane | str) -> OnHost:
         host = self.read(None if isinstance(lane, str) else lane)
-        if not storage:
-            return host
         return replace(
             host, data_sets=[found.model_copy(update={"storage_ready": False, "storage_error": None}) for found in host.data_sets]
         )
@@ -519,8 +517,6 @@ class PretendProxy:
         # While held, a written route stays unloaded and the proxy goes on sending visitors where it did.
         self.holds_delivery = False
         self.failing: set[str] = set()
-        self.planned: list[str] = []
-        self.unreplayed: set[str] = set()
         self.failing_its_kind: set[str] = set()
         self.not_answering: dict[str, str] = {}
         self.asked: list[tuple[str, str]] = []
@@ -678,17 +674,13 @@ class PretendProxy:
         else:
             self.private.discard(address)
 
-    def heartbeat(self, container: str, path: str, port: int, *, wait: bool, planned: bool = False) -> None:
-        if planned:
-            self.planned.append(container)
+    def heartbeat(self, container: str, path: str, port: int, *, wait: bool) -> None:
         if wait:
             self.check_instance(container, path, port=port)
         else:
             for address, failure in self.not_answering.items():
                 if self.loaded_to(address) == container:
                     raise CheckFailed(failure)
-        if planned and container in self.unreplayed:
-            raise CheckFailed(f"{container}: the planned handoff did not replay the earlier connection.")
 
     def check_instance(
         self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False

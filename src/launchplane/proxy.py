@@ -122,7 +122,6 @@ class Heartbeat(BaseModel):
     status: Literal["ok"]
     discord: Literal["ok"] = Field(validation_alias=AliasPath("components", "discord", "status"))
     reason: Literal["recent_ack"] = Field(validation_alias=AliasPath("components", "discord", "gateway", "reason"))
-    handover: Literal["unreplayed", "caught_up"] = Field(validation_alias=AliasPath("components", "discord", "handover", "status"))
 
 
 class CheckFailed(Exception):
@@ -926,7 +925,7 @@ wget -q -O - -T "$1" "$2" | awk '
                 return
             self.sleep(POLL_SECONDS)
 
-    def heartbeat(self, container: str, path: str, port: int, *, wait: bool, planned: bool = False) -> None:
+    def heartbeat(self, container: str, path: str, port: int, *, wait: bool) -> None:
         if wait:
             replace(self, check_deadline_seconds=90).await_steady_http(container, path, port, page=False)
         url = instance_url(container, port) + path
@@ -934,11 +933,9 @@ wget -q -O - -T "$1" "$2" | awk '
         if not result.succeeded:
             raise CheckFailed(f"{container}: the private heartbeat endpoint did not answer successfully.")
         try:
-            heartbeat = Heartbeat.model_validate_json(result.output)
+            Heartbeat.model_validate_json(result.output)
         except ValidationError:
-            raise CheckFailed(f"{container}: the heartbeat is missing or stale, or catch-up failed.") from None
-        if planned and heartbeat.handover != "caught_up":
-            raise CheckFailed(f"{container}: the planned handoff did not replay the earlier connection.")
+            raise CheckFailed(f"{container}: the heartbeat shows no recent Discord acknowledgement.") from None
 
     def check_instance(
         self,

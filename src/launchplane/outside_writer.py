@@ -4,7 +4,7 @@
 # only, so it runs from a plain copy of this file.
 #
 # hand-over: after Launchplane's ready notice, retire the writer and give Launchplane its final state.
-# return:    after a first release that did not resume, put the writer back. Never while the release can still start.
+# return:    after a first release whose bot did not come up, put the writer back. Never while the release can still start.
 import argparse
 import hashlib
 import io
