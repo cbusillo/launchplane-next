@@ -182,6 +182,11 @@ class VerifyRollback:
 
 
 @dataclass(frozen=True)
+class OpenControlDatabase:
+    database: str
+
+
+@dataclass(frozen=True)
 class ConnectTestingWebsite:
     container: str
     endpoints: tuple[TestEndpoint, ...]
@@ -533,6 +538,7 @@ type Action = (
     | OverlayStep
     | VerifyReleaseBackup
     | VerifyRollback
+    | OpenControlDatabase
     | ConnectTestingWebsite
     | SavePreviewSource
     | RestoreDataSet
