@@ -193,8 +193,9 @@ def test_hand_over_reads_a_safety_snapshot_of_the_writers_state_before_stopping_
     answer = handed(proxmox, "--deploys-held")
     stopping = proxmox.sent.index("docker service scale --detach writer=0 >/dev/null")
     assert proxmox.sent[:stopping].count("pct snapshot") == 1 and proxmox.sent[stopping:].count("pct snapshot") == 1
-    assert answer["safety_snapshot"] != answer["snapshot"]
-    assert (tmp_path / ".zfs" / "snapshot" / str(answer["safety_snapshot"]) / STATE.lstrip("/") / "guilds/1.json").exists()
+    safety = answer["safety_snapshot"]
+    assert isinstance(safety, str) and safety != answer["snapshot"]
+    assert (tmp_path / ".zfs" / "snapshot" / safety / STATE.lstrip("/") / "guilds/1.json").exists()
 
 
 @pytest.mark.parametrize(
