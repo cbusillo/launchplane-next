@@ -5,6 +5,7 @@ from typing import Final
 
 from launchplane import copying, maintenance, plan, steps
 from launchplane.backup import BackupFacts
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.copying import Copying
 from launchplane.instance import BACK_SOON, DataSet, DataSetUse, FirstStartState, InstanceState, LaneReading, Verdict, WrittenRoute
 from launchplane.judge import Work, bot_mount_of, is_loaded_as_written, judge
@@ -76,12 +77,16 @@ def back_step(move: Move, of: Copying) -> steps.Action | Stop:
         return steps.OverlayStep("discard", copy.copy_of, copy.data_set)
     started = {each.container for each in move.done if isinstance(each, steps.StartInstance)}
     seen = tuple(each for each in move.done if not (isinstance(each, steps.Refused) and each.container in started))
-    restore = copying.bring_back(replace(of, product=move.original or of.product, done=seen))
+    restore = replace(of, product=move.original or of.product, done=seen)
+    return bring_back_for_release(restore, require_director_after_failure=copy is not None and copy.overlay_state == "merged")
+
+
+def bring_back_for_release(of: Copying, *, require_director_after_failure: bool) -> steps.Action | Wait:
+    restore = copying.bring_back(of)
     if (
-        copy
-        and copy.overlay_state == "merged"
+        require_director_after_failure
         and isinstance(restore, Wait)
-        and any(isinstance(event, steps.CheckRefused | steps.StartRefused) for event in seen)
+        and any(isinstance(event, steps.CheckRefused | steps.StartRefused) for event in of.done)
     ):
         return steps.OperatorWait("The earlier build could not serve the current data. The Director decides how to recover.")
     return restore
@@ -374,7 +379,7 @@ def reopen_original(move: Move) -> Decided:
         running = next((part for part in copy.databases if part.state is not InstanceState.STOPPED), None)
         if running is not None:
             return steps.StopDatabase(running.container)
-    return copying.bring_back(frozen)
+    return bring_back_for_release(frozen, require_director_after_failure=move.target.product == CONTROL_PRODUCT)
 
 
 def undo_first_release(move: Move) -> Decided:

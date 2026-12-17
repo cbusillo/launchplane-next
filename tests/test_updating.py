@@ -155,10 +155,12 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
     assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
 
 
-@pytest.mark.parametrize("failed, proven", [(False, True), (True, True), (True, False)])
+@pytest.mark.parametrize("scenario", ["healthy", "returned", "unproven", "incompatible"])
 def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
-    monkeypatch: pytest.MonkeyPatch, failed: bool, proven: bool
+    monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
+    failed = scenario != "healthy"
+    proven = scenario != "unproven"
     product = TK_UPDATING.model_copy(update={"health_path": "/web/health"})
     original = BUILD_A.model_copy(
         update={
@@ -204,6 +206,8 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     barrier.reopen_database.side_effect = reopen
     monkeypatch.setattr(proxy, "why_web_address_fails", post_switch)
     monkeypatch.setattr(lanes, "control_barrier", Mock(return_value=barrier))
+    if scenario == "incompatible":
+        proxy.failing.add(old)
 
     def release() -> steps.MoveResult:
         return lanes.move_with_backup(
@@ -217,8 +221,9 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
             original_instance=earlier,
         )
 
-    if not proven:
-        with pytest.raises(NeedsOperator, match="opened during"):
+    if scenario in {"unproven", "incompatible"}:
+        reason = "opened during" if not proven else "The Director decides how to recover"
+        with pytest.raises(NeedsOperator, match=reason):
             release()
         assert proxy.loaded_to(web_address_of(CONTROL_PRODUCT, "production")) == BACK_SOON
         barrier.open_door.assert_not_called()
