@@ -124,7 +124,8 @@ require_release_open() {
     local hold
     if ! hold=$(db_admin -d launchplane_odoo -c \
         "SELECT COALESCE(releases_held, false)::text FROM launchplane_product WHERE name = 'launchplane'" </dev/null); then
-        echo 'Waiting to read the Launchplane release hold. This release will retry.'
+        mark_release_refused
+        echo 'The host operator must check the control database. The release will retry reading its hold.' >&2
         return 75
     fi
     case "$hold" in
@@ -134,9 +135,9 @@ require_release_open() {
             return 75
             ;;
         *)
-            mark_backup_refused
-            echo 'The host operator must confirm the Launchplane product before its next release.' >&2
-            return 1
+            mark_release_refused
+            echo 'The host operator must confirm the Launchplane product. The release will retry reading its hold.' >&2
+            return 75
             ;;
     esac
 }
@@ -147,7 +148,7 @@ require_control_backup() {
     local key receipt_key generation task
     control_backup_inputs || result=$?
     if (( result )); then
-        if (( result != 75 )); then mark_backup_refused; fi
+        if (( result != 75 )); then mark_release_refused; fi
         return "$result"
     fi
     inputs=$(printf '%s\n' "$started" "$database" "$files" "$settings" "$binding" "$host")
@@ -180,7 +181,7 @@ require_control_backup() {
     fi
     if (( result != 0 && result != 75 )); then
         rm -f "$backup_receipt"
-        mark_backup_refused
+        mark_release_refused
     fi
     return "$result"
 }
@@ -237,7 +238,7 @@ control_backup_inputs() {
     fi
 }
 
-mark_backup_refused() {
+mark_release_refused() {
     install -d -m 0755 "$release_status"
     touch "$release_status/needs-person"
 }
@@ -294,11 +295,11 @@ else
         cleanup_result=0
         clear_backup_container || cleanup_result=$?
         if (( cleanup_result )); then
-            if (( cleanup_result != 75 )); then mark_backup_refused; fi
+            if (( cleanup_result != 75 )); then mark_release_refused; fi
             exit "$cleanup_result"
         fi
         if ! control_data_paths; then
-            if [[ -d executor-tls/control ]]; then mark_backup_refused; fi
+            if [[ -d executor-tls/control ]]; then mark_release_refused; fi
             exit 1
         fi
         if [[ -d executor-tls/control ]]; then require_control_backup; fi

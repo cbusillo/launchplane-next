@@ -48,6 +48,10 @@ case "$1:$*" in
         fi ;;
     rm:"rm previous") ;;
     compose:*"exec -T db"*)
+        case "${HOLD_READ:-}" in
+            missing) exit 0 ;;
+            failed) exit 1 ;;
+        esac
         if [[ -f $MOUNT_ROOT/hold ]]; then echo true; else echo false; fi ;;
     inspect:*'.Mounts'*'/volumes/data/filestore'*) echo "$MOUNT_ROOT/filestore" ;;
     inspect:*'.Mounts'*'/var/lib/postgresql/data'*) echo "$MOUNT_ROOT/database" ;;
@@ -283,6 +287,22 @@ def test_a_hold_added_during_backup_leaves_the_serving_control_open(pbs_control:
     assert "stop door" not in (pbs_control / "calls").read_text()
     assert not (state / "pending").exists()
     assert not list(state.glob("upgrade-*"))
+
+
+@pytest.mark.parametrize("unreadable", ["missing", "failed"])
+def test_an_unreadable_hold_asks_for_help_without_rejecting_the_candidate(
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+    monkeypatch.setenv("HOLD_READ", unreadable)
+
+    assert upgrade(*args).returncode == 75
+    assert (pbs_control / "private/release-status/needs-person").is_file()
+    assert "pbs" not in (pbs_control / "locks").read_text().splitlines()
+
+    monkeypatch.delenv("HOLD_READ")
+    assert upgrade(*args).returncode == 75
+    assert "pbs" in (pbs_control / "locks").read_text().splitlines()
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
