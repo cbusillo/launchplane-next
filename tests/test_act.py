@@ -617,6 +617,17 @@ def test_a_second_failed_heartbeat_stops_recovery_on_current_state() -> None:
     assert all(part.state is InstanceState.STOPPED for part in proxy.host.instances.values())
 
 
+def test_a_retry_never_restarts_an_earlier_bot_that_already_failed_its_heartbeat_in_this_request() -> None:
+    _, proxy = lanes_serving(BUILD_A, "a")
+    lanes = lanes_on(proxy, Product(single_instance=True, health_path="/health"))
+    proxy.failing.add("site-testing-0")
+    retry = Witness(generation=GENERATION, attempt=2, previous_stops=("a",), failed_bot_restarts=frozenset({"a"}))
+    with pytest.raises(Stopped, match="earlier restart"):
+        lanes.move(BUILD_B, GENERATION, 2, retry)
+    assert "start a" not in proxy.host.actions
+    assert proxy.host.instances["a"].state is InstanceState.STOPPED
+
+
 def test_recovery_checks_the_earlier_bot_at_its_own_accepted_heartbeat() -> None:
     _, proxy = lanes_serving(BUILD_A, "a")
     earlier = Product(single_instance=True, health_path="/health")

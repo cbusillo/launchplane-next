@@ -856,7 +856,13 @@ class Lanes:
         parts = self.host.read_for_move((target.product, target.lane)).instances
         return any(part.container == container and part.generation != generation for part in parts)
 
+    # Ending the request, rather than waiting, keeps a retry from starting another candidate before it gets here.
     def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
+        if previous.container in by.failed_bot_restarts:
+            raise Stopped(
+                f"{previous.container} failed its heartbeat after an earlier restart by this request, so it was not "
+                "started again. The Director decides how to recover it."
+            )
         if previous.lane is None or self.writer(previous.product, previous.lane):
             raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
