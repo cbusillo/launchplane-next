@@ -13,13 +13,13 @@ from importlib.resources import files
 from ipaddress import IPv4Address
 from math import ceil
 from pathlib import PurePosixPath
-from typing import Final, Literal, Protocol, cast
+from typing import Final, Literal, Protocol, Self, cast
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar, TCPConnector
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
 
-from launchplane.container_host import AddressCheck, FileRead, HelperContainer, RunCheck
+from launchplane.container_host import AddressCheck, ContainerHost, FileRead, HelperContainer, RunCheck
 from launchplane.docker_answers import CommandResult, ContainerHostError, InventoryDeadline, observing
 from launchplane.gate import Answer, Gate
 from launchplane.instance import (
@@ -41,6 +41,7 @@ from launchplane.instance import (
 from launchplane.job_egress import TRAEFIK_IMAGE
 
 PROXY_NAME: Final = "launchplane-proxy"
+PROXY_UPLINK: Final = "launchplane-proxy-outside"
 # The routes the proxy loads and the gate's folder lie beside each other in the one volume: the gate renames within one
 # file system, and a reading of the routes carries nothing the gate keeps.
 VOLUME_FOLDER: Final = PurePosixPath("/etc/traefik/launchplane")
@@ -56,6 +57,7 @@ BRIDGE_RULE: Final = "PathPrefix(`/`)"
 PROBE_SUFFIX: Final = "-probe"
 PRODUCT_HTTPS_PORT: Final = 443
 PROBE_HEADER: Final = "X-Launchplane-Probe"
+CONTROL_HEALTH_PATH: Final = "/web/health"
 PREVIEW_ACCESS_LOG: Final = [
     "--accesslog=true",
     "--accesslog.format=json",
@@ -86,7 +88,7 @@ PROXY: Final = HelperContainer(
     ports={PRODUCT_HTTPS_PORT: PRODUCT_HTTPS_PORT, BRIDGE_PORT: BRIDGE_PORT},
     volumes={"launchplane-proxy-routes": str(VOLUME_FOLDER)},
     quiet_networks=[LANE_NETWORK],
-    outside_network="launchplane-proxy-outside",
+    outside_network=PROXY_UPLINK,
 )
 RETRY_AFTER_SECONDS: Final = 60
 BACK_SOON_PAGE: Final = HelperContainer(
@@ -675,11 +677,29 @@ class TraefikProxy:
     clock: Callable[[], float] = time.monotonic
     attached_address: str | None = None
     direct_origin: str | None = field(default=None, kw_only=True)
+    control_port: int | None = field(default=None, kw_only=True)
     prelaunch: bool = field(default=False, kw_only=True)
     first_live_release: bool = field(default=False, kw_only=True)
     # Every lane's routes file is in the one folder. It is held while the folder is read whole or a file in it is
     # changed, and no longer, so no reading finds a file half put in place by another lane's worker.
     routes_folder: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
+
+    @classmethod
+    def on_control(cls, host: ContainerHost, port: int, /) -> Self:
+        return cls(host, direct_origin=f"https://127.0.0.1:{port}", control_port=port)
+
+    def helper(self) -> HelperContainer:
+        if self.control_port is None:
+            return PROXY
+        if not isinstance(self.host, ContainerHost):
+            raise ProxyError("The private control proxy must start on its own Docker host.")
+        self.host.ensure_network(PROXY_UPLINK, quiet=False)
+        try:
+            gateway = IPv4Address(self.host.client.networks.get(PROXY_UPLINK).attrs["IPAM"]["Config"][0]["Gateway"])
+        except (KeyError, TypeError, IndexError, ValueError) as error:
+            raise ProxyError("The private control proxy could not identify its local gateway.") from error
+        command = [*PROXY.command, f"--entrypoints.web.forwardedheaders.trustedips={gateway}"]
+        return replace(PROXY, command=command, ports={PRODUCT_HTTPS_PORT: ("127.0.0.1", self.control_port)})
 
     def is_running(self) -> bool:
         return self.host.is_running(PROXY_NAME)
@@ -689,7 +709,7 @@ class TraefikProxy:
         return self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "/dev/null", BRIDGE_LISTENER_URL]).succeeded
 
     def start(self) -> None:
-        self.host.ensure_helper(PROXY)
+        self.host.ensure_helper(self.helper())
         started = self.clock()
         while not (result := self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "/dev/null", LOADED_ROUTES_URL])).succeeded:
             if self.clock() - started >= self.load_deadline_seconds:
@@ -839,6 +859,27 @@ wget -q -O - -T "$1" "$2" | awk '
                 return
         if not result.succeeded:
             raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
+
+    def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None:
+        return asyncio.run(self.control_health_failure(web_address, container))
+
+    async def control_health_failure(self, web_address: str, container: str) -> PageFailure | None:
+        origin = self.direct_origin
+        if origin is None:
+            return PageFailure(PageState.UNREAD, "The control health check has no private loopback route.")
+        headers = {"Host": web_address, "Cache-Control": "no-cache", PROBE_HEADER: "1"}
+        try:
+            async with ClientSession(
+                timeout=ClientTimeout(total=CHECK_REQUEST_SECONDS), connector=TCPConnector(ssl=False)
+            ) as visitor:
+                reply = await routed_health(visitor, origin, headers, container, CONTROL_HEALTH_PATH)
+        except ClientError, OSError:
+            return PageFailure(PageState.UNREAD, "The control health check did not answer through the switched route.")
+        if isinstance(reply, PageFailure):
+            return reply
+        if not reply[1]:
+            return PageFailure(PageState.NO_HEADER, "The control health response had no instance identity.")
+        return None
 
     def why_web_address_fails(
         self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/"

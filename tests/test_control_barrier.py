@@ -1,0 +1,97 @@
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from launchplane.container_host import ContainerHost
+from launchplane.control_barrier import DRAIN, FENCE, PROOF, UNFENCE, BarrierUnproven, ControlDoor, ControlWriteBarrier
+from launchplane.proxy import TraefikProxy
+
+DATABASE = "launchplane-production-database-control"
+PROOF_AT_SWITCH = '["database", "start", null, 9]'
+
+
+def installed(tmp_path: Path) -> tuple[ControlWriteBarrier, Mock]:
+    closed = tmp_path / "closed"
+    host = Mock()
+    host.read_for_move.return_value = Mock(data_sets=[Mock(databases=[Mock(container=DATABASE)])], background_services=[])
+    host.find_container.return_value = Mock(id="exact-database-container")
+    host.logins = Mock()
+    barrier = ControlWriteBarrier(host, closed, "release", closed.is_file)
+
+    def answer(_database: str, _message: str, ask: object) -> str:
+        assert closed.is_file()
+        return PROOF_AT_SWITCH if ask == PROOF else ""
+
+    host.logins.answer.side_effect = answer
+    return barrier, host
+
+
+def test_the_earlier_build_can_be_checked_with_the_door_still_closed(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.arm(DATABASE)
+    assert [call.args[-1] for call in host.logins.answer.call_args_list] == [FENCE, DRAIN, PROOF]
+
+    barrier.reopen_database(DATABASE, returning=True)
+    assert host.logins.answer.call_args.args[-1] == UNFENCE
+    assert barrier.closed.is_file()
+    with pytest.raises(BarrierUnproven):
+        barrier.open_door(returned=False)
+    barrier.open_door(returned=True)
+    assert not barrier.closed.exists()
+
+
+@pytest.mark.parametrize("proof", ["", '["database", "start", null, 10]', '["database", "restart", null, 9]'])
+def test_return_refuses_if_connections_may_have_reopened_after_the_switch(tmp_path: Path, proof: str) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.arm(DATABASE)
+    host.logins.answer.side_effect = None
+    host.logins.answer.return_value = proof
+
+    with pytest.raises(BarrierUnproven, match="did not stay closed"):
+        barrier.reopen_database(DATABASE, returning=True)
+
+    assert all(call.args[-1] != UNFENCE for call in host.logins.answer.call_args_list)
+    assert barrier.closed.is_file()
+
+
+def test_a_missing_receipt_cannot_authorize_a_return(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.closed.touch()
+
+    with pytest.raises(BarrierUnproven, match="no readable"):
+        barrier.reopen_database(DATABASE, returning=True)
+
+    host.logins.answer.assert_not_called()
+    assert barrier.closed.is_file()
+
+
+def test_a_second_attempt_does_not_change_a_barrier_during_a_transition(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    competing, _ = installed(tmp_path)
+
+    with barrier.transition(), pytest.raises(BarrierUnproven, match="Another operation"):
+        competing.arm(DATABASE)
+
+    host.logins.answer.assert_not_called()
+    assert not barrier.closed.exists()
+
+
+@pytest.mark.parametrize(
+    "bind_ip, origin",
+    [
+        ("192.0.2.10", "https://127.0.0.1:19443"),
+        ("127.0.0.1", "https://public.example.invalid"),
+    ],
+)
+def test_the_barrier_refuses_a_route_that_could_bypass_the_sign_in_door(tmp_path: Path, bind_ip: str, origin: str) -> None:
+    host = Mock(spec=ContainerHost)
+    host.find_container.return_value = Mock(
+        id="proxy-container",
+        status="running",
+        attrs={"HostConfig": {"PortBindings": {"443/tcp": [{"HostIp": bind_ip, "HostPort": "19443"}]}}},
+    )
+    with pytest.raises(BarrierUnproven, match="loopback-only HTTPS port"):
+        ControlDoor(tmp_path, "public.example.invalid").barrier(
+            host, TraefikProxy(host, direct_origin=origin, control_port=19443), "release"
+        )

@@ -196,7 +196,7 @@ class HelperContainer:
     image: str
     command: list[str]
     quiet_networks: list[str]
-    ports: dict[int, int] = field(default_factory=dict[int, int])
+    ports: dict[int, int | tuple[str, int]] = field(default_factory=dict[int, int | tuple[str, int]])
     volumes: dict[str, str] = field(default_factory=dict[str, str])
     outside_network: str | None = None
 
@@ -220,7 +220,7 @@ class RunOptions:
     command: list[str] | None = None
     environment: dict[str, str] = field(default_factory=dict[str, str])
     volumes: dict[str, str] = field(default_factory=dict[str, str])
-    ports: dict[int, int] = field(default_factory=dict[int, int])
+    ports: dict[int, int | tuple[str, int]] = field(default_factory=dict[int, int | tuple[str, int]])
     restart: RestartPolicy = STAYS_STOPPED_WHEN_STOPPED
     user: str | None = None
     limit: Limit | None = None

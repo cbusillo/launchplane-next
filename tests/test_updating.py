@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from dataclasses import replace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 from docker.errors import APIError
@@ -8,12 +8,24 @@ from docker.errors import APIError
 from launchplane import refreshing, steps, updating
 from launchplane.act import Cancelled, HostBackupWaiting, Lanes, NeedsOperator, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.container_host import ContainerHost
+from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.gate import Answer as GateAnswer
 from launchplane.guest_backup import GuestBackupUnavailable
 from launchplane.host_backup import BackupRefusal
-from launchplane.instance import BACK_SOON, DataSet, DataSetUse, InstanceState, LaneBuild, Verdict, web_address_of
+from launchplane.instance import (
+    BACK_SOON,
+    DataSet,
+    DataSetUse,
+    InstanceState,
+    LaneBuild,
+    PageFailure,
+    PageState,
+    Verdict,
+    web_address_of,
+)
 from launchplane.judge import Condition
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import Database, Product
@@ -141,6 +153,105 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
         assert checks[1][0] == original
     assert all(route == BACK_SOON for _, route in checks)
     assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
+
+
+@pytest.mark.parametrize("scenario", ["healthy", "returned", "unproven", "incompatible"])
+def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    failed = scenario != "healthy"
+    proven = scenario != "unproven"
+    product = TK_UPDATING.model_copy(update={"health_path": "/web/health"})
+    original = BUILD_A.model_copy(
+        update={
+            "product": CONTROL_PRODUCT,
+            "lane": "production",
+            "settings_revision": product.settings_revision,
+        }
+    )
+    lanes, proxy, old = serving(original)
+
+    def read_product(_name: str) -> Product:
+        return product
+
+    lanes.read_product = read_product
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": product.settings_revision})
+    earlier = proxy.host.instances[old]
+    target = original.model_copy(update={"build": BUILD_B.build})
+    mount_release_overlays(monkeypatch, proxy)
+    receipt: BarrierReceipt | None = None
+    checked: list[str] = []
+
+    def arm(database: str) -> None:
+        nonlocal receipt
+        receipt = BarrierReceipt(generation=GENERATION, database=database, proof="closed", phase="fenced")
+
+    def post_switch(_address: str, container: str, _port: int, _health: str) -> PageFailure | None:
+        if container == old or receipt is None:
+            return None
+        checked.append(container)
+        return PageFailure(PageState.DOWN, "HTTP 503") if failed else None
+
+    def reopen(database: str, *, returning: bool) -> None:
+        nonlocal receipt
+        assert receipt is not None and receipt.database == database and checked
+        if not proven:
+            raise BarrierUnproven("The database opened during the failed switch.")
+        receipt = receipt.model_copy(update={"phase": "returning" if returning else "checked"})
+
+    barrier = Mock()
+    barrier.generation = GENERATION
+    barrier.arm.side_effect = arm
+    barrier.receipt.side_effect = lambda: receipt
+    barrier.reopen_database.side_effect = reopen
+    monkeypatch.setattr(proxy, "why_web_address_fails", post_switch)
+    monkeypatch.setattr(lanes, "control_barrier", Mock(return_value=barrier))
+    read_log = Mock(wraps=proxy.host.read_log_tail)
+    monkeypatch.setattr(proxy.host, "read_log_tail", read_log)
+    if scenario == "incompatible":
+        proxy.failing.add(old)
+
+    def release() -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, Mock()),
+            check_host_backup=Mock(),
+            original=product,
+            original_instance=earlier,
+        )
+
+    if scenario in {"unproven", "incompatible"}:
+        reason = "opened during" if not proven else "The Director decides how to recover"
+        with pytest.raises(NeedsOperator, match=reason):
+            release()
+        assert proxy.loaded_to(web_address_of(CONTROL_PRODUCT, "production")) == BACK_SOON
+        barrier.open_door.assert_not_called()
+        assert earlier.data_set is not None
+        assert proxy.host.instances[old].state is STOPPED
+        base_database = proxy.host.data_sets[earlier.data_set].databases[0]
+        assert (base_database.state is STOPPED) == proven
+        assert (call(old) in read_log.call_args_list) == proven
+        return
+
+    result = release()
+    assert result.outcome is (Outcome.PUBLIC_CHECK_FAILED if failed else Outcome.SWITCHED)
+    assert (result.container_receiving_visitors == old) == failed
+    assert result.data_set == earlier.data_set
+    barrier.open_door.assert_called_once_with(returned=failed)
+
+
+def test_a_control_release_cannot_fall_back_to_the_ordinary_wal_check() -> None:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, TK_UPDATING)
+    target = BUILD_A.model_copy(update={"product": CONTROL_PRODUCT, "lane": "production"})
+
+    with pytest.raises(Stopped, match="on its host with the NGINX write barrier"):
+        lanes.move_with_backup(target, GENERATION, 1, first(), backup=(11, Mock()), check_host_backup=Mock())
+
+    assert not proxy.host.actions
 
 
 def test_persistent_snapshot_wait_defers_the_backup_for_recovery() -> None:

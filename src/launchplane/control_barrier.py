@@ -1,0 +1,233 @@
+import os
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from fcntl import LOCK_EX, LOCK_NB, flock
+from http.client import HTTPConnection
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Final, Literal
+
+from pydantic import BaseModel, TypeAdapter, ValidationError
+
+from launchplane.container_host import ContainerHost
+from launchplane.control_release import PRODUCT
+from launchplane.data_set import Ask
+from launchplane.docker_answers import ContainerHostError
+from launchplane.down_alert import RELEASE_CLOSED, REQUEST_ERRORS, TIMEOUT
+from launchplane.instance import InstanceState
+from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME, TraefikProxy
+
+FENCE: Final = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS false;", database="postgres")
+UNFENCE: Final = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS true;", database="postgres")
+DRAIN: Final = Ask(
+    "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = 'app' AND backend_type = 'client backend';",
+    database="postgres",
+)
+PROOF: Final = Ask(
+    """
+    SELECT json_build_array(d.oid, pg_postmaster_start_time(), s.stats_reset, s.sessions)
+    FROM pg_database d JOIN pg_stat_database s ON s.datid = d.oid
+    WHERE d.datname = 'app' AND NOT d.datallowconn AND current_setting('track_counts') = 'on' AND s.sessions IS NOT NULL
+      AND NOT EXISTS (
+          SELECT FROM pg_stat_activity
+          WHERE datid = d.oid AND backend_type <> 'autovacuum worker'
+      )
+      AND NOT EXISTS (SELECT FROM pg_subscription WHERE subdbid = d.oid AND subenabled)
+      AND NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE database = 'app');
+    """,
+    database="postgres",
+)
+
+
+class BarrierUnproven(Exception):
+    pass
+
+
+class BarrierBusy(BarrierUnproven):
+    pass
+
+
+def nginx_in_maintenance(hostname: str, port: int = 8780) -> bool:
+    try:
+        with closing(HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)) as connection:
+            connection.request("GET", "/launchplane/release-status", headers={"Host": hostname})
+            response = connection.getresponse()
+            return response.status == 503 and response.read(1024).decode(errors="replace") == RELEASE_CLOSED
+    except REQUEST_ERRORS:
+        return False
+
+
+class BarrierReceipt(BaseModel, extra="forbid", frozen=True):
+    generation: str
+    database: str
+    proof: str = ""
+    phase: Literal["arming", "fenced", "checked", "returning"] = "arming"
+
+
+@dataclass(frozen=True)
+class ControlDoor:
+    deployment: Path
+    hostname: str
+    port: int = 8780
+
+    def barrier(self, host: ContainerHost, proxy: TraefikProxy, generation: str) -> ControlWriteBarrier:
+        closed = self.deployment / "private/release-status/closed"
+        identity = loopback_proxy(host, proxy)
+
+        def protected_door() -> bool:
+            return loopback_proxy(host, proxy) == identity and nginx_in_maintenance(self.hostname, self.port)
+
+        return ControlWriteBarrier(host, closed, generation, protected_door)
+
+
+def loopback_proxy(host: ContainerHost, proxy: TraefikProxy) -> str:
+    container = host.find_container(PROXY_NAME)
+    identity = container.id if container is not None else None
+    if proxy.host is not host or container is None or not identity or container.status != "running":
+        raise BarrierUnproven("The local proxy for the control site's private route could not be identified.")
+    try:
+        ports = TypeAdapter(dict[str, list[dict[str, str]]]).validate_python(container.attrs["HostConfig"]["PortBindings"])
+    except (KeyError, TypeError, ValidationError) as error:
+        raise BarrierUnproven("The control proxy did not report its listening ports.") from error
+    bindings = ports.get(f"{PRODUCT_HTTPS_PORT}/tcp", [])
+    if len(ports) != 1 or len(bindings) != 1:
+        raise BarrierUnproven("The control proxy must publish only its private HTTPS listener.")
+    [binding] = bindings
+    port = proxy.control_port
+    if (
+        port is None
+        or binding.get("HostIp") != "127.0.0.1"
+        or binding.get("HostPort") != str(port)
+        or proxy.direct_origin != f"https://127.0.0.1:{port}"
+    ):
+        raise BarrierUnproven("The control proxy and its release probe must use the same loopback-only HTTPS port.")
+    return identity
+
+
+class ControlWriteBarrier:
+    def __init__(self, host: ContainerHost, closed: Path, generation: str, door_is_closed: Callable[[], bool]) -> None:
+        self.host = host
+        self.closed = closed
+        self.generation = generation
+        self.door_is_closed = door_is_closed
+
+    def receipt(self) -> BarrierReceipt | None:
+        try:
+            found = BarrierReceipt.model_validate_json(self.closed.read_bytes())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValidationError) as error:
+            raise BarrierUnproven("The sign-in door has no readable write-barrier receipt.") from error
+        if found.generation != self.generation:
+            raise BarrierUnproven("The sign-in door is closed for another release.")
+        return found
+
+    def save(self, receipt: BarrierReceipt) -> None:
+        try:
+            with NamedTemporaryFile(dir=self.closed.parent, delete=False) as temporary:
+                pending = Path(temporary.name)
+                temporary.write(receipt.model_dump_json().encode())
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            pending.replace(self.closed)
+            descriptor = os.open(self.closed.parent, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError as error:
+            raise BarrierUnproven("The write-barrier receipt could not be saved.") from error
+
+    def database_id(self, database: str) -> str:
+        lane = self.host.read_for_move((PRODUCT, "production"))
+        if not any(server.container == database for pair in lane.data_sets for server in pair.databases):
+            raise BarrierUnproven("The database does not belong to the control site's production lane.")
+        if any(part.state != InstanceState.STOPPED for part in lane.background_services):
+            raise BarrierUnproven("A control background service is still running.")
+        container = self.host.find_container(database)
+        identity = container.id if container is not None else None
+        if not identity:
+            raise BarrierUnproven("The control database container could not be identified.")
+        return identity
+
+    def query(self, database: str, ask: Ask) -> str:
+        try:
+            return self.host.logins.answer(database, "Checking the control database write barrier", ask).strip()
+        except ContainerHostError as error:
+            raise BarrierUnproven("PostgreSQL did not confirm the control write barrier.") from error
+
+    def require_closed_door(self) -> None:
+        try:
+            closed = self.door_is_closed()
+        except OSError as error:
+            raise BarrierUnproven("The NGINX sign-in door could not be checked.") from error
+        if not closed:
+            raise BarrierUnproven("The NGINX sign-in door did not confirm maintenance.")
+
+    @contextmanager
+    def transition(self) -> Generator[None]:
+        try:
+            lock = self.closed.with_name("write-barrier.lock").open("a")
+        except OSError as error:
+            raise BarrierUnproven("The control write barrier could not be locked.") from error
+        with lock:
+            try:
+                flock(lock, LOCK_EX | LOCK_NB)
+            except OSError as error:
+                raise BarrierBusy("Another operation is changing the control write barrier.") from error
+            yield
+
+    def arm(self, database: str) -> None:
+        with self.transition():
+            self._fence_database(database)
+
+    def _fence_database(self, database: str) -> None:
+        identity = self.database_id(database)
+        receipt = self.receipt()
+        if receipt is None:
+            receipt = BarrierReceipt(generation=self.generation, database=identity)
+            self.save(receipt)
+        self.require_closed_door()
+        if receipt.database != identity:
+            raise BarrierUnproven("The control database changed while the write barrier was being set.")
+        if receipt.phase == "fenced":
+            self.verify(database, receipt)
+            return
+        if receipt.phase != "arming":
+            raise BarrierUnproven("The recorded write barrier was already lifted.")
+        self.query(database, FENCE)
+        self.query(database, DRAIN)
+        proof = self.query(database, PROOF)
+        if not proof:
+            raise BarrierUnproven("PostgreSQL still has an application connection, a subscription or prepared writes.")
+        self.save(receipt.model_copy(update={"phase": "fenced", "proof": proof}))
+
+    def verify(self, database: str, receipt: BarrierReceipt | None) -> BarrierReceipt:
+        self.require_closed_door()
+        if (
+            receipt is None
+            or receipt.phase != "fenced"
+            or receipt.database != self.database_id(database)
+            or not receipt.proof
+            or self.query(database, PROOF) != receipt.proof
+        ):
+            raise BarrierUnproven("The application database did not stay closed to writes after the switch.")
+        return receipt
+
+    def reopen_database(self, database: str, *, returning: bool) -> None:
+        with self.transition():
+            receipt = self.verify(database, self.receipt())
+            self.query(database, UNFENCE)
+            self.save(receipt.model_copy(update={"phase": "returning" if returning else "checked"}))
+
+    def open_door(self, *, returned: bool) -> None:
+        with self.transition():
+            receipt = self.receipt()
+            if receipt is None or receipt.phase != ("returning" if returned else "checked"):
+                raise BarrierUnproven("The release did not finish with a verified write barrier.")
+            self.require_closed_door()
+            try:
+                self.closed.unlink()
+            except OSError as error:
+                raise BarrierUnproven("The checked control site could not reopen the sign-in door.") from error
