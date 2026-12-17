@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from launchplane.container_host import TESTING_STATE
+from launchplane.instance import bot_testing_volume, production_bot_volume
 from launchplane.outside_writer import Host, Refused, hand_over, parsed, return_to_writer
 
 STATE = "/srv/writer/state"
@@ -46,6 +48,8 @@ class ProxmoxHost:
         self.racing = False
         self.aside: list[str] = []
         self.mount = b"guests/ct/subvol-117-disk-0 / zfs"
+        self.bot_volumes = f"{bot_testing_volume('bot')}\n{production_bot_volume('bot')}\n".encode()
+        self.fence_holds = True
 
     def run(self, command: Sequence[str], given: bytes | None) -> bytes:
         self.sent.append(command[-1] if command[0] == "pct" and command[1] == "exec" else " ".join(command[:2]))
@@ -73,7 +77,9 @@ class ProxmoxHost:
             "tar --numeric-owner -C /srv": lambda: self.live,
             "tar --numeric-owner -C /var": lambda: state_tar(FILES | {"guilds/2.json": b"written by the new bot"}),
             "if test -e": lambda: self.set_aside(script),
+            f"docker volume ls --quiet --filter label={TESTING_STATE}=": lambda: self.bot_volumes,
             "docker volume create": self.fence,
+            "test -f": lambda: b"fenced" if self.fenced and self.fence_holds else b"",
             "docker ps -q --filter label=launchplane.product": self.candidates.encode,
             "docker stop": self.stop_candidates,
             "docker volume inspect": self.volume.encode,
@@ -219,7 +225,7 @@ def test_state_the_bot_could_not_write_is_refused_before_anything_reaches_launch
     assert not proxmox.written and not proxmox.folder["stopped"]
 
 
-def back(tmp_path: Path) -> list[str]:
+def back(tmp_path: Path, product: str = "bot", folder: str = FOLDER) -> list[str]:
     return [
         "return",
         "--writer-guest",
@@ -229,20 +235,50 @@ def back(tmp_path: Path) -> list[str]:
         "--control-guest",
         "300",
         "--folder",
-        FOLDER,
+        folder,
         "--bot-guest",
         "301",
         "--product",
-        "bot",
+        product,
         "--keep-in",
         str(tmp_path),
     ]
 
 
-def returned(proxmox: ProxmoxHost, tmp_path: Path) -> dict[str, object]:
+def returned(proxmox: ProxmoxHost, tmp_path: Path, *extra: str) -> dict[str, object]:
     host = ticking()
     host.run = proxmox.run
-    return return_to_writer(host, parsed(back(tmp_path)))
+    return return_to_writer(host, parsed(back(tmp_path, *extra)))
+
+
+@pytest.mark.parametrize(
+    ("product", "folder", "volumes"),
+    [
+        ("bot", FOLDER, b"launchplane-testing-state-other\n"),
+        ("bot", FOLDER, b""),
+        ("other", FOLDER, b"launchplane-testing-state-other\n"),
+        ("bot", "/opt/launchplane/production-settings/other/outside-writer", b"launchplane-testing-state-bot\n"),
+    ],
+)
+def test_return_changes_nothing_unless_the_folder_product_and_bot_guest_belong_together(
+    tmp_path: Path, product: str, folder: str, volumes: bytes
+) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.bot_volumes = volumes
+    with pytest.raises(Refused, match="Nothing was changed"):
+        returned(proxmox, tmp_path, product, folder)
+    assert not proxmox.aside and not proxmox.fenced and proxmox.replicas == 0
+    assert not any(sent.startswith(("docker volume create", "docker stop")) for sent in proxmox.sent)
+
+
+def test_return_never_restarts_the_writer_unless_the_fence_reads_back_on_the_bots_state(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.fence_holds = False
+    with pytest.raises(Refused, match="fence"):
+        returned(proxmox, tmp_path)
+    assert proxmox.replicas == 0
 
 
 def test_return_fences_the_bots_state_before_stopping_it_and_then_restarts_the_writer(tmp_path: Path) -> None:
