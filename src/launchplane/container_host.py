@@ -536,15 +536,20 @@ class ContainerHost:
         return replace(on_host, data_sets=data_sets, instances=instances)
 
     def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
+        def holds(data_set: DataSet) -> set[str]:
+            found = held.get((data_set.product, data_set.data_set), set())
+            source = data_set.release_copy_of
+            return found if source is None else found | held.get((data_set.product, source), set())
+
         if self.inventory_deadline is None:
             for index in selected:
                 pair = pairs[index]
-                pairs[index] = self.probed(pair, held.get((pair.product, pair.data_set), set()))
+                pairs[index] = self.probed(pair, holds(pair))
             return
         readers = ThreadPoolExecutor(max_workers=DATABASE_CHECKS_AT_ONCE)
         try:
             pending = {
-                readers.submit(self.probed, pairs[index], held.get((pairs[index].product, pairs[index].data_set), set())): index
+                readers.submit(self.probed, pairs[index], holds(pairs[index])): index
                 for index in selected
                 if any(db.state is InstanceState.RUNNING for db in pairs[index].databases)
             }
@@ -1620,10 +1625,10 @@ class ContainerHost:
                     self.client.networks.get(egress_name(container)).remove()
 
     # A read that fails is answered as unread and nothing is removed. A removal that fails is raised.
-    def remove_unheld_logins(self, database: str, by: Witness = NOBODY) -> Unread | None:
+    def remove_unheld_logins(self, database: str, by: Witness = NOBODY, *, release_copy_of: str | None = None) -> Unread | None:
         try:
             with attempting(f"Reading the logins of the database {database} and who holds them", self.address):
-                unheld = self.logins.unheld(database)
+                unheld = self.logins.unheld(database, release_copy_of=release_copy_of)
         except ContainerHostError as error:
             return Unread(asked=f"Which logins of the database {database} no container holds", why=str(error))
         with attempting(f"Removing the logins no container holds from the database {database}", self.address):

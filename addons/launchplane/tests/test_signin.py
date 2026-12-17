@@ -1,4 +1,6 @@
 import json
+import os
+from http import HTTPStatus
 from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
@@ -6,8 +8,15 @@ from unittest.mock import patch
 from odoo import models
 from odoo.addons.authentik_sso.tests.fixtures.id_tokens import AuthentikSigner, application_claims
 from odoo.exceptions import AccessDenied
-from odoo.tests import TransactionCase
+from odoo.tests import HttpCase, TransactionCase
 from requests import Session
+
+
+class TestProductionRoot(HttpCase):
+    def test_signed_out_backend_root_answers_without_leaving_the_candidate(self) -> None:
+        with patch.dict(os.environ, {"PLATFORM_INSTANCE": "prod"}):
+            response = self.url_open("/", allow_redirects=False)  # pyright: ignore[reportUnknownMemberType]
+        self.assertEqual(response.status_code, HTTPStatus.UNAUTHORIZED)
 
 
 class TestClientSignin(TransactionCase):

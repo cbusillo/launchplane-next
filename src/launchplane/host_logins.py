@@ -109,14 +109,17 @@ class HostLogins:
     def read_logins(self, database: str) -> list[str]:
         return self.read(database, "Reading the logins", READ_LOGINS, LOGINS_READ)
 
-    def unheld(self, database: str) -> list[str]:
+    def unheld(self, database: str, *, release_copy_of: str | None = None) -> list[str]:
         labels = self.client.containers.get(database).labels
         product, data_set = labels.get(PRODUCT_LABEL), labels.get(DATA_SET_LABEL)
         if product is None or data_set is None:
             raise ContainerHostError(f"The database {database} does not say its data set, so who holds its logins is not known.")
         # The logins are read before the containers, so one made between the two reads is not taken for one nothing holds.
         logins = self.read_logins(database)
-        return sorted(set(logins) - self.held(product, data_set))
+        held = self.held(product, data_set)
+        if release_copy_of is not None:
+            held.update(self.held(product, release_copy_of))
+        return sorted(set(logins) - held)
 
     # A statement the server refuses is refused in its own words. Any other failure is no answer: it may have run.
     def change(self, by: Witness, verb: Verb, database: str, login: str, ask: Ask, **variables: str) -> CommandResult:
@@ -141,7 +144,7 @@ class HostLogins:
     def make(self, instance: str, use: DataSetUse, by: Witness) -> dict[str, str]:
         self.require_rules(use)
         database = use.database_container
-        self.remove(database, self.unheld(database), by)
+        self.remove(database, self.unheld(database, release_copy_of=use.release_copy_of), by)
         login, password = login_of(instance), new_password()
         self.secrets.note([password])
         # A statement that fails is written whole into the server's log, so the server is never sent the password.
