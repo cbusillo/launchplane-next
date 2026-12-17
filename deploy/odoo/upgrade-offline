@@ -165,10 +165,14 @@ clear_backup_container() {
     found=$(docker ps -a --filter "name=^/$backup_container$" --format '{{.ID}} {{.State}}') || return
     case "$found" in
         "") return ;;
-        *" created"|*" exited") docker rm "${found%% *}" >/dev/null ;;
-        *)
-            echo 'Waiting for the previous control backup check to finish.'
+        *" created"|*" exited"|*" dead") docker rm "${found%% *}" >/dev/null ;;
+        *" running"|*" restarting"|*" removing")
+            echo 'Waiting for the previous control backup check to finish. This release will retry.'
             return 75
+            ;;
+        *)
+            echo 'The previous control backup container needs a host operator. Check its Docker state.' >&2
+            return 1
             ;;
     esac
 }
@@ -261,7 +265,12 @@ else
         exit 1
     fi
     if "$production_release"; then
-        clear_backup_container
+        cleanup_result=0
+        clear_backup_container || cleanup_result=$?
+        if (( cleanup_result )); then
+            if (( cleanup_result != 75 )); then mark_backup_refused; fi
+            exit "$cleanup_result"
+        fi
         if ! control_data_paths; then
             if [[ -d executor-tls/control ]]; then mark_backup_refused; fi
             exit 1

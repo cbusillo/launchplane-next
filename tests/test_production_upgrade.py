@@ -216,8 +216,9 @@ def test_changed_control_backup_binding_does_not_reuse_the_previous_task(pbs_con
     assert not (pbs_control / "private/release-status/needs-person").exists()
 
 
-def test_control_release_waits_for_a_running_backup_and_clears_a_never_started_check(
-    pbs_control: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("stranded", ["created", "dead"])
+def test_control_release_waits_for_a_running_backup_and_clears_a_stranded_check(
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, stranded: str
 ) -> None:
     calls = pbs_control / "calls"
     args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
@@ -226,10 +227,19 @@ def test_control_release_waits_for_a_running_backup_and_clears_a_never_started_c
     assert upgrade(*args).returncode == 75
     assert "run --rm" not in calls.read_text()
 
-    monkeypatch.setenv("BACKUP_CONTAINER", "created")
+    monkeypatch.setenv("BACKUP_CONTAINER", stranded)
     assert upgrade(*args).returncode == 75
     commands = calls.read_text()
     assert commands.index("rm previous\n") < commands.index("run --rm")
+
+
+def test_paused_backup_needs_an_operator_without_stopping_the_site(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BACKUP_CONTAINER", "paused")
+    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+
+    assert upgrade(*args).returncode == 1
+    assert (pbs_control / "private/release-status/needs-person").is_file()
+    assert "stop door" not in (pbs_control / "calls").read_text()
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
