@@ -35,6 +35,9 @@ WRITER_IMAGE: Final = "ghcr.io/cbusillo/discord-blue"
 # Where Discord Blue keeps its state inside its container, and the one file that is not the bot's own state.
 WRITER_STATE: Final = "/var/lib/discord-blue"
 CHECKPOINT: Final = ".discord-blue-handover.json"
+# Discord Blue's image builds with HOME in its state folder, so a state on a named volume starts with uv's build cache.
+# The bot never reads it, and its links and root's files are not the bot's state, so the hand-over leaves it out.
+BUILD_CACHE: Final = ".cache"
 # The Launchplane worker checks the state in memory, up to this size of its archive.
 MOST_STATE_BYTES: Final = 32 * 1024 * 1024
 # One line per mount of a service: its type, source and target, separated by tabs.
@@ -161,7 +164,8 @@ def snapshot_archive(
 # The host reads the guest's files under shifted owners. Each owner is shifted back by the state folder's own shift,
 # so the archive holds the owners the guest and the worker see.
 def packed(root: Path, owner: tuple[int, int]) -> bytes:
-    paths = [root, *sorted(root.rglob("*"))] if root.is_dir() else []
+    kept = (path for path in root.rglob("*") if path.relative_to(root).parts[0] != BUILD_CACHE)
+    paths = [root, *sorted(kept)] if root.is_dir() else []
     if sum(path.lstat().st_size for path in paths if path.is_file() and not path.is_symlink()) > MOST_STATE_BYTES:
         raise Refused(TOO_LARGE)
     shift = (root.lstat().st_uid - owner[0], root.lstat().st_gid - owner[1]) if paths else (0, 0)
@@ -291,7 +295,7 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     stopped = host.clock()
     snapshot = f"lp-handover-{stamp}"
     final = archive_files(snapshot_archive(host, writer, located, snapshot, f"Final state of {state} before the hand-over.", owner))
-    archive = host.inside(writer, f"tar --numeric-owner -C {shlex.quote(state)} -cf - .")
+    archive = host.inside(writer, f"tar --numeric-owner -C {shlex.quote(state)} --anchored --exclude=./{BUILD_CACHE} -cf - .")
     if archive_files(archive) != final:
         raise Refused(f"The stopped state does not match snapshot {snapshot}. Check that {service} stayed stopped.")
     if why := why_not_plain(archive) or why_not_writable(archive):

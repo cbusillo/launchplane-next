@@ -195,6 +195,23 @@ def test_the_writers_state_folder_and_checkpoint_are_the_ones_launchplanes_bots_
     assert BOT_CHECKPOINT.name == CHECKPOINT
 
 
+# Discord Blue's image builds with HOME in its state folder, so a named volume starts with uv's build cache, as the
+# Dokploy volumes on CT 106 do: links and root's files the worker would refuse.
+def build_cache(root: Path) -> None:
+    (root / ".cache" / "uv" / "wheels").mkdir(parents=True)
+    (root / ".cache" / "uv" / "wheels" / "idna").symlink_to("../archive/idna")
+
+
+def test_hand_over_leaves_out_the_images_build_cache(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.shape = build_cache
+    answer = handed(proxmox, "--deploys-held")
+    assert proxmox.replicas == 0 and proxmox.folder["stopped"] and answer["files"] == len(FILES)
+    assert ".cache" not in proxmox.written["SHA256SUMS"].decode()
+    tar = next(sent for sent in proxmox.sent if sent.startswith("tar --numeric-owner"))
+    assert "--anchored --exclude=./.cache " in tar
+
+
 def test_a_state_mount_named_with_a_trailing_slash_is_still_the_writers(tmp_path: Path) -> None:
     proxmox = ProxmoxHost(tmp_path)
     proxmox.mounts = [("bind", STATE, f"{WRITER_STATE}/")]
