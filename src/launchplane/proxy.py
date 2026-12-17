@@ -112,6 +112,7 @@ INSTANCE_URL: Final = re.compile(r"http://(?P<container>[\w.-]+):(?P<port>[1-9][
 INSTANCE_HEADER: Final = "X-Launchplane-Instance"
 CHECK_REQUEST_SECONDS: Final = 2
 POLL_SECONDS: Final = 0.5
+HEARTBEAT_SECONDS: Final = 90
 
 
 class ProxyError(Exception):
@@ -925,17 +926,24 @@ wget -q -O - -T "$1" "$2" | awk '
                 return
             self.sleep(POLL_SECONDS)
 
+    # A fresh bot answers on the web before Discord acknowledges its new session, so waiting polls the whole heartbeat.
     def heartbeat(self, container: str, path: str, port: int, *, wait: bool) -> None:
-        if wait:
-            replace(self, check_deadline_seconds=90).await_steady_http(container, path, port, page=False)
+        deadline = self.clock() + (HEARTBEAT_SECONDS if wait else 0)
+        while (failure := self.heartbeat_failure(container, path, port)) is not None:
+            if self.clock() >= deadline:
+                raise CheckFailed(failure)
+            self.sleep(POLL_SECONDS)
+
+    def heartbeat_failure(self, container: str, path: str, port: int) -> str | None:
         url = instance_url(container, port) + path
         result = self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "-", "-T", str(CHECK_REQUEST_SECONDS), url])
         if not result.succeeded:
-            raise CheckFailed(f"{container}: the private heartbeat endpoint did not answer successfully.")
+            return f"{container}: the private heartbeat endpoint did not answer successfully."
         try:
             Heartbeat.model_validate_json(result.output)
         except ValidationError:
-            raise CheckFailed(f"{container}: the heartbeat shows no recent Discord acknowledgement.") from None
+            return f"{container}: the heartbeat shows no recent Discord acknowledgement."
+        return None
 
     def check_instance(
         self,
