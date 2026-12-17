@@ -177,9 +177,16 @@ class ControlWriteBarrier:
         if self.read_door() is not Door.RELEASE:
             raise BarrierUnproven("The NGINX sign-in door did not confirm maintenance.")
 
+    # Only an answer that the door is open counts. A probe that cannot even find the proxy answers no.
+    def is_door_open(self) -> bool:
+        try:
+            return self.read_door() is Door.ANSWERING
+        except BarrierUnproven:
+            return False
+
     def is_open(self, database: str) -> bool:
         try:
-            return self.read_door() is Door.ANSWERING and self.query(database, ALLOWS_CONNECTIONS) == "t"
+            return self.is_door_open() and self.query(database, ALLOWS_CONNECTIONS) == "t"
         except BarrierUnproven:
             return False
 
@@ -242,7 +249,7 @@ class ControlWriteBarrier:
     def open_door(self, *, returned: bool) -> None:
         with self.transition():
             receipt = self.receipt()
-            if receipt is None and self.read_door() is Door.ANSWERING:
+            if receipt is None and self.is_door_open():
                 return
             if receipt is None:
                 raise DoorNotOpen("The sign-in door was already opened and NGINX does not answer that no release needs attention.")
@@ -253,5 +260,5 @@ class ControlWriteBarrier:
                 self.closed.unlink()
             except OSError as error:
                 raise BarrierUnproven("The checked control site could not reopen the sign-in door.") from error
-            if self.read_door() is not Door.ANSWERING:
+            if not self.is_door_open():
                 raise DoorNotOpen("The sign-in door was opened and NGINX does not yet answer that no release needs attention.")

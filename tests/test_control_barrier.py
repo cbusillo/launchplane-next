@@ -77,6 +77,13 @@ def test_a_door_that_does_not_answer_after_opening_is_not_taken_for_open(tmp_pat
     with pytest.raises(DoorNotOpen, match="already opened"):
         barrier.open_door(returned=False)
 
+    def proxy_gone() -> Door:
+        raise BarrierUnproven("The local proxy for the control site's private route could not be identified.")
+
+    barrier.door = proxy_gone
+    with pytest.raises(DoorNotOpen, match="already opened"):
+        barrier.open_door(returned=False)
+
 
 @pytest.mark.parametrize("proof", ["", '["database", "start", null, 10]', '["database", "restart", null, 9]'])
 def test_return_refuses_if_connections_may_have_reopened_after_the_switch(tmp_path: Path, proof: str) -> None:
