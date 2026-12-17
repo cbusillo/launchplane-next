@@ -92,4 +92,6 @@ def test_the_barrier_refuses_a_route_that_could_bypass_the_sign_in_door(tmp_path
         attrs={"HostConfig": {"PortBindings": {"443/tcp": [{"HostIp": bind_ip, "HostPort": "19443"}]}}},
     )
     with pytest.raises(BarrierUnproven, match="loopback-only HTTPS port"):
-        ControlDoor(tmp_path, "public.example.invalid").barrier(host, TraefikProxy(host, direct_origin=origin), "release")
+        ControlDoor(tmp_path, "public.example.invalid").barrier(
+            host, TraefikProxy(host, direct_origin=origin, control_port=19443), "release"
+        )
