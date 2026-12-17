@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from launchplane.act import OutsideWriterWaiting, RefreshWaiting, Stopped
+from launchplane.act import NeedsOperator, OutsideWriterWaiting, RefreshWaiting, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.guest_backup import GuestBackup
 from launchplane.instance import LaneBuild
@@ -587,6 +587,51 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_its_pbs_back
     guest.start_backup.reset_mock()
     back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.CHECK_FAILED}))
     guest.start_backup.assert_not_called()
+
+
+def moved_lane(generation: str, build: str = RELEASE.build, state: str = "running", other_image: str | None = None) -> Mock:
+    from launchplane.instance import InstanceState, RunningInstance
+
+    switched = RunningInstance(
+        product="bot",
+        lane="production",
+        build=build,
+        container="bot-production-0",
+        state=InstanceState(state),
+        networks=(),
+        generation=generation,
+        other_image=other_image,
+    )
+    route = Mock(written="bot-production-0")
+    return Mock(product="bot", lane="production", web_address="production.bot.test", instances=[switched], route=route)
+
+
+def test_a_retry_after_the_moved_bot_serves_only_checks_its_backup_and_never_touches_the_bot() -> None:
+    from launchplane.backup import Snapshot
+    from launchplane.bot_handoff import await_moved_backup, moved_state
+    from launchplane.steps import Outcome
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    host = Mock(spec=ContainerHost)
+    guest = Mock(spec=GuestBackup)
+    host.open_guest_backup.return_value = guest
+    by = Witness(generation=GENERATION, outside_placed=True)
+    guest.start_backup.return_value = None
+    with pytest.raises(RefreshWaiting, match="PBS backup"):
+        await_moved_backup(host, facts, moved_lane(GENERATION), by)
+    guest.start_backup.return_value = Mock(spec=Snapshot)
+    result = await_moved_backup(host, facts, moved_lane(GENERATION), by)
+    assert (result.outcome, result.container_receiving_visitors) == (Outcome.SWITCHED, "bot-production-0")
+    changed = (
+        moved_lane("another"),
+        moved_lane(GENERATION, build="image-c"),
+        moved_lane(GENERATION, state="stopped"),
+        moved_lane(GENERATION, other_image="sha256:other"),
+    )
+    for lane in changed:
+        with pytest.raises(NeedsOperator, match="does not run"):
+            await_moved_backup(host, facts, lane, by)
+    assert not [call for call in host.method_calls if call[0] != "open_guest_backup"]
 
 
 def test_a_storage_failure_while_opening_proxmox_waits_for_the_storage_operator() -> None:

@@ -7,12 +7,12 @@ from pathlib import Path, PurePosixPath
 from stat import S_ISDIR
 from uuid import NAMESPACE_URL, uuid5
 
-from launchplane.act import OutsideWriterWaiting, RefreshWaiting, Stopped
+from launchplane.act import NeedsOperator, OutsideWriterWaiting, RefreshWaiting, Stopped
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestSnapshotPending
-from launchplane.instance import BOT_STATE, LaneBuild
+from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, LaneReading
 from launchplane.outside_writer import why_not_writable
 from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, Witness
@@ -105,7 +105,8 @@ def keep_moved_state(host: ContainerHost, facts: BackupFacts) -> None:
 
 
 # The archive is checked as the release's own backup is: it exists, is readable and has not failed PBS verification.
-# A matching archive is found again on a retry, so a second backup never starts.
+# A matching archive is found again on a retry, so a second backup never starts. Once the gate switched to the bot, a
+# retry only looks for this backup: running the move again could retire the live bot over one missed heartbeat.
 def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: MoveResult) -> None:
     if facts is None or result.outcome not in (Outcome.SWITCHED, Outcome.UNCHANGED, Outcome.SERVING, Outcome.REPAIRED):
         return
@@ -119,6 +120,29 @@ def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: 
         raise RefreshWaiting(
             "The bot serves its moved state. Launchplane is waiting for the new guest's PBS backup of it.", "Launchplane"
         )
+
+
+def await_moved_backup(host: ContainerHost, facts: BackupFacts, lane: LaneReading, by: Witness) -> MoveResult:
+    switched = next((part for part in lane.instances if part.container == lane.route.written), None)
+    if (
+        switched is None
+        or (switched.generation, switched.build, switched.other_image) != (by.generation, facts.build, None)
+        or switched.state is not InstanceState.RUNNING
+    ):
+        raise NeedsOperator(
+            "The moved bot does not run, so its state's backup is not taken. Nothing was started or retired. Start it "
+            "again on its host, or return to the outside writer."
+        )
+    result = MoveResult(
+        product=lane.product,
+        lane=lane.lane,
+        build=facts.build,
+        web_address=lane.web_address,
+        outcome=Outcome.SWITCHED,
+        container_receiving_visitors=switched.container,
+    )
+    back_up_moved_state(host, facts, result)
+    return result
 
 
 def moved_state_guest(host: ContainerHost) -> GuestBackup:
