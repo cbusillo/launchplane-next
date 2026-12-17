@@ -73,8 +73,7 @@ def take_outside_state(
 
 
 # The moved state's own copies follow the order for moving off the old Launchplane: a checked snapshot of the new guest
-# before the bot starts, then, once it serves, a PBS backup that PBS has verified. The release's own checks came before
-# the files did.
+# before the bot starts, then, once it serves, a checked PBS backup. The release's own checks came before the files did.
 def moved_state(target: LaneBuild, registration: int, generation: str) -> BackupFacts:
     return BackupFacts(
         product=target.product,
@@ -102,21 +101,21 @@ def keep_moved_state(host: ContainerHost, facts: BackupFacts) -> None:
         ) from error
 
 
-# An archive counts once PBS has verified it. One still being verified is waited for, never backed up again.
+# The archive is checked as the release's own backup is: it exists, is readable and has not failed PBS verification.
+# A matching archive is found again on a retry, so a second backup never starts.
 def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: MoveResult) -> None:
     if facts is None or result.outcome not in (Outcome.SWITCHED, Outcome.UNCHANGED, Outcome.SERVING, Outcome.REPAIRED):
         return
     try:
-        guest = moved_state_guest(host)
-        if any(archive.facts == facts for archive in guest.checked_archives(facts.registration or 0)):
-            return
-        backed_up = guest.start_backup(facts)
+        backed_up = moved_state_guest(host).start_backup(facts)
     except (GuestBackupError, ContainerHostError, OSError) as error:
         raise RefreshWaiting(
             f"The bot serves its moved state. Its PBS backup could not be read: {error}", "Storage operator"
         ) from error
-    waiting = "its verification" if isinstance(backed_up, Snapshot) else "the new guest's PBS backup of it"
-    raise RefreshWaiting(f"The bot serves its moved state. Launchplane is waiting for {waiting}.", "Launchplane")
+    if not isinstance(backed_up, Snapshot):
+        raise RefreshWaiting(
+            "The bot serves its moved state. Launchplane is waiting for the new guest's PBS backup of it.", "Launchplane"
+        )
 
 
 def moved_state_guest(host: ContainerHost) -> GuestBackup:

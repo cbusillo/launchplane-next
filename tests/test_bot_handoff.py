@@ -526,7 +526,7 @@ def test_keeping_the_moved_state_takes_and_checks_its_snapshot_or_names_the_stor
     assert waiting.value.actor == "Storage operator"
 
 
-def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_pbs_has_verified_its_backup() -> None:
+def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_its_pbs_backup_is_checked() -> None:
     from launchplane.backup import Snapshot
     from launchplane.bot_handoff import back_up_moved_state, moved_state
     from launchplane.steps import MoveResult, Outcome
@@ -535,7 +535,6 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_pbs_has_veri
     host = Mock(spec=ContainerHost)
     guest = Mock(spec=GuestBackup)
     host.open_guest_backup.return_value = guest
-    guest.checked_archives.return_value = []
     switched = MoveResult(
         product="bot",
         lane="production",
@@ -544,17 +543,15 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_pbs_has_veri
         outcome=Outcome.SWITCHED,
         container_receiving_visitors="bot-production-0",
     )
-    guest.start_backup.return_value = "UPID:vzdump"
-    with pytest.raises(RefreshWaiting, match="PBS backup") as waiting:
-        back_up_moved_state(host, facts, switched)
-    assert waiting.value.actor == "Launchplane"
-    guest.start_backup.assert_called_once_with(facts)
+    for waiting in ("UPID:vzdump", None):
+        guest.start_backup.return_value = waiting
+        with pytest.raises(RefreshWaiting, match="PBS backup") as wait:
+            back_up_moved_state(host, facts, switched)
+        assert wait.value.actor == "Launchplane"
     guest.start_backup.return_value = Mock(spec=Snapshot)
-    with pytest.raises(RefreshWaiting, match="verification"):
-        back_up_moved_state(host, facts, switched)
-    guest.checked_archives.return_value = [Mock(spec=Snapshot, facts=facts)]
-    guest.start_backup.reset_mock()
     back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.UNCHANGED}))
+    guest.start_backup.assert_called_with(facts)
+    guest.start_backup.reset_mock()
     back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.CHECK_FAILED}))
     guest.start_backup.assert_not_called()
 
