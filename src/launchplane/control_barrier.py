@@ -94,8 +94,13 @@ def loopback_proxy(host: ContainerHost, proxy: TraefikProxy) -> str:
     if len(ports) != 1 or len(bindings) != 1:
         raise BarrierUnproven("The control proxy must publish only its private HTTPS listener.")
     [binding] = bindings
-    port = binding.get("HostPort", "")
-    if binding.get("HostIp") != "127.0.0.1" or not port.isdigit() or proxy.direct_origin != f"https://127.0.0.1:{port}":
+    port = proxy.control_port
+    if (
+        port is None
+        or binding.get("HostIp") != "127.0.0.1"
+        or binding.get("HostPort") != str(port)
+        or proxy.direct_origin != f"https://127.0.0.1:{port}"
+    ):
         raise BarrierUnproven("The control proxy and its release probe must use the same loopback-only HTTPS port.")
     return identity
 
