@@ -1,5 +1,6 @@
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -458,6 +459,31 @@ def test_a_background_service_is_given_the_login_its_instance_holds_and_none_is_
     host.start_background_service(TARGET, WEB, LINK, ["work"])
     assert {name: given_to(docker, BACKGROUND_SERVICE)[name] for name in LOGIN} == LOGIN
     assert docker.containers.by_name[DATABASE].calls == asked_of_the_server
+
+
+@pytest.mark.parametrize("allocate", [False, True])
+def test_release_copy_login_cleanup_keeps_the_earlier_instances_login(allocate: bool) -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    holding_a_login(docker, WEB)
+    source = "source"
+    earlier = docker.containers.by_name[WEB]
+    earlier.labels["launchplane.data-set"] = source
+    host.stop_part(WEB)
+    server = docker.containers.by_name[DATABASE]
+    login = LOGIN["PGUSER"]
+    orphan = "i_retired"
+    listed = ExecResult(0, json.dumps([login, orphan]).encode())
+    before = len(server.calls)
+    if allocate:
+        server.answers = [ExecResult(0, json.dumps(RULES_AS_READ).encode()), listed, ExecResult(0), ExecResult(0)]
+        host.start_instance(TARGET, "shop-testing-bbbbbbbbbbbb", replace(LINK, release_copy_of=source))
+    else:
+        server.answers = [listed, ExecResult(0)]
+        assert host.remove_unheld_logins(DATABASE, release_copy_of=source) is None
+
+    removals = [call for call in server.calls[before:] if "DROP ROLE" in call]
+    assert len(removals) == 1 and removals[0].endswith(f"--set=login={orphan}")
 
 
 def test_a_background_service_whose_instance_holds_no_login_is_not_started() -> None:
