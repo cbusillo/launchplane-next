@@ -808,7 +808,10 @@ class Lanes:
             raise BarrierUnproven("The database is fenced and the control switch was not confirmed.")
         if move.gate.verdict is Verdict.COMMITTED and move.lane.route.in_maintenance:
             cls.require_control_predecessor(move, earlier)
-        checked = cls.open_checked_control(move, barrier, receipt)
+        if receipt is None and move.gate.verdict is Verdict.COMMITTED:
+            cls.require_open_control(move, barrier)
+            return None, False
+        checked = cls.open_checked_control(move, receipt)
         if checked is None and receipt is not None and receipt.phase == "checked":
             return cls.check_open_control_database(move), False
         return checked, receipt is not None and receipt.phase == "returning"
@@ -844,10 +847,25 @@ class Lanes:
         ):
             raise BarrierUnproven("The earlier control build on current data could not be confirmed.")
 
+    # A switched release keeps its receipt until its door opens. Without one, the release finished or a person opened the
+    # site, and nothing here may close it again.
     @staticmethod
-    def open_checked_control(
-        move: plan.Move, barrier: ControlWriteBarrier, receipt: BarrierReceipt | None
-    ) -> steps.OpenControlDatabase | None:
+    def require_open_control(move: plan.Move, barrier: ControlWriteBarrier) -> None:
+        lane = move.lane
+        serving = move.instance(lane.route.sends_visitors_to)
+        data = lane.data_set(serving.data_set) if serving is not None else None
+        if data is None or len(data.databases) != 1:
+            raise NeedsOperator("The control release has no barrier receipt and its serving database could not be identified.")
+        if not barrier.is_open(data.databases[0].container):
+            raise Waiting(
+                "The control release has no barrier receipt, and NGINX and PostgreSQL did not both confirm the site is open. "
+                "Nothing was changed. Asking again checks once more."
+            )
+        if lane.web_address_failure is not None:
+            raise NeedsOperator("The control release finished and its site is open, and it now fails its public check.")
+
+    @staticmethod
+    def open_checked_control(move: plan.Move, receipt: BarrierReceipt | None) -> steps.OpenControlDatabase | None:
         lane = move.lane
         if (
             move.gate.verdict is not Verdict.COMMITTED
@@ -863,11 +881,7 @@ class Lanes:
         data = lane.data_set(candidate.data_set) if candidate is not None else None
         if data is None or len(data.databases) != 1:
             raise BarrierUnproven("The switched control database could not be identified.")
-        database = data.databases[0].container
-        # Only opening the door removes the receipt, so a rerun after it finds the switch finished.
-        if receipt is None and barrier.is_open(database):
-            return None
-        return steps.OpenControlDatabase(database)
+        return steps.OpenControlDatabase(data.databases[0].container)
 
     @staticmethod
     def finish_control_barrier(barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None) -> None:

@@ -74,7 +74,7 @@ def test_a_door_that_does_not_answer_after_opening_is_not_taken_for_open(tmp_pat
     with pytest.raises(DoorNotOpen):
         barrier.open_door(returned=False)
     assert not barrier.is_open(DATABASE)
-    with pytest.raises(BarrierUnproven, match="did not finish"):
+    with pytest.raises(DoorNotOpen, match="already opened"):
         barrier.open_door(returned=False)
 
 

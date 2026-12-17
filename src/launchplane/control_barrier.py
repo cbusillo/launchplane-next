@@ -178,7 +178,10 @@ class ControlWriteBarrier:
             raise BarrierUnproven("The NGINX sign-in door did not confirm maintenance.")
 
     def is_open(self, database: str) -> bool:
-        return self.receipt() is None and self.read_door() is Door.ANSWERING and self.query(database, ALLOWS_CONNECTIONS) == "t"
+        try:
+            return self.read_door() is Door.ANSWERING and self.query(database, ALLOWS_CONNECTIONS) == "t"
+        except BarrierUnproven:
+            return False
 
     @contextmanager
     def transition(self) -> Generator[None]:
@@ -241,7 +244,9 @@ class ControlWriteBarrier:
             receipt = self.receipt()
             if receipt is None and self.read_door() is Door.ANSWERING:
                 return
-            if receipt is None or receipt.phase != ("returning" if returned else "checked"):
+            if receipt is None:
+                raise DoorNotOpen("The sign-in door was already opened and NGINX does not answer that no release needs attention.")
+            if receipt.phase != ("returning" if returned else "checked"):
                 raise BarrierUnproven("The release did not finish with a verified write barrier.")
             self.require_closed_door()
             try:

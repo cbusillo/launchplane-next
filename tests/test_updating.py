@@ -248,16 +248,20 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     barrier.open_door.assert_called_once_with(returned=failed)
 
 
-def test_rerunning_a_finished_control_release_does_not_close_the_live_site(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_rerunning_a_finished_control_release_does_not_close_the_live_site(monkeypatch: pytest.MonkeyPatch, confirmed: bool) -> None:
     control = ControlRelease(monkeypatch)
     finished = control.release()
     control.receipt = None
-    control.barrier.is_open.return_value = True
+    control.barrier.is_open.return_value = confirmed
 
-    again = control.release()
+    if confirmed:
+        assert control.release().outcome is Outcome.SWITCHED
+    else:
+        with pytest.raises(Waiting, match="Nothing was changed"):
+            control.release()
 
-    assert again.outcome is Outcome.SWITCHED
-    assert control.serving == finished.container_receiving_visitors == again.container_receiving_visitors
+    assert control.serving == finished.container_receiving_visitors
     control.barrier.reopen_database.assert_called_once()
 
 
