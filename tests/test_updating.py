@@ -8,7 +8,7 @@ from docker.errors import APIError
 from launchplane import refreshing, steps, updating
 from launchplane.act import Cancelled, HostBackupWaiting, Lanes, NeedsOperator, ReleaseWriteCheck, Stopped, Waiting
 from launchplane.container_host import ContainerHost
-from launchplane.control_barrier import BarrierReceipt, BarrierUnproven, ControlWriteBarrier
+from launchplane.control_barrier import BarrierReceipt, BarrierUnproven
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.data_set import login_of
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
@@ -197,7 +197,7 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
             raise BarrierUnproven("The database opened during the failed switch.")
         receipt = receipt.model_copy(update={"phase": "returning" if returning else "checked"})
 
-    barrier = Mock(spec=ControlWriteBarrier)
+    barrier = Mock()
     barrier.generation = GENERATION
     barrier.arm.side_effect = arm
     barrier.receipt.side_effect = lambda: receipt

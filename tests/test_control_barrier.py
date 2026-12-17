@@ -13,7 +13,7 @@ PROOF_AT_SWITCH = '["database", "start", null, 9]'
 
 def installed(tmp_path: Path) -> tuple[ControlWriteBarrier, Mock]:
     closed = tmp_path / "closed"
-    host = Mock(spec=ContainerHost)
+    host = Mock()
     host.read_for_move.return_value = Mock(data_sets=[Mock(databases=[Mock(container=DATABASE)])], background_services=[])
     host.find_container.return_value = Mock(id="exact-database-container")
     host.logins = Mock()

@@ -6,7 +6,7 @@ from fcntl import LOCK_EX, LOCK_NB, flock
 from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -18,13 +18,13 @@ from launchplane.down_alert import RELEASE_CLOSED, REQUEST_ERRORS, TIMEOUT
 from launchplane.instance import InstanceState
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME, TraefikProxy
 
-FENCE = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS false;", database="postgres")
-UNFENCE = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS true;", database="postgres")
-DRAIN = Ask(
+FENCE: Final = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS false;", database="postgres")
+UNFENCE: Final = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS true;", database="postgres")
+DRAIN: Final = Ask(
     "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = 'app' AND backend_type = 'client backend';",
     database="postgres",
 )
-PROOF = Ask(
+PROOF: Final = Ask(
     """
     SELECT json_build_array(d.oid, pg_postmaster_start_time(), s.stats_reset, s.sessions)
     FROM pg_database d JOIN pg_stat_database s ON s.datid = d.oid
