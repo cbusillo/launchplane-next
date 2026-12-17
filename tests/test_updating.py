@@ -31,7 +31,7 @@ from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
-from launchplane.telling import Witness
+from launchplane.telling import NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
 from tests.pretend_host import (
@@ -315,7 +315,10 @@ def test_a_control_writer_that_will_not_stay_up_after_the_switch_is_stopped_in_m
     control.barrier.open_door.assert_not_called()
 
 
-def test_a_wait_after_the_control_door_closed_stops_only_this_release_s_writer(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("interruption", [Waiting, ContainerHostError])
+def test_a_wait_after_the_control_door_closed_stops_only_this_release_s_writer(
+    monkeypatch: pytest.MonkeyPatch, interruption: type[Exception]
+) -> None:
     control = ControlRelease(monkeypatch, writer=True)
     host = control.proxy.host
     awaited = host.await_background_service
@@ -326,16 +329,34 @@ def test_a_wait_after_the_control_door_closed_stops_only_this_release_s_writer(m
         host.background_services["newer-release-background-service"] = own.model_copy(
             update={"container": "newer-release-background-service", "generation": LATER}
         )
-        raise Waiting("The proxy did not answer.")
+        raise interruption("The host did not answer.")
 
     monkeypatch.setattr(host, "await_background_service", interrupted)
-    with pytest.raises(Waiting, match="did not answer"):
+    with pytest.raises(interruption, match="did not answer"):
         control.release()
 
     states = {name: part.state for name, part in host.background_services.items()}
     assert states.pop("newer-release-background-service") is not STOPPED
     assert states and all(state is STOPPED for state in states.values())
     assert control.proxy.written[web_address_of(CONTROL_PRODUCT, "production")] != BACK_SOON
+
+
+def test_a_wait_during_a_verified_return_stops_the_restarted_earlier_writer(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = ControlRelease(monkeypatch, failed=True, writer=True)
+    host = control.proxy.host
+    start = host.start_part
+
+    def interrupted(container: str, by: Witness = NOBODY) -> None:
+        start(container, by)
+        if container in host.background_services and control.receipt is not None and control.receipt.phase == "returning":
+            raise Waiting("The host did not answer.")
+
+    monkeypatch.setattr(host, "start_part", interrupted)
+    with pytest.raises(Waiting, match="did not answer"):
+        control.release()
+
+    assert host.background_services
+    assert all(part.state is STOPPED for part in host.background_services.values())
 
 
 def test_a_plain_instance_left_by_an_earlier_attempt_that_fails_its_check_brings_back_the_original(
