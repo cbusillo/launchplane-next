@@ -11,6 +11,7 @@ from string import ascii_letters, digits
 from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
+from typing import LiteralString
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -208,12 +209,13 @@ class TestDecisions(TransactionCase):
                 run_path(str(script), init_globals={"env": self.env})
 
         check()
-        for change, field in (
+        changes: tuple[tuple[LiteralString, str], ...] = (
             ("ALTER TABLE res_partner DROP COLUMN comment", "res_partner.comment"),
             ("ALTER TABLE res_partner ALTER COLUMN comment TYPE varchar", "res_partner.comment"),
             ("DROP TABLE res_partner_res_partner_category_rel", "res_partner.category_id"),
             ("ALTER TABLE res_partner_res_partner_category_rel RENAME COLUMN partner_id TO contact_id", "res_partner.category_id"),
-        ):
+        )
+        for change, field in changes:
             with self.subTest(change=change), self.env.cr.savepoint(flush=False) as changed:
                 self.env.cr.execute(change)  # pyright: ignore[reportUnknownMemberType]
                 with TestCase.assertRaisesRegex(self, SystemExit, field):
