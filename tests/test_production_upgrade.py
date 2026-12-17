@@ -290,14 +290,14 @@ def test_a_hold_added_during_backup_leaves_the_serving_control_open(pbs_control:
 
 
 @pytest.mark.parametrize("unreadable", ["missing", "failed"])
-def test_an_unreadable_hold_asks_for_help_without_rejecting_the_candidate(
+def test_an_unreadable_hold_retries_without_rejecting_the_candidate_or_alerting_for_a_database_restart(
     pbs_control: Path, monkeypatch: pytest.MonkeyPatch, unreadable: str
 ) -> None:
     args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
     monkeypatch.setenv("HOLD_READ", unreadable)
 
     assert upgrade(*args).returncode == 75
-    assert (pbs_control / "private/release-status/needs-person").is_file()
+    assert (pbs_control / "private/release-status/needs-person").is_file() == (unreadable == "missing")
     assert "pbs" not in (pbs_control / "locks").read_text().splitlines()
 
     monkeypatch.delenv("HOLD_READ")

@@ -124,8 +124,7 @@ require_release_open() {
     local hold
     if ! hold=$(db_admin -d launchplane_odoo -c \
         "SELECT COALESCE(releases_held, false)::text FROM launchplane_product WHERE name = 'launchplane'" </dev/null); then
-        mark_release_refused
-        echo 'The host operator must check the control database. The release will retry reading its hold.' >&2
+        echo 'Waiting to read the Launchplane release hold. The release will retry when the database answers.' >&2
         return 75
     fi
     case "$hold" in
@@ -136,7 +135,7 @@ require_release_open() {
             ;;
         *)
             mark_release_refused
-            echo 'The host operator must confirm the Launchplane product. The release will retry reading its hold.' >&2
+            echo 'The host operator must confirm the product named launchplane. The release will retry reading its hold.' >&2
             return 75
             ;;
     esac
