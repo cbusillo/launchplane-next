@@ -40,16 +40,21 @@ case "$1:$*" in
     compose:*"ps -aq door") echo door ;;
     compose:*"ps -q db") echo db ;;
     compose:*"ps -q worker") echo worker ;;
+    ps:*"name=^/launchplane-control-backup$"*)
+        if [[ -n ${BACKUP_CONTAINER:-} ]]; then
+            if [[ "$2" == -aq ]]; then echo previous; else echo "previous $BACKUP_CONTAINER"; fi
+        fi ;;
+    rm:"rm previous") ;;
     inspect:*'.Mounts'*'/volumes/data/filestore'*) echo "$MOUNT_ROOT/filestore" ;;
     inspect:*'.Mounts'*'/var/lib/postgresql/data'*) echo "$MOUNT_ROOT/database" ;;
-    inspect:*'State.Running'*)
-        if [[ -f $MOUNT_ROOT/restarted ]]; then echo 'true 2'; else echo 'true 1'; fi ;;
+    inspect:*'State.StartedAt'*'State.FinishedAt'*)
+        if [[ -f $MOUNT_ROOT/restarted ]]; then echo '2 0'; else echo '1 0'; fi ;;
     image:*inspect*) printf '%s\n' "${@: -1}" ;;
     inspect:*org.opencontainers.image.revision*) printf '%s\n' "$REVISION" ;;
     inspect:*) printf '%s\n' "$SERVING" ;;
     compose:*"config --format json")
         printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
-    exec:*"-i worker /venv/bin/python - "*)
+    run:*"--entrypoint /venv/bin/python "*)
         printf 'pbs\n' >> "$MOUNT_ROOT/locks"
         if [[ -n ${RESTART_ON_EXEC:-} ]]; then touch "$MOUNT_ROOT/restarted"; fi
         if [[ -n ${PBS_TASK:-} ]]; then
@@ -90,6 +95,8 @@ def pbs_control(installed_control: Path) -> Path:
     (installed_control / "private").mkdir()
     (installed_control / "private/production-sign-in.json").write_text("{}")
     (installed_control / "executor-tls/control").mkdir(parents=True)
+    for path in ("proxmox.token", "control/guest.json", "control/proxmox-ca.pem"):
+        (installed_control / "executor-tls" / path).touch()
     (installed_control / "production").mkdir()
     (installed_control / "production/control-backup.py").touch()
     shutil.copy2(UPGRADE.parent / "production/host_files.py", installed_control / "production")
@@ -159,25 +166,27 @@ esac
 
 
 @pytest.mark.parametrize(
-    ("backup_exit", "worker_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True), (0, True, True)]
+    ("backup_exit", "web_restarted", "delay"),
+    [(1, False, False), (75, False, True), (125, False, False), (1, True, True), (0, True, True)],
 )
 def test_unfinished_pbs_backup_leaves_the_control_site_open(
-    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, worker_restarted: bool, delay: bool
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, web_restarted: bool, delay: bool
 ) -> None:
     installed_control = pbs_control
     candidate = "sha256:" + "2" * 64
     monkeypatch.setenv("BACKUP_EXIT", str(backup_exit))
-    if worker_restarted:
+    if web_restarted:
         monkeypatch.setenv("RESTART_ON_EXEC", "1")
     result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
-    assert result.returncode == (75 if delay else 1)
+    assert result.returncode == (75 if delay else backup_exit)
     assert not list((installed_control / "offline-backups").glob("upgrade-*"))
     assert not (installed_control / "offline-backups/pending").exists()
     calls = (installed_control / "calls").read_text().splitlines()
-    [executed] = [call for call in calls if call.startswith("exec -i worker /venv/bin/python - ")]
+    [executed] = [call for call in calls if call.startswith("run --rm -i --pull never")]
     assert f"{os.environ['SERVING']} {candidate}" in executed
     assert "r750/database r750/filestore" in executed
     assert "stop door" not in calls
+    assert "compose ps -q worker" not in calls
     assert (installed_control / "private/release-status/needs-person").exists() == (not delay)
     if backup_exit == 0:
         assert not (installed_control / "offline-backups/control-backup").exists()
@@ -195,6 +204,42 @@ def test_late_pbs_failure_is_observed_on_the_next_nightly_attempt(pbs_control: P
     assert upgrade(*args).returncode == 75
     assert (installed_control / "private/release-status/needs-person").is_file()
     assert not (installed_control / "offline-backups/pending").exists()
+
+
+def test_changed_control_backup_binding_does_not_reuse_the_previous_task(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PBS_TASK", "UPID:slow-pbs")
+    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+
+    assert upgrade(*args).returncode == 75
+    (pbs_control / "executor-tls/control/guest.json").write_text('{"vmid": 302}')
+    assert upgrade(*args).returncode == 75
+    assert not (pbs_control / "private/release-status/needs-person").exists()
+
+
+@pytest.mark.parametrize("stranded", ["created", "dead"])
+def test_control_release_waits_for_a_running_backup_and_clears_a_stranded_check(
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, stranded: str
+) -> None:
+    calls = pbs_control / "calls"
+    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+    monkeypatch.setenv("BACKUP_CONTAINER", "running")
+
+    assert upgrade(*args).returncode == 75
+    assert "run --rm" not in calls.read_text()
+
+    monkeypatch.setenv("BACKUP_CONTAINER", stranded)
+    assert upgrade(*args).returncode == 75
+    commands = calls.read_text()
+    assert commands.index("rm previous\n") < commands.index("run --rm")
+
+
+def test_paused_backup_needs_an_operator_without_stopping_the_site(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BACKUP_CONTAINER", "paused")
+    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+
+    assert upgrade(*args).returncode == 1
+    assert (pbs_control / "private/release-status/needs-person").is_file()
+    assert "stop door" not in (pbs_control / "calls").read_text()
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])
