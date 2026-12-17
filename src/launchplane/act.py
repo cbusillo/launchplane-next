@@ -759,10 +759,15 @@ class Lanes:
         previous = self.previous_writer(target.product, target.lane, ran[0], witness) if product.single_instance else None
         recovery = earlier or product
 
+        # Every start of a bot opens a Discord session, and repeated ones can make Discord reset its token. A bot from
+        # before this request that failed its check is not started again by the request.
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
-            if isinstance(action, steps.StartStopped):
-                self.refuse_failed_bot(action.container, by)
+            if isinstance(action, steps.StartStopped) and action.container in by.failed_bot_restarts:
+                raise NeedsOperator(
+                    f"{action.container} failed its heartbeat after an earlier restart by this request. Starting the bot "
+                    "again opens another Discord session, so the Director checks it first."
+                )
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 current = self.writer(target.product, target.lane)
                 previous = previous or current
@@ -770,8 +775,8 @@ class Lanes:
                 if self.outside is not None and isinstance(action, steps.StartInstance):
                     self.outside(action.target, by)
             event = take(action, by)
-            if isinstance(event, steps.CheckRefused) and previous is not None and event.container == previous.container:
-                by.tell(f"{BOT_RESTART_REFUSED}{previous.container}", event.report)
+            if isinstance(event, steps.CheckRefused) and self.is_earlier_part(target, event.container, ran[0]):
+                by.tell(f"{BOT_RESTART_REFUSED}{event.container}", event.report)
             return event
 
         try:
@@ -847,18 +852,11 @@ class Lanes:
             raise Stopped(f"Could not confirm that {active.container} stopped. The next copy was not started.")
         by.tell(f"Confirmed {current.container} stopped before handoff", None)
 
-    # Every start of a bot opens a Discord session, and repeated ones can make Discord reset its token. A bot that failed
-    # its heartbeat once in this request is not started again by it.
-    @staticmethod
-    def refuse_failed_bot(container: str, by: Witness) -> None:
-        if container in by.failed_bot_restarts:
-            raise NeedsOperator(
-                f"{container} failed its heartbeat after an earlier restart by this request. Starting the bot again opens "
-                "another Discord session, so the Director checks it first."
-            )
+    def is_earlier_part(self, target: LaneBuild, container: str, generation: str) -> bool:
+        parts = self.host.read_for_move((target.product, target.lane)).instances
+        return any(part.container == container and part.generation != generation for part in parts)
 
     def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
-        self.refuse_failed_bot(previous.container, by)
         if previous.lane is None or self.writer(previous.product, previous.lane):
             raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
