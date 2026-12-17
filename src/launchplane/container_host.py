@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Set
+from collections.abc import Awaitable, Callable, Collection, Generator, Iterator, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
@@ -250,6 +250,14 @@ BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
 
 class BotCheckpoint(BaseModel):
     gateway: str
+
+
+def has_saved_session(checkpoint: bytes | None) -> bool:
+    try:
+        BotCheckpoint.model_validate_json(checkpoint or b"")
+    except ValidationError:
+        return False
+    return True
 
 
 def bot_endpoints(checkpoint: bytes | None) -> tuple[TestEndpoint, ...]:
@@ -810,8 +818,14 @@ class ContainerHost:
         copies = self.client.containers.list(all=True, filters=filters, ignore_removed=True)
         if any(copy.status not in STOPPED for copy in copies):
             raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before reading its session.")
-        approved = bot_endpoints(self.bot_checkpoint(volume))
-        return self.ensure_testing_egress(container, approved, stopped_bot=True)
+        checkpoint = self.bot_checkpoint(volume)
+        # A production bot without its saved session would connect afresh on the live identity and cannot catch up.
+        if lane == "production" and not has_saved_session(checkpoint):
+            raise ContainerHostRefused(
+                f"The production bot state {volume} holds no readable saved session. Put the bot's saved state back "
+                "before starting it. Nothing was started."
+            )
+        return self.ensure_testing_egress(container, bot_endpoints(checkpoint), stopped_bot=True)
 
     # Two copies on one Discord token take each other's session, and a shared bridge token reaches both copies' agent
     # sessions, whatever lane or product they were started for. Bot starts hold bot_starts, so two lanes cannot both pass.
@@ -827,6 +841,49 @@ class ContainerHost:
                         f"{copy.name} already runs with this bot's {name}. Stop it or give this lane its own before "
                         f"starting {starting}. Nothing was started."
                     )
+
+    # A testing key that can reach the live bot breaks testing's isolation whether or not the other lane runs now.
+    def refuse_shared_lane_identity(self, product: str, lane: str, private: dict[str, str]) -> None:
+        for other in self.other_lane_identities(product, lane):
+            for key, name in BOT_IDENTITY.items():
+                if key in other and hmac.compare_digest(other[key].encode(), private[key].encode()):
+                    raise ContainerHostRefused(
+                        f"The testing and production lanes of {product} share the {name}. Give testing its own before "
+                        "starting either. Nothing was started."
+                    )
+
+    # The other lane's keys are read only to compare. One the worker cannot read cannot be shown to differ.
+    def other_lane_identities(self, product: str, lane: str) -> Iterator[dict[str, str]]:
+        other = "testing" if lane == "production" else "production"
+        base = private_files(other)
+        folder = base / product / other
+        try:
+            if not folder.exists():
+                return
+            folders = [folder] if other == "testing" else sorted(folder.iterdir())
+            for found in folders:
+                if found.resolve() != found or not found.is_dir():
+                    continue
+                yield self.identity_in(found)
+        except (OSError, UnicodeError) as error:
+            why = error.strerror if isinstance(error, OSError) else "not plain text"
+            raise ContainerHostRefused(
+                f"Could not read the {other} settings of {product} to confirm the lanes use different bot keys "
+                f"({why}). Let the worker read them. Nothing was started."
+            ) from None
+
+    def identity_in(self, folder: Path) -> dict[str, str]:
+        values: dict[str, str] = {}
+        for key in BOT_IDENTITY:
+            path = folder / key
+            if not path.exists() and not path.is_symlink():
+                continue
+            if path.resolve() != path or not path.is_file():
+                raise ContainerHostRefused(f"The bot key {key} in {folder.name} is not a plain file. Nothing was started.")
+            if value := path.read_text().rstrip("\r\n"):
+                values[key] = value
+        self.secrets.note(list(values.values()))
+        return values
 
     def bot_checkpoint(self, volume: str) -> bytes | None:
         with self.bot_files(volume) as reader:
@@ -845,10 +902,29 @@ class ContainerHost:
         finally:
             reader.remove()
 
+    def own_bot_state(self, volume: str, uid: int, gid: int) -> None:
+        with attempting(f"Giving the bot state {volume} its owner", self.address):
+            owner = self.client.containers.create(
+                TRAEFIK_IMAGE,
+                [f"{uid}:{gid}", BOT_STATE],
+                entrypoint=["chown"],
+                user="0",
+                network_mode="none",
+                read_only=True,
+                mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=False, no_copy=True)],
+            )
+            try:
+                owner.start()
+                if owner.wait(timeout=60).get("StatusCode") != 0:
+                    raise ContainerHostRefused(f"Could not give the bot state {volume} its owner. Nothing was started.")
+            finally:
+                owner.remove(force=True)
+
     def bot_options(self, target: LaneBuild, options: RunOptions) -> RunOptions:
         private = self.bot_inputs(target)
         production = target.lane == "production"
         volume = self.bot_volume(target.product, private, production=production)
+        self.refuse_shared_lane_identity(target.product, target.lane, private)
         self.refuse_running_identity(private, options.container)
         egress = self.bot_egress(target.product, target.lane, volume, options.container)
         settings = {BOT_SETTINGS_LABEL: target.run.bot_settings or INITIAL_BOT_SETTINGS} if production else {}
@@ -1450,6 +1526,7 @@ class ContainerHost:
                     if any(variable_value(environment, key) != value for key, value in private.items()):
                         raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
                     if found.status in STOPPED:
+                        self.refuse_shared_lane_identity(product, lane, private)
                         self.refuse_running_identity(private, container)
                         self.bot_egress(product, lane, volume, container)
                 with sent(by, "start", container, already=found.status == "running"):
