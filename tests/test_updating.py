@@ -231,8 +231,8 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
         barrier.open_door.assert_not_called()
         assert earlier.data_set is not None
         assert proxy.host.instances[old].state is STOPPED
-        database = proxy.host.data_sets[earlier.data_set].databases[0]
-        assert (database.state is STOPPED) == proven
+        base_database = proxy.host.data_sets[earlier.data_set].databases[0]
+        assert (base_database.state is STOPPED) == proven
         assert (call(old) in read_log.call_args_list) == proven
         return
 
