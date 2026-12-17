@@ -461,16 +461,19 @@ class BedLanes(Lanes):
         if (folder := self.outside_folder(self.scratch, name, announced=True)) is not None:
             stopped_files(folder / "stopped", witness, earlier=False)
 
-    # Once the bot serves its moved state, a retry only waits for that state's PBS backup and never runs the move again.
+    # Once the gate switched to the moved bot, a retry only waits for its state's PBS backup and never runs the move again.
     def moved_backup_only(self, target: LaneBuild, accepted: AcceptedRelease, witness: Witness) -> MoveResult | None:
         moved = self.moved_state_of(target, accepted, witness)
-        if moved is None or not witness.moved_serving:
+        if moved is None or not witness.outside_placed:
             return None
         connection = ProductionStorage.for_product(self.store, target.product)
         if connection is None:
             raise Stopped("Connect the production backup source before checking the moved bot's backup.")
         with connection.open(self.scratch) as source:
             lanes = Lanes(source, connection.proxy(source), self.store.product)
+            address = web_address_of(target.product, target.lane)
+            if self.release_route(lanes, address, witness.generation, first=True)[1] is not Verdict.COMMITTED:
+                return None
             lane = lanes.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
             return await_moved_backup(source, moved, lane, witness)
 
@@ -602,7 +605,7 @@ class BedLanes(Lanes):
                     clear_unpublished_copy(source, restored, serving.container if serving else "", witness.generation)
                     save_wait(error.refusal, reopened=True)
                 raise
-            back_up_moved_state(source, moved, result, witness)
+            back_up_moved_state(source, moved, result)
             return result
 
     def release_capture(self, witness: Witness, wait: BackupRefusal | None, *, reopened: bool) -> str | None:
