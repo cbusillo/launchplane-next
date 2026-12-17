@@ -96,7 +96,7 @@ def moved_state(target: LaneBuild, registration: int, generation: str) -> Backup
 def keep_moved_state(host: ContainerHost, facts: BackupFacts) -> None:
     name = facts.snapshot_name
     try:
-        guest = moved_state_guest(host)
+        guest = moved_state_guest(host, facts.product)
         guest.check_snapshot(name, facts, guest.snapshot(name, facts))
     except (GuestBackupError, GuestSnapshotPending, ContainerHostError, OSError) as error:
         raise RefreshWaiting(
@@ -111,7 +111,7 @@ def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: 
     if facts is None or result.outcome not in (Outcome.SWITCHED, Outcome.UNCHANGED, Outcome.SERVING, Outcome.REPAIRED):
         return
     try:
-        backed_up = moved_state_guest(host).start_backup(facts)
+        backed_up = moved_state_guest(host, facts.product).start_backup(facts)
     except (GuestBackupError, ContainerHostError, OSError) as error:
         raise RefreshWaiting(
             f"The bot serves its moved state. Its PBS backup could not be read: {error}", "Storage operator"
@@ -145,10 +145,11 @@ def await_moved_backup(host: ContainerHost, facts: BackupFacts, lane: LaneReadin
     return result
 
 
-def moved_state_guest(host: ContainerHost) -> GuestBackup:
+def moved_state_guest(host: ContainerHost, product: str) -> GuestBackup:
     guest = host.open_guest_backup()
     if guest is None:
         raise GuestBackupError("The moved bot state's backup requires the Proxmox connection in the executor.")
+    guest.bind_folder(host.bot_state_folder(product))
     return guest
 
 
