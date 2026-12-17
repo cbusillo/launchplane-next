@@ -315,6 +315,29 @@ def test_a_control_writer_that_will_not_stay_up_after_the_switch_is_stopped_in_m
     control.barrier.open_door.assert_not_called()
 
 
+def test_a_wait_after_the_control_door_closed_stops_only_this_release_s_writer(monkeypatch: pytest.MonkeyPatch) -> None:
+    control = ControlRelease(monkeypatch, writer=True)
+    host = control.proxy.host
+    awaited = host.await_background_service
+
+    def interrupted(container: str, steady_seconds: float) -> None:
+        awaited(container, steady_seconds)
+        own = host.background_services[container]
+        host.background_services["newer-release-background-service"] = own.model_copy(
+            update={"container": "newer-release-background-service", "generation": LATER}
+        )
+        raise Waiting("The proxy did not answer.")
+
+    monkeypatch.setattr(host, "await_background_service", interrupted)
+    with pytest.raises(Waiting, match="did not answer"):
+        control.release()
+
+    states = {name: part.state for name, part in host.background_services.items()}
+    assert states.pop("newer-release-background-service") is not STOPPED
+    assert states and all(state is STOPPED for state in states.values())
+    assert control.proxy.written[web_address_of(CONTROL_PRODUCT, "production")] != BACK_SOON
+
+
 def test_a_plain_instance_left_by_an_earlier_attempt_that_fails_its_check_brings_back_the_original(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

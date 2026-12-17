@@ -924,23 +924,32 @@ class Lanes:
             raise Waiting(str(error)) from error
         except DoorNotOpen as error:
             raise NeedsOperator(f"The control release finished. {error}") from error
-        except BarrierUnproven as error:
-            self.close_control_lane(target, witness)
-            raise NeedsOperator(f"The control site is in maintenance. {error}") from error
-        except Stopped as error:
-            if isinstance(error, Waiting) or not is_door_closed_by(barrier):
+        except (BarrierUnproven, Stopped) as error:
+            if isinstance(error, Stopped) and not is_door_closed_by(barrier):
                 raise
-            self.close_control_lane(target, witness)
+            # A wait is asked again and goes on from the same route; anything else leaves the site in maintenance.
+            waiting = isinstance(error, Waiting)
+            try:
+                self.isolate_control_lane(target, witness, close_route=not waiting)
+            except (Stopped, ContainerHostError, ProxyError) as failure:
+                raise NeedsOperator(
+                    f"The control site is behind its closed door, and its background service could not be confirmed stopped: "
+                    f"{failure} {error}"
+                ) from error
+            if waiting:
+                raise
             raise NeedsOperator(f"The control site is in maintenance. {error}") from error
 
-    # Behind the closed door nothing serves visitors, but a background service runs its jobs on its own.
-    def close_control_lane(self, target: LaneBuild, witness: Witness) -> None:
+    # Behind the closed door nothing serves visitors, but a background service runs its jobs on its own. Only this
+    # release's own parts are touched: a stale attempt must not stop a newer release's.
+    def isolate_control_lane(self, target: LaneBuild, witness: Witness, *, close_route: bool) -> None:
         address = web_address_of(target.product, target.lane)
         route = self.proxy.read().route_of(address)
-        if route.installed_by.partition(" ")[0] == witness.generation and not route.in_maintenance and route.written:
+        own_route = route.installed_by.partition(" ")[0] == witness.generation
+        if close_route and own_route and not route.in_maintenance and route.written:
             self.take(steps.EditRoute(address, BACK_SOON, route.installed, was=route.written), witness)
         for part in self.host.read_for_move((target.product, target.lane)).background_services:
-            if part.state is not InstanceState.STOPPED:
+            if part.generation == witness.generation and part.state is not InstanceState.STOPPED:
                 self.take(steps.StopPart(part.container), witness)
 
     # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
