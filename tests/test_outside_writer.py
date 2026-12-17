@@ -56,6 +56,8 @@ class ProxmoxHost:
         self.labels: dict[str, str] | None = {TESTING_STATE: "bot", "launchplane.production-binding": state_binding(self.keys)}
         self.mountpoint = str(snapshots)
         self.fence_holds = True
+        self.offline_reads = 0
+        self.health_unread = False
 
     def write_keys(self, ending: str) -> None:
         bundle = self.settings / "production" / "initial"
@@ -84,6 +86,7 @@ class ProxmoxHost:
         if script in self.failing:
             raise Refused(f"{script} failed")
         answers = {
+            "docker exec -i container": self.health,
             "docker service inspect --format '{{.Spec.Name}}'": lambda: b"writer",
             "docker service inspect --format '{{.Spec.Mode": lambda: str(self.replicas).encode(),
             "docker service ps": lambda: b"task\n" * self.replicas,
@@ -107,6 +110,14 @@ class ProxmoxHost:
             self.written[script.split("cat > ")[1].split(" ")[0].rsplit("/", 1)[1]] = given
             return b""
         return next((answer() for start, answer in answers.items() if script.startswith(start)), b"")
+
+    def health(self) -> bytes:
+        if self.health_unread:
+            raise Refused("docker exec failed: the container is restarting")
+        if self.offline_reads:
+            self.offline_reads -= 1
+            return b"offline\n"
+        return b"online\n"
 
     def scale(self, script: str) -> bytes:
         if "=0" in script and self.stops:
@@ -384,3 +395,22 @@ def test_a_hand_over_never_replaces_a_stopped_folder_another_run_placed_meanwhil
 def test_the_worker_owner_must_be_numbers_before_anything_runs() -> None:
     with pytest.raises(SystemExit):
         parsed(over("--deploys-held", "--worker-owner", "1000:1000; reboot"))
+
+
+def test_return_waits_for_the_restarted_writer_to_show_a_recent_discord_acknowledgement(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.offline_reads = 3
+    answer = returned(proxmox, tmp_path)
+    assert proxmox.offline_reads == 0 and isinstance(answer["writer_online_s"], float)
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_return_never_reports_recovery_while_the_restarted_writer_is_not_online(tmp_path: Path, unreadable: bool) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.offline_reads = 1_000
+    proxmox.health_unread = unreadable
+    with pytest.raises(Refused, match="no recent Discord acknowledgement"):
+        returned(proxmox, tmp_path)
+    assert proxmox.replicas == 1 and proxmox.fenced
