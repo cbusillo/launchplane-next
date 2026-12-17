@@ -249,11 +249,17 @@ def database_options(
 
 # Discord Blue resumes a session saved less than a minute before, and reports itself unhealthy until restarted when
 # Discord refuses. Every bot starts fresh instead: its container removes the saved session before the image's own start,
-# so a start by Docker after a reboot is fresh too.
+# so a start by Docker after a reboot is fresh too. The same start refuses a state the operator returned to the
+# outside writer, so no copy started late, by Launchplane or by Docker, can connect beside it.
 BOT_CHECKPOINT: Final = PurePosixPath(BOT_STATE) / ".discord-blue-handover.json"
+BOT_RETURNED: Final = PurePosixPath(BOT_STATE) / ".launchplane-returned"
 BOT_ENDPOINTS: Final = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
-FRESH_BOT_START: Final = ("sh", "-c", 'rm -f "$0" && exec "$@"')
-HAS_BOT_FILES: Final = 'find "$0" -type f ! -path "$1" | grep -q .'
+FRESH_BOT_START: Final = (
+    "sh",
+    "-c",
+    '[ ! -e "$1" ] || { echo "This bot was returned to its outside writer." >&2; exit 1; }; rm -f "$0" && shift && exec "$@"',
+)
+HAS_BOT_FILES: Final = '[ ! -e "$2" ] || exit 2; find "$0" -type f ! -path "$1" | grep -q .'
 
 
 def part_options(target: LaneBuild, container: str, part: Part, networks: list[str], command: list[str] | None) -> RunOptions:
@@ -813,7 +819,14 @@ class ContainerHost:
 
     # A production bot on an emptied volume would serve the live identity without the state it moved with.
     def require_bot_files(self, volume: str) -> None:
-        if self.run_on_bot_state(volume, ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT)], writing=False):
+        checked = ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT), str(BOT_RETURNED)]
+        status = self.run_on_bot_state(volume, checked, writing=False)
+        if status == 2:
+            raise ContainerHostRefused(
+                f"The production bot state {volume} was returned to its outside writer. Remove that volume on the host "
+                "before moving the bot again. Nothing was started."
+            )
+        if status:
             raise ContainerHostRefused(
                 f"The production bot state {volume} holds no bot files Launchplane could read. Put the bot's state back "
                 "before starting it. Nothing was started."
@@ -927,7 +940,7 @@ class ContainerHost:
         return replace(
             options,
             entrypoint=list(FRESH_BOT_START),
-            command=[str(BOT_CHECKPOINT), *start],
+            command=[str(BOT_CHECKPOINT), str(BOT_RETURNED), *start],
             labels=options.labels | settings | {SECRET_VARIABLES_LABEL: ",".join(sorted(private)), TESTING_STATE: target.product},
             volumes={volume: BOT_STATE},
             environment=options.environment | private | {"DISCORD_BLUE_STATE_DIR": BOT_STATE},

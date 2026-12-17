@@ -801,19 +801,35 @@ def run_in_shell(script: str, *arguments: str) -> int:
 def test_every_bot_container_removes_its_saved_session_before_its_image_starts(tmp_path: Path) -> None:
     checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
     checkpoint.write_text('{"gateway": "wss://gateway-us-east1-d.discord.gg"}')
+    returned = tmp_path / container_host.BOT_RETURNED.name
     started = tmp_path / "started"
     _, _, script = container_host.FRESH_BOT_START
-    assert run_in_shell(script, str(checkpoint), "touch", str(started)) == 0
+    assert run_in_shell(script, str(checkpoint), str(returned), "touch", str(started)) == 0
     assert not checkpoint.exists() and started.exists()
+
+
+def test_a_bot_returned_to_its_outside_writer_never_starts_again_by_launchplane_or_docker(tmp_path: Path) -> None:
+    from launchplane.outside_writer import FENCE
+
+    returned = tmp_path / FENCE
+    returned.touch()
+    started = tmp_path / "started"
+    _, _, script = container_host.FRESH_BOT_START
+    assert run_in_shell(script, str(tmp_path / "saved"), str(returned), "touch", str(started)) == 1
+    assert not started.exists()
+    assert container_host.BOT_RETURNED.name == FENCE
 
 
 def test_a_production_bot_needs_a_file_besides_its_saved_session(tmp_path: Path) -> None:
     checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
     checkpoint.write_text("{}")
+    returned = tmp_path / container_host.BOT_RETURNED.name
     (tmp_path / ".config" / "discord-blue").mkdir(parents=True)
-    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 1
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint), str(returned)) == 1
     (tmp_path / "agent-sessions.json").write_text("{}")
-    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 0
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint), str(returned)) == 0
+    returned.touch()
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint), str(returned)) == 2
 
 
 def test_a_bot_starts_through_its_images_own_command_after_the_fresh_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -823,7 +839,7 @@ def test_a_bot_starts_through_its_images_own_command_after_the_fresh_start(tmp_p
     options = host.bot_options(target, host.instance_options(target, "fresh", None, None))
     assert (options.entrypoint, options.command) == (
         list(container_host.FRESH_BOT_START),
-        [str(container_host.BOT_CHECKPOINT), "/entry", "serve"],
+        [str(container_host.BOT_CHECKPOINT), str(container_host.BOT_RETURNED), "/entry", "serve"],
     )
 
 
