@@ -208,10 +208,16 @@ class TestDecisions(TransactionCase):
                 run_path(str(script), init_globals={"env": self.env})
 
         check()
-        with self.env.cr.savepoint(flush=False):
-            self.env.cr.execute("ALTER TABLE res_partner DROP COLUMN comment")  # pyright: ignore[reportUnknownMemberType]
-            with TestCase.assertRaisesRegex(self, SystemExit, "res_partner.comment"):
-                check()
+        for change, field in (
+            ("ALTER TABLE res_partner DROP COLUMN comment", "res_partner.comment"),
+            ("ALTER TABLE res_partner ALTER COLUMN comment TYPE varchar", "res_partner.comment"),
+            ("DROP TABLE res_partner_res_partner_category_rel", "res_partner.category_id"),
+        ):
+            with self.subTest(change=change), self.env.cr.savepoint(flush=False) as changed:
+                self.env.cr.execute(change)  # pyright: ignore[reportUnknownMemberType]
+                with TestCase.assertRaisesRegex(self, SystemExit, field):
+                    check()
+                changed.rollback()
         self.env["ir.module.module"].create({"name": "launchplane_newer_build_fixture", "state": "installed"})
         with TestCase.assertRaisesRegex(self, SystemExit, "launchplane_newer_build_fixture"):
             check()
