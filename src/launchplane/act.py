@@ -9,7 +9,7 @@ from typing import Any, Final, Protocol
 
 from launchplane import copying, maintenance, plan, steps, updating
 from launchplane.container_host import ContainerHost, PartStopped
-from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier
+from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST
@@ -808,7 +808,7 @@ class Lanes:
             raise BarrierUnproven("The database is fenced and the control switch was not confirmed.")
         if move.gate.verdict is Verdict.COMMITTED and move.lane.route.in_maintenance:
             cls.require_control_predecessor(move, earlier)
-        checked = cls.open_checked_control(move, receipt)
+        checked = cls.open_checked_control(move, barrier, receipt)
         if checked is None and receipt is not None and receipt.phase == "checked":
             return cls.check_open_control_database(move), False
         return checked, receipt is not None and receipt.phase == "returning"
@@ -845,7 +845,9 @@ class Lanes:
             raise BarrierUnproven("The earlier control build on current data could not be confirmed.")
 
     @staticmethod
-    def open_checked_control(move: plan.Move, receipt: BarrierReceipt | None) -> steps.OpenControlDatabase | None:
+    def open_checked_control(
+        move: plan.Move, barrier: ControlWriteBarrier, receipt: BarrierReceipt | None
+    ) -> steps.OpenControlDatabase | None:
         lane = move.lane
         if (
             move.gate.verdict is not Verdict.COMMITTED
@@ -861,7 +863,11 @@ class Lanes:
         data = lane.data_set(candidate.data_set) if candidate is not None else None
         if data is None or len(data.databases) != 1:
             raise BarrierUnproven("The switched control database could not be identified.")
-        return steps.OpenControlDatabase(data.databases[0].container)
+        database = data.databases[0].container
+        # Only opening the door removes the receipt, so a rerun after it finds the switch finished.
+        if receipt is None and barrier.is_open(database):
+            return None
+        return steps.OpenControlDatabase(database)
 
     @staticmethod
     def finish_control_barrier(barrier: ControlWriteBarrier | None, result: MoveResult, earlier: RunningInstance | None) -> None:
@@ -880,6 +886,8 @@ class Lanes:
             yield
         except BarrierBusy as error:
             raise Waiting(str(error)) from error
+        except DoorNotOpen as error:
+            raise NeedsOperator(f"The control release finished. {error}") from error
         except BarrierUnproven as error:
             address = web_address_of(target.product, target.lane)
             route = self.proxy.read().route_of(address)

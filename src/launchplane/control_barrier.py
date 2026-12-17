@@ -1,6 +1,6 @@
 import os
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, flock
 from http.client import HTTPConnection
@@ -14,7 +14,7 @@ from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT
 from launchplane.data_set import Ask
 from launchplane.docker_answers import ContainerHostError
-from launchplane.down_alert import RELEASE_CLOSED, REQUEST_ERRORS, TIMEOUT
+from launchplane.down_alert import TIMEOUT, Door, read_release_status
 from launchplane.instance import InstanceState
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME, TraefikProxy
 
@@ -24,6 +24,7 @@ DRAIN: Final = Ask(
     "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = 'app' AND backend_type = 'client backend';",
     database="postgres",
 )
+ALLOWS_CONNECTIONS: Final = Ask("SELECT datallowconn FROM pg_database WHERE datname = 'app';", database="postgres")
 PROOF: Final = Ask(
     """
     SELECT json_build_array(d.oid, pg_postmaster_start_time(), s.stats_reset, s.sessions)
@@ -51,14 +52,13 @@ class BarrierBusy(BarrierUnproven):
     pass
 
 
-def nginx_in_maintenance(hostname: str, port: int = 8780) -> bool:
-    try:
-        with closing(HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)) as connection:
-            connection.request("GET", "/launchplane/release-status", headers={"Host": hostname})
-            response = connection.getresponse()
-            return response.status == 503 and response.read(1024).decode(errors="replace") == RELEASE_CLOSED
-    except REQUEST_ERRORS:
-        return False
+# The door was opened and the release is finished, so nothing may close the site again.
+class DoorNotOpen(Exception):
+    pass
+
+
+def nginx_door(hostname: str, port: int = 8780) -> Door:
+    return read_release_status(HTTPConnection("127.0.0.1", port, timeout=TIMEOUT), hostname)
 
 
 class BarrierReceipt(BaseModel, extra="forbid", frozen=True):
@@ -78,8 +78,8 @@ class ControlDoor:
         closed = self.deployment / "private/release-status/closed"
         identity = loopback_proxy(host, proxy)
 
-        def protected_door() -> bool:
-            return loopback_proxy(host, proxy) == identity and nginx_in_maintenance(self.hostname, self.port)
+        def protected_door() -> Door:
+            return nginx_door(self.hostname, self.port) if loopback_proxy(host, proxy) == identity else Door.FAILED
 
         return ControlWriteBarrier(host, closed, generation, protected_door)
 
@@ -109,11 +109,11 @@ def loopback_proxy(host: ContainerHost, proxy: TraefikProxy) -> str:
 
 
 class ControlWriteBarrier:
-    def __init__(self, host: ContainerHost, closed: Path, generation: str, door_is_closed: Callable[[], bool]) -> None:
+    def __init__(self, host: ContainerHost, closed: Path, generation: str, door: Callable[[], Door]) -> None:
         self.host = host
         self.closed = closed
         self.generation = generation
-        self.door_is_closed = door_is_closed
+        self.door = door
 
     def receipt(self) -> BarrierReceipt | None:
         try:
@@ -167,13 +167,18 @@ class ControlWriteBarrier:
         except ValidationError:
             return None
 
-    def require_closed_door(self) -> None:
+    def read_door(self) -> Door:
         try:
-            closed = self.door_is_closed()
+            return self.door()
         except OSError as error:
             raise BarrierUnproven("The NGINX sign-in door could not be checked.") from error
-        if not closed:
+
+    def require_closed_door(self) -> None:
+        if self.read_door() is not Door.RELEASE:
             raise BarrierUnproven("The NGINX sign-in door did not confirm maintenance.")
+
+    def is_open(self, database: str) -> bool:
+        return self.receipt() is None and self.read_door() is Door.ANSWERING and self.query(database, ALLOWS_CONNECTIONS) == "t"
 
     @contextmanager
     def transition(self) -> Generator[None]:
@@ -234,6 +239,8 @@ class ControlWriteBarrier:
     def open_door(self, *, returned: bool) -> None:
         with self.transition():
             receipt = self.receipt()
+            if receipt is None and self.read_door() is Door.ANSWERING:
+                return
             if receipt is None or receipt.phase != ("returning" if returned else "checked"):
                 raise BarrierUnproven("The release did not finish with a verified write barrier.")
             self.require_closed_door()
@@ -241,3 +248,5 @@ class ControlWriteBarrier:
                 self.closed.unlink()
             except OSError as error:
                 raise BarrierUnproven("The checked control site could not reopen the sign-in door.") from error
+            if self.read_door() is not Door.ANSWERING:
+                raise DoorNotOpen("The sign-in door was opened and NGINX does not yet answer that no release needs attention.")

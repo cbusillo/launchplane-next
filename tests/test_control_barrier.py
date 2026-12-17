@@ -4,7 +4,18 @@ from unittest.mock import Mock
 import pytest
 
 from launchplane.container_host import ContainerHost
-from launchplane.control_barrier import DRAIN, FENCE, PROOF, UNFENCE, BarrierUnproven, ControlDoor, ControlWriteBarrier
+from launchplane.control_barrier import (
+    ALLOWS_CONNECTIONS,
+    DRAIN,
+    FENCE,
+    PROOF,
+    UNFENCE,
+    BarrierUnproven,
+    ControlDoor,
+    ControlWriteBarrier,
+    DoorNotOpen,
+)
+from launchplane.down_alert import Door
 from launchplane.proxy import TraefikProxy
 
 DATABASE = "launchplane-production-database-control"
@@ -17,9 +28,11 @@ def installed(tmp_path: Path) -> tuple[ControlWriteBarrier, Mock]:
     host.read_for_move.return_value = Mock(data_sets=[Mock(databases=[Mock(container=DATABASE)])], background_services=[])
     host.find_container.return_value = Mock(id="exact-database-container")
     host.logins = Mock()
-    barrier = ControlWriteBarrier(host, closed, "release", closed.is_file)
+    barrier = ControlWriteBarrier(host, closed, "release", lambda: Door.RELEASE if closed.is_file() else Door.ANSWERING)
 
     def answer(_database: str, _message: str, ask: object) -> str:
+        if ask == ALLOWS_CONNECTIONS:
+            return "f" if closed.is_file() else "t"
         assert closed.is_file()
         return PROOF_AT_SWITCH if ask == PROOF else ""
 
@@ -39,6 +52,30 @@ def test_the_earlier_build_can_be_checked_with_the_door_still_closed(tmp_path: P
         barrier.open_door(returned=False)
     barrier.open_door(returned=True)
     assert not barrier.closed.exists()
+
+
+def test_a_finished_release_finds_its_door_and_database_already_open(tmp_path: Path) -> None:
+    barrier, _ = installed(tmp_path)
+    barrier.arm(DATABASE)
+    assert not barrier.is_open(DATABASE)
+    barrier.reopen_database(DATABASE, returning=False)
+    barrier.open_door(returned=False)
+
+    assert barrier.is_open(DATABASE)
+    barrier.open_door(returned=False)
+
+
+def test_a_door_that_does_not_answer_after_opening_is_not_taken_for_open(tmp_path: Path) -> None:
+    barrier, _ = installed(tmp_path)
+    barrier.arm(DATABASE)
+    barrier.reopen_database(DATABASE, returning=False)
+    barrier.door = lambda: Door.RELEASE if barrier.closed.is_file() else Door.NEEDS_PERSON
+
+    with pytest.raises(DoorNotOpen):
+        barrier.open_door(returned=False)
+    assert not barrier.is_open(DATABASE)
+    with pytest.raises(BarrierUnproven, match="did not finish"):
+        barrier.open_door(returned=False)
 
 
 @pytest.mark.parametrize("proof", ["", '["database", "start", null, 10]', '["database", "restart", null, 9]'])
