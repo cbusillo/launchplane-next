@@ -712,21 +712,32 @@ class Lanes:
                 deferred = event
             return event
 
-        result = self.settle_move(target, product, next_step, take_step, witness)
+        result = self.settle_move(target, product, next_step, take_step, witness, ran=(generation, attempt), earlier=original)
         if deferred is not None:
             self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result
 
+    # A recovered bot is checked as its own accepted release described it, not as the failed candidate does.
     def settle_move(
-        self, target: LaneBuild, product: Product, decide: Decide[MoveResult], take: Take, witness: Witness
+        self,
+        target: LaneBuild,
+        product: Product,
+        decide: Decide[MoveResult],
+        take: Take,
+        witness: Witness,
+        *,
+        ran: tuple[str, int],
+        earlier: Product | None = None,
     ) -> MoveResult:
-        previous = self.previous_writer(target.product, target.lane, witness) if product.single_instance else None
+        previous = self.previous_writer(target.product, target.lane, ran[0], witness) if product.single_instance else None
+        recovery = earlier or product
 
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
             if isinstance(action, steps.StartInstance | steps.StartStopped):
-                paused = self.pause_writer(target.product, target.lane, by)
-                previous = previous or paused
+                current = self.writer(target.product, target.lane)
+                previous = previous or current
+                self.pause_writer(current, by)
                 if self.outside is not None and isinstance(action, steps.StartInstance):
                     self.outside(action.target, by)
             if isinstance(action, steps.Check) and (self.outside is not None or by.outside_placed or previous is not None):
@@ -742,13 +753,29 @@ class Lanes:
             )
         except OutsideWriterWaiting:
             raise
-        except Cancelled, Stopped, ContainerHostRefused:
-            if previous is not None and not self.writer(target.product, target.lane):
-                self.resume_writer(previous, product, witness)
+        except Cancelled, CouldNotPutBack, Stopped, ContainerHostError, ProxyError:
+            if previous is not None:
+                self.return_to_previous(target, ran, previous, recovery, witness)
             raise
         if previous and result.outcome is steps.Outcome.CHECK_FAILED:
-            self.resume_writer(previous, product, witness)
+            self.resume_writer(previous, recovery, witness)
         return result
+
+    # A candidate the gate never switched to holds the lane's Discord identity without being accepted there, so it stops
+    # before the earlier copy reconnects. The fence keeps a switch still on its way from landing on it afterwards; a
+    # switched candidate is the lane's release and stays.
+    def return_to_previous(
+        self, target: LaneBuild, ran: tuple[str, int], previous: RunningInstance, product: Product, by: Witness
+    ) -> None:
+        current = self.writer(target.product, target.lane)
+        if current is not None and current.container == previous.container:
+            return
+        if self.fence(target.product, target.lane, *ran, by).verdict is Verdict.COMMITTED:
+            return
+        if current is not None:
+            by.hold()
+            self.host.stop_part(current.container, by)
+        self.resume_writer(previous, product, by)
 
     # Each lane of a bot has its own Discord identity, so a bot's writer is the one running copy in its lane.
     def writer(self, name: str, lane: str) -> RunningInstance | None:
@@ -765,7 +792,8 @@ class Lanes:
             raise Stopped(f"Confirm the current writer {current.container} before moving {name}.")
         return current
 
-    def previous_writer(self, name: str, lane: str, by: Witness) -> RunningInstance | None:
+    # This request's own candidates are stopped too when a move returns early; they are never the earlier writer.
+    def previous_writer(self, name: str, lane: str, generation: str, by: Witness) -> RunningInstance | None:
         if not by.previous_stops:
             return None
         candidates = {
@@ -774,20 +802,20 @@ class Lanes:
             if part.product == name
             and part.lane == lane
             and part.state == InstanceState.STOPPED
+            and part.generation != generation
             and not part.is_update
             and not part.other_image
         }
         return next((candidates[key] for key in by.previous_stops if key in candidates), None)
 
-    def pause_writer(self, name: str, lane: str, by: Witness) -> RunningInstance | None:
-        current = self.writer(name, lane)
-        if current:
-            by.hold()
-            self.host.stop_part(current.container, by)
-            if active := self.writer(name, lane):
-                raise Stopped(f"Could not confirm that {active.container} stopped. The next copy was not started.")
-            by.tell(f"Confirmed {current.container} stopped before handoff", None)
-        return current
+    def pause_writer(self, current: RunningInstance | None, by: Witness) -> None:
+        if current is None or current.lane is None:
+            return
+        by.hold()
+        self.host.stop_part(current.container, by)
+        if active := self.writer(current.product, current.lane):
+            raise Stopped(f"Could not confirm that {active.container} stopped. The next copy was not started.")
+        by.tell(f"Confirmed {current.container} stopped before handoff", None)
 
     def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
         if previous.lane is None or self.writer(previous.product, previous.lane):
@@ -800,7 +828,7 @@ class Lanes:
         self.verify_restarted_writer(previous, product, by)
 
     def verify_restarted_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
-        result = self.check(product.check(previous.container), with_log=False)
+        result = self.check(replace(product.check(previous.container), planned=True), with_log=False)
         if isinstance(result, steps.CheckRefused):
             by.tell(f"{BOT_RESTART_REFUSED}{previous.container}", result.report)
             by.hold()
