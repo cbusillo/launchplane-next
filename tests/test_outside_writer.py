@@ -1,18 +1,22 @@
 import io
 import json
 import shutil
+import socket
 import subprocess
 import tarfile
-from collections.abc import Sequence
-from pathlib import Path
+from collections.abc import Callable, Sequence
+from functools import partial
+from pathlib import Path, PurePosixPath
 
 import pytest
 
-from launchplane.container_host import TESTING_STATE, state_binding
-from launchplane.outside_writer import Host, Refused, hand_over, parsed, return_to_writer
+from launchplane.container_host import BOT_CHECKPOINT, TESTING_STATE, state_binding
+from launchplane.instance import BOT_STATE
+from launchplane.outside_writer import CHECKPOINT, MOST_STATE_BYTES, WRITER_STATE, Host, Refused, hand_over, parsed, return_to_writer
 
 STATE = "/srv/writer/state"
 FOLDER = "/opt/launchplane/production-settings/bot/outside-writer"
+DISCORD_BLUE = "ghcr.io/cbusillo/discord-blue:main@sha256:" + "0" * 64
 FILES = {".discord-blue-handover.json": b"session", "guilds/1.json": b"state"}
 
 
@@ -56,6 +60,9 @@ class ProxmoxHost:
         self.labels: dict[str, str] | None = {TESTING_STATE: "bot", "launchplane.production-binding": state_binding(self.keys)}
         self.mountpoint = str(snapshots)
         self.fence_holds = True
+        self.image = DISCORD_BLUE
+        self.mounts = [("bind", STATE, WRITER_STATE)]
+        self.shape: Callable[[Path], None] = lambda _root: None
 
     def write_keys(self, ending: str) -> None:
         bundle = self.settings / "production" / "initial"
@@ -75,6 +82,8 @@ class ProxmoxHost:
             for name, data in self.final.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_bytes(data)
+            if self.final:
+                self.shape(root)
             return b""
         if command[:2] == ["zfs", "get"]:
             return f"{self.mountpoint}\n".encode()
@@ -84,6 +93,9 @@ class ProxmoxHost:
         if script in self.failing:
             raise Refused(f"{script} failed")
         answers = {
+            "docker service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}'": self.image.encode,
+            "docker service inspect --format '{{range": lambda: "".join("\t".join(mount) + "\n" for mount in self.mounts).encode(),
+            "stat -c %u:%g": lambda: b"1000:1000",
             "docker service inspect --format '{{.Spec.Name}}'": lambda: b"writer",
             "docker service inspect --format '{{.Spec.Mode": lambda: str(self.replicas).encode(),
             "docker service ps": lambda: b"task\n" * self.replicas,
@@ -147,7 +159,7 @@ def ticking() -> Host:
     return Host(clock=clock, pause=0)
 
 
-def over(*extra: str) -> list[str]:
+def over(*extra: str, folder: str = FOLDER) -> list[str]:
     return [
         "hand-over",
         "--writer-guest",
@@ -157,7 +169,11 @@ def over(*extra: str) -> list[str]:
         "--control-guest",
         "300",
         "--folder",
-        FOLDER,
+        folder,
+        "--bot-guest",
+        "301",
+        "--product",
+        "bot",
         "--state",
         STATE,
         *extra,
@@ -167,7 +183,145 @@ def over(*extra: str) -> list[str]:
 def handed(proxmox: ProxmoxHost, *extra: str) -> dict[str, object]:
     host = ticking()
     host.run = proxmox.run
-    return hand_over(host, parsed(over(*extra)))
+    return hand_over(host, parsed(over(*extra, folder=str(proxmox.settings / "outside-writer"))))
+
+
+def still_running(proxmox: ProxmoxHost) -> bool:
+    return proxmox.replicas == 1 and not any(sent.startswith("docker service scale") for sent in proxmox.sent)
+
+
+def test_the_writers_state_folder_and_checkpoint_are_the_ones_launchplanes_bots_use() -> None:
+    assert PurePosixPath(WRITER_STATE) == PurePosixPath(BOT_STATE)
+    assert BOT_CHECKPOINT.name == CHECKPOINT
+
+
+# Discord Blue's image builds with HOME in its state folder, so a named volume starts with uv's build cache, as the
+# Dokploy volumes on CT 106 do: links and root's files the worker would refuse.
+def build_cache(root: Path) -> None:
+    (root / ".cache" / "uv" / "wheels").mkdir(parents=True)
+    (root / ".cache" / "uv" / "wheels" / "idna").symlink_to("../archive/idna")
+
+
+def test_hand_over_leaves_out_the_images_build_cache(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.shape = build_cache
+    answer = handed(proxmox, "--deploys-held")
+    assert proxmox.replicas == 0 and proxmox.folder["stopped"] and answer["files"] == len(FILES)
+    assert ".cache" not in proxmox.written["SHA256SUMS"].decode()
+    tar = next(sent for sent in proxmox.sent if sent.startswith("tar --numeric-owner"))
+    assert "--anchored --exclude=./.cache " in tar
+
+
+def test_a_state_mount_named_with_a_trailing_slash_is_still_the_writers(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.mounts = [("bind", STATE, f"{WRITER_STATE}/")]
+    handed(proxmox, "--deploys-held")
+    assert proxmox.replicas == 0 and proxmox.folder["stopped"]
+
+
+def test_a_safety_snapshot_holding_only_the_checkpoint_is_refused_while_the_writer_still_runs(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.final = {CHECKPOINT: b"session"}
+    with pytest.raises(Refused, match="holds no files"):
+        handed(proxmox, "--deploys-held")
+    assert still_running(proxmox)
+
+
+@pytest.mark.parametrize(
+    ("image", "mounts"),
+    [
+        ("ghcr.io/cbusillo/other-bot@sha256:" + "0" * 64, [("bind", STATE, WRITER_STATE)]),
+        (DISCORD_BLUE, [("bind", STATE, "/data")]),
+    ],
+)
+def test_return_changes_nothing_unless_the_service_runs_discord_blue_with_its_state(
+    tmp_path: Path, image: str, mounts: list[tuple[str, str, str]]
+) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.image, proxmox.mounts = image, mounts
+    with pytest.raises(Refused, match="Nothing was changed"):
+        returned(proxmox, tmp_path)
+    assert not proxmox.aside and not proxmox.fenced and proxmox.replicas == 0
+
+
+@pytest.mark.parametrize(
+    ("image", "mounts", "refusal"),
+    [
+        ("ghcr.io/cbusillo/other-bot@sha256:" + "0" * 64, [("bind", STATE, WRITER_STATE)], "not Discord Blue"),
+        (DISCORD_BLUE, [("bind", "/srv/other/state", WRITER_STATE)], "not /srv/writer/state"),
+        (DISCORD_BLUE, [("bind", STATE, "/data")], "no single state folder"),
+        (DISCORD_BLUE, [], "no single state folder"),
+    ],
+)
+def test_hand_over_never_stops_a_service_that_is_not_discord_blue_on_the_given_state(
+    tmp_path: Path, image: str, mounts: list[tuple[str, str, str]], refusal: str
+) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.image, proxmox.mounts = image, mounts
+    with pytest.raises(Refused, match=refusal):
+        handed(proxmox, "--deploys-held")
+    assert still_running(proxmox) and "pct snapshot" not in proxmox.sent
+
+
+def test_hand_over_finds_the_state_of_a_writer_that_keeps_it_on_a_named_volume(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.mounts = [("volume", "discord-blue-state", WRITER_STATE)]
+    proxmox.volume = STATE
+    handed(proxmox, "--deploys-held")
+    assert proxmox.replicas == 0 and proxmox.folder["stopped"]
+
+
+def test_hand_over_never_stops_the_writer_before_launchplane_made_the_production_volume(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.labels = None
+    with pytest.raises(Refused, match="no production state"):
+        handed(proxmox, "--deploys-held")
+    assert still_running(proxmox) and "pct snapshot" not in proxmox.sent
+
+
+def linked(root: Path) -> None:
+    (root / "guilds" / "link.json").symlink_to("1.json")
+
+
+def hard_linked(root: Path) -> None:
+    (root / "guilds" / "same.json").hardlink_to(root / "guilds" / "1.json")
+
+
+# A socket's path must fit in about a hundred bytes, so it is bound from inside its folder.
+def socket_kept(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with monkeypatch.context() as inside, socket.socket(socket.AF_UNIX) as kept:
+        inside.chdir(root)
+        kept.bind("s")
+
+
+def oversized(root: Path) -> None:
+    with (root / "guilds" / "large.bin").open("wb") as large:
+        large.truncate(MOST_STATE_BYTES + 1)
+
+
+def unwritable(root: Path) -> None:
+    (root / "guilds" / "1.json").chmod(0o400)
+
+
+@pytest.mark.parametrize(
+    ("shape", "refusal"),
+    [
+        (linked, "other than a file or a folder"),
+        (hard_linked, "other than a file or a folder"),
+        (socket_kept, "other than a file or a folder"),
+        (oversized, "larger than 32 MiB"),
+        (unwritable, "read and write permission"),
+    ],
+)
+def test_state_launchplane_would_refuse_is_refused_from_the_safety_snapshot_while_the_writer_still_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: Callable[..., None], refusal: str
+) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.shape = partial(shape, monkeypatch=monkeypatch) if shape is socket_kept else shape
+    with pytest.raises(Refused, match=refusal):
+        handed(proxmox, "--deploys-held")
+    assert still_running(proxmox) and not proxmox.written
 
 
 def test_hand_over_never_stops_the_writer_until_the_operator_holds_its_deploys(tmp_path: Path) -> None:
