@@ -1,6 +1,7 @@
 import os
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
+from fcntl import LOCK_EX, LOCK_NB, flock
 from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -118,7 +119,24 @@ class ControlWriteBarrier:
         if not closed:
             raise BarrierUnproven("The NGINX sign-in door did not confirm maintenance.")
 
+    @contextmanager
+    def transition(self) -> Generator[None]:
+        try:
+            lock = self.closed.with_name("write-barrier.lock").open("a")
+        except OSError as error:
+            raise BarrierUnproven("The control write barrier could not be locked.") from error
+        with lock:
+            try:
+                flock(lock, LOCK_EX | LOCK_NB)
+            except OSError as error:
+                raise BarrierUnproven("Another operation is changing the control write barrier.") from error
+            yield
+
     def arm(self, database: str) -> None:
+        with self.transition():
+            self._fence_database(database)
+
+    def _fence_database(self, database: str) -> None:
         identity = self.database_id(database)
         receipt = self.receipt()
         if receipt is None:
@@ -152,16 +170,18 @@ class ControlWriteBarrier:
         return receipt
 
     def reopen_database(self, database: str, *, returning: bool) -> None:
-        receipt = self.verify(database, self.receipt())
-        self.query(database, UNFENCE)
-        self.save(receipt.model_copy(update={"phase": "returning" if returning else "checked"}))
+        with self.transition():
+            receipt = self.verify(database, self.receipt())
+            self.query(database, UNFENCE)
+            self.save(receipt.model_copy(update={"phase": "returning" if returning else "checked"}))
 
     def open_door(self, *, returned: bool) -> None:
-        receipt = self.receipt()
-        if receipt is None or receipt.phase != ("returning" if returned else "checked"):
-            raise BarrierUnproven("The release did not finish with a verified write barrier.")
-        self.require_closed_door()
-        try:
-            self.closed.unlink()
-        except OSError as error:
-            raise BarrierUnproven("The checked control site could not reopen the sign-in door.") from error
+        with self.transition():
+            receipt = self.receipt()
+            if receipt is None or receipt.phase != ("returning" if returned else "checked"):
+                raise BarrierUnproven("The release did not finish with a verified write barrier.")
+            self.require_closed_door()
+            try:
+                self.closed.unlink()
+            except OSError as error:
+                raise BarrierUnproven("The checked control site could not reopen the sign-in door.") from error

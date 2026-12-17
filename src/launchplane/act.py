@@ -690,7 +690,7 @@ class Lanes:
         def next_step(judged: Judgement, done: tuple[Event, ...], cancel: Cancel | None) -> updating.Decided:
             nonlocal reserved
             move = self.release(judged, (*recovery, *done), *of, fresh=reserved)
-            open_database, rollback_verified = self.control_release_state(write_barrier, move, writes)
+            open_database, rollback_verified = self.control_release_state(write_barrier, move, writes, original_instance)
             if open_database is not None:
                 return open_database
             protected = replace(
@@ -775,18 +775,17 @@ class Lanes:
 
     @classmethod
     def control_release_state(
-        cls, barrier: ControlWriteBarrier | None, move: plan.Move, writes: ReleaseWriteCheck | None
+        cls, barrier: ControlWriteBarrier | None, move: plan.Move, writes: ReleaseWriteCheck | None, earlier: RunningInstance | None
     ) -> tuple[steps.OpenControlDatabase | None, bool]:
         if barrier is None:
             return None, bool(writes and writes.verified)
         receipt = barrier.receipt()
         if move.gate.verdict is Verdict.COMMITTED and move.lane.route.in_maintenance:
-            cls.require_control_predecessor(move)
+            cls.require_control_predecessor(move, earlier)
         return cls.open_checked_control(move, receipt), receipt is not None and receipt.phase == "returning"
 
     @staticmethod
-    def require_control_predecessor(move: plan.Move) -> None:
-        earlier = move.original_instance
+    def require_control_predecessor(move: plan.Move, earlier: RunningInstance | None) -> None:
         found = move.instance(earlier.container) if earlier is not None else None
         if (
             earlier is None

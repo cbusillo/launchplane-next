@@ -63,3 +63,14 @@ def test_a_missing_receipt_cannot_authorize_a_return(tmp_path: Path) -> None:
 
     host.logins.answer.assert_not_called()
     assert barrier.closed.is_file()
+
+
+def test_a_second_attempt_does_not_change_a_barrier_during_a_transition(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    competing, _ = installed(tmp_path)
+
+    with barrier.transition(), pytest.raises(BarrierUnproven, match="Another operation"):
+        competing.arm(DATABASE)
+
+    host.logins.answer.assert_not_called()
+    assert not barrier.closed.exists()
