@@ -562,11 +562,11 @@ def test_keeping_the_moved_state_takes_and_checks_its_snapshot_or_names_the_stor
 def test_the_moved_states_snapshot_and_backup_cover_dockers_data() -> None:
     from launchplane.bot_handoff import keep_moved_state, moved_state
 
-    host = Mock(spec=ContainerHost, docker_root=Mock(return_value="/var/lib/docker"))
+    host = Mock(spec=ContainerHost, bot_state_folder=Mock(return_value="/var/lib/docker/volumes/state/_data"))
     guest = Mock(spec=GuestBackup)
     host.open_guest_backup.return_value = guest
     keep_moved_state(host, moved_state(RELEASE, 7, GENERATION))
-    guest.bind_folder.assert_called_once_with("/var/lib/docker")
+    guest.bind_folder.assert_called_once_with("/var/lib/docker/volumes/state/_data")
 
 
 def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_its_pbs_backup_is_checked() -> None:
@@ -641,7 +641,7 @@ def test_a_retry_after_the_moved_bot_serves_only_checks_its_backup_and_never_tou
     for lane in changed:
         with pytest.raises(NeedsOperator, match="does not run"):
             await_moved_backup(host, facts, lane, by)
-    assert not [call for call in host.method_calls if call[0] not in ("open_guest_backup", "docker_root")]
+    assert not [call for call in host.method_calls if call[0] not in ("open_guest_backup", "bot_state_folder")]
 
 
 def test_a_storage_failure_while_opening_proxmox_waits_for_the_storage_operator() -> None:

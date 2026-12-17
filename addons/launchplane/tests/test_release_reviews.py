@@ -1637,7 +1637,9 @@ class TestReleaseReviews(HttpCase):
         proof = FirstProductionInvitation(self.proof.registration, product, BUILD, self.proof.invited_at)
         guest = Mock(spec=GuestBackup)
         source = Mock(
-            spec=ContainerHost, open_guest_backup=Mock(return_value=guest), docker_root=Mock(return_value="/var/lib/docker")
+            spec=ContainerHost,
+            open_guest_backup=Mock(return_value=guest),
+            bot_state_folder=Mock(return_value="/var/lib/docker/volumes/state/_data"),
         )
         guest.start_backup.return_value = self.proof.snapshot
         lanes = BedLanes(source, Mock(), self.store)
@@ -1650,7 +1652,7 @@ class TestReleaseReviews(HttpCase):
             )
         guest.start_backup.assert_called_once()
         guest.check_snapshot.assert_called_once()
-        guest.bind_folder.assert_called_once_with("/var/lib/docker")
+        guest.bind_folder.assert_called_once_with("/var/lib/docker/volumes/state/_data")
         source.system_information.assert_not_called()
 
     def test_a_later_database_release_still_refuses_a_shared_testing_and_production_host(self) -> None:

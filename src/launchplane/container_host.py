@@ -426,12 +426,13 @@ class ContainerHost:
     def system_information(self) -> object:
         return self.client.api.info()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
 
-    def docker_root(self) -> str:
+    # Docker keeps a local volume's files under its data folder, where a mount point of their own may hold them.
+    def bot_state_folder(self, product: str) -> str:
         with attempting("Reading where Docker keeps its data", self.address):
             root = TypeAdapter(dict[str, object]).validate_python(self.system_information()).get("DockerRootDir")
         if not isinstance(root, str) or not root.startswith("/"):
             raise ContainerHostError("Docker did not say where it keeps its data. Nothing was started.")
-        return root
+        return str(PurePosixPath(root) / "volumes" / production_bot_volume(product) / "_data")
 
     def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None:
         try:

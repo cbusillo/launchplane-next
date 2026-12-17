@@ -639,7 +639,7 @@ class BedLanes(Lanes):
             if guest is not None and (first_database or (serving is not None and serving.data_set is not None)):
                 guest.bind_data_volume(source.lane_storage().filesystem())
             elif guest is not None and shared_bot_host:
-                guest.bind_folder(source.docker_root())
+                guest.bind_folder(source.bot_state_folder(target.product))
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         self.require_guest_release_backup(
