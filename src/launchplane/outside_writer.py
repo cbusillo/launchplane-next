@@ -24,6 +24,21 @@ from typing import Final
 
 STOP_SECONDS: Final = 150
 START_SECONDS: Final = 240
+# Discord acknowledges a fresh session's first heartbeat within one heartbeat interval, about 41 seconds.
+ONLINE_SECONDS: Final = 120
+# Discord Blue's own Python, which the writer's image carries.
+WRITER_PYTHON: Final = "/app/.venv/bin/python"
+# The writer counts as online as Launchplane's own bot check requires: its health shows a recent Discord acknowledgement.
+HEALTH_READ: Final = b"""
+import json, urllib.request
+try:
+    body = json.load(urllib.request.urlopen("http://127.0.0.1:8787/health", timeout=3))
+    discord = body["components"]["discord"]
+    online = (body["status"], discord["status"], discord["gateway"]["reason"]) == ("ok", "ok", "recent_ack")
+except Exception:
+    online = False
+print("online" if online else "offline")
+"""
 # The bot's container refuses to start once its state holds this file. Launchplane's bot start checks the same name.
 FENCE: Final = ".launchplane-returned"
 # Launchplane marks each bot's state volumes with the product.
@@ -96,6 +111,17 @@ def is_writer_stopped(host: Host, guest: str, service: str) -> bool:
 
 def is_writer_running(host: Host, guest: str, service: str) -> bool:
     return writer_copies(host, guest, service) == ("1", 1, 1)
+
+
+# A starting container cannot answer yet, so a failed read counts as not online and is read again.
+def is_writer_online(host: Host, guest: str, service: str) -> bool:
+    containers = host.text(guest, f"docker ps -q --filter label=com.docker.swarm.service.name={shlex.quote(service)}").split()
+    if len(containers) != 1:
+        return False
+    try:
+        return host.inside(guest, f"docker exec -i {containers[0]} {WRITER_PYTHON} -I -", HEALTH_READ).decode().strip() == "online"
+    except Refused:
+        return False
 
 
 # The snapshot's files are read on the host from the dataset that holds the state folder. A bind mount or a block
@@ -371,7 +397,19 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
     began = host.clock()
     host.inside(writer, f"docker service scale --detach {shlex.quote(service)}=1 >/dev/null")
     host.until(lambda: is_writer_running(host, writer, service), START_SECONDS, f"{service} did not start again.")
-    return {"folder_set_aside": set_aside, "kept": kept, "writer_running_s": round(host.clock() - began, 2)}
+    running = host.clock()
+    host.until(
+        lambda: is_writer_online(host, writer, service),
+        ONLINE_SECONDS,
+        f"{service} runs again but shows no recent Discord acknowledgement after {ONLINE_SECONDS} seconds. The new bot "
+        f"stays stopped and fenced. Read the writer's log with docker service logs {service} on guest {writer}.",
+    )
+    return {
+        "folder_set_aside": set_aside,
+        "kept": kept,
+        "writer_running_s": round(running - began, 2),
+        "writer_online_s": round(host.clock() - began, 2),
+    }
 
 
 def keep_production_state(host: Host, bot: str, volume: str, kept: Path) -> str:
