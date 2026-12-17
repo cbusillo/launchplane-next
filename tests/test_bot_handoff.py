@@ -7,8 +7,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from launchplane.act import Lanes, OutsideWriterWaiting, Stopped
+from launchplane.act import Lanes, OutsideWriterWaiting, RefreshWaiting, Stopped
 from launchplane.container_host import ContainerHost
+from launchplane.guest_backup import GuestBackup
 from launchplane.instance import LaneBuild
 from launchplane.product import Product
 from launchplane.telling import Witness
@@ -502,6 +503,128 @@ def test_checking_for_a_writer_reads_no_storage_so_the_handoff_fits_the_resume_w
     lanes.writer("bot", "production")
     lanes.previous_writer("bot", "production", GENERATION, Witness(previous_stops=("testing",)))
     assert [call.kwargs for call in host.read_for_move.call_args_list] == [{"storage": False}, {"storage": False}]
+
+
+def test_the_moved_state_is_kept_after_its_files_are_placed_and_before_the_placement_counts(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+    from launchplane.telling import OUTSIDE_PLACED
+
+    host, files = outside_host([tar_with({})])
+    told: list[str] = []
+
+    def keep() -> None:
+        files.put_archive.assert_called_once()
+        assert OUTSIDE_PLACED not in told
+        raise RefreshWaiting("The snapshot is not confirmed.", "Storage operator")
+
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    with pytest.raises(RefreshWaiting):
+        take_outside_state(
+            tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did), outside_ready=True), keep=keep
+        )
+    assert OUTSIDE_PLACED not in told
+    take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did), outside_ready=True), keep=Mock())
+    assert told == [OUTSIDE_PLACED]
+
+
+def test_a_stopped_folder_that_still_waits_takes_no_snapshot(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, _ = outside_host([tar_with({})])
+    keep = Mock()
+    with pytest.raises(OutsideWriterWaiting):
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True), keep=keep)
+    keep.assert_not_called()
+
+
+def test_the_moved_state_has_one_name_per_request_that_proxmox_and_retention_accept() -> None:
+    from launchplane.bot_handoff import moved_state
+    from launchplane.instance import is_generation
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    assert facts == moved_state(RELEASE, 7, GENERATION)
+    assert facts.capture and is_generation(facts.capture) and facts.capture != GENERATION
+    assert len(facts.snapshot_name) <= 40
+
+
+def test_keeping_the_moved_state_takes_and_checks_its_snapshot_or_names_the_storage_operator() -> None:
+    from launchplane.bot_handoff import keep_moved_state, moved_state
+    from launchplane.guest_backup import GuestBackupError
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    host = Mock(spec=ContainerHost)
+    guest = Mock(spec=GuestBackup)
+    host.open_guest_backup.return_value = guest
+    guest.snapshot.return_value = "UPID:snapshot"
+    keep_moved_state(host, facts)
+    guest.snapshot.assert_called_once_with(facts.snapshot_name, facts)
+    guest.check_snapshot.assert_called_once_with(facts.snapshot_name, facts, "UPID:snapshot")
+    guest.check_snapshot.side_effect = GuestBackupError("The snapshot's volumes do not match.")
+    with pytest.raises(RefreshWaiting, match="not confirmed") as waiting:
+        keep_moved_state(host, facts)
+    assert waiting.value.actor == "Storage operator"
+
+
+def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_its_pbs_backup_is_checked() -> None:
+    from launchplane.backup import Snapshot
+    from launchplane.bot_handoff import back_up_moved_state, moved_state
+    from launchplane.steps import MoveResult, Outcome
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    host = Mock(spec=ContainerHost)
+    guest = Mock(spec=GuestBackup)
+    host.open_guest_backup.return_value = guest
+    switched = MoveResult(
+        product="bot",
+        lane="production",
+        build=RELEASE.build,
+        web_address="production.bot.test",
+        outcome=Outcome.SWITCHED,
+        container_receiving_visitors="bot-production-0",
+    )
+    for waiting in ("UPID:vzdump", None):
+        guest.start_backup.return_value = waiting
+        with pytest.raises(RefreshWaiting, match="PBS backup") as wait:
+            back_up_moved_state(host, facts, switched)
+        assert wait.value.actor == "Launchplane"
+    guest.start_backup.return_value = Mock(spec=Snapshot)
+    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.UNCHANGED}))
+    guest.start_backup.assert_called_with(facts)
+    guest.start_backup.reset_mock()
+    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.CHECK_FAILED}))
+    guest.start_backup.assert_not_called()
+
+
+def test_a_storage_failure_while_opening_proxmox_waits_for_the_storage_operator() -> None:
+    from launchplane.bot_handoff import back_up_moved_state, keep_moved_state, moved_state
+    from launchplane.docker_answers import ContainerHostError
+    from launchplane.steps import MoveResult, Outcome
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    host = Mock(spec=ContainerHost)
+    host.open_guest_backup.side_effect = ContainerHostError("Proxmox did not answer.")
+    switched = MoveResult(
+        product="bot",
+        lane="production",
+        build=RELEASE.build,
+        web_address="production.bot.test",
+        outcome=Outcome.SWITCHED,
+        container_receiving_visitors="bot-production-0",
+    )
+    for attempt in (lambda: keep_moved_state(host, facts), lambda: back_up_moved_state(host, facts, switched)):
+        with pytest.raises(RefreshWaiting) as waiting:
+            attempt()
+        assert waiting.value.actor == "Storage operator"
+
+
+def test_a_moved_state_snapshot_is_pruned_like_its_release_once_later_releases_are_healthy() -> None:
+    from launchplane.bot_handoff import moved_state
+    from launchplane.guest_backup import GuestBackup, ReleaseWindow
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    row: dict[str, object] = {"name": facts.snapshot_name, "description": facts.model_dump_json(exclude_unset=True), "snaptime": 100}
+    window = ReleaseWindow(started=50, ended=150, build=RELEASE.build)
+    assert GuestBackup.release_snapshot(row, RELEASE.product, 7, {GENERATION: window}) == facts
 
 
 def without_a_folder_that_holds_a_file(folder: Path) -> None:

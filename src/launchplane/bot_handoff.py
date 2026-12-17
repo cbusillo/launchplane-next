@@ -2,14 +2,18 @@ import hashlib
 import io
 import re
 import tarfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from stat import S_ISDIR
+from uuid import NAMESPACE_URL, uuid5
 
-from launchplane.act import OutsideWriterWaiting, Stopped
+from launchplane.act import OutsideWriterWaiting, RefreshWaiting, Stopped
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestSnapshotPending
 from launchplane.instance import BOT_STATE, LaneBuild
+from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, Witness
 
 
@@ -40,7 +44,9 @@ def contents(archive: bytes) -> dict[str, bytes]:
 # The operator stops the outside writer only after the ready notice, then renames a complete `stopped` folder into place:
 # `state.tar` from the stopped writer and `SHA256SUMS` read from its snapshot. What this request already announced and
 # placed is read from its own record. Files an earlier attempt left are kept only when they equal that new snapshot.
-def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by: Witness) -> None:
+def take_outside_state(
+    folder: Path, host: ContainerHost, target: LaneBuild, by: Witness, *, keep: Callable[[], None] = lambda: None
+) -> None:
     if by.outside_placed:
         return
     try:
@@ -64,7 +70,61 @@ def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by:
         raise ContainerHostError("Could not read the outside writer's state from scratch. Launchplane will retry.") from None
     if by.cancel_asked():
         raise Stopped("The release was cancelled after the outside writer's files were checked. Nothing was started.")
+    keep()
     by.tell(OUTSIDE_PLACED, None)
+
+
+# The moved state's own copies follow the order for moving off the old Launchplane: a checked snapshot of the new guest
+# before the bot starts, then, once it serves, a checked PBS backup. The release's own checks came before the files did.
+def moved_state(target: LaneBuild, registration: int, generation: str) -> BackupFacts:
+    return BackupFacts(
+        product=target.product,
+        lane=target.lane,
+        data_set="",
+        generation=generation,
+        build=target.build,
+        settings_revision=target.settings_revision or "",
+        files=False,
+        registration=registration,
+        release_build=target.build,
+        release_settings=target.settings_revision,
+        capture=str(uuid5(NAMESPACE_URL, f"moved-state:{generation}")),
+    )
+
+
+def keep_moved_state(host: ContainerHost, facts: BackupFacts) -> None:
+    name = facts.snapshot_name
+    try:
+        guest = moved_state_guest(host)
+        guest.check_snapshot(name, facts, guest.snapshot(name, facts))
+    except (GuestBackupError, GuestSnapshotPending, ContainerHostError, OSError) as error:
+        raise RefreshWaiting(
+            f"The snapshot of the moved bot state is not confirmed: {error} Nothing was started.", "Storage operator"
+        ) from error
+
+
+# The archive is checked as the release's own backup is: it exists, is readable and has not failed PBS verification.
+# A matching archive is found again on a retry, so a second backup never starts.
+def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: MoveResult) -> None:
+    if facts is None or result.outcome not in (Outcome.SWITCHED, Outcome.UNCHANGED, Outcome.SERVING, Outcome.REPAIRED):
+        return
+    try:
+        backed_up = moved_state_guest(host).start_backup(facts)
+    except (GuestBackupError, ContainerHostError, OSError) as error:
+        raise RefreshWaiting(
+            f"The bot serves its moved state. Its PBS backup could not be read: {error}", "Storage operator"
+        ) from error
+    if not isinstance(backed_up, Snapshot):
+        raise RefreshWaiting(
+            "The bot serves its moved state. Launchplane is waiting for the new guest's PBS backup of it.", "Launchplane"
+        )
+
+
+def moved_state_guest(host: ContainerHost) -> GuestBackup:
+    guest = host.open_guest_backup()
+    if guest is None:
+        raise GuestBackupError("The moved bot state's backup requires the Proxmox connection in the executor.")
+    return guest
 
 
 def stopped_files(stopped: Path, by: Witness, *, earlier: bool) -> tuple[bytes, dict[str, str]]:
