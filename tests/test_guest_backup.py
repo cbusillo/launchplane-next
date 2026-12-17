@@ -127,6 +127,9 @@ def test_storage_binding_rejects_another_guests_root_even_with_the_same_hostname
         guest.bind_data_volume("pool/data/fixture-root[/srv/launchplane/data]")
 
 
+STATE_FOLDER = "/var/lib/docker/volumes/launchplane-production-state-bot/_data"
+
+
 @pytest.mark.parametrize(
     ("mounts", "covered"),
     [
@@ -136,18 +139,20 @@ def test_storage_binding_rejects_another_guests_root_even_with_the_same_hostname
         ({"mp0": "bed:docker,mp=/var/lib/docker"}, None),
         ({"mp0": "bed:var,mp=/var,backup=0"}, None),
         ({"mp0": "bed:var,mp=/var,backup=1", "mp1": "bed:docker,mp=/var/lib/docker,backup=0"}, None),
+        ({"mp0": "bed:volumes,mp=/var/lib/docker/volumes"}, None),
+        ({"mp0": "/srv/host-docker,mp=/var/lib/docker,backup=1"}, None),
     ],
 )
-def test_a_bot_backup_covers_the_volume_holding_dockers_data_or_refuses(
+def test_a_bot_backup_covers_the_volume_holding_its_state_or_refuses(
     guest: GuestBackup, mounts: dict[str, str], covered: str | None
 ) -> None:
     config = {"rootfs": "bed:root,size=8G"} | mounts
     with patch.object(guest, "ask", return_value=config):
         if covered is None:
             with pytest.raises(GuestBackupError, match="backup=1"):
-                guest.bind_folder("/var/lib/docker")
+                guest.bind_folder(STATE_FOLDER)
             return
-        guest.bind_folder("/var/lib/docker")
+        guest.bind_folder(STATE_FOLDER)
     assert guest.data_volume == (covered, config[covered].partition(",")[0])
 
 

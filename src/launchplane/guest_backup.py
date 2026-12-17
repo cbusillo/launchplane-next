@@ -248,7 +248,9 @@ class GuestBackup:
             if point and point.is_absolute() and PurePosixPath(folder).is_relative_to(point) and len(point.parts) > depth:
                 key, value, depth = name, mounted, len(point.parts)
         volume, _, options = value.partition(",") if isinstance(value, str) else ("", "", "")
-        if not volume or (key != "rootfs" and "backup=1" not in options.split(",")):
+        # PBS backs up only volumes on Proxmox storage. A host folder bound in is left out even with backup=1.
+        stored = ":" in volume and not volume.startswith("/")
+        if not stored or (key != "rootfs" and "backup=1" not in options.split(",")):
             raise GuestBackupError(
                 f"{folder} is on {key} of the LXC, which its PBS backups leave out. Set backup=1 on {key} before releasing."
             )
