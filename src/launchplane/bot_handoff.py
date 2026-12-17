@@ -2,14 +2,19 @@ import hashlib
 import io
 import re
 import tarfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from stat import S_ISDIR
+from uuid import NAMESPACE_URL, uuid5
 
-from launchplane.act import OutsideWriterWaiting, Stopped
+from launchplane.act import OutsideWriterWaiting, RefreshWaiting, Stopped
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestSnapshotPending
 from launchplane.instance import BOT_STATE, LaneBuild
+from launchplane.outside_writer import why_not_writable
+from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, Witness
 
 
@@ -40,7 +45,9 @@ def contents(archive: bytes) -> dict[str, bytes]:
 # The operator stops the outside writer only after the ready notice, then renames a complete `stopped` folder into place:
 # `state.tar` from the stopped writer and `SHA256SUMS` read from its snapshot. What this request already announced and
 # placed is read from its own record. Files an earlier attempt left are kept only when they equal that new snapshot.
-def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by: Witness) -> None:
+def take_outside_state(
+    folder: Path, host: ContainerHost, target: LaneBuild, by: Witness, *, keep: Callable[[], None] = lambda: None
+) -> None:
     if by.outside_placed:
         return
     try:
@@ -64,7 +71,61 @@ def take_outside_state(folder: Path, host: ContainerHost, target: LaneBuild, by:
         raise ContainerHostError("Could not read the outside writer's state from scratch. Launchplane will retry.") from None
     if by.cancel_asked():
         raise Stopped("The release was cancelled after the outside writer's files were checked. Nothing was started.")
+    keep()
     by.tell(OUTSIDE_PLACED, None)
+
+
+# The moved state's own copies follow the order for moving off the old Launchplane: a checked snapshot of the new guest
+# before the bot starts, then, once it serves, a checked PBS backup. The release's own checks came before the files did.
+def moved_state(target: LaneBuild, registration: int, generation: str) -> BackupFacts:
+    return BackupFacts(
+        product=target.product,
+        lane=target.lane,
+        data_set="",
+        generation=generation,
+        build=target.build,
+        settings_revision=target.settings_revision or "",
+        files=False,
+        registration=registration,
+        release_build=target.build,
+        release_settings=target.settings_revision,
+        capture=str(uuid5(NAMESPACE_URL, f"moved-state:{generation}")),
+    )
+
+
+def keep_moved_state(host: ContainerHost, facts: BackupFacts) -> None:
+    name = facts.snapshot_name
+    try:
+        guest = moved_state_guest(host)
+        guest.check_snapshot(name, facts, guest.snapshot(name, facts))
+    except (GuestBackupError, GuestSnapshotPending, ContainerHostError, OSError) as error:
+        raise RefreshWaiting(
+            f"The snapshot of the moved bot state is not confirmed: {error} Nothing was started.", "Storage operator"
+        ) from error
+
+
+# The archive is checked as the release's own backup is: it exists, is readable and has not failed PBS verification.
+# A matching archive is found again on a retry, so a second backup never starts.
+def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: MoveResult) -> None:
+    if facts is None or result.outcome not in (Outcome.SWITCHED, Outcome.UNCHANGED, Outcome.SERVING, Outcome.REPAIRED):
+        return
+    try:
+        backed_up = moved_state_guest(host).start_backup(facts)
+    except (GuestBackupError, ContainerHostError, OSError) as error:
+        raise RefreshWaiting(
+            f"The bot serves its moved state. Its PBS backup could not be read: {error}", "Storage operator"
+        ) from error
+    if not isinstance(backed_up, Snapshot):
+        raise RefreshWaiting(
+            "The bot serves its moved state. Launchplane is waiting for the new guest's PBS backup of it.", "Launchplane"
+        )
+
+
+def moved_state_guest(host: ContainerHost) -> GuestBackup:
+    guest = host.open_guest_backup()
+    if guest is None:
+        raise GuestBackupError("The moved bot state's backup requires the Proxmox connection in the executor.")
+    return guest
 
 
 def stopped_files(stopped: Path, by: Witness, *, earlier: bool) -> tuple[bytes, dict[str, str]]:
@@ -144,41 +205,6 @@ def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
     if why := why_not_writable(archive):
         raise slip(f"{why} Make state.tar with tar --numeric-owner from inside the writer's own stopped state folder.")
     return archive, manifest
-
-
-# The bot takes the state folder's owner as its own user. It must be able to replace every file and add to every folder
-# it owns. A folder another user owns may only lead to deeper folders, as the `.config` the image's entrypoint makes as
-# root does, so it must hold no file, hold at least one folder and let anyone pass through.
-def why_not_writable(archive: bytes) -> str | None:
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
-        listed = [(PurePosixPath(member.name), member) for member in members]
-    found = dict(listed)
-    root = found.get(PurePosixPath("."))
-    if len(found) != len(listed):
-        return "The state lists a path twice."
-    if root is None or not root.isdir():
-        return "The state must include its folder itself, named '.'."
-    if any(not (parent in found and found[parent].isdir()) for path in found for parent in path.parents):
-        return "The state must include every folder that holds a file."
-    if root.uid == 0:
-        return "The state folder's owner cannot be root."
-    if any(not member.isdir() and member.uid != root.uid for member in found.values()):
-        return "Every file must belong to the state folder's owner."
-    if not all(is_owner_writable(member) for member in found.values() if member.uid == root.uid):
-        return "Every file and folder of the state folder's owner must keep its owner's read and write permission."
-    if not all(is_passage(path, found) for path, member in found.items() if member.isdir() and member.uid != root.uid):
-        return "A folder of another owner may only lead to deeper folders, holding no file, and must let anyone pass."
-    return None
-
-
-def is_passage(folder: PurePosixPath, found: dict[PurePosixPath, tarfile.TarInfo]) -> bool:
-    inside = [member for path, member in found.items() if path.parent == folder and path != folder]
-    return bool(inside) and all(member.isdir() for member in inside) and found[folder].mode & 0o001 == 0o001
-
-
-def is_owner_writable(member: tarfile.TarInfo) -> bool:
-    needed = 0o700 if member.isdir() else 0o600
-    return member.mode & needed == needed
 
 
 def stopped_contents(stopped: Path) -> tuple[bytes, list[str]]:
