@@ -25,6 +25,8 @@ fi >> "$MOUNT_ROOT/locks"
 """,
     )
     executable(tools / "sync", "")
+    executable(tools / "du", 'printf "1024\t%s\n" "${@: -1}"')
+    executable(tools / "df", "printf 'Filesystem 1-blocks Used Available\nvolume 1000000000 0 1000000000\n'")
     executable(
         tools / "findmnt",
         """path=${@: -1}
@@ -45,6 +47,8 @@ case "$1:$*" in
             if [[ "$2" == -aq ]]; then echo previous; else echo "previous $BACKUP_CONTAINER"; fi
         fi ;;
     rm:"rm previous") ;;
+    compose:*"exec -T db"*)
+        if [[ -f $MOUNT_ROOT/hold ]]; then echo true; else echo false; fi ;;
     inspect:*'.Mounts'*'/volumes/data/filestore'*) echo "$MOUNT_ROOT/filestore" ;;
     inspect:*'.Mounts'*'/var/lib/postgresql/data'*) echo "$MOUNT_ROOT/database" ;;
     inspect:*'State.StartedAt'*'State.FinishedAt'*)
@@ -53,10 +57,12 @@ case "$1:$*" in
     inspect:*org.opencontainers.image.revision*) printf '%s\n' "$REVISION" ;;
     inspect:*) printf '%s\n' "$SERVING" ;;
     compose:*"config --format json")
-        printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
+        pin=${LAUNCHPLANE_ODOO_IMAGE:-$SERVING}
+        printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$pin" "$pin" ;;
     run:*"--entrypoint /venv/bin/python "*)
         printf 'pbs\n' >> "$MOUNT_ROOT/locks"
         if [[ -n ${RESTART_ON_EXEC:-} ]]; then touch "$MOUNT_ROOT/restarted"; fi
+        if [[ -n ${HOLD_DURING_BACKUP:-} ]]; then touch "$MOUNT_ROOT/hold"; fi
         if [[ -n ${PBS_TASK:-} ]]; then
             if [[ " $* " == *" $PBS_TASK "* ]]; then exit 1; fi
             printf 'PBS task %s\n' "$PBS_TASK"
@@ -240,6 +246,43 @@ def test_paused_backup_needs_an_operator_without_stopping_the_site(pbs_control: 
     assert upgrade(*args).returncode == 1
     assert (pbs_control / "private/release-status/needs-person").is_file()
     assert "stop door" not in (pbs_control / "calls").read_text()
+
+
+def test_a_held_self_release_waits_before_backup_and_retries_the_same_candidate(pbs_control: Path) -> None:
+    hold = pbs_control / "hold"
+    hold.touch()
+    args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+    calls = pbs_control / "calls"
+
+    result = upgrade(*args)
+    assert result.returncode == 75
+    assert "releases are held" in result.stdout
+    assert "pbs" not in (pbs_control / "locks").read_text().splitlines()
+    assert "stop door" not in calls.read_text()
+
+    hold.unlink()
+    assert upgrade(*args).returncode == 75
+    assert "pbs" in (pbs_control / "locks").read_text().splitlines()
+    assert not (pbs_control / "private/release-status/needs-person").exists()
+
+
+def test_a_hold_added_during_backup_leaves_the_serving_control_open(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOLD_DURING_BACKUP", "1")
+    monkeypatch.setenv("BACKUP_EXIT", "0")
+    state = pbs_control / "offline-backups"
+    runner = state / "runner"
+    (runner / "previous").mkdir(parents=True)
+    (runner / "serving-revision").write_text(os.environ["REVISION"])
+    staged = pbs_control / "staged"
+    staged.mkdir()
+    (pbs_control / "private/production-door.conf").touch()
+
+    result = upgrade("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(staged), os.environ["REVISION"])
+    assert result.returncode == 75
+    assert "releases are held" in result.stdout
+    assert "stop door" not in (pbs_control / "calls").read_text()
+    assert not (state / "pending").exists()
+    assert not list(state.glob("upgrade-*"))
 
 
 @pytest.mark.parametrize(("failure", "status"), [("connection", 75), ("invalid", 1)])

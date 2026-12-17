@@ -116,6 +116,31 @@ production_files() {
     python3 "$helper" "$@"
 }
 
+db_admin() {
+    docker compose exec -T db sh -ec 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec psql -XqAt -v ON_ERROR_STOP=1 -U postgres "$@"' psql "$@"
+}
+
+require_release_open() {
+    local hold
+    if ! hold=$(db_admin -d launchplane_odoo -c \
+        "SELECT COALESCE(releases_held, false)::text FROM launchplane_product WHERE name = 'launchplane'" </dev/null); then
+        echo 'Waiting to read the Launchplane release hold. This release will retry.'
+        return 75
+    fi
+    case "$hold" in
+        false) return ;;
+        true)
+            echo 'Launchplane releases are held. The release will retry after the Director clears the hold.'
+            return 75
+            ;;
+        *)
+            mark_backup_refused
+            echo 'The host operator must confirm the Launchplane product before its next release.' >&2
+            return 1
+            ;;
+    esac
+}
+
 require_control_backup() {
     local inputs healthy helper=$runner/control-backup.py result=0
     local database files settings started binding host
@@ -265,6 +290,7 @@ else
         exit 1
     fi
     if "$production_release"; then
+        require_release_open
         cleanup_result=0
         clear_backup_container || cleanup_result=$?
         if (( cleanup_result )); then
@@ -318,10 +344,6 @@ run_image() {
     shift
     LAUNCHPLANE_ODOO_IMAGE="$build" quiet docker compose run --name "$one_off" --rm --pull never --no-deps -T odoo "$@" </dev/null
 }
-db_admin() {
-    docker compose exec -T db sh -ec 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec psql -XqAt -v ON_ERROR_STOP=1 -U postgres "$@"' psql "$@"
-}
-
 restore_data() {
     if [[ ! -f $archive ]]; then
         test ! -e "$work/migration-started" || { echo "The verified archive for this migration is missing." >&2; exit 1; }
@@ -466,7 +488,10 @@ stage_production() {
 
 if [[ ! -f $activating ]]; then
     if "$new_upgrade"; then
-        if "$production_release"; then stage_production; fi
+        if "$production_release"; then
+            stage_production
+            require_release_open
+        fi
         printf '%s\n' "${work##*/}" > "$pending.new"
         mv "$pending.new" "$pending"
         sync -f "$work"
