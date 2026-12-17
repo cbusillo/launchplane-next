@@ -7,6 +7,7 @@
 # return:    stop the new bot and start the writer again. A fence in the bot's state keeps any later start from connecting.
 import argparse
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -26,6 +27,7 @@ START_SECONDS: Final = 240
 FENCE: Final = ".launchplane-returned"
 # Launchplane marks each bot's state volumes with the product.
 STATE_LABEL: Final = "launchplane.testing-state"
+BINDING_LABEL: Final = "launchplane.production-binding"
 # The Launchplane worker reads the stopped folder as this user.
 WORKER_OWNER: Final = "1000:1000"
 
@@ -205,14 +207,30 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     }
 
 
-# A bot's production lane stays on the host of its testing lane, so the guest that holds the product's testing state is
-# its guest. A wrong product or guest would fence a volume no bot uses and restart the writer beside the real bot.
-def require_same_bot(host: Host, bot: str, product: str, folder: str) -> None:
-    if PurePosixPath(folder).parent.name != product:
+# The production state volume carries the binding of the bot's token and server, the same identity the outside writer
+# runs as. Only a volume bound to the keys in this folder's production settings is that bot's. A wrong product, folder,
+# control guest or bot guest would otherwise fence a volume no bot uses and restart the writer beside the real bot.
+def require_same_bot(host: Host, control: str, bot: str, product: str, folder: str) -> None:
+    where = PurePosixPath(folder)
+    if (where.name, where.parent.name) != ("outside-writer", product):
         raise Refused(f"{folder} is not the outside-writer folder of {product}. Nothing was changed.")
-    labeled = host.text(bot, f"docker volume ls --quiet --filter label={STATE_LABEL}={shlex.quote(product)}").split()
-    if f"launchplane-testing-state-{product}" not in labeled:
-        raise Refused(f"Guest {bot} holds no bot state of {product}, so it is not that bot's guest. Nothing was changed.")
+    settings = shlex.quote(str(where.parent))
+    read = (
+        f"for found in {settings}/production/*/ {settings}/production.returned-*/*/; do "
+        'if test -f "$found/DISCORD_TOKEN" && test -f "$found/DISCORD_BLUE_GUILD_ID"; then '
+        'printf "%s\\t%s\\n" "$(cat "$found/DISCORD_TOKEN")" "$(cat "$found/DISCORD_BLUE_GUILD_ID")"; fi; done'
+    )
+    keys = [line.split("\t") for line in host.text(control, read).splitlines()]
+    bindings = {hmac.digest(pair[0].encode(), pair[1].encode(), "sha256").hex() for pair in keys if len(pair) == 2}
+    volume = shlex.quote(f"launchplane-production-state-{product}")
+    found = host.text(bot, f"docker volume inspect --format '{{{{json .Labels}}}}' {volume} 2>/dev/null || echo null")
+    labels: dict[str, object] = json.loads(found) or {}
+    if labels.get(STATE_LABEL) != product or labels.get(BINDING_LABEL) not in bindings:
+        raise Refused(
+            f"Guest {bot} holds no production state of {product} bound to the keys in {where.parent} on guest {control}. "
+            "Nothing was changed. If the release is still waiting for the stopped writer's files, nothing was placed: "
+            "cancel the release in Launchplane, then start the writer with docker service scale."
+        )
 
 
 # The production settings and the outside-writer folder are set aside, so no later attempt reads the bot's keys. A
@@ -222,7 +240,7 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
     writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
     service = service_name(host, writer, arguments.service)
     folder, product = arguments.folder.rstrip("/"), arguments.product
-    require_same_bot(host, bot, product, folder)
+    require_same_bot(host, control, bot, product, folder)
     stamp = int(time.time())
     paths = (folder, str(PurePosixPath(folder).parent / "production"))
     set_aside = [f"{path}.returned-{stamp}" for path in paths]
@@ -230,7 +248,7 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
         host.inside(control, f"if test -e {shlex.quote(path)}; then mv -T {shlex.quote(path)} {shlex.quote(aside)}; fi")
     volume = shlex.quote(f"launchplane-production-state-{product}")
     found = f"$(docker volume inspect --format '{{{{.Mountpoint}}}}' {volume})"
-    host.inside(bot, f'docker volume create {volume} >/dev/null && touch "{found}/{FENCE}"')
+    host.inside(bot, f'touch "{found}/{FENCE}"')
     if host.text(bot, f'test -f "{found}/{FENCE}" && echo fenced') != "fenced":
         raise Refused(f"The fence is not on {volume} on guest {bot}. The writer was not started.")
     labels = f"--filter label=launchplane.product={shlex.quote(product)} --filter label=launchplane.lane=production"
