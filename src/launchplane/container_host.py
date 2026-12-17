@@ -818,6 +818,10 @@ class ContainerHost:
             self.require_bot_files(volume)
         return self.ensure_testing_egress(container, BOT_ENDPOINTS, stopped_bot=True)
 
+    def is_returned(self, product: str) -> bool:
+        fenced = ["sh", "-c", '[ -e "$0" ]', str(BOT_RETURNED)]
+        return self.run_on_bot_state(production_bot_volume(product), fenced, writing=False) == 0
+
     # A production bot on an emptied volume would serve the live identity without the state it moved with.
     def require_bot_files(self, volume: str) -> None:
         checked = ["sh", "-c", HAS_BOT_FILES, BOT_STATE, str(BOT_CHECKPOINT), str(BOT_RETURNED)]

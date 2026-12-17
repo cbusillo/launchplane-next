@@ -129,6 +129,16 @@ def await_moved_backup(host: ContainerHost, facts: BackupFacts, lane: LaneReadin
         or (switched.generation, switched.build, switched.other_image) != (by.generation, facts.build, None)
         or switched.state is not InstanceState.RUNNING
     ):
+        if host.is_returned(lane.product):
+            return MoveResult(
+                product=lane.product,
+                lane=lane.lane,
+                build=facts.build,
+                web_address=lane.web_address,
+                outcome=Outcome.PUBLIC_CHECK_FAILED,
+                container_receiving_visitors=None,
+                error="The bot was returned to its outside writer before its moved state's backup. Nothing more was done.",
+            )
         raise NeedsOperator(
             "The moved bot does not run, so its state's backup is not taken. Nothing was started or retired. Start it "
             "again on its host, or return to the outside writer."
