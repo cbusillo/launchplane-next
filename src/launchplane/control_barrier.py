@@ -3,13 +3,12 @@ from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, flock
-from functools import partial
 from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT
@@ -17,6 +16,7 @@ from launchplane.data_set import Ask
 from launchplane.docker_answers import ContainerHostError
 from launchplane.down_alert import RELEASE_CLOSED, REQUEST_ERRORS, TIMEOUT
 from launchplane.instance import InstanceState
+from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME, TraefikProxy
 
 FENCE = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS false;", database="postgres")
 UNFENCE = Ask("ALTER DATABASE app WITH ALLOW_CONNECTIONS true;", database="postgres")
@@ -71,9 +71,33 @@ class ControlDoor:
     hostname: str
     port: int = 8780
 
-    def barrier(self, host: ContainerHost, generation: str) -> ControlWriteBarrier:
+    def barrier(self, host: ContainerHost, proxy: TraefikProxy, generation: str) -> ControlWriteBarrier:
         closed = self.deployment / "private/release-status/closed"
-        return ControlWriteBarrier(host, closed, generation, partial(nginx_in_maintenance, self.hostname, self.port))
+        identity = loopback_proxy(host, proxy)
+
+        def protected_door() -> bool:
+            return loopback_proxy(host, proxy) == identity and nginx_in_maintenance(self.hostname, self.port)
+
+        return ControlWriteBarrier(host, closed, generation, protected_door)
+
+
+def loopback_proxy(host: ContainerHost, proxy: TraefikProxy) -> str:
+    container = host.find_container(PROXY_NAME)
+    identity = container.id if container is not None else None
+    if proxy.host is not host or container is None or not identity or container.status != "running":
+        raise BarrierUnproven("The local proxy for the control site's private route could not be identified.")
+    try:
+        ports = TypeAdapter(dict[str, list[dict[str, str]]]).validate_python(container.attrs["HostConfig"]["PortBindings"])
+    except (KeyError, TypeError, ValidationError) as error:
+        raise BarrierUnproven("The control proxy did not report its listening ports.") from error
+    bindings = ports.get(f"{PRODUCT_HTTPS_PORT}/tcp", [])
+    if len(ports) != 1 or len(bindings) != 1:
+        raise BarrierUnproven("The control proxy must publish only its private HTTPS listener.")
+    [binding] = bindings
+    port = binding.get("HostPort", "")
+    if binding.get("HostIp") != "127.0.0.1" or not port.isdigit() or proxy.direct_origin != f"https://127.0.0.1:{port}":
+        raise BarrierUnproven("The control proxy and its release probe must use the same loopback-only HTTPS port.")
+    return identity
 
 
 class ControlWriteBarrier:

@@ -4,7 +4,8 @@ from unittest.mock import Mock
 import pytest
 
 from launchplane.container_host import ContainerHost
-from launchplane.control_barrier import DRAIN, FENCE, PROOF, UNFENCE, BarrierUnproven, ControlWriteBarrier
+from launchplane.control_barrier import DRAIN, FENCE, PROOF, UNFENCE, BarrierUnproven, ControlDoor, ControlWriteBarrier
+from launchplane.proxy import TraefikProxy
 
 DATABASE = "launchplane-production-database-control"
 PROOF_AT_SWITCH = '["database", "start", null, 9]'
@@ -74,3 +75,21 @@ def test_a_second_attempt_does_not_change_a_barrier_during_a_transition(tmp_path
 
     host.logins.answer.assert_not_called()
     assert not barrier.closed.exists()
+
+
+@pytest.mark.parametrize(
+    "bind_ip, origin",
+    [
+        ("192.0.2.10", "https://127.0.0.1:19443"),
+        ("127.0.0.1", "https://public.example.invalid"),
+    ],
+)
+def test_the_barrier_refuses_a_route_that_could_bypass_the_sign_in_door(tmp_path: Path, bind_ip: str, origin: str) -> None:
+    host = Mock(spec=ContainerHost)
+    host.find_container.return_value = Mock(
+        id="proxy-container",
+        status="running",
+        attrs={"HostConfig": {"PortBindings": {"443/tcp": [{"HostIp": bind_ip, "HostPort": "19443"}]}}},
+    )
+    with pytest.raises(BarrierUnproven, match="loopback-only HTTPS port"):
+        ControlDoor(tmp_path, "public.example.invalid").barrier(host, TraefikProxy(host, direct_origin=origin), "release")

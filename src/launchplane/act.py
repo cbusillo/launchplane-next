@@ -50,7 +50,7 @@ from launchplane.judge import (
     web_addresses_judged,
 )
 from launchplane.product import Product, ProductError
-from launchplane.proxy import POLL_SECONDS, CheckFailed, ProxyError
+from launchplane.proxy import CONTROL_HEALTH_PATH, POLL_SECONDS, CheckFailed, ProxyError, TraefikProxy
 from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
 from launchplane.sizing import Limit
 from launchplane.steps import (
@@ -203,6 +203,7 @@ class Proxy(Protocol):
         updated_copy: bool = False,
     ) -> None: ...
     def check_websocket(self, container: str, port: int) -> None: ...
+    def why_control_health_fails(self, web_address: str, container: str, port: int) -> PageFailure | None: ...
     def why_web_address_fails(
         self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/"
     ) -> PageFailure | None: ...
@@ -743,7 +744,16 @@ class Lanes:
             return event
 
         with self.keep_control_in_maintenance(target, witness):
-            result = self.settle_move(target, product, next_step, take_step, witness, ran=(generation, attempt), earlier=original)
+            result = self.settle_move(
+                target,
+                product,
+                next_step,
+                take_step,
+                witness,
+                ran=(generation, attempt),
+                earlier=original,
+                write_barrier=write_barrier,
+            )
             self.finish_control_barrier(write_barrier, result, original_instance)
         self.wait_after_release_recovery(target, generation, attempt, witness, result, deferred)
         return result
@@ -751,9 +761,12 @@ class Lanes:
     def control_barrier(self, target: LaneBuild, generation: str, *, backed: bool) -> ControlWriteBarrier | None:
         if not backed or (target.product, target.lane) != (CONTROL_PRODUCT, "production"):
             return None
-        if self.control_door is None or not isinstance(self.host, ContainerHost):
+        if self.control_door is None or not isinstance(self.host, ContainerHost) or not isinstance(self.proxy, TraefikProxy):
             raise Stopped("Run the production control release on its host with the NGINX write barrier.")
-        return self.control_door.barrier(self.host, generation)
+        try:
+            return self.control_door.barrier(self.host, self.proxy, generation)
+        except BarrierUnproven as error:
+            raise Stopped(str(error)) from error
 
     @staticmethod
     def require_control_barrier(
@@ -769,7 +782,7 @@ class Lanes:
     ) -> None:
         if barrier is None:
             return
-        if product.health_path != "/web/health":
+        if product.health_path != CONTROL_HEALTH_PATH:
             raise Stopped("The control write barrier needs the database-free /web/health route check.")
         if generations != (barrier.generation, barrier.generation):
             raise Stopped("The write barrier belongs to another release request.")
@@ -903,6 +916,7 @@ class Lanes:
         *,
         ran: tuple[str, int],
         earlier: Product | None = None,
+        write_barrier: ControlWriteBarrier | None = None,
     ) -> MoveResult:
         previous = self.previous_writer(target.product, target.lane, ran[0], witness) if product.single_instance else None
         recovery = earlier or product
@@ -929,7 +943,7 @@ class Lanes:
 
         try:
             result: MoveResult = settle(
-                *self.judging(target.product, target.lane, product, Work.MOVE),
+                *self.judging(target.product, target.lane, product, Work.MOVE, write_barrier=write_barrier),
                 decide,
                 handoff if product.single_instance else take,
                 witness,
@@ -1403,13 +1417,29 @@ class Lanes:
     # How a call reads its lane, and how it judges what it read. A move answers from what the status call sees, so it
     # asks its lane's web address too.
     def judging(
-        self, product: str, lane: str, description: Product | ProductError, work: Work, turned_back: Work | None = None
+        self,
+        product: str,
+        lane: str,
+        description: Product | ProductError,
+        work: Work,
+        turned_back: Work | None = None,
+        *,
+        write_barrier: ControlWriteBarrier | None = None,
     ) -> tuple[Callable[[], LaneReading], Callable[[LaneReading, bool], Judgement]]:
         scope = Scope(lane=(product, lane), web_addresses=work.switches_route, storage=work is not Work.MOVE)
-        return (
-            lambda: self.read(scope, describe=lambda _: description).lane(product, lane),
-            lambda read, back: judge(read, description, (turned_back or work) if back else work),
-        )
+
+        def read_lane() -> LaneReading:
+            receipt = write_barrier.receipt() if write_barrier is not None else None
+            if receipt is not None and receipt.phase == "fenced":
+                found = self.read(replace(scope, web_addresses=False)).lane(product, lane)
+                loaded = found.route.loaded
+                if isinstance(loaded, LoadedRoute) and found.route.sends_visitors_to not in (None, BACK_SOON):
+                    failure = self.proxy.why_control_health_fails(found.web_address, loaded.container, loaded.port)
+                    return replace(found, web_address_failure=failure)
+                return found
+            return self.read(scope, describe=lambda _: description).lane(product, lane)
+
+        return read_lane, lambda read, back: judge(read, description, (turned_back or work) if back else work)
 
     # A check of its own, whatever the step was decided from: read from the routes the proxy has loaded at the moment
     # of the action, and from no stamp or mark. A retire has removed the route by then, and the old instance of a

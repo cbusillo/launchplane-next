@@ -56,6 +56,7 @@ BRIDGE_RULE: Final = "PathPrefix(`/`)"
 PROBE_SUFFIX: Final = "-probe"
 PRODUCT_HTTPS_PORT: Final = 443
 PROBE_HEADER: Final = "X-Launchplane-Probe"
+CONTROL_HEALTH_PATH: Final = "/web/health"
 PREVIEW_ACCESS_LOG: Final = [
     "--accesslog=true",
     "--accesslog.format=json",
@@ -839,6 +840,27 @@ wget -q -O - -T "$1" "$2" | awk '
                 return
         if not result.succeeded:
             raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
+
+    def why_control_health_fails(self, web_address: str, container: str, port: int) -> PageFailure | None:
+        return asyncio.run(self.control_health_failure(web_address, container))
+
+    async def control_health_failure(self, web_address: str, container: str) -> PageFailure | None:
+        origin = self.direct_origin
+        if origin is None:
+            return PageFailure(PageState.UNREAD, "The control health check has no private loopback route.")
+        headers = {"Host": web_address, "Cache-Control": "no-cache", PROBE_HEADER: "1"}
+        try:
+            async with ClientSession(
+                timeout=ClientTimeout(total=CHECK_REQUEST_SECONDS), connector=TCPConnector(ssl=False)
+            ) as visitor:
+                reply = await routed_health(visitor, origin, headers, container, CONTROL_HEALTH_PATH)
+        except ClientError, OSError:
+            return PageFailure(PageState.UNREAD, "The control health check did not answer through the switched route.")
+        if isinstance(reply, PageFailure):
+            return reply
+        if not reply[1]:
+            return PageFailure(PageState.NO_HEADER, "The control health response had no instance identity.")
+        return None
 
     def why_web_address_fails(
         self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/"
