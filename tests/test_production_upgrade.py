@@ -42,14 +42,14 @@ case "$1:$*" in
     compose:*"ps -q worker") echo worker ;;
     inspect:*'.Mounts'*'/volumes/data/filestore'*) echo "$MOUNT_ROOT/filestore" ;;
     inspect:*'.Mounts'*'/var/lib/postgresql/data'*) echo "$MOUNT_ROOT/database" ;;
-    inspect:*'State.Running'*)
-        if [[ -f $MOUNT_ROOT/restarted ]]; then echo 'true 2'; else echo 'true 1'; fi ;;
+    inspect:*'State.StartedAt'*'State.FinishedAt'*)
+        if [[ -f $MOUNT_ROOT/restarted ]]; then echo '2 0'; else echo '1 0'; fi ;;
     image:*inspect*) printf '%s\n' "${@: -1}" ;;
     inspect:*org.opencontainers.image.revision*) printf '%s\n' "$REVISION" ;;
     inspect:*) printf '%s\n' "$SERVING" ;;
     compose:*"config --format json")
         printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
-    exec:*"-i worker /venv/bin/python - "*)
+    run:*"--entrypoint /venv/bin/python "*)
         printf 'pbs\n' >> "$MOUNT_ROOT/locks"
         if [[ -n ${RESTART_ON_EXEC:-} ]]; then touch "$MOUNT_ROOT/restarted"; fi
         if [[ -n ${PBS_TASK:-} ]]; then
@@ -159,25 +159,26 @@ esac
 
 
 @pytest.mark.parametrize(
-    ("backup_exit", "worker_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True), (0, True, True)]
+    ("backup_exit", "web_restarted", "delay"), [(1, False, False), (75, False, True), (1, True, True), (0, True, True)]
 )
 def test_unfinished_pbs_backup_leaves_the_control_site_open(
-    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, worker_restarted: bool, delay: bool
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, backup_exit: int, web_restarted: bool, delay: bool
 ) -> None:
     installed_control = pbs_control
     candidate = "sha256:" + "2" * 64
     monkeypatch.setenv("BACKUP_EXIT", str(backup_exit))
-    if worker_restarted:
+    if web_restarted:
         monkeypatch.setenv("RESTART_ON_EXEC", "1")
     result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
     assert result.returncode == (75 if delay else 1)
     assert not list((installed_control / "offline-backups").glob("upgrade-*"))
     assert not (installed_control / "offline-backups/pending").exists()
     calls = (installed_control / "calls").read_text().splitlines()
-    [executed] = [call for call in calls if call.startswith("exec -i worker /venv/bin/python - ")]
+    [executed] = [call for call in calls if call.startswith("run --rm -i --pull never")]
     assert f"{os.environ['SERVING']} {candidate}" in executed
     assert "r750/database r750/filestore" in executed
     assert "stop door" not in calls
+    assert "compose ps -q worker" not in calls
     assert (installed_control / "private/release-status/needs-person").exists() == (not delay)
     if backup_exit == 0:
         assert not (installed_control / "offline-backups/control-backup").exists()
