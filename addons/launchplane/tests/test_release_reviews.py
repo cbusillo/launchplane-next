@@ -1630,13 +1630,17 @@ class TestReleaseReviews(HttpCase):
         guest.start_backup.assert_called_once()
         guest.check_snapshot.assert_called_once()
 
-    def test_first_ordinary_bot_release_checks_the_shared_guests_backup_and_snapshot(self) -> None:
+    def test_first_ordinary_bot_release_checks_the_shared_guests_backup_and_snapshot_with_dockers_data(self) -> None:
         product = self.proof.product
         target = LaneBuild(product=product, lane="production", build=BUILD)
         lane = LaneReading(product, "production", LaneRoute(None, None))
         proof = FirstProductionInvitation(self.proof.registration, product, BUILD, self.proof.invited_at)
         guest = Mock(spec=GuestBackup)
-        source = Mock(spec=ContainerHost, open_guest_backup=Mock(return_value=guest))
+        source = Mock(
+            spec=ContainerHost,
+            open_guest_backup=Mock(return_value=guest),
+            bot_state_folder=Mock(return_value="/var/lib/docker/volumes/state/_data"),
+        )
         guest.start_backup.return_value = self.proof.snapshot
         lanes = BedLanes(source, Mock(), self.store)
         description = ProductDescription(single_instance=True, health_path="/health")
@@ -1648,6 +1652,7 @@ class TestReleaseReviews(HttpCase):
             )
         guest.start_backup.assert_called_once()
         guest.check_snapshot.assert_called_once()
+        guest.bind_folder.assert_called_once_with("/var/lib/docker/volumes/state/_data")
         source.system_information.assert_not_called()
 
     def test_a_later_database_release_still_refuses_a_shared_testing_and_production_host(self) -> None:
@@ -1749,6 +1754,29 @@ class TestReleaseReviews(HttpCase):
                 cast(TestCase, self).assertRaisesRegex(Stopped, "host of its testing lane"),
             ):
                 lanes.accepted_move(target, accepted, Witness())
+
+    def test_a_retry_after_the_gate_switched_to_the_moved_bot_waits_for_its_backup_without_running_the_move(self) -> None:
+        target = LaneBuild(product=self.proof.product, lane="production", build=BUILD)
+        proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
+        description = ProductDescription(single_instance=True, health_path="/health")
+        accepted = Mock(invitation=proof, description=description, first_production=True, settings_change=False)
+        scratch = Mock(spec=ContainerHost)
+        connection = Mock(spec=self_move.ProductionStorage)
+        connection.open.return_value = nullcontext(scratch)
+        lanes = BedLanes(scratch, Mock(), self.store)
+        waiting = RefreshWaiting("Waiting for the moved state's PBS backup.", "Launchplane")
+        with (
+            patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
+            patch.object(self.store, "accepted_release", return_value=accepted),
+            patch.object(self.store, "check_writer_host"),
+            patch.object(lanes, "release_route", return_value=(Mock(), Verdict.COMMITTED)),
+            patch.object(self_move.Lanes, "read"),
+            patch.object(self_move, "await_moved_backup", side_effect=waiting) as awaited,
+            patch.object(lanes, "accepted_move", side_effect=AssertionError("The release move ran again.")),
+            cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "PBS backup"),
+        ):
+            lanes.move(target, "a" * 32, 3, Witness(generation="a" * 32, outside_placed=True))
+        awaited.assert_called_once()
 
     def test_a_first_bot_release_without_the_outside_writer_folder_waits_instead_of_starting_a_second_bot(self) -> None:
         from tempfile import TemporaryDirectory

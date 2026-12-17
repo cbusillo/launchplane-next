@@ -25,6 +25,7 @@ from launchplane.act import (
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.bot_handoff import (
+    await_moved_backup,
     back_up_moved_state,
     folder_state,
     keep_moved_state,
@@ -460,6 +461,22 @@ class BedLanes(Lanes):
         if (folder := self.outside_folder(self.scratch, name, announced=True)) is not None:
             stopped_files(folder / "stopped", witness, earlier=False)
 
+    # Once the gate switched to the moved bot, a retry only waits for its state's PBS backup and never runs the move again.
+    def moved_backup_only(self, target: LaneBuild, accepted: AcceptedRelease, witness: Witness) -> MoveResult | None:
+        moved = self.moved_state_of(target, accepted, witness)
+        if moved is None or not witness.outside_placed:
+            return None
+        connection = ProductionStorage.for_product(self.store, target.product)
+        if connection is None:
+            raise Stopped("Connect the production backup source before checking the moved bot's backup.")
+        with connection.open(self.scratch) as source:
+            lanes = Lanes(source, connection.proxy(source), self.store.product)
+            address = web_address_of(target.product, target.lane)
+            if self.release_route(lanes, address, witness.generation, first=True)[1] is not Verdict.COMMITTED:
+                return None
+            lane = lanes.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
+            return await_moved_backup(source, moved, lane, witness)
+
     def check_release_proof(self, target: LaneBuild, proof: ReleaseInvitation) -> None:
         if (
             target.lane != "production"
@@ -621,6 +638,8 @@ class BedLanes(Lanes):
             guest = source.open_guest_backup()
             if guest is not None and (first_database or (serving is not None and serving.data_set is not None)):
                 guest.bind_data_volume(source.lane_storage().filesystem())
+            elif guest is not None and shared_bot_host:
+                guest.bind_folder(source.bot_state_folder(target.product))
         except (GuestBackupError, ContainerHostError, OSError) as error:
             raise RefreshWaiting(str(error), "Storage operator") from error
         self.require_guest_release_backup(
@@ -851,7 +870,7 @@ class BedLanes(Lanes):
             accepted = self.store.accepted_release(generation)
             if accepted is None:
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
-            return self.accepted_move(target, accepted, witness)
+            return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
         preview = bool(PREVIEW.fullmatch(target.lane))
         if preview and (result := self.prepare_preview(target, generation, attempt, witness)) is not None:
             return result
