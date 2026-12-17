@@ -426,6 +426,18 @@ def test_the_worker_restores_the_outside_handoff_from_its_own_request_record() -
     assert outside_handoff(kept((OUTSIDE_READY, None), (OUTSIDE_PLACED, None))) == (True, True)
 
 
+def test_the_worker_restores_the_moved_backups_latest_task_from_its_own_request_record() -> None:
+    from launchplane.telling import MOVED_BACKUP
+    from launchplane.worker import moved_backup_task
+
+    def kept(*events: tuple[str, str | None]) -> Mock:
+        return Mock(events=[Mock(did=did, error=error) for did, error in events])
+
+    assert moved_backup_task(None) is None
+    assert moved_backup_task(kept((f"{MOVED_BACKUP}UPID:1", None), (f"{MOVED_BACKUP}UPID:2", None))) == "UPID:2"
+    assert moved_backup_task(kept((f"{MOVED_BACKUP}UPID:1", None), (f"{MOVED_BACKUP}UPID:2", "refused"))) == "UPID:1"
+
+
 def test_a_production_volume_holding_other_files_keeps_them_and_starts_nothing(tmp_path: Path) -> None:
     from launchplane.bot_handoff import take_outside_state
 
@@ -586,17 +598,20 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_its_pbs_back
         outcome=Outcome.SWITCHED,
         container_receiving_visitors="bot-production-0",
     )
+    guest.release_archive.return_value = None
+    guest.failed_backups.return_value = []
     for waiting in ("UPID:vzdump", None):
         guest.start_backup.return_value = waiting
         with pytest.raises(RefreshWaiting, match="PBS backup") as wait:
-            back_up_moved_state(host, facts, switched)
+            back_up_moved_state(host, facts, switched, Witness())
         assert wait.value.actor == "Launchplane"
-    guest.start_backup.return_value = Mock(spec=Snapshot)
-    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.UNCHANGED}))
-    guest.start_backup.assert_called_with(facts)
-    guest.start_backup.reset_mock()
-    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.CHECK_FAILED}))
-    guest.start_backup.assert_not_called()
+    guest.check_backup.return_value = Mock(spec=Snapshot)
+    by = Witness(moved_backup_task="UPID:vzdump")
+    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.UNCHANGED}), by)
+    guest.check_backup.assert_called_with("UPID:vzdump", facts)
+    guest.check_backup.reset_mock()
+    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.CHECK_FAILED}), by)
+    guest.check_backup.assert_not_called()
 
 
 def moved_lane(generation: str, build: str = RELEASE.build, state: str = "running", other_image: str | None = None) -> Mock:
@@ -625,11 +640,11 @@ def test_a_retry_after_the_moved_bot_serves_only_checks_its_backup_and_never_tou
     host = Mock(spec=ContainerHost)
     guest = Mock(spec=GuestBackup)
     host.open_guest_backup.return_value = guest
-    by = Witness(generation=GENERATION, outside_placed=True)
-    guest.start_backup.return_value = None
+    by = Witness(generation=GENERATION, outside_placed=True, moved_backup_task="UPID:vzdump")
+    guest.check_backup.return_value = None
     with pytest.raises(RefreshWaiting, match="PBS backup"):
         await_moved_backup(host, facts, moved_lane(GENERATION), by)
-    guest.start_backup.return_value = Mock(spec=Snapshot)
+    guest.check_backup.return_value = Mock(spec=Snapshot)
     result = await_moved_backup(host, facts, moved_lane(GENERATION), by)
     assert (result.outcome, result.container_receiving_visitors) == (Outcome.SWITCHED, "bot-production-0")
     changed = (
@@ -664,7 +679,7 @@ def test_a_storage_failure_while_opening_proxmox_waits_for_the_storage_operator(
         outcome=Outcome.SWITCHED,
         container_receiving_visitors="bot-production-0",
     )
-    for attempt in (lambda: keep_moved_state(host, facts), lambda: back_up_moved_state(host, facts, switched)):
+    for attempt in (lambda: keep_moved_state(host, facts), lambda: back_up_moved_state(host, facts, switched, Witness())):
         with pytest.raises(RefreshWaiting) as waiting:
             attempt()
         assert waiting.value.actor == "Storage operator"
@@ -922,10 +937,93 @@ def test_a_failed_pbs_backup_of_the_moved_state_is_not_started_again_at_every_re
     with patch.object(guest, "ask", side_effect=proxmox), patch.object(guest, "bind_folder"):
         for _retry in range(2):
             with pytest.raises(RefreshWaiting, match="job errors") as wait:
-                back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched)
+                back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched, Witness())
             assert wait.value.actor == "Storage operator"
         assert not started
         failed[0]["endtime"] = int(time()) - 16 * 60
         with pytest.raises(RefreshWaiting, match="waiting for the new guest's PBS backup"):
-            back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched)
+            back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched, Witness())
         assert started == ["/nodes/bed/vzdump"]
+
+
+def moved_guest(*, archive: bool = False, failed: bool = False) -> tuple[Mock, Mock]:
+    from launchplane.backup import Snapshot
+
+    host = Mock(spec=ContainerHost)
+    guest = Mock(spec=GuestBackup)
+    host.open_guest_backup.return_value = guest
+    guest.release_archive.return_value = Mock(spec=Snapshot) if archive else None
+    guest.failed_backups.return_value = [Mock(status="job errors")] if failed else []
+    guest.start_backup.return_value = "UPID:bed:2:vzdump:301:root@pam:"
+    return host, guest
+
+
+def switched_bot() -> object:
+    from launchplane.steps import MoveResult, Outcome
+
+    return MoveResult(
+        product="bot",
+        lane="production",
+        build=RELEASE.build,
+        web_address="production.bot.test",
+        outcome=Outcome.SWITCHED,
+        container_receiving_visitors="bot-production-0",
+    )
+
+
+def test_the_moved_states_backup_counts_only_once_its_own_pbs_task_succeeded() -> None:
+    from launchplane.backup import Snapshot
+    from launchplane.bot_handoff import back_up_moved_state, moved_state
+    from launchplane.steps import MoveResult
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    host, guest = moved_guest(archive=True)
+    by = Witness(moved_backup_task="UPID:bed:2:vzdump:301:root@pam:")
+    guest.check_backup.return_value = None
+    with pytest.raises(RefreshWaiting, match="waiting for the new guest's PBS backup"):
+        back_up_moved_state(host, facts, cast(MoveResult, switched_bot()), by)
+    guest.check_backup.return_value = Mock(spec=Snapshot)
+    back_up_moved_state(host, facts, cast(MoveResult, switched_bot()), by)
+    guest.start_backup.assert_not_called()
+
+
+def test_a_readable_archive_never_counts_after_its_pbs_task_failed() -> None:
+    from launchplane.bot_handoff import back_up_moved_state, moved_state
+    from launchplane.guest_backup import GuestBackupTaskFailed
+    from launchplane.steps import MoveResult
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    by = Witness(moved_backup_task="UPID:bed:1:vzdump:301:root@pam:")
+    for failed, refusal in ((True, "job errors"), (False, "no successful PBS task")):
+        host, guest = moved_guest(archive=True, failed=failed)
+        guest.check_backup.side_effect = GuestBackupTaskFailed("This request's PBS task failed.")
+        with pytest.raises(RefreshWaiting, match=refusal) as wait:
+            back_up_moved_state(host, facts, cast(MoveResult, switched_bot()), by)
+        assert wait.value.actor == "Storage operator"
+        guest.start_backup.assert_not_called()
+
+
+def test_an_archive_this_request_started_no_task_for_never_counts() -> None:
+    from launchplane.bot_handoff import back_up_moved_state, moved_state
+    from launchplane.steps import MoveResult
+
+    host, guest = moved_guest(archive=True)
+    with pytest.raises(RefreshWaiting, match="no successful PBS task") as wait:
+        back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), cast(MoveResult, switched_bot()), Witness())
+    assert wait.value.actor == "Storage operator"
+    guest.start_backup.assert_not_called()
+
+
+def test_a_new_backup_of_the_moved_state_is_told_by_its_task_after_the_earlier_one_failed() -> None:
+    from launchplane.bot_handoff import back_up_moved_state, moved_state
+    from launchplane.guest_backup import GuestBackupTaskFailed
+    from launchplane.steps import MoveResult
+    from launchplane.telling import MOVED_BACKUP
+
+    told: list[tuple[str, str | None]] = []
+    by = Witness(tell=lambda did, error: told.append((did, error)), moved_backup_task="UPID:bed:1:vzdump:301:root@pam:")
+    host, guest = moved_guest()
+    guest.check_backup.side_effect = GuestBackupTaskFailed("This request's PBS task failed.")
+    with pytest.raises(RefreshWaiting, match="waiting for the new guest's PBS backup"):
+        back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), cast(MoveResult, switched_bot()), by)
+    assert told == [(f"{MOVED_BACKUP}UPID:bed:2:vzdump:301:root@pam:", None)]

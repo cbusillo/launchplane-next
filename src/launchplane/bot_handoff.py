@@ -12,11 +12,11 @@ from launchplane.act import NeedsOperator, OutsideWriterWaiting, RefreshWaiting,
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
-from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestSnapshotPending
+from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, LaneReading
 from launchplane.outside_writer import why_not_writable
 from launchplane.steps import MoveResult, Outcome
-from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, Witness
+from launchplane.telling import MOVED_BACKUP, OUTSIDE_PLACED, OUTSIDE_READY, Witness
 
 FAILED_BACKUP_PAUSE: Final = 15 * 60
 
@@ -107,30 +107,47 @@ def keep_moved_state(host: ContainerHost, facts: BackupFacts) -> None:
         ) from error
 
 
-# The archive is checked as the release's own backup is: it exists, is readable and has not failed PBS verification.
-# A matching archive is found again on a retry, so a second backup never starts. Once the gate switched to the bot, a
-# retry only looks for this backup: running the move again could retire the live bot over one missed heartbeat.
-# After a failed backup of the guest, the next starts only once the failure is FAILED_BACKUP_PAUSE old.
-def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: MoveResult) -> None:
+# Once the gate switched to the bot, a retry only looks for this backup: running the move again could retire the live
+# bot over one missed heartbeat. After a failed backup of the guest, the next starts only once the failure is
+# FAILED_BACKUP_PAUSE old.
+def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: MoveResult, by: Witness) -> None:
     if facts is None or result.outcome not in (Outcome.SWITCHED, Outcome.UNCHANGED, Outcome.SERVING, Outcome.REPAIRED):
         return
     try:
-        guest = moved_state_guest(host, facts.product)
-        if guest.release_archive(facts) is None and (failed := guest.failed_backups(FAILED_BACKUP_PAUSE)):
-            raise RefreshWaiting(
-                f"The bot serves its moved state. A PBS backup of its guest failed ({failed[0].status}). Launchplane "
-                f"starts the next one {FAILED_BACKUP_PAUSE // 60} minutes after the last failure.",
-                "Storage operator",
-            )
-        backed_up = guest.start_backup(facts)
+        backed_up = moved_backup(moved_state_guest(host, facts.product), facts, by)
     except (GuestBackupError, ContainerHostError, OSError) as error:
         raise RefreshWaiting(
             f"The bot serves its moved state. Its PBS backup could not be read: {error}", "Storage operator"
         ) from error
-    if not isinstance(backed_up, Snapshot):
+    if backed_up is None:
         raise RefreshWaiting(
             "The bot serves its moved state. Launchplane is waiting for the new guest's PBS backup of it.", "Launchplane"
         )
+
+
+# The archive counts as the release's own backup does: only once the PBS task this request started ended OK. An
+# archive PBS shows while its task still runs, or one a failed task wrote, never counts.
+def moved_backup(guest: GuestBackup, facts: BackupFacts, by: Witness) -> Snapshot | None:
+    if by.moved_backup_task:
+        try:
+            return guest.check_backup(by.moved_backup_task, facts)
+        except GuestBackupTaskFailed:
+            pass
+    if failed := guest.failed_backups(FAILED_BACKUP_PAUSE):
+        raise RefreshWaiting(
+            f"The bot serves its moved state. A PBS backup of its guest failed ({failed[0].status}). Launchplane "
+            f"starts the next one {FAILED_BACKUP_PAUSE // 60} minutes after the last failure.",
+            "Storage operator",
+        )
+    if guest.release_archive(facts) is not None:
+        raise RefreshWaiting(
+            "The bot serves its moved state. PBS holds an archive of it from no successful PBS task of this request. "
+            "Check the guest's backup tasks in Proxmox, then remove that archive so Launchplane takes a new one.",
+            "Storage operator",
+        )
+    if isinstance(task := guest.start_backup(facts), str):
+        by.tell(f"{MOVED_BACKUP}{task}", None)
+    return None
 
 
 def await_moved_backup(host: ContainerHost, facts: BackupFacts, lane: LaneReading, by: Witness) -> MoveResult:
@@ -162,7 +179,7 @@ def await_moved_backup(host: ContainerHost, facts: BackupFacts, lane: LaneReadin
         outcome=Outcome.SWITCHED,
         container_receiving_visitors=switched.container,
     )
-    back_up_moved_state(host, facts, result)
+    back_up_moved_state(host, facts, result, by)
     return result
 
 
