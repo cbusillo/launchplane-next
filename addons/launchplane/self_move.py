@@ -605,7 +605,7 @@ class BedLanes(Lanes):
                     clear_unpublished_copy(source, restored, serving.container if serving else "", witness.generation)
                     save_wait(error.refusal, reopened=True)
                 raise
-            back_up_moved_state(source, moved, result)
+            back_up_moved_state(source, moved, result, witness)
             return result
 
     def release_capture(self, witness: Witness, wait: BackupRefusal | None, *, reopened: bool) -> str | None:
