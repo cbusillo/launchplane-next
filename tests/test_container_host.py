@@ -916,3 +916,26 @@ def test_checking_the_previous_writer_includes_every_lane_and_skips_unrelated_pr
         target = TARGET.model_copy(update={"lane": lane, "product": product})
         host.create(host.instance_options(target, name, None, None))
     assert {part.container for part in host.read_for_move("bot").instances} == {"preview", "testing"}
+
+
+@pytest.mark.parametrize("saved", [None, b"", b'{"gateway": "wss://gateway.disc'])
+def test_a_production_bot_never_connects_without_a_saved_session_even_on_a_recreated_empty_volume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bytes | None
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
+    folder = tmp_path / "production-settings" / testing.product / "production" / "initial"
+    folder.mkdir(parents=True)
+    for key in container_host.BOT_INPUTS:
+        (folder / key).write_text(f"production-fixture-{key}")
+    production = testing.model_copy(update={"lane": "production"})
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
+    connect = Mock(return_value="egress")
+    monkeypatch.setattr(host, "ensure_testing_egress", connect)
+    monkeypatch.setattr(host, "bot_checkpoint", Mock(return_value=saved))
+    with pytest.raises(ContainerHostRefused, match="no readable saved session"):
+        host.bot_options(production, host.instance_options(production, "candidate", None, None))
+    connect.assert_not_called()
+    host.bot_options(testing, host.instance_options(testing, "fresh-testing", None, None))
+    monkeypatch.setattr(host, "bot_checkpoint", Mock(return_value=json.dumps({"gateway": "wss://gateway.discord.gg"}).encode()))
+    host.bot_options(production, host.instance_options(production, "candidate", None, None))
