@@ -186,7 +186,8 @@ class PretendHost:
         self.logins_sent.append(f"{verb} {login}")
         answered(Said.CHANGED, None)
 
-    def remove_unheld_logins(self, database: str, by: Witness = NOBODY) -> Unread | None:
+    # noinspection PyUnusedParameter
+    def remove_unheld_logins(self, database: str, by: Witness = NOBODY, *, release_copy_of: str | None = None) -> Unread | None:
         self.record(f"remove logins from {database}")
         for login in self.unheld_logins(database):
             self.change_login(by, "remove", database, login)

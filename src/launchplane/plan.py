@@ -271,6 +271,7 @@ def prepared(
         found.databases[0].container,
         *found.files[:1],
         database_address=product.database.address,
+        release_copy_of=found.release_copy_of,
     )
 
 
@@ -289,7 +290,7 @@ def login_step(judged: Judgement, done: tuple[Event, ...], needs: DataSet | None
     for pair in judged.lane.data_sets:
         for database in pair.databases:
             if database.orphaned_logins and database.container not in refused:
-                return RemoveLogins(database.container)
+                return RemoveLogins(database.container, pair.release_copy_of)
     needed = [finding.sentence for finding in judged.about(subjects_of(needs)) if finding.kind in LOGINS_UNKNOWN]
     untold = "; ".join([*needed, *(report for database, report in refused.items() if database in subjects_of(needs))])
     return Wait(f"{untold}. Everything else is done and stays as it is. The call ends once they are read.") if untold else None
