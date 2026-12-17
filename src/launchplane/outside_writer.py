@@ -19,6 +19,7 @@ import tarfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
+from stat import S_ISSOCK
 from typing import Final
 
 STOP_SECONDS: Final = 150
@@ -45,6 +46,17 @@ STATE_LABEL: Final = "launchplane.testing-state"
 BINDING_LABEL: Final = "launchplane.production-binding"
 # The Launchplane worker reads the stopped folder as this user.
 WORKER_OWNER: Final = "1000:1000"
+WRITER_IMAGE: Final = "ghcr.io/cbusillo/discord-blue"
+# Where Discord Blue keeps its state inside its container, and the one file that is not the bot's own state.
+WRITER_STATE: Final = "/var/lib/discord-blue"
+CHECKPOINT: Final = ".discord-blue-handover.json"
+# Discord Blue's image builds with HOME in its state folder, so a state on a named volume starts with uv's build cache.
+# The bot never reads it, and its links and root's files are not the bot's state, so the hand-over leaves it out.
+BUILD_CACHE: Final = ".cache"
+# The Launchplane worker checks the state in memory, up to this size of its archive.
+MOST_STATE_BYTES: Final = 32 * 1024 * 1024
+# One line per mount of a service: its type, source and target, separated by tabs.
+MOUNTS: Final = "{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{.Type}}\t{{.Source}}\t{{.Target}}\n{{end}}"
 
 type Run = Callable[[Sequence[str], bytes | None], bytes]
 
@@ -128,15 +140,111 @@ def state_in_snapshots(host: Host, guest: str, state: str) -> tuple[Path, PurePo
     return Path(mountpoint), PurePosixPath(state).relative_to(target)
 
 
-def snapshot_files(host: Host, guest: str, state: tuple[Path, PurePosixPath], snapshot: str, why: str) -> dict[str, str]:
+# The service's own settings say which image it runs and which state folder it writes. hand-over stops the writer only
+# when both name Discord Blue and the folder given, and return changes nothing unless the service runs Discord Blue, so a
+# wrong --service never stops another service, hands over files Discord Blue still writes, or starts the wrong one.
+def writer_state_folder(host: Host, guest: str, service: str) -> str:
+    quoted = shlex.quote(service)
+    image = host.text(guest, f"docker service inspect --format '{{{{.Spec.TaskTemplate.ContainerSpec.Image}}}}' {quoted}")
+    if repository(image) != WRITER_IMAGE:
+        raise Refused(f"{service} on guest {guest} runs {image}, not Discord Blue. Nothing was changed. Check --service.")
+    listed = host.text(guest, f"docker service inspect --format '{MOUNTS}' {quoted}").splitlines()
+    mounts = [fields for line in listed if len(fields := line.split("\t")) == 3]
+    found = [(kind, source) for kind, source, target in mounts if PurePosixPath(target) == PurePosixPath(WRITER_STATE)]
+    if len(found) != 1:
+        raise Refused(f"{service} on guest {guest} mounts no single state folder at {WRITER_STATE}. Nothing was changed.")
+    return writer_folder(host, guest, *found[0])
+
+
+def require_writer_of(host: Host, guest: str, service: str, state: str) -> None:
+    source = writer_state_folder(host, guest, service)
+    if PurePosixPath(source) != PurePosixPath(state):
+        raise Refused(
+            f"{service} on guest {guest} keeps Discord Blue's state in {source}, not {state}. Nothing was changed. "
+            "Check --service and --state."
+        )
+
+
+def repository(image: str) -> str:
+    named = image.partition("@")[0]
+    folder, _, name = named.rpartition("/")
+    return f"{folder}/{name.partition(':')[0]}" if folder else name.partition(":")[0]
+
+
+def writer_folder(host: Host, guest: str, kind: str, source: str) -> str:
+    if kind == "bind":
+        return source
+    if kind == "volume":
+        return host.text(guest, f"docker volume inspect --format '{{{{.Mountpoint}}}}' {shlex.quote(source)}")
+    return f"a {kind} mount"
+
+
+def snapshot_archive(
+    host: Host, guest: str, state: tuple[Path, PurePosixPath], snapshot: str, why: str, owner: tuple[int, int]
+) -> bytes:
     host.run(["pct", "snapshot", guest, snapshot, "--description", why], None)
     mountpoint, inside = state
-    root = mountpoint / ".zfs" / "snapshot" / snapshot / inside
-    return {
-        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(root.rglob("*"))
-        if path.is_file() and not path.is_symlink()
-    }
+    return packed(mountpoint / ".zfs" / "snapshot" / snapshot / inside, owner)
+
+
+# The host reads the guest's files under shifted owners. Each owner is shifted back by the state folder's own shift,
+# so the archive holds the owners the guest and the worker see.
+def packed(root: Path, owner: tuple[int, int]) -> bytes:
+    kept = (path for path in root.rglob("*") if path.relative_to(root).parts[0] != BUILD_CACHE)
+    paths = [root, *sorted(kept)] if root.is_dir() else []
+    if sum(path.lstat().st_size for path in paths if path.is_file() and not path.is_symlink()) > MOST_STATE_BYTES:
+        raise Refused(TOO_LARGE)
+    shift = (root.lstat().st_uid - owner[0], root.lstat().st_gid - owner[1]) if paths else (0, 0)
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        for path in paths:
+            if S_ISSOCK(path.lstat().st_mode):
+                raise Refused(NOT_PLAIN)
+            member = archive.gettarinfo(path, "." if path == root else f"./{path.relative_to(root)}")
+            member.uid, member.gid, member.uname, member.gname = member.uid - shift[0], member.gid - shift[1], "", ""
+            if member.isreg():
+                with path.open("rb") as content:
+                    archive.addfile(member, content)
+            else:
+                archive.addfile(member)
+    return payload.getvalue()
+
+
+# The safety snapshot is checked by the worker's own rules while the writer still runs.
+def why_not_handed_over(
+    host: Host, guest: str, located: tuple[Path, PurePosixPath], safety: str, state: str, owner: tuple[int, int]
+) -> str | None:
+    try:
+        running = snapshot_archive(host, guest, located, safety, f"State of {state} while the writer still ran.", owner)
+    except Refused as error:
+        return str(error)
+    if not set(archive_files(running)) - {CHECKPOINT}:
+        return f"Snapshot {safety} holds no files in {state}. Check --state."
+    return why_not_plain(running) or why_not_writable(running)
+
+
+def guest_owner(host: Host, guest: str, state: str) -> tuple[int, int]:
+    found = host.text(guest, f"stat -c %u:%g {shlex.quote(state)}")
+    if not re.fullmatch(r"[0-9]+:[0-9]+", found):
+        raise Refused(f"The owner of {state} on guest {guest} could not be read. The writer was not stopped.")
+    user, group = found.split(":")
+    return int(user), int(group)
+
+
+TOO_LARGE: Final = "The bot state is larger than 32 MiB."
+NOT_PLAIN: Final = "The bot state holds a link or an entry other than a file or a folder."
+
+
+# The rule the worker applies to the archive before it places anything.
+def why_not_plain(archive: bytes) -> str | None:
+    if len(archive) > MOST_STATE_BYTES:
+        return TOO_LARGE
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
+        for member in members:
+            path = PurePosixPath(member.name)
+            if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir()):
+                return NOT_PLAIN
+    return None
 
 
 def archive_files(archive: bytes) -> dict[str, str]:
@@ -199,21 +307,24 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     folder = arguments.folder.rstrip("/")
     if host.text(control, f"test -d {shlex.quote(folder)} && test ! -e {shlex.quote(folder)}/stopped && echo ready") != "ready":
         raise Refused(f"{folder} must exist on the control guest without a stopped folder. Wait for the ready notice.")
+    require_same_bot(host, control, arguments.bot_guest, arguments.product, folder)
+    require_writer_of(host, writer, service, state)
     located = state_in_snapshots(host, writer, state)
+    owner = guest_owner(host, writer, state)
     stamp = int(time.time())
     safety = f"lp-before-handover-{stamp}"
-    if not snapshot_files(host, writer, located, safety, f"State of {state} while the writer still ran."):
-        raise Refused(f"Snapshot {safety} holds no files in {state}. Check --state. The writer was not stopped.")
+    if why := why_not_handed_over(host, writer, located, safety, state, owner):
+        raise Refused(f"{why} The writer was not stopped. Fix {state} and run hand-over again.")
     began = host.clock()
     host.inside(writer, f"docker service scale --detach {shlex.quote(service)}=0 >/dev/null")
     host.until(lambda: is_writer_stopped(host, writer, service), STOP_SECONDS, f"{service} did not stop. Nothing was handed over.")
     stopped = host.clock()
     snapshot = f"lp-handover-{stamp}"
-    final = snapshot_files(host, writer, located, snapshot, f"Final state of {state} before the hand-over.")
-    archive = host.inside(writer, f"tar --numeric-owner -C {shlex.quote(state)} -cf - .")
+    final = archive_files(snapshot_archive(host, writer, located, snapshot, f"Final state of {state} before the hand-over.", owner))
+    archive = host.inside(writer, f"tar --numeric-owner -C {shlex.quote(state)} --anchored --exclude=./{BUILD_CACHE} -cf - .")
     if archive_files(archive) != final:
         raise Refused(f"The stopped state does not match snapshot {snapshot}. Check that {service} stayed stopped.")
-    if why := why_not_writable(archive):
+    if why := why_not_plain(archive) or why_not_writable(archive):
         raise Refused(f"{why} Fix the owners in {state} on the stopped writer, then run hand-over again.")
     # Each run stages in its own new folder, and the rename refuses an existing stopped folder.
     incoming = shlex.quote(f"{folder}/.incoming-{os.getpid()}-{int(time.time())}")
@@ -264,6 +375,7 @@ def require_same_bot(host: Host, control: str, bot: str, product: str, folder: s
 def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
     service = service_name(host, writer, arguments.service)
+    writer_state_folder(host, writer, service)
     folder, product = arguments.folder.rstrip("/"), arguments.product
     require_same_bot(host, control, bot, product, folder)
     stamp = int(time.time())
@@ -329,13 +441,13 @@ def parsed(argv: Sequence[str]) -> argparse.Namespace:
         command.add_argument("--service", required=True, help="the writer's Docker Swarm service")
         command.add_argument("--control-guest", required=True, help="Proxmox ID of the Launchplane control guest")
         command.add_argument("--folder", required=True, help="the outside-writer folder inside the control guest")
+        command.add_argument("--bot-guest", required=True, help="Proxmox ID of the bot's production guest")
+        command.add_argument("--product", required=True, type=product_name)
     over = commands.choices["hand-over"]
     over.add_argument("--state", required=True, help="the writer's state folder inside its guest")
     over.add_argument("--deploys-held", action="store_true", help="every deployment that could restart the writer is held")
     over.add_argument("--worker-owner", default=WORKER_OWNER, type=numeric_owner)
     back = commands.choices["return"]
-    back.add_argument("--bot-guest", required=True, help="Proxmox ID of the bot's production guest")
-    back.add_argument("--product", required=True, type=product_name)
     back.add_argument("--keep-in", default="/root", help="where the production state volume's files are kept on this host")
     return parser.parse_args(argv)
 
