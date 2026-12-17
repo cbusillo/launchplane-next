@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from dataclasses import replace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 from docker.errors import APIError
@@ -206,6 +206,8 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     barrier.reopen_database.side_effect = reopen
     monkeypatch.setattr(proxy, "why_web_address_fails", post_switch)
     monkeypatch.setattr(lanes, "control_barrier", Mock(return_value=barrier))
+    read_log = Mock(wraps=proxy.host.read_log_tail)
+    monkeypatch.setattr(proxy.host, "read_log_tail", read_log)
     if scenario == "incompatible":
         proxy.failing.add(old)
 
@@ -227,6 +229,11 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
             release()
         assert proxy.loaded_to(web_address_of(CONTROL_PRODUCT, "production")) == BACK_SOON
         barrier.open_door.assert_not_called()
+        assert earlier.data_set is not None
+        assert proxy.host.instances[old].state is STOPPED
+        database = proxy.host.data_sets[earlier.data_set].databases[0]
+        assert (database.state is STOPPED) == proven
+        assert (call(old) in read_log.call_args_list) == proven
         return
 
     result = release()
