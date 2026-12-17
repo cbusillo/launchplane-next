@@ -681,7 +681,12 @@ def test_a_timeout_preparing_a_bot_volume_leaves_the_request_retryable(tmp_path:
 
 def stopped_bot(options: container_host.RunOptions) -> RecordingContainer:
     bot = RecordingContainer(
-        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
+        options.container,
+        options.labels,
+        [f"{key}={value}" for key, value in options.environment.items()],
+        {},
+        status="exited",
+        entrypoint=options.entrypoint,
     )
     bot.mounts = [
         {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
@@ -760,7 +765,12 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_restart(tmp_path: Path,
     assert options.environment["DISCORD_BLUE_STATE_DIR"] == target.run.files
     assert "test-egress" in options.networks
     earlier = RecordingContainer(
-        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
+        options.container,
+        options.labels,
+        [f"{key}={value}" for key, value in options.environment.items()],
+        {},
+        status="exited",
+        entrypoint=options.entrypoint,
     )
     monkeypatch.setattr(host.client.containers, "get", Mock(return_value=earlier))
     with pytest.raises(ContainerHostRefused):
@@ -974,6 +984,20 @@ def test_restarting_a_stopped_testing_bot_is_refused_once_production_holds_its_k
     monkeypatch.setattr(host.client.containers, "get", Mock(return_value=resting))
     (bundle / "DISCORD_TOKEN").write_text((tmp_path / testing.product / "testing" / "DISCORD_TOKEN").read_text())
     with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
+        host.start_part(resting.name)
+    assert not resting.calls
+
+
+def test_a_bot_container_made_before_the_fresh_start_is_never_restarted_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    resting = stopped_bot(host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None)))
+    resting.entrypoint = None
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=resting))
+    with pytest.raises(ContainerHostRefused, match="would not start fresh"):
         host.start_part(resting.name)
     assert not resting.calls
 
