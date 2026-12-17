@@ -1,6 +1,7 @@
 import json
 import os
 from collections.abc import MutableMapping
+from http import HTTPStatus
 from typing import Any, Protocol, cast
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
@@ -11,7 +12,7 @@ from odoo.http import request
 from odoo.tools import email_normalize, single_email_re  # pyright: ignore[reportUnknownVariableType]
 
 from .contact_references import remove_unused_contact
-from .controllers import IncomingHTTP
+from .controllers import IncomingHTTP, current
 from .people import Configuration, production_id
 
 HOME = "/odoo/launchplane-home"
@@ -20,6 +21,10 @@ HOME = "/odoo/launchplane-home"
 class SignInRequest(Protocol):
     httprequest: IncomingHTTP
     params: MutableMapping[str, object]
+
+
+class WebRoot(Protocol):
+    def index(self, s_action: str | None = None, db: str | None = None, **kwargs: object) -> http.Response: ...
 
 
 def local_destination(target: object) -> str:
@@ -33,17 +38,23 @@ def local_destination(target: object) -> str:
 
 class ProductionLogin(AuthentikOAuthLogin):
     @http.route()
+    def index(self, s_action: str | None = None, db: str | None = None, **kwargs: object) -> http.Response:
+        if os.getenv("PLATFORM_INSTANCE") == "prod" and not current.session.uid:
+            return http.Response(status=HTTPStatus.UNAUTHORIZED)
+        return cast(WebRoot, super()).index(s_action=s_action, db=db, **kwargs)
+
+    @http.route()
     def authentik_login(self, **kwargs: object) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]
         if os.getenv("PLATFORM_INSTANCE") == "prod":
-            current = cast(SignInRequest, cast(object, request))
-            if original := current.httprequest.headers.get("X-Launchplane-Return-Path"):
+            signin = cast(SignInRequest, cast(object, request))
+            if original := signin.httprequest.headers.get("X-Launchplane-Return-Path"):
                 destination = local_destination(original)
                 if destination.partition("?")[0] == "/web/login":
                     redirect = parse_qs(urlsplit(destination).query).get("redirect", ["/web"])[0]
                     destination = local_destination(redirect)
                 query = urlencode({"redirect": destination}, safe="/")
                 return http.Response(status=303, headers={"Location": f"/authentik/login?{query}"})
-            current.params["redirect"] = local_destination(current.params.get("redirect"))
+            signin.params["redirect"] = local_destination(signin.params.get("redirect"))
         return super().authentik_login(**kwargs)
 
 
