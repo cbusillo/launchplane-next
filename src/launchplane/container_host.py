@@ -252,6 +252,14 @@ class BotCheckpoint(BaseModel):
     gateway: str
 
 
+def has_saved_session(checkpoint: bytes | None) -> bool:
+    try:
+        BotCheckpoint.model_validate_json(checkpoint or b"")
+    except ValidationError:
+        return False
+    return True
+
+
 def bot_endpoints(checkpoint: bytes | None) -> tuple[TestEndpoint, ...]:
     cold = (TestEndpoint(hostname="discord.com"), TestEndpoint(hostname="gateway.discord.gg"))
     if not checkpoint:
@@ -810,8 +818,14 @@ class ContainerHost:
         copies = self.client.containers.list(all=True, filters=filters, ignore_removed=True)
         if any(copy.status not in STOPPED for copy in copies):
             raise ContainerHostRefused(f"Confirm the earlier {lane} bot has stopped before reading its session.")
-        approved = bot_endpoints(self.bot_checkpoint(volume))
-        return self.ensure_testing_egress(container, approved, stopped_bot=True)
+        checkpoint = self.bot_checkpoint(volume)
+        # A production bot without its saved session would connect afresh on the live identity and cannot catch up.
+        if lane == "production" and not has_saved_session(checkpoint):
+            raise ContainerHostRefused(
+                f"The production bot state {volume} holds no readable saved session. Put the bot's saved state back "
+                "before starting it. Nothing was started."
+            )
+        return self.ensure_testing_egress(container, bot_endpoints(checkpoint), stopped_bot=True)
 
     # Two copies on one Discord token take each other's session, and a shared bridge token reaches both copies' agent
     # sessions, whatever lane or product they were started for. Bot starts hold bot_starts, so two lanes cannot both pass.
