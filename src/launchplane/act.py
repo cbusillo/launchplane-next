@@ -761,6 +761,12 @@ class Lanes:
 
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
+            # Every start of a bot opens a Discord session, and repeated ones can make Discord reset its token.
+            if isinstance(action, steps.StartStopped) and action.container in by.previous_starts:
+                raise NeedsOperator(
+                    f"An earlier attempt of this request already started {action.container}. Starting the bot again opens "
+                    "another Discord session, so the Director checks it before it is started again."
+                )
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 current = self.writer(target.product, target.lane)
                 previous = previous or current

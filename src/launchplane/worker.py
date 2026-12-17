@@ -359,6 +359,7 @@ class Worker:
             write=written,
             wait_for_read=wait_for_read,
             previous_stops=stopped,
+            previous_starts=parts_commanded(kept, "start"),
             outside_ready=outside_ready,
             outside_placed=outside_placed,
             capacity_checks=(

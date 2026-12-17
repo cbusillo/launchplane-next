@@ -1071,3 +1071,43 @@ def test_an_old_copy_left_half_deleted_with_no_database_server_never_keeps_the_n
         Outcome.SWITCHED,
         sorted(["data-1", switched.data_set or "", result.data_set or ""]),
     )
+
+
+def test_a_switched_bot_release_restarts_its_earlier_bot_once_and_then_waits_for_the_director() -> None:
+    proxy = PretendProxy(PretendHost())
+    original = Product(health_path="/health", single_instance=True)
+    lanes = lanes_on(proxy, original)
+    target = BUILD_A.model_copy(
+        update={"lane": "production", "run": original.run, "published": False, "settings_revision": original.settings_revision}
+    )
+    old = lanes.move(target, EARLIER, 1).container_receiving_visitors
+    assert old is not None
+    target = target.model_copy(update={"build": "bot:two"})
+
+    def both_fail(container: str) -> None:
+        if container == old:
+            proxy.failing.add(old)
+        else:
+            proxy.not_answering[web_address_of(target.product, target.lane)] = "No recent Discord acknowledgement."
+
+    proxy.while_checking = both_fail
+
+    def release(attempt: int, witness: Witness) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            attempt,
+            witness,
+            backup=(11, lambda _: pytest.fail("A bot has no database snapshot.")),
+            original=original,
+            original_instance=proxy.host.instances[old],
+        )
+
+    proxy.host.actions.clear()
+    with pytest.raises(Waiting):
+        release(1, first(1))
+    assert proxy.host.actions.count(f"start {old}") == 1
+    with pytest.raises(NeedsOperator, match="Discord session"):
+        release(2, Witness(generation=GENERATION, attempt=2, previous_starts=(old,)))
+    assert proxy.host.actions.count(f"start {old}") == 1, proxy.host.actions
+    assert proxy.host.instances[old].state is STOPPED
