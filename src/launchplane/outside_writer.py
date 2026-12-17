@@ -4,7 +4,7 @@
 # only, so it runs from a plain copy of this file.
 #
 # hand-over: after Launchplane's ready notice, retire the writer and give Launchplane its final state.
-# return:    after a first release whose bot did not come up, put the writer back. Never while the release can still start.
+# return:    stop the new bot and start the writer again. A fence in the bot's state keeps any later start from connecting.
 import argparse
 import hashlib
 import io
@@ -22,6 +22,8 @@ from typing import Final
 
 STOP_SECONDS: Final = 150
 START_SECONDS: Final = 240
+# The bot's container refuses to start once its state holds this file. Launchplane's bot start checks the same name.
+FENCE: Final = ".launchplane-returned"
 # The Launchplane worker reads the stopped folder as this user.
 WORKER_OWNER: Final = "1000:1000"
 
@@ -40,13 +42,8 @@ def run_on_host(command: Sequence[str], given: bytes | None = None) -> bytes:
 
 
 class Host:
-    def __init__(
-        self, run: Run = run_on_host, clock: Callable[[], float] = time.monotonic, pause: float = 0.5, settle: float = 10
-    ) -> None:
-        self.run, self.clock, self.pause, self.settle_seconds = run, clock, pause, settle
-
-    def settle(self) -> None:
-        time.sleep(self.settle_seconds)
+    def __init__(self, run: Run = run_on_host, clock: Callable[[], float] = time.monotonic, pause: float = 0.5) -> None:
+        self.run, self.clock, self.pause = run, clock, pause
 
     def inside(self, guest: str, script: str, given: bytes | None = None) -> bytes:
         return self.run(["pct", "exec", guest, "--", "sh", "-ec", script], given)
@@ -185,9 +182,9 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     }
 
 
-# The production settings and the outside-writer folder are set aside first. A production bot cannot start without its
-# settings, so no attempt of the first release, a retry after placing included, can start once they are gone. A start
-# already past reading them shows as a container within the settle time.
+# The production settings and the outside-writer folder are set aside, so no later attempt reads the bot's keys. A
+# start already past reading them meets the fence: the bot's container checks for it before it connects. Only then is
+# every running copy stopped, so none can connect once the writer runs again.
 def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
     service = service_name(host, writer, arguments.service)
@@ -197,24 +194,23 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
     set_aside = [f"{path}.returned-{stamp}" for path in paths]
     for path, aside in zip(paths, set_aside, strict=True):
         host.inside(control, f"if test -e {shlex.quote(path)}; then mv -T {shlex.quote(path)} {shlex.quote(aside)}; fi")
+    volume = shlex.quote(f"launchplane-production-state-{product}")
+    found = f"$(docker volume inspect --format '{{{{.Mountpoint}}}}' {volume})"
+    host.inside(bot, f'docker volume create {volume} >/dev/null && touch "{found}/{FENCE}"')
     labels = f"--filter label=launchplane.product={shlex.quote(product)} --filter label=launchplane.lane=production"
-    for settled in (False, True):
-        if settled:
-            host.settle()
-        if found := host.text(bot, f"docker ps -aq {labels}"):
-            raise Refused(f"A production bot of {product} is still on its host ({found}). Nothing was started.")
-    kept = keep_production_state(host, bot, product, Path(arguments.keep_in) / f"{product}-production-state-{stamp}.tar")
+    if running := host.text(bot, f"docker ps -q {labels}").split():
+        host.inside(bot, f"docker stop {shlex.join(running)} >/dev/null")
+    if still := host.text(bot, f"docker ps -q {labels}"):
+        raise Refused(f"A production bot of {product} still runs on its host ({still}). The writer was not started.")
+    kept = keep_production_state(host, bot, volume, Path(arguments.keep_in) / f"{product}-production-state-{stamp}.tar")
     began = host.clock()
     host.inside(writer, f"docker service scale --detach {shlex.quote(service)}=1 >/dev/null")
     host.until(lambda: is_writer_running(host, writer, service), START_SECONDS, f"{service} did not start again.")
     return {"folder_set_aside": set_aside, "kept": kept, "writer_running_s": round(host.clock() - began, 2)}
 
 
-def keep_production_state(host: Host, bot: str, product: str, kept: Path) -> str | None:
-    volume = f"launchplane-production-state-{product}"
-    if volume not in host.text(bot, f"docker volume ls -q --filter name={shlex.quote(volume)}").split():
-        return None
-    found = host.text(bot, f"docker volume inspect --format '{{{{.Mountpoint}}}}' {shlex.quote(volume)}")
+def keep_production_state(host: Host, bot: str, volume: str, kept: Path) -> str:
+    found = host.text(bot, f"docker volume inspect --format '{{{{.Mountpoint}}}}' {volume}")
     archive = host.inside(bot, f"tar --numeric-owner -C {shlex.quote(found)} -cf - .")
     with os.fdopen(os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
         file.write(archive)

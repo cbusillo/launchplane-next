@@ -638,10 +638,14 @@ def test_a_retry_after_the_moved_bot_serves_only_checks_its_backup_and_never_tou
         moved_lane(GENERATION, state="stopped"),
         moved_lane(GENERATION, other_image="sha256:other"),
     )
+    host.is_returned.return_value = False
     for lane in changed:
         with pytest.raises(NeedsOperator, match="does not run"):
             await_moved_backup(host, facts, lane, by)
-    assert not [call for call in host.method_calls if call[0] not in ("open_guest_backup", "bot_state_folder")]
+    host.is_returned.return_value = True
+    ended = await_moved_backup(host, facts, moved_lane(GENERATION, state="stopped"), by)
+    assert (ended.outcome, ended.container_receiving_visitors) == (Outcome.PUBLIC_CHECK_FAILED, None)
+    assert not [call for call in host.method_calls if call[0] not in ("open_guest_backup", "bot_state_folder", "is_returned")]
 
 
 def test_a_storage_failure_while_opening_proxmox_waits_for_the_storage_operator() -> None:

@@ -38,7 +38,9 @@ class ProxmoxHost:
         self.folder = {"exists": True, "stopped": False}
         self.written: dict[str, bytes] = {}
         self.candidates = ""
-        self.volume = ""
+        self.stopping_candidates = True
+        self.fenced = False
+        self.volume = "/var/lib/docker/volumes/launchplane-production-state-bot/_data"
         self.sent: list[str] = []
         self.failing: set[str] = set()
         self.racing = False
@@ -70,8 +72,9 @@ class ProxmoxHost:
             "tar --numeric-owner -C /srv": lambda: self.live,
             "tar --numeric-owner -C /var": lambda: state_tar(FILES | {"guilds/2.json": b"written by the new bot"}),
             "if test -e": lambda: self.set_aside(script),
-            "docker ps -aq --filter label=launchplane.product": self.candidates.encode,
-            "docker volume ls": lambda: b"launchplane-production-state-bot" if self.volume else b"",
+            "docker volume create": self.fence,
+            "docker ps -q --filter label=launchplane.product": self.candidates.encode,
+            "docker stop": self.stop_candidates,
             "docker volume inspect": self.volume.encode,
             "test ! -e": self.rename,
         }
@@ -87,6 +90,16 @@ class ProxmoxHost:
             self.replicas = 0
         elif "=1" in script:
             self.replicas = 1
+        return b""
+
+    def fence(self) -> bytes:
+        self.fenced = True
+        return b""
+
+    def stop_candidates(self) -> bytes:
+        assert self.fenced
+        if self.stopping_candidates:
+            self.candidates = ""
         return b""
 
     def set_aside(self, script: str) -> bytes:
@@ -108,7 +121,7 @@ def ticking() -> Host:
         now[0] += 10
         return now[0]
 
-    return Host(clock=clock, pause=0, settle=0)
+    return Host(clock=clock, pause=0)
 
 
 def over(*extra: str) -> list[str]:
@@ -202,21 +215,36 @@ def returned(proxmox: ProxmoxHost, tmp_path: Path) -> dict[str, object]:
     return return_to_writer(host, parsed(back(tmp_path)))
 
 
-def test_return_sets_the_folder_aside_first_and_never_restarts_the_writer_beside_a_running_candidate(tmp_path: Path) -> None:
+def test_return_fences_the_bots_state_before_stopping_it_and_then_restarts_the_writer(tmp_path: Path) -> None:
+    from launchplane.container_host import BOT_RETURNED
+
     proxmox = ProxmoxHost(tmp_path)
     proxmox.replicas = 0
     proxmox.candidates = "candidate-id"
-    with pytest.raises(Refused, match="still on its host"):
+    returned(proxmox, tmp_path)
+    assert [path.rsplit("/", 1)[1] for path in proxmox.aside] == ["outside-writer", "production"]
+    order = [
+        next(i for i, sent in enumerate(proxmox.sent) if sent.startswith(step))
+        for step in ("if test -e", "docker volume create", "docker stop", "docker service scale")
+    ]
+    assert order == sorted(order)
+    assert f'/{BOT_RETURNED.name}"' in next(sent for sent in proxmox.sent if sent.startswith("docker volume create"))
+    assert proxmox.replicas == 1
+
+
+def test_return_never_restarts_the_writer_while_a_new_bot_still_runs(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.candidates = "candidate-id"
+    proxmox.stopping_candidates = False
+    with pytest.raises(Refused, match="still runs"):
         returned(proxmox, tmp_path)
     assert proxmox.replicas == 0
-    assert [path.rsplit("/", 1)[1] for path in proxmox.aside] == ["outside-writer", "production"]
-    assert proxmox.sent[1].startswith("if test -e") and proxmox.sent[2].startswith("if test -e")
 
 
 def test_return_keeps_what_the_new_bot_wrote_and_restarts_the_writer(tmp_path: Path) -> None:
     proxmox = ProxmoxHost(tmp_path)
     proxmox.replicas = 0
-    proxmox.volume = "/var/lib/docker/volumes/launchplane-production-state-bot/_data"
     answer = returned(proxmox, tmp_path)
     kept = answer["kept"]
     assert isinstance(kept, str)
