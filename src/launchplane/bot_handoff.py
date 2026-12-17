@@ -12,10 +12,10 @@ from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestSnapshotPending
-from launchplane.instance import BOT_STATE, LaneBuild
+from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, LaneReading
 from launchplane.outside_writer import why_not_writable
 from launchplane.steps import MoveResult, Outcome
-from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, Witness
+from launchplane.telling import MOVED_SERVING, OUTSIDE_PLACED, OUTSIDE_READY, Witness
 
 
 def bot_state(chunks: Iterator[bytes]) -> bytes:
@@ -105,10 +105,13 @@ def keep_moved_state(host: ContainerHost, facts: BackupFacts) -> None:
 
 
 # The archive is checked as the release's own backup is: it exists, is readable and has not failed PBS verification.
-# A matching archive is found again on a retry, so a second backup never starts.
-def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: MoveResult) -> None:
+# A matching archive is found again on a retry, so a second backup never starts. Once the bot serves, a retry only looks
+# for this backup: running the move again could retire the live bot over one missed heartbeat.
+def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: MoveResult, by: Witness) -> None:
     if facts is None or result.outcome not in (Outcome.SWITCHED, Outcome.UNCHANGED, Outcome.SERVING, Outcome.REPAIRED):
         return
+    if not by.moved_serving:
+        by.tell(MOVED_SERVING, None)
     try:
         backed_up = moved_state_guest(host).start_backup(facts)
     except (GuestBackupError, ContainerHostError, OSError) as error:
@@ -119,6 +122,29 @@ def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: 
         raise RefreshWaiting(
             "The bot serves its moved state. Launchplane is waiting for the new guest's PBS backup of it.", "Launchplane"
         )
+
+
+def await_moved_backup(host: ContainerHost, facts: BackupFacts, lane: LaneReading, by: Witness) -> MoveResult:
+    serving = lane.active
+    if (
+        serving is None
+        or (serving.generation, serving.build) != (by.generation, facts.build)
+        or serving.state is not InstanceState.RUNNING
+    ):
+        raise Stopped(
+            "The moved bot no longer serves production, so its backup cannot be taken. Nothing was started or retired. "
+            "Check the bot's host."
+        )
+    result = MoveResult(
+        product=lane.product,
+        lane=lane.lane,
+        build=facts.build,
+        web_address=lane.web_address,
+        outcome=Outcome.SERVING,
+        container_receiving_visitors=serving.container,
+    )
+    back_up_moved_state(host, facts, result, by)
+    return result
 
 
 def moved_state_guest(host: ContainerHost) -> GuestBackup:

@@ -25,6 +25,7 @@ from launchplane.act import (
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.bot_handoff import (
+    await_moved_backup,
     back_up_moved_state,
     folder_state,
     keep_moved_state,
@@ -460,6 +461,19 @@ class BedLanes(Lanes):
         if (folder := self.outside_folder(self.scratch, name, announced=True)) is not None:
             stopped_files(folder / "stopped", witness, earlier=False)
 
+    # Once the bot serves its moved state, a retry only waits for that state's PBS backup and never runs the move again.
+    def moved_backup_only(self, target: LaneBuild, accepted: AcceptedRelease, witness: Witness) -> MoveResult | None:
+        moved = self.moved_state_of(target, accepted, witness)
+        if moved is None or not witness.moved_serving:
+            return None
+        connection = ProductionStorage.for_product(self.store, target.product)
+        if connection is None:
+            raise Stopped("Connect the production backup source before checking the moved bot's backup.")
+        with connection.open(self.scratch) as source:
+            lanes = Lanes(source, connection.proxy(source), self.store.product)
+            lane = lanes.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
+            return await_moved_backup(source, moved, lane, witness)
+
     def check_release_proof(self, target: LaneBuild, proof: ReleaseInvitation) -> None:
         if (
             target.lane != "production"
@@ -588,7 +602,7 @@ class BedLanes(Lanes):
                     clear_unpublished_copy(source, restored, serving.container if serving else "", witness.generation)
                     save_wait(error.refusal, reopened=True)
                 raise
-            back_up_moved_state(source, moved, result)
+            back_up_moved_state(source, moved, result, witness)
             return result
 
     def release_capture(self, witness: Witness, wait: BackupRefusal | None, *, reopened: bool) -> str | None:
@@ -851,7 +865,7 @@ class BedLanes(Lanes):
             accepted = self.store.accepted_release(generation)
             if accepted is None:
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
-            return self.accepted_move(target, accepted, witness)
+            return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
         preview = bool(PREVIEW.fullmatch(target.lane))
         if preview and (result := self.prepare_preview(target, generation, attempt, witness)) is not None:
             return result

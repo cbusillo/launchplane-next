@@ -414,16 +414,17 @@ def test_a_manifest_that_is_not_text_starts_nothing(tmp_path: Path) -> None:
 
 
 def test_the_worker_restores_the_outside_handoff_from_its_own_request_record() -> None:
-    from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY
+    from launchplane.telling import MOVED_SERVING, OUTSIDE_PLACED, OUTSIDE_READY
     from launchplane.worker import outside_handoff
 
     def kept(*events: tuple[str, str | None]) -> Mock:
         return Mock(events=[Mock(did=did, error=error) for did, error in events])
 
-    assert outside_handoff(None) == (False, False)
-    assert outside_handoff(kept((OUTSIDE_READY, None))) == (True, False)
-    assert outside_handoff(kept((OUTSIDE_READY, None), (OUTSIDE_PLACED, "refused"))) == (True, False)
-    assert outside_handoff(kept((OUTSIDE_READY, None), (OUTSIDE_PLACED, None))) == (True, True)
+    assert outside_handoff(None) == (False, False, False)
+    assert outside_handoff(kept((OUTSIDE_READY, None))) == (True, False, False)
+    assert outside_handoff(kept((OUTSIDE_READY, None), (OUTSIDE_PLACED, "refused"))) == (True, False, False)
+    assert outside_handoff(kept((OUTSIDE_READY, None), (OUTSIDE_PLACED, None))) == (True, True, False)
+    assert outside_handoff(kept((OUTSIDE_READY, None), (OUTSIDE_PLACED, None), (MOVED_SERVING, None)))[2]
 
 
 def test_a_production_volume_holding_other_files_keeps_them_and_starts_nothing(tmp_path: Path) -> None:
@@ -563,6 +564,7 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_its_pbs_back
     from launchplane.backup import Snapshot
     from launchplane.bot_handoff import back_up_moved_state, moved_state
     from launchplane.steps import MoveResult, Outcome
+    from launchplane.telling import MOVED_SERVING
 
     facts = moved_state(RELEASE, 7, GENERATION)
     host = Mock(spec=ContainerHost)
@@ -576,17 +578,57 @@ def test_a_bot_serving_its_moved_state_keeps_its_request_open_until_its_pbs_back
         outcome=Outcome.SWITCHED,
         container_receiving_visitors="bot-production-0",
     )
+    told: list[str] = []
+    by = Witness(tell=lambda did, _error: told.append(did))
     for waiting in ("UPID:vzdump", None):
         guest.start_backup.return_value = waiting
         with pytest.raises(RefreshWaiting, match="PBS backup") as wait:
-            back_up_moved_state(host, facts, switched)
+            back_up_moved_state(host, facts, switched, by)
         assert wait.value.actor == "Launchplane"
+    assert told == [MOVED_SERVING, MOVED_SERVING]
     guest.start_backup.return_value = Mock(spec=Snapshot)
-    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.UNCHANGED}))
+    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.UNCHANGED}), Witness(moved_serving=True))
     guest.start_backup.assert_called_with(facts)
     guest.start_backup.reset_mock()
-    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.CHECK_FAILED}))
+    back_up_moved_state(host, facts, switched.model_copy(update={"outcome": Outcome.CHECK_FAILED}), by)
     guest.start_backup.assert_not_called()
+
+
+def moved_lane(generation: str, build: str = RELEASE.build, state: str = "running") -> Mock:
+    from launchplane.instance import InstanceState, RunningInstance
+
+    serving = RunningInstance(
+        product="bot",
+        lane="production",
+        build=build,
+        container="bot-production-0",
+        state=InstanceState(state),
+        networks=(),
+        generation=generation,
+    )
+    return Mock(product="bot", lane="production", web_address="production.bot.test", active=serving)
+
+
+def test_a_retry_after_the_moved_bot_serves_only_checks_its_backup_and_never_touches_the_bot() -> None:
+    from launchplane.backup import Snapshot
+    from launchplane.bot_handoff import await_moved_backup, moved_state
+    from launchplane.steps import Outcome
+
+    facts = moved_state(RELEASE, 7, GENERATION)
+    host = Mock(spec=ContainerHost)
+    guest = Mock(spec=GuestBackup)
+    host.open_guest_backup.return_value = guest
+    by = Witness(generation=GENERATION, moved_serving=True)
+    guest.start_backup.return_value = None
+    with pytest.raises(RefreshWaiting, match="PBS backup"):
+        await_moved_backup(host, facts, moved_lane(GENERATION), by)
+    guest.start_backup.return_value = Mock(spec=Snapshot)
+    result = await_moved_backup(host, facts, moved_lane(GENERATION), by)
+    assert (result.outcome, result.container_receiving_visitors) == (Outcome.SERVING, "bot-production-0")
+    for changed in (moved_lane("another"), moved_lane(GENERATION, build="image-c"), moved_lane(GENERATION, state="stopped")):
+        with pytest.raises(Stopped, match="no longer serves"):
+            await_moved_backup(host, facts, changed, by)
+    assert not [call for call in host.method_calls if call[0] != "open_guest_backup"]
 
 
 def test_a_storage_failure_while_opening_proxmox_waits_for_the_storage_operator() -> None:
@@ -605,7 +647,7 @@ def test_a_storage_failure_while_opening_proxmox_waits_for_the_storage_operator(
         outcome=Outcome.SWITCHED,
         container_receiving_visitors="bot-production-0",
     )
-    for attempt in (lambda: keep_moved_state(host, facts), lambda: back_up_moved_state(host, facts, switched)):
+    for attempt in (lambda: keep_moved_state(host, facts), lambda: back_up_moved_state(host, facts, switched, Witness())):
         with pytest.raises(RefreshWaiting) as waiting:
             attempt()
         assert waiting.value.actor == "Storage operator"
