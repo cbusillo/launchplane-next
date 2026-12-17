@@ -947,11 +947,11 @@ def test_a_failed_pbs_backup_of_the_moved_state_is_not_started_again_at_every_re
         assert started == ["/nodes/bed/vzdump"]
 
 
-def moved_guest(*, archive: bool = False, failed: bool = False) -> tuple[Mock, Mock]:
+def moved_guest(*, archive: bool = False, failed: bool = False) -> tuple[ContainerHost, Mock]:
     from launchplane.backup import Snapshot
 
     host: Mock = Mock(spec=ContainerHost)
-    guest: Mock = Mock(spec=GuestBackup)
+    guest = Mock()
     host.open_guest_backup.return_value = guest
     guest.release_archive.return_value = Mock(spec=Snapshot) if archive else None
     guest.failed_backups.return_value = [Mock(status="job errors")] if failed else []
