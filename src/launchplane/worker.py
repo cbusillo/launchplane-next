@@ -35,6 +35,7 @@ from launchplane.telling import (
     BOT_RESTART_REFUSED,
     CAPACITY_CHECK,
     LOOKS,
+    MOVED_BACKUP,
     NOBODY,
     OUTSIDE_PLACED,
     OUTSIDE_READY,
@@ -212,6 +213,13 @@ def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
     )
 
 
+# The PBS task of the moved state's backup this request started last. Only that task's success counts the backup.
+def moved_backup_task(kept: Kept | None) -> str | None:
+    events = kept.events if kept else []
+    tasks = [event.did.removeprefix(MOVED_BACKUP) for event in events if not event.error and event.did.startswith(MOVED_BACKUP)]
+    return tasks[-1] if tasks else None
+
+
 def outside_handoff(kept: Kept | None) -> tuple[bool, bool]:
     told: set[str] = {event.did for event in kept.events if not event.error} if kept else set()
     return OUTSIDE_READY in told, OUTSIDE_PLACED in told
@@ -362,6 +370,7 @@ class Worker:
             failed_bot_restarts=failed_bot_restarts(kept),
             outside_ready=outside_ready,
             outside_placed=outside_placed,
+            moved_backup_task=moved_backup_task(kept),
             capacity_checks=(
                 frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
                 if kept
