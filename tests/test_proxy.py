@@ -686,17 +686,14 @@ def test_an_existing_route_without_an_instance_header_can_be_read_and_upgraded()
     assert isinstance(route.file, WrittenRoute) and not route.file.identified
 
 
-@pytest.mark.parametrize(("reason", "handover"), [("stale", "caught_up"), ("recent_ack", "failed"), ("recent_ack", "unreplayed")])
-def test_a_running_process_does_not_prove_a_fresh_heartbeat_and_completed_handoff(reason: str, handover: str) -> None:
+def test_a_running_process_does_not_prove_a_fresh_heartbeat() -> None:
     host = ProxyHost({})
-    discord: dict[str, object] = {"status": "ok", "gateway": {"reason": reason}, "handover": {"status": handover}}
+    discord: dict[str, object] = {"status": "ok", "gateway": {"reason": "stale"}}
     host.run_in = lambda container, command: CommandResult(0, json.dumps({"status": "ok", "components": {"discord": discord}}))
     proxy = TraefikProxy(host)
     with pytest.raises(CheckFailed):
-        proxy.heartbeat("candidate", "/health", 8787, wait=False, planned=True)
-    if handover == "unreplayed":
         proxy.heartbeat("candidate", "/health", 8787, wait=False)
-    discord.update(gateway={"reason": "recent_ack"}, handover={"status": "caught_up"})
+    discord.update(gateway={"reason": "recent_ack"})
     proxy.heartbeat("candidate", "/health", 8787, wait=False)
 
 

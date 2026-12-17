@@ -199,7 +199,8 @@ def outside_files(stopped: Path) -> tuple[bytes, dict[str, str]]:
     archive, lines = stopped_contents(stopped)
     manifest = manifest_of(lines)
     files = contents(archive)
-    require_saved_session(files)
+    if not set(files) - {BOT_CHECKPOINT.name}:
+        raise slip("state.tar holds no bot files. Make it from inside the writer's own stopped state folder.")
     if digests(files) != manifest:
         raise slip("state.tar does not match SHA256SUMS from the writer's snapshot. Make both from the same stopped state.")
     if why := why_not_writable(archive):
@@ -234,17 +235,6 @@ def manifest_of(lines: list[str]) -> dict[str, str]:
             raise slip("SHA256SUMS lists a file twice.")
         manifest[path] = match[1]
     return manifest
-
-
-def require_saved_session(files: dict[str, bytes]) -> None:
-    if files.get(BOT_CHECKPOINT.name):
-        return
-    nested = any(name != BOT_CHECKPOINT.name and PurePosixPath(name).name == BOT_CHECKPOINT.name for name in files)
-    raise slip(
-        "state.tar keeps its files inside a folder. Make it from inside the stopped state folder."
-        if nested
-        else "state.tar has no saved session. Check that the writer stopped cleanly and saved one."
-    )
 
 
 def slip(why: str) -> OutsideWriterWaiting:

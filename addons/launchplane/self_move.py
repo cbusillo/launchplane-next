@@ -537,7 +537,7 @@ class BedLanes(Lanes):
                 ),
                 save_wait,
                 # The ready notice follows this request's passing check. Checking again after the outside writer stops
-                # would spend the bot's window for resuming its saved session.
+                # would lengthen the gap while no bot runs.
                 checked=witness.outside_ready,
             )
 

@@ -681,7 +681,12 @@ def test_a_timeout_preparing_a_bot_volume_leaves_the_request_retryable(tmp_path:
 
 def stopped_bot(options: container_host.RunOptions) -> RecordingContainer:
     bot = RecordingContainer(
-        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
+        options.container,
+        options.labels,
+        [f"{key}={value}" for key, value in options.environment.items()],
+        {},
+        status="exited",
+        entrypoint=options.entrypoint,
     )
     bot.mounts = [
         {"Name": name, "Type": "volume", "Destination": destination, "RW": True} for name, destination in options.volumes.items()
@@ -753,14 +758,19 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_restart(tmp_path: Path,
     host.prepare_build(target)
     assert all(value not in str(volumes.get.return_value.attrs) for value in inputs.values())
     host.prepare_build(target)
-    monkeypatch.setattr(host, "bot_checkpoint", Mock(return_value=None))
+    monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=0))
     monkeypatch.setattr(host, "ensure_testing_egress", Mock(return_value="test-egress"))
     options = host.bot_options(target, host.instance_options(target, "earlier", None, None))
     assert options.volumes == {volumes.get.return_value.attrs["Name"]: target.run.files}
     assert options.environment["DISCORD_BLUE_STATE_DIR"] == target.run.files
     assert "test-egress" in options.networks
     earlier = RecordingContainer(
-        options.container, options.labels, [f"{key}={value}" for key, value in options.environment.items()], {}, status="exited"
+        options.container,
+        options.labels,
+        [f"{key}={value}" for key, value in options.environment.items()],
+        {},
+        status="exited",
+        entrypoint=options.entrypoint,
     )
     monkeypatch.setattr(host.client.containers, "get", Mock(return_value=earlier))
     with pytest.raises(ContainerHostRefused):
@@ -792,56 +802,60 @@ def test_one_state_volume_cannot_switch_bot_or_server_on_restart(tmp_path: Path,
     assert earlier.status == "running"
 
 
-@pytest.mark.parametrize(
-    "gateway",
-    [
-        "ws://gateway-east.discord.gg",
-        "wss://gateway-east.discord.gg.example",
-        "wss://example@discord.gg",
-        "wss://gateway-east.discord.gg:22",
-        "wss://other.discord.gg",
-        "wss://127.0.0.1",
-    ],
-)
-def test_a_saved_session_cannot_open_an_unrelated_destination(gateway: str) -> None:
-    assert container_host.bot_endpoints(json.dumps({"gateway": gateway}).encode()) == container_host.bot_endpoints(None)
+def run_in_shell(script: str, *arguments: str) -> int:
+    import subprocess
+
+    return subprocess.run(["sh", "-c", script, *arguments], check=False).returncode  # noqa: S603, S607
 
 
-def test_a_new_bot_copy_uses_the_saved_region_even_after_the_old_container_is_gone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_every_bot_container_removes_its_saved_session_before_its_image_starts(tmp_path: Path) -> None:
+    checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
+    checkpoint.write_text('{"gateway": "wss://gateway-us-east1-d.discord.gg"}')
+    started = tmp_path / "started"
+    _, _, script = container_host.FRESH_BOT_START
+    assert run_in_shell(script, str(checkpoint), "touch", str(started)) == 0
+    assert not checkpoint.exists() and started.exists()
+
+
+def test_a_production_bot_needs_a_file_besides_its_saved_session(tmp_path: Path) -> None:
+    checkpoint = tmp_path / container_host.BOT_CHECKPOINT.name
+    checkpoint.write_text("{}")
+    (tmp_path / ".config" / "discord-blue").mkdir(parents=True)
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 1
+    (tmp_path / "agent-sessions.json").write_text("{}")
+    assert run_in_shell(container_host.HAS_BOT_FILES, str(tmp_path), str(checkpoint)) == 0
+
+
+def test_a_bot_starts_through_its_images_own_command_after_the_fresh_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host, target = bot_host(tmp_path, monkeypatch)
-    region = Endpoint(hostname="gateway-us-east1-d.discord.gg")
-    saved = json.dumps({"gateway": f"wss://{region.hostname}/?v=10&encoding=json"}).encode()
-    reader = RecordingContainer("reader", {}, [], {str(container_host.BOT_CHECKPOINT): saved})
-    monkeypatch.setattr(host.client.containers, "create", Mock(return_value=reader))
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
-    connect = Mock(return_value="test-egress")
-    monkeypatch.setattr(host, "ensure_testing_egress", connect)
-    host.bot_options(target, host.instance_options(target, "next", None, None))
-    assert reader.removed and reader.status == "created"
-    assert set(connect.call_args.args[1]) - set(container_host.bot_endpoints(None)) == {region}
+    monkeypatch.setattr(host, "ensure_testing_egress", Mock(return_value="egress"))
+    options = host.bot_options(target, host.instance_options(target, "fresh", None, None))
+    assert (options.entrypoint, options.command) == (
+        list(container_host.FRESH_BOT_START),
+        [str(container_host.BOT_CHECKPOINT), "/entry", "serve"],
+    )
 
 
-def test_recovery_replaces_the_stopped_bots_outdated_gateway_but_never_a_running_one(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_stopped_bots_outdated_connection_is_replaced_but_never_a_running_ones(monkeypatch: pytest.MonkeyPatch) -> None:
     docker = RecordingDocker()
     host = ContainerHost(docker.as_client(), "test")
-    checkpoint = json.dumps({"gateway": "wss://gateway-us-east1-d.discord.gg"}).encode()
+    regional = (*container_host.BOT_ENDPOINTS, Endpoint(hostname="gateway-us-east1-d.discord.gg"))
     bot = RecordingContainer("bot", {container_host.TESTING_STATE: "shop", LANE_LABEL: "testing"}, [], {}, status="running")
     live = RecordingContainer("live", {container_host.TESTING_STATE: "shop", LANE_LABEL: "production"}, [], {}, status="running")
-    helper = RecordingContainer(egress_name(bot.name), {EGRESS_STAMP: egress_revision(container_host.bot_endpoints(None))}, [], {})
+    helper = RecordingContainer(egress_name(bot.name), {EGRESS_STAMP: egress_revision(regional)}, [], {})
     docker.containers.by_name.update({bot.name: bot, live.name: live, helper.name: helper})
-    checkpoint_reader = Mock(return_value=checkpoint)
-    monkeypatch.setattr(host, "bot_checkpoint", checkpoint_reader)
+    fresh = Mock(return_value=0)
+    monkeypatch.setattr(host, "run_on_bot_state", fresh)
     monkeypatch.setattr(container_host, "routes_for", Mock(return_value=b"{}"))
     monkeypatch.setattr(host, "await_testing_egress", Mock())
     with pytest.raises(ContainerHostRefused):
         host.bot_egress("shop", "testing", "private", bot.name)
-    assert not helper.removed and not checkpoint_reader.called
+    assert not helper.removed and not fresh.called
     bot.status = "exited"
     host.bot_egress("shop", "testing", "private", bot.name)
     assert helper.removed
-    assert docker.containers.get(helper.name).labels[EGRESS_STAMP] == egress_revision(container_host.bot_endpoints(checkpoint))
+    assert docker.containers.get(helper.name).labels[EGRESS_STAMP] == egress_revision(container_host.BOT_ENDPOINTS)
 
 
 def test_a_bot_never_starts_while_its_discord_identity_runs_in_any_lane_or_product(
@@ -974,6 +988,20 @@ def test_restarting_a_stopped_testing_bot_is_refused_once_production_holds_its_k
     assert not resting.calls
 
 
+def test_a_bot_container_made_before_the_fresh_start_is_never_restarted_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host, testing = bot_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(host, "bot_volume", Mock(return_value="state"))
+    monkeypatch.setattr(host, "bot_egress", Mock(return_value="egress"))
+    resting = stopped_bot(host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None)))
+    resting.entrypoint = None
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=resting))
+    with pytest.raises(ContainerHostRefused, match="would not start fresh"):
+        host.start_part(resting.name)
+    assert not resting.calls
+
+
 def test_a_production_key_the_worker_cannot_read_or_that_is_a_link_refuses_the_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1009,10 +1037,7 @@ def test_giving_the_bot_state_its_owner_runs_once_as_root_without_a_network_and_
     assert made.remove.call_count == 2
 
 
-@pytest.mark.parametrize("saved", [None, b"", b'{"gateway": "wss://gateway.disc'])
-def test_a_production_bot_never_connects_without_a_saved_session_even_on_a_recreated_empty_volume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bytes | None
-) -> None:
+def test_a_production_bot_never_connects_on_an_emptied_state_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     host, testing = bot_host(tmp_path, monkeypatch)
     monkeypatch.setenv("LAUNCHPLANE_PRODUCTION_SETTINGS_DIR", str(tmp_path / "production-settings"))
     folder = tmp_path / "production-settings" / testing.product / "production" / "initial"
@@ -1023,10 +1048,10 @@ def test_a_production_bot_never_connects_without_a_saved_session_even_on_a_recre
     monkeypatch.setattr(host, "bot_volume", Mock(return_value="private"))
     connect = Mock(return_value="egress")
     monkeypatch.setattr(host, "ensure_testing_egress", connect)
-    monkeypatch.setattr(host, "bot_checkpoint", Mock(return_value=saved))
-    with pytest.raises(ContainerHostRefused, match="no readable saved session"):
+    monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=1))
+    with pytest.raises(ContainerHostRefused, match="no bot files"):
         host.bot_options(production, host.instance_options(production, "candidate", None, None))
     connect.assert_not_called()
-    host.bot_options(testing, host.instance_options(testing, "fresh-testing", None, None))
-    monkeypatch.setattr(host, "bot_checkpoint", Mock(return_value=json.dumps({"gateway": "wss://gateway.discord.gg"}).encode()))
+    monkeypatch.setattr(host, "run_on_bot_state", Mock(return_value=0))
     host.bot_options(production, host.instance_options(production, "candidate", None, None))
+    assert connect.call_args.args[1] == container_host.BOT_ENDPOINTS

@@ -37,6 +37,7 @@ class RecordingContainer:
     refuses: set[str] = field(default_factory=set[str])
     restart_count: int = 0
     mounts: list[dict[str, str | bool]] = field(default_factory=list[dict[str, str | bool]])
+    entrypoint: list[str] | None = None
 
     def sent(self, command: str, call: str) -> None:
         self.calls.append(call)
@@ -64,7 +65,7 @@ class RecordingContainer:
         return {
             "Mounts": self.mounts,
             "Name": f"/{self.name}",
-            "Config": {"Env": self.environment},
+            "Config": {"Env": self.environment, "Entrypoint": self.entrypoint},
             "State": state,
             "RestartCount": self.restart_count,
         }
@@ -124,6 +125,7 @@ class RecordingContainers:
             dict(cast("dict[str, str]", options["labels"])),
             [f"{key}={value}" for key, value in given.items()],
             {},
+            entrypoint=cast("list[str] | None", options.get("entrypoint")),
         )
         self.by_name[name] = made
         return made
@@ -156,10 +158,16 @@ class RecordingNetworks:
         self.made[name] = {"Name": name, "Internal": options.get("internal", False), "Options": options.get("options"), "Labels": {}}
 
 
+@dataclass(frozen=True)
+class RecordingImage:
+    id: str
+    attrs: dict[str, Any] = field(default_factory=lambda: {"Config": {"Entrypoint": ["/entry"], "Cmd": ["serve"]}})
+
+
 class RecordingImages:
     @staticmethod
-    def get(image: str) -> str:
-        return image
+    def get(image: str) -> RecordingImage:
+        return RecordingImage(image)
 
 
 @dataclass

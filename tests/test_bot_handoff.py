@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from launchplane.act import Lanes, OutsideWriterWaiting, RefreshWaiting, Stopped
+from launchplane.act import OutsideWriterWaiting, RefreshWaiting, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.guest_backup import GuestBackup
 from launchplane.instance import LaneBuild
@@ -220,8 +220,8 @@ def with_a_duplicate_line(stopped: Path) -> None:
     manifest.write_text(manifest.read_text() + f"{'0' * 64}  ./guilds/1.json\n")
 
 
-def with_an_empty_session(stopped: Path) -> None:
-    (stopped / "state.tar").write_bytes(tar_with(OUTSIDE_FILES | {".discord-blue-handover.json": b""}))
+def with_no_files(stopped: Path) -> None:
+    (stopped / "state.tar").write_bytes(tar_with({}))
 
 
 def with_a_stray_line(stopped: Path) -> None:
@@ -230,6 +230,10 @@ def with_a_stray_line(stopped: Path) -> None:
 
 
 def with_a_missing_file(stopped: Path) -> None:
+    (stopped / "state.tar").write_bytes(tar_with({"guilds/1.json": b"state"}))
+
+
+def with_only_the_saved_session(stopped: Path) -> None:
     (stopped / "state.tar").write_bytes(tar_with({".discord-blue-handover.json": b"session"}))
 
 
@@ -237,10 +241,11 @@ def with_a_missing_file(stopped: Path) -> None:
     ("slip", "reason"),
     [
         (gzipped, "uncompressed tar"),
-        (under_a_folder, "inside a folder"),
+        (under_a_folder, "does not match"),
         (a_folder_for_state_tar, "cannot read"),
         (with_a_duplicate_line, "twice"),
-        (with_an_empty_session, "no saved session"),
+        (with_no_files, "no bot files"),
+        (with_only_the_saved_session, "no bot files"),
         (with_a_stray_line, "not a digest and a path"),
         (with_a_missing_file, "does not match"),
     ],
@@ -492,17 +497,6 @@ def test_a_stopping_worker_records_the_outside_wait_without_starting_anything(tm
     assert record.leave_open.call_args.kwargs["waiting_for"] == "Host operator"
     record.end.assert_not_called()
     files.put_archive.assert_not_called()
-
-
-def test_checking_for_a_writer_reads_no_storage_so_the_handoff_fits_the_resume_window() -> None:
-    from launchplane.instance import OnHost
-
-    host = Mock(spec=ContainerHost)
-    host.read_for_move.return_value = OnHost(instances=[], data_sets=[], background_services=[])
-    lanes = Lanes(host, Mock(), lambda _: BOT)
-    lanes.writer("bot", "production")
-    lanes.previous_writer("bot", "production", GENERATION, Witness(previous_stops=("testing",)))
-    assert [call.kwargs for call in host.read_for_move.call_args_list] == [{"storage": False}, {"storage": False}]
 
 
 def test_the_moved_state_is_kept_after_its_files_are_placed_and_before_the_placement_counts(tmp_path: Path) -> None:

@@ -91,7 +91,7 @@ class InstanceHost(Protocol):
     def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None: ...
     def prepare_build(self, target: LaneBuild) -> None: ...
     def read(self, lane: Lane | None = None) -> OnHost: ...
-    def read_for_move(self, lane: Lane | str, *, storage: bool = True) -> OnHost: ...
+    def read_for_move(self, lane: Lane | str) -> OnHost: ...
     def inspect_data(self, found: DataSet) -> DataSet: ...
     def database_write_position(self, container: str) -> str: ...
     def connect_testing_website(self, container: str, endpoints: tuple[TestEndpoint, ...], /) -> None: ...
@@ -189,7 +189,7 @@ class Proxy(Protocol):
     ) -> GateAnswer: ...
     @property
     def gate(self) -> AskedGate: ...
-    def heartbeat(self, container: str, path: str, port: int, *, wait: bool, planned: bool = False) -> None: ...
+    def heartbeat(self, container: str, path: str, port: int, *, wait: bool) -> None: ...
     def check_instance(
         self,
         container: str,
@@ -767,8 +767,6 @@ class Lanes:
                 self.pause_writer(current, by)
                 if self.outside is not None and isinstance(action, steps.StartInstance):
                     self.outside(action.target, by)
-            if isinstance(action, steps.Check) and (self.outside is not None or by.outside_placed or previous is not None):
-                action = replace(action, planned=True)
             return take(action, by)
 
         try:
@@ -806,7 +804,7 @@ class Lanes:
 
     # Each lane of a bot has its own Discord identity, so a bot's writer is the one running copy in its lane.
     def writer(self, name: str, lane: str) -> RunningInstance | None:
-        host = self.host.read_for_move((name, lane), storage=False)
+        host = self.host.read_for_move((name, lane))
         copies = [
             part for part in host.instances if part.product == name and part.lane == lane and part.state != InstanceState.STOPPED
         ]
@@ -825,7 +823,7 @@ class Lanes:
             return None
         candidates = {
             part.container: part
-            for part in self.host.read_for_move((name, lane), storage=False).instances
+            for part in self.host.read_for_move((name, lane)).instances
             if part.product == name
             and part.lane == lane
             and part.state == InstanceState.STOPPED
@@ -848,14 +846,14 @@ class Lanes:
         if previous.lane is None or self.writer(previous.product, previous.lane):
             raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})
-        if stopped not in self.host.read_for_move((previous.product, previous.lane), storage=False).instances:
+        if stopped not in self.host.read_for_move((previous.product, previous.lane)).instances:
             raise Stopped("The earlier instance changed. Check its identity before recovery.")
         by.hold()
         self.host.start_part(previous.container, by)
         self.verify_restarted_writer(previous, product, by)
 
     def verify_restarted_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
-        result = self.check(replace(product.check(previous.container), planned=True), with_log=False)
+        result = self.check(product.check(previous.container), with_log=False)
         if isinstance(result, steps.CheckRefused):
             by.tell(f"{BOT_RESTART_REFUSED}{previous.container}", result.report)
             by.hold()
@@ -1327,7 +1325,7 @@ class Lanes:
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
         try:
             if check.heartbeat:
-                self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True, planned=check.planned)
+                self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
             else:
                 self.proxy.check_instance(
                     check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
