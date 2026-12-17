@@ -55,6 +55,45 @@ def test_return_refuses_if_connections_may_have_reopened_after_the_switch(tmp_pa
     assert barrier.closed.is_file()
 
 
+WARNING = "WARNING:  there is no transaction in progress"
+
+
+def proving(host: Mock, output: str) -> None:
+    def answer(_database: str, _message: str, ask: object) -> str:
+        return output if ask == PROOF else ""
+
+    host.logins.answer.side_effect = answer
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        WARNING,
+        f"{WARNING}\n{PROOF_AT_SWITCH}",
+        f"{PROOF_AT_SWITCH}\n{PROOF_AT_SWITCH}",
+        '["database", "start", null]',
+        '["database", "start", null, "9"]',
+    ],
+)
+def test_only_one_well_formed_proof_row_can_arm_the_barrier(tmp_path: Path, output: str) -> None:
+    barrier, host = installed(tmp_path)
+    proving(host, output)
+
+    with pytest.raises(BarrierUnproven, match="still has an application connection"):
+        barrier.arm(DATABASE)
+
+
+def test_a_warning_beside_the_same_proof_row_cannot_authorize_a_return(tmp_path: Path) -> None:
+    barrier, host = installed(tmp_path)
+    barrier.arm(DATABASE)
+    proving(host, f"{WARNING}\n{PROOF_AT_SWITCH}")
+
+    with pytest.raises(BarrierUnproven, match="did not stay closed"):
+        barrier.reopen_database(DATABASE, returning=True)
+
+    assert all(call.args[-1] != UNFENCE for call in host.logins.answer.call_args_list)
+
+
 def test_a_missing_receipt_cannot_authorize_a_return(tmp_path: Path) -> None:
     barrier, host = installed(tmp_path)
     barrier.closed.touch()

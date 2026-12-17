@@ -184,7 +184,7 @@ def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
 
     def arm(database: str) -> None:
         nonlocal receipt
-        receipt = BarrierReceipt(generation=GENERATION, database=database, proof="closed", phase="fenced")
+        receipt = BarrierReceipt(generation=GENERATION, database=database, proof=("1", "start", None, 0), phase="fenced")
 
     def post_switch(_address: str, container: str, _port: int, _health: str) -> PageFailure | None:
         if container == old or receipt is None:

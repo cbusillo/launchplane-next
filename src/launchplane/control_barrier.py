@@ -38,6 +38,9 @@ PROOF: Final = Ask(
     """,
     database="postgres",
 )
+# PostgreSQL renders the database's oid and the timestamps as JSON strings and the session count as a number.
+type Proof = tuple[str, str, str | None, int]
+PROOF_ROW: Final = TypeAdapter[Proof](tuple[str, str, str | None, int])
 
 
 class BarrierUnproven(Exception):
@@ -61,7 +64,7 @@ def nginx_in_maintenance(hostname: str, port: int = 8780) -> bool:
 class BarrierReceipt(BaseModel, extra="forbid", frozen=True):
     generation: str
     database: str
-    proof: str = ""
+    proof: Proof | None = None
     phase: Literal["arming", "fenced", "checked", "returning"] = "arming"
 
 
@@ -157,6 +160,13 @@ class ControlWriteBarrier:
         except ContainerHostError as error:
             raise BarrierUnproven("PostgreSQL did not confirm the control write barrier.") from error
 
+    # The command's output also carries PostgreSQL's notices, so only one whole row counts as proof.
+    def read_proof(self, database: str) -> Proof | None:
+        try:
+            return PROOF_ROW.validate_json(self.query(database, PROOF), strict=True)
+        except ValidationError:
+            return None
+
     def require_closed_door(self) -> None:
         try:
             closed = self.door_is_closed()
@@ -198,8 +208,8 @@ class ControlWriteBarrier:
             raise BarrierUnproven("The recorded write barrier was already lifted.")
         self.query(database, FENCE)
         self.query(database, DRAIN)
-        proof = self.query(database, PROOF)
-        if not proof:
+        proof = self.read_proof(database)
+        if proof is None:
             raise BarrierUnproven("PostgreSQL still has an application connection, a subscription or prepared writes.")
         self.save(receipt.model_copy(update={"phase": "fenced", "proof": proof}))
 
@@ -209,8 +219,8 @@ class ControlWriteBarrier:
             receipt is None
             or receipt.phase != "fenced"
             or receipt.database != self.database_id(database)
-            or not receipt.proof
-            or self.query(database, PROOF) != receipt.proof
+            or receipt.proof is None
+            or self.read_proof(database) != receipt.proof
         ):
             raise BarrierUnproven("The application database did not stay closed to writes after the switch.")
         return receipt
