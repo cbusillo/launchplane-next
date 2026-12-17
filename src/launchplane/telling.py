@@ -15,7 +15,6 @@ BOT_RESTART_REFUSED: Final = "check the restarted bot "
 
 OUTSIDE_READY: Final = "wait for the outside writer to stop: the release backup is checked"
 OUTSIDE_PLACED: Final = "Placed the outside writer's files and matched them with its snapshot"
-MOVED_SERVING: Final = "The bot serves its moved state and waits for that state's PBS backup"
 
 
 # What the gate answered a change of the route, or Docker a command. Only `changed` is a change the sender made.
@@ -55,7 +54,6 @@ class Witness:
     failed_bot_restarts: frozenset[str] = frozenset[str]()
     outside_ready: bool = False
     outside_placed: bool = False
-    moved_serving: bool = False
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

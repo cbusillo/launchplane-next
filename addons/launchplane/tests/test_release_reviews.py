@@ -1750,7 +1750,7 @@ class TestReleaseReviews(HttpCase):
             ):
                 lanes.accepted_move(target, accepted, Witness())
 
-    def test_a_retry_after_the_moved_bot_serves_waits_for_its_backup_without_running_the_move_again(self) -> None:
+    def test_a_retry_after_the_gate_switched_to_the_moved_bot_waits_for_its_backup_without_running_the_move(self) -> None:
         target = LaneBuild(product=self.proof.product, lane="production", build=BUILD)
         proof = FirstProductionInvitation(self.proof.registration, self.proof.product, BUILD, self.proof.invited_at)
         description = ProductDescription(single_instance=True, health_path="/health")
@@ -1764,12 +1764,13 @@ class TestReleaseReviews(HttpCase):
             patch.object(self_move.ProductionStorage, "for_product", return_value=connection),
             patch.object(self.store, "accepted_release", return_value=accepted),
             patch.object(self.store, "check_writer_host"),
+            patch.object(lanes, "release_route", return_value=(Mock(), Verdict.COMMITTED)),
             patch.object(self_move.Lanes, "read"),
             patch.object(self_move, "await_moved_backup", side_effect=waiting) as awaited,
             patch.object(lanes, "accepted_move", side_effect=AssertionError("The release move ran again.")),
             cast(TestCase, self).assertRaisesRegex(RefreshWaiting, "PBS backup"),
         ):
-            lanes.move(target, "a" * 32, 3, Witness(generation="a" * 32, moved_serving=True))
+            lanes.move(target, "a" * 32, 3, Witness(generation="a" * 32, outside_placed=True))
         awaited.assert_called_once()
 
     def test_a_first_bot_release_without_the_outside_writer_folder_waits_instead_of_starting_a_second_bot(self) -> None:

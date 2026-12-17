@@ -35,7 +35,6 @@ from launchplane.telling import (
     BOT_RESTART_REFUSED,
     CAPACITY_CHECK,
     LOOKS,
-    MOVED_SERVING,
     NOBODY,
     OUTSIDE_PLACED,
     OUTSIDE_READY,
@@ -213,9 +212,9 @@ def failed_bot_restarts(kept: Kept | None) -> frozenset[str]:
     )
 
 
-def outside_handoff(kept: Kept | None) -> tuple[bool, bool, bool]:
+def outside_handoff(kept: Kept | None) -> tuple[bool, bool]:
     told: set[str] = {event.did for event in kept.events if not event.error} if kept else set()
-    return OUTSIDE_READY in told, OUTSIDE_PLACED in told, MOVED_SERVING in told
+    return OUTSIDE_READY in told, OUTSIDE_PLACED in told
 
 
 # Several threads each take the oldest request of a lane none of them is on, so a lane has one worker and its requests
@@ -346,7 +345,7 @@ class Worker:
 
         kept = self.record.read(request.id) if again else None
         stopped = parts_commanded(kept, "stop")
-        outside_ready, outside_placed, moved_serving = outside_handoff(kept)
+        outside_ready, outside_placed = outside_handoff(kept)
         look = self.reading_back(kept, attempt) if kept else NOBODY.look
         asked = partial(self.record.cancel_asked, request.id)
         return Witness(
@@ -362,7 +361,6 @@ class Worker:
             previous_stops=stopped,
             outside_ready=outside_ready,
             outside_placed=outside_placed,
-            moved_serving=moved_serving,
             capacity_checks=(
                 frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
                 if kept
