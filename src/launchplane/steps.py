@@ -371,6 +371,7 @@ class DeleteDataSet:
 @dataclass(frozen=True)
 class RemoveLogins:
     database: str
+    release_copy_of: str | None = None
 
 
 @dataclass(frozen=True)
