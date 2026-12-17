@@ -15,8 +15,9 @@ PUBLISHER: Final = Publisher(
 )
 
 
+# Only the gated release moves Launchplane's own production, and nothing moves its other lanes.
 def is_control(product: str, lane: str) -> bool:
-    return (product, lane) == (PRODUCT, "testing")
+    return product == PRODUCT and lane != "production"
 
 
 def find_release(serving_revision: str) -> QualifiedBuild | None:
