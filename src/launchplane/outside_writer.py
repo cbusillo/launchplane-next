@@ -32,8 +32,9 @@ BINDING_LABEL: Final = "launchplane.production-binding"
 # The Launchplane worker reads the stopped folder as this user.
 WORKER_OWNER: Final = "1000:1000"
 WRITER_IMAGE: Final = "ghcr.io/cbusillo/discord-blue"
-# Where Discord Blue keeps its state inside its container.
+# Where Discord Blue keeps its state inside its container, and the one file that is not the bot's own state.
 WRITER_STATE: Final = "/var/lib/discord-blue"
+CHECKPOINT: Final = ".discord-blue-handover.json"
 # The Launchplane worker checks the state in memory, up to this size of its archive.
 MOST_STATE_BYTES: Final = 32 * 1024 * 1024
 # One line per mount of a service: its type, source and target, separated by tabs.
@@ -110,20 +111,27 @@ def state_in_snapshots(host: Host, guest: str, state: str) -> tuple[Path, PurePo
     return Path(mountpoint), PurePosixPath(state).relative_to(target)
 
 
-# The service's own settings say which state folder it writes and which image it runs. The writer is stopped only when
-# both name Discord Blue and the folder given, so a wrong --service never stops another service or hands over files
-# that a still-running Discord Blue keeps writing.
-def require_writer_of(host: Host, guest: str, service: str, state: str) -> None:
+# The service's own settings say which image it runs and which state folder it writes. hand-over stops the writer only
+# when both name Discord Blue and the folder given, and return changes nothing unless the service runs Discord Blue, so a
+# wrong --service never stops another service, hands over files Discord Blue still writes, or starts the wrong one.
+def writer_state_folder(host: Host, guest: str, service: str) -> str:
     quoted = shlex.quote(service)
     image = host.text(guest, f"docker service inspect --format '{{{{.Spec.TaskTemplate.ContainerSpec.Image}}}}' {quoted}")
     if repository(image) != WRITER_IMAGE:
-        raise Refused(f"{service} on guest {guest} runs {image}, not Discord Blue. The writer was not stopped. Check --service.")
-    mounts = host.text(guest, f"docker service inspect --format '{MOUNTS}' {quoted}").splitlines()
-    found = [line.split("\t") for line in mounts if line.endswith(f"\t{WRITER_STATE}")]
-    source = writer_folder(host, guest, found[0][0], found[0][1]) if len(found) == 1 else "no single folder"
+        raise Refused(f"{service} on guest {guest} runs {image}, not Discord Blue. Nothing was changed. Check --service.")
+    listed = host.text(guest, f"docker service inspect --format '{MOUNTS}' {quoted}").splitlines()
+    mounts = [fields for line in listed if len(fields := line.split("\t")) == 3]
+    found = [(kind, source) for kind, source, target in mounts if PurePosixPath(target) == PurePosixPath(WRITER_STATE)]
+    if len(found) != 1:
+        raise Refused(f"{service} on guest {guest} mounts no single state folder at {WRITER_STATE}. Nothing was changed.")
+    return writer_folder(host, guest, *found[0])
+
+
+def require_writer_of(host: Host, guest: str, service: str, state: str) -> None:
+    source = writer_state_folder(host, guest, service)
     if PurePosixPath(source) != PurePosixPath(state):
         raise Refused(
-            f"{service} on guest {guest} keeps Discord Blue's state in {source}, not {state}. The writer was not stopped. "
+            f"{service} on guest {guest} keeps Discord Blue's state in {source}, not {state}. Nothing was changed. "
             "Check --service and --state."
         )
 
@@ -180,7 +188,7 @@ def why_not_handed_over(
         running = snapshot_archive(host, guest, located, safety, f"State of {state} while the writer still ran.", owner)
     except Refused as error:
         return str(error)
-    if not archive_files(running):
+    if not set(archive_files(running)) - {CHECKPOINT}:
         return f"Snapshot {safety} holds no files in {state}. Check --state."
     return why_not_plain(running) or why_not_writable(running)
 
@@ -286,7 +294,7 @@ def hand_over(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     archive = host.inside(writer, f"tar --numeric-owner -C {shlex.quote(state)} -cf - .")
     if archive_files(archive) != final:
         raise Refused(f"The stopped state does not match snapshot {snapshot}. Check that {service} stayed stopped.")
-    if why := why_not_writable(archive):
+    if why := why_not_plain(archive) or why_not_writable(archive):
         raise Refused(f"{why} Fix the owners in {state} on the stopped writer, then run hand-over again.")
     # Each run stages in its own new folder, and the rename refuses an existing stopped folder.
     incoming = shlex.quote(f"{folder}/.incoming-{os.getpid()}-{int(time.time())}")
@@ -337,6 +345,7 @@ def require_same_bot(host: Host, control: str, bot: str, product: str, folder: s
 def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
     service = service_name(host, writer, arguments.service)
+    writer_state_folder(host, writer, service)
     folder, product = arguments.folder.rstrip("/"), arguments.product
     require_same_bot(host, control, bot, product, folder)
     stamp = int(time.time())

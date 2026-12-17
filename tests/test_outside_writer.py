@@ -10,9 +10,9 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from launchplane.container_host import TESTING_STATE, state_binding
+from launchplane.container_host import BOT_CHECKPOINT, TESTING_STATE, state_binding
 from launchplane.instance import BOT_STATE
-from launchplane.outside_writer import MOST_STATE_BYTES, WRITER_STATE, Host, Refused, hand_over, parsed, return_to_writer
+from launchplane.outside_writer import CHECKPOINT, MOST_STATE_BYTES, WRITER_STATE, Host, Refused, hand_over, parsed, return_to_writer
 
 STATE = "/srv/writer/state"
 FOLDER = "/opt/launchplane/production-settings/bot/outside-writer"
@@ -190,8 +190,42 @@ def still_running(proxmox: ProxmoxHost) -> bool:
     return proxmox.replicas == 1 and not any(sent.startswith("docker service scale") for sent in proxmox.sent)
 
 
-def test_the_writers_state_folder_is_the_one_launchplanes_bots_mount() -> None:
+def test_the_writers_state_folder_and_checkpoint_are_the_ones_launchplanes_bots_use() -> None:
     assert PurePosixPath(WRITER_STATE) == PurePosixPath(BOT_STATE)
+    assert BOT_CHECKPOINT.name == CHECKPOINT
+
+
+def test_a_state_mount_named_with_a_trailing_slash_is_still_the_writers(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.mounts = [("bind", STATE, f"{WRITER_STATE}/")]
+    handed(proxmox, "--deploys-held")
+    assert proxmox.replicas == 0 and proxmox.folder["stopped"]
+
+
+def test_a_safety_snapshot_holding_only_the_checkpoint_is_refused_while_the_writer_still_runs(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.final = {CHECKPOINT: b"session"}
+    with pytest.raises(Refused, match="holds no files"):
+        handed(proxmox, "--deploys-held")
+    assert still_running(proxmox)
+
+
+@pytest.mark.parametrize(
+    ("image", "mounts"),
+    [
+        ("ghcr.io/cbusillo/other-bot@sha256:" + "0" * 64, [("bind", STATE, WRITER_STATE)]),
+        (DISCORD_BLUE, [("bind", STATE, "/data")]),
+    ],
+)
+def test_return_changes_nothing_unless_the_service_runs_discord_blue_with_its_state(
+    tmp_path: Path, image: str, mounts: list[tuple[str, str, str]]
+) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.image, proxmox.mounts = image, mounts
+    with pytest.raises(Refused, match="Nothing was changed"):
+        returned(proxmox, tmp_path)
+    assert not proxmox.aside and not proxmox.fenced and proxmox.replicas == 0
 
 
 @pytest.mark.parametrize(
@@ -199,8 +233,8 @@ def test_the_writers_state_folder_is_the_one_launchplanes_bots_mount() -> None:
     [
         ("ghcr.io/cbusillo/other-bot@sha256:" + "0" * 64, [("bind", STATE, WRITER_STATE)], "not Discord Blue"),
         (DISCORD_BLUE, [("bind", "/srv/other/state", WRITER_STATE)], "not /srv/writer/state"),
-        (DISCORD_BLUE, [("bind", STATE, "/data")], "not /srv/writer/state"),
-        (DISCORD_BLUE, [], "not /srv/writer/state"),
+        (DISCORD_BLUE, [("bind", STATE, "/data")], "no single state folder"),
+        (DISCORD_BLUE, [], "no single state folder"),
     ],
 )
 def test_hand_over_never_stops_a_service_that_is_not_discord_blue_on_the_given_state(
