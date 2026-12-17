@@ -1,4 +1,6 @@
-from unittest.mock import Mock
+from collections.abc import Callable
+from dataclasses import replace
+from unittest.mock import Mock, patch
 
 import pytest
 from docker.errors import APIError
@@ -1110,3 +1112,102 @@ def test_an_old_copy_left_half_deleted_with_no_database_server_never_keeps_the_n
         Outcome.SWITCHED,
         sorted(["data-1", switched.data_set or "", result.data_set or ""]),
     )
+
+
+def switched_bot_release(*, earlier_fails: bool) -> tuple[PretendProxy, str, Callable[[int, Witness], steps.MoveResult]]:
+    proxy = PretendProxy(PretendHost())
+    original = Product(health_path="/health", single_instance=True)
+    lanes = lanes_on(proxy, original)
+    target = BUILD_A.model_copy(
+        update={"lane": "production", "run": original.run, "published": False, "settings_revision": original.settings_revision}
+    )
+    serving = lanes.move(target, EARLIER, 1).container_receiving_visitors
+    assert serving is not None
+    old: str = serving
+    target = target.model_copy(update={"build": "bot:two"})
+
+    def checked(container: str) -> None:
+        if container != old:
+            proxy.not_answering[web_address_of(target.product, target.lane)] = "No recent Discord acknowledgement."
+        elif earlier_fails:
+            proxy.failing.add(old)
+        else:
+            proxy.not_answering.clear()
+
+    proxy.while_checking = checked
+
+    def release(attempt: int, witness: Witness) -> steps.MoveResult:
+        return lanes.move_with_backup(
+            target,
+            GENERATION,
+            attempt,
+            witness,
+            backup=(11, lambda _: pytest.fail("A bot has no database snapshot.")),
+            original=original,
+            original_instance=proxy.host.instances[old],
+        )
+
+    proxy.host.actions.clear()
+    return proxy, old, release
+
+
+# The next attempt's witness is made by the worker from what this request's record kept: what it told, and the parts it
+# stopped and started.
+def next_attempt(told: list[tuple[str, str | None]], *, stopped_part: str = "", started_part: str = "") -> Witness:
+    from launchplane.worker import Worker
+
+    events = [Mock(did=did, error=error, command=None) for did, error in told]
+    for verb, part in (("stop", stopped_part), ("start", started_part)):
+        if part:
+            events.append(Mock(did=f"{verb} {part}", error=None, command=Mock(verb=verb, container=part), is_own=True))
+    record = Mock()
+    record.read.return_value = Mock(events=events)
+    record.cancel_asked.return_value = False
+    worker = Worker(record, Mock(), Mock())
+    with patch.object(worker, "reading_back"):
+        return worker.witness_of(Mock(id=1, generation=GENERATION), 2, lambda: True, again=True)
+
+
+def test_a_switched_bot_release_restarts_its_earlier_bot_once_and_then_waits_for_the_director() -> None:
+    proxy, old, release = switched_bot_release(earlier_fails=True)
+    told: list[tuple[str, str | None]] = []
+    with pytest.raises(Waiting):
+        release(1, Witness(generation=GENERATION, attempt=1, tell=lambda did, error: told.append((did, error))))
+    assert proxy.host.actions.count(f"start {old}") == 1
+    with pytest.raises(NeedsOperator, match="Discord session"):
+        release(2, next_attempt(told, stopped_part=old, started_part=old))
+    assert proxy.host.actions.count(f"start {old}") == 1
+    assert proxy.host.instances[old].state is STOPPED
+
+
+def test_an_earlier_bot_left_running_before_its_check_is_still_restarted_only_once() -> None:
+    proxy, old, release = switched_bot_release(earlier_fails=True)
+    interrupted = proxy.while_checking
+
+    def killed_at_the_earlier_bot(container: str) -> None:
+        if container == old:
+            raise LaunchplaneKilled
+        interrupted(container)
+
+    proxy.while_checking = killed_at_the_earlier_bot
+    with pytest.raises(LaunchplaneKilled):
+        release(1, Witness(generation=GENERATION, attempt=1))
+    assert proxy.host.instances[old].state is InstanceState.RUNNING
+    proxy.while_checking = interrupted
+    told: list[tuple[str, str | None]] = []
+
+    def keep(did: str, error: str | None) -> None:
+        told.append((did, error))
+
+    with pytest.raises(Waiting):
+        release(2, replace(next_attempt([], stopped_part=old, started_part=old), tell=keep))
+    with pytest.raises(NeedsOperator, match="Discord session"):
+        release(3, next_attempt(told, stopped_part=old, started_part=old))
+    assert proxy.host.actions.count(f"start {old}") == 1
+
+
+def test_an_earlier_bot_that_came_back_healthy_can_still_be_reopened_after_a_later_failed_switch() -> None:
+    proxy, old, release = switched_bot_release(earlier_fails=False)
+    result = release(2, next_attempt([], stopped_part=old, started_part=old))
+    assert result.outcome == Outcome.PUBLIC_CHECK_FAILED
+    assert proxy.host.instances[old].state is InstanceState.RUNNING
