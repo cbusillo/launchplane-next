@@ -14,7 +14,7 @@ from launchplane.container_host import BOT_CHECKPOINT, ContainerHost
 from launchplane.docker_answers import ContainerHostError, attempting
 from launchplane.guest_backup import GuestBackup, GuestBackupError, GuestBackupTaskFailed, GuestSnapshotPending
 from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, LaneReading
-from launchplane.outside_writer import why_not_writable
+from launchplane.outside_writer import MOST_STATE_BYTES, TOO_LARGE, why_not_plain, why_not_writable
 from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import MOVED_BACKUP, OUTSIDE_PLACED, OUTSIDE_READY, Witness
 
@@ -24,15 +24,11 @@ FAILED_BACKUP_PAUSE: Final = 15 * 60
 def bot_state(chunks: Iterator[bytes]) -> bytes:
     content = io.BytesIO()
     for chunk in chunks:
-        if content.tell() + len(chunk) > 32 * 1024 * 1024:
-            raise Stopped("The bot state is too large to check in memory. Nothing was started.")
+        if content.tell() + len(chunk) > MOST_STATE_BYTES:
+            raise Stopped(f"{TOO_LARGE} Nothing was started.")
         content.write(chunk)
-    content.seek(0)
-    with tarfile.open(fileobj=content, mode="r:") as archive:
-        for member in archive:
-            path = PurePosixPath(member.name)
-            if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir()):
-                raise Stopped("The bot state contains a link or unsupported entry. Nothing was started.")
+    if why := why_not_plain(content.getvalue()):
+        raise Stopped(f"{why} Nothing was started.")
     return content.getvalue()
 
 
