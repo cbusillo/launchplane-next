@@ -211,7 +211,8 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
         return steps.OperatorWait("The site is in maintenance. Its base data set could not be identified.")
     if copy.overlay_state == "sealed":
         return steps.OverlayStep("merge", source.data_set, copy.data_set)
-    plain = f"{move.fresh.container}-plain"
+    prefix, separator, token = move.fresh.container.rpartition("-")
+    plain = f"{prefix}{separator}plain{token}"
     plain_started = started_on(move, source.data_set)
     if any(isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in plain_started for event in move.done):
         return back_step(move, of)
