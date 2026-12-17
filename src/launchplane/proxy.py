@@ -105,6 +105,7 @@ BACK_SOON_PAGE: Final = HelperContainer(
     quiet_networks=[LANE_NETWORK],
 )
 LOADED_ROUTES_URL: Final = "http://127.0.0.1:8080/api/rawdata"
+BRIDGE_LISTENER_URL: Final = f"http://127.0.0.1:8080/api/entrypoints/{BRIDGE}"
 FROM_ROUTES_FILE: Final = "@file"
 HOST_RULE: Final = re.compile(r"Host\(`(?P<web_address>[^`]+)`\)")
 INSTANCE_URL: Final = re.compile(r"http://(?P<container>[\w.-]+):(?P<port>[1-9][0-9]{0,4})")
@@ -357,6 +358,7 @@ def lane_routes_by_web_address(routes: LoadedRoutes) -> dict[str, Loaded]:
         check_probe_route(address, seen.get(address, []), router, routes.services, address in events)
     for address, router in doors.items():
         check_bridge_route(address, seen.get(address, []), router, routes.services)
+        seen[address] = [replace(seen[address][0], bridge=router.status)]
     return {
         web_address: found[0] if len(found) == 1 else Conflicting(f"Where the proxy sends {web_address}", tuple(found))
         for web_address, found in seen.items()
@@ -681,6 +683,10 @@ class TraefikProxy:
 
     def is_running(self) -> bool:
         return self.host.is_running(PROXY_NAME)
+
+    # A proxy started before bots took bridge callers has no listener on their port and keeps none until it is recreated.
+    def has_bridge_listener(self) -> bool:
+        return self.host.run_in(PROXY_NAME, ["wget", "-q", "-O", "/dev/null", BRIDGE_LISTENER_URL]).succeeded
 
     def start(self) -> None:
         self.host.ensure_helper(PROXY)
