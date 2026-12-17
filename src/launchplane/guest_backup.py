@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from typing import Final, NamedTuple
 from urllib.parse import quote, urlsplit
 
@@ -260,6 +260,13 @@ class GuestBackup:
         data = self.ask("GET", f"{self.node}/tasks", source="active")
         if not isinstance(data, list):
             raise GuestBackupError("Proxmox did not return its active storage jobs.")
+        return TypeAdapter(list[GuestTask]).validate_python(data)
+
+    def failed_backups(self, seconds: int) -> list[GuestTask]:
+        since = int(time()) - seconds
+        data = self.ask("GET", f"{self.node}/tasks", vmid=self.vmid, typefilter="vzdump", errors=1, since=since)
+        if not isinstance(data, list):
+            raise GuestBackupError("Proxmox did not return the guest's failed backups.")
         return TypeAdapter(list[GuestTask]).validate_python(data)
 
     def heavy_tasks(self) -> list[GuestTask]:

@@ -3,7 +3,7 @@ import tarfile
 from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -875,3 +875,43 @@ def test_a_file_reached_through_a_passable_root_folder_is_accepted() -> None:
     config = (owned("./.config/", folder=True, owner=0, mode=0o755), owned("./.config/discord-blue/", folder=True))
     nested = OUTSIDE_FILES | {".config/discord-blue/config.toml": b"settings"}
     assert why_not_writable(state_with(*config, files=nested)) is None
+
+
+def test_a_failed_pbs_backup_of_the_moved_state_is_not_started_again_at_every_retry() -> None:
+    import requests
+
+    from launchplane.bot_handoff import back_up_moved_state, moved_state
+    from launchplane.steps import MoveResult, Outcome
+
+    guest = GuestBackup(requests.Session(), "https://pve.example.invalid", "bed", "pbs", 301)
+    failed = [{"upid": "UPID:bed:1:vzdump:301:root@pam:", "type": "vzdump", "id": "301", "status": "job errors"}]
+    started: list[str] = []
+
+    def proxmox(method: str, path: str, **fields: str | int) -> object:
+        if method == "POST":
+            started.append(path)
+            return "UPID:bed:2:vzdump:301:root@pam:"
+        if path.endswith("/tasks"):
+            return failed if fields.get("errors") else []
+        return []
+
+    host = Mock(spec=ContainerHost)
+    host.open_guest_backup.return_value = guest
+    switched = MoveResult(
+        product="bot",
+        lane="production",
+        build=RELEASE.build,
+        web_address="production.bot.test",
+        outcome=Outcome.SWITCHED,
+        container_receiving_visitors="bot-production-0",
+    )
+    with patch.object(guest, "ask", side_effect=proxmox), patch.object(guest, "bind_folder"):
+        for _retry in range(2):
+            with pytest.raises(RefreshWaiting, match="job errors") as wait:
+                back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched)
+            assert wait.value.actor == "Storage operator"
+        assert not started
+        failed.clear()
+        with pytest.raises(RefreshWaiting, match="waiting for the new guest's PBS backup"):
+            back_up_moved_state(host, moved_state(RELEASE, 7, GENERATION), switched)
+        assert started == ["/nodes/bed/vzdump"]

@@ -5,6 +5,7 @@ import tarfile
 from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from stat import S_ISDIR
+from typing import Final
 from uuid import NAMESPACE_URL, uuid5
 
 from launchplane.act import NeedsOperator, OutsideWriterWaiting, RefreshWaiting, Stopped
@@ -16,6 +17,8 @@ from launchplane.instance import BOT_STATE, InstanceState, LaneBuild, LaneReadin
 from launchplane.outside_writer import why_not_writable
 from launchplane.steps import MoveResult, Outcome
 from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY, Witness
+
+FAILED_BACKUP_PAUSE: Final = 15 * 60
 
 
 def bot_state(chunks: Iterator[bytes]) -> bytes:
@@ -107,11 +110,19 @@ def keep_moved_state(host: ContainerHost, facts: BackupFacts) -> None:
 # The archive is checked as the release's own backup is: it exists, is readable and has not failed PBS verification.
 # A matching archive is found again on a retry, so a second backup never starts. Once the gate switched to the bot, a
 # retry only looks for this backup: running the move again could retire the live bot over one missed heartbeat.
+# After a failed backup of the guest, the next starts only once the failure is FAILED_BACKUP_PAUSE old.
 def back_up_moved_state(host: ContainerHost, facts: BackupFacts | None, result: MoveResult) -> None:
     if facts is None or result.outcome not in (Outcome.SWITCHED, Outcome.UNCHANGED, Outcome.SERVING, Outcome.REPAIRED):
         return
     try:
-        backed_up = moved_state_guest(host, facts.product).start_backup(facts)
+        guest = moved_state_guest(host, facts.product)
+        if guest.release_archive(facts) is None and (failed := guest.failed_backups(FAILED_BACKUP_PAUSE)):
+            raise RefreshWaiting(
+                f"The bot serves its moved state. A PBS backup of its guest failed ({failed[0].status}). Launchplane "
+                f"starts the next one {FAILED_BACKUP_PAUSE // 60} minutes after the last failure.",
+                "Storage operator",
+            )
+        backed_up = guest.start_backup(facts)
     except (GuestBackupError, ContainerHostError, OSError) as error:
         raise RefreshWaiting(
             f"The bot serves its moved state. Its PBS backup could not be read: {error}", "Storage operator"
