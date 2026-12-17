@@ -1630,13 +1630,15 @@ class TestReleaseReviews(HttpCase):
         guest.start_backup.assert_called_once()
         guest.check_snapshot.assert_called_once()
 
-    def test_first_ordinary_bot_release_checks_the_shared_guests_backup_and_snapshot(self) -> None:
+    def test_first_ordinary_bot_release_checks_the_shared_guests_backup_and_snapshot_with_dockers_data(self) -> None:
         product = self.proof.product
         target = LaneBuild(product=product, lane="production", build=BUILD)
         lane = LaneReading(product, "production", LaneRoute(None, None))
         proof = FirstProductionInvitation(self.proof.registration, product, BUILD, self.proof.invited_at)
         guest = Mock(spec=GuestBackup)
-        source = Mock(spec=ContainerHost, open_guest_backup=Mock(return_value=guest))
+        source = Mock(
+            spec=ContainerHost, open_guest_backup=Mock(return_value=guest), docker_root=Mock(return_value="/var/lib/docker")
+        )
         guest.start_backup.return_value = self.proof.snapshot
         lanes = BedLanes(source, Mock(), self.store)
         description = ProductDescription(single_instance=True, health_path="/health")
@@ -1648,6 +1650,7 @@ class TestReleaseReviews(HttpCase):
             )
         guest.start_backup.assert_called_once()
         guest.check_snapshot.assert_called_once()
+        guest.bind_folder.assert_called_once_with("/var/lib/docker")
         source.system_information.assert_not_called()
 
     def test_a_later_database_release_still_refuses_a_shared_testing_and_production_host(self) -> None:

@@ -151,6 +151,7 @@ def moved_state_guest(host: ContainerHost) -> GuestBackup:
     guest = host.open_guest_backup()
     if guest is None:
         raise GuestBackupError("The moved bot state's backup requires the Proxmox connection in the executor.")
+    guest.bind_folder(host.docker_root())
     return guest
 
 

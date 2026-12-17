@@ -23,7 +23,7 @@ from docker.models.containers import Container
 from docker.tls import TLSConfig
 from docker.types import EndpointConfig
 from docker.types import Mount as DockerMount
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from launchplane.backup import BackupFacts
 from launchplane.data_set import (
@@ -425,6 +425,13 @@ class ContainerHost:
 
     def system_information(self) -> object:
         return self.client.api.info()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
+    def docker_root(self) -> str:
+        with attempting("Reading where Docker keeps its data", self.address):
+            root = TypeAdapter(dict[str, object]).validate_python(self.system_information()).get("DockerRootDir")
+        if not isinstance(root, str) or not root.startswith("/"):
+            raise ContainerHostError("Docker did not say where it keeps its data. Nothing was started.")
+        return root
 
     def deployment_room(self, limit: Limit, by: Witness, *, first: bool) -> None:
         try:

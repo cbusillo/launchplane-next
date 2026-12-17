@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import monotonic, sleep
 from typing import Final, NamedTuple
 from urllib.parse import quote, urlsplit
@@ -235,6 +235,24 @@ class GuestBackup:
                 self.data_volume = (key, volume)
                 return
         raise GuestBackupError("The running data is not on a backed-up volume of the bound LXC.")
+
+    # PBS leaves out a mount point without backup=1, though a snapshot keeps it. The folder lives on the mount point
+    # nearest above it, or on the root when none is.
+    def bind_folder(self, folder: str) -> None:
+        config = TypeAdapter(dict[str, object]).validate_python(self.ask("GET", f"{self.guest}/config"))
+        key, value, depth = "rootfs", config.get("rootfs"), 0
+        for name, mounted in config.items():
+            if not name.startswith("mp") or not isinstance(mounted, str):
+                continue
+            point = next((PurePosixPath(option[3:]) for option in mounted.split(",")[1:] if option.startswith("mp=")), None)
+            if point and point.is_absolute() and PurePosixPath(folder).is_relative_to(point) and len(point.parts) > depth:
+                key, value, depth = name, mounted, len(point.parts)
+        volume, _, options = value.partition(",") if isinstance(value, str) else ("", "", "")
+        if not volume or (key != "rootfs" and "backup=1" not in options.split(",")):
+            raise GuestBackupError(
+                f"{folder} is on {key} of the LXC, which its PBS backups leave out. Set backup=1 on {key} before releasing."
+            )
+        self.data_volume = (key, volume)
 
     def active_tasks(self) -> list[GuestTask]:
         data = self.ask("GET", f"{self.node}/tasks", source="active")
