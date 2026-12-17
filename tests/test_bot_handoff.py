@@ -1,7 +1,8 @@
 import io
 import tarfile
 from collections.abc import Callable, Iterator
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -57,18 +58,56 @@ def test_a_second_archive_member_cannot_escape_even_beside_a_valid_checkpoint() 
 OUTSIDE_FILES = {".discord-blue-handover.json": b"session", "guilds/1.json": b"state"}
 
 
-def outside_bundle(folder: Path, files: dict[str, bytes], *, manifest: dict[str, bytes] | None = None) -> None:
+# The writer's own owner, as `tar --numeric-owner` keeps it from inside its stopped state folder.
+WRITER = 1000
+
+
+def owned(name: str, *, folder: bool = False, owner: int = WRITER, mode: int | None = None) -> tarfile.TarInfo:
+    member = tarfile.TarInfo(name)
+    if folder:
+        member.type = tarfile.DIRTYPE
+    member.uid = member.gid = owner
+    member.mode = mode if mode is not None else (0o700 if folder else 0o600)
+    return member
+
+
+def state_tar(
+    files: dict[str, bytes],
+    *,
+    owners: Callable[[str], tarfile.TarInfo] | None = None,
+    owner: int = WRITER,
+    root: bool = True,
+    folders: bool = True,
+) -> bytes:
+    payload = io.BytesIO()
+    held = {str(parent) for name in files for parent in PurePosixPath(name).parents if str(parent) != "."}
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        if root:
+            archive.addfile(owned("./", folder=True, owner=owner))
+        for name in sorted(held) if folders else ():
+            archive.addfile(owned(f"./{name}/", folder=True, owner=owner))
+        for name, data in files.items():
+            member = owners(f"./{name}") if owners else owned(f"./{name}", owner=owner)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    return payload.getvalue()
+
+
+def outside_bundle(
+    folder: Path,
+    files: dict[str, bytes],
+    *,
+    manifest: dict[str, bytes] | None = None,
+    owners: Callable[[str], tarfile.TarInfo] | None = None,
+    owner: int = WRITER,
+    root: bool = True,
+    folders: bool = True,
+) -> None:
     import hashlib
 
     stopped = folder / "stopped"
     stopped.mkdir(parents=True)
-    payload = io.BytesIO()
-    with tarfile.open(fileobj=payload, mode="w") as archive:
-        for name, data in files.items():
-            member = tarfile.TarInfo(f"./{name}")
-            member.size = len(data)
-            archive.addfile(member, io.BytesIO(data))
-    (stopped / "state.tar").write_bytes(payload.getvalue())
+    (stopped / "state.tar").write_bytes(state_tar(files, owners=owners, owner=owner, root=root, folders=folders))
     lines = (f"{hashlib.sha256(data).hexdigest()}  ./{name}\n" for name, data in (manifest or files).items())
     (stopped / "SHA256SUMS").write_text("".join(lines))
 
@@ -311,7 +350,7 @@ def test_a_new_request_keeps_an_earlier_attempts_files_only_when_they_match_the_
     from launchplane.bot_handoff import take_outside_state
     from launchplane.telling import OUTSIDE_PLACED, OUTSIDE_READY
 
-    host, files = outside_host([tar_with(OUTSIDE_FILES)])
+    host, files = outside_host([state_tar(OUTSIDE_FILES)])
     told: list[str] = []
     with pytest.raises(OutsideWriterWaiting, match="already holds"):
         take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did)))
@@ -349,7 +388,7 @@ def test_a_retry_after_placing_but_before_recording_it_continues_without_writing
     from launchplane.telling import OUTSIDE_PLACED
 
     outside_bundle(tmp_path, OUTSIDE_FILES)
-    host, files = outside_host([tar_with(OUTSIDE_FILES)])
+    host, files = outside_host([state_tar(OUTSIDE_FILES)])
     told: list[str] = []
     take_outside_state(tmp_path, host, RELEASE, Witness(tell=lambda did, _error: told.append(did), outside_ready=True))
     assert told == [OUTSIDE_PLACED]
@@ -463,3 +502,200 @@ def test_checking_for_a_writer_reads_no_storage_so_the_handoff_fits_the_resume_w
     lanes.writer("bot", "production")
     lanes.previous_writer("bot", "production", GENERATION, Witness(previous_stops=("testing",)))
     assert [call.kwargs for call in host.read_for_move.call_args_list] == [{"storage": False}, {"storage": False}]
+
+
+def without_a_folder_that_holds_a_file(folder: Path) -> None:
+    outside_bundle(folder, OUTSIDE_FILES, folders=False)
+
+
+def without_the_state_folder(folder: Path) -> None:
+    outside_bundle(folder, OUTSIDE_FILES, root=False)
+
+
+def owned_by_root(folder: Path) -> None:
+    outside_bundle(folder, OUTSIDE_FILES, owner=0)
+
+
+def another_owner_for_one_file(name: str) -> tarfile.TarInfo:
+    return owned(name, owner=WRITER + 1 if "guilds" in name else WRITER)
+
+
+def with_another_owner(folder: Path) -> None:
+    outside_bundle(folder, OUTSIDE_FILES, owners=another_owner_for_one_file)
+
+
+def read_only_file(name: str) -> tarfile.TarInfo:
+    return owned(name, mode=0o444)
+
+
+def read_only(folder: Path) -> None:
+    outside_bundle(folder, OUTSIDE_FILES, owners=read_only_file)
+
+
+@pytest.mark.parametrize(
+    ("bundle", "reason"),
+    [
+        (without_the_state_folder, "folder itself"),
+        (without_a_folder_that_holds_a_file, "every folder"),
+        (owned_by_root, "cannot be root"),
+        (with_another_owner, "belong to"),
+        (read_only, "write"),
+    ],
+)
+def test_outside_files_the_bot_could_not_write_wait_for_the_operator_before_anything_is_placed(
+    tmp_path: Path, bundle: Callable[[Path], None], reason: str
+) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    bundle(tmp_path)
+    with pytest.raises(OutsideWriterWaiting, match=reason):
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_not_called()
+
+
+def test_outside_files_shifted_to_one_owner_by_an_unprivileged_guest_are_placed(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    host, files = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES, owner=101000)
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_called_once()
+
+
+def test_a_group_other_than_the_folders_does_not_stop_the_owner_from_writing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    def another_group(name: str) -> tarfile.TarInfo:
+        member = owned(name)
+        member.gid = WRITER + 1
+        return member
+
+    host, files = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES, owners=another_group)
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_called_once()
+
+
+def test_the_placed_volume_takes_the_stopped_states_owner_before_its_files_are_checked(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    volume = [tar_with({})]
+    host, files = outside_host(volume)
+
+    def placed_by_docker(_path: str, archive: bytes) -> bool:
+        volume[0] = with_root_owner(archive, 0)
+        return True
+
+    def owned_by_the_writer(_volume: str, uid: int, gid: int) -> None:
+        volume[0] = with_root_owner(volume[0], uid)
+        assert gid == WRITER
+
+    files.put_archive.side_effect = placed_by_docker
+    owner = cast(Mock, host.own_bot_state)
+    owner.side_effect = owned_by_the_writer
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    assert owner.call_args.args[1:] == (WRITER, WRITER)
+
+
+def test_placed_files_the_bot_still_could_not_write_start_nothing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    volume = [tar_with({})]
+    host, files = outside_host(volume)
+
+    def placed_as_root(_path: str, archive: bytes) -> bool:
+        volume[0] = with_root_owner(archive, 0)
+        return True
+
+    files.put_archive.side_effect = placed_as_root
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    for _attempt in range(2):
+        with pytest.raises(Stopped, match="not usable"):
+            take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_called_once()
+
+
+def test_a_root_owned_folder_that_holds_only_folders_does_not_stop_the_bot_from_writing(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        archive.addfile(owned("./", folder=True))
+        archive.addfile(owned("./.config/", folder=True, owner=0, mode=0o755))
+        archive.addfile(owned("./.config/discord-blue/", folder=True))
+        archive.addfile(owned("./guilds/", folder=True))
+        for name, data in OUTSIDE_FILES.items():
+            member = owned(f"./{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    outside_bundle(tmp_path, OUTSIDE_FILES)
+    (tmp_path / "stopped" / "state.tar").write_bytes(payload.getvalue())
+    host, files = outside_host([tar_with({})])
+    take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_called_once()
+
+
+def test_a_root_owned_folder_that_holds_a_file_waits_for_the_operator(tmp_path: Path) -> None:
+    from launchplane.bot_handoff import take_outside_state
+
+    def root_guilds(name: str) -> tarfile.TarInfo:
+        return owned(name, owner=0) if name == "./guilds/1.json" else owned(name)
+
+    host, files = outside_host([tar_with({})])
+    outside_bundle(tmp_path, OUTSIDE_FILES, owners=root_guilds)
+    with pytest.raises(OutsideWriterWaiting, match="belong to"):
+        take_outside_state(tmp_path, host, RELEASE, Witness(outside_ready=True))
+    files.put_archive.assert_not_called()
+
+
+def with_root_owner(archive: bytes, uid: int) -> bytes:
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(archive)) as source, tarfile.open(fileobj=payload, mode="w") as changed:
+        for member in source:
+            if PurePosixPath(member.name) == PurePosixPath("."):
+                member.uid = member.gid = uid
+            changed.addfile(member, source.extractfile(member) if member.isfile() else None)
+    return payload.getvalue()
+
+
+def state_with(*extra: tarfile.TarInfo, files: dict[str, bytes] = OUTSIDE_FILES) -> bytes:
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        archive.addfile(owned("./", folder=True))
+        archive.addfile(owned("./guilds/", folder=True))
+        for member in extra:
+            archive.addfile(member)
+        for name, data in files.items():
+            member = owned(f"./{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    return payload.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [
+        ((owned("./empty/", folder=True, owner=0, mode=0o755),), "lead to deeper folders"),
+        (
+            (owned("./.config/", folder=True, owner=0, mode=0o700), owned("./.config/discord-blue/", folder=True)),
+            "let anyone pass",
+        ),
+        ((owned("./guilds/", folder=True),), "twice"),
+    ],
+)
+def test_folders_the_bot_could_not_add_to_or_pass_and_paths_listed_twice_are_refused(
+    extra: tuple[tarfile.TarInfo, ...], reason: str
+) -> None:
+    from launchplane.bot_handoff import why_not_writable
+
+    assert reason in (why_not_writable(state_with(*extra)) or "")
+
+
+def test_a_file_reached_through_a_passable_root_folder_is_accepted() -> None:
+    from launchplane.bot_handoff import why_not_writable
+
+    config = (owned("./.config/", folder=True, owner=0, mode=0o755), owned("./.config/discord-blue/", folder=True))
+    nested = OUTSIDE_FILES | {".config/discord-blue/config.toml": b"settings"}
+    assert why_not_writable(state_with(*config, files=nested)) is None

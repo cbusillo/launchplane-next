@@ -902,6 +902,24 @@ class ContainerHost:
         finally:
             reader.remove()
 
+    def own_bot_state(self, volume: str, uid: int, gid: int) -> None:
+        with attempting(f"Giving the bot state {volume} its owner", self.address):
+            owner = self.client.containers.create(
+                TRAEFIK_IMAGE,
+                [f"{uid}:{gid}", BOT_STATE],
+                entrypoint=["chown"],
+                user="0",
+                network_mode="none",
+                read_only=True,
+                mounts=[DockerMount(BOT_STATE, volume, type="volume", read_only=False, no_copy=True)],
+            )
+            try:
+                owner.start()
+                if owner.wait(timeout=60).get("StatusCode") != 0:
+                    raise ContainerHostRefused(f"Could not give the bot state {volume} its owner. Nothing was started.")
+            finally:
+                owner.remove(force=True)
+
     def bot_options(self, target: LaneBuild, options: RunOptions) -> RunOptions:
         private = self.bot_inputs(target)
         production = target.lane == "production"
