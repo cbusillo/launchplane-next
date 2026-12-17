@@ -35,6 +35,8 @@ def state_tar(files: dict[str, bytes], owner: int = 1000) -> bytes:
 class ProxmoxHost:
     def __init__(self, snapshots: Path) -> None:
         self.snapshots = snapshots
+        self.offline_reads = 0
+        self.health_unread = False
         self.replicas = 1
         self.stops = True
         self.live = state_tar(FILES)
@@ -56,8 +58,6 @@ class ProxmoxHost:
         self.labels: dict[str, str] | None = {TESTING_STATE: "bot", "launchplane.production-binding": state_binding(self.keys)}
         self.mountpoint = str(snapshots)
         self.fence_holds = True
-        self.offline_reads = 0
-        self.health_unread = False
 
     def write_keys(self, ending: str) -> None:
         bundle = self.settings / "production" / "initial"
@@ -86,7 +86,6 @@ class ProxmoxHost:
         if script in self.failing:
             raise Refused(f"{script} failed")
         answers = {
-            "docker exec -i container": self.health,
             "docker service inspect --format '{{.Spec.Name}}'": lambda: b"writer",
             "docker service inspect --format '{{.Spec.Mode": lambda: str(self.replicas).encode(),
             "docker service ps": lambda: b"task\n" * self.replicas,
@@ -103,6 +102,7 @@ class ProxmoxHost:
             "docker stop": self.stop_candidates,
             "docker volume inspect": self.volume.encode,
             "test ! -e": self.rename,
+            "docker exec -i container": self.health,
         }
         if script.startswith("umask 077; mkdir") and self.racing:
             self.folder["stopped"] = True
