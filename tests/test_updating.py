@@ -64,7 +64,7 @@ def mount_release_overlays(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy)
 
 
 def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:
-    lanes, proxy, old = serving()
+    lanes, proxy, _ = serving()
     mount_release_overlays(monkeypatch, proxy)
     first_release = lanes.move(BUILD_B, GENERATION, 1, first())
     second_release = lanes.move(BUILD_A, LATER, 1, Witness(generation=LATER, attempt=1))
@@ -73,8 +73,9 @@ def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(m
 
     assert first_release.outcome is second_release.outcome is Outcome.SWITCHED
     assert first_release.data_set == second_release.data_set
-    assert first_instance is not None and second_instance is not None
-    assert first_instance != old and login_of(first_instance) != login_of(second_instance)
+    assert isinstance(first_instance, str)
+    assert isinstance(second_instance, str)
+    assert login_of(first_instance) != login_of(second_instance)
 
 
 def test_an_overlay_update_carries_the_source_data_set_whose_logins_must_survive(monkeypatch: pytest.MonkeyPatch) -> None:

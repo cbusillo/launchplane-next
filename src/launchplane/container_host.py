@@ -529,10 +529,10 @@ class ContainerHost:
         return replace(on_host, data_sets=data_sets, instances=instances)
 
     def probe_databases(self, pairs: list[DataSet], selected: list[int], held: Mapping[tuple[str | None, str], set[str]]) -> None:
-        def holds(pair: DataSet) -> set[str]:
-            found = held.get((pair.product, pair.data_set), set())
-            source = pair.release_copy_of
-            return found if source is None else found | held.get((pair.product, source), set())
+        def holds(data_set: DataSet) -> set[str]:
+            found = held.get((data_set.product, data_set.data_set), set())
+            source = data_set.release_copy_of
+            return found if source is None else found | held.get((data_set.product, source), set())
 
         if self.inventory_deadline is None:
             for index in selected:
