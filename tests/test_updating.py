@@ -1082,8 +1082,9 @@ def switched_bot_release(*, earlier_fails: bool) -> tuple[PretendProxy, str, Cal
     target = BUILD_A.model_copy(
         update={"lane": "production", "run": original.run, "published": False, "settings_revision": original.settings_revision}
     )
-    old = lanes.move(target, EARLIER, 1).container_receiving_visitors
-    assert old is not None
+    serving = lanes.move(target, EARLIER, 1).container_receiving_visitors
+    assert serving is not None
+    old: str = serving
     target = target.model_copy(update={"build": "bot:two"})
 
     def checked(container: str) -> None:
@@ -1113,11 +1114,11 @@ def switched_bot_release(*, earlier_fails: bool) -> tuple[PretendProxy, str, Cal
 
 # The next attempt's witness is made by the worker from what this request's record kept: what it told, and the parts it
 # stopped and started.
-def next_attempt(told: list[tuple[str, str | None]], *, stopped: str = "", started: str = "") -> Witness:
+def next_attempt(told: list[tuple[str, str | None]], *, stopped_part: str = "", started_part: str = "") -> Witness:
     from launchplane.worker import Worker
 
     events = [Mock(did=did, error=error, command=None) for did, error in told]
-    for verb, part in (("stop", stopped), ("start", started)):
+    for verb, part in (("stop", stopped_part), ("start", started_part)):
         if part:
             events.append(Mock(did=f"{verb} {part}", error=None, command=Mock(verb=verb, container=part), is_own=True))
     record = Mock()
@@ -1135,7 +1136,7 @@ def test_a_switched_bot_release_restarts_its_earlier_bot_once_and_then_waits_for
         release(1, Witness(generation=GENERATION, attempt=1, tell=lambda did, error: told.append((did, error))))
     assert proxy.host.actions.count(f"start {old}") == 1
     with pytest.raises(NeedsOperator, match="Discord session"):
-        release(2, next_attempt(told, stopped=old, started=old))
+        release(2, next_attempt(told, stopped_part=old, started_part=old))
     assert proxy.host.actions.count(f"start {old}") == 1
     assert proxy.host.instances[old].state is STOPPED
 
@@ -1160,14 +1161,14 @@ def test_an_earlier_bot_left_running_before_its_check_is_still_restarted_only_on
         told.append((did, error))
 
     with pytest.raises(Waiting):
-        release(2, replace(next_attempt([], stopped=old, started=old), tell=keep))
+        release(2, replace(next_attempt([], stopped_part=old, started_part=old), tell=keep))
     with pytest.raises(NeedsOperator, match="Discord session"):
-        release(3, next_attempt(told, stopped=old, started=old))
+        release(3, next_attempt(told, stopped_part=old, started_part=old))
     assert proxy.host.actions.count(f"start {old}") == 1
 
 
 def test_an_earlier_bot_that_came_back_healthy_can_still_be_reopened_after_a_later_failed_switch() -> None:
     proxy, old, release = switched_bot_release(earlier_fails=False)
-    result = release(2, next_attempt([], stopped=old, started=old))
+    result = release(2, next_attempt([], stopped_part=old, started_part=old))
     assert result.outcome == Outcome.PUBLIC_CHECK_FAILED
     assert proxy.host.instances[old].state is InstanceState.RUNNING
