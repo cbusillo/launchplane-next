@@ -701,7 +701,9 @@ class PretendProxy:
         assert port == self.ports[container]
         self.host.record(f"check {container}/websocket/health")
 
-    def why_control_health_fails(self, web_address: str, container: str, port: int) -> PageFailure | None:
+    def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None:
+        loaded = self.loaded.get(web_address)
+        port = loaded.port if isinstance(loaded, LoadedRoute) else 80
         return self.why_web_address_fails(web_address, container, port, "/web/health")
 
     def why_web_address_fails(self, web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:

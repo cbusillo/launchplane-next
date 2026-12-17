@@ -841,7 +841,7 @@ wget -q -O - -T "$1" "$2" | awk '
         if not result.succeeded:
             raise CheckFailed(f"{container} did not serve its own page at / (unreachable, empty or stock nginx).")
 
-    def why_control_health_fails(self, web_address: str, container: str, port: int) -> PageFailure | None:
+    def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None:
         return asyncio.run(self.control_health_failure(web_address, container))
 
     async def control_health_failure(self, web_address: str, container: str) -> PageFailure | None:

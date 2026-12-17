@@ -203,7 +203,7 @@ class Proxy(Protocol):
         updated_copy: bool = False,
     ) -> None: ...
     def check_websocket(self, container: str, port: int) -> None: ...
-    def why_control_health_fails(self, web_address: str, container: str, port: int) -> PageFailure | None: ...
+    def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None: ...
     def why_web_address_fails(
         self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/"
     ) -> PageFailure | None: ...
@@ -1434,7 +1434,7 @@ class Lanes:
                 found = self.read(replace(scope, web_addresses=False)).lane(product, lane)
                 loaded = found.route.loaded
                 if isinstance(loaded, LoadedRoute) and found.route.sends_visitors_to not in (None, BACK_SOON):
-                    failure = self.proxy.why_control_health_fails(found.web_address, loaded.container, loaded.port)
+                    failure = self.proxy.why_control_health_fails(found.web_address, loaded.container)
                     return replace(found, web_address_failure=failure)
                 return found
             return self.read(scope, describe=lambda _: description).lane(product, lane)
