@@ -112,7 +112,9 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     if ready != "approved":
         if len(control) != 1 or len(scratch) != 1:
             raise ValueError("Use the assigned single-command test-bed helpers to prepare an attachment.")
-        subprocess.run([ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"], check=True)  # noqa: S603
+        subprocess.run(  # noqa: S603
+            [ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"], stdout=sys.stderr, check=True
+        )
         on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
         on_bed(control, "systemctl start launchplane-host-renewal.service")
     on_bed(control, verify)
@@ -120,7 +122,7 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     if urlsplit(docker_address).hostname != address:
         raise RuntimeError("The existing paired attachment does not point to the assigned scratch host.")
     if ready == "approved":
-        subprocess.run([ROOT / "scripts/prepare-bed-storage", *scratch], check=True)  # noqa: S603
+        subprocess.run([ROOT / "scripts/prepare-bed-storage", *scratch], stdout=sys.stderr, check=True)  # noqa: S603
     if on_bed(control, f"cat {root}/storage") != str(DATA):
         write_bed_file(control, f"{root}/storage", str(DATA))
     return docker_address

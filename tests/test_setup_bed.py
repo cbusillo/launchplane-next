@@ -129,6 +129,39 @@ def test_passing_tests_do_not_qualify_a_bed_with_an_incomplete_inventory(
     revoke.assert_called_once()
 
 
+@pytest.mark.parametrize("already_attached", [False, True])
+def test_preparing_attachment_keeps_progress_out_of_shell_exports(
+    already_attached: bool, capfd: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    progress = "Pulled the scratch storage image"
+    for name in ("prepare-bed-host", "prepare-bed-storage"):
+        script = scripts / name
+        script.write_text(f"#!/bin/sh\necho '{progress}'\n")
+        script.chmod(0o700)
+
+    address = "scratch.test.shiny"
+    docker_address = f"tcp://{address}:2396"
+
+    def read_bed(_shell: list[str], command: str) -> str:
+        if "then echo approved;" in command:
+            return "approved" if already_attached else ""
+        if command.endswith("/address"):
+            return docker_address
+        if command.endswith("/storage"):
+            return str(bed_setup.DATA)
+        return ""
+
+    monkeypatch.setattr(bed_setup, "ROOT", tmp_path)
+    monkeypatch.setattr(bed_setup, "on_bed", read_bed)
+
+    assert bed_setup.prepare_paired_host(["control"], ["scratch"], address, "scratch") == docker_address
+    output = capfd.readouterr()
+    assert output.out == ""
+    assert progress in output.err
+
+
 def test_setup_command_does_not_inherit_the_exported_bearer_file(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(BED_BEARER_FILE, "/previous/export")
     monkeypatch.setattr(bed_setup, "issue_bearer", Mock(return_value="fresh-fixture-key"))
