@@ -10,7 +10,7 @@ from requests import ConnectionError
 
 from launchplane.container_host import RUN_ONCE_DEADLINE_SECONDS, ContainerHost
 from launchplane.data_set import RULES_AS_READ
-from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import EVENTS_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
 from launchplane.instance import DataSet, DataSetUse, LaneBuild
 from launchplane.odoo import FILES_PATH, UPDATE_DEADLINE_SECONDS
 from launchplane.proxy import CheckFailed
@@ -119,7 +119,8 @@ def made_from(
 def test_an_odoo_instance_is_started_by_the_kinds_command_as_its_user_on_its_files_with_its_settings_and_its_login() -> None:
     command, options = made_from(TARGET.model_copy(update={"run": TK.run}), ON_D1)
     given = cast("dict[str, str]", options["environment"])
-    assert (command, options["user"]) == (["/odoo/odoo-bin"], "ubuntu")
+    assert (command, options["user"]) == (list(TK.run.command), "ubuntu")
+    assert cast("dict[str, str]", options["labels"])[EVENTS_LABEL] == "true"
     assert options["volumes"] == {FILES_VOLUME: {"bind": FILES_PATH, "mode": "rw"}}
     assert (given["ODOO_MAX_CRON_THREADS"], given["PGUSER"], bool(given["PGPASSWORD"])) == ("0", "i_aaaaaaaaaaaa", True)
 
