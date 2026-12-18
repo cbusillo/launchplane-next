@@ -71,7 +71,7 @@ def write_file(path: Path, content: str) -> None:
 
 
 def refresh_release_status(installed: Path, template: Path) -> str:
-    location = re.compile(r"^    location = /launchplane/release-status \{\n.*?^    }$", re.MULTILINE | re.DOTALL)
+    location = re.compile(r"^ {4}location = /launchplane/release-status \{\n.*?^ {4}}$", re.MULTILINE | re.DOTALL)
     current = installed.read_text()
     old = location.findall(current)
     new = location.findall(template.read_text())

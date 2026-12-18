@@ -73,7 +73,14 @@ def test_a_release_keeps_the_installed_control_mounts_when_another_selection_is_
 def test_enabling_the_release_timer_keeps_the_serving_door_access_rules(tmp_path: Path) -> None:
     installed = tmp_path / "installed.conf"
     template = tmp_path / "candidate.conf"
-    location = "    location = /launchplane/release-status {\n        return 200 'Current status';\n    }"
+    location = (
+        "    location = /launchplane/release-status {\n"
+        "        if (-f /run/closed) {\n"
+        "            return 503 'Closed';\n"
+        "        }\n"
+        "        return 200 'Current status';\n"
+        "    }"
+    )
     serving = f"server {{\n    server_name serving.example;\n    deny all;\n{location}\n}}\n"
     candidate_location = location.replace("Current status", "Release wait")
     installed.write_text(serving)
