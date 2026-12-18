@@ -193,8 +193,9 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
     start = StartStopped(instance.container)
     if instance.state == InstanceState.STOPPED and start not in done:
         return start
-    if not is_checked(instance, product, done):
-        return product.check(instance.container, sized=bool(instance.size_mark))
+    check = product.check(instance.container, events=instance.events)
+    if not is_checked(instance, check, done):
+        return check
     problems = problems_switching_to(judged, instance)
     if problems:
         return Stop(
@@ -208,7 +209,7 @@ def bring_back(judged: Judgement, product: Product, answer: MaintenanceResult, d
         instance.container,
         lane.route.installed,
         port=product.port,
-        events=bool(product.odoo and instance.size_mark),
+        events=check.events,
         private=product.single_instance,
         bridge=product.bridge_sources,
     )

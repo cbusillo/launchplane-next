@@ -89,6 +89,7 @@ class RunningInstance(BaseModel, frozen=True):
     # The build run once to update a copy of the lane's data. It is no web part: it answers nobody and is sent nobody.
     is_update: bool = False
     size_mark: str | None = Field(default=None, exclude=True)
+    events: bool = Field(default=False, exclude=True)
 
 
 class RunningBackgroundService(BaseModel, frozen=True):
@@ -208,6 +209,7 @@ class Run:
     limit: Limit | None = None
     size_mark: str | None = None
     bot_settings: str | None = None
+    events: bool = False
 
 
 # `run` is filled in from the product's description by the call that moves the lane.

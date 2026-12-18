@@ -52,6 +52,7 @@ from launchplane.docker_answers import (
     DOCKER_NETWORK,
     DOCKER_SYSTEM_TIME,
     DOCKER_VOLUME_LIST,
+    EVENTS_LABEL,
     GATEWAY_MODE_OPTION,
     GENERATION_LABEL,
     INSTANCE_LABEL,
@@ -65,6 +66,7 @@ from launchplane.docker_answers import (
     ContainerHostError,
     ContainerHostRefused,
     DockerContainerDetails,
+    DockerVolumeSummary,
     InventoryDeadline,
     Listed,
     Part,
@@ -778,7 +780,10 @@ class ContainerHost:
         networks, run = [LANE_NETWORK] if use is None else [LANE_NETWORK, use.network], target.run
         files = {} if use is None or use.files is None or run.files is None else {use.files: run.files}
         options = part_options(target, container, part, networks, [*run.command] or None)
-        stamped = replace(options, labels=options.labels | stamp_of(generation), volumes=files, user=run.user)
+        labels = options.labels | stamp_of(generation)
+        if part == "web" and run.events:
+            labels[EVENTS_LABEL] = "true"
+        stamped = replace(options, labels=labels, volumes=files, user=run.user)
         if part == "web" and run.limit and run.size_mark:
             stamped = replace(stamped, limit=run.limit, labels=stamped.labels | {SIZE_LABEL: run.size_mark})
         return replace(stamped, environment=dict(run.environment))
@@ -831,8 +836,17 @@ class ContainerHost:
         return self.ensure_testing_egress(container, BOT_ENDPOINTS, stopped_bot=True)
 
     def is_returned(self, product: str) -> bool:
-        fenced = ["sh", "-c", '[ -e "$0" ]', str(BOT_RETURNED)]
-        return self.run_on_bot_state(production_bot_volume(product), fenced, writing=False) == 0
+        name = production_bot_volume(product)
+        with attempting(f"Reading the returned bot state {name}", self.address):
+            try:
+                volume = self.client.volumes.get(name)
+            except NotFound:
+                return False
+            found = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "returned bot volume")
+            if found.labels.get(TESTING_STATE) != product or found.driver != "local" or found.options:
+                return False
+        fenced = ["sh", "-c", '[ -f "$0" ] && [ ! -L "$0" ] && [ -O "$0" ]', str(BOT_RETURNED)]
+        return self.run_on_bot_state(name, fenced, writing=False) == 0
 
     # A production bot on an emptied volume would serve the live identity without the state it moved with.
     def require_bot_files(self, volume: str) -> None:

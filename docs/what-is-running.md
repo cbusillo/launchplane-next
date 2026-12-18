@@ -135,6 +135,10 @@ eval "$bed_settings"
 trap './scripts/setup-bed-tests --revoke' EXIT
 ```
 
+Setup checks for a recorded publisher and leftover scratch data before it deploys. If it refuses, use a fresh allocated pair or stop the recorded publisher on the assigned bed. After a successful test command, setup checks that `/running` returns a complete inventory within the bed's deadline before reporting success.
+
+The Studio's nightly launcher must run its existing suite command under the same Proxmox booking as the Journey. From the nightly checkout, run `uv run python -m tests.bed_booking PROXMOX_HOST /absolute/path/to/nightly-command`, using the same host as the Journey. Run each shard with `setup-bed-tests -- <suite command>` so the inventory check counts toward qualification. The booking covers the suite and its normal teardown. If the host lock is occupied, the suite does not start.
+
 Testing refresh on a throwaway bed needs an invented production LXC with a checked PBS archive. Use the prepared production host binding and existing pool token described in [Copying a lane’s data](copying.md#attach-a-disposable-bed). The scratch guest uses its normal data folder.
 
 On an existing allocated bed, setup updates the paired scratch attachment to the data folder after checking its identity. The ordinary bed split checks native overlays and PBS restore with invented archive data. A production-like host proof uses the existing pool token on a disposable LXC.
