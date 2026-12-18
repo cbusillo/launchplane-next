@@ -92,7 +92,7 @@ Home reads the file again on refresh and compares its subject with the serving p
 
 ## Release production Launchplane
 
-The nightly-qualified build is Launchplane's only ordinary self-release. Use the installed offline recovery for an emergency on the recorded image. The move to checked snapshots and PBS backups of the control LXC follows TK's stage 1. [Control backup transition](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
+The nightly-qualified build is Launchplane's only ordinary self-release. Use the installed offline recovery for an emergency on the recorded image. Adopting the gated move ends the nightly release. As part of adoption, run `systemctl disable --now launchplane-production-release.timer` so that a newer qualified build never upgrades production outside the gated move. The move to checked snapshots and PBS backups of the control LXC follows TK's stage 1. [Control backup transition](https://github.com/cbusillo/direction/issues/194#issuecomment-7465689406)
 
 From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
 
