@@ -56,8 +56,8 @@ from launchplane.instance import (
 )
 from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.maintenance import next_to_stop
-from launchplane.plan import Step, StepBack, decide_retire, own_part_step
-from launchplane.product import Product, ProductError
+from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
+from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
@@ -85,7 +85,7 @@ from launchplane.steps import (
     VerifyReleaseBackup,
 )
 from launchplane.steps import Event as HostEvent
-from launchplane.telling import NOBODY, Witness
+from launchplane.telling import NOBODY, TO_PUT_BACK, Witness
 
 from .backup_work import ProductionStorage, clear_unpublished_copy, current_production
 from .backups import (
@@ -921,8 +921,10 @@ class BedLanes(Lanes):
             return None
         try:
             self.operation_product(target.product, generation)
-        except ProductError:
+        except MissingProductRegistration:
             return self.put_back_preview(target, generation, attempt, witness)
+        except ProductError as error:
+            raise NeedsOperator(str(error)) from error
         return None
 
     def prepare_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
@@ -1273,9 +1275,17 @@ class BedLanes(Lanes):
             if BACK_SOON in lane.route.names and lane.route.installed_by.partition(" ")[0] == generation:
                 raise NeedsOperator("Restore the preview registration before bringing its original data back from maintenance.")
             move = self.release(judged, done, target, product, generation, attempt, witness)
-            return own_part_step(move, repairs=True) or Done(PutBack())
+            return own_part_step(move, repairs=True) or put_back_or_what_is_left(judged, generation)
 
-        return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
+        try:
+            return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
+        except Cancelled as cancelled:
+            if self.scratch.storage is not None:
+                removed = self.scratch.discard_restores(target.product, target.lane, generation)
+                cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
+                for name in sorted(removed):
+                    witness.tell(f"delete restored data set {name}{TO_PUT_BACK}", None)
+            raise
 
     @override
     def abandon(self, product: str, lane: str, generation: str) -> str | None:

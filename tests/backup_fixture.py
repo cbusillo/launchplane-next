@@ -16,6 +16,7 @@ ALLOCATION = "/etc/launchplane-bed-allocation"
 BED_ADDRESSES = "LAUNCHPLANE_TEST_BED_ADDRESSES"
 BED_ALLOCATION = "LAUNCHPLANE_BED_ALLOCATION"
 BED_BEARER_FILE = "LAUNCHPLANE_TEST_BEARER_FILE"
+MANAGED_BED = "LAUNCHPLANE_MANAGED_BED_TESTS"
 
 
 def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> str:

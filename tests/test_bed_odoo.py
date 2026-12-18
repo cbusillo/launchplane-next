@@ -440,6 +440,9 @@ def test_first_start_from_descriptions(odoo: str, request: pytest.FixtureRequest
     moved = finished["answer"]
     assert moved["outcome"] == "switched", moved
     container = moved["container_receiving_visitors"]
+    command = shlex.join(["docker", "inspect", "--format", '{{join .Config.Cmd " "}}', container])
+    assert any(int(word.split("=")[1]) > 0 for word in on_scratch(command).split() if word.startswith("--workers="))
+    assert bed.read_page(f"testing.{odoo}.test", "/websocket/health")[0] == 200
     kind = watch_description().odoo
     assert kind and kind.first_start
     downloaded = visit_attachment(odoo, container, admitted["build"], kind.attachment)

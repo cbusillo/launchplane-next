@@ -22,9 +22,11 @@ from tests.bed import (
     needs_test_bed,
     odoo_compose,
     odoo_directory,
+    odoo_exec,
     odoo_pid,
     odoo_shell,
     on_control,
+    optional_bed_fixture,
     register_bed_website,
     request_ended,
     server_answering,
@@ -190,6 +192,97 @@ def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_chan
         assert request_ended(kept["id"])["stands"] == ("cancelled" if action == "cancel" else "failed")
 
 
+def preview_restore_fixture(product: str, lane: str, generation: str, work: str) -> None:
+    source = f"source-{generation}"
+    data_set = f"preview-{generation}-1"
+    script = f"""\
+from launchplane.backup import BackupFacts
+from launchplane.container_host import ContainerHost
+from launchplane.instance import data_network_name, data_volume_name
+from launchplane.steps import RestoreDataSet
+
+host = ContainerHost.from_environment()
+try:
+    product, lane, generation = {product!r}, {lane!r}, {generation!r}
+    source, data_set = {source!r}, {data_set!r}
+    ordinary_pair = f"ordinary-{{generation}}"
+    storage = host.lane_storage()
+{work}
+finally:
+    host.client.close()
+"""
+    odoo_exec("worker", "/venv/bin/python", "-", given=script)
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
+def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() -> None:
+    product = f"deleted-restore-{uuid4().hex[:8]}"
+    lane = "preview-9"
+    register_bed_website(product)
+    with launchplane_held():
+        hold("before.host.read")
+        status, kept = ask(f"/lanes/{product}/{lane}/move", {"build": BUILD_B})
+        assert status == 202, kept
+        generation = kept["generation"]
+        wait_until_stopped_at("before.host.read")
+        try:
+            preview_restore_fixture(
+                product,
+                lane,
+                generation,
+                """\
+    for files in (False, True):
+        host.create_data_set_volume(product, "testing", source, files, generation=generation)
+    facts = BackupFacts(product=product, lane="testing", data_set=source, generation=generation,
+                       build="fixture", settings_revision="fixture", files=True, registration=1)
+    storage.save_preview(facts)
+    snapshot = storage.testing_preview(product, 1, source)
+    assert snapshot is not None
+    host.restore_data_set(RestoreDataSet(snapshot, product, lane, data_set, generation))
+    host.create_database(product, lane, data_set, data_network_name(data_set), data_volume_name(data_set, False),
+                         "postgres:18-alpine")
+    [copy] = host.read_for_move((product, lane)).data_sets
+    assert copy.databases and copy.networks and copy.files
+    assert storage.restore_attempts(product, lane, generation) == [data_set]
+    host.create_data_set_volume(product, lane, ordinary_pair, False, generation=generation)
+""",
+            )
+            odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+            let_go()
+            location = f"/requests/{kept['id']}"
+            wait_for(lambda: "original product" in (ask(location)[1].get("wait_reason") or ""), seconds=30)
+            assert ask(f"{location}/cancel", {})[0] == 202
+            cancelled = request_ended(kept["id"])
+            assert cancelled["stands"] == "cancelled", cancelled
+            assert cancelled["answer"]["data_sets_kept"] == [f"ordinary-{generation}"]
+            assert any(f"preview-{generation}-" in step for step in cancelled["answer"]["put_back"])
+            preview_restore_fixture(
+                product,
+                lane,
+                generation,
+                """\
+    assert [pair.data_set for pair in host.read_for_move((product, lane)).data_sets] == [ordinary_pair]
+    assert not storage.restore_attempts(product, lane, generation)
+    assert any(pair.data_set == source for pair in host.read_for_move((product, "testing")).data_sets)
+""",
+            )
+        finally:
+            preview_restore_fixture(
+                product,
+                lane,
+                generation,
+                """\
+    host.discard_restores(product, lane, generation)
+    for pair in host.read_for_move((product, lane)).data_sets:
+        if pair.data_set == ordinary_pair:
+            host.delete_data_set(pair)
+    for pair in host.read_for_move((product, "testing")).data_sets:
+        if pair.data_set == source:
+            host.delete_data_set(pair)
+""",
+            )
+
+
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
 @pytest.mark.usefixtures("lane_on_a")
 def test_give_up_fences_a_quiescent_move_but_leaves_a_lane_with_a_candidate_to_its_worker() -> None:
@@ -224,7 +317,7 @@ def test_give_up_fences_a_quiescent_move_but_leaves_a_lane_with_a_candidate_to_i
         assert ask(f"{location}/give-up", {})[0] == 409
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_UPGRADE_IMAGE"), reason="requires a staged image and a pre-upgrade throwaway bed")
+@optional_bed_fixture(not os.getenv("LAUNCHPLANE_UPGRADE_IMAGE"), reason="requires a staged image and a pre-upgrade throwaway bed")
 def test_the_offline_upgrade_retires_the_prototype_and_preserves_existing_request_and_ticket() -> None:
     candidate = os.environ["LAUNCHPLANE_UPGRADE_IMAGE"]
     assert on_control("systemctl is-active launchplane").strip() == "active"

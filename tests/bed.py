@@ -40,6 +40,10 @@ needs_test_bed = pytest.mark.skipif(
 )
 
 
+def optional_bed_fixture(missing: bool, *, reason: str) -> pytest.MarkDecorator:
+    return pytest.mark.skipif.with_args(missing, reason=reason, optional_bed_fixture=True)
+
+
 def on_scratch(command: str, given: str | None = None) -> str:
     if engine := os.environ.get("LAUNCHPLANE_TEST_ENGINE"):
         command = shlex.join(["docker", "exec", "-i", "-e", "DOCKER_HOST=unix:///var/run/docker.sock", engine, "sh", "-ec", command])

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from tests.bed import needs_test_bed, odoo_directory, on_control
+from tests.bed import needs_test_bed, odoo_directory, on_control, optional_bed_fixture
 
 pytestmark = needs_test_bed
 RUNNER = """
@@ -27,11 +27,9 @@ sys.exit(status)
 """
 
 
+@optional_bed_fixture(not os.getenv("LAUNCHPLANE_PROVIDER_BUNDLE"), reason="requires the staged provider source bundle")
 def test_product_clients_use_the_declared_stand_in_providers() -> None:
-    location = os.environ.get("LAUNCHPLANE_PROVIDER_BUNDLE")
-    if not location:
-        pytest.skip("Stage the provider source bundle for this bed check.")
-    fixture = Path(location)
+    fixture = Path(os.environ["LAUNCHPLANE_PROVIDER_BUNDLE"])
     source = Path(__file__).parent
     with TemporaryDirectory(prefix="provider-proof-") as staging:
         root = Path(staging)
