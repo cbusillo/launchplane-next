@@ -249,7 +249,9 @@ def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() 
             location = f"/requests/{kept['id']}"
             wait_for(lambda: "original product" in (ask(location)[1].get("wait_reason") or ""), seconds=30)
             assert ask(f"{location}/cancel", {})[0] == 202
-            assert request_ended(kept["id"])["stands"] == "cancelled"
+            cancelled = request_ended(kept["id"])
+            assert cancelled["stands"] == "cancelled", cancelled
+            assert cancelled["answer"]["data_sets_kept"] == []
             preview_restore_fixture(
                 product,
                 lane,

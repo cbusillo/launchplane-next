@@ -57,7 +57,7 @@ from launchplane.instance import (
 from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.maintenance import next_to_stop
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step
-from launchplane.product import MissingProductRegistration, Product
+from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import TraefikProxy
 from launchplane.record import Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
@@ -923,6 +923,8 @@ class BedLanes(Lanes):
             self.operation_product(target.product, generation)
         except MissingProductRegistration:
             return self.put_back_preview(target, generation, attempt, witness)
+        except ProductError as error:
+            raise NeedsOperator(str(error)) from error
         return None
 
     def prepare_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
