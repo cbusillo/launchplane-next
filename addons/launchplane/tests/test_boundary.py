@@ -252,9 +252,11 @@ class TestAnswerBoundary(HttpCase):
             "Content-Type": "application/json",
         }
         payload = json.dumps({"build": f"sha256:{'a' * 64}"})
-        path = f"/lanes/{CONTROL_PRODUCT}/testing/move"
-        result = self.url_open(path, data=payload, headers=headers)  # pyright: ignore[reportUnknownMemberType]
-        self.assertEqual(result.status_code, 403)
+        for lane in ("testing", "preview-1"):
+            with self.subTest(lane=lane):
+                path = f"/lanes/{CONTROL_PRODUCT}/{lane}/move"
+                result = self.url_open(path, data=payload, headers=headers)  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(result.status_code, 403)
         self.assertFalse(self.env["launchplane.request"].search_count([("product", "=", CONTROL_PRODUCT)]))
 
     def test_native_exports_and_generic_rpc_mask_saved_request_attempt_and_event_diagnostics(self) -> None:

@@ -42,3 +42,29 @@ def test_production_recovery_refuses_changed_settings(tmp_path: Path) -> None:
     assert json.loads(recorded.read_text()) == settings
     recorded.unlink()
     assert check(settings).returncode != 0
+
+
+def test_a_release_keeps_the_installed_control_mounts_when_another_selection_is_staged(tmp_path: Path) -> None:
+    settings = {
+        "web_base_url": "https://control.example",
+        "proxy_address": "192.0.2.1",
+        "admin_login": "admin@example.invalid",
+        "admin_name": "Proof",
+        "authentik": {"base_url": "https://signin.example", "client_id": "app", "application_slug": "control"},
+    }
+    (tmp_path / "production").mkdir()
+    (tmp_path / "production/door.conf").write_text("server_name @SITE@; allow @PROXY@; listen @LISTEN@;")
+    (tmp_path / "private").mkdir()
+    (tmp_path / "private/control-data.yaml").write_text("services: {}")
+    environment = tmp_path / ".env"
+
+    def release(revision: str) -> dict[str, str]:
+        subprocess.run(  # noqa: S603
+            [sys.executable, SETTINGS, json.dumps(settings), revision, "sha256:image"], cwd=tmp_path, check=True
+        )
+        return dict(line.split("=", 1) for line in environment.read_text().splitlines())
+
+    assert "LAUNCHPLANE_CONTROL_DATA_COMPOSE" not in release("first")
+    assert "LAUNCHPLANE_CONTROL_DATA_COMPOSE" not in release("second")
+    environment.write_text(environment.read_text() + "LAUNCHPLANE_CONTROL_DATA_COMPOSE=private/control-data.yaml\n")
+    assert release("third")["LAUNCHPLANE_CONTROL_DATA_COMPOSE"] == "private/control-data.yaml"
