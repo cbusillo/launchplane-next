@@ -13,12 +13,12 @@ from urllib.parse import urlsplit
 
 from launchplane.guest_backup import HEAVY_TASKS, Archive
 from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, odoo_directory, on_control, on_scratch
+from tests.bed_booking import book_beds
 from tests.journey_api import Receipt
 
 RANGE = range(300, 400)
 TAG = "lp-throwaway"
 TEMPLATE_TAG = "lp-template"
-LOCK = "/run/lock/lp-throwaway-beds.lock"
 
 
 class BedHost:
@@ -143,36 +143,14 @@ class BedHost:
 
     @contextmanager
     def booking(self) -> Generator[None]:
-        command = shlex.join(["flock", "-n", LOCK, "sh", "-c", "printf 'booked\n'; cat >/dev/null"])
-        with subprocess.Popen(  # noqa: S603
-            [
-                str(self.ssh),
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                "-o",
-                "ServerAliveInterval=15",
-                "-o",
-                "ServerAliveCountMax=2",
-                self.host,
-                command,
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        ) as lock:
-            if lock.stdout is None or lock.stdin is None or lock.stdout.readline().strip() != "booked":
-                raise RuntimeError("The nightly bed lock could not be booked.")
-            self.receipt.record("bed lock held", {"control": self.cc, "scratch": self.scratch})
-            self.lock = lock
-            try:
+        try:
+            with book_beds(str(self.ssh), self.host) as lock:
+                self.lock = lock
+                self.receipt.record("bed lock held", {"control": self.cc, "scratch": self.scratch})
                 self.preflight()
                 yield
-            finally:
-                lock.stdin.close()
-                lock.wait(timeout=15)
+        finally:
+            if self.lock is not None:
                 self.lock = None
                 self.receipt.record("bed lock released", {"control": self.cc, "scratch": self.scratch})
 
