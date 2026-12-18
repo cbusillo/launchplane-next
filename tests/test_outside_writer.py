@@ -242,6 +242,7 @@ def test_a_safety_snapshot_holding_only_the_checkpoint_is_refused_while_the_writ
     ("image", "mounts"),
     [
         ("ghcr.io/cbusillo/other-bot@sha256:" + "0" * 64, [("bind", STATE, WRITER_STATE)]),
+        (DISCORD_BLUE, [("bind", "/srv/another-writer/state", WRITER_STATE)]),
         (DISCORD_BLUE, [("bind", STATE, "/data")]),
     ],
 )
@@ -431,6 +432,8 @@ def back(tmp_path: Path, product: str = "bot", folder: str = FOLDER) -> list[str
         "301",
         "--product",
         product,
+        "--state",
+        STATE,
         "--keep-in",
         str(tmp_path),
     ]
