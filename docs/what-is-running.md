@@ -157,7 +157,7 @@ On an existing allocated bed, setup updates the paired scratch attachment to the
 | `LAUNCHPLANE_EXECUTOR_PROOF`, `LAUNCHPLANE_FIRST_START_PROBE`, `LAUNCHPLANE_PEOPLE_PROOF` | Set by the test setup for interruption, first-start and people cases. Test setup adds a Compose overlay to the existing files. |
 | `LAUNCHPLANE_STORAGE_DATASET` | The scratch guest’s delegated folder. Bed setup uses `/srv/launchplane/data`. |
 
-Managed bed runs fail when a required test skips. The ordinary split allows these skips when their dedicated fixtures are absent:
+When setup runs a test command, a required skip fails the run. The ordinary split allows these skips when their dedicated fixtures are absent:
 
 - Four production-release cases need a production-shaped install with an isolated publisher and registry.
 - One case each needs a pre-upgrade bed and staged image, a cold-fetch control and scratch, a fresh host attachment, a second physical scratch guest, the assigned scratch reboot command, or a provider source bundle.

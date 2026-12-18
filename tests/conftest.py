@@ -16,10 +16,13 @@ if not managed_bed:
         collect_ignore.append("test_odoo_running.py")
 
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_collectreport(report: pytest.CollectReport) -> None:
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_make_collect_report() -> Generator[None, pytest.CollectReport, pytest.CollectReport]:
+    report = yield
     if managed_bed and report.skipped:
         report.outcome = "failed"
+        report.longrepr = f"Required tests could not be collected on the managed bed: {report.longreprtext}"
+    return report
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)

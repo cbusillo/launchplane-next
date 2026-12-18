@@ -267,7 +267,6 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
     name = f"launchplane-watch-bed-{uuid4()}"
     settings["LAUNCHPLANE_TEST_KEY_NAME"] = name
     settings["LAUNCHPLANE_TEST_BEARER"] = issue_bearer(control, DEPLOY, web, name, hours=4)
-    settings[MANAGED_BED] = "1"
     keep_bearer = False
     bearer_file: Path | None = None
     try:
@@ -275,7 +274,7 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
         if command[:1] == ["--"]:
             command = command[1:]
         if command:
-            result = subprocess.run(command, env=env | settings, check=False)  # noqa: S603
+            result = subprocess.run(command, env=env | settings | {MANAGED_BED: "1"}, check=False)  # noqa: S603
             if result.returncode == 0:
                 from tests.bed import read_running
 

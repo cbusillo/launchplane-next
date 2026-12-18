@@ -119,6 +119,8 @@ def test_required_skips_disqualify_setup_but_a_missing_dedicated_fixture_does_no
         "def test_required_fixture():\n"
         "    pytest.skip('required fixture preparation failed')\n"
     )
+    missing_module = tmp_path / "test_missing_module.py"
+    missing_module.write_text("import pytest\npytest.skip('required module unavailable', allow_module_level=True)\n")
     monkeypatch.setattr(bed_setup, "issue_bearer", Mock(return_value="fake-watch-token"))
     monkeypatch.setattr(bed_setup, "prepare_people_site", Mock())
     revoke = Mock()
@@ -127,16 +129,16 @@ def test_required_skips_disqualify_setup_but_a_missing_dedicated_fixture_does_no
     monkeypatch.setattr(bed, "read_running", inventory)
     command = [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "--confcutdir", str(tmp_path)]
 
-    def run(test: str) -> int:
-        return bed_setup.run_tests(
-            ["control"], dict(os.environ), {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, [*command, f"{fixture}::{test}"]
-        )
+    def run(*tests: str) -> int:
+        return bed_setup.run_tests(["control"], dict(os.environ), {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, [*command, *tests])
 
-    assert run("test_required_fixture") == pytest.ExitCode.TESTS_FAILED
+    dedicated = f"{fixture}::test_dedicated_fixture"
+    assert run(f"{fixture}::test_required_fixture") == pytest.ExitCode.TESTS_FAILED
+    assert run(dedicated, str(missing_module)) == pytest.ExitCode.INTERRUPTED
     inventory.assert_not_called()
-    assert run("test_dedicated_fixture") == pytest.ExitCode.OK
+    assert run(dedicated) == pytest.ExitCode.OK
     inventory.assert_called_once()
-    assert revoke.call_count == 2
+    assert revoke.call_count == 3
 
 
 @pytest.mark.parametrize(
