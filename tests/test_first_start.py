@@ -9,7 +9,7 @@ from launchplane.act import Lanes, ReleaseWriteCheck, Stopped
 from launchplane.container_host import ContainerHost, data_set_labels
 from launchplane.data_set import FIRST_SET_UP_SCRIPT, SET_UP_COMPLETE, SET_UP_PATH, SET_UP_SCRIPT
 from launchplane.docker_answers import GENERATION_LABEL, PART_LABEL, CommandResult, ContainerHostError, ContainerHostRefused
-from launchplane.instance import InstanceState, new_generation, web_address_of
+from launchplane.instance import InstanceState, LaneBuild, new_generation, web_address_of
 from launchplane.judge import Work
 from launchplane.product import Product
 from launchplane.record import Event, Kept, Request, Stands
@@ -385,6 +385,27 @@ def test_retire_keeping_partial_volumes_never_initializes_them_on_a_later_move(m
     assert kept.set_aside and not kept.commit_seen
     assert f"initialize {original.data_set}" not in proxy.host.actions
     assert (kept.volumes, kept.files) == (original.volumes, original.files)
+
+
+@pytest.mark.parametrize("sized", [False, True], ids=["unsized", "sized"])
+def test_first_production_starts_odoo_http_workers_and_routes_websockets(sized: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = Given().proxy()
+    product = first_start_product()
+    if sized:
+        product = product.with_lane_size({"sizing": {"cpu_millis": 4000, "memory_mib": 4096}})
+    lanes = lanes_on(proxy, product)
+    target = BUILD_A.model_copy(update={"lane": "production"})
+    start = Mock(wraps=proxy.host.start_instance)
+    monkeypatch.setattr(proxy.host, "start_instance", start)
+    moved = lanes.move(target, GENERATION, 1)
+    [started, *_] = start.call_args.args
+    assert isinstance(started, LaneBuild)
+    workers = [int(value.split("=")[1]) for value in started.run.command if value.startswith("--workers=")]
+    assert len(workers) == 1 and workers[0] > 0
+    assert bool(started.run.limit) == sized
+    assert moved.outcome == Outcome.SWITCHED
+    assert moved.container_receiving_visitors in proxy.events_for
+    assert f"check {moved.container_receiving_visitors}/websocket/health" in proxy.host.actions
 
 
 @pytest.mark.parametrize("same_request", [False, True])

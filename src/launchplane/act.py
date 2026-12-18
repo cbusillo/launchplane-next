@@ -701,7 +701,7 @@ class Lanes:
             protected=backup is not None,
         )
         of = (
-            target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),
+            target.model_copy(update={"run": product.run_for(target.lane), "settings_revision": product.settings_revision}),
             product,
             generation,
             attempt,
@@ -862,7 +862,7 @@ class Lanes:
                 raise BarrierUnproven(f"The switched control build failed on current data. {event.report}")
             if isinstance(event, steps.Check) and event.container == candidate.container:
                 return None
-        return move.product.check(candidate.container, sized=bool(candidate.size_mark))
+        return move.product.check(candidate.container, events=candidate.events)
 
     @staticmethod
     def require_control_predecessor(move: plan.Move, earlier: RunningInstance | None) -> None:

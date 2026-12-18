@@ -32,6 +32,7 @@ from launchplane.steps import (
     BackgroundServiceRefused,
     Cancel,
     CannotPutBack,
+    Check,
     CheckRefused,
     CloneDataSet,
     Command,
@@ -183,8 +184,8 @@ def data_set_change(lane: LaneReading, switching_to: RunningInstance) -> list[st
 
 
 # Whether a check passed in this call, the host cannot show, so it is asked of what the call has done.
-def is_checked(instance: RunningInstance, product: Product, done: tuple[Event, ...]) -> bool:
-    return product.check(instance.container, sized=bool(instance.size_mark)) in done and instance.state == InstanceState.RUNNING
+def is_checked(instance: RunningInstance, check: Check, done: tuple[Event, ...]) -> bool:
+    return check in done and instance.state == InstanceState.RUNNING
 
 
 def problems_switching_to(judged: Judgement, instance: RunningInstance, replacement: str | None = None) -> list[str]:
@@ -696,8 +697,9 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
         }
         if proofs - completed:
             return Stop("The candidate has unchecked services. Refresh testing to verify the test accounts before switching.")
-    if not is_checked(candidate, move.product, move.done):
-        return move.product.check(candidate.container, sized=bool(candidate.size_mark))
+    check = move.product.check(candidate.container, events=move.target.run.events or candidate.events)
+    if not is_checked(candidate, check, move.done):
+        return check
     problems = problems_switching_to(move.judged, candidate, move.replacement_data_set)
     if problems:
         return Stop(
@@ -718,7 +720,7 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
         move.attempt,
         move.product.port,
         write_database,
-        events=bool(move.product.odoo and candidate.size_mark),
+        events=check.events,
         private=move.product.single_instance,
         bridge=move.product.bridge_sources,
         empty_data=empty_data and move.backup_registration is not None,
