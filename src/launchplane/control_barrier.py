@@ -228,6 +228,20 @@ class ControlWriteBarrier:
             raise BarrierUnproven("PostgreSQL still has an application connection, a subscription or prepared writes.")
         self.save(receipt.model_copy(update={"phase": "fenced", "proof": proof}))
 
+    # Arming stopped before the switch was sent, so the database goes back to how the checked candidate found it.
+    def disarm(self, database: str) -> None:
+        with self.transition():
+            receipt = self.receipt()
+            if receipt is None:
+                return
+            if receipt.phase != "arming" or receipt.database != self.database_id(database):
+                raise BarrierUnproven("The write barrier to lift was not the unfinished one on this control database.")
+            self.query(database, UNFENCE)
+            try:
+                self.closed.unlink()
+            except OSError as error:
+                raise BarrierUnproven("The unfinished write barrier could not be lifted from the sign-in door.") from error
+
     def verify(self, database: str, receipt: BarrierReceipt | None) -> BarrierReceipt:
         self.require_closed_door()
         if (

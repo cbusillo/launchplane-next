@@ -476,6 +476,27 @@ def settle[Answer](
         done.append(taken_and_told(step, take, witness, back=back))
 
 
+# During a verified return this release restarts the earlier build's background service.
+def writer_generations(barrier: ControlWriteBarrier | None, witness: Witness, earlier: RunningInstance | None) -> set[str]:
+    try:
+        receipt = barrier.receipt() if barrier is not None else None
+    except BarrierUnproven:
+        receipt = None
+    if receipt is None or receipt.phase != "returning" or earlier is None or not isinstance(earlier.generation, str):
+        return {witness.generation}
+    return {witness.generation, earlier.generation}
+
+
+# A receipt another release left, or one that cannot be read, still means the door is closed.
+def is_door_closed_by(barrier: ControlWriteBarrier | None) -> bool:
+    if barrier is None:
+        return False
+    try:
+        return barrier.receipt() is not None
+    except BarrierUnproven:
+        return True
+
+
 # A bridge counts whether its routes file says it or the proxy has one loaded from a file Launchplane cannot read.
 def has_bridge(seen: ProxySeen, address: str) -> bool:
     loaded = seen.loaded.get(address)
@@ -743,7 +764,7 @@ class Lanes:
                 deferred = event
             return event
 
-        with self.keep_control_in_maintenance(target, witness):
+        with self.keep_control_in_maintenance(target, witness, write_barrier, original_instance):
             result = self.settle_move(
                 target,
                 product,
@@ -800,12 +821,14 @@ class Lanes:
     @classmethod
     def control_release_state(
         cls, barrier: ControlWriteBarrier | None, move: plan.Move, writes: ReleaseWriteCheck | None, earlier: RunningInstance | None
-    ) -> tuple[steps.OpenControlDatabase | steps.Check | None, bool]:
+    ) -> tuple[steps.OpenControlDatabase | steps.DisarmControlBarrier | steps.Check | None, bool]:
         if barrier is None:
             return None, bool(writes and writes.verified)
         receipt = barrier.receipt()
         if receipt is not None and receipt.phase == "fenced" and move.gate.verdict is not Verdict.COMMITTED:
             raise BarrierUnproven("The database is fenced and the control switch was not confirmed.")
+        if receipt is not None and receipt.phase == "arming" and move.gate.verdict is not Verdict.COMMITTED:
+            return steps.DisarmControlBarrier(cls.plain_control_database(move)), False
         if move.gate.verdict is Verdict.COMMITTED and move.lane.route.in_maintenance:
             cls.require_control_predecessor(move, earlier)
         if receipt is None and move.gate.verdict is Verdict.COMMITTED:
@@ -815,6 +838,14 @@ class Lanes:
         if checked is None and receipt is not None and receipt.phase == "checked":
             return cls.check_open_control_database(move), False
         return checked, receipt is not None and receipt.phase == "returning"
+
+    @staticmethod
+    def plain_control_database(move: plan.Move) -> str:
+        plain = [part.data_set for part in move.lane.instances if part.generation == move.generation and not part.is_update]
+        data = move.lane.data_set(plain[0]) if len(plain) == 1 else None
+        if data is None or len(data.databases) != 1:
+            raise BarrierUnproven("The database under the unfinished write barrier could not be identified.")
+        return data.databases[0].container
 
     @staticmethod
     def check_open_control_database(move: plan.Move) -> steps.Check | None:
@@ -895,19 +926,44 @@ class Lanes:
         barrier.open_door(returned=returned)
 
     @contextmanager
-    def keep_control_in_maintenance(self, target: LaneBuild, witness: Witness) -> Generator[None]:
+    def keep_control_in_maintenance(
+        self, target: LaneBuild, witness: Witness, barrier: ControlWriteBarrier | None, earlier: RunningInstance | None
+    ) -> Generator[None]:
         try:
             yield
         except BarrierBusy as error:
             raise Waiting(str(error)) from error
         except DoorNotOpen as error:
             raise NeedsOperator(f"The control release finished. {error}") from error
-        except BarrierUnproven as error:
-            address = web_address_of(target.product, target.lane)
-            route = self.proxy.read().route_of(address)
-            if route.installed_by.partition(" ")[0] == witness.generation and not route.in_maintenance and route.written:
-                self.take(steps.EditRoute(address, BACK_SOON, route.installed, was=route.written), witness)
+        except (BarrierUnproven, Stopped, ContainerHostError, ProxyError) as error:
+            if not isinstance(error, BarrierUnproven) and not is_door_closed_by(barrier):
+                raise
+            # A wait or a host that did not answer is asked again and goes on from the same route; anything else leaves
+            # the site in maintenance.
+            waiting = isinstance(error, Waiting | ContainerHostError | ProxyError)
+            try:
+                writers = writer_generations(barrier, witness, earlier)
+                self.isolate_control_lane(target, witness, writers, close_route=not waiting)
+            except (Stopped, ContainerHostError, ProxyError) as failure:
+                raise NeedsOperator(
+                    f"The control site is behind its closed door, and its background service could not be confirmed stopped: "
+                    f"{failure} {error}"
+                ) from error
+            if waiting:
+                raise
             raise NeedsOperator(f"The control site is in maintenance. {error}") from error
+
+    # Behind the closed door nothing serves visitors, but a background service runs its jobs on its own. Only the
+    # writers this release started are touched: a stale attempt must not stop a newer release's.
+    def isolate_control_lane(self, target: LaneBuild, witness: Witness, writers: set[str], *, close_route: bool) -> None:
+        address = web_address_of(target.product, target.lane)
+        route = self.proxy.read().route_of(address)
+        own_route = route.installed_by.partition(" ")[0] == witness.generation
+        if close_route and own_route and not route.in_maintenance and route.written:
+            self.take(steps.EditRoute(address, BACK_SOON, route.installed, was=route.written), witness)
+        for part in self.host.read_for_move((target.product, target.lane)).background_services:
+            if part.generation in writers and part.state is not InstanceState.STOPPED:
+                self.take(steps.StopPart(part.container), witness)
 
     # The bridge port carries one bot's web part, so a second declaration on a host would let callers reach either.
     # A stopped proxy is started first, as the move would, so its listener and every loaded bridge can be read.
@@ -1198,6 +1254,9 @@ class Lanes:
             return action
         if isinstance(action, steps.OpenControlDatabase | steps.VerifyRollback):
             return self.verify_release_writes(action, writes, write_barrier)
+        if isinstance(action, steps.DisarmControlBarrier) and write_barrier is not None:
+            write_barrier.disarm(action.database)
+            return action
         if isinstance(action, steps.Switch) and verify_backup is not None:
             return self.take_release_switch(action, witness, writes, write_barrier, forward, check_host_backup, first_production)
         return self.take_behind_back_soon(web_address_of(target.product, target.lane), action, witness, with_logs=True)

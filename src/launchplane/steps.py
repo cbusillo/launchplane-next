@@ -187,6 +187,11 @@ class OpenControlDatabase:
 
 
 @dataclass(frozen=True)
+class DisarmControlBarrier:
+    database: str
+
+
+@dataclass(frozen=True)
 class ConnectTestingWebsite:
     container: str
     endpoints: tuple[TestEndpoint, ...]
@@ -539,6 +544,7 @@ type Action = (
     | VerifyReleaseBackup
     | VerifyRollback
     | OpenControlDatabase
+    | DisarmControlBarrier
     | ConnectTestingWebsite
     | SavePreviewSource
     | RestoreDataSet
