@@ -1065,6 +1065,7 @@ def test_a_release_to_another_build_updates_once_on_a_copy_made_in_its_own_freez
         *updates(proxy),
         f"start {new}",
         f"check {new}/web/login",
+        f"check {new}/websocket/health",
         f"route {new}",
         f"retire {old}",
     ]
@@ -1093,7 +1094,7 @@ def test_while_the_update_is_pending_the_candidate_s_web_has_never_started_and_o
     new = proxy.loaded_to(WEB_ADDRESS)
     assert (before, started(proxy, old), result.outcome) == ([[]], [f"start {new}"], Outcome.SWITCHED)
     after_the_update = proxy.host.actions[proxy.host.actions.index(updates(proxy)[0]) + 1 :]
-    assert after_the_update[:3] == [f"start {new}", f"check {new}/web/login", f"route {new}"]
+    assert after_the_update[:4] == [f"start {new}", f"check {new}/web/login", f"check {new}/websocket/health", f"route {new}"]
 
 
 @pytest.mark.parametrize("restarts", [1, 3])
@@ -1166,7 +1167,8 @@ def test_the_candidate_and_its_update_reach_only_the_copy_s_network_and_files(mo
 
 def given_up(lanes: Lanes, proxy: PretendProxy, old: str, attempt: int = 1) -> tuple[Outcome, str]:
     result = lanes.move(BUILD_B, GENERATION, attempt, first(attempt))
-    assert proxy.host.actions[-5:] == brought_back(old)
+    restored = brought_back(old)
+    assert proxy.host.actions[-len(restored) :] == restored
     assert (proxy.loaded_to(WEB_ADDRESS), list(proxy.host.instances)) == (old, [old])
     assert (result.container_receiving_visitors, result.data_set) == (old, "data-1")
     assert proxy.gate.verdict(WEB_ADDRESS, GENERATION).verdict is Verdict.NONE
@@ -1246,7 +1248,11 @@ def test_after_a_kill_during_the_update_the_next_attempt_gives_that_copy_up_and_
     outcome, _ = given_up(lanes, proxy, old, attempt=2)
     assert outcome is Outcome.NOT_UPDATED
     assert updater.endswith("-update") and started(proxy, old) == []
-    assert proxy.host.actions == [f"retire {updater}", f"stop database database-{copy_on(proxy).data_set}", *brought_back(old)]
+    assert proxy.host.actions == [
+        f"retire {updater}",
+        f"stop database database-{copy_on(proxy).data_set}",
+        *brought_back(old),
+    ]
 
 
 def test_an_attempt_that_finds_the_lane_already_back_changes_nothing_and_begins_no_second_copy() -> None:
@@ -1306,7 +1312,8 @@ def test_a_cancel_behind_the_back_soon_page_brings_the_original_back_before_the_
 
     with pytest.raises(Cancelled) as cancelled:
         lanes.move(BUILD_B, GENERATION, 1, Witness(generation=GENERATION, attempt=1, cancel_asked=asked_once_the_update_ran))
-    assert proxy.host.actions[-5:] == brought_back(old)
+    restored = brought_back(old)
+    assert proxy.host.actions[-len(restored) :] == restored
     assert (proxy.loaded_to(WEB_ADDRESS), list(proxy.host.instances)) == (old, [old])
     assert cancelled.value.put_back.data_sets_kept == [copy_on(proxy).data_set]
     assert proxy.gate.verdict(WEB_ADDRESS, GENERATION).verdict is Verdict.ABANDONED
