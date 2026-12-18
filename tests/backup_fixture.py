@@ -14,11 +14,20 @@ from launchplane.storage import DATA
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 ALLOCATION = "/etc/launchplane-bed-allocation"
 BED_ADDRESSES = "LAUNCHPLANE_TEST_BED_ADDRESSES"
+BED_ALLOCATION = "LAUNCHPLANE_BED_ALLOCATION"
+BED_BEARER_FILE = "LAUNCHPLANE_TEST_BEARER_FILE"
 MANAGED_BED = "LAUNCHPLANE_MANAGED_BED_TESTS"
 
 
 def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> str:
     return subprocess.check_output([*shell, command], input=given, text=True).strip()  # noqa: S603
+
+
+def resolve_bed_address(name: str) -> str:
+    try:
+        return socket.gethostbyname(name)
+    except socket.gaierror as error:
+        raise ValueError(f"Could not resolve {name} while verifying the bed.") from error
 
 
 def people_site() -> str:
@@ -67,7 +76,7 @@ class Bed:
             env["LAUNCHPLANE_CONTROL_SHELL"],
             env["LAUNCHPLANE_SCRATCH_SHELL"],
             env["LAUNCHPLANE_SCRATCH_ADDRESS"],
-            env.get("LAUNCHPLANE_BED_ALLOCATION", ""),
+            env.get(BED_ALLOCATION, ""),
         )
 
     @property
@@ -88,7 +97,7 @@ class Bed:
             "LAUNCHPLANE_SCRATCH_SHELL": self.scratch,
             "LAUNCHPLANE_SCRATCH_ADDRESS": self.address,
             "LAUNCHPLANE_STORAGE_DATASET": self.root,
-            "LAUNCHPLANE_BED_ALLOCATION": self.label,
+            BED_ALLOCATION: self.label,
         }
 
     def verify(self) -> dict[str, str]:
@@ -114,7 +123,7 @@ class Bed:
             if len(proof) < 2 or proof[0] != hostname:
                 raise ValueError(f"{role} {helper} did not prove bed {number}.")
             name = f"{hostname}.shiny"
-            address = socket.gethostbyname(name)
+            address = resolve_bed_address(name)
             if address not in proof[1].split():
                 raise ValueError(f"{role} {helper} did not prove bed {number}.")
             addresses[name] = address

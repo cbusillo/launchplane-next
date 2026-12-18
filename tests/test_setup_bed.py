@@ -13,7 +13,7 @@ from urllib.parse import urlunsplit
 import pytest
 
 from tests import backup_fixture, bed, bed_setup
-from tests.backup_fixture import BED_ADDRESSES
+from tests.backup_fixture import BED_ADDRESSES, BED_ALLOCATION, BED_BEARER_FILE
 
 
 def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -38,6 +38,7 @@ def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch
 
         monkeypatch.setattr(socket, "getaddrinfo", resolve_numeric_only)
         monkeypatch.setattr(bed, "LAUNCHPLANE_URL", origin("control.invalid"))
+        monkeypatch.delenv(BED_BEARER_FILE, raising=False)
         monkeypatch.setenv(BED_ADDRESSES, json.dumps({"control.invalid": "127.0.0.1", "scratch.invalid": "127.0.0.1"}))
         monkeypatch.setenv("no_proxy", "*")
         bed.bed_control_opener.cache_clear()
@@ -53,6 +54,27 @@ def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch
             server.shutdown()
             thread.join()
             bed.bed_control_opener.cache_clear()
+
+
+@pytest.mark.parametrize("label", ["00000000-0000-4000-8000-000000000001", ""])
+def test_an_unverified_exported_bed_is_refused_before_connecting(label: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(BED_ALLOCATION, label)
+    monkeypatch.setenv(BED_BEARER_FILE, "/fixture/key")
+    monkeypatch.setenv("LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
+    monkeypatch.setenv("LAUNCHPLANE_CONTROL_SHELL", "lp-control-tb300")
+    monkeypatch.setenv("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch-tb300")
+    monkeypatch.setenv("LAUNCHPLANE_SCRATCH_ADDRESS", "lp-tb300-host.shiny")
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv(BED_ADDRESSES, '{"lp-tb300.shiny": "192.0.2.1"}')
+    monkeypatch.setattr(bed, "LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
+    monkeypatch.setattr(backup_fixture, "on_bed", Mock(return_value="00000000-0000-4000-8000-000000000002"))
+    connect = Mock(side_effect=RuntimeError("unverified connection"))
+    monkeypatch.setattr(socket, "create_connection", connect)
+
+    with pytest.raises(ValueError, match="allocation label"):
+        bed.ask("/running")
+
+    connect.assert_not_called()
 
 
 @pytest.mark.parametrize("reads", [["present"], ["", "previous-data"], ["", "", "old-website testing"]])
@@ -104,6 +126,58 @@ def test_passing_tests_do_not_qualify_a_bed_with_an_incomplete_inventory(
         bed_setup.run_tests(["control"], {}, {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, ["tests"])
 
     revoke.assert_called_once()
+
+
+@pytest.mark.parametrize("already_attached", [False, True])
+def test_preparing_attachment_keeps_progress_out_of_shell_exports(
+    already_attached: bool, capfd: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    progress = "Pulled the scratch storage image"
+    for name in ("prepare-bed-host", "prepare-bed-storage"):
+        script = scripts / name
+        script.write_text(f"#!/bin/sh\necho '{progress}'\n")
+        script.chmod(0o700)
+
+    address = "scratch.test.shiny"
+    docker_address = f"tcp://{address}:2396"
+
+    def read_bed(_shell: list[str], command: str) -> str:
+        if "/approved" in command:
+            return "approved" if already_attached else ""
+        if command.endswith("/address"):
+            return docker_address
+        if command.endswith("/storage"):
+            return str(bed_setup.DATA)
+        return ""
+
+    monkeypatch.setattr(bed_setup, "ROOT", tmp_path)
+    monkeypatch.setattr(bed_setup, "on_bed", read_bed)
+
+    assert bed_setup.prepare_paired_host(["control"], ["scratch"], address, "scratch") == docker_address
+    output = capfd.readouterr()
+    assert output.out == ""
+    assert progress in output.err
+
+
+def test_setup_command_does_not_inherit_the_exported_bearer_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(BED_BEARER_FILE, "/previous/export")
+    monkeypatch.setattr(bed_setup, "issue_bearer", Mock(return_value="fresh-fixture-key"))
+
+    def prepare_site(_settings: dict[str, str]) -> None:
+        assert BED_BEARER_FILE not in os.environ
+
+    site = Mock(side_effect=prepare_site)
+    run = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(bed_setup, "prepare_people_site", site)
+    monkeypatch.setattr(bed_setup.subprocess, "run", run)
+    monkeypatch.setattr(bed_setup, "revoke_bearer", Mock())
+    monkeypatch.setattr(bed, "read_running", Mock())
+
+    assert bed_setup.run_tests(["control"], dict(os.environ), {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, ["tests"]) == 0
+    site.assert_called_once()
+    assert BED_BEARER_FILE not in run.call_args.kwargs["env"]
 
 
 def test_required_skips_disqualify_setup_but_a_missing_dedicated_fixture_does_not(

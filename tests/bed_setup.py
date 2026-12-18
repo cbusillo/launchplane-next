@@ -12,7 +12,17 @@ from uuid import uuid4
 
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME
 from launchplane.storage import DATA
-from tests.backup_fixture import BED_ADDRESSES, DEPLOY, MANAGED_BED, Bed, on_bed, people_site, require_clean_bed
+from tests.backup_fixture import (
+    BED_ADDRESSES,
+    BED_ALLOCATION,
+    BED_BEARER_FILE,
+    DEPLOY,
+    MANAGED_BED,
+    Bed,
+    on_bed,
+    people_site,
+    require_clean_bed,
+)
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
@@ -20,7 +30,7 @@ from tests.watch import issue_bearer, revoke_bearer
 ROOT = Path(__file__).resolve().parents[1]
 PROBES = {"LAUNCHPLANE_EXECUTOR_PROOF": "1", "LAUNCHPLANE_FIRST_START_PROBE": "1", "LAUNCHPLANE_PEOPLE_PROOF": "1"}
 FIXTURE_SETTINGS = (
-    "LAUNCHPLANE_BED_ALLOCATION",
+    BED_ALLOCATION,
     "LAUNCHPLANE_FIRST_START_DESCRIPTION",
     "LAUNCHPLANE_RECORDED_GIT_HOST_PORT",
     "LAUNCHPLANE_SCRATCH_PORT",
@@ -102,7 +112,9 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     if ready != "approved":
         if len(control) != 1 or len(scratch) != 1:
             raise ValueError("Use the assigned single-command test-bed helpers to prepare an attachment.")
-        subprocess.run([ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"], check=True)  # noqa: S603
+        subprocess.run(  # noqa: S603
+            [ROOT / "scripts/prepare-bed-host", control[0], scratch[0], name, address, "30"], stdout=sys.stderr, check=True
+        )
         on_bed(control, f"cd {DEPLOY} && ./upgrade-offline --guard python3 host_access.py attach {slug}")
         on_bed(control, "systemctl start launchplane-host-renewal.service")
     on_bed(control, verify)
@@ -110,7 +122,7 @@ def prepare_paired_host(control: list[str], scratch: list[str], address: str, na
     if urlsplit(docker_address).hostname != address:
         raise RuntimeError("The existing paired attachment does not point to the assigned scratch host.")
     if ready == "approved":
-        subprocess.run([ROOT / "scripts/prepare-bed-storage", *scratch], check=True)  # noqa: S603
+        subprocess.run([ROOT / "scripts/prepare-bed-storage", *scratch], stdout=sys.stderr, check=True)  # noqa: S603
     if on_bed(control, f"cat {root}/storage") != str(DATA):
         write_bed_file(control, f"{root}/storage", str(DATA))
     return docker_address
@@ -128,7 +140,7 @@ def deploy(env: dict[str, str]) -> dict[str, str]:
 
 
 def record_bed_proxmox(control: list[str], scratch: list[str], env: dict[str, str], address: str) -> None:
-    if not env.get("LAUNCHPLANE_BED_ALLOCATION"):
+    if not env.get(BED_ALLOCATION):
         return
     hostname = on_bed(scratch, "docker info --format '{{.Name}}'")
     source = on_bed(scratch, f"findmnt -n -o SOURCE --target {shlex.quote(str(DATA))}")
@@ -253,7 +265,7 @@ def main() -> int:
                 env["LAUNCHPLANE_TEST_KEY_NAME"],
             )
         finally:
-            if path := env.get("LAUNCHPLANE_TEST_BEARER_FILE"):
+            if path := env.get(BED_BEARER_FILE):
                 Path(path).unlink(missing_ok=True)
         return 0
 
@@ -263,6 +275,8 @@ def main() -> int:
 
 
 def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str], command: list[str]) -> int:
+    env.pop(BED_BEARER_FILE, None)
+    os.environ.pop(BED_BEARER_FILE, None)
     web = settings["LAUNCHPLANE_CONTROL_CONTAINER"]
     name = f"launchplane-watch-bed-{uuid4()}"
     settings["LAUNCHPLANE_TEST_KEY_NAME"] = name
@@ -284,10 +298,12 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
         with NamedTemporaryFile(mode="w", prefix="launchplane-bed-", delete=False) as stream:
             bearer_file = Path(stream.name)
             stream.write(token + "\n")
-        settings["LAUNCHPLANE_TEST_BEARER_FILE"] = str(bearer_file)
+        settings[BED_BEARER_FILE] = str(bearer_file)
+        settings.pop(BED_ADDRESSES, None)
+        print(f"unset {BED_ADDRESSES}")  # noqa: T201
         for key, value in settings.items():
             print(f"export {key}={shlex.quote(value)}")  # noqa: T201
-        print('export LAUNCHPLANE_TEST_BEARER="$(cat -- "$LAUNCHPLANE_TEST_BEARER_FILE")"')  # noqa: T201
+        print(f'export LAUNCHPLANE_TEST_BEARER="$(cat -- "${BED_BEARER_FILE}")"')  # noqa: T201
         keep_bearer = True
         return 0
     finally:
