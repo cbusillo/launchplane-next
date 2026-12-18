@@ -204,6 +204,7 @@ host = ContainerHost.from_environment()
 try:
     product, lane, generation = {product!r}, {lane!r}, {generation!r}
     source, data_set = {source!r}, {data_set!r}
+    ordinary_pair = f"ordinary-{{generation}}"
     storage = host.lane_storage()
 {work}
 finally:
@@ -242,6 +243,7 @@ def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() 
     [copy] = host.read_for_move((product, lane)).data_sets
     assert copy.databases and copy.networks and copy.files
     assert storage.restore_attempts(product, lane, generation) == [data_set]
+    host.create_data_set_volume(product, lane, ordinary_pair, False, generation=generation)
 """,
             )
             odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
@@ -251,14 +253,14 @@ def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() 
             assert ask(f"{location}/cancel", {})[0] == 202
             cancelled = request_ended(kept["id"])
             assert cancelled["stands"] == "cancelled", cancelled
-            assert cancelled["answer"]["data_sets_kept"] == []
+            assert cancelled["answer"]["data_sets_kept"] == [f"ordinary-{generation}"]
             assert any(f"preview-{generation}-" in step for step in cancelled["answer"]["put_back"])
             preview_restore_fixture(
                 product,
                 lane,
                 generation,
                 """\
-    assert not host.read_for_move((product, lane)).data_sets
+    assert [pair.data_set for pair in host.read_for_move((product, lane)).data_sets] == [ordinary_pair]
     assert not storage.restore_attempts(product, lane, generation)
     assert any(pair.data_set == source for pair in host.read_for_move((product, "testing")).data_sets)
 """,
@@ -270,6 +272,9 @@ def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() 
                 generation,
                 """\
     host.discard_restores(product, lane, generation)
+    for pair in host.read_for_move((product, lane)).data_sets:
+        if pair.data_set == ordinary_pair:
+            host.delete_data_set(pair)
     for pair in host.read_for_move((product, "testing")).data_sets:
         if pair.data_set == source:
             host.delete_data_set(pair)
