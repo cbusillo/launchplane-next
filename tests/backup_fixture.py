@@ -14,6 +14,7 @@ from launchplane.storage import DATA
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 ALLOCATION = "/etc/launchplane-bed-allocation"
 BED_ADDRESSES = "LAUNCHPLANE_TEST_BED_ADDRESSES"
+MANAGED_BED = "LAUNCHPLANE_MANAGED_BED_TESTS"
 
 
 def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> str:

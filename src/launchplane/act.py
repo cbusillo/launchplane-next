@@ -701,7 +701,7 @@ class Lanes:
             protected=backup is not None,
         )
         of = (
-            target.model_copy(update={"run": product.run_for(target.lane), "settings_revision": product.settings_revision}),
+            target.model_copy(update={"run": product.run, "settings_revision": product.settings_revision}),
             product,
             generation,
             attempt,

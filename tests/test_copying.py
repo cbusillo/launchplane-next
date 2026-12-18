@@ -63,7 +63,14 @@ def frozen(web: str) -> list[str]:
 
 
 def brought_back(web: str) -> list[str]:
-    return [f"start database {DATABASE}", f"await {DATABASE}", f"start {web}", f"check {web}/web/login", f"route {web}"]
+    return [
+        f"start database {DATABASE}",
+        f"await {DATABASE}",
+        f"start {web}",
+        f"check {web}/web/login",
+        f"check {web}/websocket/health",
+        f"route {web}",
+    ]
 
 
 def test_a_whole_copy_is_made_of_both_stopped_volumes_and_visitors_return_to_the_same_instance_with_no_release() -> None:
@@ -154,7 +161,8 @@ def test_a_refused_clone_is_never_whole_and_the_lane_comes_back() -> None:
     lanes, proxy, web_part = serving()
     proxy.host.copies_refused = {"data-21"}
     result = lanes.copy("site", "testing", GENERATION, first())
-    assert proxy.host.actions[-5:] == brought_back(web_part)
+    restored = brought_back(web_part)
+    assert proxy.host.actions[-len(restored) :] == restored
     assert (result.outcome, copy_on(proxy).is_whole_copy) == (CopyOutcome.NOT_COPIED, False)
     assert "no space left" in (result.error or "")
 
@@ -178,7 +186,8 @@ def test_a_cancel_during_the_copy_brings_the_same_instance_back_and_keeps_what_w
 
     with pytest.raises(Cancelled) as cancelled:
         lanes.copy("site", "testing", GENERATION, first(cancel_asked=asked_once_a_volume_is_copied))
-    assert proxy.host.actions[-5:] == brought_back(web_part)
+    restored = brought_back(web_part)
+    assert proxy.host.actions[-len(restored) :] == restored
     assert (cancelled.value.put_back.data_sets_kept, copy_on(proxy).is_whole_copy) == (["data-21"], True)
     assert proxy.loaded_to(WEB_ADDRESS) == web_part
 

@@ -120,9 +120,6 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     @property
     def run(self) -> Run:
-        return self.run_for()
-
-    def run_for(self, lane: str | None = None) -> Run:
         app = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
         mark = self.sizing.mark if self.sizing else None
         if self.single_instance:
@@ -138,17 +135,12 @@ class Product(BaseModel, extra="forbid", frozen=True):
         policy, settings = self.odoo.testing, self.testing_settings
         cron = bool(policy.approved_jobs(settings))
         database = self.database_limit
-        arguments = ()
-        if app is not None and database is not None:
-            arguments = OdooSize.within(app, database).arguments()
-        elif lane == "production":
-            arguments = ("--workers=1",)
-        if arguments:
-            arguments += (f"--gevent-port={events_port_for(self.port)}",)
+        arguments = OdooSize.within(app, database).arguments() if app is not None and database is not None else ("--workers=1",)
+        arguments += (f"--gevent-port={events_port_for(self.port)}",)
         return replace(
             run,
             command=run.command + arguments,
-            events=bool(arguments),
+            events=True,
             environment={**run.environment, "ODOO_HTTP_PORT": str(self.port)},
             testing_jobs=cron,
             testing_endpoints=(

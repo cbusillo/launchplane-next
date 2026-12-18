@@ -9,8 +9,10 @@ from launchplane.docker_sizing import ConfiguredLimit, UsageSample, observed_lim
 from launchplane.instance import LaneBuild
 from launchplane.product import Product
 from launchplane.sizing import MIB, ODOO_BASE_MIB, Limit, OdooSize, Size
+from launchplane.steps import Outcome
 from launchplane.telling import Witness
 from tests.odoo_product import TK
+from tests.pretend_host import EARLIER, GENERATION, Given, lanes_on
 from tests.recording_docker import RecordingDocker
 
 
@@ -19,6 +21,19 @@ def test_sizing_cannot_change_a_live_settings_revision() -> None:
     assert resized.run.limit is not None
     assert resized.settings_revision == TK.settings_revision
     assert TK.with_lane_size({}).run.limit is None
+
+
+def test_legacy_events_flag_does_not_replace_a_sized_website_on_the_same_build() -> None:
+    product = Product().with_lane_size({"sizing": {"cpu_millis": 1000, "memory_mib": 512}})
+    proxy = Given().proxy()
+    lanes = lanes_on(proxy, product)
+    target = LaneBuild(product="site", lane="testing", build="same")
+    serving = lanes.move(target, EARLIER, 1).container_receiving_visitors
+    assert serving
+    proxy.host.instances[serving] = proxy.host.instances[serving].model_copy(update={"events": True})
+
+    repeated = lanes.move(target, GENERATION, 1)
+    assert repeated.outcome == Outcome.UNCHANGED and repeated.container_receiving_visitors == serving
 
 
 @pytest.mark.parametrize("mib", [1024, 2048, 4096, 16384])

@@ -21,7 +21,9 @@ from tests.website_builds import WEBSITE_A, WEBSITE_PAGE, prepare_websites
 
 pytestmark = [
     bed.needs_test_bed,
-    pytest.mark.skipif(not os.getenv("LAUNCHPLANE_COLD_FETCH_PROOF"), reason="requires the dedicated cold-fetch Odoo and scratch"),
+    bed.optional_bed_fixture(
+        not os.getenv("LAUNCHPLANE_COLD_FETCH_PROOF"), reason="requires the dedicated cold-fetch Odoo and scratch"
+    ),
 ]
 
 WORKFLOW = ".github/workflows/build.yml"
