@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import shlex
+import socket
 import ssl
 import subprocess
 import threading
@@ -20,6 +21,7 @@ from uuid import uuid4
 import pytest
 
 from launchplane.proxy import PRODUCT_HTTPS_PORT
+from tests.backup_fixture import BED_ADDRESSES
 from tests.watch import control_data_command
 
 LAUNCHPLANE_URL = os.environ.get("LAUNCHPLANE_URL", "")
@@ -52,6 +54,34 @@ def on_scratch_with_bytes(command: str, given: bytes) -> str:
     return subprocess.run([*SCRATCH_SHELL, command], input=given, capture_output=True, check=True).stdout.decode()  # noqa: S603
 
 
+def dial_bed_address(connection: http.client.HTTPConnection) -> http.client.HTTPConnection:
+    addresses: dict[str, str] = json.loads(os.getenv(BED_ADDRESSES) or "{}")
+    if not (address := addresses.get(connection.host)):
+        return connection
+
+    def connect(endpoint: tuple[str, int], timeout: float | None, source: tuple[str, int] | None) -> socket.socket:
+        return socket.create_connection((address, endpoint[1]), timeout, source)
+
+    connection._create_connection = connect  # pyright: ignore[reportAttributeAccessIssue]
+    return connection
+
+
+class BedControlConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        dial_bed_address(self)
+        super().connect()
+
+
+class BedControlHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(BedControlConnection, req)
+
+
+@cache
+def bed_control_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(BedControlHandler())
+
+
 def ask(
     path: str, body: dict[str, Any] | None = None, timeout: float = 60, headers: dict[str, str] | None = None
 ) -> tuple[int, dict[str, Any]]:
@@ -60,8 +90,9 @@ def ask(
     if bearer := os.environ.get("LAUNCHPLANE_TEST_BEARER"):
         headers["Authorization"] = f"Bearer {bearer}"
     request = urllib.request.Request(f"{LAUNCHPLANE_URL}{path}", data=data, headers=headers)  # noqa: S310
+    open_request = bed_control_opener().open if os.getenv(BED_ADDRESSES) else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        with open_request(request, timeout=timeout) as response:
             answer = json.loads(response.read())
             if response.status == 202:
                 assert response.headers.get("Location") == f"/requests/{answer['id']}"
@@ -364,8 +395,10 @@ def scratch_connection(timeout: float = 5, *, origin: str | None = None) -> http
     if host is None:
         raise ValueError("Supply a hostname for the disposable bed.")
     if url.scheme == "https":
-        return http.client.HTTPSConnection(host, url.port, timeout=timeout, context=bed_tls())
-    return http.client.HTTPConnection(host, url.port, timeout=timeout)
+        connection = http.client.HTTPSConnection(host, url.port, timeout=timeout, context=bed_tls())
+    else:
+        connection = http.client.HTTPConnection(host, url.port, timeout=timeout)
+    return dial_bed_address(connection)
 
 
 def read_page(

@@ -13,6 +13,7 @@ from launchplane.storage import DATA
 
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 ALLOCATION = "/etc/launchplane-bed-allocation"
+BED_ADDRESSES = "LAUNCHPLANE_TEST_BED_ADDRESSES"
 
 
 def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> str:
@@ -89,7 +90,7 @@ class Bed:
             "LAUNCHPLANE_BED_ALLOCATION": self.label,
         }
 
-    def verify(self) -> None:
+    def verify(self) -> dict[str, str]:
         number = self.number
         if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", self.label):
             raise ValueError(f"Missing or invalid allocation label for bed {number}. Use a fresh allocated bed row.")
@@ -97,9 +98,10 @@ class Bed:
         if self.url != f"http://{host}.shiny:8701" or self.address != f"{host}-host.shiny":
             raise ValueError(f"Addresses do not match bed {number}.")
         guests = (("control", self.control, host), ("scratch", self.scratch, f"{host}-host"))
-        for role, helper, _hostname in guests:
+        for role, helper, _ in guests:
             if Path(helper).name != f"lp-{role}-tb{number}" or len(shlex.split(helper)) != 1:
                 raise ValueError(f"Use the allocated {role} helper for bed {number}.")
+        addresses: dict[str, str] = {}
         for role, helper, hostname in guests:
             label = on_bed([helper], f"if test -f {ALLOCATION}; then cat {ALLOCATION}; fi")
             if label != self.label:
@@ -108,8 +110,14 @@ class Bed:
             if role == "control":
                 command = f"if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' {DEPLOY}/.env 2>/dev/null; then exit 1; fi; " + command
             proof = on_bed([helper], command).splitlines()
-            if len(proof) < 2 or proof[0] != hostname or socket.gethostbyname(f"{hostname}.shiny") not in proof[1].split():
+            if len(proof) < 2 or proof[0] != hostname:
                 raise ValueError(f"{role} {helper} did not prove bed {number}.")
+            name = f"{hostname}.shiny"
+            address = socket.gethostbyname(name)
+            if address not in proof[1].split():
+                raise ValueError(f"{role} {helper} did not prove bed {number}.")
+            addresses[name] = address
+        return addresses
 
     def recover_pending_upgrade(self) -> None:
         deploy = shlex.quote(DEPLOY)

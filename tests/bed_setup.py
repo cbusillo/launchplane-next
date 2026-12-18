@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME
 from launchplane.storage import DATA
-from tests.backup_fixture import DEPLOY, Bed, on_bed, people_site, require_clean_bed
+from tests.backup_fixture import BED_ADDRESSES, DEPLOY, Bed, on_bed, people_site, require_clean_bed
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
@@ -232,6 +232,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     env = os.environ.copy()
+    env.pop(BED_ADDRESSES, None)
     control = shlex.split(env.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
     scratch = shlex.split(env.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
     bed = None
@@ -240,8 +241,8 @@ def main() -> int:
         for value in (env.get("LAUNCHPLANE_URL", ""), env.get("LAUNCHPLANE_SCRATCH_ADDRESS", ""), *control, *scratch)
     ):
         bed = Bed.from_env(env)
-        bed.verify()
         env.update(bed.environment())
+        env[BED_ADDRESSES] = json.dumps(bed.verify())
 
     if args.revoke:
         try:
@@ -257,6 +258,7 @@ def main() -> int:
         return 0
 
     settings = deployed_settings(control, scratch, env, bed=bed, public_fixtures=args.public_fixtures)
+    settings[BED_ADDRESSES] = env.get(BED_ADDRESSES, "")
     return run_tests(control, env, settings, args.command)
 
 
