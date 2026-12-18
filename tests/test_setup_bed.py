@@ -118,6 +118,10 @@ def test_required_skips_disqualify_setup_but_a_missing_dedicated_fixture_does_no
         "    pytest.fail('the dedicated fixture should skip')\n"
         "def test_required_fixture():\n"
         "    pytest.skip('required fixture preparation failed')\n"
+        "@optional_bed_fixture(True, reason='requires a dedicated bed')\n"
+        "@pytest.mark.skipif(True, reason='required fixture unavailable')\n"
+        "def test_both_fixtures():\n"
+        "    pytest.fail('the required fixture was missing')\n"
     )
     missing_module = tmp_path / "test_missing_module.py"
     missing_module.write_text("import pytest\npytest.skip('required module unavailable', allow_module_level=True)\n")
@@ -128,17 +132,23 @@ def test_required_skips_disqualify_setup_but_a_missing_dedicated_fixture_does_no
     inventory = Mock()
     monkeypatch.setattr(bed, "read_running", inventory)
     command = [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "--confcutdir", str(tmp_path)]
+    env = os.environ | {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTEST_ADDOPTS": "",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+    }
 
     def run(*tests: str) -> int:
-        return bed_setup.run_tests(["control"], dict(os.environ), {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, [*command, *tests])
+        return bed_setup.run_tests(["control"], env, {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, [*command, *tests])
 
     dedicated = f"{fixture}::test_dedicated_fixture"
     assert run(f"{fixture}::test_required_fixture") == pytest.ExitCode.TESTS_FAILED
+    assert run(f"{fixture}::test_both_fixtures") == pytest.ExitCode.TESTS_FAILED
     assert run(dedicated, str(missing_module)) == pytest.ExitCode.INTERRUPTED
     inventory.assert_not_called()
     assert run(dedicated) == pytest.ExitCode.OK
     inventory.assert_called_once()
-    assert revoke.call_count == 3
+    assert revoke.call_count == 4
 
 
 @pytest.mark.parametrize(

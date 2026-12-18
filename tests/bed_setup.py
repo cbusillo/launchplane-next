@@ -226,7 +226,7 @@ def prepare_people_site(environment: dict[str, str]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Deploy and prepare an assigned bed for Launchplane tests.")
     parser.add_argument("--revoke", action="store_true", help="Revoke the bearer named in the exported test settings.")
-    parser.add_argument("--public-fixtures", action="store_true", help="Skip prewarming the private TK test images.")
+    parser.add_argument("--public-fixtures", action="store_true", help="Skip prewarming TK images for tests that do not need them.")
     parser.add_argument(
         "command", nargs=argparse.REMAINDER, help="Run this command with the test settings and revoke its bearer on exit."
     )

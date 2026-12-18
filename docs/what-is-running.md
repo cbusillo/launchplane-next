@@ -162,7 +162,7 @@ When setup runs a test command, a required skip fails the run. The ordinary spli
 - Four production-release cases need a production-shaped install with an isolated publisher and registry.
 - One case each needs a pre-upgrade bed and staged image, a cold-fetch control and scratch, a fresh host attachment, a second physical scratch guest, the assigned scratch reboot command, or a provider source bundle.
 
-Export mode preserves supplied fixture settings such as `LAUNCHPLANE_UPGRADE_IMAGE`, `LAUNCHPLANE_COLD_FETCH_PROOF` and `LAUNCHPLANE_SIZE_WATCH`.
+Use `--public-fixtures` for a selection that can run without TK's private images. A selection that needs those images fails if it cannot fetch them. Export mode preserves supplied fixture settings such as `LAUNCHPLANE_UPGRADE_IMAGE`, `LAUNCHPLANE_COLD_FETCH_PROOF` and `LAUNCHPLANE_SIZE_WATCH`.
 
 ```sh
 uv run pytest -v tests/test_bed_what_is_running.py

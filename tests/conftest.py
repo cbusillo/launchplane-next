@@ -26,10 +26,16 @@ def pytest_make_collect_report() -> Generator[None, pytest.CollectReport, pytest
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
-def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
     report = yield
     if managed_bed and report.skipped:
-        optional = any(mark.args == (True,) and mark.kwargs.get("optional_bed_fixture") for mark in item.iter_markers("skipif"))
+        reason = str(call.excinfo.value) if call.excinfo else None
+        optional = any(
+            mark.args == (True,) and mark.kwargs.get("optional_bed_fixture") and mark.kwargs.get("reason") == reason
+            for mark in item.iter_markers("skipif")
+        )
         if not optional:
             report.outcome = "failed"
             report.longrepr = f"Required test did not run on the managed bed: {report.longreprtext}"
