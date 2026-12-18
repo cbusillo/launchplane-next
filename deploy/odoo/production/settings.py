@@ -8,6 +8,8 @@ from typing import TypedDict
 from urllib.parse import urlsplit
 
 SETTINGS_ERRORS = (KeyError, TypeError, ValueError, AttributeError)
+# The host operator sets these in the installed .env. A release never chooses the control data mounts itself.
+INSTALLED = ("LAUNCHPLANE_CONTROL_DATASET", "LAUNCHPLANE_CONTROL_DATA_COMPOSE")
 
 
 class Settings(TypedDict):
@@ -85,13 +87,12 @@ def prepare(settings: Settings, revision: str, image: str, watch_slot: str = "")
     nginx = configure_watch(watch_slot, variables, nginx) if watch_slot else render_ports(nginx, 0)
     variables["LAUNCHPLANE_DOOR_CONFIG"] = sha256(nginx.encode()).hexdigest()
     write_file(Path("private/production-door.conf"), nginx)
-    if Path("private/control-data.yaml").is_file():
-        variables["LAUNCHPLANE_CONTROL_DATA_COMPOSE"] = "private/control-data.yaml"
     current = Path(".env")
     if current.is_file():
         for line in current.read_text().splitlines():
-            if line.startswith("LAUNCHPLANE_CONTROL_DATASET="):
-                variables["LAUNCHPLANE_CONTROL_DATASET"] = line.partition("=")[2]
+            key, _, value = line.partition("=")
+            if key in INSTALLED:
+                variables[key] = value
     write_file(current, "".join(f"{key}={value}\n" for key, value in variables.items()))
 
 
