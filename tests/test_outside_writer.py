@@ -491,6 +491,22 @@ def test_return_never_restarts_the_writer_unless_the_fence_reads_back_on_the_bot
     assert proxmox.replicas == 0
 
 
+def test_return_keeps_the_writer_stopped_if_the_fence_disappears_as_the_candidate_stops(tmp_path: Path) -> None:
+    proxmox = ProxmoxHost(tmp_path)
+    proxmox.replicas = 0
+    proxmox.candidates = "candidate-id"
+    stop_candidates = proxmox.stop_candidates
+
+    def remove_fence() -> bytes:
+        proxmox.fence_holds = False
+        return stop_candidates()
+
+    proxmox.stop_candidates = remove_fence
+    with pytest.raises(Refused, match="fence is no longer"):
+        returned(proxmox, tmp_path)
+    assert proxmox.replicas == 0
+
+
 def test_return_fences_the_bots_state_before_stopping_it_and_then_restarts_the_writer(tmp_path: Path) -> None:
     from launchplane.container_host import BOT_RETURNED
 
