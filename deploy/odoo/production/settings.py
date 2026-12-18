@@ -70,10 +70,13 @@ def write_file(path: Path, content: str) -> None:
     temporary.replace(path)
 
 
+def door_config(settings: Settings, template: Path) -> str:
+    return template.read_text().replace("@SITE@", https_host(settings["web_base_url"])).replace("@PROXY@", settings["proxy_address"])
+
+
 def prepare(settings: Settings, revision: str, image: str, watch_slot: str = "") -> None:
     origin = settings["web_base_url"]
-    nginx = Path("production/door.conf").read_text()
-    nginx = nginx.replace("@SITE@", https_host(origin)).replace("@PROXY@", settings["proxy_address"])
+    nginx = door_config(settings, Path("production/door.conf"))
     write_file(Path("private/production-sign-in.json"), json.dumps(settings))
     variables = {
         "COMPOSE_FILE": "compose.yaml:production/compose.yaml",
@@ -121,6 +124,8 @@ if __name__ == "__main__":
         requested_settings = read_settings(sys.argv[1])
         if sys.argv[2:] == ["--check-installed"]:
             require_unchanged(requested_settings)
+        elif sys.argv[2] == "--render-door":
+            sys.stdout.write(render_ports(door_config(requested_settings, Path(sys.argv[3])), 0))
         else:
             prepare(requested_settings, *sys.argv[2:])
     except SETTINGS_ERRORS:

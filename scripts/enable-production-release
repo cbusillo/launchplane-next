@@ -3,6 +3,7 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 checkout=$PWD
+tooling_revision=$(git rev-parse HEAD)
 installed=/opt/launchplane-odoo/deploy/odoo
 state=$installed/offline-backups
 runner=$state/runner
@@ -27,7 +28,8 @@ source=$state/release.git
 if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
 git -C "$source" fetch --no-tags "${LAUNCHPLANE_RELEASE_GIT:-https://github.com/cbusillo/launchplane-next.git}" "$revision"
 previous=$(mktemp -d "$state/enable-XXXXXXXX")
-trap 'rm -rf -- "$previous"' EXIT
+door_stage=$(mktemp -d "$state/door-XXXXXXXX")
+trap 'rm -rf -- "$previous" "$door_stage"' EXIT
 git -C "$source" archive "$revision" deploy/odoo | tar -xf - -C "$previous" --strip-components=2
 ./upgrade-offline --guard bash -euc "$(cat <<'INSTALL'
     install -d "$2"
@@ -37,9 +39,33 @@ git -C "$source" archive "$revision" deploy/odoo | tar -xf - -C "$previous" --st
     rm -rf "$2/previous"
     mv "$3" "$2/previous"
     printf '%s\n' "$4" > "$2/serving-revision"
+    printf '%s\n' "$6" > "$2/minimum-release-revision"
     install -m 0755 "$1/deploy/odoo/production/release" ../../production-release
     install -m 0644 "$1"/deploy/odoo/production/launchplane-production-release.{service,timer} /etc/systemd/system/
+
+    door=private/production-door.conf
+    template=$1/deploy/odoo/production/door.conf
+    staged=$5/door.conf
+    python3 "$1/deploy/odoo/production/settings.py" "$(<private/production-sign-in.json)" --render-door "$template" > "$staged"
+    digest=$(sha256sum "$staged")
+    setting=LAUNCHPLANE_DOOR_CONFIG=${digest%% *}
+    if ! cmp -s "$staged" "$door" || ! grep -Fxq "$setting" .env; then
+        docker compose run --rm --no-deps -v "$staged:/etc/nginx/conf.d/default.conf:ro" --entrypoint nginx door -t -q
+        sed "s/^LAUNCHPLANE_DOOR_CONFIG=.*/$setting/" .env > "$5/env"
+        cp -p "$door" "$5/previous-door"
+        cp -p .env "$5/previous-env"
+        mv "$staged" "$door"
+        mv "$5/env" .env
+        if ! docker compose up -d --no-deps --wait --wait-timeout 50 door; then
+            mv "$5/previous-door" "$door"
+            mv "$5/previous-env" .env
+            docker compose up -d --no-deps --wait --wait-timeout 50 door
+            exit 1
+        fi
+    else
+        docker compose up -d --no-deps --wait --wait-timeout 50 door
+    fi
 INSTALL
-)" bash "$checkout" "$runner" "$previous" "$revision"
+)" bash "$checkout" "$runner" "$previous" "$revision" "$door_stage" "$tooling_revision"
 systemctl daemon-reload
 systemctl enable --now launchplane-production-release.timer

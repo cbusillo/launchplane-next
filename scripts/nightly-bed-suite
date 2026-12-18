@@ -1,0 +1,91 @@
+#!/bin/zsh
+set -euo pipefail
+
+watch=/Volumes/Developer-Artifacts/task-evidence/direction/builder-watch
+nightly=/Volumes/Developer-Artifacts/task-evidence/launchplane-next/nightly-main
+checkout=/Volumes/Developer-Artifacts/worktrees/launchplane-next/nightly-main
+github=/Users/cbusillo/Developer/codex-skills/skills/github/scripts
+if [[ -z ${NIGHTLY_LOCKED:-} ]]; then
+    exec env NIGHTLY_LOCKED=1 lockf -t 0 "$watch/.nightly.lock" /bin/zsh "$0" "$@"
+fi
+
+exec >> "$watch/nightly-bed-suite.log" 2>&1
+echo "== $(date) nightly bed suite"
+cd "$checkout"
+git fetch -q origin
+git checkout -q --detach origin/main
+sha=$(git rev-parse HEAD)
+if [[ ! -x scripts/nightly-bed-suite ]]; then
+    echo "$sha is waiting for the pass-record release update on main."
+    exit 0
+fi
+ref=refs/heads/bed-suite-passed
+previous=$(git ls-remote --refs origin "$ref" | cut -f1)
+if [[ -n $previous ]]; then
+    git fetch -q --no-tags origin "$previous"
+fi
+if [[ -n $previous ]] && qualified=$(deploy/odoo/production/release --bed-pass-revision . "$previous") && [[ $qualified == "$sha" ]]; then
+    echo "$sha already passed; nothing to do"
+    exit 0
+fi
+
+run=$(mktemp -d "$nightly/nightly-run-XXXXXXXX")
+printf 'Nightly full bed suite for %s\n' "$sha" > "$run/asked.md"
+export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/registry.env"
+unset CHECK_TESTS
+out="$watch/launchplane-next-$(git rev-parse --short HEAD)-${run:t}"
+if ! OUT_TAG=${run:t} NO_CHECKER=1 uv run python -m tests.bed_booking prox-main /bin/zsh -es -- \
+    "$watch/run-check.sh" "$checkout" "$run/asked.md" "$nightly/beds.txt" <<'BOOKED' || [[ ! -s "$out/DONE" ]]; then
+uv run python - "$4" <<'PYTHON'
+from pathlib import Path
+from shlex import split
+import sys
+from tests.backup_fixture import Bed
+
+rows = Path(sys.argv[1]).read_text().splitlines()
+beds = [Bed(*split(row)) for row in rows if row.strip() and not row.startswith("#")]
+if len(beds) != 2 or beds[0].number == beds[1].number:
+    raise SystemExit("The nightly needs two distinct assigned beds.")
+for bed in beds:
+    bed.verify()
+PYTHON
+exec "$@"
+BOOKED
+    echo "FAILED $sha: $out"
+    exit 1
+fi
+record=$(python3 - "$out" "$sha" "${run:t}" <<'PYTHON'
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+out = Path(sys.argv[1])
+counts = Counter()
+for shard in sorted(out.glob("bed-*.args")):
+    expected = Counter(shard.read_text().splitlines())
+    if not expected:
+        continue
+    log = (out / shard.name.replace("bed-", "bed-full-").replace(".args", ".txt")).read_text()
+    results = re.findall(r"^(tests/test_bed_.*?::.*?) (PASSED|SKIPPED)(?: \(.*\))? \[ *[0-9]+%\]$", log, re.M)
+    if expected != Counter(node for node, _ in results):
+        raise SystemExit(f"{shard.name} did not report a pass or allowed skip for every assigned case.")
+    counts.update(outcome for _, outcome in results)
+if not counts["PASSED"]:
+    raise SystemExit("The nightly reported no passing bed cases.")
+print(sys.argv[2], sys.argv[3], counts.total(), counts["PASSED"], counts["SKIPPED"], 0)
+PYTHON
+)
+blob=$(printf '%s\n' "$record" | git hash-object -w --stdin)
+tree=$(printf '100644 blob %s\tbed-suite-pass\n' "$blob" | git mktree)
+parents=(-p "$sha")
+if [[ -n $previous ]] && ! git merge-base --is-ancestor "$previous" "$sha"; then
+    parents+=(-p "$previous")
+fi
+receipt=$(git -c user.name='Launchplane nightly' -c user.email='launchplane-nightly@users.noreply.github.com' \
+    commit-tree "$tree" "${parents[@]}" -m "Full bed suite passed for $sha")
+if ! "$github/git-push-as-bot" --worktree "$checkout" origin "$receipt:$ref"; then
+    echo "FAILED $sha: the passed marker was not published."
+    exit 1
+fi
+echo "PASSED $sha: $out"
