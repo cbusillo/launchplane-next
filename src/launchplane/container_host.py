@@ -65,6 +65,7 @@ from launchplane.docker_answers import (
     ContainerHostError,
     ContainerHostRefused,
     DockerContainerDetails,
+    DockerVolumeSummary,
     InventoryDeadline,
     Listed,
     Part,
@@ -830,8 +831,17 @@ class ContainerHost:
         return self.ensure_testing_egress(container, BOT_ENDPOINTS, stopped_bot=True)
 
     def is_returned(self, product: str) -> bool:
-        fenced = ["sh", "-c", '[ -e "$0" ]', str(BOT_RETURNED)]
-        return self.run_on_bot_state(production_bot_volume(product), fenced, writing=False) == 0
+        name = production_bot_volume(product)
+        with attempting(f"Reading the returned bot state {name}", self.address):
+            try:
+                volume = self.client.volumes.get(name)
+            except NotFound:
+                return False
+            found = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "returned bot volume")
+            if found.labels.get(TESTING_STATE) != product or found.driver != "local" or found.options:
+                return False
+        fenced = ["sh", "-c", '[ -f "$0" ]', str(BOT_RETURNED)]
+        return self.run_on_bot_state(name, fenced, writing=False) == 0
 
     # A production bot on an emptied volume would serve the live identity without the state it moved with.
     def require_bot_files(self, volume: str) -> None:

@@ -28,6 +28,7 @@ from odoo.tools import SQL
 from pydantic import ValidationError as PayloadError
 from requests import Response
 
+import launchplane.container_host as container_host
 import launchplane.git_host as git_host
 import launchplane.instance as instance
 from launchplane.act import HostBackupWaiting, OutsideWriterWaiting, RefreshWaiting, Stopped, Take
@@ -1091,6 +1092,79 @@ class TestReleaseReviews(HttpCase):
             host = self.env["launchplane.host"].create({"name": "retire-fixture"})
         release["lane_id"].write({"host_id": host.id})
         return release
+
+    def test_the_director_can_retire_a_returned_live_bot_without_visit_logs(self) -> None:
+        self._retire_returned_bot(Stands.DONE)
+
+    def test_the_director_can_retire_a_bot_returned_while_its_release_waited_for_backup(self) -> None:
+        self._retire_returned_bot(Stands.FAILED)
+
+    def _retire_returned_bot(self, stands: Stands) -> None:
+        director = self._director()
+        self.product.with_user(director).write({"production_use": PRELAUNCH})
+        release = self._served_rehearsal()
+        description = {"single_instance": True, "health_path": "/health", "port": 8787}
+        self.product.write({"description": description, "production_use": LIVE})
+        outcome = Outcome.SWITCHED if stands == Stands.DONE else Outcome.PUBLIC_CHECK_FAILED
+        release.write(
+            {
+                "accepted_description": description,
+                "stands": stands,
+                "answer": {"outcome": outcome, "build": BUILD},
+                "host_id": release["lane_id"]["host_id"].id,
+            }
+        )
+        self._sign_in(director)
+        response = self._retire(release)
+        self.assertEqual(response.status_code, 202, response.text)
+        name = str(self.product.name)
+        request = records(self.env, MoveRequest).browse(int(response.headers["Location"].rsplit("/", 1)[-1]))
+        store = RequestStore(self.env.registry, Gate(process_secrets), host_id=request["host_id"].id)
+        taken = store.take_up(request.ids[0])
+        if not taken:
+            raise AssertionError("The retirement did not reach the worker.")
+        host, proxy = Mock(), Mock()
+        lanes = BedLanes(host, proxy, store)
+        retire = partial(
+            lanes.retire, name, "production", witness=Witness(generation=str(request.generation), attempt=taken.attempt)
+        )
+        address = instance.web_address_of(name, "production")
+        mounted = instance.Mount(source=instance.production_bot_volume(name), path=container_host.BOT_STATE)
+        stopped = self.production_source.model_copy(
+            update={
+                "build": BUILD,
+                "generation": release.generation,
+                "data_set": None,
+                "state": InstanceState.STOPPED,
+                "mounts": (mounted,),
+            }
+        )
+        inventory = instance.OnHost([stopped], [], [])
+        host.read.return_value = inventory
+        proxy.read.return_value = instance.ProxySeen(
+            True,
+            True,
+            {address: WrittenRoute(stopped.container, datetime.now(UTC), "bot route", str(release.generation), private=True)},
+            {address: LoadedRoute(stopped.container, RouteStatus.ENABLED, private=True)},
+        )
+        host.is_returned.return_value = False
+        with cast(TestCase, self).assertRaisesRegex(Stopped, "returned"):
+            retire()
+        host.is_returned.return_value = True
+        inventory.instances[:] = [stopped.model_copy(update={"state": InstanceState.RUNNING})]
+        with cast(TestCase, self).assertRaisesRegex(Stopped, "stopped"):
+            retire()
+        proxy.edit.assert_not_called()
+        inventory.instances[:] = [stopped]
+        proxy.edit.side_effect = lambda *_args, **_kwargs: setattr(proxy.read, "return_value", instance.ProxySeen(True, True))
+        host.retire_instance.side_effect = lambda _container, _by: inventory.instances.clear()
+        result = retire()
+        self.assertEqual(result.outcome, Outcome.RETIRED)
+        host.read_log_since.assert_not_called()
+        host.open_guest_backup.assert_not_called()
+        host.delete_data_set.assert_not_called()
+        self.assertFalse(inventory.instances)
+        self.assertIsNone(proxy.read().route_of(address).file)
 
     def test_retirement_rechecks_use_and_backup_then_keeps_the_data_for_a_new_rehearsal(self) -> None:
         director = self._director()

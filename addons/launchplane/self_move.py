@@ -33,7 +33,7 @@ from launchplane.bot_handoff import (
     stopped_files,
     take_outside_state,
 )
-from launchplane.container_host import ContainerHost
+from launchplane.container_host import BOT_STATE, ContainerHost
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, ReplicaDamaged
 from launchplane.gate import Answer
@@ -51,6 +51,7 @@ from launchplane.instance import (
     Unread,
     Verdict,
     data_volume_name,
+    production_bot_volume,
     web_address_of,
 )
 from launchplane.judge import Judgement, Work, serving_data_set
@@ -97,7 +98,7 @@ from .backups import (
 )
 from .reports import PRELAUNCH
 from .requests import PREVIEW, MoveRequest, records, with_history
-from .store import RequestStore, retirement_source
+from .store import RequestStore, is_bot_release, retirement_source
 
 
 class InvitationRefresh(RefreshWaiting):
@@ -198,30 +199,57 @@ class BedLanes(Lanes):
             raise Stopped("Production retirement always keeps the data.")
         with self.retirement_permission(product, witness.generation) as (original, row):
             registration = original["product_id"].id
-            data = self.store.checked_data(original)
+            bot = is_bot_release(original)
+            data = None if bot else self.store.checked_data(original)
             expected = original.generation, original.build, data
             removed = removed_production_route(row)
         read, judge = self.judging(product, lane, self.store.product(product), Work.RETIRE)
         before = read()
-        active = before.active
-        if before.route.file is not None:
-            if not active or active.other_image or (active.generation, active.build, active.data_set) != expected:
-                raise Stopped("Production does not match the Prelaunch release being retired.")
-            if data:
-                self.require_retirement_copy(registration, active, before, witness)
-        elif not removed:
+        if before.route.file is None and not removed:
             raise Stopped("The production route could not be confirmed.")
+        if bot:
+            self.confirm_returned_bot(before, expected)
+        elif before.route.file is not None:
+            self.confirm_rehearsal(before, expected, registration, witness)
 
         def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Step[RetireResult] | StepBack:
             current = judged.lane
+            if bot and any(part.state is not InstanceState.STOPPED for part in (*current.instances, *current.background_services)):
+                raise Stopped("Confirm every production bot container has stopped before retirement.")
             if current.route.file is not None and current.route.installed != before.route.installed:
                 raise Stopped("The production route changed before retirement.")
             step = decide_retire(judged, None, done, cancel)
             return retirement_step(current, data, step)
 
-        return settle(read, judge, decide, partial(self.take_retirement, before), witness)
+        return settle(read, judge, decide, partial(self.take_retirement, before, bot), witness)
 
-    def take_retirement(self, lane: LaneReading, action: Action, by: Witness) -> HostEvent:
+    def confirm_rehearsal(
+        self, lane: LaneReading, expected: tuple[str, str, str | None], registration: int, witness: Witness
+    ) -> None:
+        active = lane.active
+        if not active or active.other_image or (active.generation, active.build, active.data_set) != expected:
+            raise Stopped("Production does not match the Prelaunch release being retired.")
+        if active.data_set:
+            self.require_retirement_copy(registration, active, lane, witness)
+
+    def confirm_returned_bot(self, lane: LaneReading, expected: tuple[str, str, str | None]) -> None:
+        if not self.scratch.is_returned(lane.product):
+            raise Stopped("Confirm the production bot was returned to its outside writer.")
+        if lane.route.file is None:
+            return
+        active = next((part for part in lane.instances if part.container == lane.route.written), None)
+        if (
+            not active
+            or active.other_image
+            or (active.generation, active.build, active.data_set) != expected
+            or not lane.route.private
+        ):
+            raise Stopped("Production does not match the private bot release being retired.")
+        volume = production_bot_volume(lane.product)
+        if not any(mount.path == BOT_STATE and mount.source == volume for mount in active.mounts):
+            raise Stopped("Confirm the production state volume of the bot being retired.")
+
+    def take_retirement(self, lane: LaneReading, bot: bool, action: Action, by: Witness) -> HostEvent:
         if isinstance(action, SetAside):
             self.scratch.mark_set_aside(lane.product, lane.lane, action.data_set, action.generation)
             return action
@@ -229,7 +257,8 @@ class BedLanes(Lanes):
             return self.take(action, by)
         from .preview_idle import confirm_quiet_production
 
-        confirm_quiet_production(self.scratch, lane)
+        if not bot:
+            confirm_quiet_production(self.scratch, lane)
         with self.retirement_permission(lane.product, by.generation):
             return self.take(action, by)
 
