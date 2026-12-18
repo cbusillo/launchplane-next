@@ -59,7 +59,7 @@ def test_release_needs_person_pages_while_sign_in_still_answers(tmp_path: Path) 
         status.read.return_value = b"<!doctype html><h1>Release needs a person</h1>"
         assert watch_once(ADDRESS, state, WEBHOOK)
         post.assert_called_once_with(WEBHOOK, "Launchplane public address", Outcome.DOWN, link=ADDRESS + CONTROL_PRODUCT_PAGE)
-        assert connection.return_value.request.call_args_list.count(call("GET", "/launchplane/release-status")) == 2
+        assert connection.return_value.request.call_args_list.count(call("GET", "/launchplane/release-status", headers={})) == 2
 
 
 @pytest.mark.parametrize("error", [TimeoutError, HTTPException, 502])
