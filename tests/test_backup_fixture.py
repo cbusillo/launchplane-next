@@ -1,3 +1,4 @@
+import socket
 from dataclasses import replace
 from uuid import UUID
 
@@ -50,10 +51,9 @@ def test_reallocated_bed_refuses_a_stale_row(helper: str, monkeypatch: pytest.Mo
         bed(300).verify()
 
 
-@pytest.mark.parametrize("matches", [True, False])
-def test_bed_returns_only_dns_addresses_that_match_the_guests(matches: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("scratch_dns", ["192.0.2.2", "192.0.2.1", None])
+def test_bed_returns_only_dns_addresses_that_match_the_guests(scratch_dns: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
     assigned = bed(300)
-    addresses = {"lp-tb300.shiny": "192.0.2.1", assigned.address: "192.0.2.2" if matches else "192.0.2.1"}
 
     def observe(shell: list[str], command: str) -> str:
         if backup_fixture.ALLOCATION in command:
@@ -62,10 +62,18 @@ def test_bed_returns_only_dns_addresses_that_match_the_guests(matches: bool, mon
             return "lp-tb300\n192.0.2.1"
         return "lp-tb300-host\n192.0.2.2"
 
+    def resolve_host(name: str) -> str:
+        if name != assigned.address:
+            return "192.0.2.1"
+        if scratch_dns is None:
+            raise socket.gaierror(socket.EAI_NONAME, "name not found")
+        return scratch_dns
+
     monkeypatch.setattr(backup_fixture, "on_bed", observe)
-    monkeypatch.setattr(backup_fixture.socket, "gethostbyname", addresses.__getitem__)
-    if matches:
-        assert assigned.verify() == addresses
+    monkeypatch.setattr(backup_fixture.socket, "gethostbyname", resolve_host)
+    if scratch_dns == "192.0.2.2":
+        assert assigned.verify() == {"lp-tb300.shiny": "192.0.2.1", assigned.address: scratch_dns}
         return
-    with pytest.raises(ValueError, match=f"scratch {assigned.scratch} did not prove bed"):
+
+    with pytest.raises(ValueError, match=assigned.address if scratch_dns is None else "did not prove bed"):
         assigned.verify()

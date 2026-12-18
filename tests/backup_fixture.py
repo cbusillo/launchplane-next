@@ -23,6 +23,13 @@ def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> s
     return subprocess.check_output([*shell, command], input=given, text=True).strip()  # noqa: S603
 
 
+def resolve_bed_address(name: str) -> str:
+    try:
+        return socket.gethostbyname(name)
+    except socket.gaierror as error:
+        raise ValueError(f"Could not resolve {name} while verifying the bed.") from error
+
+
 def people_site() -> str:
     return os.environ.get("LAUNCHPLANE_TEST_WEBSITE") or "people-watch-site"
 
@@ -116,7 +123,7 @@ class Bed:
             if len(proof) < 2 or proof[0] != hostname:
                 raise ValueError(f"{role} {helper} did not prove bed {number}.")
             name = f"{hostname}.shiny"
-            address = socket.gethostbyname(name)
+            address = resolve_bed_address(name)
             if address not in proof[1].split():
                 raise ValueError(f"{role} {helper} did not prove bed {number}.")
             addresses[name] = address

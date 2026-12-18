@@ -21,7 +21,7 @@ from uuid import uuid4
 import pytest
 
 from launchplane.proxy import PRODUCT_HTTPS_PORT
-from tests.backup_fixture import BED_ADDRESSES, BED_ALLOCATION, BED_BEARER_FILE, Bed
+from tests.backup_fixture import BED_ADDRESSES, BED_BEARER_FILE, Bed
 from tests.watch import control_data_command
 
 LAUNCHPLANE_URL = os.environ.get("LAUNCHPLANE_URL", "")
@@ -67,7 +67,7 @@ def bed_addresses() -> dict[str, str]:
     if (saved := os.getenv(BED_ADDRESSES)) and not os.getenv(BED_BEARER_FILE):
         addresses: dict[str, str] = json.loads(saved)
         return addresses
-    if os.getenv(BED_ALLOCATION) and (urlsplit(LAUNCHPLANE_URL).hostname or "").startswith("lp-tb"):
+    if (urlsplit(LAUNCHPLANE_URL).hostname or "").startswith("lp-tb"):
         return exported_bed_addresses(Bed.from_env(dict(os.environ)))
     return {}
 

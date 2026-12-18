@@ -56,25 +56,24 @@ def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch
             bed.bed_control_opener.cache_clear()
 
 
-def test_a_reallocated_exported_bed_is_refused_before_connecting(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(BED_ALLOCATION, "fixture-allocation")
+@pytest.mark.parametrize("label", ["00000000-0000-4000-8000-000000000001", ""])
+def test_an_unverified_exported_bed_is_refused_before_connecting(label: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(BED_ALLOCATION, label)
     monkeypatch.setenv(BED_BEARER_FILE, "/fixture/key")
     monkeypatch.setenv("LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
-    monkeypatch.setenv("LAUNCHPLANE_CONTROL_SHELL", "fixture-control")
-    monkeypatch.setenv("LAUNCHPLANE_SCRATCH_SHELL", "fixture-scratch")
-    monkeypatch.setenv("LAUNCHPLANE_SCRATCH_ADDRESS", "scratch.invalid")
+    monkeypatch.setenv("LAUNCHPLANE_CONTROL_SHELL", "lp-control-tb300")
+    monkeypatch.setenv("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch-tb300")
+    monkeypatch.setenv("LAUNCHPLANE_SCRATCH_ADDRESS", "lp-tb300-host.shiny")
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv(BED_ADDRESSES, '{"lp-tb300.shiny": "192.0.2.1"}')
     monkeypatch.setattr(bed, "LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
-    verify = Mock(side_effect=ValueError("the allocation changed"))
-    monkeypatch.setattr(backup_fixture.Bed, "verify", verify)
+    monkeypatch.setattr(backup_fixture, "on_bed", Mock(return_value="00000000-0000-4000-8000-000000000002"))
     connect = Mock(side_effect=RuntimeError("unverified connection"))
     monkeypatch.setattr(socket, "create_connection", connect)
 
-    with pytest.raises(ValueError, match="the allocation changed"):
+    with pytest.raises(ValueError, match="allocation label"):
         bed.ask("/running")
 
-    verify.assert_called_once()
     connect.assert_not_called()
 
 
@@ -145,7 +144,7 @@ def test_preparing_attachment_keeps_progress_out_of_shell_exports(
     docker_address = f"tcp://{address}:2396"
 
     def read_bed(_shell: list[str], command: str) -> str:
-        if "then echo approved;" in command:
+        if "/approved" in command:
             return "approved" if already_attached else ""
         if command.endswith("/address"):
             return docker_address
