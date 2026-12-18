@@ -11,7 +11,7 @@ from urllib.parse import urlunsplit
 import pytest
 
 from tests import backup_fixture, bed, bed_setup
-from tests.backup_fixture import BED_ADDRESSES
+from tests.backup_fixture import BED_ADDRESSES, BED_ALLOCATION, BED_BEARER_FILE
 
 
 def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -36,6 +36,7 @@ def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch
 
         monkeypatch.setattr(socket, "getaddrinfo", resolve_numeric_only)
         monkeypatch.setattr(bed, "LAUNCHPLANE_URL", origin("control.invalid"))
+        monkeypatch.delenv(BED_BEARER_FILE, raising=False)
         monkeypatch.setenv(BED_ADDRESSES, json.dumps({"control.invalid": "127.0.0.1", "scratch.invalid": "127.0.0.1"}))
         monkeypatch.setenv("no_proxy", "*")
         bed.bed_control_opener.cache_clear()
@@ -51,6 +52,28 @@ def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch
             server.shutdown()
             thread.join()
             bed.bed_control_opener.cache_clear()
+
+
+def test_a_reallocated_exported_bed_is_refused_before_connecting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(BED_ALLOCATION, "fixture-allocation")
+    monkeypatch.setenv(BED_BEARER_FILE, "/fixture/key")
+    monkeypatch.setenv("LAUNCHPLANE_URL", "http://control.invalid:8701")
+    monkeypatch.setenv("LAUNCHPLANE_CONTROL_SHELL", "fixture-control")
+    monkeypatch.setenv("LAUNCHPLANE_SCRATCH_SHELL", "fixture-scratch")
+    monkeypatch.setenv("LAUNCHPLANE_SCRATCH_ADDRESS", "scratch.invalid")
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv(BED_ADDRESSES, '{"control.invalid": "192.0.2.1"}')
+    monkeypatch.setattr(bed, "LAUNCHPLANE_URL", "http://control.invalid:8701")
+    verify = Mock(side_effect=ValueError("the allocation changed"))
+    monkeypatch.setattr(backup_fixture.Bed, "verify", verify)
+    connect = Mock(side_effect=RuntimeError("unverified connection"))
+    monkeypatch.setattr(socket, "create_connection", connect)
+
+    with pytest.raises(ValueError, match="the allocation changed"):
+        bed.ask("/running")
+
+    verify.assert_called_once()
+    connect.assert_not_called()
 
 
 @pytest.mark.parametrize("reads", [["present"], ["", "previous-data"], ["", "", "old-website testing"]])

@@ -14,6 +14,8 @@ from launchplane.storage import DATA
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 ALLOCATION = "/etc/launchplane-bed-allocation"
 BED_ADDRESSES = "LAUNCHPLANE_TEST_BED_ADDRESSES"
+BED_ALLOCATION = "LAUNCHPLANE_BED_ALLOCATION"
+BED_BEARER_FILE = "LAUNCHPLANE_TEST_BEARER_FILE"
 
 
 def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> str:
@@ -66,7 +68,7 @@ class Bed:
             env["LAUNCHPLANE_CONTROL_SHELL"],
             env["LAUNCHPLANE_SCRATCH_SHELL"],
             env["LAUNCHPLANE_SCRATCH_ADDRESS"],
-            env.get("LAUNCHPLANE_BED_ALLOCATION", ""),
+            env.get(BED_ALLOCATION, ""),
         )
 
     @property
@@ -87,7 +89,7 @@ class Bed:
             "LAUNCHPLANE_SCRATCH_SHELL": self.scratch,
             "LAUNCHPLANE_SCRATCH_ADDRESS": self.address,
             "LAUNCHPLANE_STORAGE_DATASET": self.root,
-            "LAUNCHPLANE_BED_ALLOCATION": self.label,
+            BED_ALLOCATION: self.label,
         }
 
     def verify(self) -> dict[str, str]:

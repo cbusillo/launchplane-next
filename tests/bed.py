@@ -21,7 +21,7 @@ from uuid import uuid4
 import pytest
 
 from launchplane.proxy import PRODUCT_HTTPS_PORT
-from tests.backup_fixture import BED_ADDRESSES
+from tests.backup_fixture import BED_ADDRESSES, BED_ALLOCATION, BED_BEARER_FILE, Bed
 from tests.watch import control_data_command
 
 LAUNCHPLANE_URL = os.environ.get("LAUNCHPLANE_URL", "")
@@ -54,9 +54,22 @@ def on_scratch_with_bytes(command: str, given: bytes) -> str:
     return subprocess.run([*SCRATCH_SHELL, command], input=given, capture_output=True, check=True).stdout.decode()  # noqa: S603
 
 
+@cache
+def exported_bed_addresses(bed: Bed) -> dict[str, str]:
+    return bed.verify()
+
+
+def bed_addresses() -> dict[str, str]:
+    if (saved := os.getenv(BED_ADDRESSES)) and not os.getenv(BED_BEARER_FILE):
+        addresses: dict[str, str] = json.loads(saved)
+        return addresses
+    if os.getenv(BED_ALLOCATION):
+        return exported_bed_addresses(Bed.from_env(dict(os.environ)))
+    return {}
+
+
 def dial_bed_address(connection: http.client.HTTPConnection) -> http.client.HTTPConnection:
-    addresses: dict[str, str] = json.loads(os.getenv(BED_ADDRESSES) or "{}")
-    if not (address := addresses.get(connection.host)):
+    if not (address := bed_addresses().get(connection.host)):
         return connection
 
     def connect(endpoint: tuple[str, int], timeout: float | None, source: tuple[str, int] | None) -> socket.socket:
@@ -90,7 +103,7 @@ def ask(
     if bearer := os.environ.get("LAUNCHPLANE_TEST_BEARER"):
         headers["Authorization"] = f"Bearer {bearer}"
     request = urllib.request.Request(f"{LAUNCHPLANE_URL}{path}", data=data, headers=headers)  # noqa: S310
-    open_request = bed_control_opener().open if os.getenv(BED_ADDRESSES) else urllib.request.urlopen
+    open_request = bed_control_opener().open if bed_addresses() else urllib.request.urlopen
     try:
         with open_request(request, timeout=timeout) as response:
             answer = json.loads(response.read())
