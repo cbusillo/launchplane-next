@@ -141,8 +141,7 @@ def state_in_snapshots(host: Host, guest: str, state: str) -> tuple[Path, PurePo
 
 
 # The service's own settings say which image it runs and which state folder it writes. hand-over stops the writer only
-# when both name Discord Blue and the folder given, and return changes nothing unless the service runs Discord Blue, so a
-# wrong --service never stops another service, hands over files Discord Blue still writes, or starts the wrong one.
+# only when both match, and return checks the same pair before starting the writer again.
 def writer_state_folder(host: Host, guest: str, service: str) -> str:
     quoted = shlex.quote(service)
     image = host.text(guest, f"docker service inspect --format '{{{{.Spec.TaskTemplate.ContainerSpec.Image}}}}' {quoted}")
@@ -375,7 +374,7 @@ def require_same_bot(host: Host, control: str, bot: str, product: str, folder: s
 def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
     service = service_name(host, writer, arguments.service)
-    writer_state_folder(host, writer, service)
+    require_writer_of(host, writer, service, arguments.state)
     folder, product = arguments.folder.rstrip("/"), arguments.product
     require_same_bot(host, control, bot, product, folder)
     stamp = int(time.time())
@@ -443,8 +442,8 @@ def parsed(argv: Sequence[str]) -> argparse.Namespace:
         command.add_argument("--folder", required=True, help="the outside-writer folder inside the control guest")
         command.add_argument("--bot-guest", required=True, help="Proxmox ID of the bot's production guest")
         command.add_argument("--product", required=True, type=product_name)
+        command.add_argument("--state", required=True, help="the writer's state folder inside its guest")
     over = commands.choices["hand-over"]
-    over.add_argument("--state", required=True, help="the writer's state folder inside its guest")
     over.add_argument("--deploys-held", action="store_true", help="every deployment that could restart the writer is held")
     over.add_argument("--worker-owner", default=WORKER_OWNER, type=numeric_owner)
     back = commands.choices["return"]
