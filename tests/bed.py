@@ -290,13 +290,13 @@ class UnexpectedAnswer(Exception):
     pass
 
 
-def read_running(*, complete: bool = False) -> dict[str, Any]:
-    deadline = time.monotonic() + 60
+def read_running(*, complete: bool = False, seconds: float = 60) -> dict[str, Any]:
+    deadline = time.monotonic() + seconds
     problem = "The read deadline expired."
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             status, body = ask("/running", timeout=min(25, remaining))
-        except (TimeoutError, urllib.error.URLError) as error:
+        except (TimeoutError, urllib.error.URLError, json.JSONDecodeError) as error:
             problem = str(error)
         else:
             if status == 200 and not (complete and body.get("host_errors")):

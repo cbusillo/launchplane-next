@@ -139,6 +139,7 @@ class PretendHost:
             generation=generation,
             settings_revision=target.settings_revision,
             size_mark=target.run.size_mark,
+            events=target.run.events,
             mounts=() if files is None or path is None else (Mount(source=files, path=path),),
         )
 
@@ -708,7 +709,12 @@ class PretendProxy:
 
     def why_web_address_fails(self, web_address: str, container: str, port: int = 80, health_path: str = "/") -> PageFailure | None:
         self.asked.append((web_address, health_path))
-        if self.loaded.get(web_address) != LoadedRoute(container, RouteStatus.ENABLED, port=port):
+        route = self.loaded.get(web_address)
+        if not isinstance(route, LoadedRoute) or (route.container, route.status, route.port) != (
+            container,
+            RouteStatus.ENABLED,
+            port,
+        ):
             return PageFailure(PageState.WRONG, "The visitor reached a different instance or port.")
         return PageFailure(PageState.DOWN, why) if (why := self.not_answering.get(web_address)) else None
 

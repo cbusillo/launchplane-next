@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME
 from launchplane.storage import DATA
-from tests.backup_fixture import DEPLOY, Bed, on_bed
+from tests.backup_fixture import DEPLOY, Bed, on_bed, people_site, require_clean_bed
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
@@ -158,6 +158,11 @@ def deployed_settings(
 ) -> dict[str, str]:
     if not env.get("LAUNCHPLANE_URL") or not env.get("LAUNCHPLANE_SCRATCH_ADDRESS"):
         raise ValueError("Set the assigned control URL and scratch address before setting up the bed tests.")
+    peer = shlex.split(env.get("LAUNCHPLANE_ATTACHED_SCRATCH_SHELL", ""))
+    scratches = [scratch, peer] if peer and peer != scratch else [scratch]
+    website = people_site()
+    require_clean_bed(control, scratches, website)
+
     names = deploy(env)
     for role in ("LAUNCHPLANE_CONTROL_CONTAINER", "LAUNCHPLANE_WORKER_CONTAINER"):
         command = shlex.join(["docker", "exec", names[role], "printenv", "LAUNCHPLANE_FIRST_START_PROBE"])
@@ -166,10 +171,8 @@ def deployed_settings(
     worker = names["LAUNCHPLANE_WORKER_CONTAINER"]
     paired = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_DEFAULT_HOST"]))
     docker_address = prepare_paired_host(control, scratch, env["LAUNCHPLANE_SCRATCH_ADDRESS"], paired)
-    replace_legacy_bed_proxy(scratch)
-    peer = shlex.split(env.get("LAUNCHPLANE_ATTACHED_SCRATCH_SHELL", ""))
-    if peer and peer != scratch:
-        replace_legacy_bed_proxy(peer)
+    for host in scratches:
+        replace_legacy_bed_proxy(host)
     record_bed_proxmox(control, scratch, env, docker_address)
     storage = on_bed(control, shlex.join(["docker", "exec", worker, "printenv", "LAUNCHPLANE_STORAGE_DATASET"]))
     if not storage:
@@ -193,7 +196,7 @@ def deployed_settings(
             "LAUNCHPLANE_VISITOR_URL": visitor,
             "LAUNCHPLANE_STORAGE_DATASET": storage,
             "LAUNCHPLANE_TEST_DOCKER_PORT": str(urlsplit(docker_address).port),
-            "LAUNCHPLANE_TEST_WEBSITE": env.get("LAUNCHPLANE_TEST_WEBSITE") or "people-watch-site",
+            "LAUNCHPLANE_TEST_WEBSITE": website,
             "LAUNCHPLANE_ATTACHED_HOST": env.get("LAUNCHPLANE_ATTACHED_HOST", paired),
             "LAUNCHPLANE_ATTACHED_SCRATCH_SHELL": env.get("LAUNCHPLANE_ATTACHED_SCRATCH_SHELL", shlex.join(scratch)),
             "LAUNCHPLANE_ATTACHED_SCRATCH_ADDRESS": env.get(
@@ -266,7 +269,12 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
         if command[:1] == ["--"]:
             command = command[1:]
         if command:
-            return subprocess.run(command, env=env | settings, check=False).returncode  # noqa: S603
+            result = subprocess.run(command, env=env | settings, check=False)  # noqa: S603
+            if result.returncode == 0:
+                from tests.bed import read_running
+
+                read_running(complete=True, seconds=20)
+            return result.returncode
         token = settings.pop("LAUNCHPLANE_TEST_BEARER")
         with NamedTemporaryFile(mode="w", prefix="launchplane-bed-", delete=False) as stream:
             bearer_file = Path(stream.name)
@@ -285,4 +293,7 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (RuntimeError, AssertionError) as error:
+        sys.exit(str(error))

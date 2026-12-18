@@ -52,6 +52,7 @@ from launchplane.docker_answers import (
     DOCKER_NETWORK,
     DOCKER_SYSTEM_TIME,
     DOCKER_VOLUME_LIST,
+    EVENTS_LABEL,
     GATEWAY_MODE_OPTION,
     GENERATION_LABEL,
     INSTANCE_LABEL,
@@ -778,7 +779,10 @@ class ContainerHost:
         networks, run = [LANE_NETWORK] if use is None else [LANE_NETWORK, use.network], target.run
         files = {} if use is None or use.files is None or run.files is None else {use.files: run.files}
         options = part_options(target, container, part, networks, [*run.command] or None)
-        stamped = replace(options, labels=options.labels | stamp_of(generation), volumes=files, user=run.user)
+        labels = options.labels | stamp_of(generation)
+        if part == "web" and run.events:
+            labels[EVENTS_LABEL] = "true"
+        stamped = replace(options, labels=labels, volumes=files, user=run.user)
         if part == "web" and run.limit and run.size_mark:
             stamped = replace(stamped, limit=run.limit, labels=stamped.labels | {SIZE_LABEL: run.size_mark})
         return replace(stamped, environment=dict(run.environment))

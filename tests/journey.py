@@ -17,7 +17,8 @@ from uuid import uuid4
 from launchplane.guest_backup import Archive
 from launchplane.instance import web_address_of
 from launchplane.odoo import SERVER
-from tests.bed import LAUNCHPLANE_URL, on_scratch, read_page, request_ended
+from tests.backup_fixture import people_site, require_clean_bed
+from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, on_scratch, read_page, request_ended
 from tests.bed_odoo import retire_with_its_data
 from tests.journey_api import JourneyAPI, Receipt, oid, ticket
 from tests.journey_git import FixtureGit, wait_for
@@ -418,6 +419,7 @@ def main() -> None:
     github = Path(settings["github_helper"])
     if args.preflight:
         host.preflight()
+        require_clean_bed(CONTROL_SHELL, [SCRATCH_SHELL], people_site())
         for key in ("odoo_repo", "site_repo"):
             FixtureGit(github, settings[key], "lp-journey-preflight", receipt)
         if not merge_is_clear():
@@ -429,6 +431,7 @@ def main() -> None:
         if args.retry_package_cleanup:
             retry_package_cleanup(github, settings, args.retry_package_cleanup, receipt)
             return
+        require_clean_bed(CONTROL_SHELL, [SCRATCH_SHELL], people_site())
         pass_for(github, settings, host, receipt, odoo=True)
         pass_for(github, settings, host, receipt, odoo=False)
 
