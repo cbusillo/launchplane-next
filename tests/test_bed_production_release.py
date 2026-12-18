@@ -78,8 +78,14 @@ def check_door(session: requests.Session, change: str) -> None:
 
 
 def release_status_refuses_marker(door: requests.Session) -> bool:
-    status = door.get(URL + "/launchplane/release-status", timeout=10)
-    return status.status_code == 503 and "no recorded full bed-suite pass" in status.text
+    url = URL + "/launchplane/release-status"
+    status = door.get(url, timeout=10)
+    if not status.headers.get("X-Launchplane-Release-Wait"):
+        return False
+    browser_status = door.get(url, headers={"Accept": "text/html"}, timeout=10)
+    assert status.status_code == browser_status.status_code == 200
+    assert "bed-suite" in browser_status.text and browser_status.text != status.text
+    return True
 
 
 def test_tip_release_keeps_data_and_recovers_after_every_interruption(door: requests.Session) -> None:

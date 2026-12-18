@@ -111,10 +111,6 @@ fi
 rm -f "$refusal"
 is_on_main "$revision" "$main" || exit 0
 if [[ $revision == "$current" ]]; then exit 0; fi
-if [[ -f $runner/minimum-release-revision ]] && ! is_on_main "$(<"$runner/minimum-release-revision")" "$revision"; then
-    echo "Release waits: $revision predates the enabled release protection." >&2
-    exit 0
-fi
 if [[ -f $state/rejected-production ]] && [[ $(<"$state/rejected-production") == "$revision" ]]; then exit 0; fi
 if [[ -f $state/preflight-refused ]]; then
     read -r refused serving minimum < "$state/preflight-refused"

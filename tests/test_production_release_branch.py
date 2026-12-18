@@ -147,7 +147,7 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
     ):
         git(remote, "update-ref", PASSED, marker)
         result = subprocess.run([release], capture_output=True, text=True, check=True)  # noqa: S603
-        assert "no recorded full bed-suite pass" in result.stderr
+        assert marker in result.stderr and "bed-suite" in result.stderr
         assert status.is_file() and not visits.exists() and not selected.exists()
     git(remote, "update-ref", PASSED, good)
     monkeypatch.setenv("SERVING", tip)
@@ -155,12 +155,6 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
     assert not visits.exists() and not selected.exists()
 
     monkeypatch.setenv("SERVING", serving)
-    floor = runner / "minimum-release-revision"
-    floor.write_text(tip)
-    subprocess.run([release], check=True)  # noqa: S603
-    assert not visits.exists() and not selected.exists()
-    floor.write_text(passed)
-
     monkeypatch.setenv("MOVE_MARKER_AFTER_PULL", outside)
     subprocess.run([release], check=True)  # noqa: S603
     assert visits.read_text().splitlines() == [passed]

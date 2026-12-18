@@ -1,10 +1,10 @@
 #!/bin/zsh
 set -euo pipefail
 
-watch=/Volumes/Developer-Artifacts/task-evidence/direction/builder-watch
+watch=${0:A:h}
 nightly=/Volumes/Developer-Artifacts/task-evidence/launchplane-next/nightly-main
 checkout=/Volumes/Developer-Artifacts/worktrees/launchplane-next/nightly-main
-github=/Users/cbusillo/Developer/codex-skills/skills/github/scripts
+github=$HOME/Developer/codex-skills/skills/github/scripts
 if [[ -z ${NIGHTLY_LOCKED:-} ]]; then
     exec env NIGHTLY_LOCKED=1 lockf -t 0 "$watch/.nightly.lock" /bin/zsh "$0" "$@"
 fi
@@ -54,7 +54,11 @@ BOOKED
     echo "FAILED $sha: $out"
     exit 1
 fi
-record=$(python3 - "$out" "$sha" "${run:t}" <<'PYTHON'
+if [[ $(git rev-parse HEAD) != "$sha" ]] || ! git diff --quiet "$sha"; then
+    echo "FAILED $sha: the tested checkout changed during qualification."
+    exit 1
+fi
+record=$(uv run python - "$out" "$sha" "${run:t}" <<'PYTHON'
 import re
 import sys
 from collections import Counter
@@ -62,10 +66,11 @@ from pathlib import Path
 
 out = Path(sys.argv[1])
 counts = Counter()
-for shard in sorted(out.glob("bed-*.args")):
+shards = sorted(out.glob("bed-*.args"))
+if len(shards) != 2:
+    raise SystemExit("The nightly did not report both bed shards.")
+for shard in shards:
     expected = Counter(shard.read_text().splitlines())
-    if not expected:
-        continue
     log = (out / shard.name.replace("bed-", "bed-full-").replace(".args", ".txt")).read_text()
     results = re.findall(r"^(tests/test_bed_.*?::.*?) (PASSED|SKIPPED)(?: \(.*\))? \[ *[0-9]+%\]$", log, re.M)
     if expected != Counter(node for node, _ in results):
