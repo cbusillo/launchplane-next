@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import time
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -41,6 +42,7 @@ from .store import RequestStore, check_preview_limit, preview_update_failed
 
 _logger = logging.getLogger(__name__)
 MERGE_SETTLE_WAIT = timedelta(seconds=30)
+MERGEABILITY_RECHECK_DELAY = 1.0
 
 
 class MergeReceipt(models.Model):
@@ -404,6 +406,15 @@ def run_merge(
         if pending.change != number:
             change = host.change(number)
             pending = receipts.browse()
+    if (
+        not (pending and not pending.finished)
+        and not change.merged
+        and change.state == "open"
+        and change.target == change.default_branch == host.target
+        and change.readiness == MergeReadiness.UNKNOWN
+    ):
+        time.sleep(MERGEABILITY_RECHECK_DELAY)
+        change = host.change(number)
     if change.merged:
         if not pending and change.candidate:
             pending = receipts.search([*repository, ("change", "=", number), ("tree", "!=", False)], order="id desc", limit=1)
