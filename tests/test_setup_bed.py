@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -57,13 +58,13 @@ def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch
 def test_a_reallocated_exported_bed_is_refused_before_connecting(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(BED_ALLOCATION, "fixture-allocation")
     monkeypatch.setenv(BED_BEARER_FILE, "/fixture/key")
-    monkeypatch.setenv("LAUNCHPLANE_URL", "http://control.invalid:8701")
+    monkeypatch.setenv("LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
     monkeypatch.setenv("LAUNCHPLANE_CONTROL_SHELL", "fixture-control")
     monkeypatch.setenv("LAUNCHPLANE_SCRATCH_SHELL", "fixture-scratch")
     monkeypatch.setenv("LAUNCHPLANE_SCRATCH_ADDRESS", "scratch.invalid")
     monkeypatch.setenv("NO_PROXY", "*")
-    monkeypatch.setenv(BED_ADDRESSES, '{"control.invalid": "192.0.2.1"}')
-    monkeypatch.setattr(bed, "LAUNCHPLANE_URL", "http://control.invalid:8701")
+    monkeypatch.setenv(BED_ADDRESSES, '{"lp-tb300.shiny": "192.0.2.1"}')
+    monkeypatch.setattr(bed, "LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
     verify = Mock(side_effect=ValueError("the allocation changed"))
     monkeypatch.setattr(backup_fixture.Bed, "verify", verify)
     connect = Mock(side_effect=RuntimeError("unverified connection"))
@@ -125,6 +126,25 @@ def test_passing_tests_do_not_qualify_a_bed_with_an_incomplete_inventory(
         bed_setup.run_tests(["control"], {}, {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, ["tests"])
 
     revoke.assert_called_once()
+
+
+def test_setup_command_does_not_inherit_the_exported_bearer_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(BED_BEARER_FILE, "/previous/export")
+    monkeypatch.setattr(bed_setup, "issue_bearer", Mock(return_value="fresh-fixture-key"))
+
+    def prepare_site(_settings: dict[str, str]) -> None:
+        assert BED_BEARER_FILE not in os.environ
+
+    site = Mock(side_effect=prepare_site)
+    run = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(bed_setup, "prepare_people_site", site)
+    monkeypatch.setattr(bed_setup.subprocess, "run", run)
+    monkeypatch.setattr(bed_setup, "revoke_bearer", Mock())
+    monkeypatch.setattr(bed, "read_running", Mock())
+
+    assert bed_setup.run_tests(["control"], dict(os.environ), {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, ["tests"]) == 0
+    site.assert_called_once()
+    assert BED_BEARER_FILE not in run.call_args.kwargs["env"]
 
 
 @pytest.mark.parametrize(

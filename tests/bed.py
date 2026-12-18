@@ -63,7 +63,7 @@ def bed_addresses() -> dict[str, str]:
     if (saved := os.getenv(BED_ADDRESSES)) and not os.getenv(BED_BEARER_FILE):
         addresses: dict[str, str] = json.loads(saved)
         return addresses
-    if os.getenv(BED_ALLOCATION):
+    if os.getenv(BED_ALLOCATION) and (urlsplit(LAUNCHPLANE_URL).hostname or "").startswith("lp-tb"):
         return exported_bed_addresses(Bed.from_env(dict(os.environ)))
     return {}
 

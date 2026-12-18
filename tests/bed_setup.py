@@ -263,6 +263,8 @@ def main() -> int:
 
 
 def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str], command: list[str]) -> int:
+    env.pop(BED_BEARER_FILE, None)
+    os.environ.pop(BED_BEARER_FILE, None)
     web = settings["LAUNCHPLANE_CONTROL_CONTAINER"]
     name = f"launchplane-watch-bed-{uuid4()}"
     settings["LAUNCHPLANE_TEST_KEY_NAME"] = name
