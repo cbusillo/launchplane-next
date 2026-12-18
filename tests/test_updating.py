@@ -155,92 +155,114 @@ def test_overlay_release_checks_again_on_plain_data_before_opening(monkeypatch: 
     assert (proxy.loaded_to(WEB_ADDRESS) == old) is (refuse is not None)
 
 
+# A control release on the pretend host, with a barrier that keeps its receipt as the real one does.
+class ControlRelease:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, failed: bool = False, proven: bool = True) -> None:
+        self.product = TK_UPDATING.model_copy(update={"health_path": "/web/health"})
+        original = BUILD_A.model_copy(
+            update={"product": CONTROL_PRODUCT, "lane": "production", "settings_revision": self.product.settings_revision}
+        )
+        self.lanes, self.proxy, self.old = serving(original)
+        self.lanes.read_product = self.read_product
+        host = self.proxy.host
+        host.instances[self.old] = host.instances[self.old].model_copy(update={"settings_revision": self.product.settings_revision})
+        self.earlier = host.instances[self.old]
+        self.target = original.model_copy(update={"build": BUILD_B.build})
+        mount_release_overlays(monkeypatch, self.proxy)
+        self.failed, self.proven = failed, proven
+        self.receipt: BarrierReceipt | None = None
+        self.checked: list[str] = []
+        self.barrier = Mock()
+        self.barrier.generation = GENERATION
+        self.barrier.arm.side_effect = self.arm
+        self.barrier.receipt.side_effect = lambda: self.receipt
+        self.barrier.reopen_database.side_effect = self.reopen
+        monkeypatch.setattr(self.proxy, "why_web_address_fails", self.post_switch)
+        monkeypatch.setattr(self.lanes, "control_barrier", Mock(return_value=self.barrier))
+        self.read_log = Mock(wraps=host.read_log_tail)
+        monkeypatch.setattr(host, "read_log_tail", self.read_log)
+
+    def read_product(self, _name: str) -> Product:
+        return self.product
+
+    def arm(self, database: str) -> None:
+        self.receipt = BarrierReceipt(generation=GENERATION, database=database, proof=("1", "start", None, 0), phase="fenced")
+
+    def post_switch(self, _address: str, container: str, _port: int, _health: str) -> PageFailure | None:
+        if container == self.old or self.receipt is None:
+            return None
+        self.checked.append(container)
+        return PageFailure(PageState.DOWN, "HTTP 503") if self.failed else None
+
+    def reopen(self, database: str, *, returning: bool) -> None:
+        assert self.receipt is not None and self.receipt.database == database and self.checked
+        if not self.proven:
+            raise BarrierUnproven("The database opened during the failed switch.")
+        self.receipt = self.receipt.model_copy(update={"phase": "returning" if returning else "checked"})
+
+    def release(self) -> steps.MoveResult:
+        return self.lanes.move_with_backup(
+            self.target,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, Mock()),
+            check_host_backup=Mock(),
+            original=self.product,
+            original_instance=self.earlier,
+        )
+
+    @property
+    def serving(self) -> str | None:
+        return self.proxy.loaded_to(web_address_of(CONTROL_PRODUCT, "production"))
+
+
 @pytest.mark.parametrize("scenario", ["healthy", "returned", "unproven", "incompatible"])
 def test_control_release_keeps_maintenance_until_the_switch_or_return_is_proven(
     monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
     failed = scenario != "healthy"
     proven = scenario != "unproven"
-    product = TK_UPDATING.model_copy(update={"health_path": "/web/health"})
-    original = BUILD_A.model_copy(
-        update={
-            "product": CONTROL_PRODUCT,
-            "lane": "production",
-            "settings_revision": product.settings_revision,
-        }
-    )
-    lanes, proxy, old = serving(original)
-
-    def read_product(_name: str) -> Product:
-        return product
-
-    lanes.read_product = read_product
-    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": product.settings_revision})
-    earlier = proxy.host.instances[old]
-    target = original.model_copy(update={"build": BUILD_B.build})
-    mount_release_overlays(monkeypatch, proxy)
-    receipt: BarrierReceipt | None = None
-    checked: list[str] = []
-
-    def arm(database: str) -> None:
-        nonlocal receipt
-        receipt = BarrierReceipt(generation=GENERATION, database=database, proof=("1", "start", None, 0), phase="fenced")
-
-    def post_switch(_address: str, container: str, _port: int, _health: str) -> PageFailure | None:
-        if container == old or receipt is None:
-            return None
-        checked.append(container)
-        return PageFailure(PageState.DOWN, "HTTP 503") if failed else None
-
-    def reopen(database: str, *, returning: bool) -> None:
-        nonlocal receipt
-        assert receipt is not None and receipt.database == database and checked
-        if not proven:
-            raise BarrierUnproven("The database opened during the failed switch.")
-        receipt = receipt.model_copy(update={"phase": "returning" if returning else "checked"})
-
-    barrier = Mock()
-    barrier.generation = GENERATION
-    barrier.arm.side_effect = arm
-    barrier.receipt.side_effect = lambda: receipt
-    barrier.reopen_database.side_effect = reopen
-    monkeypatch.setattr(proxy, "why_web_address_fails", post_switch)
-    monkeypatch.setattr(lanes, "control_barrier", Mock(return_value=barrier))
-    read_log = Mock(wraps=proxy.host.read_log_tail)
-    monkeypatch.setattr(proxy.host, "read_log_tail", read_log)
+    control = ControlRelease(monkeypatch, failed=failed, proven=proven)
+    barrier, earlier, old = control.barrier, control.earlier, control.old
     if scenario == "incompatible":
-        proxy.failing.add(old)
-
-    def release() -> steps.MoveResult:
-        return lanes.move_with_backup(
-            target,
-            GENERATION,
-            1,
-            first(),
-            backup=(11, Mock()),
-            check_host_backup=Mock(),
-            original=product,
-            original_instance=earlier,
-        )
+        control.proxy.failing.add(old)
 
     if scenario in {"unproven", "incompatible"}:
         reason = "opened during" if not proven else "The Director decides how to recover"
         with pytest.raises(NeedsOperator, match=reason):
-            release()
-        assert proxy.loaded_to(web_address_of(CONTROL_PRODUCT, "production")) == BACK_SOON
+            control.release()
+        assert control.serving == BACK_SOON
         barrier.open_door.assert_not_called()
         assert earlier.data_set is not None
-        assert proxy.host.instances[old].state is STOPPED
-        base_database = proxy.host.data_sets[earlier.data_set].databases[0]
+        assert control.proxy.host.instances[old].state is STOPPED
+        base_database = control.proxy.host.data_sets[earlier.data_set].databases[0]
         assert (base_database.state is STOPPED) == proven
-        assert (call(old) in read_log.call_args_list) == proven
+        assert (call(old) in control.read_log.call_args_list) == proven
         return
 
-    result = release()
+    result = control.release()
     assert result.outcome is (Outcome.PUBLIC_CHECK_FAILED if failed else Outcome.SWITCHED)
     assert (result.container_receiving_visitors == old) == failed
     assert result.data_set == earlier.data_set
     barrier.open_door.assert_called_once_with(returned=failed)
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_rerunning_a_finished_control_release_does_not_close_the_live_site(monkeypatch: pytest.MonkeyPatch, confirmed: bool) -> None:
+    control = ControlRelease(monkeypatch)
+    finished = control.release()
+    control.receipt = None
+    control.barrier.is_open.return_value = confirmed
+
+    if confirmed:
+        assert control.release().outcome is Outcome.SWITCHED
+    else:
+        with pytest.raises(Waiting, match="Nothing was changed"):
+            control.release()
+
+    assert control.serving == finished.container_receiving_visitors
+    control.barrier.reopen_database.assert_called_once()
 
 
 def test_a_control_release_cannot_fall_back_to_the_ordinary_wal_check() -> None:

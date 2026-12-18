@@ -9,7 +9,7 @@ from typing import Any, Final, Protocol
 
 from launchplane import copying, maintenance, plan, steps, updating
 from launchplane.container_host import ContainerHost, PartStopped
-from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier
+from launchplane.control_barrier import BarrierBusy, BarrierReceipt, BarrierUnproven, ControlDoor, ControlWriteBarrier, DoorNotOpen
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.docker_answers import CommandResult, ContainerHostError, ContainerHostRefused, observing
 from launchplane.gate import ALREADY, LOST
@@ -808,6 +808,9 @@ class Lanes:
             raise BarrierUnproven("The database is fenced and the control switch was not confirmed.")
         if move.gate.verdict is Verdict.COMMITTED and move.lane.route.in_maintenance:
             cls.require_control_predecessor(move, earlier)
+        if receipt is None and move.gate.verdict is Verdict.COMMITTED:
+            cls.require_open_control(move, barrier)
+            return None, False
         checked = cls.open_checked_control(move, receipt)
         if checked is None and receipt is not None and receipt.phase == "checked":
             return cls.check_open_control_database(move), False
@@ -843,6 +846,23 @@ class Lanes:
             )
         ):
             raise BarrierUnproven("The earlier control build on current data could not be confirmed.")
+
+    # A switched release keeps its receipt until its door opens. Without one, the release finished or a person opened the
+    # site, and nothing here may close it again.
+    @staticmethod
+    def require_open_control(move: plan.Move, barrier: ControlWriteBarrier) -> None:
+        lane = move.lane
+        serving = move.instance(lane.route.sends_visitors_to)
+        data = lane.data_set(serving.data_set) if serving is not None else None
+        if data is None or len(data.databases) != 1:
+            raise NeedsOperator("The control release has no barrier receipt and its serving database could not be identified.")
+        if not barrier.is_open(data.databases[0].container):
+            raise Waiting(
+                "The control release has no barrier receipt, and NGINX and PostgreSQL did not both confirm the site is open. "
+                "Nothing was changed. Asking again checks once more."
+            )
+        if lane.web_address_failure is not None:
+            raise NeedsOperator("The control release finished and its site is open, and it now fails its public check.")
 
     @staticmethod
     def open_checked_control(move: plan.Move, receipt: BarrierReceipt | None) -> steps.OpenControlDatabase | None:
@@ -880,6 +900,8 @@ class Lanes:
             yield
         except BarrierBusy as error:
             raise Waiting(str(error)) from error
+        except DoorNotOpen as error:
+            raise NeedsOperator(f"The control release finished. {error}") from error
         except BarrierUnproven as error:
             address = web_address_of(target.product, target.lane)
             route = self.proxy.read().route_of(address)
