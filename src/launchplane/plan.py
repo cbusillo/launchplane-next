@@ -174,7 +174,7 @@ def is_fit(judged: Judgement, instance: RunningInstance, target: LaneBuild) -> b
         instance.build == target.build
         and sized
         and settings
-        and instance.events == target.run.events
+        and (instance.events or not target.run.events)
         and not judged.about_instance(instance)
     )
 
