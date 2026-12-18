@@ -1,10 +1,56 @@
+import json
+import socket
+from collections.abc import Sequence
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import urlunsplit
 
 import pytest
 
 from tests import backup_fixture, bed, bed_setup
+from tests.backup_fixture import BED_ADDRESSES
+
+
+def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    class EchoHost(BaseHTTPRequestHandler):
+        # noinspection PyPep8Naming
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"host": self.headers["Host"]}).encode())
+
+    resolve = socket.getaddrinfo
+
+    def resolve_numeric_only(host: str, port: int, *args: int) -> Sequence[tuple[int, int, int, str, object]]:
+        if host != "127.0.0.1":
+            raise socket.gaierror(socket.EAI_NONAME, host)
+        return resolve(host, port, *args)
+
+    with HTTPServer(("127.0.0.1", 0), EchoHost) as server:
+
+        def origin(host: str) -> str:
+            return urlunsplit(("http", f"{host}:{server.server_port}", "", "", ""))
+
+        monkeypatch.setattr(socket, "getaddrinfo", resolve_numeric_only)
+        monkeypatch.setattr(bed, "LAUNCHPLANE_URL", origin("control.invalid"))
+        monkeypatch.setenv(BED_ADDRESSES, json.dumps({"control.invalid": "127.0.0.1", "scratch.invalid": "127.0.0.1"}))
+        monkeypatch.setenv("no_proxy", "*")
+        bed.bed_control_opener.cache_clear()
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            assert bed.ask("/requests") == (200, {"host": f"control.invalid:{server.server_port}"})
+            status, _, body = bed.read_page("testing.fixture.test", origin=origin("scratch.invalid"))
+            assert (status, json.loads(body)) == (200, {"host": "testing.fixture.test"})
+            with pytest.raises(socket.gaierror):
+                bed.read_page("testing.fixture.test", origin=origin("another.invalid"))
+        finally:
+            server.shutdown()
+            thread.join()
+            bed.bed_control_opener.cache_clear()
 
 
 @pytest.mark.parametrize("reads", [["present"], ["", "previous-data"], ["", "", "old-website testing"]])
@@ -83,7 +129,12 @@ def test_setup_only_restores_a_pending_upgrade_on_a_verified_bed(
     control.write_text('#!/bin/sh\nexec sh -c "$1"\n')
     control.chmod(0o755)
     monkeypatch.setattr(backup_fixture, "DEPLOY", str(tmp_path))
-    monkeypatch.setattr(backup_fixture.Bed, "verify", Mock(side_effect=(tmp_path / "verified").touch))
+
+    def verify(_bed: backup_fixture.Bed) -> dict[str, str]:
+        (tmp_path / "verified").touch()
+        return {}
+
+    monkeypatch.setattr(backup_fixture.Bed, "verify", verify)
     monkeypatch.setattr(bed_setup, "require_clean_bed", Mock())
     monkeypatch.setattr(bed_setup.sys, "argv", ["setup-bed-tests"])
     monkeypatch.setattr(

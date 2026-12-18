@@ -48,3 +48,24 @@ def test_reallocated_bed_refuses_a_stale_row(helper: str, monkeypatch: pytest.Mo
     monkeypatch.setattr(backup_fixture.socket, "gethostbyname", resolve)
     with pytest.raises(ValueError, match="different allocation label"):
         bed(300).verify()
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_bed_returns_only_dns_addresses_that_match_the_guests(matches: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    assigned = bed(300)
+    addresses = {"lp-tb300.shiny": "192.0.2.1", assigned.address: "192.0.2.2" if matches else "192.0.2.1"}
+
+    def observe(shell: list[str], command: str) -> str:
+        if backup_fixture.ALLOCATION in command:
+            return assigned.label
+        if shell == [assigned.control]:
+            return "lp-tb300\n192.0.2.1"
+        return "lp-tb300-host\n192.0.2.2"
+
+    monkeypatch.setattr(backup_fixture, "on_bed", observe)
+    monkeypatch.setattr(backup_fixture.socket, "gethostbyname", addresses.__getitem__)
+    if matches:
+        assert assigned.verify() == addresses
+        return
+    with pytest.raises(ValueError, match=f"scratch {assigned.scratch} did not prove bed"):
+        assigned.verify()
