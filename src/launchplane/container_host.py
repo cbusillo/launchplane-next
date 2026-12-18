@@ -124,6 +124,7 @@ from launchplane.job_egress import (
     readiness_flags,
     routes_for,
 )
+from launchplane.outside_writer import RETURNED_SUFFIX
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
@@ -890,13 +891,10 @@ class ContainerHost:
     # The other lane's keys are read only to compare. One the worker cannot read cannot be shown to differ.
     def other_lane_identities(self, product: str, lane: str) -> Iterator[dict[str, str]]:
         other = "testing" if lane == "production" else "production"
-        base = private_files(other)
-        folder = base / product / other
+        folder = private_files(other) / product
         try:
-            if not folder.exists():
-                return
-            folders = [folder] if other == "testing" else sorted(folder.iterdir())
-            for found in folders:
+            bundles = (folder / other,) if other == "testing" else self.production_identity_folders(folder)
+            for found in bundles:
                 if found.resolve() != found or not found.is_dir():
                     continue
                 yield self.identity_in(found)
@@ -906,6 +904,19 @@ class ContainerHost:
                 f"Could not read the {other} settings of {product} to confirm the lanes use different bot keys "
                 f"({why}). Let the worker read them. Nothing was started."
             ) from None
+
+    @staticmethod
+    def production_identity_folders(folder: Path) -> Iterator[Path]:
+        try:
+            deliveries = sorted(folder.iterdir())
+        except FileNotFoundError:
+            return
+        for delivery in deliveries:
+            if delivery.name != "production" and not delivery.name.startswith(f"production{RETURNED_SUFFIX}"):
+                continue
+            if delivery.resolve() != delivery:
+                raise ContainerHostRefused(f"Production settings {delivery.name} must be a plain folder. Nothing was started.")
+            yield from sorted(delivery.iterdir())
 
     def identity_in(self, folder: Path) -> dict[str, str]:
         values: dict[str, str] = {}
