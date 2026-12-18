@@ -695,21 +695,25 @@ def kill_during_initdb(database: str, checkpoint: str) -> None:
 p=$(cat /tmp/held-initdb)
 grep -q '^State:[[:space:]]*T' "/proc/$p/status"
 """
-    wait_for(
-        lambda: (
-            on_scratch(f"docker exec {database} sh -ec {shlex.quote(stopped)} 2>/dev/null && echo held || true").strip() == "held"
-        ),
-        60,
-    )
     version = "test ! -e" if checkpoint == "before-version" else "test -s"
     probe = f"""test -d "$PGDATA/global"
 {version} "$PGDATA/PG_VERSION"
 ! pg_isready -q -U postgres
 """
-    if checkpoint == "legacy":
-        old = f"printf %s {shlex.quote(SET_UP_SCRIPT)} > {SET_UP_PATH}"
-        on_scratch(f"docker exec {database} sh -ec {shlex.quote(old)}")
-    on_scratch(f"docker exec {database} sh -ec {shlex.quote(probe)} && docker kill {database}")
+    try:
+        wait_for(
+            lambda: (
+                on_scratch(f"docker exec {database} sh -ec {shlex.quote(stopped)} 2>/dev/null && echo held || true").strip()
+                == "held"
+            ),
+            60,
+        )
+        if checkpoint == "legacy":
+            old = f"printf %s {shlex.quote(SET_UP_SCRIPT)} > {SET_UP_PATH}"
+            on_scratch(f"docker exec {database} sh -ec {shlex.quote(old)}")
+        on_scratch(f"docker exec {database} sh -ec {shlex.quote(probe)}")
+    finally:
+        on_scratch(f"docker kill {database}")
 
 
 @pytest.mark.parametrize("odoo", [("base",)], indirect=True)
