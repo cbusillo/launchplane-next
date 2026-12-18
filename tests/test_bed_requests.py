@@ -25,6 +25,7 @@ from tests.bed import (
     odoo_pid,
     odoo_shell,
     on_control,
+    optional_bed_fixture,
     register_bed_website,
     request_ended,
     server_answering,
@@ -224,7 +225,7 @@ def test_give_up_fences_a_quiescent_move_but_leaves_a_lane_with_a_candidate_to_i
         assert ask(f"{location}/give-up", {})[0] == 409
 
 
-@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_UPGRADE_IMAGE"), reason="requires a staged image and a pre-upgrade throwaway bed")
+@optional_bed_fixture(not os.getenv("LAUNCHPLANE_UPGRADE_IMAGE"), reason="requires a staged image and a pre-upgrade throwaway bed")
 def test_the_offline_upgrade_retires_the_prototype_and_preserves_existing_request_and_ticket() -> None:
     candidate = os.environ["LAUNCHPLANE_UPGRADE_IMAGE"]
     assert on_control("systemctl is-active launchplane").strip() == "active"

@@ -388,13 +388,14 @@ def test_retire_keeping_partial_volumes_never_initializes_them_on_a_later_move(m
 
 
 @pytest.mark.parametrize("sized", [False, True], ids=["unsized", "sized"])
-def test_first_production_starts_odoo_http_workers_and_routes_websockets(sized: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("lane", ["testing", "production"])
+def test_first_move_starts_odoo_http_workers_and_routes_websockets(lane: str, sized: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     proxy = Given().proxy()
     product = first_start_product()
     if sized:
         product = product.with_lane_size({"sizing": {"cpu_millis": 4000, "memory_mib": 4096}})
     lanes = lanes_on(proxy, product)
-    target = BUILD_A.model_copy(update={"lane": "production"})
+    target = BUILD_A.model_copy(update={"lane": lane})
     start = Mock(wraps=proxy.host.start_instance)
     monkeypatch.setattr(proxy.host, "start_instance", start)
     moved = lanes.move(target, GENERATION, 1)
@@ -405,6 +406,31 @@ def test_first_production_starts_odoo_http_workers_and_routes_websockets(sized: 
     assert bool(started.run.limit) == sized
     assert moved.outcome == Outcome.SWITCHED
     assert moved.container_receiving_visitors in proxy.events_for
+    assert f"check {moved.container_receiving_visitors}/websocket/health" in proxy.host.actions
+
+
+def test_same_build_production_move_replaces_a_threaded_odoo_instance() -> None:
+    proxy = Given().proxy()
+    product = first_start_product()
+    lanes = lanes_on(proxy, product)
+    target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
+    original = lanes.move(target, EARLIER, 1).container_receiving_visitors
+    assert original
+    proxy.host.instances[original] = proxy.host.instances[original].model_copy(update={"events": False})
+    proxy.events_for.remove(original)
+
+    verify_backup = Mock()
+    moved = lanes.move_with_backup(
+        target,
+        GENERATION,
+        1,
+        Witness(generation=GENERATION, attempt=1),
+        backup=(1, lambda _: None),
+        check_host_backup=verify_backup,
+        writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+    )
+    assert moved.outcome == Outcome.SWITCHED and moved.container_receiving_visitors != original
+    verify_backup.assert_called()
     assert f"check {moved.container_receiving_visitors}/websocket/health" in proxy.host.actions
 
 
