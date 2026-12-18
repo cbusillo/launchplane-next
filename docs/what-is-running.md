@@ -141,6 +141,8 @@ The Studio's nightly launcher must run its existing suite command under the same
 
 Testing refresh on a throwaway bed needs an invented production LXC with a checked PBS archive. Use the prepared production host binding and existing pool token described in [Copying a lane’s data](copying.md#attach-a-disposable-bed). The scratch guest uses its normal data folder.
 
+If a prior migration left the assigned throwaway control bed pending, deployment restores its checked pre-upgrade data before trying the new checkout. An upgrade that already reached activation still requires its recorded recovery.
+
 On an existing allocated bed, setup updates the paired scratch attachment to the data folder after checking its identity. The ordinary bed split checks native overlays and PBS restore with invented archive data. A production-like host proof uses the existing pool token on a disposable LXC.
 
 | Setting | Used for |
