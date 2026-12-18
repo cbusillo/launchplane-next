@@ -817,6 +817,9 @@ class Lanes:
             or product.database is None
         ):
             raise Stopped("The write barrier needs a backed-up move of the existing production control site.")
+        # The route check reads no data, so only the Odoo checks show that the earlier build can read the current data.
+        if product.odoo is None or original.odoo is None:
+            raise Stopped("The control write barrier needs the Odoo checks of both builds.")
 
     @classmethod
     def control_release_state(

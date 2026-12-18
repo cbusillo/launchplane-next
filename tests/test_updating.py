@@ -395,6 +395,31 @@ def test_a_control_release_cannot_fall_back_to_the_ordinary_wal_check() -> None:
     assert not proxy.host.actions
 
 
+def test_a_control_release_without_odoo_checks_cannot_return_to_the_earlier_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = PretendProxy(PretendHost())
+    lanes = lanes_on(proxy, TK_UPDATING)
+    product = TK_UPDATING.model_copy(update={"health_path": "/web/health", "odoo": None})
+    monkeypatch.setattr(lanes, "control_barrier", Mock(return_value=Mock(generation=GENERATION)))
+    monkeypatch.setattr(lanes, "read_product", Mock(return_value=product))
+    target = BUILD_A.model_copy(
+        update={"product": CONTROL_PRODUCT, "lane": "production", "settings_revision": product.settings_revision}
+    )
+
+    with pytest.raises(Stopped, match="Odoo checks"):
+        lanes.move_with_backup(
+            target,
+            GENERATION,
+            1,
+            first(),
+            backup=(11, Mock()),
+            check_host_backup=Mock(),
+            original=product,
+            original_instance=Mock(),
+        )
+
+    assert not proxy.host.actions
+
+
 def test_persistent_snapshot_wait_defers_the_backup_for_recovery() -> None:
     step = steps.OverlayStep("seal", "original", "copy")
     busy = Mock(side_effect=GuestBackupUnavailable("Snapshot pending"))

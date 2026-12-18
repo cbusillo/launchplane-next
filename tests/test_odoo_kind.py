@@ -11,7 +11,7 @@ from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import Mount, Run
 from launchplane.job_egress import egress_revision, routes_for
 from launchplane.judge import Kind, Shown
-from launchplane.odoo import FILES_PATH
+from launchplane.odoo import CURRENT_SCHEMA, FILES_PATH
 from launchplane.product import Product
 from launchplane.steps import Check, Outcome
 from launchplane.test_settings import TestEndpoint as Endpoint
@@ -200,7 +200,9 @@ class OdooAsRead:
 def run_check(read: OdooAsRead, product: Product = TK) -> None:
     command = product.check("web").command
     script = command[2].split("<<'CHECK'\n")[1].removesuffix("CHECK\n")
-    exec(script, {"env": read})  # noqa: S102 the product's own check script
+    # The schema part reads PostgreSQL and Odoo's registry; the Odoo tests run it on a real database.
+    assert script.startswith(CURRENT_SCHEMA)
+    exec(script.removeprefix(CURRENT_SCHEMA), {"env": read})  # noqa: S102 the product's own check script
 
 
 def test_the_check_passes_a_database_with_every_declared_module_installed_and_the_attachment_as_declared() -> None:
