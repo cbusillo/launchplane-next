@@ -70,6 +70,16 @@ def write_file(path: Path, content: str) -> None:
     temporary.replace(path)
 
 
+def refresh_release_status(installed: Path, template: Path) -> str:
+    location = re.compile(r"^ {4}location = /launchplane/release-status \{\n.*?^ {4}}$", re.MULTILINE | re.DOTALL)
+    current = installed.read_text()
+    old = location.findall(current)
+    new = location.findall(template.read_text())
+    if len(old) != 1 or len(new) != 1:
+        raise SystemExit("Could not find one release status location in each production door configuration.")
+    return location.sub(lambda _: new[0], current)
+
+
 def prepare(settings: Settings, revision: str, image: str, watch_slot: str = "") -> None:
     origin = settings["web_base_url"]
     nginx = Path("production/door.conf").read_text()
@@ -117,6 +127,9 @@ def render_ports(nginx: str, base: int) -> str:
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--refresh-release-status":
+        sys.stdout.write(refresh_release_status(Path(sys.argv[2]), Path(sys.argv[3])))
+        sys.exit()
     try:
         requested_settings = read_settings(sys.argv[1])
         if sys.argv[2:] == ["--check-installed"]:

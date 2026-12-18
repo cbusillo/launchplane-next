@@ -9,14 +9,20 @@ RELEASE = Path(__file__).resolve().parents[1] / "deploy/odoo/production/release"
 PASSED = "refs/heads/bed-suite-passed"
 
 
-def git(folder: Path, *arguments: str) -> str:
+def git(folder: Path, *arguments: str, stdin: str | None = None) -> str:
     command = ["git", "-c", "user.name=Proof", "-c", "user.email=proof@example.invalid", "-C", str(folder), *arguments]
-    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()  # noqa: S603
+    return subprocess.run(command, check=True, capture_output=True, text=True, input=stdin).stdout.strip()  # noqa: S603
 
 
 def commit(folder: Path, message: str) -> str:
     git(folder, "commit", "--allow-empty", "-m", message)
     return git(folder, "rev-parse", "HEAD")
+
+
+def receipt(folder: Path, revision: str, record: str) -> str:
+    blob = git(folder, "hash-object", "-w", "--stdin", stdin=record + "\n")
+    tree = git(folder, "mktree", stdin=f"100644 blob {blob}\tbed-suite-pass\n")
+    return git(folder, "commit-tree", tree, "-p", revision, "-m", "Suite receipt")
 
 
 def executable(path: Path, code: str) -> None:
@@ -65,7 +71,7 @@ def test_only_the_passed_main_commit_reaches_the_release(tmp_path: Path, monkeyp
     }.items():
         monkeypatch.setenv(key, value)
     executable(scripts / "flock", "")
-    executable(scripts / "install", "")
+    executable(scripts / "install", 'if [[ $1 == -d ]]; then mkdir -p "${@: -1}"; fi')
     executable(scripts / "systemctl", "")
     (runner / "serving-revision").write_text(serving)
     production = install / "deploy/odoo/production"
@@ -130,7 +136,20 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
     assert not visits.exists() and not selected.exists()
     assert not list(runner.parent.glob("*refused"))
 
-    git(remote, "update-ref", PASSED, passed)
+    status = runner.parents[1] / "private/release-status/bed-pass-refused"
+    assert status.is_file()
+    good = receipt(remote, passed, f"{passed} nightly-run-abcdefgh 6 5 1 0")
+    for marker in (
+        passed,
+        receipt(remote, passed, f"{tip} nightly-run-abcdefgh 6 5 1 0"),
+        receipt(remote, passed, f"{passed} nightly-run-abcdefgh 6 4 1 1"),
+        receipt(remote, passed, f"{passed} nightly-run-abcdefgh 6 4 1 0"),
+    ):
+        git(remote, "update-ref", PASSED, marker)
+        result = subprocess.run([release], capture_output=True, text=True, check=True)  # noqa: S603
+        assert marker in result.stderr
+        assert status.is_file() and not visits.exists() and not selected.exists()
+    git(remote, "update-ref", PASSED, good)
     monkeypatch.setenv("SERVING", tip)
     subprocess.run([release], check=True)  # noqa: S603
     assert not visits.exists() and not selected.exists()
@@ -143,7 +162,7 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
 
     monkeypatch.delenv("MOVE_MARKER_AFTER_PULL")
     (runner.parent / "public-lookup").unlink()
-    git(remote, "update-ref", PASSED, passed)
+    git(remote, "update-ref", PASSED, good)
     monkeypatch.setenv("BACKUP_WAIT", "1")
     subprocess.run([release], check=True)  # noqa: S603
     assert visits.read_text().splitlines() == [passed, passed]
@@ -161,6 +180,7 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
     subprocess.run([release], check=True)  # noqa: S603
     assert visits.read_text().splitlines() == [passed, passed, passed, passed]
     assert selected.read_text().strip() == passed
+    assert not status.exists()
     assert git(remote, "rev-parse", "main") == tip
     subprocess.run([runner / "upgrade-offline"], check=True)  # noqa: S603
     assert selected.with_suffix(".new").exists()

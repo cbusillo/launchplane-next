@@ -68,3 +68,26 @@ def test_a_release_keeps_the_installed_control_mounts_when_another_selection_is_
     assert "LAUNCHPLANE_CONTROL_DATA_COMPOSE" not in release("second")
     environment.write_text(environment.read_text() + "LAUNCHPLANE_CONTROL_DATA_COMPOSE=private/control-data.yaml\n")
     assert release("third")["LAUNCHPLANE_CONTROL_DATA_COMPOSE"] == "private/control-data.yaml"
+
+
+def test_enabling_the_release_timer_keeps_the_serving_door_access_rules(tmp_path: Path) -> None:
+    installed = tmp_path / "installed.conf"
+    template = tmp_path / "candidate.conf"
+    location = (
+        "    location = /launchplane/release-status {\n"
+        "        if (-f /run/closed) {\n"
+        "            return 503 'Closed';\n"
+        "        }\n"
+        "        return 200 'Current status';\n"
+        "    }"
+    )
+    serving = f"server {{\n    server_name serving.example;\n    deny all;\n{location}\n}}\n"
+    candidate_location = location.replace("Current status", "Release wait")
+    installed.write_text(serving)
+    template.write_text(f"server {{\n    server_name candidate.example;\n    allow all;\n{candidate_location}\n}}\n")
+
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, SETTINGS, "--refresh-release-status", installed, template], capture_output=True, text=True, check=True
+    )
+    assert result.stdout == serving.replace(location, candidate_location)
+    assert installed.read_text() == serving

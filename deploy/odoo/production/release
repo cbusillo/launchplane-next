@@ -1,5 +1,19 @@
 #!/bin/bash
 set -euo pipefail
+bed_pass_revision() {
+    local record revision run total passed skipped failed
+    record=$(git -C "$1" show "$2:bed-suite-pass" 2>/dev/null) || return 1
+    [[ $record != *$'\n'* ]] || return 1
+    read -r revision run total passed skipped failed <<<"$record"
+    [[ $revision =~ ^[0-9a-f]{40}$ && $run =~ ^nightly-run-[[:alnum:]]{8}$ && $failed == 0 ]] || return 1
+    [[ $total =~ ^[1-9][0-9]{0,8}$ && $passed =~ ^[1-9][0-9]{0,8}$ && $skipped =~ ^(0|[1-9][0-9]{0,8})$ ]] || return 1
+    (( passed + skipped == total )) || return 1
+    [[ $(git -C "$1" rev-parse "$2^1" 2>/dev/null) == "$revision" ]] || return 1
+    printf '%s\n' "$revision"
+}
+
+if [[ ${1:-} == --bed-pass-revision ]]; then bed_pass_revision "$2" "$3"; exit; fi
+
 cd "$(dirname "$0")/deploy/odoo"
 umask 077
 state=$PWD/offline-backups
@@ -69,18 +83,33 @@ ref_revision() {
 }
 
 is_on_main() {
-    [[ $2 =~ ^[0-9a-f]{40}$ ]] && git -C "$source" merge-base --is-ancestor "$1" "$2" 2>/dev/null
+    [[ $1 =~ ^[0-9a-f]{40}$ && $2 =~ ^[0-9a-f]{40}$ ]] && git -C "$source" merge-base --is-ancestor "$1" "$2" 2>/dev/null
 }
 
 export GIT_TERMINAL_PROMPT=0
 refs=$(release_refs)
-revision=$(ref_revision "$passed_ref" "$refs")
-[[ $revision =~ ^[0-9a-f]{40}$ ]] || exit 0
-if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
-git -C "$source" fetch --no-tags "$git_url" "+$main_ref:$main_ref"
-is_on_main "$revision" "$(git -C "$source" rev-parse "$main_ref")" || exit 0
+marker=$(ref_revision "$passed_ref" "$refs")
+refusal=private/release-status/bed-pass-refused
+if [[ ! $marker =~ ^[0-9a-f]{40}$ ]]; then rm -f "$refusal"; exit 0; fi
 web=$(docker compose ps -q odoo)
 current=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$web")
+if [[ $marker == "$current" ]]; then rm -f "$refusal"; exit 0; fi
+if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
+main=$(ref_revision "$main_ref" "$refs")
+if [[ $(git -C "$source" rev-parse --verify "$main_ref" 2>/dev/null) != "$main" ||
+      $(git -C "$source" rev-parse --verify "$passed_ref" 2>/dev/null) != "$marker" ]]; then
+    git -C "$source" fetch --no-tags "$git_url" "+$main_ref:$main_ref" "+$passed_ref:$passed_ref"
+fi
+[[ $(git -C "$source" rev-parse "$passed_ref") == "$marker" ]] || exit 0
+main=$(git -C "$source" rev-parse "$main_ref")
+if is_on_main "$marker" "$main" || ! revision=$(bed_pass_revision "$source" "$marker"); then
+    echo "Release waits: marker $marker has no recorded full bed-suite pass for its exact commit." >&2
+    install -d -m 0755 "${refusal%/*}"
+    touch "$refusal"
+    exit 0
+fi
+rm -f "$refusal"
+is_on_main "$revision" "$main" || exit 0
 if [[ $revision == "$current" ]]; then exit 0; fi
 if [[ -f $state/rejected-production ]] && [[ $(<"$state/rejected-production") == "$revision" ]]; then exit 0; fi
 if [[ -f $state/preflight-refused ]]; then
@@ -125,7 +154,7 @@ fi
 git -C "$source" archive "$revision" deploy/odoo src/launchplane/git_host.py | tar -x -C "$stage"
 mv "$stage/src/launchplane/git_host.py" "$stage/deploy/odoo/production/git-host.py"
 refs=$(release_refs)
-if [[ $(ref_revision "$passed_ref" "$refs") != "$revision" ]]; then exit 0; fi
+if [[ $(ref_revision "$passed_ref" "$refs") != "$marker" ]]; then exit 0; fi
 is_on_main "$revision" "$(ref_revision "$main_ref" "$refs")" || exit 0
 rm -f "$state/minimum-free"
 result=0

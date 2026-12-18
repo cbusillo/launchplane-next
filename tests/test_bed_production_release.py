@@ -19,7 +19,7 @@ def answer(change: str) -> dict[str, int | str]:
     return json.loads(on_control(f"cat {FIXTURE}/{change}.json"))
 
 
-def publish(change: str, *, event: str = "push", stale: bool = False) -> None:
+def publish(change: str, *, event: str = "push", stale: bool = False, qualified: bool = True) -> None:
     candidate = answer(change)
     revision = str(candidate["revision"])
     main = str(candidate.get("main", revision))
@@ -28,9 +28,17 @@ def publish(change: str, *, event: str = "push", stale: bool = False) -> None:
         candidate["revision"] = serving()[0]
         candidate["attempt"] = 2
     response = shlex.quote(json.dumps(candidate))
+    ref = f"git -C {FIXTURE}/source.git"
+    marker = revision
+    if qualified:
+        marker = on_control(
+            f"blob=$(printf '%s nightly-run-bedproof 1 1 0 0\n' {revision} | {ref} hash-object -w --stdin) && "
+            f"tree=$(printf '100644 blob %s\tbed-suite-pass\n' \"$blob\" | {ref} mktree) && "
+            f"{ref} -c user.name=Proof -c user.email=proof@example.invalid commit-tree \"$tree\" -p {revision} -m 'Bed receipt'"
+        ).strip()
     on_control(
         f"printf '%s' {response} > {FIXTURE}/answer.new && mv {FIXTURE}/answer.new {FIXTURE}/current.json && "
-        f"printf 'update refs/heads/main %s\nupdate refs/heads/bed-suite-passed %s\n' {main} {revision} "
+        f"printf 'update refs/heads/main %s\nupdate refs/heads/bed-suite-passed %s\n' {main} {marker} "
         f"| git -C {FIXTURE}/source.git update-ref --stdin && "
         f"touch -d '5 minutes ago' {DEPLOY}/offline-backups/public-lookup"
     )
@@ -69,6 +77,17 @@ def check_door(session: requests.Session, change: str) -> None:
     assert write.status_code in (401, 403)
 
 
+def release_status_refuses_marker(door: requests.Session, healthy: requests.Response) -> bool:
+    url = URL + "/launchplane/release-status"
+    browser_status = door.get(url, headers={"Accept": "text/html"}, timeout=10)
+    if browser_status.text == healthy.text:
+        return False
+    status = door.get(url, timeout=10)
+    assert status.status_code == browser_status.status_code == healthy.status_code == 200
+    assert status.text == healthy.text
+    return True
+
+
 def test_tip_release_keeps_data_and_recovers_after_every_interruption(door: requests.Session) -> None:
     original = serving()
     assert len(original) == 2 and original[0] == original[1]
@@ -80,6 +99,10 @@ env['ir.config_parameter'].set_str('step43.release-proof', 'original')
 env.cr.commit()
 """
     )
+    healthy = door.get(URL + "/launchplane/release-status", timeout=10)
+    publish("good", qualified=False)
+    wait_for(lambda: release_status_refuses_marker(door, healthy), 45)
+    assert serving() == original and not release_result("good")
     for refusal in ("pull_request", "stale"):
         check = f"journalctl -u {UNIT} --grep='is not a push build of the selected main commit' -o cat | wc -l"
         previous_refusals = int(on_control(check))
