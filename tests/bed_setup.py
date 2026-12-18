@@ -154,7 +154,7 @@ def replace_legacy_bed_proxy(scratch: list[str]) -> None:
 
 
 def deployed_settings(
-    control: list[str], scratch: list[str], env: dict[str, str], *, public_fixtures: bool = False
+    control: list[str], scratch: list[str], env: dict[str, str], *, bed: Bed | None = None, public_fixtures: bool = False
 ) -> dict[str, str]:
     if not env.get("LAUNCHPLANE_URL") or not env.get("LAUNCHPLANE_SCRATCH_ADDRESS"):
         raise ValueError("Set the assigned control URL and scratch address before setting up the bed tests.")
@@ -162,6 +162,8 @@ def deployed_settings(
     scratches = [scratch, peer] if peer and peer != scratch else [scratch]
     website = people_site()
     require_clean_bed(control, scratches, website)
+    if bed is not None:
+        bed.recover_pending_upgrade()
 
     names = deploy(env)
     for role in ("LAUNCHPLANE_CONTROL_CONTAINER", "LAUNCHPLANE_WORKER_CONTAINER"):
@@ -232,6 +234,7 @@ def main() -> int:
     env = os.environ.copy()
     control = shlex.split(env.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
     scratch = shlex.split(env.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
+    bed = None
     if not args.revoke and any(
         "lp-tb" in value or "lp-control-tb" in value or "lp-scratch-tb" in value
         for value in (env.get("LAUNCHPLANE_URL", ""), env.get("LAUNCHPLANE_SCRATCH_ADDRESS", ""), *control, *scratch)
@@ -253,7 +256,7 @@ def main() -> int:
                 Path(path).unlink(missing_ok=True)
         return 0
 
-    settings = deployed_settings(control, scratch, env, public_fixtures=args.public_fixtures)
+    settings = deployed_settings(control, scratch, env, bed=bed, public_fixtures=args.public_fixtures)
     return run_tests(control, env, settings, args.command)
 
 
