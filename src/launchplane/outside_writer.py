@@ -41,6 +41,7 @@ print("online" if online else "offline")
 """
 # The bot's container refuses to start once its state holds this file. Launchplane's bot start checks the same name.
 FENCE: Final = ".launchplane-returned"
+RETURNED_SUFFIX: Final = ".returned-"
 # Launchplane marks each bot's state volumes with the product.
 STATE_LABEL: Final = "launchplane.testing-state"
 BINDING_LABEL: Final = "launchplane.production-binding"
@@ -140,9 +141,6 @@ def state_in_snapshots(host: Host, guest: str, state: str) -> tuple[Path, PurePo
     return Path(mountpoint), PurePosixPath(state).relative_to(target)
 
 
-# The service's own settings say which image it runs and which state folder it writes. hand-over stops the writer only
-# when both name Discord Blue and the folder given, and return changes nothing unless the service runs Discord Blue, so a
-# wrong --service never stops another service, hands over files Discord Blue still writes, or starts the wrong one.
 def writer_state_folder(host: Host, guest: str, service: str) -> str:
     quoted = shlex.quote(service)
     image = host.text(guest, f"docker service inspect --format '{{{{.Spec.TaskTemplate.ContainerSpec.Image}}}}' {quoted}")
@@ -353,7 +351,7 @@ def require_same_bot(host: Host, control: str, bot: str, product: str, folder: s
         raise Refused(f"{folder} is not the outside-writer folder of {product}. Nothing was changed.")
     settings = shlex.quote(str(where.parent))
     read = (
-        f"for found in {settings}/production/*/ {settings}/production.returned-*/*/; do "
+        f"for found in {settings}/production/*/ {settings}/production{RETURNED_SUFFIX}*/*/; do "
         'if test -f "$found/DISCORD_TOKEN" && test -f "$found/DISCORD_BLUE_GUILD_ID"; then '
         'printf "%s\\t%s\\n" "$(tr -d "\\r" <"$found/DISCORD_TOKEN")" "$(tr -d "\\r" <"$found/DISCORD_BLUE_GUILD_ID")"; fi; done'
     )
@@ -375,24 +373,31 @@ def require_same_bot(host: Host, control: str, bot: str, product: str, folder: s
 def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, object]:
     writer, control, bot = arguments.writer_guest, arguments.control_guest, arguments.bot_guest
     service = service_name(host, writer, arguments.service)
-    writer_state_folder(host, writer, service)
+    require_writer_of(host, writer, service, arguments.state)
     folder, product = arguments.folder.rstrip("/"), arguments.product
     require_same_bot(host, control, bot, product, folder)
     stamp = int(time.time())
     paths = (folder, str(PurePosixPath(folder).parent / "production"))
-    set_aside = [f"{path}.returned-{stamp}" for path in paths]
+    set_aside = [f"{path}{RETURNED_SUFFIX}{stamp}" for path in paths]
     for path, aside in zip(paths, set_aside, strict=True):
         host.inside(control, f"if test -e {shlex.quote(path)}; then mv -T {shlex.quote(path)} {shlex.quote(aside)}; fi")
     volume = shlex.quote(f"launchplane-production-state-{product}")
     found = f"$(docker volume inspect --format '{{{{.Mountpoint}}}}' {volume})"
-    host.inside(bot, f'touch "{found}/{FENCE}"')
-    if host.text(bot, f'test -f "{found}/{FENCE}" && echo fenced') != "fenced":
+    host.inside(
+        bot,
+        f'state="{found}"; fence=$(mktemp "$state/.return-XXXXXX"); '
+        f'mv -Tf "$fence" "$state/{FENCE}" || {{ rm -f "$fence"; exit 1; }}',
+    )
+    check = f'fence="{found}/{FENCE}"; test -f "$fence" && test ! -L "$fence" && test -O "$fence" && echo fenced'
+    if host.text(bot, check) != "fenced":
         raise Refused(f"The fence is not on {volume} on guest {bot}. The writer was not started.")
     labels = f"--filter label=launchplane.product={shlex.quote(product)} --filter label=launchplane.lane=production"
     if running := host.text(bot, f"docker ps -q {labels}").split():
         host.inside(bot, f"docker stop {shlex.join(running)} >/dev/null")
     if still := host.text(bot, f"docker ps -q {labels}"):
         raise Refused(f"A production bot of {product} still runs on its host ({still}). The writer was not started.")
+    if host.text(bot, check) != "fenced":
+        raise Refused(f"The fence is no longer on {volume} on guest {bot}. The writer was not started.")
     kept = keep_production_state(host, bot, volume, Path(arguments.keep_in) / f"{product}-production-state-{stamp}.tar")
     began = host.clock()
     host.inside(writer, f"docker service scale --detach {shlex.quote(service)}=1 >/dev/null")
@@ -443,8 +448,8 @@ def parsed(argv: Sequence[str]) -> argparse.Namespace:
         command.add_argument("--folder", required=True, help="the outside-writer folder inside the control guest")
         command.add_argument("--bot-guest", required=True, help="Proxmox ID of the bot's production guest")
         command.add_argument("--product", required=True, type=product_name)
+        command.add_argument("--state", required=True, help="the writer's state folder inside its guest")
     over = commands.choices["hand-over"]
-    over.add_argument("--state", required=True, help="the writer's state folder inside its guest")
     over.add_argument("--deploys-held", action="store_true", help="every deployment that could restart the writer is held")
     over.add_argument("--worker-owner", default=WORKER_OWNER, type=numeric_owner)
     back = commands.choices["return"]

@@ -41,6 +41,7 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
+from launchplane.outside_writer import RETURNED_SUFFIX
 from launchplane.product import Product
 from launchplane.proxy import PROXY
 from launchplane.secret_scan import CONFIG, COPY_CONFIG, COPY_MODULE, COPY_SCANNER
@@ -705,6 +706,19 @@ def test_a_timeout_preparing_a_bot_volume_leaves_the_request_retryable(tmp_path:
     volumes.create.assert_not_called()
 
 
+def test_reading_the_return_fence_does_not_make_a_missing_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host, target = bot_host(tmp_path, monkeypatch)
+    volumes = Mock()
+    volumes.get.side_effect = NotFound("volume missing")
+    monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
+    read_fence = Mock()
+    monkeypatch.setattr(host, "run_on_bot_state", read_fence)
+
+    assert not host.is_returned(target.product)
+    read_fence.assert_not_called()
+    volumes.create.assert_not_called()
+
+
 def stopped_bot(options: container_host.RunOptions) -> RecordingContainer:
     bot = RecordingContainer(
         options.container,
@@ -1003,6 +1017,11 @@ def test_testing_and_production_never_start_on_one_identity_even_while_the_other
     (lane / "initial" / shared).write_text((tmp_path / testing.product / "testing" / shared).read_text())
     with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
         host.bot_options(production, host.instance_options(production, "production-bot", None, None))
+
+    lane.rename(lane.with_name(f"production{RETURNED_SUFFIX}1797533300"))
+    production_bundle(tmp_path, monkeypatch, testing.product)
+    with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
+        host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
 
 
 def production_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, product: str) -> Path:
