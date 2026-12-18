@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from launchplane.act import Cancelled, Lanes, Scope, Stopped
 from launchplane.container_host import ContainerHost
+from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, NotABuild
@@ -391,7 +392,7 @@ class Moves(http.Controller):
             other
             or not digest
             or not SLUG.fullmatch(product)
-            or is_control(product, "production")
+            or product == CONTROL_PRODUCT
             or not re.fullmatch(r"[1-9][0-9]{0,9}", number)
             or not re.fullmatch(BOT_SETTINGS_NAME, settings)
         ):
