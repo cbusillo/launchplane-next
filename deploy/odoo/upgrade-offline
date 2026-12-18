@@ -275,7 +275,11 @@ else
             if [[ -d executor-tls/control ]]; then mark_backup_refused; fi
             exit 1
         fi
-        if [[ -d executor-tls/control ]]; then require_control_backup; fi
+        if [[ -d executor-tls/control ]]; then
+            require_control_backup
+        else
+            echo 'Skipping the control PBS check because its binding is absent. This release uses the checked offline recovery archive.' >&2
+        fi
     fi
     if "$production_install" && ! "$production_release" && [[ $source_image != "$candidate" ]]; then
         echo 'Production recovery needs the recorded image on the serving web. Finish the recorded upgrade first.' >&2

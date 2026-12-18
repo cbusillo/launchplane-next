@@ -206,6 +206,17 @@ def test_late_pbs_failure_is_observed_on_the_next_nightly_attempt(pbs_control: P
     assert not (installed_control / "offline-backups/pending").exists()
 
 
+def test_nightly_upgrade_reports_an_absent_pbs_binding_before_proceeding(installed_control: Path) -> None:
+    candidate = "sha256:" + "2" * 64
+    result = upgrade("--release", candidate, "2" * 40, "42", str(installed_control), os.environ["REVISION"])
+
+    assert "Skipping the control PBS check" in result.stderr
+    assert "binding is absent" in result.stderr
+    calls = (installed_control / "calls").read_text().splitlines()
+    assert "compose config --format json" in calls
+    assert not any(call.startswith("run --rm -i --pull never") for call in calls)
+
+
 def test_changed_control_backup_binding_does_not_reuse_the_previous_task(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PBS_TASK", "UPID:slow-pbs")
     args = ("--release", "sha256:" + "2" * 64, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
