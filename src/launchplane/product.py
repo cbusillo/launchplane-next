@@ -116,6 +116,9 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     @property
     def run(self) -> Run:
+        return self.run_for()
+
+    def run_for(self, lane: str | None = None) -> Run:
         app = self.sizing.parts(database=self.database is not None)[0] if self.sizing else None
         mark = self.sizing.mark if self.sizing else None
         if self.single_instance:
@@ -131,14 +134,17 @@ class Product(BaseModel, extra="forbid", frozen=True):
         policy, settings = self.odoo.testing, self.testing_settings
         cron = bool(policy.approved_jobs(settings))
         database = self.database_limit
-        arguments = (
-            (*OdooSize.within(app, database).arguments(), f"--gevent-port={events_port_for(self.port)}")
-            if app is not None and database is not None
-            else ()
-        )
+        arguments = ()
+        if app is not None and database is not None:
+            arguments = OdooSize.within(app, database).arguments()
+        elif lane == "production":
+            arguments = ("--workers=1",)
+        if arguments:
+            arguments += (f"--gevent-port={events_port_for(self.port)}",)
         return replace(
             run,
             command=run.command + arguments,
+            events=bool(arguments),
             environment={**run.environment, "ODOO_HTTP_PORT": str(self.port)},
             testing_jobs=cron,
             testing_endpoints=(
@@ -155,13 +161,13 @@ class Product(BaseModel, extra="forbid", frozen=True):
     def bridge_sources(self) -> tuple[str, ...]:
         return tuple(str(source) for source in self.bridge)
 
-    def check(self, container: str, *, sized: bool = False) -> Check:
+    def check(self, container: str, *, events: bool = False) -> Check:
         return Check(
             container,
             self.health_path,
             () if self.odoo is None else self.odoo.check,
             port=self.port,
-            events=sized and self.odoo is not None,
+            events=self.odoo is not None and events,
             heartbeat=self.single_instance,
         )
 

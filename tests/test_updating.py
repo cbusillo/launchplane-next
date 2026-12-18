@@ -21,6 +21,7 @@ from launchplane.instance import (
     DataSetUse,
     InstanceState,
     LaneBuild,
+    LoadedRoute,
     PageFailure,
     PageState,
     Verdict,
@@ -768,14 +769,22 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
     assert proxy.host.instances.keys() == {old}
 
 
-def test_a_production_candidate_with_a_failed_websocket_check_never_gets_the_route(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("original_events", [False, True], ids=["legacy-threaded", "worker-mode"])
+def test_a_production_candidate_with_a_failed_websocket_check_reopens_the_original(
+    monkeypatch: pytest.MonkeyPatch, original_events: bool
+) -> None:
     proxy = PretendProxy(PretendHost())
     lanes = lanes_on(proxy, TK_UPDATING)
     production = BUILD_A.model_copy(update={"lane": "production"})
     original = lanes.move(production, EARLIER, 1)
     old = original.container_receiving_visitors
     assert old
-    proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"settings_revision": TK_UPDATING.settings_revision})
+    proxy.host.instances[old] = proxy.host.instances[old].model_copy(
+        update={"settings_revision": TK_UPDATING.settings_revision, "events": original_events}
+    )
+    if not original_events:
+        proxy.events_for.discard(old)
+        proxy.route(original.web_address, old)
     sized = TK_UPDATING.with_lane_size({"sizing": {"cpu_millis": 2000, "memory_mib": 4096}})
 
     def chosen(_name: str) -> Product:
@@ -784,14 +793,22 @@ def test_a_production_candidate_with_a_failed_websocket_check_never_gets_the_rou
     lanes.read_product = chosen
     candidate = production.model_copy(update={"build": BUILD_B.build, "settings_revision": sized.settings_revision})
 
-    def fail_websocket(container: str, _port: int) -> None:
-        assert container != old and f"check {container}/web/login" in proxy.host.actions
+    check_websocket = proxy.check_websocket
+
+    def fail_candidate_websocket(container: str, port: int) -> None:
+        if container == old:
+            assert original_events
+            check_websocket(container, port)
+            return
+        assert f"check {container}/web/login" in proxy.host.actions
         raise CheckFailed("The candidate did not answer /websocket/health.")
 
-    monkeypatch.setattr(proxy, "check_websocket", fail_websocket)
+    monkeypatch.setattr(proxy, "check_websocket", fail_candidate_websocket)
     result = lanes.move_with_backup(candidate, GENERATION, 1, first(), backup=(11, lambda _: None), original=TK_UPDATING)
     assert result.outcome == Outcome.CHECK_FAILED and "/websocket/health" in (result.error or "")
     assert proxy.loaded_to(original.web_address) == old
+    restored = proxy.loaded[original.web_address]
+    assert isinstance(restored, LoadedRoute) and restored.events == original_events
     assert proxy.gate.verdict(original.web_address, GENERATION).verdict is not Verdict.COMMITTED
 
 

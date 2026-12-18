@@ -1,3 +1,4 @@
+import os
 import re
 import shlex
 import socket
@@ -7,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from launchplane.docker_answers import DATA_SET_LABEL, LANE_LABEL, PRODUCT_LABEL
 from launchplane.storage import DATA
 
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
@@ -15,6 +17,37 @@ ALLOCATION = "/etc/launchplane-bed-allocation"
 
 def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> str:
     return subprocess.check_output([*shell, command], input=given, text=True).strip()  # noqa: S603
+
+
+def people_site() -> str:
+    return os.environ.get("LAUNCHPLANE_TEST_WEBSITE") or "people-watch-site"
+
+
+def has_previous_fixtures(scratch: list[str], website: str) -> bool:
+    label = shlex.quote(f"label={DATA_SET_LABEL}")
+    root = shlex.quote(str(DATA))
+    data = on_bed(
+        scratch,
+        f"set -e; docker ps -aq --filter {label}; docker network ls -q --filter {label}; "
+        f"docker volume ls -q --filter {label}; "
+        f"if test -d {root}; then find {root} -mindepth 1 -maxdepth 1 -print -quit; fi",
+    )
+    if data:
+        return True
+    template = '{{.Label "' + PRODUCT_LABEL + '"}} {{.Label "' + LANE_LABEL + '"}}'
+    lanes = on_bed(scratch, shlex.join(["docker", "ps", "-a", "--filter", f"label={PRODUCT_LABEL}", "--format", template]))
+    return any(lane != f"{website} website" for lane in lanes.splitlines())
+
+
+def require_clean_bed(control: list[str], scratches: list[list[str]], website: str) -> None:
+    hold = shlex.quote(f"{DEPLOY}/holds/publisher/url")
+    if on_bed(control, f"if test -e {hold} || test -L {hold}; then echo present; fi"):
+        raise RuntimeError(
+            "This bed has a recorded-publisher hold. Stop the recorded publisher on the assigned bed or use a fresh pair."
+        )
+    for scratch in scratches:
+        if has_previous_fixtures(scratch, website):
+            raise RuntimeError("This scratch still has fixtures from another run. Use a fresh throwaway pair.")
 
 
 @dataclass(frozen=True)
