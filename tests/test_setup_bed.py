@@ -1,5 +1,7 @@
 import json
+import os
 import socket
+import sys
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -102,6 +104,39 @@ def test_passing_tests_do_not_qualify_a_bed_with_an_incomplete_inventory(
         bed_setup.run_tests(["control"], {}, {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, ["tests"])
 
     revoke.assert_called_once()
+
+
+def test_required_skips_disqualify_setup_but_a_missing_dedicated_fixture_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = tmp_path / "test_qualification.py"
+    fixture.write_text(
+        "import pytest\n"
+        "from tests.bed import optional_bed_fixture\n"
+        "@optional_bed_fixture(True, reason='requires a dedicated bed')\n"
+        "def test_dedicated_fixture():\n"
+        "    pytest.fail('the dedicated fixture should skip')\n"
+        "def test_required_fixture():\n"
+        "    pytest.skip('required fixture preparation failed')\n"
+    )
+    monkeypatch.setattr(bed_setup, "issue_bearer", Mock(return_value="fake-watch-token"))
+    monkeypatch.setattr(bed_setup, "prepare_people_site", Mock())
+    revoke = Mock()
+    monkeypatch.setattr(bed_setup, "revoke_bearer", revoke)
+    inventory = Mock()
+    monkeypatch.setattr(bed, "read_running", inventory)
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "--confcutdir", str(tmp_path)]
+
+    def run(test: str) -> int:
+        return bed_setup.run_tests(
+            ["control"], dict(os.environ), {"LAUNCHPLANE_CONTROL_CONTAINER": "web"}, [*command, f"{fixture}::{test}"]
+        )
+
+    assert run("test_required_fixture") == pytest.ExitCode.TESTS_FAILED
+    inventory.assert_not_called()
+    assert run("test_dedicated_fixture") == pytest.ExitCode.OK
+    inventory.assert_called_once()
+    assert revoke.call_count == 2
 
 
 @pytest.mark.parametrize(

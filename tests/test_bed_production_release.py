@@ -6,10 +6,10 @@ from collections.abc import Iterator
 import pytest
 import requests
 
-from tests.bed import odoo_shell, on_control, wait_for
+from tests.bed import odoo_shell, on_control, optional_bed_fixture, wait_for
 
 URL = os.getenv("LAUNCHPLANE_RELEASE_WATCH", "")
-pytestmark = pytest.mark.skipif(not URL, reason="needs a production install with an isolated publisher and registry")
+pytestmark = optional_bed_fixture(not URL, reason="needs a production install with an isolated publisher and registry")
 UNIT = "launchplane-production-release.service"
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 FIXTURE = "/opt/step43"

@@ -1,16 +1,36 @@
 import os
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 
 import pytest
 
+from tests.backup_fixture import MANAGED_BED
 from tests.bed import odoo_exec, reset_worker_restart_budget
 from tests.website_builds import prepare_websites
 
 collect_ignore: list[str] = []
-if not os.getenv("LAUNCHPLANE_PEOPLE_PROOF"):
-    collect_ignore.append("test_bed_people.py")
-if not os.getenv("LAUNCHPLANE_ODOO_URL"):
-    collect_ignore.append("test_odoo_running.py")
+managed_bed = os.getenv(MANAGED_BED) == "1"
+if not managed_bed:
+    if not os.getenv("LAUNCHPLANE_PEOPLE_PROOF"):
+        collect_ignore.append("test_bed_people.py")
+    if not os.getenv("LAUNCHPLANE_ODOO_URL"):
+        collect_ignore.append("test_odoo_running.py")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collectreport(report: pytest.CollectReport) -> None:
+    if managed_bed and report.skipped:
+        report.outcome = "failed"
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if managed_bed and report.skipped:
+        optional = any(mark.args == (True,) and mark.kwargs.get("optional_bed_fixture") for mark in item.iter_markers("skipif"))
+        if not optional:
+            report.outcome = "failed"
+            report.longrepr = f"Required test did not run on the managed bed: {report.longreprtext}"
+    return report
 
 
 @pytest.fixture(autouse=True)

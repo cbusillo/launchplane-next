@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME
 from launchplane.storage import DATA
-from tests.backup_fixture import BED_ADDRESSES, DEPLOY, Bed, on_bed, people_site, require_clean_bed
+from tests.backup_fixture import BED_ADDRESSES, DEPLOY, MANAGED_BED, Bed, on_bed, people_site, require_clean_bed
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
@@ -267,6 +267,7 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
     name = f"launchplane-watch-bed-{uuid4()}"
     settings["LAUNCHPLANE_TEST_KEY_NAME"] = name
     settings["LAUNCHPLANE_TEST_BEARER"] = issue_bearer(control, DEPLOY, web, name, hours=4)
+    settings[MANAGED_BED] = "1"
     keep_bearer = False
     bearer_file: Path | None = None
     try:
