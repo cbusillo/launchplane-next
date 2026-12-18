@@ -710,11 +710,11 @@ def test_reading_the_return_fence_does_not_make_a_missing_volume(tmp_path: Path,
     volumes = Mock()
     volumes.get.side_effect = NotFound("volume missing")
     monkeypatch.setattr(host.client, "volumes", volumes, raising=False)
-    read = Mock()
-    monkeypatch.setattr(host, "run_on_bot_state", read)
+    read_fence = Mock()
+    monkeypatch.setattr(host, "run_on_bot_state", read_fence)
 
     assert not host.is_returned(target.product)
-    read.assert_not_called()
+    read_fence.assert_not_called()
     volumes.create.assert_not_called()
 
 
