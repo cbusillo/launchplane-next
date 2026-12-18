@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -645,10 +646,35 @@ def test_first_start_replaces_a_cluster_restarted_during_postgres_setup(odoo: st
     assert on_scratch(read_app).strip() == ("app" if checkpoint == "rules" else "")
 
 
-def hold_initdb(database: str) -> None:
-    wrapper = """#!/bin/sh
+@pytest.fixture(scope="module")
+def initdb_checkpoint_library() -> Iterator[str]:
+    folder = shlex.quote(on_scratch("mktemp -d").strip())
+    source = Path(__file__).with_name("initdb_checkpoint.c").read_text()
+    try:
+        on_scratch(
+            f"""set -eu
+cd {folder}
+cat > checkpoint.c
+docker build --quiet --output type=local,dest=. -f - . <<'DOCKERFILE'
+FROM postgres:18-alpine AS compiler
+RUN apk add --no-cache gcc musl-dev
+COPY checkpoint.c /checkpoint.c
+RUN cc -Wall -Wextra -Werror -fPIC -shared -o /checkpoint.so /checkpoint.c -ldl
+FROM scratch
+COPY --from=compiler /checkpoint.so /
+DOCKERFILE""",
+            given=source,
+        )
+        yield f"{folder}/checkpoint.so"
+    finally:
+        on_scratch(f"rm -rf {folder}")
+
+
+def hold_initdb(database: str, checkpoint: str, library: str) -> None:
+    before = "PG_VERSION" if checkpoint == "before-version" else "postgresql.conf"
+    wrapper = f"""#!/bin/sh
 echo $$ > /tmp/held-initdb
-while [ ! -e /tmp/release-initdb ]; do sleep .02; done
+export LD_PRELOAD=/tmp/initdb-checkpoint.so INITDB_CHECKPOINT={before}
 exec /usr/local/bin/initdb-real "$@"
 """
     on_scratch(
@@ -657,6 +683,7 @@ folder=$(mktemp -d)
 trap 'rm -rf "$folder"' EXIT
 docker cp {database}:/usr/local/bin/initdb "$folder/initdb-real"
 docker cp "$folder/initdb-real" {database}:/usr/local/bin/initdb-real
+docker cp {library} {database}:/tmp/initdb-checkpoint.so
 printf %s {shlex.quote(wrapper)} > "$folder/initdb"
 chmod 755 "$folder/initdb"
 docker cp "$folder/initdb" {database}:/usr/local/bin/initdb"""
@@ -664,28 +691,34 @@ docker cp "$folder/initdb" {database}:/usr/local/bin/initdb"""
 
 
 def kill_during_initdb(database: str, checkpoint: str) -> None:
-    early = checkpoint == "before-version"
-    reached = 'test -d "$PGDATA/global"' if early else 'test -s "$PGDATA/PG_VERSION"'
-    probe = f"""\
+    stopped = """\
 p=$(cat /tmp/held-initdb)
-touch /tmp/release-initdb
-while ! {reached}; do kill -0 "$p"; done
-kill -STOP "$p"
-while ! grep -q '^State:[[:space:]]*T' "/proc/$p/status"; do kill -0 "$p"; done
-if {"test -e" if early else "test ! -s"} "$PGDATA/PG_VERSION"; then kill -CONT "$p"; exit 3; fi
-if pg_isready -q -U postgres; then kill -CONT "$p"; exit 2; fi
-exit 0
+grep -q '^State:[[:space:]]*T' "/proc/$p/status"
 """
-    wait_for(lambda: on_scratch(f"docker exec {database} test -s /tmp/held-initdb && echo held || true").strip() == "held", 60)
-    if checkpoint == "legacy":
-        old = f"printf %s {shlex.quote(SET_UP_SCRIPT)} > {SET_UP_PATH}"
-        on_scratch(f"docker exec {database} sh -ec {shlex.quote(old)}")
-    on_scratch(f"docker exec {database} timeout 10 sh -ec {shlex.quote(probe)} && docker kill {database}")
+    version = "test ! -e" if checkpoint == "before-version" else "test -s"
+    probe = f"""test -d "$PGDATA/global"
+{version} "$PGDATA/PG_VERSION"
+! pg_isready -q -U postgres
+"""
+    try:
+        wait_for(
+            lambda: (
+                on_scratch(f"docker exec {database} sh -ec {shlex.quote(stopped)} 2>/dev/null && echo held || true").strip()
+                == "held"
+            ),
+            60,
+        )
+        if checkpoint == "legacy":
+            old = f"printf %s {shlex.quote(SET_UP_SCRIPT)} > {SET_UP_PATH}"
+            on_scratch(f"docker exec {database} sh -ec {shlex.quote(old)}")
+        on_scratch(f"docker exec {database} sh -ec {shlex.quote(probe)}")
+    finally:
+        on_scratch(f"docker kill {database}")
 
 
 @pytest.mark.parametrize("odoo", [("base",)], indirect=True)
 @pytest.mark.parametrize("checkpoint", ["before-version", "after-version", "legacy"])
-def test_first_start_killed_during_initdb_opens_on_a_fresh_pair(odoo: str, checkpoint: str) -> None:
+def test_first_start_killed_during_initdb_opens_on_a_fresh_pair(odoo: str, checkpoint: str, initdb_checkpoint_library: str) -> None:
     point = "before.host.start_set_up"
     hold(point)
     try:
@@ -695,7 +728,7 @@ def test_first_start_killed_during_initdb_opens_on_a_fresh_pair(odoo: str, check
         [original] = first_start_pairs(odoo)
         [server] = original["databases"]
         database = server["container"]
-        hold_initdb(database)
+        hold_initdb(database, checkpoint, initdb_checkpoint_library)
     finally:
         let_go(point)
     kill_during_initdb(database, checkpoint)
