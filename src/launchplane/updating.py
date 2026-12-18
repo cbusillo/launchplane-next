@@ -75,7 +75,7 @@ def back_step(move: Move, of: Copying) -> steps.Action | Stop:
         return steps.StopDatabase(running)
     if copy is not None and copy.copy_of and copy.overlay_state == "mounted":
         return steps.OverlayStep("discard", copy.copy_of, copy.data_set)
-    started = {each.container for each in move.done if isinstance(each, steps.StartInstance)}
+    started = own_parts(move)
     seen = tuple(each for each in move.done if not (isinstance(each, steps.Refused) and each.container in started))
     restore = replace(of, product=move.original or of.product, done=seen)
     return bring_back_for_release(restore, require_director_after_failure=copy is not None and copy.overlay_state == "merged")
@@ -104,6 +104,14 @@ def started_on(move: Move, data_set: str) -> set[str]:
         if isinstance(action, steps.StartInstance) and action.use is not None and action.use.data_set == data_set:
             started.add(action.container)
     return started
+
+
+# An earlier attempt of the same request may have started a part. Only going back discards one of the release's own
+# parts, so a refused part discarded since is still its own and not the original's.
+def own_parts(move: Move) -> set[str]:
+    started = {each.container for each in move.done if isinstance(each, steps.StartInstance)}
+    discarded = {each.container for each in move.done if isinstance(each, steps.Discarded)}
+    return started | discarded | {part.container for part in move.lane.instances if part.generation == move.generation}
 
 
 def frozen_step(move: Move, of: Copying, cancel: steps.Cancel | None) -> Decided:
@@ -218,8 +226,7 @@ def merge_step(move: Move, of: Copying, copy: DataSet, cancel: steps.Cancel | No
         return steps.OverlayStep("merge", source.data_set, copy.data_set)
     prefix, separator, token = move.fresh.container.rpartition("-")
     plain = f"{prefix}{separator}plain{token}"
-    plain_started = started_on(move, source.data_set)
-    if any(isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in plain_started for event in move.done):
+    if any(isinstance(event, steps.CheckRefused | steps.StartRefused) and event.container in own_parts(move) for event in move.done):
         return back_step(move, of)
     candidate = next((part for part in move.lane.instances if part.generation == move.generation and not part.is_update), None)
     judged = judge(move.lane, move.product, Work.END_MAINTENANCE)
