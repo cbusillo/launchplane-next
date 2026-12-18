@@ -77,14 +77,14 @@ def check_door(session: requests.Session, change: str) -> None:
     assert write.status_code in (401, 403)
 
 
-def release_status_refuses_marker(door: requests.Session) -> bool:
+def release_status_refuses_marker(door: requests.Session, healthy: requests.Response) -> bool:
     url = URL + "/launchplane/release-status"
-    status = door.get(url, timeout=10)
-    if not status.headers.get("X-Launchplane-Release-Wait"):
-        return False
     browser_status = door.get(url, headers={"Accept": "text/html"}, timeout=10)
-    assert status.status_code == browser_status.status_code == 200
-    assert "bed-suite" in browser_status.text and browser_status.text != status.text
+    if browser_status.text == healthy.text:
+        return False
+    status = door.get(url, timeout=10)
+    assert status.status_code == browser_status.status_code == healthy.status_code == 200
+    assert status.text == healthy.text
     return True
 
 

@@ -70,13 +70,20 @@ def write_file(path: Path, content: str) -> None:
     temporary.replace(path)
 
 
-def door_config(settings: Settings, template: Path) -> str:
-    return template.read_text().replace("@SITE@", https_host(settings["web_base_url"])).replace("@PROXY@", settings["proxy_address"])
+def refresh_release_status(installed: Path, template: Path) -> str:
+    location = re.compile(r"^    location = /launchplane/release-status \{\n.*?^    }$", re.MULTILINE | re.DOTALL)
+    current = installed.read_text()
+    old = location.findall(current)
+    new = location.findall(template.read_text())
+    if len(old) != 1 or len(new) != 1:
+        raise SystemExit("Could not find one release status location in each production door configuration.")
+    return location.sub(lambda _: new[0], current)
 
 
 def prepare(settings: Settings, revision: str, image: str, watch_slot: str = "") -> None:
     origin = settings["web_base_url"]
-    nginx = door_config(settings, Path("production/door.conf"))
+    nginx = Path("production/door.conf").read_text()
+    nginx = nginx.replace("@SITE@", https_host(origin)).replace("@PROXY@", settings["proxy_address"])
     write_file(Path("private/production-sign-in.json"), json.dumps(settings))
     variables = {
         "COMPOSE_FILE": "compose.yaml:production/compose.yaml",
@@ -120,12 +127,13 @@ def render_ports(nginx: str, base: int) -> str:
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--refresh-release-status":
+        sys.stdout.write(refresh_release_status(Path(sys.argv[2]), Path(sys.argv[3])))
+        sys.exit()
     try:
         requested_settings = read_settings(sys.argv[1])
         if sys.argv[2:] == ["--check-installed"]:
             require_unchanged(requested_settings)
-        elif sys.argv[2] == "--render-door":
-            sys.stdout.write(render_ports(door_config(requested_settings, Path(sys.argv[3])), 0))
         else:
             prepare(requested_settings, *sys.argv[2:])
     except SETTINGS_ERRORS:
