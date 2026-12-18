@@ -99,9 +99,9 @@ env['ir.config_parameter'].set_str('step43.release-proof', 'original')
 env.cr.commit()
 """
     )
+    healthy = door.get(URL + "/launchplane/release-status", timeout=10)
     publish("good", qualified=False)
-
-    wait_for(lambda: release_status_refuses_marker(door), 45)
+    wait_for(lambda: release_status_refuses_marker(door, healthy), 45)
     assert serving() == original and not release_result("good")
     for refusal in ("pull_request", "stale"):
         check = f"journalctl -u {UNIT} --grep='is not a push build of the selected main commit' -o cat | wc -l"
