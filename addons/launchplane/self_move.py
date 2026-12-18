@@ -894,26 +894,38 @@ class BedLanes(Lanes):
     ) -> MoveResult:
         if is_control(target.product, target.lane):
             raise Stopped("Launchplane releases through the nightly-qualified production release.")
+        preview = bool(PREVIEW.fullmatch(target.lane))
+        if (
+            preview
+            and witness.cancel_asked()
+            and (result := self.cancel_unregistered_preview(target, generation, attempt, witness)) is not None
+        ):
+            return result
         self.store.check_writer_host(target.product)
         if target.lane == "production":
             accepted = self.store.accepted_release(generation)
             if accepted is None:
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
             return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
-        preview = bool(PREVIEW.fullmatch(target.lane))
-        if preview and (result := self.prepare_preview(target, generation, attempt, witness)) is not None:
+        if (
+            preview
+            and not witness.cancel_asked()
+            and (result := self.prepare_preview(target, generation, attempt, witness)) is not None
+        ):
             return result
         return super().move(target, generation, attempt, witness, recover_first=preview and target.published)
 
-    def prepare_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
-        if witness.cancel_asked():
-            address = web_address_of(target.product, target.lane)
-            if self.gate(witness).abandon(address, generation).verdict is Verdict.ABANDONED:
-                try:
-                    self.operation_product(target.product, generation)
-                except ProductError:
-                    return self.put_back_preview(target, generation, attempt, witness)
+    def cancel_unregistered_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
+        address = web_address_of(target.product, target.lane)
+        if self.gate(witness).abandon(address, generation).verdict is not Verdict.ABANDONED:
             return None
+        try:
+            self.operation_product(target.product, generation)
+        except ProductError:
+            return self.put_back_preview(target, generation, attempt, witness)
+        return None
+
+    def prepare_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         route = self.preview_route(target, generation)
         if route.file is None and route.loaded is None:
             return self.new_preview(target, generation, attempt, witness)
