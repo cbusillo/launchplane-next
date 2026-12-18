@@ -36,7 +36,7 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Work
-from launchplane.product import Product, ProductError
+from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.record import (
     ENDED,
     GIVEN_UP,
@@ -1048,7 +1048,7 @@ class RequestStore:
             request = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
             product = request["product_id"]
             if not product:
-                raise ProductError("The registration that requested this move no longer exists.")
+                raise MissingProductRegistration("The registration that requested this move no longer exists.")
             description = self.description(product)
             try:
                 settings = self.move_settings(request)

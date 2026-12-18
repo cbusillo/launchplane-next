@@ -22,6 +22,7 @@ from tests.bed import (
     needs_test_bed,
     odoo_compose,
     odoo_directory,
+    odoo_exec,
     odoo_pid,
     odoo_shell,
     on_control,
@@ -188,6 +189,89 @@ def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_chan
         status, answer = ask(f"{location}/{action}", {})
         assert status == (202 if action == "cancel" else 200), answer
         assert request_ended(kept["id"])["stands"] == ("cancelled" if action == "cancel" else "failed")
+
+
+def preview_restore_fixture(product: str, lane: str, generation: str, work: str) -> None:
+    source = f"source-{generation}"
+    data_set = f"preview-{generation}-1"
+    script = f"""\
+from launchplane.backup import BackupFacts
+from launchplane.container_host import ContainerHost
+from launchplane.instance import data_network_name, data_volume_name
+from launchplane.steps import RestoreDataSet
+
+host = ContainerHost.from_environment()
+try:
+    product, lane, generation = {product!r}, {lane!r}, {generation!r}
+    source, data_set = {source!r}, {data_set!r}
+    storage = host.lane_storage()
+{work}
+finally:
+    host.client.close()
+"""
+    odoo_exec("worker", "/venv/bin/python", "-", given=script)
+
+
+@pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
+def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() -> None:
+    product = f"deleted-restore-{uuid4().hex[:8]}"
+    lane = "preview-9"
+    register_bed_website(product)
+    with launchplane_held():
+        hold("before.host.read")
+        status, kept = ask(f"/lanes/{product}/{lane}/move", {"build": BUILD_B})
+        assert status == 202, kept
+        generation = kept["generation"]
+        wait_until_stopped_at("before.host.read")
+        try:
+            preview_restore_fixture(
+                product,
+                lane,
+                generation,
+                """\
+    for files in (False, True):
+        host.create_data_set_volume(product, "testing", source, files, generation=generation)
+    facts = BackupFacts(product=product, lane="testing", data_set=source, generation=generation,
+                       build="fixture", settings_revision="fixture", files=True, registration=1)
+    storage.save_preview(facts)
+    snapshot = storage.testing_preview(product, 1, source)
+    assert snapshot is not None
+    host.restore_data_set(RestoreDataSet(snapshot, product, lane, data_set, generation))
+    host.create_database(product, lane, data_set, data_network_name(data_set), data_volume_name(data_set, False),
+                         "postgres:18-alpine")
+    [copy] = host.read_for_move((product, lane)).data_sets
+    assert copy.databases and copy.networks and copy.files
+    assert storage.restore_attempts(product, lane, generation) == [data_set]
+""",
+            )
+            odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+            let_go()
+            location = f"/requests/{kept['id']}"
+            wait_for(lambda: "original product" in (ask(location)[1].get("wait_reason") or ""), seconds=30)
+            assert ask(f"{location}/cancel", {})[0] == 202
+            assert request_ended(kept["id"])["stands"] == "cancelled"
+            preview_restore_fixture(
+                product,
+                lane,
+                generation,
+                """\
+    assert not host.read_for_move((product, lane)).data_sets
+    assert not storage.restore_attempts(product, lane, generation)
+    assert any(pair.data_set == source for pair in host.read_for_move((product, "testing")).data_sets)
+""",
+            )
+        finally:
+            preview_restore_fixture(
+                product,
+                lane,
+                generation,
+                """\
+    host.discard_restores(product, lane, generation)
+    for pair in host.read_for_move((product, "testing")).data_sets:
+        if pair.data_set == source:
+            host.delete_data_set(pair)
+""",
+            )
 
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
