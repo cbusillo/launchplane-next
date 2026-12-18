@@ -102,6 +102,7 @@ NAMED: Final[dict[type, Callable[[Any], str]]] = {
     steps.VerifyReleaseBackup: lambda step: f"check the release PBS backup of {step.facts.data_set}",
     steps.VerifyRollback: lambda step: f"check for writes on {step.database} since the switch",
     steps.OpenControlDatabase: lambda step: f"reopen {step.database} after checking the switched route",
+    steps.DisarmControlBarrier: lambda step: f"lift the unfinished write barrier from {step.database} before switching",
     steps.ConnectTestingWebsite: lambda step: f"connect the approved testing services to {step.container}",
     steps.SavePreviewSource: lambda step: f"save the checked testing data set for previews {step.facts.data_set}",
     steps.RestoreDataSet: lambda step: f"restore the backup onto the data set {step.data_set}",

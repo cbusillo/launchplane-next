@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from fcntl import LOCK_EX, flock
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from json import dumps, loads
 from pathlib import Path
 from sys import argv
@@ -58,9 +58,9 @@ class Door(StrEnum):
     NEEDS_PERSON = "needs-person"
 
 
-def read_release_status(connection: HTTPSConnection) -> Door:
+def read_release_status(connection: HTTPConnection, host: str | None = None) -> Door:
     try:
-        connection.request("GET", "/launchplane/release-status")
+        connection.request("GET", "/launchplane/release-status", headers={"Host": host} if host else {})
         status = connection.getresponse()
         page = status.read(1024).decode(errors="replace")
         if status.status == 200 and page == "No release needs attention.":
