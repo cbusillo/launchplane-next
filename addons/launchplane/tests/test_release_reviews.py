@@ -56,7 +56,7 @@ from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
-from launchplane.steps import Outcome, PrepareBuild, RestoreDataSet, Switch, Switched
+from launchplane.steps import Outcome, PrepareBuild, RestoreDataSet, RetireOutcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
@@ -1156,10 +1156,17 @@ class TestReleaseReviews(HttpCase):
             retire()
         proxy.edit.assert_not_called()
         inventory.instances[:] = [stopped]
-        proxy.edit.side_effect = lambda *_args, **_kwargs: setattr(proxy.read, "return_value", instance.ProxySeen(True, True))
-        host.retire_instance.side_effect = lambda _container, _by: inventory.instances.clear()
+
+        def remove_route(*_args: object, **_kwargs: object) -> None:
+            proxy.read.return_value = instance.ProxySeen(True, True)
+
+        def remove_instance(_container: str, _by: Witness) -> None:
+            inventory.instances.clear()
+
+        proxy.edit.side_effect = remove_route
+        host.retire_instance.side_effect = remove_instance
         result = retire()
-        self.assertEqual(result.outcome, Outcome.RETIRED)
+        self.assertEqual(result.outcome, RetireOutcome.RETIRED)
         host.read_log_since.assert_not_called()
         host.open_guest_backup.assert_not_called()
         host.delete_data_set.assert_not_called()

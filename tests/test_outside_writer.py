@@ -108,8 +108,8 @@ class ProxmoxHost:
             "tar --numeric-owner -C /srv": lambda: self.live,
             "tar --numeric-owner -C /var": lambda: state_tar(FILES | {"guilds/2.json": b"written by the new bot"}),
             "if test -e": lambda: self.set_aside(script),
-            'touch "$(docker volume inspect': self.fence,
-            "test -f": lambda: b"fenced" if self.fenced and self.fence_holds else b"",
+            'state="$(docker volume inspect': self.fence,
+            'fence="$(docker volume inspect': lambda: b"fenced" if self.fenced and self.fence_holds else b"",
             "docker ps -q --filter label=launchplane.product": self.candidates.encode,
             "docker stop": self.stop_candidates,
             "docker volume inspect": self.volume.encode,
@@ -471,7 +471,7 @@ def test_return_changes_nothing_unless_the_folder_product_and_bot_guest_belong_t
     with pytest.raises(Refused, match="Nothing was changed"):
         returned(proxmox, tmp_path, product, folder)
     assert not proxmox.aside and not proxmox.fenced and proxmox.replicas == 0
-    assert not any(sent.startswith(("touch", "docker stop")) for sent in proxmox.sent)
+    assert not any(sent.startswith(("state=", "docker stop")) for sent in proxmox.sent)
 
 
 def test_return_reads_keys_saved_with_windows_line_endings_as_launchplane_does(tmp_path: Path) -> None:
@@ -501,10 +501,10 @@ def test_return_fences_the_bots_state_before_stopping_it_and_then_restarts_the_w
     assert [path.rsplit("/", 1)[1] for path in proxmox.aside] == ["outside-writer", "production"]
     order = [
         next(i for i, sent in enumerate(proxmox.sent) if sent.startswith(step))
-        for step in ("if test -e", "touch", "docker stop", "docker service scale")
+        for step in ("if test -e", "state=", "docker stop", "docker service scale")
     ]
     assert order == sorted(order)
-    assert f'/{BOT_RETURNED.name}"' in next(sent for sent in proxmox.sent if sent.startswith("touch"))
+    assert f'/{BOT_RETURNED.name}"' in next(sent for sent in proxmox.sent if sent.startswith("state="))
     assert proxmox.replicas == 1
 
 

@@ -226,14 +226,14 @@ def is_bot_release(release: MoveRequest) -> bool:
 
 
 def check_bot_retirement_source(product: ProductRecord, release: MoveRequest) -> None:
-    answer = release["answer"] or {}
+    answer: dict[str, object] = release["answer"] or {}
     if (
         not RequestStore.description(product).single_instance
         or release.work != Work.MOVE
         or release["host_id"] != release["lane_id"]["host_id"]
         or answer.get("build") != release.build
         or (release.stands, answer.get("outcome"))
-        not in {(Stands.DONE, Outcome.SWITCHED), (Stands.FAILED, Outcome.PUBLIC_CHECK_FAILED)}
+        not in ((Stands.DONE, Outcome.SWITCHED), (Stands.FAILED, Outcome.PUBLIC_CHECK_FAILED))
     ):
         raise Refused("Confirm the switched production bot release before retiring it.")
 

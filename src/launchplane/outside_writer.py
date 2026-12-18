@@ -385,8 +385,12 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
         host.inside(control, f"if test -e {shlex.quote(path)}; then mv -T {shlex.quote(path)} {shlex.quote(aside)}; fi")
     volume = shlex.quote(f"launchplane-production-state-{product}")
     found = f"$(docker volume inspect --format '{{{{.Mountpoint}}}}' {volume})"
-    host.inside(bot, f'touch "{found}/{FENCE}"')
-    if host.text(bot, f'test -f "{found}/{FENCE}" && echo fenced') != "fenced":
+    host.inside(
+        bot,
+        f'state="{found}"; fence=$(mktemp "$state/.return-XXXXXX"); mv -Tf "$fence" "$state/{FENCE}"',
+    )
+    check = f'fence="{found}/{FENCE}"; test -f "$fence" && test ! -L "$fence" && test -O "$fence" && echo fenced'
+    if host.text(bot, check) != "fenced":
         raise Refused(f"The fence is not on {volume} on guest {bot}. The writer was not started.")
     labels = f"--filter label=launchplane.product={shlex.quote(product)} --filter label=launchplane.lane=production"
     if running := host.text(bot, f"docker ps -q {labels}").split():

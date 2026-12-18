@@ -201,7 +201,7 @@ class BedLanes(Lanes):
             registration = original["product_id"].id
             bot = is_bot_release(original)
             data = None if bot else self.store.checked_data(original)
-            expected = original.generation, original.build, data
+            expected = original.generation or "", original.build or "", data
             removed = removed_production_route(row)
         read, judge = self.judging(product, lane, self.store.product(product), Work.RETIRE)
         before = read()

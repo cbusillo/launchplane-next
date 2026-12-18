@@ -840,7 +840,7 @@ class ContainerHost:
             found = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "returned bot volume")
             if found.labels.get(TESTING_STATE) != product or found.driver != "local" or found.options:
                 return False
-        fenced = ["sh", "-c", '[ -f "$0" ]', str(BOT_RETURNED)]
+        fenced = ["sh", "-c", '[ -f "$0" ] && [ ! -L "$0" ] && [ -O "$0" ]', str(BOT_RETURNED)]
         return self.run_on_bot_state(name, fenced, writing=False) == 0
 
     # A production bot on an emptied volume would serve the live identity without the state it moved with.
