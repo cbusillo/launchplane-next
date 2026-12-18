@@ -41,6 +41,7 @@ from launchplane.instance import (
 )
 from launchplane.job_egress import EGRESS_STAMP, egress_name, egress_revision
 from launchplane.judge import Kind, judge
+from launchplane.outside_writer import RETURNED_SUFFIX
 from launchplane.product import Product
 from launchplane.proxy import PROXY
 from launchplane.secret_scan import CONFIG, COPY_CONFIG, COPY_MODULE, COPY_SCANNER
@@ -1003,6 +1004,11 @@ def test_testing_and_production_never_start_on_one_identity_even_while_the_other
     (lane / "initial" / shared).write_text((tmp_path / testing.product / "testing" / shared).read_text())
     with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
         host.bot_options(production, host.instance_options(production, "production-bot", None, None))
+
+    lane.rename(lane.with_name(f"production{RETURNED_SUFFIX}1797533300"))
+    production_bundle(tmp_path, monkeypatch, testing.product)
+    with pytest.raises(ContainerHostRefused, match="testing and production lanes"):
+        host.bot_options(testing, host.instance_options(testing, "testing-bot", None, None))
 
 
 def production_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, product: str) -> Path:

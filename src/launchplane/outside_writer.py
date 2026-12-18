@@ -41,6 +41,7 @@ print("online" if online else "offline")
 """
 # The bot's container refuses to start once its state holds this file. Launchplane's bot start checks the same name.
 FENCE: Final = ".launchplane-returned"
+RETURNED_SUFFIX: Final = ".returned-"
 # Launchplane marks each bot's state volumes with the product.
 STATE_LABEL: Final = "launchplane.testing-state"
 BINDING_LABEL: Final = "launchplane.production-binding"
@@ -353,7 +354,7 @@ def require_same_bot(host: Host, control: str, bot: str, product: str, folder: s
         raise Refused(f"{folder} is not the outside-writer folder of {product}. Nothing was changed.")
     settings = shlex.quote(str(where.parent))
     read = (
-        f"for found in {settings}/production/*/ {settings}/production.returned-*/*/; do "
+        f"for found in {settings}/production/*/ {settings}/production{RETURNED_SUFFIX}*/*/; do "
         'if test -f "$found/DISCORD_TOKEN" && test -f "$found/DISCORD_BLUE_GUILD_ID"; then '
         'printf "%s\\t%s\\n" "$(tr -d "\\r" <"$found/DISCORD_TOKEN")" "$(tr -d "\\r" <"$found/DISCORD_BLUE_GUILD_ID")"; fi; done'
     )
@@ -380,7 +381,7 @@ def return_to_writer(host: Host, arguments: argparse.Namespace) -> dict[str, obj
     require_same_bot(host, control, bot, product, folder)
     stamp = int(time.time())
     paths = (folder, str(PurePosixPath(folder).parent / "production"))
-    set_aside = [f"{path}.returned-{stamp}" for path in paths]
+    set_aside = [f"{path}{RETURNED_SUFFIX}{stamp}" for path in paths]
     for path, aside in zip(paths, set_aside, strict=True):
         host.inside(control, f"if test -e {shlex.quote(path)}; then mv -T {shlex.quote(path)} {shlex.quote(aside)}; fi")
     volume = shlex.quote(f"launchplane-production-state-{product}")
