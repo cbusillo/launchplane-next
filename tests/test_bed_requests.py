@@ -252,6 +252,7 @@ def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() 
             cancelled = request_ended(kept["id"])
             assert cancelled["stands"] == "cancelled", cancelled
             assert cancelled["answer"]["data_sets_kept"] == []
+            assert any(f"preview-{generation}-" in step for step in cancelled["answer"]["put_back"])
             preview_restore_fixture(
                 product,
                 lane,

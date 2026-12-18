@@ -85,7 +85,7 @@ from launchplane.steps import (
     VerifyReleaseBackup,
 )
 from launchplane.steps import Event as HostEvent
-from launchplane.telling import NOBODY, Witness
+from launchplane.telling import NOBODY, TO_PUT_BACK, Witness
 
 from .backup_work import ProductionStorage, clear_unpublished_copy, current_production
 from .backups import (
@@ -1281,7 +1281,9 @@ class BedLanes(Lanes):
             return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
         except Cancelled:
             if self.scratch.storage is not None:
-                self.scratch.discard_restores(target.product, target.lane, generation)
+                removed = self.scratch.discard_restores(target.product, target.lane, generation)
+                for name in sorted(removed):
+                    witness.tell(f"delete restored data set {name}{TO_PUT_BACK}", None)
             raise
 
     @override
