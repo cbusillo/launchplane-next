@@ -521,6 +521,49 @@ class TestMerges(TransactionCase):
         self.assertIn("build manifest for this test merge", result.reason)
         self.host.merge.assert_not_called()
 
+    def test_merge_uses_the_checked_candidate_after_mergeability_settles(self) -> None:
+        first = replace(CHANGE, base="1" * 40, readiness=MergeReadiness.UNKNOWN, candidate="")
+        self.host.change.side_effect = [first, CHANGE, replace(CHANGE, merged=True, candidate=LANDED)]
+        self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
+        result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
+        self.assertEqual(result.landed, LANDED, result.reason)
+        self.host.rules.assert_called_once_with(BASE)
+        self.host.candidate_publication.assert_called_once_with(SOURCE, CHANGE, Commit(CANDIDATE, TREE, (BASE, HEAD)), preview=False)
+        self.host.merge.assert_called_once_with(CHANGE)
+
+    def test_merge_waits_when_the_reread_is_still_unknown(self) -> None:
+        self.host.change.return_value = replace(CHANGE, readiness=MergeReadiness.UNKNOWN, candidate="")
+        result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
+        self.assertEqual((result.outcome, result.next_actor), ("waiting", "Git host"))
+        self.assertEqual(self.host.change.call_count, 2)
+        self.host.merge.assert_not_called()
+
+    def test_merge_refuses_if_the_head_changes_during_the_reread(self) -> None:
+        first = replace(CHANGE, readiness=MergeReadiness.UNKNOWN, candidate="")
+        self.host.change.side_effect = [first, replace(CHANGE, head=LANDED)]
+        result = merges.run(self.env(user=self.admin.ids[0], su=False), FIXTURE.product, 42, HEAD, "Internal")
+        self.assertEqual((result.outcome, result.head), ("waiting", LANDED))
+        self.host.commit.assert_not_called()
+        self.host.merge.assert_not_called()
+
+    def test_merge_rechecks_unknown_only_after_the_previous_outcome_settles(self) -> None:
+        admin = self.env(user=self.admin.ids[0], su=False)
+        self.host.merge.side_effect = OperationalError("Connection lost before the merge was sent.")
+        self.assertEqual(merges.run(admin, FIXTURE.product, 42, HEAD, "Internal").status, HTTPStatus.SERVICE_UNAVAILABLE)
+
+        unknown = replace(CHANGE, readiness=MergeReadiness.UNKNOWN, candidate="")
+        self.host.change.return_value = unknown
+        self.host.change.reset_mock()
+        self.assertEqual(merges.run(admin, FIXTURE.product, 42).status, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.host.change.assert_called_once_with(42)
+        receipt = merges.in_flight(self.receipts, FIXTURE)
+        receipt.unmerged_at = datetime.now(UTC).replace(tzinfo=None) - merges.MERGE_SETTLE_WAIT
+
+        self.host.change.side_effect = [unknown, CHANGE]
+        self.assertEqual(merges.run(admin, FIXTURE.product, 42).outcome, "ready")
+        self.assertTrue(receipt.finished)
+        self.host.merge.assert_called_once_with(CHANGE)
+
     def test_already_merged_requires_the_head_that_actually_landed(self) -> None:
         self.host.change.return_value = replace(CHANGE, head=LANDED, merged=True)
         self.host.landed.return_value = Commit(LANDED, TREE, (BASE, HEAD))
