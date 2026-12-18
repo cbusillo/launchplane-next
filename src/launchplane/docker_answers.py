@@ -34,6 +34,7 @@ PRODUCT_LABEL: Final = "launchplane.product"
 LANE_LABEL: Final = "launchplane.lane"
 BUILD_LABEL: Final = "launchplane.build"
 SETTINGS_LABEL: Final = "launchplane.settings-revision"
+EVENTS_LABEL: Final = "launchplane.events"
 PART_LABEL: Final = "launchplane.part"
 DATA_SET_LABEL: Final = "launchplane.data-set"
 INSTANCE_LABEL: Final = "launchplane.instance"
@@ -287,6 +288,7 @@ def instance_from(summary: DockerContainerSummary) -> RunningInstance:
         build=summary.labels.get(BUILD_LABEL),
         settings_revision=summary.labels.get(SETTINGS_LABEL),
         size_mark=summary.labels.get(SIZE_LABEL),
+        events=EVENTS_LABEL in summary.labels or SIZE_LABEL in summary.labels,
         container=summary.name,
         state=state_of(summary),
         networks=attached_networks(summary),

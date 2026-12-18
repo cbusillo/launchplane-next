@@ -8,7 +8,7 @@ A release to another build of a product that declares `update` is made on [a cop
 
 Administrators can save a lane size through the lane settings endpoint. Send `{"sizing":{"cpu_millis":2000,"memory_mib":4096}}` to `POST /lanes/<product>/<lane>/settings`. Send `{"sizing":null}` to clear it.
 
-An explicit sizing default in the product description is copied when a new testing or preview lane is registered for a move. Existing lanes without a recorded size stay uncapped. A production size takes effect through the next accepted release that changes the build. A database that a move reuses keeps its existing limits.
+An explicit sizing default in the product description is copied when a new testing or preview lane is registered for a move. Existing lanes without a recorded size stay uncapped. A newly created unsized production Odoo web container uses prefork mode with one HTTP worker and a checked WebSocket route. To choose production capacity, prove the lane’s size on testing and apply it with an accepted build change. A production size takes effect through the next accepted release that changes the build. A database that a move reuses keeps its existing limits.
 
 The product page shows which running parts are capped. A reused database and an uncapped background service are shown with their own limits when those differ from the saved size. A production size stays pending until an accepted release changes the build and the host confirms the limits. The page shows **Not enforced** when the host or kernel limits cannot be verified.
 
