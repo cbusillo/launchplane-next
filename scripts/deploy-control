@@ -270,10 +270,6 @@ else
     candidate=$(docker image inspect --format '{{.Id}}' "$1")
 fi
 if [[ $production == 0 ]]; then
-    allocation=${4:-}
-    if [[ -n $allocation && -f offline-backups/pending ]]; then
-        ./upgrade-offline --recover-bed "$allocation"
-    fi
     ./upgrade-offline --guard bash -se <<'BACKUP_CREDENTIALS'
 if [[ -e tls/production ]]; then
     if [[ -e executor-tls/production ]]; then
@@ -370,7 +366,7 @@ BASH
     exit 0
 fi
 archive_checkout | on_control "$prepare" "$revision" "$tag" "$scratch" "$storage" "$probe" "$production" "$sign_in"
-on_control "$activate" "$tag" "$production" "" "${LAUNCHPLANE_BED_ALLOCATION:-}"
+on_control "$activate" "$tag" "$production"
 paired=$("${scratch_shell[@]}" 'if test -s /etc/launchplane-docker-tls/ca.pem; then echo attached; fi')
 if [[ $paired == attached ]]; then
     IFS= read -r -d '' install_access <<'BASH' || true

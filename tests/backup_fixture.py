@@ -110,3 +110,11 @@ class Bed:
             proof = on_bed([helper], command).splitlines()
             if len(proof) < 2 or proof[0] != hostname or socket.gethostbyname(f"{hostname}.shiny") not in proof[1].split():
                 raise ValueError(f"{role} {helper} did not prove bed {number}.")
+
+    def recover_pending_upgrade(self) -> None:
+        deploy = shlex.quote(DEPLOY)
+        on_bed(
+            [self.control],
+            f"if test -f {deploy}/offline-backups/pending; then "
+            f"cd {deploy} && LAUNCHPLANE_UPGRADE_LOCK_WAIT=60 ./upgrade-offline --restore; fi",
+        )

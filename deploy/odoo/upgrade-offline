@@ -65,18 +65,6 @@ take_lock
 
 recorded=false
 if read_upgrade; then recorded=true; fi
-if [[ $mode == --recover-bed ]]; then
-    allocation=${2:-}
-    if [[ -z $allocation || ! -r /etc/launchplane-bed-allocation ||
-        $(</etc/launchplane-bed-allocation) != "$allocation" || ! -r .env ]] ||
-        grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' .env; then
-        echo 'Only the assigned throwaway bed can recover an unfinished test deployment.' >&2
-        exit 1
-    fi
-    "$recorded" || exit 0
-    if [[ -f $work/production-release || $marker != "$pending" ]]; then refuse_upgrade; fi
-    set -- --restore
-fi
 if [[ $mode == --guard || $mode == --new || $mode == --release ]]; then
     if "$recorded"; then refuse_upgrade; fi
     shift
