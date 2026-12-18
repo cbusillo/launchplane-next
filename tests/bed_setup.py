@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME
 from launchplane.storage import DATA
-from tests.backup_fixture import BED_ADDRESSES, DEPLOY, Bed, on_bed, people_site, require_clean_bed
+from tests.backup_fixture import BED_ADDRESSES, DEPLOY, MANAGED_BED, Bed, on_bed, people_site, require_clean_bed
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
@@ -226,7 +226,7 @@ def prepare_people_site(environment: dict[str, str]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Deploy and prepare an assigned bed for Launchplane tests.")
     parser.add_argument("--revoke", action="store_true", help="Revoke the bearer named in the exported test settings.")
-    parser.add_argument("--public-fixtures", action="store_true", help="Skip prewarming the private TK test images.")
+    parser.add_argument("--public-fixtures", action="store_true", help="Skip prewarming TK images for tests that do not need them.")
     parser.add_argument(
         "command", nargs=argparse.REMAINDER, help="Run this command with the test settings and revoke its bearer on exit."
     )
@@ -274,7 +274,7 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
         if command[:1] == ["--"]:
             command = command[1:]
         if command:
-            result = subprocess.run(command, env=env | settings, check=False)  # noqa: S603
+            result = subprocess.run(command, env=env | settings | {MANAGED_BED: "1"}, check=False)  # noqa: S603
             if result.returncode == 0:
                 from tests.bed import read_running
 
