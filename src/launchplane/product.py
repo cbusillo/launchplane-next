@@ -18,6 +18,10 @@ class ProductError(Exception):
     pass
 
 
+class MissingProductRegistration(ProductError):
+    pass
+
+
 class Database(BaseModel, extra="forbid", frozen=True):
     image: str
     address: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{0,62}$", exclude_if=lambda value: value is None)
