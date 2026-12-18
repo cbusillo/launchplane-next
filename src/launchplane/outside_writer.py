@@ -140,8 +140,6 @@ def state_in_snapshots(host: Host, guest: str, state: str) -> tuple[Path, PurePo
     return Path(mountpoint), PurePosixPath(state).relative_to(target)
 
 
-# The service's own settings say which image it runs and which state folder it writes. hand-over stops the writer only
-# only when both match, and return checks the same pair before starting the writer again.
 def writer_state_folder(host: Host, guest: str, service: str) -> str:
     quoted = shlex.quote(service)
     image = host.text(guest, f"docker service inspect --format '{{{{.Spec.TaskTemplate.ContainerSpec.Image}}}}' {quoted}")
