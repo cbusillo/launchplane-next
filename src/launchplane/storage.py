@@ -30,7 +30,7 @@ STORAGE_PATHS: Final = "launchplane.storage-paths"
 SCRUB_PATH: Final = "launchplane.scrub-path"
 READS: Final = frozenset({"owner", "state", "kept", "filesystem", "restored", "preview-source", "restore-attempts", "inventory"})
 INVENTORY_FOLDERS_PER_READ: Final = 64
-FOLDER_READS = TypeAdapter(list[FolderRead])
+FOLDER_READS: Final = TypeAdapter(list[FolderRead])
 
 
 @contextmanager

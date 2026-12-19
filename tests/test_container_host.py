@@ -18,6 +18,7 @@ from requests import ReadTimeout, Response
 
 from launchplane import container_host, job_egress, overlay_copy, storage
 from launchplane.act import INVENTORY_SECONDS
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.data_set import RULES_AS_READ, RULES_FILE, login_of
 from launchplane.docker_answers import (
@@ -597,32 +598,50 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path
         return database.model_copy(update={"accepts_connections": True, "unheld_logins": ()})
 
     volumes: list[dict[str, object]] = []
-    for name, owner in (("serving", "shop/testing"), ("unowned", "another/testing")):
+    folders = (("serving", "plain", "shop/testing"), ("unowned", "plain", "another/testing"), ("copy", "view", "shop/testing"))
+    for name, view, owner in folders:
         folder = tmp_path / name
-        (folder / "plain").mkdir(parents=True)
+        (folder / view).mkdir(parents=True)
         (folder / "owner").write_text(owner)
         volumes.append(
             {
                 "Name": name,
                 "Driver": "local",
                 "Labels": DATA_SET_LABELS | {"launchplane.data-set": name},
-                "Options": {"type": "none", "o": "bind", "device": str(storage.DATA / name / "plain/database")},
+                "Options": {"type": "none", "o": "bind", "device": str(storage.DATA / name / view / "database")},
             }
         )
-    database = DataSetDatabase(container=DATABASE, state=InstanceState.RUNNING, networks=())
-    serving = DataSet(product="shop", lane="testing", data_set="serving", volumes=("serving",), networks=(), databases=(database,))
+    source = tmp_path / "refresh-fixture"
+    (source / "plain").mkdir(parents=True)
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="original",
+        generation=GENERATION,
+        build="shop:a",
+        settings_revision="fixture",
+        files=False,
+    )
+    (source / "restore.json").write_text(storage.snapshot_record(Snapshot("original", "123", datetime.now(UTC), facts)))
+    (tmp_path / "copy" / "parts").write_text("database")
+    running_database = DataSetDatabase(container=DATABASE, state=InstanceState.RUNNING, networks=())
+    serving = DataSet(
+        product="shop", lane="testing", data_set="serving", volumes=("serving",), networks=(), databases=(running_database,)
+    )
     unowned = serving.model_copy(update={"data_set": "unowned", "volumes": ("unowned",), "databases": ()})
+    copied = unowned.model_copy(update={"data_set": "copy", "volumes": ("copy",), "copy_of": source.name})
     monkeypatch.setattr(container_host, "time", SimpleNamespace(monotonic=lambda: start + elapsed))
-    monkeypatch.setattr(container_host, "on_host_from", Mock(return_value=OnHost([], [], [serving, unowned])))
+    monkeypatch.setattr(container_host, "on_host_from", Mock(return_value=OnHost([], [], [serving, unowned, copied])))
     monkeypatch.setattr(host, "list_marked", Mock(side_effect=[[], {"Volumes": volumes}]))
     monkeypatch.setattr(storage, "command_by_name", read_storage)
     monkeypatch.setattr(host, "asked", ask_database)
     try:
-        serving_read, unowned_read = host.read().data_sets
+        serving_read, unowned_read, copy_read = host.read().data_sets
     finally:
         late_probe.set()
 
     assert serving_read.storage_ready and not unowned_read.storage_ready
+    assert copy_read.storage_ready and copy_read.overlay_state == "mounted" and copy_read.testing_copy
     assert serving_read.databases[0].accepts_connections
     assert serving_read.databases[0].unheld_logins == ()
 
