@@ -46,6 +46,12 @@ def git_read(repository: Path, *arguments: str) -> str:
     return subprocess.run(command, capture_output=True, text=True, check=True).stdout  # noqa: S603
 
 
+def bed_modules(repository: Path, revision: str) -> list[str]:
+    names = git_read(repository, "ls-tree", "--name-only", f"{revision}:tests").splitlines()
+    paths = (Path("tests") / name for name in names)
+    return [path.as_posix() for path in paths if path.match(BED_MODULES)]
+
+
 def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -57,14 +63,15 @@ def passed_revision(repository: Path, marker: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{40}", marker):
         raise ValueError("The bed receipt does not identify a commit.")
     parent = git_read(repository, "rev-parse", f"{marker}^1").strip()
-    modules = [Path("tests") / name for name in git_read(repository, "ls-tree", "--name-only", f"{parent}:tests").splitlines()]
     receipt: BedPass = json.loads(git_read(repository, "show", f"{marker}:bed-suite-pass"), object_pairs_hook=unique_fields)
-    check_pass(receipt, parent, (path.as_posix() for path in modules if path.match(BED_MODULES)))
+    check_pass(receipt, parent, bed_modules(repository, parent))
     return parent
 
 
 if __name__ == "__main__":
     try:
         sys.stdout.write(passed_revision(Path(sys.argv[1]), sys.argv[2]) + "\n")
-    except KeyError, AttributeError, TypeError, ValueError, OSError, subprocess.CalledProcessError:
-        sys.exit(1)
+    except subprocess.CalledProcessError:
+        sys.exit("Git could not read the nightly bed receipt or its tested commit.")
+    except (KeyError, AttributeError, TypeError, ValueError, OSError) as error:
+        sys.exit(f"Could not verify the nightly bed receipt: {error}")

@@ -2,12 +2,13 @@ import json
 import os
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from deploy.odoo.production.bed_pass import BED_MODULES, BedPass, check_pass
+from deploy.odoo.production.bed_pass import BedPass, bed_modules, check_pass
 from tests.backup_fixture import MANAGED_BED
 
 PASS = [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]
@@ -69,7 +70,7 @@ def shard_results(shard: Path) -> dict[str, str | None]:
     return results
 
 
-def nightly_receipt(out: Path, collection: dict[str, list[str]], revision: str, run: str) -> BedPass:
+def nightly_receipt(out: Path, collection: dict[str, list[str]], revision: str, run: str, modules: Iterable[str]) -> BedPass:
     shards = sorted(out.glob("bed-*.args"))
     if len(shards) != 2:
         raise ValueError("The nightly did not report both bed shards.")
@@ -84,7 +85,7 @@ def nightly_receipt(out: Path, collection: dict[str, list[str]], revision: str, 
         "passed": sorted(node for node, reason in results.items() if reason is None),
         "skipped": {node: reason for node, reason in results.items() if reason is not None},
     }
-    check_pass(receipt, revision, (path.as_posix() for path in Path().glob(BED_MODULES)))
+    check_pass(receipt, revision, modules)
     return receipt
 
 
@@ -92,7 +93,7 @@ def main() -> None:
     if sys.argv[1] == "--collect":
         os.environ[MANAGED_BED] = "1"
         collection = FullCollection()
-        modules = sorted(path.as_posix() for path in Path().glob(BED_MODULES))
+        modules = bed_modules(Path.cwd(), sys.argv[3])
         if not modules:
             sys.exit("The nightly could not find any bed test modules.")
         status = pytest.main(["--collect-only", "-p", "no:cacheprovider", "-q", *modules], plugins=[collection])
@@ -102,7 +103,9 @@ def main() -> None:
         return
     out, collected, revision, run = sys.argv[1:]
     try:
-        receipt = nightly_receipt(Path(out), json.loads(Path(collected).read_text()), revision, run)
+        receipt = nightly_receipt(
+            Path(out), json.loads(Path(collected).read_text()), revision, run, bed_modules(Path.cwd(), revision)
+        )
     except (OSError, ValueError) as error:
         sys.exit(str(error))
     sys.stdout.write(json.dumps(receipt, sort_keys=True) + "\n")

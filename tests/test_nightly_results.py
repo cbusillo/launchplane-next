@@ -18,7 +18,7 @@ def test_nightly_reports_each_case_and_refuses_omissions_overlap_and_unnamed_ski
 ) -> None:
     monkeypatch.chdir(tmp_path)
     Path("tests").mkdir()
-    Path("tests/test_bed_first.py").write_text("def test_running():\n    assert True\n")
+    Path("tests/test_odoo_running.py").write_text("def test_running():\n    assert True\n")
     Path("tests/test_bed_example.py").write_text(
         "import pytest\n"
         "@pytest.mark.skip(reason='optional fixture absent')\n"
@@ -27,7 +27,7 @@ def test_nightly_reports_each_case_and_refuses_omissions_overlap_and_unnamed_ski
         "def test_required():\n"
         "    assert True\n"
     )
-    running = "tests/test_bed_first.py::test_running"
+    running = "tests/test_odoo_running.py::test_running"
     required = "tests/test_bed_example.py::test_required"
     optional = "tests/test_bed_example.py::test_optional"
     first = run_shard(tmp_path, tmp_path / "bed-1.args", [running])
@@ -36,17 +36,18 @@ def test_nightly_reports_each_case_and_refuses_omissions_overlap_and_unnamed_ski
     assert f"{running} PASSED\n" in first.stdout
 
     collection = {running: [], required: [], optional: ["optional fixture absent"]}
+    modules = ["tests/test_odoo_running.py", "tests/test_bed_example.py"]
     revision, run = "a" * 40, "nightly-run-12345678"
-    record = nightly_receipt(tmp_path, collection, revision, run)
+    record = nightly_receipt(tmp_path, collection, revision, run, modules)
     assert set(record["passed"]) == {running, required}
     assert record["skipped"] == {optional: "optional fixture absent"}
     with pytest.raises(ValueError, match="one result for every collected case"):
-        nightly_receipt(tmp_path, collection | {"tests/test_bed_first.py::test_missing": []}, revision, run)
+        nightly_receipt(tmp_path, collection | {"tests/test_odoo_running.py::test_missing": []}, revision, run, modules)
     with pytest.raises(ValueError, match="named optional fixture"):
-        nightly_receipt(tmp_path, collection | {optional: []}, revision, run)
+        nightly_receipt(tmp_path, collection | {optional: []}, revision, run, modules)
     assert run_shard(tmp_path, tmp_path / "bed-2.args", [optional, required, running]).returncode == 0
     with pytest.raises(ValueError, match="same case"):
-        nightly_receipt(tmp_path, collection, revision, run)
+        nightly_receipt(tmp_path, collection, revision, run, modules)
 
 
 def test_nightly_refuses_a_passing_report_if_an_assigned_case_is_missing(tmp_path: Path) -> None:
