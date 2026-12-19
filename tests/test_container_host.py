@@ -55,6 +55,8 @@ from launchplane.proxy import PROXY
 from launchplane.secret_scan import CONFIG, COPY_CONFIG, COPY_MODULE, COPY_SCANNER
 from launchplane.steps import Update
 from launchplane.test_settings import TestEndpoint as Endpoint
+from tests import odoo_probe
+from tests.odoo_probe import holds
 from tests.pretend_host import GENERATION
 from tests.recording_docker import ExecResult, RecordingContainer, RecordingDocker
 
@@ -709,6 +711,40 @@ def test_one_unread_folder_keeps_the_other_storage_observation(
 
     assert unread.storage_error and not unread.storage_ready
     assert healthy.storage_ready and healthy.storage_error is None
+
+
+@pytest.mark.parametrize("batched", [True, False])
+def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batched: bool
+) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    items = [
+        DataSet(product="shop", lane="testing", data_set=name, volumes=(name,), networks=(), databases=())
+        for name in ("clone", "source")
+    ]
+    options: dict[str, dict[str, str] | None] = {}
+    for item in items:
+        device = storage.DATA / item.data_set / "plain" / "database"
+        options[item.data_set] = {"type": "none", "o": "bind", "device": str(device)}
+    owner = "shop/testing"
+    seen = overlay_copy.FolderRead(owner, None, "") if batched else None
+    monkeypatch.setattr(storage.Storage, "owner", Mock(return_value=owner))
+    monkeypatch.setattr(holds, "HOLDS", tmp_path)
+    monkeypatch.setattr(odoo_probe, "pause", holds.consume)
+    target = "testing.shop.test"
+    for point in ("lose-inventory", "reread-inventory"):
+        (tmp_path / point).write_text(f"{target}/{items[0].data_set}")
+    observe = odoo_probe.lose_inventory(ContainerHost.read_folder_data)
+
+    with odoo_probe.working.set(target):
+        unread, sibling = [observe(host, item, options, seen) for item in items]
+        assert not unread.storage_ready and unread.storage_error
+        assert sibling.storage_ready and sibling.storage_error is None
+        assert (tmp_path / "reread-inventory").exists()
+        restored = observe(host, items[0], options, seen)
+
+    assert (tmp_path / "reread-inventory.reached").exists()
+    assert restored.storage_ready and restored.storage_error is None
 
 
 @pytest.mark.parametrize("failure_before_read", [True, False])

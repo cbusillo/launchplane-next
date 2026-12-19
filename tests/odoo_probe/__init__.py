@@ -10,9 +10,11 @@ from typing import Any
 from githubkit import GitHub
 
 from launchplane import git_host, worker
+from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.host_logins import HostLogins
-from launchplane.instance import BACK_SOON
+from launchplane.instance import BACK_SOON, DataSet
+from launchplane.overlay_copy import FolderRead
 from launchplane.record import Asked
 from launchplane.steps import Action, EditRoute
 
@@ -96,13 +98,19 @@ def hold_step(take: Callable[..., Any]) -> Callable[..., Any]:
     return held
 
 
-def lose_inventory(inventory: Callable[..., Any]) -> Callable[..., Any]:
+def lose_inventory(
+    inventory: Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead | None], DataSet],
+) -> Callable[[ContainerHost, DataSet, dict[str, dict[str, str] | None], FolderRead | None], DataSet]:
     @wraps(inventory)
-    def read(host: Any, *args: Any) -> Any:  # noqa: ANN401
-        if consume("lose-inventory", working.get()):
-            raise ContainerHostError("The bed lost the storage inventory reply.")
-        pause("reread-inventory", working.get())
-        return inventory(host, *args)
+    def read(
+        host: ContainerHost, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead | None = None
+    ) -> DataSet:
+        target = f"{working.get()}/{data.data_set}"
+        if consume("lose-inventory", target):
+            observed = FolderRead("", None, "", error="The bed lost the storage inventory reply.")
+        else:
+            pause("reread-inventory", target)
+        return inventory(host, data, options, observed)
 
     return read
 
