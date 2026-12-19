@@ -48,8 +48,12 @@ class Manifest(BaseModel):
     test_merge: TestMerge | None = None
 
 
+def reader_directory() -> Path:
+    return Path(os.environ.get("LAUNCHPLANE_READER_DIRECTORY", "/run/launchplane/reader"))
+
+
 def app_client(repository: str, access: Literal["build", "events", "comment"]) -> GitHub[AppInstallationAuthStrategy]:
-    folder = Path(os.environ.get("LAUNCHPLANE_READER_DIRECTORY", "/run/launchplane/reader"))
+    folder = reader_directory()
     permissions: dict[str, AppPermissionsType] = {
         "build": {"actions": "read"},
         "events": {"actions": "read", "pull_requests": "read", "contents": "read"},
@@ -179,6 +183,12 @@ def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int
 
 
 def published_build(source: Publisher, run: int, *, preview: int | None = None) -> str:
+    if preview is None:
+        try:
+            if not any(reader_directory().iterdir()):
+                return public_build(source, run)
+        except OSError:
+            raise GitHostError("Could not check the reader directory. Check the control guest's reader mount.") from None
     with reader(source.repository) as client:
         return verify_run(client, source, run, preview=preview)
 
@@ -237,7 +247,28 @@ def main_build(client: GitHub[Any], source: Publisher, commit: str) -> Productio
     ).parsed_data.workflow_runs
     if not runs:
         return None
-    run = runs[0]
+    return production_build(client, source, commit, runs[0])
+
+
+def public_build(source: Publisher, number: int) -> str:
+    owner, name = source.repository.split("/")
+    try:
+        with public_reader() as client:
+            run = client.rest.actions.get_workflow_run(owner, name, number).parsed_data
+            if run.id != number:
+                raise NotABuild(f"The git host returned a different run for {number}.")
+            build = production_build(client, source, run.head_sha, run)
+    except (GitHubException, ValidationError) as error:
+        reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
+        raise GitHostError(
+            f"Could not verify public run {number} of {source.repository} ({reason}). Check the run and retry."
+        ) from None
+    if build is None:
+        raise NotABuild(f"Run {number} of {source.repository} has no successful public production image digest.")
+    return build.image
+
+
+def production_build(client: GitHub[Any], source: Publisher, commit: str, run: WorkflowRun) -> ProductionBuild | None:
     if (
         (run.event, run.head_branch, run.head_sha, run.path, run.repository.full_name)
         != ("push", "main", commit, source.workflow, source.repository)
