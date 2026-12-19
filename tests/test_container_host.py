@@ -722,10 +722,10 @@ def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
         DataSet(product="shop", lane="testing", data_set=name, volumes=(name,), networks=(), databases=())
         for name in ("clone", "source")
     ]
-    options: dict[str, dict[str, str] | None] = {
-        item.data_set: {"type": "none", "o": "bind", "device": str(storage.DATA / item.data_set / "plain" / "database")}
-        for item in items
-    }
+    options: dict[str, dict[str, str] | None] = {}
+    for item in items:
+        device = storage.DATA / item.data_set / "plain" / "database"
+        options[item.data_set] = {"type": "none", "o": "bind", "device": str(device)}
     owner = "shop/testing"
     seen = overlay_copy.FolderRead(owner, None, "") if batched else None
     monkeypatch.setattr(storage.Storage, "owner", Mock(return_value=owner))
