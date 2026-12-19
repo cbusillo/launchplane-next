@@ -63,9 +63,7 @@
         </xpath>
     </template>
     <template id="production_secrets" name="Production secrets">
-        <t t-call="portal.frontend_layout">
-            <t t-set="no_header" t-value="True"/>
-            <t t-set="no_footer" t-value="True"/>
+        <t t-call="web.frontend_layout" no_header="True" no_footer="True">
             <section class="lp_production_secrets container py-4" aria-labelledby="lp-secret-heading">
                 <a t-att-href="back" class="small">Back to product</a>
                 <h1 id="lp-secret-heading" class="mt-3 mb-2">Production secrets</h1>
