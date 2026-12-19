@@ -39,11 +39,14 @@ if ! OUT_TAG=${run:t} NO_CHECKER=1 LAUNCHPLANE_NIGHTLY_REPORTS=1 uv run python -
 uv run python - "$4" <<'PYTHON'
 from pathlib import Path
 from shlex import split
+import os
 import sys
 from tests.backup_fixture import Bed
+from tests.bed_dns import BED_DNS_SERVER, DEFAULT_BED_DNS
 
 rows = Path(sys.argv[1]).read_text().splitlines()
-beds = [Bed(*split(row)) for row in rows if row.strip() and not row.startswith("#")]
+server = os.getenv(BED_DNS_SERVER, DEFAULT_BED_DNS)
+beds = [Bed(*split(row), dns_server=server) for row in rows if row.strip() and not row.startswith("#")]
 if len(beds) != 2 or beds[0].number == beds[1].number:
     raise SystemExit("The nightly needs two distinct assigned beds.")
 for bed in beds:

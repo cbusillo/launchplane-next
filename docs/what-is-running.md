@@ -117,8 +117,7 @@ HAProxy reloads gracefully during routine renewal, and Docker keeps running. Fre
 
 Use the shell helpers, URLs and credentials supplied by the person who assigned the throwaway bed. Use the same control and scratch pair throughout the watch.
 
-On the Studio, allocate fresh pairs with `LP_BED_STATE=/path/to/builder-watch ./scripts/bed-up N`. Use the existing allocator state directory so its `bed-down` removes the generated shell helpers and their known host entries when it retires the pair. The allocator waits for a single A record from the configured DNS service to match each guest's IPv4 on Proxmox. The generated shell helpers connect to that IPv4 using the original SSH host key alias. Pass the same `LAUNCHPLANE_BED_DNS_SERVER` for allocation and suite setup when overriding the Studio's Tailscale DNS service. These options affect only the bed tools.
-
+The Studio allocator calls `uv run --locked python -m tests.bed_dns WRAPPER NAME GUEST_IPV4 KEY_DIRECTORY` with each guest's IPv4 read from Proxmox. It retries until the configured DNS service returns that single A record before the helper is written. The helper connects to that IPv4 using the original SSH host key alias. Retire the pair with the existing `bed-down`, which removes the helpers and their host key entries. Use the same `LAUNCHPLANE_BED_DNS_SERVER` for allocation, setup and qualification if overriding the Studio's Tailscale resolver.
 
 Product lanes on scratch answer on HTTPS port 443. A direct request to the bed keeps the lane hostname in `Host` and accepts the bed proxy's locally presented certificate. The control site keeps its separate listener.
 

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from ipaddress import IPv4Address, ip_address
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 BED_DNS_SERVER = "LAUNCHPLANE_BED_DNS_SERVER"
 DEFAULT_BED_DNS = "100.100.100.100"
@@ -52,12 +53,15 @@ def write_wrapper(path: Path, name: str, address: str, server: str, keys: Path) 
             f"root@{address}",
         ]
     )
-    temporary = path.with_suffix(".new")
-    temporary.write_text(
-        f'#!/bin/sh\nif [ "${{1:-}}" = --bed-address ]; then printf "%s\\n" {address} {server}; exit; fi\nexec {ssh} "$@"\n'
-    )
-    temporary.chmod(0o755)
-    temporary.replace(path)
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(f'#!/bin/sh\nexec {ssh} "$@"\n')
+            stream.close()
+            temporary.chmod(0o755)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def main() -> None:

@@ -18,3 +18,26 @@ def test_wrapper_is_not_published_while_dns_disagrees_with_the_guest(
     with pytest.raises(ValueError, match="has not confirmed"):
         bed_dns.write_wrapper(wrapper, "lp-tb300.shiny", "192.0.2.2", "192.0.2.53", tmp_path)
     assert not wrapper.exists()
+
+
+def test_wrapper_dials_the_verified_ipv4_with_the_original_host_key_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import subprocess
+    from ipaddress import IPv4Address
+
+    name, address = "lp-tb300.shiny", "192.0.2.2"
+    ssh = tmp_path / "ssh"
+    ssh.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+    ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.defpath}")
+
+    def resolve(_server: str, _name: str) -> list[str]:
+        return [address]
+
+    monkeypatch.setattr(bed_dns, "bed_dns_answers", resolve)
+    wrapper = tmp_path / "lp-control-tb300"
+    bed_dns.write_wrapper(wrapper, name, address, "192.0.2.53", tmp_path)
+    arguments = subprocess.check_output([wrapper, "true"], text=True).splitlines()  # noqa: S603
+
+    assert f"HostKeyAlias={name}" in arguments
+    assert IPv4Address(arguments[-2].removeprefix("root@")) == IPv4Address(address)
