@@ -325,13 +325,13 @@ class Worker:
 
         return look
 
-    def pause_observer(self, attempt: int) -> Callable[[bool], None]:
+    def pause_observer(self, attempt: int) -> Callable[[bool, datetime], None]:
         was_paused: bool | None = None
 
-        def observe_pause(paused: bool) -> None:
+        def observe_pause(paused: bool, at: datetime) -> None:
             nonlocal was_paused
             if paused != was_paused:
-                self.record.observe_pause(attempt, paused, datetime.now(UTC))
+                self.record.observe_pause(attempt, paused, at)
                 was_paused = paused
 
         return observe_pause

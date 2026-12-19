@@ -81,8 +81,9 @@
                         <t t-set="pause" t-value="release_pauses.get(row.id, 0)"/>
                         <t t-set="long_pause" t-value="pause &gt; release_pause_target"/>
                         <p t-if="pause and not row.temporary_hotfix">
-                            The last release paused the site for <span t-out="pause"/> seconds.
-                            <a t-if="long_pause and ready and not scheduled" t-att-href="product_report_link(row.product_id)">Ask to plan a longer release window</a>
+                            The last release paused the site for
+                            <time t-att-datetime="'PT%sS' % pause"><t t-out="pause"/> <t t-if="pause == 1">second</t><t t-else="">seconds</t></time>.
+                            <a t-if="long_pause" t-att-href="product_report_link(row.product_id)">Request a longer release window</a>
                         </p>
                         <p t-if="row.temporary_hotfix">This fix is already on your live site. Keep it, or reject it to go back to the version you accepted before. Your current data stays either way.</p>
                         <p t-elif="ready and row.client_id.launchplane_release_any_time">If you accept, this release starts going onto your live site right away.</p>
@@ -104,7 +105,6 @@
                             <button class="btn btn-primary" name="decision" value="accept"
                                     t-att-disabled="not ready or (no_window and not row.temporary_hotfix)">
                                 <t t-if="row.temporary_hotfix">Keep this fix</t>
-                                <t t-elif="scheduled and long_pause">Accept, release in the planned window</t>
                                 <t t-elif="scheduled or no_window">Accept, release after hours</t>
                                 <t t-else="">Accept and go live now</t>
                             </button>

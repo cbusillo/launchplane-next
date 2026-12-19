@@ -34,6 +34,7 @@ from launchplane.proxy import CheckFailed
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
+from launchplane.worker import Worker
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
 from tests.pretend_host import (
     EARLIER,
@@ -88,12 +89,13 @@ def test_release_pause_is_observed_from_the_loaded_back_soon_route_until_the_pub
     mount_release_overlays(monkeypatch, proxy)
     address = web_address_of(target.product, target.lane)
     observed: list[tuple[bool, str | None]] = []
-    by = first()
-    by.observe_pause = lambda paused: observed.append((paused, proxy.loaded_to(address)))
+    record = Mock()
+    record.cancel_asked.return_value = False
+    record.observe_pause.side_effect = lambda _attempt, paused, _at: observed.append((paused, proxy.loaded_to(address)))
+    by = Worker(record, lanes, Mock()).witness_of(Mock(id=1, generation=GENERATION), 1, lambda: True, again=False)
     release = lanes.move(BUILD_B.model_copy(update={"lane": "production"}), GENERATION, 1, by)
 
-    start = observed.index((True, BACK_SOON))
-    assert next(value for value in observed[start:] if not value[0]) == (False, release.container_receiving_visitors)
+    assert observed[1:] == [(True, BACK_SOON), (False, release.container_receiving_visitors)]
     assert release.outcome is Outcome.SWITCHED
 
 
@@ -1472,7 +1474,6 @@ def switched_bot_release(*, earlier_fails: bool) -> tuple[PretendProxy, str, Cal
 # The next attempt's witness is made by the worker from what this request's record kept: what it told, and the parts it
 # stopped and started.
 def next_attempt(told: list[tuple[str, str | None]], *, stopped_part: str = "", started_part: str = "") -> Witness:
-    from launchplane.worker import Worker
 
     events = [Mock(did=did, error=error, command=None) for did, error in told]
     for verb, part in (("stop", stopped_part), ("start", started_part)):

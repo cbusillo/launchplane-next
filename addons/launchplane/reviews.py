@@ -126,16 +126,13 @@ class ReleaseReview(models.Model):
         local = now.astimezone(ZoneInfo(client["tz"] or "UTC"))
         horizon = local + timedelta(days=15)
         opening = now
-        measured = self._last_release_pause()
-        window = timedelta(seconds=measured if measured > RELEASE_PAUSE_TARGET_SECONDS else 0)
         # noinspection PyProtectedMember
         intervals = calendar._work_intervals_batch(local, horizon)[False]  # pyright: ignore[reportPrivateUsage]
         for start, end, _attendance in intervals:
-            if start.astimezone(UTC) > opening and start.astimezone(UTC) - opening >= window:
+            if start.astimezone(UTC) > opening:
                 break
             opening = max(opening, end.astimezone(UTC))
-        limit = horizon.astimezone(UTC)
-        if opening >= limit or opening + window > limit:
+        if opening >= horizon.astimezone(UTC):
             raise Refused(NO_RELEASE_WINDOW)
         return opening
 

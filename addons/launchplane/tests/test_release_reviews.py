@@ -71,6 +71,7 @@ from ..hosts import Host
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
+from ..report_links import product_report_link
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import AttemptRecord, MoveRequest, client_time, records
 from ..reviews import RELEASE_PAUSE_TARGET_SECONDS, RELEASE_REJECTED, ReleaseReview
@@ -333,9 +334,13 @@ class TestReleaseReviews(HttpCase):
             patch.object(release_reviews, "observe", return_value=self.reading),
         ):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            previous.release_pause_seconds = RELEASE_PAUSE_TARGET_SECONDS
+            ordinary = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         document = document_fromstring(page.content)
-        self.assertTrue(document.findall(f".//a[@href='/new/ticket?product={self.product.id}']"))
-        self.assertIn(f"{measured} seconds.", document.text_content())
+        link = f".//a[@href='{product_report_link(self.product)}']"
+        self.assertTrue(document.findall(link))
+        self.assertTrue(document.findall(f".//time[@datetime='PT{measured}S']"))
+        self.assertFalse(document_fromstring(ordinary.content).findall(link))
 
     def _accept_immediate_release(self) -> None:
         accepted = self._post("accept")
@@ -357,13 +362,6 @@ class TestReleaseReviews(HttpCase):
         after = datetime(2026, 12, 7, 22, tzinfo=UTC)
         self.assertEqual(review._release_at(during), after)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(review._release_at(after), after)  # pyright: ignore[reportPrivateUsage]
-        gap = timedelta(seconds=RELEASE_PAUSE_TARGET_SECONDS + 1)
-        before_opening = during.replace(hour=14) - gap
-        previous = review["baseline_id"]
-        previous.release_pause_seconds = RELEASE_PAUSE_TARGET_SECONDS
-        self.assertEqual(review._release_at(before_opening), before_opening)  # pyright: ignore[reportPrivateUsage]
-        previous.release_pause_seconds = int(gap.total_seconds()) + 1
-        self.assertEqual(review._release_at(before_opening), after)  # pyright: ignore[reportPrivateUsage]
         row = records(self.env, MoveRequest).create(
             {"product": self.product.name, "lane": "production", "work": Work.MOVE, "release_review_id": review.id}
         )

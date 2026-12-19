@@ -1030,7 +1030,7 @@ class Lanes:
                     product,
                     Work.MOVE,
                     write_barrier=write_barrier,
-                    pause_witness=witness if target.lane == "production" else None,
+                    pause_witness=witness if target.lane == "production" and write_barrier is None else None,
                 ),
                 decide,
                 handoff if product.single_instance else take,
@@ -1525,8 +1525,6 @@ class Lanes:
             if receipt is not None and receipt.phase == "fenced":
                 found = self.read(replace(scope, web_addresses=False)).lane(product, lane)
                 loaded = found.route.loaded
-                if pause_witness is not None and found.route.sends_visitors_to == BACK_SOON:
-                    self.observe_release_pause(found, pause_witness)
                 if isinstance(loaded, LoadedRoute) and found.route.sends_visitors_to not in (None, BACK_SOON):
                     failure = self.proxy.why_control_health_fails(found.web_address, loaded.container)
                     return replace(found, web_address_failure=failure)
@@ -1542,10 +1540,15 @@ class Lanes:
     def observe_release_pause(lane: LaneReading, witness: Witness) -> None:
         route = lane.route
         if route.sends_visitors_to == BACK_SOON:
-            if route.back_soon_runs and route.installed_by.partition(" ")[0] == witness.generation:
-                witness.observe_pause(True)
-        elif lane.active is not None and is_loaded_as_written(route) and lane.web_address_failure is None:
-            witness.observe_pause(False)
+            if route.back_soon_runs and route.installed_by.partition(" ")[0] == witness.generation and route.back_soon_since:
+                witness.observe_pause(True, route.back_soon_since)
+        elif (
+            isinstance(route.file, WrittenRoute)
+            and lane.active is not None
+            and is_loaded_as_written(route)
+            and lane.web_address_failure is None
+        ):
+            witness.observe_pause(False, route.file.written_at)
 
     # A check of its own, whatever the step was decided from: read from the routes the proxy has loaded at the moment
     # of the action, and from no stamp or mark. A retire has removed the route by then, and the old instance of a
