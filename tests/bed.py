@@ -74,57 +74,38 @@ def bed_addresses() -> dict[str, str]:
 
 
 def bed_lookup[**P, T](
-    lookup: Callable[Concatenate[str | bytes | None, P], T], addresses: Mapping[str, str]
+    lookup: Callable[Concatenate[str | bytes | None, P], T], address_of: Callable[[str], str | None]
 ) -> Callable[Concatenate[str | bytes | None, P], T]:
     def resolve(host: str | bytes | None, *args: P.args, **kwargs: P.kwargs) -> T:
-        address = addresses.get(host.lower().removesuffix("."), host) if isinstance(host, str) else host
+        address = (address_of(host.lower().removesuffix(".")) or host) if isinstance(host, str) else host
         return lookup(address, *args, **kwargs)
 
     return resolve
 
 
+def configured_bed_address(host: str) -> str | None:
+    control = urlsplit(os.getenv("LAUNCHPLANE_URL", "")).hostname or ""
+    if not control.startswith("lp-tb") or host not in {control, os.getenv("LAUNCHPLANE_SCRATCH_ADDRESS")}:
+        return None
+    return bed_addresses()[host]
+
+
 @contextmanager
-def resolve_bed_clients(addresses: Mapping[str, str]) -> Generator[None]:
-    if not addresses:
+def resolve_bed_clients(addresses: Mapping[str, str] | None = None) -> Generator[None]:
+    if addresses is not None and not addresses:
         yield
         return
 
+    address_of = configured_bed_address if addresses is None else addresses.get
     address_for_name = socket.gethostbyname
 
     def gethostbyname(host: str) -> str:
-        return addresses.get(host.lower().removesuffix(".")) or address_for_name(host)
+        return address_of(host.lower().removesuffix(".")) or address_for_name(host)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(socket, "getaddrinfo", bed_lookup(socket.getaddrinfo, addresses))
+        patch.setattr(socket, "getaddrinfo", bed_lookup(socket.getaddrinfo, address_of))
         patch.setattr(socket, "gethostbyname", gethostbyname)
         yield
-
-
-def dial_bed_address(connection: http.client.HTTPConnection) -> http.client.HTTPConnection:
-    if not (address := bed_addresses().get(connection.host)):
-        return connection
-
-    def connect(endpoint: tuple[str, int], timeout: float | None, source: tuple[str, int] | None) -> socket.socket:
-        return socket.create_connection((address, endpoint[1]), timeout, source)
-
-    connection._create_connection = connect  # pyright: ignore[reportAttributeAccessIssue]
-    return connection
-
-
-class BedControlConnection(http.client.HTTPConnection):
-    def connect(self) -> None:
-        dial_bed_address(self)
-        super().connect()
-
-
-class BedControlHandler(urllib.request.HTTPHandler):
-    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        return self.do_open(BedControlConnection, req)
-
-
-@cache
-def bed_control_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(BedControlHandler())
 
 
 def ask(
@@ -135,9 +116,8 @@ def ask(
     if bearer := os.environ.get("LAUNCHPLANE_TEST_BEARER"):
         headers["Authorization"] = f"Bearer {bearer}"
     request = urllib.request.Request(f"{LAUNCHPLANE_URL}{path}", data=data, headers=headers)  # noqa: S310
-    open_request = bed_control_opener().open if bed_addresses() else urllib.request.urlopen
     try:
-        with open_request(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             answer = json.loads(response.read())
             if response.status == 202:
                 assert response.headers.get("Location") == f"/requests/{answer['id']}"
@@ -463,10 +443,8 @@ def scratch_connection(timeout: float = 5, *, origin: str | None = None) -> http
     if host is None:
         raise ValueError("Supply a hostname for the disposable bed.")
     if url.scheme == "https":
-        connection = http.client.HTTPSConnection(host, url.port, timeout=timeout, context=bed_tls())
-    else:
-        connection = http.client.HTTPConnection(host, url.port, timeout=timeout)
-    return dial_bed_address(connection)
+        return http.client.HTTPSConnection(host, url.port, timeout=timeout, context=bed_tls())
+    return http.client.HTTPConnection(host, url.port, timeout=timeout)
 
 
 def read_page(

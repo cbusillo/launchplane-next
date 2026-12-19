@@ -5,7 +5,7 @@ from contextlib import ExitStack
 import pytest
 
 from tests.backup_fixture import MANAGED_BED
-from tests.bed import bed_addresses, odoo_exec, reset_worker_restart_budget, resolve_bed_clients
+from tests.bed import odoo_exec, reset_worker_restart_budget, resolve_bed_clients
 from tests.website_builds import prepare_websites
 
 collect_ignore: list[str] = []
@@ -18,9 +18,10 @@ if not managed_bed:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    clients = ExitStack()
-    config.add_cleanup(clients.close)
-    clients.enter_context(resolve_bed_clients(bed_addresses()))
+    if (os.getenv("LAUNCHPLANE_URL") or "").startswith("http://lp-tb"):
+        clients = ExitStack()
+        config.add_cleanup(clients.close)
+        clients.enter_context(resolve_bed_clients())
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)

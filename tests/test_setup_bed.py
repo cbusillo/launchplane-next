@@ -72,16 +72,18 @@ def test_an_unverified_exported_bed_is_refused_before_connecting(label: str, mon
     monkeypatch.setenv("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch-tb300")
     monkeypatch.setenv("LAUNCHPLANE_SCRATCH_ADDRESS", "lp-tb300-host.shiny")
     monkeypatch.setenv("NO_PROXY", "*")
-    monkeypatch.setenv("LAUNCHPLANE_TEST_BED_ADDRESSES", '{"lp-tb300.shiny": "192.0.2.1"}')
     monkeypatch.setattr(bed, "LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
     monkeypatch.setattr(backup_fixture, "on_bed", Mock(return_value="00000000-0000-4000-8000-000000000002"))
-    connect = Mock(side_effect=RuntimeError("unverified connection"))
-    monkeypatch.setattr(socket, "create_connection", connect)
+    lookup = Mock(return_value=[])
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
 
-    with pytest.raises(ValueError, match="allocation label"), bed.resolve_bed_clients(bed.bed_addresses()):
-        bed.ask("/running")
-
-    connect.assert_not_called()
+    with bed.resolve_bed_clients():
+        socket.getaddrinfo("independent.invalid", 80)
+        lookup.assert_called_once_with("independent.invalid", 80)
+        lookup.reset_mock()
+        with pytest.raises(ValueError, match="allocation label"):
+            bed.ask("/running")
+        lookup.assert_not_called()
 
 
 @pytest.mark.parametrize("reads", [["present"], ["", "previous-data"], ["", "", "old-website testing"]])
