@@ -1,4 +1,4 @@
-body:has(.lp_preview_entry) {
+body:has(.lp_preview_entry, .lp_production_secrets) {
     @include lp-colors($lp-light);
     background: var(--lp-page);
     color: var(--lp-text);
@@ -9,11 +9,26 @@ body:has(.lp_preview_entry) {
     }
 
     #wrapwrap { background: var(--lp-page); }
-    .lp_preview_entry h1 { color: var(--lp-strong); }
-    .lp_preview_entry a { color: var(--lp-link); }
+    :is(.lp_preview_entry, .lp_production_secrets) h1 { color: var(--lp-strong); }
+    :is(.lp_preview_entry, .lp_production_secrets) a { color: var(--lp-link); }
 
-    .lp_preview_entry .btn-primary {
+    :is(.lp_preview_entry, .lp_production_secrets) .btn-primary {
         @include lp-action;
         @include lp-primary-action;
+    }
+}
+
+.lp_production_secrets {
+    max-width: 36rem;
+    font-family: $lp-body-font;
+    h1 { font-family: $lp-heading-font; }
+    .text-body-secondary, .form-text { color: var(--lp-muted) !important; }
+
+    .form-control {
+        background: var(--lp-card);
+        color: var(--lp-text);
+        border-color: var(--lp-border);
+
+        &:focus { border-color: var(--lp-link); }
     }
 }
