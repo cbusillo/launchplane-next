@@ -165,7 +165,7 @@ def test_nightly_setup_keeps_report_configuration_out_of_the_test_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shard = tmp_path / "bed-1.args"
-    monkeypatch.setenv("LAUNCHPLANE_NIGHTLY_REPORTS", "1")
+    monkeypatch.setattr(bed_setup.os, "environ", {"LAUNCHPLANE_NIGHTLY_REPORTS": "1"})
     monkeypatch.setattr(sys, "argv", ["setup-bed-tests", "--", "uv", "run", "pytest", f"@{shard}"])
     monkeypatch.setattr(bed_setup, "deployed_settings", Mock(return_value={}))
     run = Mock(return_value=0)

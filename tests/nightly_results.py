@@ -54,9 +54,13 @@ def nightly_counts(out: Path) -> Counter[str]:
     return counts
 
 
-if __name__ == "__main__":
+def main() -> None:
     try:
         counts = nightly_counts(Path(sys.argv[1]))
     except (OSError, ValueError) as error:
         sys.exit(str(error))
     sys.stdout.write(f"{sys.argv[2]} {sys.argv[3]} {counts.total()} {counts['passed']} {counts['skipped']} 0\n")
+
+
+if __name__ == "__main__":
+    main()
