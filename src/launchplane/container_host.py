@@ -1443,7 +1443,14 @@ class ContainerHost:
                     raise ContainerHostRefused("The restored data set network belongs to a different operation.")
 
     def discard_restores(
-        self, product: str, lane: str, generation: str, *, only: str | None = None, other_than: str | None = None
+        self,
+        product: str,
+        lane: str,
+        generation: str,
+        *,
+        only: str | None = None,
+        other_than: str | None = None,
+        on_result: Callable[[str, str | None], None] | None = None,
     ) -> set[str]:
         storage = self.lane_storage()
         attempts = [
@@ -1460,15 +1467,24 @@ class ContainerHost:
         for name in attempts:
             if any(part.data_set == name for part in parts if not isinstance(part, RunningInstance) or not part.is_update):
                 continue
-            for writer in observed.instances:
-                if writer.data_set == name and writer.is_update:
-                    self.retire_instance(writer.container)
-            self.fence_file_scrub(str(storage.directory(name)))
-            found = pairs.get(name)
-            self.delete_data_set(
-                found or DataSet(product=product, lane=lane, data_set=name, networks=(), volumes=(), databases=()), automatic=True
-            )
+            try:
+                for writer in observed.instances:
+                    if writer.data_set == name and writer.is_update:
+                        self.retire_instance(writer.container)
+                self.fence_file_scrub(str(storage.directory(name)))
+                found = pairs.get(name)
+                self.delete_data_set(
+                    found or DataSet(product=product, lane=lane, data_set=name, networks=(), volumes=(), databases=()),
+                    automatic=True,
+                )
+            except ContainerHostRefused as error:
+                if on_result is None:
+                    raise
+                on_result(name, str(error))
+                continue
             removed.add(name)
+            if on_result is not None:
+                on_result(name, None)
         return removed
 
     def fence_file_scrub(self, directory: str) -> None:
