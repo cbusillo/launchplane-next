@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.nightly_results import nightly_counts, shard_counts, shard_report_args
+from tests.nightly_results import nightly_receipt, shard_report_args, shard_results
 
 
 def run_shard(directory: Path, shard: Path, nodes: list[str]) -> subprocess.CompletedProcess[str]:
@@ -13,9 +13,13 @@ def run_shard(directory: Path, shard: Path, nodes: list[str]) -> subprocess.Comp
     return subprocess.run(shard_report_args(command, enabled=True), cwd=directory, capture_output=True, text=True, check=False)  # noqa: S603
 
 
-def test_nightly_qualifies_passing_shards_without_progress_percentages(tmp_path: Path) -> None:
-    (tmp_path / "test_odoo_running.py").write_text("def test_running():\n    assert True\n")
-    (tmp_path / "test_bed_example.py").write_text(
+def test_nightly_reports_each_case_and_refuses_omissions_overlap_and_unnamed_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("tests").mkdir()
+    Path("tests/test_bed_first.py").write_text("def test_running():\n    assert True\n")
+    Path("tests/test_bed_example.py").write_text(
         "import pytest\n"
         "@pytest.mark.skip(reason='optional fixture absent')\n"
         "def test_optional():\n"
@@ -23,13 +27,26 @@ def test_nightly_qualifies_passing_shards_without_progress_percentages(tmp_path:
         "def test_required():\n"
         "    assert True\n"
     )
-    first = run_shard(tmp_path, tmp_path / "bed-1.args", ["test_odoo_running.py::test_running"])
-    second = run_shard(
-        tmp_path, tmp_path / "bed-2.args", ["test_bed_example.py::test_optional", "test_bed_example.py::test_required"]
-    )
+    running = "tests/test_bed_first.py::test_running"
+    required = "tests/test_bed_example.py::test_required"
+    optional = "tests/test_bed_example.py::test_optional"
+    first = run_shard(tmp_path, tmp_path / "bed-1.args", [running])
+    second = run_shard(tmp_path, tmp_path / "bed-2.args", [optional, required])
     assert first.returncode == second.returncode == 0
-    assert "test_odoo_running.py::test_running PASSED\n" in first.stdout
-    assert nightly_counts(tmp_path) == {"passed": 2, "skipped": 1}
+    assert f"{running} PASSED\n" in first.stdout
+
+    collection = {running: [], required: [], optional: ["optional fixture absent"]}
+    revision, run = "a" * 40, "nightly-run-12345678"
+    record = nightly_receipt(tmp_path, collection, revision, run)
+    assert set(record["passed"]) == {running, required}
+    assert record["skipped"] == {optional: "optional fixture absent"}
+    with pytest.raises(ValueError, match="one result for every collected case"):
+        nightly_receipt(tmp_path, collection | {"tests/test_bed_first.py::test_missing": []}, revision, run)
+    with pytest.raises(ValueError, match="named optional fixture"):
+        nightly_receipt(tmp_path, collection | {optional: []}, revision, run)
+    assert run_shard(tmp_path, tmp_path / "bed-2.args", [optional, required, running]).returncode == 0
+    with pytest.raises(ValueError, match="same case"):
+        nightly_receipt(tmp_path, collection, revision, run)
 
 
 def test_nightly_refuses_a_passing_report_if_an_assigned_case_is_missing(tmp_path: Path) -> None:
@@ -39,7 +56,7 @@ def test_nightly_refuses_a_passing_report_if_an_assigned_case_is_missing(tmp_pat
     with shard.open("a") as stream:
         stream.write("test_example.py::test_other\n")
     with pytest.raises(ValueError, match="did not complete every assigned case"):
-        shard_counts(shard)
+        shard_results(shard)
 
 
 def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) -> None:
@@ -49,4 +66,4 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
     shard = tmp_path / "bed-1.args"
     assert run_shard(tmp_path, shard, ["test_example.py::test_running"]).returncode == 0
     with pytest.raises(ValueError, match="did not pass or report an allowed skip"):
-        shard_counts(shard)
+        shard_results(shard)
