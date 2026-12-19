@@ -932,11 +932,11 @@ class BedLanes(Lanes):
         if self.gate(by).verdict(web_address_of(product, lane), generation).verdict is Verdict.COMMITTED:
             return set(), refusals
 
-        def tell_result(name: str, error: str | None) -> None:
+        def tell_result(name: str, reason: str | None) -> None:
             deletion = f"delete restored data set {name}"
-            if error is not None:
-                refusals.append(f"The restored data set {name} was kept: {error}")
-                by.tell(deletion, error)
+            if reason is not None:
+                refusals.append(f"The restored data set {name} was kept: {reason}")
+                by.tell(deletion, reason)
             else:
                 by.tell(f"{deletion}{TO_PUT_BACK}" if putting_back else deletion, None)
 
