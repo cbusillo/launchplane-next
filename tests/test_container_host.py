@@ -734,14 +734,14 @@ def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
     target = "testing.shop.test"
     for point in ("lose-inventory", "reread-inventory"):
         (tmp_path / point).write_text(f"{target}/{items[0].data_set}")
-    read = odoo_probe.lose_inventory(ContainerHost.read_folder_data)
+    observe = odoo_probe.lose_inventory(ContainerHost.read_folder_data)
 
     with odoo_probe.working.set(target):
-        unread, sibling = [read(host, item, options, seen) for item in items]
+        unread, sibling = [observe(host, item, options, seen) for item in items]
         assert not unread.storage_ready and unread.storage_error
         assert sibling.storage_ready and sibling.storage_error is None
         assert (tmp_path / "reread-inventory").exists()
-        restored = read(host, items[0], options, seen)
+        restored = observe(host, items[0], options, seen)
 
     assert (tmp_path / "reread-inventory.reached").exists()
     assert restored.storage_ready and restored.storage_error is None
