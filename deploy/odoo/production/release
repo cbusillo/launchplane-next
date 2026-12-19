@@ -78,6 +78,10 @@ release_refs() {
     git ls-remote --refs "$git_url" "$main_ref" "$passed_ref"
 }
 
+fetch_release_refs() {
+    git -C "$source" fetch --no-tags "$git_url" "+$main_ref:$main_ref" "+$passed_ref:$passed_ref"
+}
+
 ref_revision() {
     awk -v ref="$1" '$2 == ref {print $1}' <<<"$2"
 }
@@ -98,7 +102,7 @@ if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
 main=$(ref_revision "$main_ref" "$refs")
 if [[ $(git -C "$source" rev-parse --verify "$main_ref" 2>/dev/null) != "$main" ||
       $(git -C "$source" rev-parse --verify "$passed_ref" 2>/dev/null) != "$marker" ]]; then
-    git -C "$source" fetch --no-tags "$git_url" "+$main_ref:$main_ref" "+$passed_ref:$passed_ref"
+    fetch_release_refs
 fi
 [[ $(git -C "$source" rev-parse "$passed_ref") == "$marker" ]] || exit 0
 main=$(git -C "$source" rev-parse "$main_ref")
@@ -155,7 +159,14 @@ git -C "$source" archive "$revision" deploy/odoo src/launchplane/git_host.py | t
 mv "$stage/src/launchplane/git_host.py" "$stage/deploy/odoo/production/git-host.py"
 refs=$(release_refs)
 if [[ $(ref_revision "$passed_ref" "$refs") != "$marker" ]]; then exit 0; fi
-is_on_main "$revision" "$(ref_revision "$main_ref" "$refs")" || exit 0
+latest_main=$(ref_revision "$main_ref" "$refs")
+[[ $latest_main =~ ^[0-9a-f]{40}$ ]] || exit 0
+if [[ $latest_main != "$main" ]]; then
+    fetch_release_refs
+    [[ $(git -C "$source" rev-parse "$passed_ref") == "$marker" ]] || exit 0
+    latest_main=$(git -C "$source" rev-parse "$main_ref")
+fi
+is_on_main "$revision" "$latest_main" || exit 0
 rm -f "$state/minimum-free"
 result=0
 LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" --release "$candidate" "$revision" "$run" "$stage/deploy/odoo" "$current" || result=$?
