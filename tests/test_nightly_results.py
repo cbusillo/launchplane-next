@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -68,3 +69,42 @@ def test_nightly_refuses_xfail_even_if_pytest_returns_success(tmp_path: Path) ->
     assert run_shard(tmp_path, shard, ["test_example.py::test_running"]).returncode == 0
     with pytest.raises(ValueError, match="did not pass or report an allowed skip"):
         shard_results(shard)
+
+
+def test_nightly_runner_cannot_inherit_the_bed_executor_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        pytest.skip("the Studio nightly launcher runs in zsh")
+    launcher = Path(__file__).resolve().parents[1] / "scripts/nightly-bed-suite"
+    script = shutil.copy(launcher, tmp_path)
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / launcher.name).symlink_to(script)
+    (tmp_path / ".zshenv").write_text(
+        """
+cd() { builtin cd "$ZDOTDIR"; }
+git() {
+    case "$1" in
+        fetch|checkout|ls-remote) return 0 ;;
+        rev-parse) print fixture ;;
+        *) exit 99 ;;
+    esac
+}
+mktemp() { print "$ZDOTDIR"; }
+uv() {
+    case "$4" in
+        tests.nightly_results) return 0 ;;
+        tests.bed_booking)
+            /bin/sh -c 'printf "%s\n" "${LAUNCHPLANE_EXECUTOR_PROOF-unset}"' > "$ZDOTDIR/runner-env"
+            exit 0 ;;
+        *) exit 99 ;;
+    esac
+}
+"""
+    )
+    monkeypatch.setenv("ZDOTDIR", str(tmp_path))
+    monkeypatch.setenv("NIGHTLY_LOCKED", "1")
+    monkeypatch.setenv("LAUNCHPLANE_EXECUTOR_PROOF", "1")
+
+    result = subprocess.run([zsh, str(script)], check=False, timeout=15)  # noqa: S603
+    assert result.returncode == 0, (tmp_path / "nightly-bed-suite.log").read_text()
+    assert (tmp_path / "runner-env").read_text().strip() == "unset"
