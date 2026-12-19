@@ -176,7 +176,7 @@ class ProductionSecrets(http.Controller):
     def save(product: str, bundle: str, previous: str, fields: dict[str, str]) -> tuple[HTTPStatus, str, bool]:
         if any(not key.startswith("value_") for key in fields):
             return HTTPStatus.UNPROCESSABLE_CONTENT, "Enter the product's declared private values.", False
-        values: dict[str, JsonValue] = {key.removeprefix("value_"): value for key, value in fields.items() if value}
+        values = dict[str, JsonValue]((key.removeprefix("value_"), value) for key, value in fields.items() if value)
         try:
             answer = call_operation(
                 current.env,
