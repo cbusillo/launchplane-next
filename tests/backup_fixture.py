@@ -1,19 +1,19 @@
 import os
 import re
 import shlex
-import socket
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from launchplane.docker_answers import DATA_SET_LABEL, LANE_LABEL, PRODUCT_LABEL
 from launchplane.storage import DATA
+from tests.bed_dns import BED_DNS_SERVER, DEFAULT_BED_DNS, bed_dns_answers
 
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 ALLOCATION = "/etc/launchplane-bed-allocation"
-BED_ADDRESSES = "LAUNCHPLANE_TEST_BED_ADDRESSES"
 BED_ALLOCATION = "LAUNCHPLANE_BED_ALLOCATION"
 BED_BEARER_FILE = "LAUNCHPLANE_TEST_BEARER_FILE"
 MANAGED_BED = "LAUNCHPLANE_MANAGED_BED_TESTS"
@@ -21,13 +21,6 @@ MANAGED_BED = "LAUNCHPLANE_MANAGED_BED_TESTS"
 
 def on_bed(shell: Sequence[str], command: str, *, given: str | None = None) -> str:
     return subprocess.check_output([*shell, command], input=given, text=True).strip()  # noqa: S603
-
-
-def resolve_bed_address(name: str) -> str:
-    try:
-        return socket.gethostbyname(name)
-    except socket.gaierror as error:
-        raise ValueError(f"Could not resolve {name} while verifying the bed.") from error
 
 
 def people_site() -> str:
@@ -68,6 +61,7 @@ class Bed:
     scratch: str
     address: str
     label: str = ""
+    dns_server: str = DEFAULT_BED_DNS
 
     @classmethod
     def from_env(cls, env: dict[str, str]) -> Bed:
@@ -77,6 +71,7 @@ class Bed:
             env["LAUNCHPLANE_SCRATCH_SHELL"],
             env["LAUNCHPLANE_SCRATCH_ADDRESS"],
             env.get(BED_ALLOCATION, ""),
+            env.get(BED_DNS_SERVER, DEFAULT_BED_DNS),
         )
 
     @property
@@ -98,9 +93,10 @@ class Bed:
             "LAUNCHPLANE_SCRATCH_ADDRESS": self.address,
             "LAUNCHPLANE_STORAGE_DATASET": self.root,
             BED_ALLOCATION: self.label,
+            BED_DNS_SERVER: self.dns_server,
         }
 
-    def verify(self) -> dict[str, str]:
+    def verify(self, *, control_deploy: str | None = None) -> dict[str, str]:
         number = self.number
         if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", self.label):
             raise ValueError(f"Missing or invalid allocation label for bed {number}. Use a fresh allocated bed row.")
@@ -116,17 +112,8 @@ class Bed:
             label = on_bed([helper], f"if test -f {ALLOCATION}; then cat {ALLOCATION}; fi")
             if label != self.label:
                 raise ValueError(f"{role} {helper} has a missing or different allocation label for bed {number}.")
-            command = "hostname -s; hostname -I"
-            if role == "control":
-                command = f"if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' {DEPLOY}/.env 2>/dev/null; then exit 1; fi; " + command
-            proof = on_bed([helper], command).splitlines()
-            if len(proof) < 2 or proof[0] != hostname:
-                raise ValueError(f"{role} {helper} did not prove bed {number}.")
             name = f"{hostname}.shiny"
-            address = resolve_bed_address(name)
-            if address not in proof[1].split():
-                raise ValueError(f"{role} {helper} did not prove bed {number}.")
-            addresses[name] = address
+            addresses[name] = verify_bed_address(role, helper, name, self.dns_server, control_deploy=control_deploy)
         return addresses
 
     def recover_pending_upgrade(self) -> None:
@@ -136,3 +123,24 @@ class Bed:
             f"if test -f {deploy}/offline-backups/pending; then "
             f"cd {deploy} && LAUNCHPLANE_UPGRADE_LOCK_WAIT=60 ./upgrade-offline --restore; fi",
         )
+
+
+def verify_bed_address(role: str, helper: str, name: str, server: str, *, control_deploy: str | None = None) -> str:
+    command = "hostname -s; ip -4 -o addr show dev eth0 scope global"
+    if role == "control":
+        environments = shlex.join([f"{directory}/.env" for directory in dict.fromkeys((DEPLOY, control_deploy or DEPLOY))])
+        command = f"if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' {environments} 2>/dev/null; then exit 1; fi; {command}"
+    proof = on_bed([helper], command).splitlines()
+    if len(proof) != 2 or f"{proof[0]}.shiny" != name:
+        raise ValueError(f"{role} {helper} did not prove the allocated guest {name}.")
+    ipv4 = proof[1].split()
+    if len(ipv4) < 4 or ipv4[2] != "inet":
+        raise ValueError(f"{role} {helper} did not prove guest IPv4 agreement for {name}.")
+    address = str(IPv4Address(ipv4[3].partition("/")[0]))
+    if bed_dns_answers(server, name) != [address]:
+        raise ValueError(f"{role} {helper} did not prove DNS and guest IPv4 agreement for {name}.")
+    return address
+
+
+if __name__ == "__main__":
+    Bed.from_env(dict(os.environ)).verify()
