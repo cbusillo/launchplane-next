@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from githubkit import GitHub
 
+from launchplane import git_host
 from launchplane.git_host import (
     PREVIEW_COMMENT,
     Change,
@@ -41,8 +42,21 @@ from launchplane.git_host import (
 from launchplane.product import Product
 from launchplane.steps import Stop
 from launchplane.workflow import Publisher
+from tests import odoo_probe
 from tests.odoo_product import TK
-from tests.recorded_git_host import IMAGE, LATER_RUN, REPOSITORY, RUN, WORKFLOW, answers, build_of, serve, zipped
+from tests.recorded_git_host import (
+    IMAGE,
+    LATER_RUN,
+    REPOSITORY,
+    RUN,
+    WORKFLOW,
+    answers,
+    build_of,
+    made_on_the_bed,
+    publishing_job,
+    serve,
+    zipped,
+)
 
 type Runs = dict[int, dict[str, Any]]
 FORK = "someone/odoo-tenant-tk"
@@ -61,6 +75,29 @@ def builds_from() -> Iterator[Callable[[Runs], GitHub[Any]]]:
     yield builds
     for server in servers:
         server.shutdown()
+
+
+@pytest.mark.parametrize("with_app", [False, True], ids=["anonymous", "app"])
+def test_bed_run_verification_uses_the_recorded_publisher_on_both_reader_paths(
+    with_app: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builds_from: Callable[[Runs], GitHub[Any]]
+) -> None:
+    reader_dir = tmp_path / "reader"
+    reader_dir.mkdir()
+    if with_app:
+        (reader_dir / "installation-id").write_text("42")
+    publisher = tmp_path / "publisher"
+    publisher.mkdir()
+    run = 1
+    image = "ghcr.io/example/local-bed"
+    build = f"{image}@sha256:{'a' * 64}"
+    with builds_from({run: made_on_the_bed(run, build)}) as client:
+        (publisher / "url").write_text(str(client.config.base_url))
+        monkeypatch.setattr(odoo_probe, "HOLDS", tmp_path)
+        monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(reader_dir))
+        monkeypatch.setenv("LAUNCHPLANE_GIT_HOST", "http://127.0.0.1:1")
+        monkeypatch.setattr(git_host, "reader", odoo_probe.use_recorded_publisher(git_host.reader))
+        monkeypatch.setattr(git_host, "public_reader", odoo_probe.use_recorded_publisher(git_host.public_reader))
+        assert published_build(Publisher(REPOSITORY, WORKFLOW, image), run) == build
 
 
 def test_a_publishing_run_is_the_image_its_manifest_names_by_digest(builds_from: Callable[[Runs], GitHub[Any]]) -> None:
@@ -127,12 +164,6 @@ TIP = str(answers()[RUN]["run"]["head_sha"])
 ATTEMPT = 2
 RUN_PATH = f"/repos/{REPOSITORY}/actions/workflows/{WORKFLOW.rsplit('/', 1)[-1]}/runs"
 JOB_PATH = f"/repos/{REPOSITORY}/actions/runs/{RUN}/attempts/{ATTEMPT}/jobs"
-PRODUCTION_STEP = {
-    "number": 4,
-    "name": "Production image " + build_of(RUN).split("@")[1],
-    "status": "completed",
-    "conclusion": "success",
-}
 
 
 def test_merge_lookup_finds_the_matching_base_past_a_newer_run_on_the_same_head(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,24 +207,7 @@ class PublicActions(NamedTuple):
 @pytest.fixture
 def public_actions() -> Iterator[PublicActions]:
     run = answers()[RUN]["run"] | {"run_attempt": ATTEMPT}
-    job: dict[str, Any] = (
-        {
-            "id": 14,
-            "node_id": "job",
-            "run_id": RUN,
-            "run_attempt": ATTEMPT,
-            "head_branch": "main",
-            "head_sha": TIP,
-            "name": "publish-production",
-            "status": "completed",
-            "conclusion": "success",
-            "steps": [dict(PRODUCTION_STEP)],
-        }
-        | dict.fromkeys(("html_url", "runner_id", "runner_name", "runner_group_id", "runner_group_name", "workflow_name"))
-        | dict.fromkeys(("created_at", "started_at", "completed_at"), "2026-11-01T10:00:00Z")
-        | dict.fromkeys(("run_url", "url", "check_run_url"), "https://api.github.com/")
-        | {"labels": []}
-    )
+    job = publishing_job(run, build_of(RUN).split("@")[1])
     queries: list[str] = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:
@@ -290,7 +304,7 @@ def test_no_image_lookup_for_an_unsuccessful_run(public_actions: PublicActions) 
 
 def test_an_older_publish_without_a_public_digest_does_not_select_an_image(public_actions: PublicActions) -> None:
     _, job, _, client = public_actions
-    job["steps"] = [PRODUCTION_STEP | {"name": "Run actions/upload-artifact@v7"}]
+    job["steps"][0]["name"] = "Run actions/upload-artifact@v7"
     assert main_build(client, PUBLISHER, TIP) is None
 
 
@@ -302,10 +316,13 @@ def test_production_refuses_a_job_outside_the_successful_attempt(change: dict[st
         main_build(client, PUBLISHER, TIP)
 
 
-@pytest.mark.parametrize("steps", [[PRODUCTION_STEP, PRODUCTION_STEP], [PRODUCTION_STEP | {"name": "Production image latest"}]])
-def test_production_refuses_ambiguous_or_invalid_digests(steps: list[dict[str, object]], public_actions: PublicActions) -> None:
+@pytest.mark.parametrize("fault", ["duplicate", "tag"])
+def test_production_refuses_ambiguous_or_invalid_digests(fault: str, public_actions: PublicActions) -> None:
     _, job, _, client = public_actions
-    job["steps"] = steps
+    if fault == "duplicate":
+        job["steps"].append(job["steps"][0])
+    else:
+        job["steps"][0]["name"] = "Production image latest"
     with pytest.raises(NotABuild, match="one production image digest"):
         main_build(client, PUBLISHER, TIP)
 

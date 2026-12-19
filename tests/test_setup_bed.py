@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import subprocess
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -15,7 +16,7 @@ import pytest
 import requests
 
 from tests import backup_fixture, bed, bed_setup, conftest
-from tests.backup_fixture import BED_ALLOCATION, BED_BEARER_FILE
+from tests.backup_fixture import BED_ALLOCATION, BED_BEARER_FILE, MANAGED_BED
 
 
 def test_bed_clients_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -261,6 +262,35 @@ def test_required_skips_disqualify_setup_but_a_missing_dedicated_fixture_does_no
     assert run(dedicated) == pytest.ExitCode.OK
     inventory.assert_called_once()
     assert revoke.call_count == 4
+
+
+@pytest.mark.parametrize(
+    ("required_mark", "status"),
+    [
+        ("pytest.mark.skipif('True', reason='required fixture unavailable')", pytest.ExitCode.TESTS_FAILED),
+        ("pytest.mark.skip(reason='required fixture unavailable')", pytest.ExitCode.TESTS_FAILED),
+        ("pytest.mark.skipif('False', reason='required fixture unavailable')", pytest.ExitCode.OK),
+    ],
+)
+def test_case_optional_skip_cannot_hide_a_required_module_skip(tmp_path: Path, required_mark: str, status: pytest.ExitCode) -> None:
+    fixture = tmp_path / "test_required_module.py"
+    fixture.write_text(
+        "import pytest\n"
+        "from tests.bed import optional_bed_fixture\n"
+        f"pytestmark = {required_mark}\n"
+        "@optional_bed_fixture(True, reason='dedicated fixture unavailable')\n"
+        "def test_fixture():\n"
+        "    pytest.fail('unavailable fixture ran')\n"
+    )
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "--confcutdir", str(tmp_path), str(fixture)]
+    env = os.environ | {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTEST_ADDOPTS": "",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        MANAGED_BED: "1",
+    }
+    result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert result.returncode == status, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(
