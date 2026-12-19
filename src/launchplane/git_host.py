@@ -200,12 +200,6 @@ class ProductionBuild:
     image: str
 
 
-@dataclass(frozen=True)
-class QualifiedBuild:
-    revision: str
-    published: ProductionBuild
-
-
 def production_digest(client: GitHub[Any], repository: str, commit: str, run: int, attempt: int) -> str | None:
     owner, name = repository.split("/")
     jobs = client.rest.actions.list_jobs_for_workflow_run_attempt(owner, name, run, attempt, per_page=100).parsed_data
@@ -283,47 +277,6 @@ def production_build(client: GitHub[Any], source: Publisher, commit: str, run: W
         raise NotABuild(f"Run {run.id} does not identify its publishing attempt.")
     digest = production_digest(client, source.repository, commit, run.id, attempt)
     return ProductionBuild(run.id, attempt, f"{source.image}@{digest}") if digest else None
-
-
-def commit_ref(client: GitHub[Any], owner: str, repository: str, branch: str, *, optional: bool = False) -> str:
-    try:
-        ref = client.rest.git.get_ref(owner, repository, f"heads/{branch}").parsed_data
-    except RequestFailed as error:
-        if optional and error.response.status_code == 404:
-            return ""
-        raise
-    if ref.ref != f"refs/heads/{branch}" or ref.object_.type != "commit" or not re.fullmatch(r"[0-9a-f]{40}", ref.object_.sha):
-        raise GitHostError(f"The git host did not identify a commit for {branch}.")
-    return ref.object_.sha
-
-
-def descends_from(client: GitHub[Any], owner: str, repository: str, ancestor: str, revision: str) -> bool:
-    if ancestor == revision:
-        return True
-    compared = client.rest.repos.compare_commits(owner, repository, f"{ancestor}...{revision}", per_page=1).parsed_data
-    return compared.base_commit.sha == ancestor and compared.merge_base_commit.sha == ancestor and compared.status == "ahead"
-
-
-def qualified_main_build(client: GitHub[Any], source: Publisher, serving: str) -> QualifiedBuild | None:
-    if not re.fullmatch(r"[0-9a-f]{40}", serving):
-        raise GitHostError("The serving image did not identify its source revision.")
-    owner, repository = source.repository.split("/")
-    marker = "bed-suite-passed"
-    candidate = commit_ref(client, owner, repository, marker, optional=True)
-    if not candidate or candidate == serving:
-        return None
-    main = commit_ref(client, owner, repository, "main")
-    if not descends_from(client, owner, repository, candidate, main):
-        return None
-    if not descends_from(client, owner, repository, serving, candidate):
-        return None
-    build = main_build(client, source, candidate)
-    if build is None or commit_ref(client, owner, repository, marker, optional=True) != candidate:
-        return None
-    latest = commit_ref(client, owner, repository, "main")
-    if latest != main and not descends_from(client, owner, repository, candidate, latest):
-        return None
-    return QualifiedBuild(candidate, build)
 
 
 def public_reader() -> GitHub[Any]:
