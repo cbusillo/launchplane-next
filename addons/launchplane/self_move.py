@@ -941,7 +941,7 @@ class BedLanes(Lanes):
                 by.tell(f"{deletion}{TO_PUT_BACK}" if putting_back else deletion, None)
 
         try:
-            removed = self.scratch.discard_restores(product, lane, generation, on_result=tell_result)
+            removed: set[str] = self.scratch.discard_restores(product, lane, generation, on_result=tell_result)
         except ContainerHostRefused as error:
             refusals.append(str(error))
             by.tell("read the preview restores", str(error))
