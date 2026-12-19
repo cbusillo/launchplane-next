@@ -917,20 +917,27 @@ class BedLanes(Lanes):
                 return result
             return super().move(target, generation, attempt, witness, recover_first=target.published)
         except (Cancelled, CouldNotPutBack) as error:
-            removed = self.discard_preview_restores(target.product, target.lane, generation, witness)
+            refusals: list[str] = []
+            removed = self.discard_preview_restores(target.product, target.lane, generation, witness, refusals)
+            for reason in refusals:
+                witness.tell(f"delete restored preview data{TO_PUT_BACK}", reason)
             if isinstance(error, Cancelled):
                 error.put_back.data_sets_kept = [name for name in error.put_back.data_sets_kept if name not in removed]
             for name in sorted(removed):
                 witness.tell(f"delete restored data set {name}{TO_PUT_BACK}", None)
             raise
 
-    def discard_preview_restores(self, product: str, lane: str, generation: str, by: Witness) -> set[str]:
+    def discard_preview_restores(self, product: str, lane: str, generation: str, by: Witness, refusals: list[str]) -> set[str]:
         if self.scratch.storage is None:
             return set()
         by.hold()
         if self.gate(by).verdict(web_address_of(product, lane), generation).verdict is Verdict.COMMITTED:
             return set()
-        return self.scratch.discard_restores(product, lane, generation)
+        try:
+            return self.scratch.discard_restores(product, lane, generation, on_refusal=refusals.append)
+        except ContainerHostRefused as error:
+            refusals.append(str(error))
+            return set()
 
     def cancel_unregistered_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         address = web_address_of(target.product, target.lane)
@@ -1352,7 +1359,7 @@ class BedLanes(Lanes):
                 return left
         left = super().clean_up(product, lane, generation, attempt, by, logins=logins)
         if PREVIEW.fullmatch(lane):
-            for name in sorted(self.discard_preview_restores(product, lane, generation, by)):
+            for name in sorted(self.discard_preview_restores(product, lane, generation, by, left)):
                 by.tell(f"delete restored data set {name}", None)
         return left
 

@@ -15,7 +15,7 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
-from unittest.mock import Mock, PropertyMock, patch
+from unittest.mock import ANY, Mock, PropertyMock, patch
 from zoneinfo import ZoneInfo
 
 from lxml.html import document_fromstring
@@ -2582,10 +2582,16 @@ class TestReleaseReviews(HttpCase):
 
     def test_cancelled_registered_preview_keeps_only_data_that_was_not_discarded(self) -> None:
         host = Mock()
-        host.discard_restores.return_value = {"private-restore"}
+
+        def discard(_product: str, _lane: str, _generation: str, *, on_refusal: Callable[[str], None]) -> set[str]:
+            on_refusal("A different restore was kept because its storage refused deletion.")
+            return {"private-restore"}
+
+        host.discard_restores.side_effect = discard
         lanes = BedLanes(host, Mock(), self.store)
         target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
-        witness = replace(NOBODY, cancel_asked=lambda: True)
+        told = Mock()
+        witness = replace(NOBODY, cancel_asked=lambda: True, tell=told)
         cancelled = Cancelled(PutBack(data_sets_kept=["private-restore", "previous"]))
         gate = Mock(verdict=Mock(return_value=Mock(verdict=Verdict.ABANDONED)))
 
@@ -2598,8 +2604,9 @@ class TestReleaseReviews(HttpCase):
         ):
             lanes.move(target, "generation", 1, witness)
 
-        host.discard_restores.assert_called_once_with(target.product, target.lane, "generation")
+        host.discard_restores.assert_called_once_with(target.product, target.lane, "generation", on_refusal=ANY)
         self.assertEqual(answer.exception.put_back.data_sets_kept, ["previous"])
+        self.assertTrue(any("refused deletion" in str(call.args) for call in told.call_args_list))
 
     def test_fenced_failed_preview_discards_its_restore_but_keeps_a_committed_one(self) -> None:
         host = Mock()
@@ -2611,9 +2618,14 @@ class TestReleaseReviews(HttpCase):
             gate.verdict.return_value = Mock(verdict=Verdict.COMMITTED)
             lanes.clean_up(*preview, 1, logins=True)
             host.discard_restores.assert_not_called()
+            gate.verdict.side_effect = ContainerHostError("The preview gate could not be read.")
+            with cast(TestCase, self).assertRaises(ContainerHostError):
+                lanes.clean_up(*preview, 1, logins=True)
+            host.discard_restores.assert_not_called()
+            gate.verdict.side_effect = None
             gate.verdict.return_value = Mock(verdict=Verdict.NONE)
             lanes.clean_up(*preview, 1, logins=True)
-            host.discard_restores.assert_called_once_with(*preview)
+            host.discard_restores.assert_called_once_with(*preview, on_refusal=ANY)
 
     def test_refresh_switch_holds_the_production_turn_without_locking_the_testing_row_across_host_calls(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "overlap")

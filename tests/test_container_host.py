@@ -646,6 +646,23 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path
     assert serving_read.databases[0].unheld_logins == ()
 
 
+def test_a_refused_restore_delete_does_not_hide_a_later_successful_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    storage_reader = Mock(restore_attempts=Mock(return_value=["refused", "removed"]))
+    monkeypatch.setattr(host, "lane_storage", Mock(return_value=storage_reader))
+    monkeypatch.setattr(host, "read_for_move", Mock(return_value=OnHost([], [], [])))
+    monkeypatch.setattr(host, "fence_file_scrub", Mock())
+    delete = Mock(side_effect=[ContainerHostRefused("the database did not stop"), None])
+    monkeypatch.setattr(host, "delete_data_set", delete)
+    refusals: list[str] = []
+
+    removed = host.discard_restores("shop", "preview-4", GENERATION, on_refusal=refusals.append)
+
+    assert removed == {"removed"}
+    assert len(refusals) == 1 and "refused" in refusals[0] and "database did not stop" in refusals[0]
+    assert delete.call_count == 2
+
+
 def test_a_server_that_does_not_accept_connections_is_not_asked_for_its_logins() -> None:
     docker = RecordingDocker()
     database_made(docker)
