@@ -283,7 +283,9 @@ def attached_networks(summary: DockerContainerSummary) -> tuple[str, ...]:
 
 
 def mounts_of(summary: DockerContainerSummary) -> tuple[Mount, ...]:
-    mounts = (Mount(source=mount.name or mount.source, path=mount.destination) for mount in summary.mounts)
+    mounts = (
+        Mount(source=mount.name or mount.source, path=mount.destination, read_only=not mount.writable) for mount in summary.mounts
+    )
     return tuple(sorted(mounts, key=lambda mount: (mount.path, mount.source)))
 
 

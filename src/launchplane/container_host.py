@@ -18,12 +18,13 @@ from typing import Any, Final, Literal
 from uuid import NAMESPACE_OID, uuid5
 
 import docker
-from docker.errors import APIError, ImageNotFound, NotFound
+from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.models.containers import Container
 from docker.tls import TLSConfig
 from docker.types import EndpointConfig
 from docker.types import Mount as DockerMount
 from pydantic import TypeAdapter, ValidationError
+from requests.exceptions import RequestException
 
 from launchplane.backup import BackupFacts
 from launchplane.data_set import (
@@ -96,6 +97,7 @@ from launchplane.instance import (
     BOT_STATE,
     INITIAL_BOT_SETTINGS,
     LANE_NETWORK,
+    ODOO_PRIVATE_FILES,
     DataSet,
     DataSetDatabase,
     DataSetUse,
@@ -110,6 +112,7 @@ from launchplane.instance import (
     data_network_name,
     data_volume_name,
     new_password,
+    odoo_private_mount,
     production_bot_volume,
 )
 from launchplane.job_egress import (
@@ -160,7 +163,6 @@ BOT_INPUTS: Final = (
 )
 BOT_OPTIONAL_INPUTS: Final = ("DISCORD_BLUE_AGENT_CHANNEL_ID", "DISCORD_BLUE_OPERATOR_ROLE_NAME")
 BOT_IDENTITY: Final = {"DISCORD_TOKEN": "Discord identity", "AGENT_SESSION_TOKEN": "agent-session bridge token"}
-ODOO_PRIVATE_FILES: Final = "/run/launchplane-secrets"
 ODOO_PRIVATE_VOLUME: Final = "launchplane.odoo-private-volume"
 DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
@@ -825,11 +827,18 @@ class ContainerHost:
     @contextmanager
     def with_odoo_private_mount(self, options: RunOptions, target: LaneBuild | None) -> Generator[RunOptions]:
         values = self.odoo_private_values(target) if target is not None else {}
-        if not values:
+        if target is None or not values:
             yield options
             return
         self.images.ensure(TRAEFIK_IMAGE)
-        volume = self.client.volumes.create(labels={ODOO_PRIVATE_VOLUME: options.container})
+        self.remove_old_private_volumes(target.product)
+        name = odoo_private_mount(options.container).source
+        if self.find_container(options.container) is not None:
+            raise ContainerHostRefused("The Odoo container already exists. Its private files were left alone.")
+        labels = {ODOO_PRIVATE_VOLUME: options.container, PRODUCT_LABEL: target.product}
+        volume = self.client.volumes.create(name=name, labels=labels)
+        if volume.attrs.get("Driver") != "local" or volume.attrs.get("Options") or volume.attrs.get("Labels") != labels:
+            raise ContainerHostRefused("The Odoo private volume belongs to another operation.")
         try:
             with self.volume_files(volume.name, ODOO_PRIVATE_FILES, writing=True) as writer:
                 for name, value in values.items():
@@ -841,10 +850,19 @@ class ContainerHost:
                 private_volume=volume.name,
                 labels=options.labels | {ODOO_PRIVATE_VOLUME: volume.name},
             )
-        except ContainerHostError, APIError, OSError:
+        except ContainerHostError, DockerException, RequestException, OSError:
             if self.find_container(options.container) is None:
                 volume.remove()
             raise
+
+    def remove_old_private_volumes(self, product: str) -> None:
+        filters = {"dangling": True, "label": [ODOO_PRIVATE_VOLUME, f"{PRODUCT_LABEL}={product}"]}
+        for volume in self.client.volumes.list(filters=filters):
+            known = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "unused Odoo private volume")
+            owner = known.labels.get(ODOO_PRIVATE_VOLUME)
+            if owner and known.name == odoo_private_mount(owner).source and known.labels.get(PRODUCT_LABEL) == product:
+                with suppress(NotFound):
+                    volume.remove()
 
     @staticmethod
     def instance_options(
@@ -1747,7 +1765,8 @@ class ContainerHost:
         if private:
             with suppress(NotFound):
                 volume = self.client.volumes.get(private)
-                if (volume.attrs.get("Labels") or {}).get(ODOO_PRIVATE_VOLUME) == container:
+                known = checked(TypeAdapter(DockerVolumeSummary), volume.attrs, "retired Odoo private volume")
+                if known.labels.get(ODOO_PRIVATE_VOLUME) == container and known.name == odoo_private_mount(container).source:
                     volume.remove()
 
     def retire_instance(self, container: str, by: Witness = NOBODY) -> None:
