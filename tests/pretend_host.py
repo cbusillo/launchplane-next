@@ -684,6 +684,7 @@ class PretendProxy:
                 if self.loaded_to(address) == container:
                     raise CheckFailed(failure)
 
+    # noinspection PyUnusedParameter
     def check_instance(
         self,
         container: str,
@@ -711,7 +712,7 @@ class PretendProxy:
 
     def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None:
         assert port == self.ports[container]
-        self.host.record(f"canonical {container} {website_url}")
+        self.host.record(f"canonical {container} {website_url} match origin {match_origin}")
 
     def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None:
         loaded = self.loaded.get(web_address)

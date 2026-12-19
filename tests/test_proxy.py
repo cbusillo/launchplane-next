@@ -652,6 +652,7 @@ def test_public_page_must_come_from_the_candidate_and_match_its_content(
         assert failure and expected in failure.why
 
 
+# noinspection HttpUrlsUsage
 @pytest.mark.parametrize(
     ("status", "links", "match_origin", "passes"),
     [

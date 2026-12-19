@@ -1064,7 +1064,8 @@ stdout.buffer.write(response.read(65536))
             raise CheckFailed(f"{container} did not serve the declared public page {url.path} with HTTP 200.")
         page = PageContent()
         page.feed(response.output)
-        if len(page.canonical_links) != 1 or not (href := (page.canonical_links[0] or "").strip()):
+        href = (page.canonical_links[0] or "").strip() if len(page.canonical_links) == 1 else ""
+        if not href:
             raise CheckFailed(f"{container} must serve exactly one canonical link on {url.path}.")
         if match_origin and not matches_canonical_origin(url, href):
             raise CheckFailed(f"{container} must serve a canonical link for https://{url.hostname} on {url.path}.")
