@@ -346,3 +346,50 @@ def test_inventory_report_keeps_findings_and_route_error_for_an_unread_lane(
         route["error"],
     ):
         assert detail in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("unread", "detail"),
+    [
+        (
+            {
+                "lanes": [
+                    {"product": "ledger", "lane": "testing", "findings": [{"shown": bed.Shown.UNREAD, "sentence": "db unread"}]}
+                ]
+            },
+            "db unread",
+        ),
+        (
+            {"web_addresses": [{"web_address": "testing.ledger.test", "standing": bed.Standing.UNREAD, "error": "route unread"}]},
+            "route unread",
+        ),
+    ],
+)
+@pytest.mark.parametrize("recovers", [True, False])
+def test_complete_inventory_retries_unread_observations_and_keeps_their_findings(
+    monkeypatch: pytest.MonkeyPatch, unread: dict[str, object], detail: str, recovers: bool
+) -> None:
+    complete: dict[str, object] = {"read_at": "later", "lanes": [], "web_addresses": []}
+    next_answer: object = (200, complete) if recovers else TimeoutError("last request timed out")
+    ask = Mock(side_effect=[(200, unread), next_answer])
+    readings = iter((0.0, 0.0, 0.2, 0.3, 0.5, 1.1, 1.2))
+    monkeypatch.setattr(bed, "ask", ask)
+    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=lambda: next(readings), sleep=Mock()))
+
+    if recovers:
+        assert bed.read_running(complete=True, seconds=1) == complete
+    else:
+        with pytest.raises(AssertionError, match=detail) as error:
+            bed.read_running(complete=True, seconds=1)
+        assert "last request timed out" in str(error.value)
+    assert ask.call_count == 2
+
+
+def test_cleanup_can_read_parts_with_unread_routes_but_waits_for_missing_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = {"web_addresses": [{"web_address": "retired.test", "standing": bed.Standing.UNREAD, "error": "no instance"}]}
+    ask = Mock(side_effect=[(200, answer | {"host_errors": {"scratch": "unavailable"}}), (200, answer)])
+    monkeypatch.setattr(bed, "ask", ask)
+    monkeypatch.setattr(bed.time, "sleep", Mock())
+
+    assert bed.read_running(complete_parts=True) == answer
+    assert ask.call_count == 2

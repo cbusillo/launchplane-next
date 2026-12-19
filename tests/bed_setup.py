@@ -302,7 +302,7 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
             if result.returncode == 0:
                 from tests.bed import read_running
 
-                read_running(complete=True, seconds=20)
+                read_running(complete=True)
             return result.returncode
         token = settings.pop("LAUNCHPLANE_TEST_BEARER")
         with NamedTemporaryFile(mode="w", prefix="launchplane-bed-", delete=False) as stream:
