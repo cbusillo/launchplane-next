@@ -33,7 +33,7 @@ from tests.website_builds import WEBSITE_A, WEBSITE_B
 
 pytestmark = [needs_test_bed, pytest.mark.usefixtures("website_builds")]
 
-PROBED = bool(os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"))
+REQUIRES_WORKER_PROBE = pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
 PRODUCT = "executor-proof"
 LANES = ("matrix-left", "matrix-right")
 LANE = LANES[0]
@@ -92,7 +92,14 @@ def cancel_at_gate(request: dict[str, Any]) -> Verdict:
 
 
 @pytest.mark.usefixtures("lanes_on_a")
-@pytest.mark.parametrize("point", [None, "before-switch", "after-switch-reply"] if PROBED else [None])
+@pytest.mark.parametrize(
+    "point",
+    [
+        None,
+        pytest.param("before-switch", marks=REQUIRES_WORKER_PROBE),
+        pytest.param("after-switch-reply", marks=REQUIRES_WORKER_PROBE),
+    ],
+)
 def test_cancel_at_the_switch_agrees_with_the_gate(point: str | None) -> None:
     with request_loop(partial(server_answering, web_address_of(PRODUCT, LANE))) as loop:
         with at_switch(point) as request:
@@ -115,7 +122,7 @@ def test_cancel_at_the_switch_agrees_with_the_gate(point: str | None) -> None:
 
 
 @pytest.mark.usefixtures("lanes_on_a")
-@pytest.mark.parametrize("point", [None, "before-switch"] if PROBED else [None])
+@pytest.mark.parametrize("point", [None, pytest.param("before-switch", marks=REQUIRES_WORKER_PROBE)])
 def test_a_worker_kill_preserves_the_gate_decision_during_cancellation(point: str | None) -> None:
     with at_switch(point) as request:
         winner = cancel_at_gate(request)
@@ -129,7 +136,7 @@ def test_a_worker_kill_preserves_the_gate_decision_during_cancellation(point: st
 
 
 @pytest.mark.usefixtures("lanes_on_a")
-@pytest.mark.skipif(not PROBED, reason="requires the Odoo worker probe")
+@REQUIRES_WORKER_PROBE
 def test_killing_the_worker_during_cancel_cleanup_preserves_the_serving_web_role() -> None:
     web = odoo_pid("odoo")
     with launchplane_held():
