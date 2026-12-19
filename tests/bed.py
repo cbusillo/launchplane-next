@@ -359,7 +359,7 @@ def report_unread_inventory(body: dict[str, Any], seconds: float) -> str | None:
     return details
 
 
-def read_running(*, complete: bool = False, seconds: float = 60) -> dict[str, Any]:
+def read_running(*, complete: bool = False, complete_parts: bool = False, seconds: float = 60) -> dict[str, Any]:
     deadline = time.monotonic() + seconds
     problem = "The read deadline expired."
     last_unread: str | None = None
@@ -371,8 +371,10 @@ def read_running(*, complete: bool = False, seconds: float = 60) -> dict[str, An
         else:
             if status == 200:
                 unread = report_unread_inventory(body, time.monotonic() - started)
-                if not complete or unread is None:
+                incomplete = (complete and unread is not None) or (complete_parts and bool(body.get("host_errors")))
+                if not incomplete:
                     return body
+                assert unread is not None
                 last_unread = problem = unread
             else:
                 assert status == 503, body

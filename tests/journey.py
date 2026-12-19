@@ -277,7 +277,7 @@ def retire_lanes(api: JourneyAPI, name: str) -> None:
 
     hold_fixture(name)
     settle_requests(api, name)
-    running = read_running(complete=True)
+    running = read_running(complete_parts=True)
     lanes = {
         str(item["lane"])
         for part in ("instances", "data_sets")

@@ -361,3 +361,13 @@ def test_complete_inventory_retries_unread_observations_and_keeps_their_findings
             bed.read_running(complete=True, seconds=1)
         assert "last request timed out" in str(error.value)
     assert ask.call_count == 2
+
+
+def test_cleanup_can_read_parts_with_unread_routes_but_waits_for_missing_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = {"web_addresses": [{"web_address": "retired.test", "standing": bed.Standing.UNREAD, "error": "no instance"}]}
+    ask = Mock(side_effect=[(200, answer | {"host_errors": {"scratch": "unavailable"}}), (200, answer)])
+    monkeypatch.setattr(bed, "ask", ask)
+    monkeypatch.setattr(bed.time, "sleep", Mock())
+
+    assert bed.read_running(complete_parts=True) == answer
+    assert ask.call_count == 2
