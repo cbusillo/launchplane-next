@@ -54,10 +54,15 @@ class TestProductionSecrets(TransactionCase):
             root = Path(folder)
             real_open = os.open
 
-            def open_value(path: str | Path, flags: int, mode: int = 0o777) -> int:
-                if Path(path).name == "payment-key":
-                    raise OSError("Fixture write failed.")
-                return real_open(path, flags, mode)
+            files = 0
+
+            def open_value(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+                nonlocal files
+                if flags & os.O_CREAT:
+                    files += 1
+                    if files == 2:
+                        raise OSError("Fixture write failed.")
+                return real_open(path, flags, mode, dir_fd=dir_fd)
 
             with patch("odoo.addons.launchplane.production_secrets.os.open", side_effect=open_value), self.assertRaises(OSError):
                 store_bundle(root, entry, names)
