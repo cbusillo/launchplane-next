@@ -893,6 +893,7 @@ class RequestStore:
             retest=bool(original and cls.client_rejected_hotfix(row)),
             prelaunch=review.production_use == PRELAUNCH,
             first_live_release=review.production_use == FIRST_LIVE_RELEASE and not original,
+            public_address=product["public_address"] or None,
         )
 
     @classmethod

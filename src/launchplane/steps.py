@@ -269,6 +269,8 @@ class Check:
     heartbeat: bool = False
     port: int = DEFAULT_HTTP_PORT
     events: bool = False
+    website_url: str | None = None
+    match_origin: bool = False
 
 
 # The update of the product's kind, run once to its end by the build in `container`, on a copy of the lane's data and

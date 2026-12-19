@@ -608,6 +608,7 @@ class BedLanes(Lanes):
                     witness,
                     backup=(proof.registration, verify),
                     first_production=first,
+                    public_address=accepted.public_address,
                     first_remainders=first_remainders,
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,

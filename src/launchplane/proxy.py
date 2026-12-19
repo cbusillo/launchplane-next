@@ -478,6 +478,7 @@ class PageContent(HTMLParser):
         self.hidden = False
         self.text: list[str] = []
         self.assets: list[str] = []
+        self.canonical_links: list[str | None] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in ("script", "style"):
@@ -487,6 +488,8 @@ class PageContent(HTMLParser):
             self.assets.append(script)
         if tag == "link" and attributes.get("rel") == "stylesheet" and (sheet := attributes.get("href")):
             self.assets.append(sheet)
+        if tag == "link" and "canonical" in (attributes.get("rel") or "").lower().split():
+            self.canonical_links.append(attributes.get("href"))
 
     def handle_endtag(self, tag: str) -> None:
         if tag in ("script", "style"):
@@ -495,6 +498,19 @@ class PageContent(HTMLParser):
     def handle_data(self, data: str) -> None:
         if not self.hidden:
             self.text.extend(data.split())
+
+
+def https_origin(address: str) -> str | None:
+    if any(ord(char) <= 32 or char == "\\" for char in address):
+        return None
+    try:
+        url = urlsplit(address)
+    except ValueError:
+        return None
+    host = url.hostname
+    if host and url.scheme == "https" and url.netloc.lower() in {host, f"{host}:443"}:
+        return host
+    return None
 
 
 def page_identity(body: str) -> tuple[str, tuple[str, ...]]:
@@ -994,15 +1010,16 @@ wget -q -O - -T "$1" "$2" | awk '
         port: int = DEFAULT_HTTP_PORT,
         *,
         updated_copy: bool = False,
+        check_root: bool = True,
     ) -> None:
         if command and updated_copy:
             # The update committed before this process started. The registry check needs the copy, not a web response.
             with ThreadPoolExecutor(max_workers=1) as checks:
                 kind = checks.submit(self.host.run_in, container, list(command))
-                self.await_steady_http(container, health_path, port)
+                self.await_steady_http(container, health_path, port, page=check_root)
                 ran = kind.result()
         else:
-            self.await_steady_http(container, health_path, port)
+            self.await_steady_http(container, health_path, port, page=check_root)
             if not command:
                 return
             ran = self.host.run_in(container, list(command))
@@ -1011,3 +1028,39 @@ wget -q -O - -T "$1" "$2" | awk '
 
     def check_websocket(self, container: str, port: int) -> None:
         self.await_steady_http(container, "/websocket/health", events_port_for(port), page=False)
+
+    def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None:
+        url = urlsplit(website_url)
+        response = self.host.run_in(
+            container,
+            [
+                "timeout",
+                str(max(1, ceil(self.check_deadline_seconds))),
+                "python3",
+                "-c",
+                """from http.client import HTTPConnection
+from sys import argv, stdout
+
+host, port, path = argv[1:]
+connection = HTTPConnection("127.0.0.1", int(port))
+connection.request("GET", path, headers={
+    "Host": host, "X-Forwarded-Host": host, "X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1",
+})
+response = connection.getresponse()
+if response.status != 200:
+    raise SystemExit(1)
+stdout.buffer.write(response.read(65536))
+""",
+                url.netloc,
+                str(port),
+                url.path,
+            ],
+        )
+        if not response.succeeded:
+            raise CheckFailed(f"{container} did not serve the declared public page {url.path} with HTTP 200.")
+        page = PageContent()
+        page.feed(response.output)
+        if len(page.canonical_links) != 1 or not (href := (page.canonical_links[0] or "").strip()):
+            raise CheckFailed(f"{container} must serve exactly one canonical link on {url.path}.")
+        if match_origin and https_origin(href) != https_origin(website_url):
+            raise CheckFailed(f"{container} must serve a canonical link for https://{url.hostname} on {url.path}.")

@@ -685,7 +685,14 @@ class PretendProxy:
                     raise CheckFailed(failure)
 
     def check_instance(
-        self, container: str, health_path: str, command: Sequence[str] = (), port: int = 80, *, updated_copy: bool = False
+        self,
+        container: str,
+        health_path: str,
+        command: Sequence[str] = (),
+        port: int = 80,
+        *,
+        updated_copy: bool = False,
+        check_root: bool = True,
     ) -> None:
         if updated_copy:
             pair = self.host.instances[container].data_set
@@ -701,6 +708,10 @@ class PretendProxy:
     def check_websocket(self, container: str, port: int) -> None:
         assert port == self.ports[container]
         self.host.record(f"check {container}/websocket/health")
+
+    def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None:
+        assert port == self.ports[container]
+        self.host.record(f"canonical {container} {website_url}")
 
     def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None:
         loaded = self.loaded.get(web_address)
