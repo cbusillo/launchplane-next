@@ -342,7 +342,7 @@ class UnexpectedAnswer(Exception):
     pass
 
 
-def report_unread_inventory(body: dict[str, Any], seconds: float) -> None:
+def report_unread_inventory(body: dict[str, Any], seconds: float) -> str | None:
     findings = {
         f"{lane['product']}/{lane['lane']}": lane["findings"]
         for lane in body.get("lanes", ())
@@ -351,20 +351,18 @@ def report_unread_inventory(body: dict[str, Any], seconds: float) -> None:
     routes = {
         route["web_address"]: route["error"] for route in body.get("web_addresses", ()) if route["standing"] == Standing.UNREAD
     }
-    if findings or routes or body.get("host_errors"):
-        _logger.warning(
-            "Bed inventory read at %s took %.3f s. Lane findings: %s. Unread routes: %s. Host errors: %s.",
-            body.get("read_at"),
-            seconds,
-            findings,
-            routes,
-            body.get("host_errors"),
-        )
+    hosts = body.get("host_errors")
+    if not (findings or routes or hosts):
+        return None
+    details = f"Lane findings: {findings}. Unread routes: {routes}. Host errors: {hosts}."
+    _logger.warning("Bed inventory read at %s took %.3f s. %s", body.get("read_at"), seconds, details)
+    return details
 
 
 def read_running(*, complete: bool = False, seconds: float = 60) -> dict[str, Any]:
     deadline = time.monotonic() + seconds
     problem = "The read deadline expired."
+    last_unread: str | None = None
     while (started := time.monotonic()) < deadline:
         try:
             status, body = ask("/running", timeout=min(25, deadline - started))
@@ -372,13 +370,17 @@ def read_running(*, complete: bool = False, seconds: float = 60) -> dict[str, An
             problem = str(error)
         else:
             if status == 200:
-                report_unread_inventory(body, time.monotonic() - started)
-            if status == 200 and not (complete and body.get("host_errors")):
-                return body
-            assert status in (200, 503), body
-            problem = str(body["host_errors"] if status == 200 else body)
+                unread = report_unread_inventory(body, time.monotonic() - started)
+                if not complete or unread is None:
+                    return body
+                last_unread = problem = unread
+            else:
+                assert status == 503, body
+                problem = str(body)
         _logger.warning("Bed inventory attempt took %.3f s: %s", time.monotonic() - started, problem)
         time.sleep(0.1)
+    if last_unread is not None and last_unread != problem:
+        problem = f"{problem}. Last unread inventory: {last_unread}"
     raise AssertionError(f"Could not read the bed inventory: {problem}")
 
 
