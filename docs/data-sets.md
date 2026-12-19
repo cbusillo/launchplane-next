@@ -1,6 +1,6 @@
 # A lane with a database
 
-A product that says it has a database runs each lane against a data set: a PostgreSQL server on its own quiet network, with its data on a Docker volume. A release that does not change the data's structure starts the new instance on the same data set. A product of [the Odoo kind](odoo.md#the-data-set) has a files volume in its data set too. A release that updates the data is made on [a copy taken inside the release](odoo.md#a-release-that-updates), and a lane's data is also [copied by a call of its own](copying.md). Whether the file store could be shared instead is not measured (README, open question 14).
+A product that says it has a database runs each lane against a data set: a PostgreSQL server on its own quiet network, with its data on a Docker volume. A release that does not change the data's structure starts the new instance on the same data set. A product of [the Odoo kind](odoo.md#the-data-set) has a files volume in its data set too. A release that updates the data is made on [a copy taken inside the release](odoo.md#a-release-that-updates), and a lane's data is also [copied by a call of its own](copying.md).
 
 ## The product description
 
@@ -40,7 +40,7 @@ A thing is found again by its labels, under whatever name it then has. A databas
 
 The database answers at the address `database`, which exists only on its own data set's network. The web part is attached to the lanes network, where the proxy reaches it, and to its data set's network. The background service is attached only to its data set's network.
 
-Every network an instance is attached to is quiet: Docker's internal mode with the bridge option `com.docker.network.bridge.gateway_mode_ipv4=isolated`. Internal mode alone still reaches the Docker host. An instance reaches the containers beside it and nothing else. The proxy is the one way in, through `launchplane-proxy-outside`. No instance is given a way out yet (README, open question 3).
+Every network an instance joins is quiet. A quiet network uses Docker's internal mode with the bridge option `com.docker.network.bridge.gateway_mode_ipv4=isolated`. Internal mode alone still reaches the Docker host. On that network an instance reaches only the containers beside it. The proxy is the one way in, through `launchplane-proxy-outside`. A separate helper handles approved outbound connections for [testing](../README.md#refresh-a-testing-lane) and [bots](../README.md#single-instance-testing-inputs).
 
 ## Logins
 
@@ -106,9 +106,9 @@ A move stops with `503`, saying what it found and what it had changed, when:
 - a database server does not have Launchplane's access rules;
 - a database server is restarting or paused, is attached to any network but its data set's, or has anything mounted but its data set's volume, once, where PostgreSQL keeps its data;
 - the lane has two or more data sets and no instance receiving visitors;
-- the new instance, after its check, is attached to a network it must not be on, has anything mounted, or runs against another data set than the instance receiving visitors.
+- the new instance, after its check, is attached to a network it must not be on, has unexpected mounts, or runs against another data set than the instance receiving visitors.
 
-A web part or a background service with anything mounted is replaced. That rule stands only until files are decided (README, open question 14). Until then a build whose image declares a volume of its own fails it.
+Launchplane compares mounts with the expected mounts for the product, including the [Odoo files volume](odoo.md#the-data-set) or [bot state volume](../README.md#single-instance-testing-inputs). Extra or missing mounts count as problems.
 
 | `outcome` | Status | Meaning |
 | --- | --- | --- |
