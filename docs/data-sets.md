@@ -40,7 +40,7 @@ A thing is found again by its labels, under whatever name it then has. A databas
 
 The database answers at the address `database`, which exists only on its own data set's network. The web part is attached to the lanes network, where the proxy reaches it, and to its data set's network. The background service is attached only to its data set's network.
 
-A quiet network uses Docker's internal mode with the bridge option `com.docker.network.bridge.gateway_mode_ipv4=isolated`. Internal mode alone still reaches the Docker host. On that network an instance reaches only the containers beside it. The proxy is the one way in, through `launchplane-proxy-outside`. See [testing settings](../README.md#refresh-a-testing-lane) for approved outbound connections.
+Every network an instance joins is quiet. A quiet network uses Docker's internal mode with the bridge option `com.docker.network.bridge.gateway_mode_ipv4=isolated`. Internal mode alone still reaches the Docker host. On that network an instance reaches only the containers beside it. The proxy is the one way in, through `launchplane-proxy-outside`. A separate helper handles approved outbound connections for [testing](../README.md#refresh-a-testing-lane) and [bots](../README.md#single-instance-testing-inputs).
 
 ## Logins
 
@@ -108,7 +108,7 @@ A move stops with `503`, saying what it found and what it had changed, when:
 - the lane has two or more data sets and no instance receiving visitors;
 - the new instance, after its check, is attached to a network it must not be on, has unexpected mounts, or runs against another data set than the instance receiving visitors.
 
-Launchplane compares mounts with the expected mounts for the product, including the [Odoo files volume](odoo.md#the-data-set). Extra or missing mounts count as problems.
+Launchplane compares mounts with the expected mounts for the product, including the [Odoo files volume](odoo.md#the-data-set) or [bot state volume](../README.md#single-instance-testing-inputs). Extra or missing mounts count as problems.
 
 | `outcome` | Status | Meaning |
 | --- | --- | --- |
