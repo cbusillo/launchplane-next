@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -25,6 +26,7 @@ from launchplane.instance import (
     PageFailure,
     PageState,
     Verdict,
+    WrittenRoute,
     web_address_of,
 )
 from launchplane.judge import Condition
@@ -91,7 +93,14 @@ def test_release_pause_is_observed_from_the_loaded_back_soon_route_until_the_pub
     observed: list[tuple[bool, str | None]] = []
     record = Mock()
     record.cancel_asked.return_value = False
-    record.observe_pause.side_effect = lambda _attempt, paused, _at: observed.append((paused, proxy.loaded_to(address)))
+
+    def record_pause(_attempt: int, paused: bool, at: datetime) -> None:
+        route = proxy.read().route_of(address)
+        assert isinstance(route.file, WrittenRoute)
+        assert at == route.file.written_at
+        observed.append((paused, route.sends_visitors_to))
+
+    record.observe_pause.side_effect = record_pause
     by = Worker(record, lanes, Mock()).witness_of(Mock(id=1, generation=GENERATION), 1, lambda: True, again=False)
     release = lanes.move(BUILD_B.model_copy(update={"lane": "production"}), GENERATION, 1, by)
 
