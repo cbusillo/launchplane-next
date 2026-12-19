@@ -380,9 +380,15 @@ def data_set_findings(found: DataSet, of: Judged) -> list[Found]:
     ]
     if of.product is not None and of.product.run.files and not found.files and found.copy_of is None:
         missing.append((Kind.NO_FILES, "files volume"))
+    storage = (
+        [Found(Weight.UNREAD, subject, Kind.UNREAD, f"{part}'s storage could not be read. {found.storage_error}")]
+        if found.storage_error and of.serving is not None and of.serving.data_set == subject
+        else []
+    )
     return [
         *stamp_findings(subject, found.generation),
         *doubled,
+        *storage,
         *[Found(Weight.UNFINISHED, subject, kind, f"{part} has no {word}") for kind, word in missing],
         *[
             Found(Weight.WRONG, subject, Kind.NOT_QUIET, f"{part}'s network {network.name} is not quiet")

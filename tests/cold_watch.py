@@ -183,15 +183,13 @@ def watch(dataset: str) -> int:
             "LAUNCHPLANE_CONTROL_CONTAINER": WEB,
             "LAUNCHPLANE_COLD_WORKER": f"{PROJECT}-worker-1",
             "LAUNCHPLANE_TEST_BEARER": token,
-            "LAUNCHPLANE_URL": urlunsplit(("http", f"{control}:8876", "", "", "")),
-            "LAUNCHPLANE_SCRATCH_ADDRESS": f"{scratch}:8845",
             "LAUNCHPLANE_VISITOR_URL": urlunsplit(("https", f"{scratch}:8845", "", "", "")),
         }
         with pytest.MonkeyPatch.context() as patch:
             for name, value in environment.items():
                 patch.setenv(name, value)
-            patch.setattr(bed, "LAUNCHPLANE_URL", environment["LAUNCHPLANE_URL"])
-            patch.setattr(bed, "SCRATCH_ADDRESS", environment["LAUNCHPLANE_SCRATCH_ADDRESS"])
+            patch.setattr(bed, "LAUNCHPLANE_URL", urlunsplit(("http", f"{control}:8876", "", "", "")))
+            patch.setattr(bed, "SCRATCH_ADDRESS", f"{scratch}:8845")
             bed.visitor_origin.cache_clear()
             return pytest.main(["-qs", "--tb=short", "tests/test_bed_cold_fetch.py"])
 
