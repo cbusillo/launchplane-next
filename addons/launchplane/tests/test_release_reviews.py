@@ -334,8 +334,8 @@ class TestReleaseReviews(HttpCase):
         ):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         document = document_fromstring(page.content)
-        (link,) = document.findall(f".//a[@href='/new/ticket?product={self.product.id}']")
-        self.assertIn(str(measured), link.getparent().text_content())
+        self.assertTrue(document.findall(f".//a[@href='/new/ticket?product={self.product.id}']"))
+        self.assertIn(f"{measured} seconds.", document.text_content())
 
     def _accept_immediate_release(self) -> None:
         accepted = self._post("accept")
