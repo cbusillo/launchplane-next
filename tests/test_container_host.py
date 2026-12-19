@@ -654,12 +654,12 @@ def test_a_refused_restore_delete_does_not_hide_a_later_successful_delete(monkey
     monkeypatch.setattr(host, "fence_file_scrub", Mock())
     delete = Mock(side_effect=[ContainerHostRefused("the database did not stop"), None])
     monkeypatch.setattr(host, "delete_data_set", delete)
-    refusals: list[str] = []
+    recorded = Mock()
 
-    removed = host.discard_restores("shop", "preview-4", GENERATION, on_refusal=refusals.append)
+    removed = host.discard_restores("shop", "preview-4", GENERATION, on_result=recorded)
 
     assert removed == {"removed"}
-    assert len(refusals) == 1 and "refused" in refusals[0] and "database did not stop" in refusals[0]
+    assert [call.args for call in recorded.call_args_list] == [("refused", "the database did not stop"), ("removed", None)]
     assert delete.call_count == 2
 
 

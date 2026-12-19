@@ -917,27 +917,36 @@ class BedLanes(Lanes):
                 return result
             return super().move(target, generation, attempt, witness, recover_first=target.published)
         except (Cancelled, CouldNotPutBack) as error:
-            refusals: list[str] = []
-            removed = self.discard_preview_restores(target.product, target.lane, generation, witness, refusals)
-            for reason in refusals:
-                witness.tell(f"delete restored preview data{TO_PUT_BACK}", reason)
+            removed, _ = self.discard_preview_restores(target.product, target.lane, generation, witness, putting_back=True)
             if isinstance(error, Cancelled):
                 error.put_back.data_sets_kept = [name for name in error.put_back.data_sets_kept if name not in removed]
-            for name in sorted(removed):
-                witness.tell(f"delete restored data set {name}{TO_PUT_BACK}", None)
             raise
 
-    def discard_preview_restores(self, product: str, lane: str, generation: str, by: Witness, refusals: list[str]) -> set[str]:
+    def discard_preview_restores(
+        self, product: str, lane: str, generation: str, by: Witness, *, putting_back: bool = False
+    ) -> tuple[set[str], list[str]]:
+        refusals: list[str] = []
         if self.scratch.storage is None:
-            return set()
+            return set(), refusals
         by.hold()
         if self.gate(by).verdict(web_address_of(product, lane), generation).verdict is Verdict.COMMITTED:
-            return set()
+            return set(), refusals
+
+        def tell_result(name: str, error: str | None) -> None:
+            deletion = f"delete restored data set {name}"
+            if error is not None:
+                refusals.append(f"The restored data set {name} was kept: {error}")
+                by.tell(deletion, error)
+            else:
+                by.tell(f"{deletion}{TO_PUT_BACK}" if putting_back else deletion, None)
+
         try:
-            return self.scratch.discard_restores(product, lane, generation, on_refusal=refusals.append)
+            removed = self.scratch.discard_restores(product, lane, generation, on_result=tell_result)
         except ContainerHostRefused as error:
             refusals.append(str(error))
-            return set()
+            by.tell("read the preview restores", str(error))
+            removed = set()
+        return removed, refusals
 
     def cancel_unregistered_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         address = web_address_of(target.product, target.lane)
@@ -1359,8 +1368,8 @@ class BedLanes(Lanes):
                 return left
         left = super().clean_up(product, lane, generation, attempt, by, logins=logins)
         if PREVIEW.fullmatch(lane):
-            for name in sorted(self.discard_preview_restores(product, lane, generation, by, left)):
-                by.tell(f"delete restored data set {name}", None)
+            _, refusals = self.discard_preview_restores(product, lane, generation, by)
+            left.extend(refusals)
         return left
 
     def restore_stopped_bot(self, production: Lanes, name: str, generation: str, by: Witness) -> str | None:

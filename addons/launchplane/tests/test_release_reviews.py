@@ -31,7 +31,7 @@ from requests import Response
 import launchplane.container_host as container_host
 import launchplane.git_host as git_host
 import launchplane.instance as instance
-from launchplane.act import Cancelled, HostBackupWaiting, Lanes, OutsideWriterWaiting, RefreshWaiting, Stopped, Take
+from launchplane.act import Cancelled, CouldNotPutBack, HostBackupWaiting, Lanes, OutsideWriterWaiting, RefreshWaiting, Stopped, Take
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -53,7 +53,7 @@ from launchplane.judge import Work
 from launchplane.product import Database
 from launchplane.product import Product as ProductDescription
 from launchplane.proxy import route_text
-from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest
+from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest, put_back_told
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
 from launchplane.steps import Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Switch, Switched
@@ -2583,8 +2583,9 @@ class TestReleaseReviews(HttpCase):
     def test_cancelled_registered_preview_keeps_only_data_that_was_not_discarded(self) -> None:
         host = Mock()
 
-        def discard(_product: str, _lane: str, _generation: str, *, on_refusal: Callable[[str], None]) -> set[str]:
-            on_refusal("A different restore was kept because its storage refused deletion.")
+        def discard(_product: str, _lane: str, _generation: str, *, on_result: Callable[[str, str | None], None]) -> set[str]:
+            on_result("previous", "The storage refused deletion.")
+            on_result("private-restore", None)
             return {"private-restore"}
 
         host.discard_restores.side_effect = discard
@@ -2604,9 +2605,11 @@ class TestReleaseReviews(HttpCase):
         ):
             lanes.move(target, "generation", 1, witness)
 
-        host.discard_restores.assert_called_once_with(target.product, target.lane, "generation", on_refusal=ANY)
+        host.discard_restores.assert_called_once_with(target.product, target.lane, "generation", on_result=ANY)
         self.assertEqual(answer.exception.put_back.data_sets_kept, ["previous"])
         self.assertTrue(any("refused deletion" in str(call.args) for call in told.call_args_list))
+        events = [Mock(did=call.args[0], error=call.args[1], command=None) for call in told.call_args_list]
+        self.assertEqual(put_back_told(Mock(events=events)), ["delete restored data set private-restore"])
 
     def test_fenced_failed_preview_discards_its_restore_but_keeps_a_committed_one(self) -> None:
         host = Mock()
@@ -2625,7 +2628,26 @@ class TestReleaseReviews(HttpCase):
             gate.verdict.side_effect = None
             gate.verdict.return_value = Mock(verdict=Verdict.NONE)
             lanes.clean_up(*preview, 1, logins=True)
-            host.discard_restores.assert_called_once_with(*preview, on_refusal=ANY)
+            host.discard_restores.assert_called_once_with(*preview, on_result=ANY)
+
+    def test_failed_preview_cancellation_still_discards_its_unused_restore(self) -> None:
+        host = Mock()
+        host.discard_restores.return_value = {"private-restore"}
+        lanes = BedLanes(host, Mock(), self.store)
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        witness = replace(NOBODY, cancel_asked=lambda: True)
+        gate = Mock(verdict=Mock(return_value=Mock(verdict=Verdict.ABANDONED)))
+
+        with (
+            patch.object(lanes, "cancel_unregistered_preview", return_value=None),
+            patch.object(self.store, "check_writer_host"),
+            patch.object(lanes, "gate", return_value=gate),
+            patch.object(Lanes, "move", side_effect=CouldNotPutBack("Another part is still present.")),
+            cast(TestCase, self).assertRaises(CouldNotPutBack),
+        ):
+            lanes.move(target, "generation", 1, witness)
+
+        host.discard_restores.assert_called_once_with(target.product, target.lane, "generation", on_result=ANY)
 
     def test_refresh_switch_holds_the_production_turn_without_locking_the_testing_row_across_host_calls(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "overlap")

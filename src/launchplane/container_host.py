@@ -1444,7 +1444,7 @@ class ContainerHost:
         *,
         only: str | None = None,
         other_than: str | None = None,
-        on_refusal: Callable[[str], None] | None = None,
+        on_result: Callable[[str, str | None], None] | None = None,
     ) -> set[str]:
         storage = self.lane_storage()
         attempts = [
@@ -1472,11 +1472,13 @@ class ContainerHost:
                     automatic=True,
                 )
             except ContainerHostRefused as error:
-                if on_refusal is None:
+                if on_result is None:
                     raise
-                on_refusal(f"The restored data set {name} was kept: {error}")
+                on_result(name, str(error))
                 continue
             removed.add(name)
+            if on_result is not None:
+                on_result(name, None)
         return removed
 
     def fence_file_scrub(self, directory: str) -> None:
