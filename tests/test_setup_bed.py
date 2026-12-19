@@ -277,3 +277,32 @@ def test_setup_only_restores_a_pending_upgrade_on_a_verified_bed(
     monkeypatch.setattr(bed_setup, "deploy", deploy)
     with pytest.raises(RuntimeError, match="deploy began"):
         bed_setup.main()
+
+
+def test_inventory_report_keeps_findings_and_route_error_for_an_unread_lane(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    lane = {
+        "product": "ledger",
+        "lane": "testing",
+        "condition": "could not be read",
+        "findings": [
+            {"subject": "db", "sentence": "Database readiness was not checked"},
+            {"subject": "db", "sentence": "Login check missed its deadline"},
+        ],
+    }
+    route = {"web_address": "testing.ledger.test", "standing": "could not be read", "error": "The route probe did not finish"}
+    body = {"read_at": "2026-12-19T10:00:00Z", "lanes": [lane], "web_addresses": [route]}
+    monkeypatch.setattr(bed, "ask", Mock(return_value=(200, body)))
+    readings = iter((10.0, 10.0, 12.5))
+    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=lambda: next(readings)))
+
+    assert bed.read_running() == body
+    for detail in (
+        "2.500",
+        "ledger/testing",
+        "Database readiness was not checked",
+        "Login check missed its deadline",
+        route["error"],
+    ):
+        assert detail in caplog.text

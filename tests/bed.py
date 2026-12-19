@@ -1,5 +1,6 @@
 import http.client
 import json
+import logging
 import os
 import shlex
 import socket
@@ -20,9 +21,12 @@ from uuid import uuid4
 
 import pytest
 
+from launchplane.judge import Condition, Standing
 from launchplane.proxy import PRODUCT_HTTPS_PORT
 from tests.backup_fixture import BED_ADDRESSES, BED_BEARER_FILE, Bed
 from tests.watch import control_data_command
+
+_logger = logging.getLogger(__name__)
 
 LAUNCHPLANE_URL = os.environ.get("LAUNCHPLANE_URL", "")
 SCRATCH_SHELL = shlex.split(os.environ.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
@@ -338,15 +342,37 @@ class UnexpectedAnswer(Exception):
     pass
 
 
+def report_unread_inventory(body: dict[str, Any], seconds: float) -> None:
+    findings = {
+        f"{lane['product']}/{lane['lane']}": lane["findings"]
+        for lane in body.get("lanes", ())
+        if lane["condition"] == Condition.UNREAD
+    }
+    routes = {
+        route["web_address"]: route["error"] for route in body.get("web_addresses", ()) if route["standing"] == Standing.UNREAD
+    }
+    if findings or routes or body.get("host_errors"):
+        _logger.warning(
+            "Bed inventory read at %s took %.3f s. Lane findings: %s. Unread routes: %s. Host errors: %s.",
+            body.get("read_at"),
+            seconds,
+            findings,
+            routes,
+            body.get("host_errors"),
+        )
+
+
 def read_running(*, complete: bool = False, seconds: float = 60) -> dict[str, Any]:
     deadline = time.monotonic() + seconds
     problem = "The read deadline expired."
-    while (remaining := deadline - time.monotonic()) > 0:
+    while (started := time.monotonic()) < deadline:
         try:
-            status, body = ask("/running", timeout=min(25, remaining))
+            status, body = ask("/running", timeout=min(25, deadline - started))
         except (TimeoutError, urllib.error.URLError, json.JSONDecodeError) as error:
             problem = str(error)
         else:
+            if status == 200:
+                report_unread_inventory(body, time.monotonic() - started)
             if status == 200 and not (complete and body.get("host_errors")):
                 return body
             assert status in (200, 503), body
