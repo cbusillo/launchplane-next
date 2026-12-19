@@ -275,6 +275,9 @@ def main() -> int:
     if bed is not None:
         env.update(bed.environment())
     settings = deployed_settings(control, scratch, env, bed=bed, public_fixtures=args.public_fixtures)
+    if not addresses:
+        return run_tests(control, env, settings, command)
+
     from tests.bed import resolve_bed_clients
 
     with resolve_bed_clients(addresses):
