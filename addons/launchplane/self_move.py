@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from hmac import compare_digest
 from pathlib import Path
 from typing import override
 
@@ -56,6 +57,7 @@ from launchplane.instance import (
 )
 from launchplane.judge import Judgement, Work, serving_data_set
 from launchplane.maintenance import next_to_stop
+from launchplane.odoo import DestinationCheck
 from launchplane.plan import Step, StepBack, decide_retire, own_part_step, put_back_or_what_is_left
 from launchplane.product import MissingProductRegistration, Product, ProductError
 from launchplane.proxy import TraefikProxy
@@ -561,6 +563,10 @@ class BedLanes(Lanes):
                 else description
             )
             candidate = target.model_copy(update={"published": True, "settings_revision": description.settings_revision})
+            odoo_settings = bool(accepted.settings_change and description.odoo)
+            destination_checks = self.odoo_destination_checks(
+                source, candidate, description, original, required=odoo_settings and verdict != Verdict.COMMITTED
+            )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
@@ -594,9 +600,7 @@ class BedLanes(Lanes):
                 )
 
             def verify(action: VerifyReleaseBackup) -> None:
-                if not isinstance(proof, InvitationBackup):
-                    raise Stopped("The website release candidate has unexpected testing data.")
-                self.verify_release_testing(action, proof, check_host_backup)
+                self.verify_candidate_backup(action, proof, check_host_backup, odoo_settings=odoo_settings)
                 if reopened and not action.switching:
                     save_wait(None)
 
@@ -626,6 +630,8 @@ class BedLanes(Lanes):
                     ),
                     writes=writes,
                     forward=partial(self.store.release_permission, witness.generation),
+                    destination_checks=destination_checks,
+                    settings_only=odoo_settings,
                 )
             except HostBackupWaiting as error:
                 if error.recovered:
@@ -636,6 +642,25 @@ class BedLanes(Lanes):
                 raise
             back_up_moved_state(source, moved, result, witness)
             return result
+
+    @staticmethod
+    def odoo_destination_checks(
+        host: ContainerHost, target: LaneBuild, description: Product, previous: Product | None, *, required: bool
+    ) -> dict[str, DestinationCheck]:
+        if not required:
+            return {}
+        if previous is None or description.odoo is None:
+            raise Stopped("Confirm the serving production settings before moving the private bundle.")
+        old = host.odoo_private_values(target.model_copy(update={"run": previous.run}))
+        new = host.odoo_private_values(target.model_copy(update={"run": description.run}))
+        checks: dict[str, DestinationCheck] = {}
+        for name, check in description.odoo.production_destinations.items():
+            if compare_digest(old.get(name, b""), new.get(name, b"")):
+                continue
+            if check is None:
+                raise Stopped(f"Declare a product-side read-only check for the production destination {name}.")
+            checks[name] = check
+        return checks
 
     def release_capture(self, witness: Witness, wait: BackupRefusal | None, *, reopened: bool) -> str | None:
         capture = self.store.release_backup_capture(witness.generation)
@@ -662,7 +687,7 @@ class BedLanes(Lanes):
         try:
             if isinstance(proof, InvitationBackup) and source.address == self.scratch.address:
                 raise RefreshWaiting("Testing and production need separate writable LXC storage.", "Storage operator")
-            if isinstance(proof, InvitationBackup) or (first and not shared_bot_host):
+            if isinstance(proof, InvitationBackup) or (first and not shared_bot_host) or (serving and serving.data_set):
                 self.require_separate_production(source)
             guest = source.open_guest_backup()
             if guest is not None and (first_database or (serving is not None and serving.data_set is not None)):
@@ -782,6 +807,16 @@ class BedLanes(Lanes):
             raise NeedsOperator("The original instance could not be identified for recovery.")
         return serving, writes
 
+    def verify_candidate_backup(
+        self, action: VerifyReleaseBackup, proof: ReleaseInvitation, check_host_backup: Callable[[], None], *, odoo_settings: bool
+    ) -> None:
+        if odoo_settings:
+            check_host_backup()
+        elif isinstance(proof, InvitationBackup):
+            self.verify_release_testing(action, proof, check_host_backup)
+        else:
+            raise Stopped("The website release candidate has unexpected testing data.")
+
     def verify_release_testing(
         self, action: VerifyReleaseBackup, proof: InvitationBackup, check_host_backup: Callable[[], None]
     ) -> None:
@@ -813,7 +848,7 @@ class BedLanes(Lanes):
         ):
             raise Stopped("Production changed since the release was reviewed.")
         self.require_release_close(self.store.release_permission(generation))
-        if isinstance(invitation, WebsiteInvitation):
+        if isinstance(invitation, WebsiteInvitation) and not (accepted.settings_change and accepted.description.odoo):
             if serving is None or serving.data_set is not None:
                 raise Stopped("Production has a data set. Request a new release review.")
         elif (

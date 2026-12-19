@@ -30,6 +30,7 @@ from launchplane.instance import (
     web_address_of,
 )
 from launchplane.judge import Condition
+from launchplane.odoo import DestinationCheck
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed
@@ -717,6 +718,71 @@ def test_data_release_requires_the_exact_snapshot_even_without_a_schema_update(
     assert reason in (result.error or "")
     assert (result.data_set == initial.data_set) == bool(reason)
     assert (proxy.loaded_to(initial.web_address) == old) == bool(reason)
+
+
+@pytest.mark.parametrize("destination_ok", [True, False])
+def test_same_build_settings_require_the_private_check_and_restore_the_old_bundle_on_refusal(
+    destination_ok: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert TK_UPDATING.odoo is not None
+    odoo = TK_UPDATING.odoo.model_copy(update={"production_secrets": ("account",)})
+    original = TK_UPDATING.model_copy(update={"odoo": odoo, "odoo_bundle": "old"})
+    selected = original.model_copy(update={"odoo_bundle": "next"})
+    target = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, old = serving(target, product=original)
+    active = proxy.host.instances[old]
+    proxy.host.instances[old] = active = active.model_copy(update={"settings_revision": original.settings_revision})
+    address = web_address_of(target.product, target.lane)
+    ran: list[Update] = []
+    started: list[LaneBuild] = []
+    real_start = proxy.host.start_instance
+
+    def check(action: Update, _by: Witness) -> CommandResult:
+        ran.append(action)
+        assert proxy.loaded_to(address) == BACK_SOON
+        return CommandResult(0 if destination_ok else 1, "invented private output")
+
+    def start(target: LaneBuild, *args: object, **kwargs: object) -> None:
+        started.append(target)
+        real_start(target, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(proxy.host, "run_once", check)
+    monkeypatch.setattr(proxy.host, "start_instance", start)
+
+    def description(_name: str) -> Product:
+        return selected
+
+    lanes.read_product = description
+    request = target.model_copy(update={"settings_revision": selected.settings_revision})
+    result = lanes.move_with_backup(
+        request,
+        GENERATION,
+        1,
+        first(),
+        backup=(11, lambda action: assert_backup_settings(action, original, selected)),
+        check_host_backup=lambda: None,
+        original=original,
+        original_instance=active,
+        destination_checks={"account": DestinationCheck(model="fixture.account", method="action_verify_account")},
+        settings_only=True,
+        writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
+    )
+    assert [(step.private_destination, step.target.run.odoo_bundle) for step in ran] == [("account", "next")]
+    assert all(each.build == target.build for each in started)
+    if destination_ok:
+        assert result.outcome == Outcome.SWITCHED
+        assert [each.run.odoo_bundle for each in started] == ["next"]
+    else:
+        assert result.outcome == Outcome.NOT_UPDATED
+        assert "did not confirm the production destination" in (result.error or "")
+        assert "invented private output" not in (result.error or "")
+        assert proxy.loaded_to(address) == old
+        assert not started
+
+
+def assert_backup_settings(action: steps.VerifyReleaseBackup, original: Product, selected: Product) -> None:
+    assert action.facts.settings_revision == original.settings_revision
+    assert action.facts.release_settings == selected.settings_revision
 
 
 @pytest.mark.parametrize("fallback", ["verified", "unbound", "storage", "interrupted", "bot"])

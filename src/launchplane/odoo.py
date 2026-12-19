@@ -8,7 +8,7 @@ from pydantic import Base64Bytes, BaseModel, Field, model_validator
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import DataSetUse, LaneBuild, Run
 from launchplane.steps import Update
-from launchplane.test_settings import CREDENTIAL, SecretName, TestEndpoint, TestingPolicy, TestService, setting_rules
+from launchplane.test_settings import CREDENTIAL, ModelName, SecretName, TestEndpoint, TestingPolicy, TestService, setting_rules
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
@@ -505,6 +505,12 @@ if not matches:
 """
 
 
+class DestinationCheck(BaseModel, extra="forbid", frozen=True):
+    model: ModelName
+    method: str = Field(pattern=r"^action_(?:verify|check|test)_[a-z][a-z0-9_]*$")
+    endpoint: TestEndpoint | None = None
+
+
 class FirstStart(BaseModel, extra="forbid", frozen=True):
     attachment: Base64Bytes
 
@@ -516,6 +522,9 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     attachment: str
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     production_secrets: tuple[SecretName, ...] = Field(default=(), exclude_if=lambda names: not names)
+    production_destinations: dict[SecretName, DestinationCheck | None] = Field(
+        default_factory=dict, exclude_if=lambda destinations: not destinations
+    )
     # The modules a release to another build updates, on a copy of the lane's data. With none, a release copies nothing.
     update: list[str] = []
     first_start: FirstStart | None = None
@@ -525,6 +534,8 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     def check_attachment_digest(self) -> Self:
         if self.first_start and hashlib.sha256(self.first_start.attachment).hexdigest() != self.sha256:
             raise ValueError("The first-start attachment must have the declared SHA-256.")
+        if self.production_destinations.keys() - set(self.production_secrets):
+            raise ValueError("Every production destination must name a declared private field.")
         return self
 
     def initialize(self, pair: str) -> tuple[str, ...]:
@@ -591,6 +602,19 @@ ODOO
         proof = json.dumps((name, service.check_model, service.check_method, service.account, service.required_records))
         script = VERIFY_TEST_SERVICE.format(registry=CHECK_REGISTRY, proof=proof)
         return "sh", "-c", f"exec {self.shell} --logfile=/dev/null <<'ODOO'\n{script}ODOO\n"
+
+    def verify_production_destination(self, check: DestinationCheck) -> tuple[str, ...]:
+        script = f"""\
+env.cr.rollback()
+env.cr.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+env.cr.execute("SET TRANSACTION READ ONLY")
+model = {check.model!r}
+verify = getattr(env[model], {check.method!r}, None) if model in env else None
+if not callable(verify) or verify() is not True:
+    raise SystemExit(1)
+env.cr.rollback()
+"""
+        return "sh", "-c", f"exec {self.shell} --logfile=/dev/null >/dev/null 2>&1 <<'ODOO'\n{script}ODOO\n"
 
     def service_proofs(self, settings: dict[str, object]) -> tuple[tuple[tuple[str, ...], tuple[TestEndpoint, ...]], ...]:
         return tuple(
