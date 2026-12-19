@@ -3,6 +3,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -649,6 +650,57 @@ def test_public_page_must_come_from_the_candidate_and_match_its_content(
         assert failure is None
     else:
         assert failure and expected in failure.why
+
+
+# noinspection HttpUrlsUsage
+@pytest.mark.parametrize(
+    ("status", "links", "match_origin", "passes"),
+    [
+        (200, (f"https://{WEB_ADDRESS}:443/another-path",), True, True),
+        (200, (f"https://{OTHER}/shop",), False, True),
+        (200, (), False, False),
+        (200, ("",), False, False),
+        (200, (f"https://{OTHER}/shop",), True, False),
+        (200, (f"http://{WEB_ADDRESS}/shop",), True, False),
+        (200, (f"https://{WEB_ADDRESS}:8443/shop",), True, False),
+        (302, (f"https://{WEB_ADDRESS}/shop",), False, False),
+    ],
+)
+def test_canonical_page_must_serve_directly_and_matches_the_origin_in_production(
+    status: int, links: tuple[str, ...], match_origin: bool, passes: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received: list[tuple[str, str, str, str]] = []
+
+    class Page(BaseHTTPRequestHandler):
+        # noinspection PyPep8Naming
+        def do_GET(self) -> None:
+            received.append((self.path, self.headers["Host"], self.headers["X-Forwarded-Host"], self.headers["X-Forwarded-Proto"]))
+            self.send_response(status)
+            self.end_headers()
+            for link in links:
+                self.wfile.write(f'<link rel="canonical" href="{link}">'.encode())
+
+    def run_in(container: str, command: list[str]) -> CommandResult:
+        assert container == "candidate"
+        process = subprocess.run([sys.executable, *command[3:]], capture_output=True, check=False, text=True)  # noqa: S603
+        return CommandResult(process.returncode, process.stdout)
+
+    host = ProxyHost({})
+    monkeypatch.setattr(host, "run_in", run_in)
+    proxy = TraefikProxy(host)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+        server.timeout = 5
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        try:
+            if passes:
+                proxy.check_canonical("candidate", server.server_port, f"https://{WEB_ADDRESS}/café", match_origin=match_origin)
+            else:
+                with pytest.raises(CheckFailed):
+                    proxy.check_canonical("candidate", server.server_port, f"https://{WEB_ADDRESS}/café", match_origin=match_origin)
+        finally:
+            thread.join()
+    assert received == [("/caf%C3%A9", WEB_ADDRESS, WEB_ADDRESS, "https")]
 
 
 def test_a_nonstandard_port_survives_writing_and_loading_the_route() -> None:

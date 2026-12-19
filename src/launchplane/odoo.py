@@ -515,6 +515,7 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     modules: list[str] = Field(min_length=1)
     attachment: str
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    website_path: str | None = Field(default=None, pattern=r"^/(?:[^/\\\s?#][^\\\s?#]*)?$", exclude_if=lambda path: path is None)
     # The modules a release to another build updates, on a copy of the lane's data. With none, a release copies nothing.
     update: list[str] = []
     first_start: FirstStart | None = None

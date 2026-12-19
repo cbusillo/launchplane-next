@@ -59,6 +59,7 @@ class AcceptedRelease:
     first_live_release: bool = False
     prelaunch: bool = False
     settings_change: bool = False
+    public_address: str | None = None
 
     @property
     def first_production(self) -> bool:

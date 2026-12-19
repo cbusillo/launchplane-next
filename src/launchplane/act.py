@@ -201,8 +201,10 @@ class Proxy(Protocol):
         port: int = DEFAULT_HTTP_PORT,
         *,
         updated_copy: bool = False,
+        check_root: bool = True,
     ) -> None: ...
     def check_websocket(self, container: str, port: int) -> None: ...
+    def check_canonical(self, container: str, port: int, website_url: str, *, match_origin: bool) -> None: ...
     def why_control_health_fails(self, web_address: str, container: str) -> PageFailure | None: ...
     def why_web_address_fails(
         self, web_address: str, container: str, port: int = DEFAULT_HTTP_PORT, health_path: str = "/"
@@ -675,6 +677,7 @@ class Lanes:
         original_instance: RunningInstance | None = None,
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], str | None] | None = None,
+        public_address: str | None = None,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
@@ -729,6 +732,7 @@ class Lanes:
                 original=original,
                 original_instance=original_instance,
                 rollback_verified=rollback_verified,
+                public_address=public_address,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:
@@ -1672,14 +1676,23 @@ class Lanes:
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
         try:
+            if check.match_origin and not check.website_url:
+                raise CheckFailed(steps.PUBLIC_ADDRESS_REQUIRED)
             if check.heartbeat:
                 self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
             else:
                 self.proxy.check_instance(
-                    check.container, check.health_path, check.command, check.port, updated_copy=check.first_process
+                    check.container,
+                    check.health_path,
+                    check.command,
+                    check.port,
+                    updated_copy=check.first_process,
+                    check_root=check.website_url is None,
                 )
             if check.events:
                 self.proxy.check_websocket(check.container, check.port)
+            if check.website_url:
+                self.proxy.check_canonical(check.container, check.port, check.website_url, match_origin=check.match_origin)
             if check.first_process and (restarts := self.host.restarts(check.container)):
                 raise CheckFailed(NOT_THE_FIRST.format(container=check.container, restarts=restarts))
         except CheckFailed as error:

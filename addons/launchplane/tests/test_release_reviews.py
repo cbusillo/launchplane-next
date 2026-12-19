@@ -2935,6 +2935,37 @@ class TestReleaseReviews(HttpCase):
         with cast(TestCase, self).assertRaises(Refused):
             self.store.accepted_release(str(row.generation))
 
+    def test_website_promote_requires_its_public_origin_before_checking_the_backup(self) -> None:
+        description = ODOO_DESCRIPTION | {"odoo": ODOO_DESCRIPTION["odoo"] | {"website_path": "/shop"}}
+        self.product["description"] = description
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            answer = self._post("accept")
+        self.assertEqual(answer.status_code, 202, answer.text)
+        row = records(self.env, MoveRequest).browse(answer.json()["request"])
+        generation = str(row.generation)
+        accepted = self.store.accepted_release(generation)
+        if accepted is None:
+            raise AssertionError("Acceptance did not produce a release.")
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        backup = Mock(side_effect=RefreshWaiting("Waiting for the backup.", "Launchplane"))
+        with cast(TestCase, self).assertRaises(Stopped):
+            lanes.require_release_start(accepted, self.production_source, generation, backup)
+        backup.assert_not_called()
+
+        expected = "https://example.test"
+        self.product["public_address"] = expected
+        accepted = self.store.accepted_release(generation)
+        if accepted is None:
+            raise AssertionError("Acceptance did not produce a release.")
+        self.assertEqual(accepted.public_address, expected)
+        with cast(TestCase, self).assertRaises(RefreshWaiting):
+            lanes.require_release_start(accepted, self.production_source, generation, backup)
+        backup.assert_called_once()
+
     def test_pending_pbs_backup_leaves_the_accepted_release_waiting(self) -> None:
         self._sign_in(self.client)
         with (
