@@ -108,3 +108,17 @@ uv() {
     result = subprocess.run([zsh, str(script)], check=False, timeout=15)  # noqa: S603
     assert result.returncode == 0, (tmp_path / "nightly-bed-suite.log").read_text()
     assert (tmp_path / "runner-env").read_text().strip() == "unset"
+
+
+def test_nightly_splitter_collects_the_same_cases_as_the_probed_shard(monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path(__file__).resolve().parents[1]
+    command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "tests/test_bed_lanes.py"]
+    monkeypatch.delenv("LAUNCHPLANE_EXECUTOR_PROOF", raising=False)
+    splitter = subprocess.check_output(command, cwd=root, text=True, timeout=30)  # noqa: S603
+    monkeypatch.setenv("LAUNCHPLANE_EXECUTOR_PROOF", "1")
+    shard = subprocess.check_output(command, cwd=root, text=True, timeout=30)  # noqa: S603
+
+    splitter_cases = {line for line in splitter.splitlines() if "::" in line}
+    shard_cases = {line for line in shard.splitlines() if "::" in line}
+    assert splitter_cases
+    assert splitter_cases == shard_cases
