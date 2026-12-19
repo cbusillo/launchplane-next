@@ -551,6 +551,7 @@ class FolderRead:
     owner: str
     state: str | None
     receipt: str
+    error: str | None = None
 
 
 def folder_owner(folder: Path) -> str:
@@ -576,6 +577,13 @@ def read_folder(directory: Path, source: str, destination: str | None) -> Folder
     if source == destination:
         raise CopyError("The overlay cannot copy a data set onto itself.")
     return FolderRead("", copy_state(Overlay(folder / "plain", directory / destination)), receipt)
+
+
+def read_inventory_folder(directory: Path, source: str, destination: str | None) -> FolderRead:
+    try:
+        return read_folder(directory, source, destination)
+    except (CopyError, OSError, UnicodeError) as error:
+        return FolderRead("", None, "", str(error))
 
 
 def operate_folder(command: str, directory: Path, source: str, destination: str, details: list[str]) -> None:
@@ -624,7 +632,7 @@ def main(arguments: list[str]) -> None:
     directory = Path(root)
     if command == "inventory" and len(details) == 1:
         locations: list[tuple[str, str | None]] = json.loads(details[0])
-        print(json.dumps([asdict(read_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
+        print(json.dumps([asdict(read_inventory_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
         return
     if command in FOLDER_COMMANDS:
         operate_folder(command, directory, source, destination, details)

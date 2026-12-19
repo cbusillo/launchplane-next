@@ -187,16 +187,22 @@ class Storage:
     def inventory_folders(self, found: list[DataSet]) -> list[FolderRead]:
         observations: list[FolderRead] = []
         for group in batched(found, INVENTORY_FOLDERS_PER_READ, strict=False):
-            locations = [(item.copy_of or item.data_set, item.data_set if item.copy_of is not None else None) for item in group]
-            raw = self.overlay("inventory", "source", "record", json.dumps(locations))
             try:
-                rows = FOLDER_READS.validate_json(raw)
-            except ValidationError:
-                raise ContainerHostError("The delegated storage returned an invalid folder inventory.") from None
-            if len(rows) != len(group):
-                raise ContainerHostError("The delegated storage did not answer for every requested folder.")
-            observations.extend(rows)
+                observations.extend(self.read_inventory_group(group))
+            except ContainerHostError as error:
+                observations.extend(FolderRead("", None, "", str(error)) for _ in group)
         return observations
+
+    def read_inventory_group(self, group: tuple[DataSet, ...]) -> list[FolderRead]:
+        locations = [(item.copy_of or item.data_set, item.data_set if item.copy_of is not None else None) for item in group]
+        raw = self.overlay("inventory", "source", "record", json.dumps(locations))
+        try:
+            rows = FOLDER_READS.validate_json(raw)
+        except ValidationError:
+            raise ContainerHostError("The delegated storage returned an invalid folder inventory.") from None
+        if len(rows) != len(group):
+            raise ContainerHostError("The delegated storage did not answer for every requested folder.")
+        return rows
 
     def overlay_options(self, source: str, destination: str, part: str) -> dict[str, str]:
         layer = Overlay(Path(self.directory(source) / "plain" / part), Path(self.directory(destination) / part))

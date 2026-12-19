@@ -646,6 +646,46 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path
     assert serving_read.databases[0].unheld_logins == ()
 
 
+@pytest.mark.parametrize("failure", ["invalid receipt", "unread folder"])
+def test_one_unread_folder_keeps_the_other_storage_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    host.inventory_deadline = time.monotonic() + INVENTORY_SECONDS
+    volumes: list[dict[str, object]] = []
+    items: list[DataSet] = []
+    for name in ("refresh-bad", "healthy"):
+        folder = tmp_path / name
+        (folder / "plain").mkdir(parents=True)
+        (folder / "owner").write_text("shop/testing")
+        volumes.append(
+            {
+                "Name": name,
+                "Driver": "local",
+                "Labels": DATA_SET_LABELS | {"launchplane.data-set": name},
+                "Options": {"type": "none", "o": "bind", "device": str(storage.DATA / name / "plain" / "database")},
+            }
+        )
+        items.append(DataSet(product="shop", lane="testing", data_set=name, volumes=(name,), networks=(), databases=()))
+    (tmp_path / "refresh-bad" / "restore.json").write_bytes(b"invalid receipt" if failure == "invalid receipt" else bytes([255]))
+
+    def read_folders(_client: object, _container: str, command: list[str]) -> CommandResult:
+        action, _, *arguments = command[3:]
+        captured = StringIO()
+        try:
+            with redirect_stdout(captured):
+                overlay_copy.main([action, str(tmp_path), *arguments])
+        except (OSError, ValueError) as error:
+            return CommandResult(1, str(error))
+        return CommandResult(0, captured.getvalue())
+
+    monkeypatch.setattr(storage, "command_by_name", read_folders)
+    unread, healthy = host.read_storage(items, {"Volumes": volumes})
+
+    assert unread.storage_error and not unread.storage_ready
+    assert healthy.storage_ready and healthy.storage_error is None
+
+
 def test_a_server_that_does_not_accept_connections_is_not_asked_for_its_logins() -> None:
     docker = RecordingDocker()
     database_made(docker)
