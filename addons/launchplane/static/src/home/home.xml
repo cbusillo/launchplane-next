@@ -166,6 +166,11 @@
                 <p t-elif="this.state.failed" role="status" class="lp_home_muted">Dashboard unavailable</p>
                 <t t-else="">
                     <t t-set="dashboard" t-value="this.dashboard"/>
+                    <p t-foreach="this.state.certificateWarnings" t-as="warning" t-key="warning.host"
+                       role="status" class="alert alert-warning py-2 mb-2">
+                        <a href="/odoo/launchplane-hosts" t-out="warning.host"/>
+                        <span> · <t t-out="warning.problem"/></span>
+                    </p>
                     <p t-if="this.oldestWake" class="lp_home_muted lp_home_wake">Oldest source event: <t t-out="this.oldestWake"/></p>
                     <section t-if="!this.ui.isSmall" class="lp_home_tiles" aria-label="Overview">
                         <article t-foreach="dashboard.tiles" t-as="tile" t-key="tile.title" class="lp_home_tile">

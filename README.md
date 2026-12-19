@@ -107,7 +107,7 @@ lockf -t 0 "$watch/.nightly.lock" /bin/sh -ec '
 cmp scripts/nightly-bed-suite "$watch/nightly-bed-suite.sh"
 ```
 
-Let the next nightly publish a receipt. Then, on CT 104, run `./scripts/enable-production-release` as root from the clean checkout of the receipt's tested commit. The installer validates and refreshes the release-status route in the sign-in proxy and keeps the running application and database. The timer can release the qualified commit once enabled.
+Let the next nightly publish a receipt. Then, on CT 104, run `./scripts/enable-production-release` as root from the clean checkout of the receipt's tested commit. The installer validates and refreshes the release-status route in the sign-in proxy and keeps the running application and database. The release timer can release the qualified commit once enabled. Both the first production install and this installer enable `launchplane-host-renewal.timer`. Check it with `systemctl is-enabled launchplane-host-renewal.timer` and `systemctl is-active launchplane-host-renewal.timer`. Check its last run with `journalctl -u launchplane-host-renewal.service`.
 
 To verify the installed runner, use the clean checkout proven on the bed. On the guest, confirm that `systemctl show launchplane-production-release.service -p ExecStart` runs `/opt/launchplane-odoo/production-release`. Run these read-only checks as root while the service is idle.
 

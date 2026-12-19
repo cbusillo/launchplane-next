@@ -52,6 +52,7 @@ class Home extends Component {
         this.state = proxy({
             rows: [], at: 0, received: 0, now: 0, loading: true, failed: false,
             open: null, questions: null, oldestWake: "", watch: null, look: null,
+            certificateWarnings: [],
         });
         useListener(document, "visibilitychange", () => {
             this.visibleSince = undefined;
@@ -142,6 +143,7 @@ class Home extends Component {
             this.state.look = data.look || null;
             this.state.rows = data.rows;
             this.state.questions = data.questions;
+            this.state.certificateWarnings = data.certificateWarnings || [];
             this.state.oldestWake = data.oldestWake || "";
             this.state.watch = data.watch || null;
             this.state.at = Date.parse(data.at);

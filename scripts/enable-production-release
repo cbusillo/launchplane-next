@@ -40,6 +40,7 @@ git -C "$source" archive "$revision" deploy/odoo | tar -xf - -C "$previous" --st
     printf '%s\n' "$4" > "$2/serving-revision"
     install -m 0755 "$1/deploy/odoo/production/release" ../../production-release
     install -m 0644 "$1"/deploy/odoo/production/launchplane-production-release.{service,timer} /etc/systemd/system/
+    install -m 0644 launchplane-host-renewal.{service,timer} /etc/systemd/system/
 
     door=private/production-door.conf
     template=$1/deploy/odoo/production/door.conf
@@ -67,4 +68,4 @@ git -C "$source" archive "$revision" deploy/odoo | tar -xf - -C "$previous" --st
 INSTALL
 )" bash "$checkout" "$runner" "$previous" "$revision" "$door_stage"
 systemctl daemon-reload
-systemctl enable --now launchplane-production-release.timer
+systemctl enable --now launchplane-production-release.timer launchplane-host-renewal.timer

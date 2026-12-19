@@ -671,6 +671,7 @@ class HomeProduct(models.Model):
             "lookAt": read_started.isoformat() if can_record_look else None,
             "at": datetime.now(UTC).isoformat(),
             "questions": _open_questions(self.env, products.ids),
+            "certificateWarnings": inventory.certificate_warnings(self.env),
             "oldestWake": self.home_wake(),
         }
 

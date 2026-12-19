@@ -145,7 +145,8 @@ require_control_backup() {
         read_backup_output "$key" "$generation" 9>&- || result=$?
     if (( result == 125 )) && [[ -n $(docker ps -aq --filter "name=^/$backup_container$") ]]; then result=75; fi
     if (( result == 0 )); then rm -f "$backup_receipt"; fi
-    take_lock
+    # Let the renewal service finish a check that began while PBS was running.
+    LAUNCHPLANE_UPGRADE_LOCK_WAIT=${LAUNCHPLANE_UPGRADE_LOCK_WAIT:-360} take_lock
     if read_upgrade; then return 75; fi
     if [[ $(docker compose ps -aq odoo) != "$web" ]] ||
         ! control_data_paths || ! control_backup_inputs ||
