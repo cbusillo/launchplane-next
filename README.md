@@ -219,7 +219,7 @@ The review reads the contact card when it opens. The same rules apply to website
 - With **Release any time**, **Accept and go live now** starts the release immediately.
 - With neither choice set, **Heads up** warns that the release will start immediately. Administrators can open the contact card from the notice. The notice never blocks acceptance. To clear it, set the calendar or choose **Release any time** on the card.
 
-The review shows the longest pause during the last successful release. Launchplane measures it from the back-soon route to the route that next passes its public check. When the pause exceeded 30 seconds, the review offers to request a longer planned window before acceptance. The review records who decided, their choice and any reason. The same release checks apply in every case.
+The review shows the longest pause during the last successful release. Launchplane measures it from the back-soon route to the route that next passes its public check. The review records who decided, their choice and any reason. The same release checks apply in every case.
 
 A normal testing move has no release intent. When the Client must decide, a passing requested build opens the release review after any required testing refresh. The request answer's `release_review` gives the review number, wait and next actor. The Client receives one Odoo inbox notice, regardless of email preference. If the assigned Client changes, request the release again for the new Client. Each Client can see only their own release-related requests. The worker releases an accepted build through the production gate.
 

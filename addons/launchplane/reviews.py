@@ -1,5 +1,4 @@
 from datetime import UTC, datetime, timedelta
-from typing import Final
 from zoneinfo import ZoneInfo
 
 from odoo import api, fields, models
@@ -10,8 +9,6 @@ from launchplane.record import RELEASE_HELD, Refused, Stands
 from .people import has_group, is_director_client
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
 from .requests import MoveRequest, records
-
-RELEASE_PAUSE_TARGET_SECONDS: Final = 30
 
 
 class ReleaseReview(models.Model):

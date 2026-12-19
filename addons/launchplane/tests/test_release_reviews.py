@@ -71,10 +71,9 @@ from ..hosts import Host
 from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
-from ..report_links import product_report_link
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from ..requests import AttemptRecord, MoveRequest, client_time, records
-from ..reviews import RELEASE_PAUSE_TARGET_SECONDS, RELEASE_REJECTED, ReleaseReview
+from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
 from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, lock_requests, set_testing_hold, try_lane_turn
@@ -316,31 +315,32 @@ class TestReleaseReviews(HttpCase):
             self.assertNotIn("disabled", button.attrib)
             self._accept_immediate_release()
 
-    def test_release_review_shows_a_measured_pause_across_worker_attempts_and_offers_to_plan(self) -> None:
+    def test_measured_pause_is_plain_text_alongside_after_hours_acceptance(self) -> None:
         review = records(self.env, ReleaseReview).browse(self.number)
         previous = review["baseline_id"]
         previous.stands = Stands.WORKING
         old_attempt, resumed = records(self.env, AttemptRecord).create([{"request_id": previous.id}, {"request_id": previous.id}])
         started = datetime.now(UTC).replace(microsecond=0)
-        measured = RELEASE_PAUSE_TARGET_SECONDS + 12
+        measured = 42
         self.store.observe_pause(old_attempt.ids[0], True, started)
         self.store.leave_open(old_attempt.ids[0], "The worker stopped before reopening.")
         self.store.observe_pause(resumed.ids[0], True, started + timedelta(seconds=5))
         self.store.observe_pause(resumed.ids[0], False, started + timedelta(seconds=measured))
         previous.stands = Stands.DONE
+        self.client["partner_id"].write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
         self._sign_in(self.client)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=self.reading),
+            patch.object(ReleaseReview, "_release_at", return_value=started + timedelta(hours=1)),
         ):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            previous.release_pause_seconds = RELEASE_PAUSE_TARGET_SECONDS
-            ordinary = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         document = document_fromstring(page.content)
-        link = f".//a[@href='{product_report_link(self.product)}']"
-        self.assertTrue(document.findall(link))
-        self.assertTrue(document.findall(f".//time[@datetime='PT{measured}S']"))
-        self.assertFalse(document_fromstring(ordinary.content).findall(link))
+        (notice,) = [item for item in document.findall(".//section/p") if item.find(f"time[@datetime='PT{measured}S']") is not None]
+        self.assertFalse(notice.findall(".//a"))
+        (accept,) = document.findall(".//section/form/button[@value='accept']")
+        self.assertNotIn("disabled", accept.attrib)
+        self.assertEqual(accept.text_content().strip(), "Accept, release after hours")
 
     def _accept_immediate_release(self) -> None:
         accepted = self._post("accept")

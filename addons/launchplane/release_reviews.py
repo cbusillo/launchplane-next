@@ -53,7 +53,6 @@ from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
 from .requests import AttemptRecord, LaneRegistration, MoveRequest, client_time, records
 from .reviews import (
     RELEASE_ALREADY_DECIDED,
-    RELEASE_PAUSE_TARGET_SECONDS,
     RELEASE_REJECTED,
     RELEASE_ROLLED_BACK,
     RELEASE_SWITCHING,
@@ -1397,8 +1396,6 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "release_times": release_times,
         "release_now_times": release_now_times,
         "release_pauses": {row.id: row._last_release_pause() for row in pending},  # pyright: ignore[reportPrivateUsage]
-        "release_pause_target": RELEASE_PAUSE_TARGET_SECONDS,
-        "product_report_link": product_report_link,
         "review_limit": REVIEW_LIMIT,
     }
     response = request.render("launchplane.release_review_page", context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
