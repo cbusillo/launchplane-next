@@ -1,10 +1,15 @@
+import asyncio
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+from aiohttp.test_utils import TestClient, TestServer
 from odoo.tests import TransactionCase
 
 from launchplane.record import Refused
 
+from .. import operations
 from ..production_secrets import Entry, store_bundle
 
 
@@ -39,3 +44,33 @@ class TestProductionSecrets(TransactionCase):
                 with self.assertRaises(Refused):
                     store_bundle(root, row, names)
                 self.assertFalse((root / "changed").exists())
+
+    def test_a_write_failure_leaves_no_partial_bundle(self) -> None:
+        names = frozenset({"payment-token", "payment-key"})
+        entry = Entry.model_validate(
+            {"product": "fixture", "bundle": "new", "values": {"payment-token": "fixture", "payment-key": "fixture"}}
+        )
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            real_open = os.open
+
+            def open_value(path: str | Path, flags: int, mode: int = 0o777) -> int:
+                if Path(path).name == "payment-key":
+                    raise OSError("Fixture write failed.")
+                return real_open(path, flags, mode)
+
+            with patch("odoo.addons.launchplane.production_secrets.os.open", side_effect=open_value), self.assertRaises(OSError):
+                store_bundle(root, entry, names)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_reader_socket_and_a_non_director_session_refuse_secret_entry(self) -> None:
+        call = operations.Call(operation="store_odoo_secrets", user=self.env.uid, context={}, arguments={}, session_id="fixture")
+
+        async def reader_refuses() -> int:
+            async with TestClient(TestServer(operations.operation_app(self.env.registry))) as reader:
+                reply = await reader.post("/", data=call.model_dump_json())
+                return reply.status
+
+        self.assertEqual(asyncio.run(reader_refuses()), 403)
+        with patch.object(operations, "authenticated", return_value=True):
+            self.assertEqual(operations.perform_for_actor(self.env, call).status, 403)
