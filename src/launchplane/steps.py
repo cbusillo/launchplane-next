@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, Field
 
@@ -11,7 +11,7 @@ from launchplane.instance import DEFAULT_HTTP_PORT, DataSet, DataSetUse, LaneBui
 from launchplane.sizing import Limit
 from launchplane.test_settings import TestEndpoint
 
-PUBLIC_ADDRESS_REQUIRED = "Set the product's Public production address before releasing its declared website page."
+PUBLIC_ADDRESS_REQUIRED: Final = "Set the product's Public production address before releasing its declared website page."
 
 
 class Outcome(StrEnum):
