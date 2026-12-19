@@ -736,7 +736,7 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
     proxy.host.instances[old] = active = active.model_copy(update={"settings_revision": original.settings_revision})
     address = web_address_of(target.product, target.lane)
     ran: list[Update] = []
-    started: list[LaneBuild] = []
+    candidate_starts: list[LaneBuild] = []
     real_start = proxy.host.start_instance
     overlay_step = proxy.host.overlay_step
     sealed: list[steps.OverlayStep] = []
@@ -746,9 +746,11 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
         assert proxy.loaded_to(address) == BACK_SOON
         return CommandResult(0 if destination_ok else 1, "invented private output")
 
-    def start(target: LaneBuild, *args: object, **kwargs: object) -> None:
-        started.append(target)
-        real_start(target, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+    def start(
+        candidate: LaneBuild, container: str, use: DataSetUse | None, generation: str | None = None, by: Witness = NOBODY
+    ) -> None:
+        candidate_starts.append(candidate)
+        real_start(candidate, container, use, generation, by)
 
     def seal(action: steps.OverlayStep) -> None:
         if action.operation == "seal":
@@ -781,10 +783,10 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
         writes=ReleaseWriteCheck(lambda _: None, lambda _: None),
     )
     assert [(step.private_destination, step.target.run.odoo_bundle) for step in ran] == [("account", "next")]
-    assert all(each.build == target.build for each in started)
+    assert all(each.build == target.build for each in candidate_starts)
     if destination_ok:
         assert result.outcome == Outcome.SWITCHED
-        assert [each.run.odoo_bundle for each in started] == ["next", "next"]
+        assert [each.run.odoo_bundle for each in candidate_starts] == ["next", "next"]
         assert sealed
         active = proxy.host.instances[proxy.written[address]]
         assert odoo_private_mount(active.container) in active.mounts
@@ -794,7 +796,7 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
         assert "invented private output" not in (result.error or "")
         assert proxy.loaded_to(address) == old
         assert odoo_private_mount(old) in proxy.host.instances[old].mounts
-        assert not started
+        assert not candidate_starts
         assert not sealed
 
 
