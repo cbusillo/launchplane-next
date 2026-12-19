@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from typing import Final
 from zoneinfo import ZoneInfo
 
 from odoo import api, fields, models
@@ -9,6 +10,8 @@ from launchplane.record import RELEASE_HELD, Refused, Stands
 from .people import has_group, is_director_client
 from .reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, PRODUCTION_USES
 from .requests import MoveRequest, records
+
+RELEASE_PAUSE_TARGET_SECONDS: Final = 30
 
 
 class ReleaseReview(models.Model):
@@ -112,6 +115,9 @@ class ReleaseReview(models.Model):
     def _request(self) -> MoveRequest:
         return records(self.env, MoveRequest).search([("release_review_id", "=", self.id)], order="id desc", limit=1)
 
+    def _last_release_pause(self) -> int:
+        return self["baseline_id"].sudo().release_pause_seconds or 0
+
     def _release_at(self, now: datetime) -> datetime:
         client = self["client_id"].sudo()
         calendar = client["launchplane_release_calendar_id"]
@@ -120,13 +126,16 @@ class ReleaseReview(models.Model):
         local = now.astimezone(ZoneInfo(client["tz"] or "UTC"))
         horizon = local + timedelta(days=15)
         opening = now
+        measured = self._last_release_pause()
+        window = timedelta(seconds=measured if measured > RELEASE_PAUSE_TARGET_SECONDS else 0)
         # noinspection PyProtectedMember
         intervals = calendar._work_intervals_batch(local, horizon)[False]  # pyright: ignore[reportPrivateUsage]
         for start, end, _attendance in intervals:
-            if start.astimezone(UTC) > opening:
+            if start.astimezone(UTC) > opening and start.astimezone(UTC) - opening >= window:
                 break
             opening = max(opening, end.astimezone(UTC))
-        if opening >= horizon.astimezone(UTC):
+        limit = horizon.astimezone(UTC)
+        if opening >= limit or opening + window > limit:
             raise Refused(NO_RELEASE_WINDOW)
         return opening
 

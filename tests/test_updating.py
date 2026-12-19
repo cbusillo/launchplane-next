@@ -80,6 +80,23 @@ def mount_release_overlays(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy)
     monkeypatch.setattr(proxy.host, "clone_data_set", make_overlay)
 
 
+def test_release_pause_is_observed_from_the_loaded_back_soon_route_until_the_public_check_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, _ = serving(target)
+    mount_release_overlays(monkeypatch, proxy)
+    address = web_address_of(target.product, target.lane)
+    observed: list[tuple[bool, str | None]] = []
+    by = first()
+    by.observe_pause = lambda paused: observed.append((paused, proxy.loaded_to(address)))
+    release = lanes.move(BUILD_B.model_copy(update={"lane": "production"}), GENERATION, 1, by)
+
+    start = observed.index((True, BACK_SOON))
+    assert next(value for value in observed[start:] if not value[0]) == (False, release.container_receiving_visitors)
+    assert release.outcome is Outcome.SWITCHED
+
+
 def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:
     lanes, proxy, _ = serving()
     mount_release_overlays(monkeypatch, proxy)

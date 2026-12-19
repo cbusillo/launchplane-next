@@ -72,8 +72,8 @@ from ..moves import cancellation_permission
 from ..operations import Call, Operation, Reply, perform_for_actor
 from ..release_reviews import ReleaseReading, ReviewNotReady
 from ..reports import FIRST_LIVE_RELEASE, LIVE, PRELAUNCH, Product
-from ..requests import MoveRequest, client_time, records
-from ..reviews import RELEASE_REJECTED, ReleaseReview
+from ..requests import AttemptRecord, MoveRequest, client_time, records
+from ..reviews import RELEASE_PAUSE_TARGET_SECONDS, RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
 from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, lock_requests, set_testing_hold, try_lane_turn
@@ -315,6 +315,28 @@ class TestReleaseReviews(HttpCase):
             self.assertNotIn("disabled", button.attrib)
             self._accept_immediate_release()
 
+    def test_release_review_shows_a_measured_pause_across_worker_attempts_and_offers_to_plan(self) -> None:
+        review = records(self.env, ReleaseReview).browse(self.number)
+        previous = review["baseline_id"]
+        previous.stands = Stands.WORKING
+        old_attempt, resumed = records(self.env, AttemptRecord).create([{"request_id": previous.id}, {"request_id": previous.id}])
+        started = datetime.now(UTC).replace(microsecond=0)
+        measured = RELEASE_PAUSE_TARGET_SECONDS + 12
+        self.store.observe_pause(old_attempt.ids[0], True, started)
+        self.store.leave_open(old_attempt.ids[0], "The worker stopped before reopening.")
+        self.store.observe_pause(resumed.ids[0], True, started + timedelta(seconds=5))
+        self.store.observe_pause(resumed.ids[0], False, started + timedelta(seconds=measured))
+        previous.stands = Stands.DONE
+        self._sign_in(self.client)
+        with (
+            patch.object(release_reviews, "call_operation", self._socket),
+            patch.object(release_reviews, "observe", return_value=self.reading),
+        ):
+            page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        document = document_fromstring(page.content)
+        (link,) = document.findall(f".//a[@href='/new/ticket?product={self.product.id}']")
+        self.assertIn(str(measured), link.getparent().text_content())
+
     def _accept_immediate_release(self) -> None:
         accepted = self._post("accept")
         self.assertEqual(accepted.status_code, 202, accepted.text)
@@ -335,6 +357,13 @@ class TestReleaseReviews(HttpCase):
         after = datetime(2026, 12, 7, 22, tzinfo=UTC)
         self.assertEqual(review._release_at(during), after)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(review._release_at(after), after)  # pyright: ignore[reportPrivateUsage]
+        gap = timedelta(seconds=RELEASE_PAUSE_TARGET_SECONDS + 1)
+        before_opening = during.replace(hour=14) - gap
+        previous = review["baseline_id"]
+        previous.release_pause_seconds = RELEASE_PAUSE_TARGET_SECONDS
+        self.assertEqual(review._release_at(before_opening), before_opening)  # pyright: ignore[reportPrivateUsage]
+        previous.release_pause_seconds = int(gap.total_seconds()) + 1
+        self.assertEqual(review._release_at(before_opening), after)  # pyright: ignore[reportPrivateUsage]
         row = records(self.env, MoveRequest).create(
             {"product": self.product.name, "lane": "production", "work": Work.MOVE, "release_review_id": review.id}
         )

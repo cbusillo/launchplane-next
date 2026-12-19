@@ -56,6 +56,7 @@ class Witness:
     outside_ready: bool = False
     outside_placed: bool = False
     moved_backup_task: str | None = None
+    observe_pause: Callable[[bool], None] = lambda _paused: None
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

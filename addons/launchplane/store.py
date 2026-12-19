@@ -2,6 +2,7 @@ from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import ceil
 from typing import Any, cast
 from uuid import uuid4
 
@@ -1768,6 +1769,22 @@ class RequestStore:
             records(row.env, EventRecord).create(
                 {"attempt_id": row.id, "did": self.gate.clean(did), "error": self.gate.clean(error)}
             )
+
+    def observe_pause(self, attempt: int, paused: bool, at: datetime) -> None:
+        with self.open_attempt(attempt) as row:
+            move: MoveRequest = row["request_id"]
+            started = move.release_pause_observed_at
+            when = at.astimezone(UTC).replace(tzinfo=None)
+            if paused and not started:
+                move["release_pause_observed_at"] = when
+            elif not paused and isinstance(started, datetime):
+                seconds = ceil((when - started).total_seconds())
+                move.write(
+                    {
+                        "release_pause_observed_at": False,
+                        "release_pause_seconds": max(move.release_pause_seconds, seconds),
+                    }
+                )
 
     def about_to(self, attempt: int, did: str, action: Sent | Command) -> int:
         with self.open_attempt(attempt) as row:
