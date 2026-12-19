@@ -25,6 +25,7 @@ class IncomingHTTP(Protocol):
     accept_mimetypes: MIMEAccept
     environ: MutableMapping[str, Any]
     content_length: int | None
+    method: str
 
     def get_data(self) -> bytes: ...
 

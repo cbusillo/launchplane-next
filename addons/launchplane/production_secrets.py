@@ -19,12 +19,13 @@ from launchplane.product import ProductError
 from launchplane.record import Refused
 from launchplane.secret_boundary import JsonValue
 
-from .controllers import browser_problem, current, has_browser_session, product_form_path
+from .controllers import browser_problem, current, product_form_path
 from .moves import SLUG
 from .operations import PRIVATE_SETTINGS_SOCKET, OperationsUnavailable, Reply, call_operation, operation_app
 from .people import is_director
 from .reports import Product
 from .requests import records
+from .rollback import signed_in_director
 from .store import RequestStore
 
 log = logging.getLogger(__name__)
@@ -75,8 +76,10 @@ def sync_directory(path: Path) -> None:
 
 
 def store_bundle(root: Path, entry: Entry, names: frozenset[str]) -> None:
-    if not names or entry.values.keys() - names or not entry.values:
+    if not names or entry.values.keys() - names:
         raise Refused("Enter only the values declared for this product.")
+    if not entry.values:
+        raise Refused("Enter at least one new private value.")
     if root.resolve() != root:
         raise Refused("The worker could not confirm the product's private directory.")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -116,7 +119,9 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
     except (Refused, ProductError) as error:
         return Reply(status=409, body={"error": str(error)})
     except OSError:
-        return Reply(status=503, body={"error": "The worker could not save the private bundle. Check its private directory."})
+        return Reply(
+            status=503, body={"error": "The worker could not confirm the private bundle. A retry preserves any saved copy."}
+        )
     return Reply(status=201, body={"bundle": entry.bundle})
 
 
@@ -126,6 +131,7 @@ async def private_server(registry: Registry, stopped: Event) -> None:
     await runner.setup()
     try:
         await web.UnixSite(runner, str(PRIVATE_SETTINGS_SOCKET)).start()
+        PRIVATE_SETTINGS_SOCKET.chmod(0o600)
         await asyncio.to_thread(stopped.wait)
     finally:
         await runner.cleanup()
@@ -136,7 +142,7 @@ def serve_private_settings(registry: Registry, stopped: Event) -> None:
     while not stopped.is_set() and PRIVATE_SETTINGS_SOCKET.parent.is_dir():
         try:
             asyncio.run(private_server(registry, stopped))
-        except OSError:
+        except OSError, RuntimeError:
             log.warning("The production secrets form could not start its private socket. Retrying.")
             stopped.wait(15)
 
@@ -145,11 +151,11 @@ class ProductionSecrets(http.Controller):
     @http.route("/products/<int:number>/production-secrets", type="http", auth="user", methods=["GET", "POST"], csrf=True)
     def form(self, number: int, bundle: str = "", previous: str = "", **fields: str) -> http.Response:
         env = current.env
-        if not has_browser_session() or not is_director(env):
+        if not signed_in_director():
             return browser_problem("Production secrets", "Only the signed-in Director can enter values.", HTTPStatus.FORBIDDEN)
         product = records(env, Product).browse(number).exists()
         try:
-            names = declared_names(product) if product else frozenset()
+            names = declared_names(product) if product else frozenset[str]()
         except ProductError as error:
             return browser_problem("Production secrets", str(error), HTTPStatus.CONFLICT)
         if not names:
@@ -168,7 +174,7 @@ class ProductionSecrets(http.Controller):
         if current.httprequest.method == "POST":
             status, notice, saved = self.save(str(product.name), bundle, previous, fields)
             context.update(notice=notice, saved=saved)
-        response = http.request.render("launchplane.production_secrets", context, status=status.value)
+        response = http.request.render("launchplane.production_secrets", context, status=status.value)  # pyright: ignore[reportUnknownMemberType]
         response.headers["Cache-Control"] = "no-store"
         return response
 

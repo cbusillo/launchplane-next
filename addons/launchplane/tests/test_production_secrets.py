@@ -2,6 +2,8 @@ import asyncio
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
+from unittest import TestCase
 from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -31,7 +33,7 @@ class TestProductionSecrets(TransactionCase):
             self.assertEqual((root / "changed/payment-key").read_bytes(), b"fixture-key")
             self.assertEqual((root / "changed/payment-key").stat().st_mode & 0o777, 0o600)
 
-            with self.assertRaises(Refused):
+            with cast(TestCase, self).assertRaises(Refused):
                 store_bundle(root, changed.model_copy(update={"bundle": "first"}), names)
             self.assertEqual((root / "first/payment-token").read_bytes(), b"fixture-1")
 
@@ -41,7 +43,7 @@ class TestProductionSecrets(TransactionCase):
             root = Path(folder)
             for supplied in ({"payment-token": "fixture"}, {"other": "fixture"}):
                 row = Entry.model_validate({"product": "fixture", "bundle": "changed", "values": supplied})
-                with self.assertRaises(Refused):
+                with cast(TestCase, self).assertRaises(Refused):
                     store_bundle(root, row, names)
                 self.assertFalse((root / "changed").exists())
 
@@ -64,7 +66,10 @@ class TestProductionSecrets(TransactionCase):
                         raise OSError("Fixture write failed.")
                 return real_open(path, flags, mode, dir_fd=dir_fd)
 
-            with patch("odoo.addons.launchplane.production_secrets.os.open", side_effect=open_value), self.assertRaises(OSError):
+            with (
+                patch("odoo.addons.launchplane.production_secrets.os.open", side_effect=open_value),
+                cast(TestCase, self).assertRaises(OSError),
+            ):
                 store_bundle(root, entry, names)
             self.assertEqual(list(root.iterdir()), [])
 
