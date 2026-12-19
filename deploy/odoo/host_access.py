@@ -10,7 +10,7 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -452,13 +452,15 @@ def revoke(name: str, token: str) -> None:
         raise RenewalFailed("Name an attached host and revoke its credential as the control administrator.")
     root = CONTROL / "tls" / "hosts" / name
     credential = generation(root, token)
-    address = (root / "address").read_text().strip()
-    mark(credential, "revoked")
-    try:
-        deliver_revocation(address, root / "current", credential)
-    except RenewalFailed as error:
-        report_renewal_failure(root, str(error))
-        raise
+    with (root / "address").open() as binding:
+        fcntl.flock(binding, fcntl.LOCK_SH)
+        address = binding.read().strip()
+        mark(credential, "revoked")
+        try:
+            deliver_revocation(address, root / "current", credential)
+        except RenewalFailed as error:
+            report_renewal_failure(root, str(error))
+            raise
 
 
 def deliver_revocation(address: str, using: Path, credential: Path) -> None:
@@ -583,26 +585,31 @@ def renew_host(name: str, address: str) -> None:
     if not HOST_NAME.fullmatch(name):
         return
     root = CONTROL / "tls" / "hosts" / name
-    status = root / "renewal.json"
-    started = current_time().isoformat()
-    result = {"checked": started}
-    try:
-        if (root / "address").read_text().strip() != address:
-            raise RenewalFailed("The private host address differs from the attached host.")
-        activate_attachment(address, root)
-        active = (root / "current").resolve(strict=True)
-        if (active / "revoked").exists():
-            deliver_revocation(address, active, active)
-            raise RenewalFailed("The current Docker client credential is revoked.")
-        refresh_server_ca(address, root)
-        renew_client(address, root)
-        if not handoff(address, root / "current", "sh", "-c", "test ! -f /inbox/attached || cat /inbox/attached"):
-            stage_file(address, root / "current", "attached", root.name.encode())
-    except (OSError, RenewalFailed, ValueError) as failure:
-        reason = str(failure) if isinstance(failure, RenewalFailed) else "The host's private renewal files could not be read."
-        report_renewal_failure(root, reason)
-        return
-    atomic(status, json.dumps(result).encode())
+    with ExitStack() as held:
+        try:
+            binding = held.enter_context((root / "address").open())
+            fcntl.flock(binding, fcntl.LOCK_EX)
+            if binding.read().strip() != address:
+                raise RenewalFailed("The private host address differs from the attached host.")
+            started = current_time().isoformat()
+            renew_credentials(address, root)
+        except (OSError, RenewalFailed, ValueError) as failure:
+            reason = str(failure) if isinstance(failure, RenewalFailed) else "The host's private renewal files could not be read."
+            report_renewal_failure(root, reason)
+            return
+        atomic(root / "renewal.json", json.dumps({"checked": started}).encode())
+
+
+def renew_credentials(address: str, root: Path) -> None:
+    activate_attachment(address, root)
+    active = (root / "current").resolve(strict=True)
+    if (active / "revoked").exists():
+        deliver_revocation(address, active, active)
+        raise RenewalFailed("The current Docker client credential is revoked.")
+    refresh_server_ca(address, root)
+    renew_client(address, root)
+    if not handoff(address, root / "current", "sh", "-c", "test ! -f /inbox/attached || cat /inbox/attached"):
+        stage_file(address, root / "current", "attached", root.name.encode())
 
 
 def report_renewal_failure(root: Path, reason: str) -> None:
