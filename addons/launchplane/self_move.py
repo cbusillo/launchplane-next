@@ -565,7 +565,11 @@ class BedLanes(Lanes):
             candidate = target.model_copy(update={"published": True, "settings_revision": description.settings_revision})
             odoo_settings = bool(accepted.settings_change and description.odoo)
             destination_checks = self.odoo_destination_checks(
-                source, candidate, description, original, required=odoo_settings and verdict != Verdict.COMMITTED
+                source,
+                candidate,
+                description,
+                original,
+                required=odoo_settings and verdict != Verdict.COMMITTED and not witness.cancel_asked(),
             )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)

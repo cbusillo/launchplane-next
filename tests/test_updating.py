@@ -27,6 +27,7 @@ from launchplane.instance import (
     PageState,
     Verdict,
     WrittenRoute,
+    odoo_private_mount,
     web_address_of,
 )
 from launchplane.judge import Condition
@@ -730,12 +731,15 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
     selected = original.model_copy(update={"odoo_bundle": "next"})
     target = BUILD_A.model_copy(update={"lane": "production"})
     lanes, proxy, old = serving(target, product=original)
+    mount_release_overlays(monkeypatch, proxy)
     active = proxy.host.instances[old]
     proxy.host.instances[old] = active = active.model_copy(update={"settings_revision": original.settings_revision})
     address = web_address_of(target.product, target.lane)
     ran: list[Update] = []
     started: list[LaneBuild] = []
     real_start = proxy.host.start_instance
+    overlay_step = proxy.host.overlay_step
+    sealed: list[steps.OverlayStep] = []
 
     def check(action: Update, _by: Witness) -> CommandResult:
         ran.append(action)
@@ -746,8 +750,17 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
         started.append(target)
         real_start(target, *args, **kwargs)  # pyright: ignore[reportArgumentType]
 
+    def seal(action: steps.OverlayStep) -> None:
+        if action.operation == "seal":
+            assert action.facts is not None
+            assert action.facts.settings_revision == original.settings_revision
+            assert proxy.loaded_to(address) == BACK_SOON
+            sealed.append(action)
+        overlay_step(action)
+
     monkeypatch.setattr(proxy.host, "run_once", check)
     monkeypatch.setattr(proxy.host, "start_instance", start)
+    monkeypatch.setattr(proxy.host, "overlay_step", seal)
 
     def description(_name: str) -> Product:
         return selected
@@ -771,13 +784,18 @@ def test_same_build_settings_require_the_private_check_and_restore_the_old_bundl
     assert all(each.build == target.build for each in started)
     if destination_ok:
         assert result.outcome == Outcome.SWITCHED
-        assert [each.run.odoo_bundle for each in started] == ["next"]
+        assert [each.run.odoo_bundle for each in started] == ["next", "next"]
+        assert sealed
+        active = proxy.host.instances[proxy.written[address]]
+        assert odoo_private_mount(active.container) in active.mounts
     else:
         assert result.outcome == Outcome.NOT_UPDATED
         assert "did not confirm the production destination" in (result.error or "")
         assert "invented private output" not in (result.error or "")
         assert proxy.loaded_to(address) == old
+        assert odoo_private_mount(old) in proxy.host.instances[old].mounts
         assert not started
+        assert not sealed
 
 
 def assert_backup_settings(action: steps.VerifyReleaseBackup, original: Product, selected: Product) -> None:
