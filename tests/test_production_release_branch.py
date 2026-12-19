@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -25,6 +26,17 @@ def receipt(folder: Path, revision: str, record: str) -> str:
     return git(folder, "commit-tree", tree, "-p", revision, "-m", "Suite receipt")
 
 
+def test_reader_refuses_a_count_only_one_case_receipt(tmp_path: Path) -> None:
+    git(tmp_path, "init", "-b", "main")
+    revision = commit(tmp_path, "Suite source")
+    marker = receipt(tmp_path, revision, f"{revision} nightly-run-abcdefgh 1 1 0 0")
+
+    result = subprocess.run([RELEASE, "--bed-pass-revision", tmp_path, marker], capture_output=True, text=True, check=False)  # noqa: S603
+
+    assert result.returncode == 1
+    assert not result.stdout
+
+
 def executable(path: Path, code: str) -> None:
     path.write_text("#!/bin/bash\nset -euo pipefail\n" + code)
     path.chmod(0o755)
@@ -37,7 +49,7 @@ def test_only_the_passed_main_commit_reaches_the_release(
     remote = tmp_path / "remote"
     remote.mkdir()
     git(remote, "init", "-b", "main")
-    for file in ("deploy/odoo/production/compose.yaml", "src/launchplane/git_host.py"):
+    for file in ("deploy/odoo/production/compose.yaml", "src/launchplane/git_host.py", "tests/test_bed_example.py"):
         path = remote / file
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
@@ -83,6 +95,8 @@ def test_only_the_passed_main_commit_reaches_the_release(
     (production / "git-host.py").touch()
     (production / "host_files.py").touch()
     shutil.copy2(RELEASE.with_name("control-backup.py"), production)
+    shutil.copy2(RELEASE.with_name("bed_pass.py"), runner)
+    shutil.copy2(RELEASE.with_name("bed_pass.py"), production)
     (production / "quiet.yaml").touch()
     shutil.copy2(RELEASE, production / "release")
     executable(production.parent / "upgrade-offline", "exit 1")
@@ -145,12 +159,22 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
 
     status = runner.parents[1] / "private/release-status/bed-pass-refused"
     assert status.is_file()
-    good = receipt(remote, passed, f"{passed} nightly-run-abcdefgh 6 5 1 0")
+    required = "tests/test_bed_example.py::test_running"
+    optional = "tests/test_bed_example.py::test_optional"
+    record = {
+        "revision": passed,
+        "run": "nightly-run-abcdefgh",
+        "collection": {required: [], optional: ["dedicated fixture absent"]},
+        "passed": [required],
+        "skipped": {optional: "dedicated fixture absent"},
+    }
+    good = receipt(remote, passed, json.dumps(record))
     for marker in (
         passed,
-        receipt(remote, passed, f"{tip} nightly-run-abcdefgh 6 5 1 0"),
-        receipt(remote, passed, f"{passed} nightly-run-abcdefgh 6 4 1 1"),
-        receipt(remote, passed, f"{passed} nightly-run-abcdefgh 6 4 1 0"),
+        receipt(remote, passed, f"{passed} nightly-run-abcdefgh 1 1 0 0"),
+        receipt(remote, passed, json.dumps(record | {"revision": tip})),
+        receipt(remote, passed, json.dumps(record | {"skipped": {}})),
+        receipt(remote, passed, json.dumps(record | {"skipped": {optional: "not a declared fixture"}})),
     ):
         git(remote, "update-ref", PASSED, marker)
         result = subprocess.run([release], capture_output=True, text=True, check=True)  # noqa: S603

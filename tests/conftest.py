@@ -1,10 +1,11 @@
 import os
 from collections.abc import Generator, Iterator
+from contextlib import ExitStack
 
 import pytest
 
 from tests.backup_fixture import MANAGED_BED
-from tests.bed import odoo_exec, reset_worker_restart_budget
+from tests.bed import odoo_exec, reset_worker_restart_budget, resolve_bed_clients
 from tests.website_builds import prepare_websites
 
 collect_ignore: list[str] = []
@@ -14,6 +15,13 @@ if not managed_bed:
         collect_ignore.append("test_bed_people.py")
     if not os.getenv("LAUNCHPLANE_ODOO_URL"):
         collect_ignore.append("test_odoo_running.py")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if (os.getenv("LAUNCHPLANE_URL") or "").startswith("http://lp-tb"):
+        clients = ExitStack()
+        config.add_cleanup(clients.close)
+        clients.enter_context(resolve_bed_clients())
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
