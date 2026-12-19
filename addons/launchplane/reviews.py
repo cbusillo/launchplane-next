@@ -112,6 +112,9 @@ class ReleaseReview(models.Model):
     def _request(self) -> MoveRequest:
         return records(self.env, MoveRequest).search([("release_review_id", "=", self.id)], order="id desc", limit=1)
 
+    def _last_release_pause(self) -> int:
+        return self["baseline_id"].sudo().release_pause_seconds or 0
+
     def _release_at(self, now: datetime) -> datetime:
         client = self["client_id"].sudo()
         calendar = client["launchplane_release_calendar_id"]

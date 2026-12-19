@@ -1,5 +1,6 @@
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Final
 
@@ -56,6 +57,7 @@ class Witness:
     outside_ready: bool = False
     outside_placed: bool = False
     moved_backup_task: str | None = None
+    observe_pause: Callable[[bool, datetime], None] = lambda _paused, _at: None
 
     def __repr__(self) -> str:
         return f"the witness of attempt {self.attempt} of {self.generation or 'no request'}"

@@ -213,6 +213,8 @@ class MoveRequest(models.Model):
     release_backup_capture = fields.Char(readonly=True, copy=False)
     release_backup_reopened = fields.Boolean(readonly=True, copy=False)
     release_switch_sent = fields.Boolean(readonly=True, copy=False)
+    release_pause_observed_at = fields.Datetime(readonly=True, copy=False, groups="base.group_system")
+    release_pause_seconds = fields.Integer(readonly=True, copy=False)
     release_rollback_verified = fields.Boolean(readonly=True)
     run = fields.Char(string="Publishing run")
     preview_idle_before = fields.Datetime(readonly=True, copy=False)

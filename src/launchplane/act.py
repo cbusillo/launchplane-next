@@ -1024,7 +1024,14 @@ class Lanes:
 
         try:
             result: MoveResult = settle(
-                *self.judging(target.product, target.lane, product, Work.MOVE, write_barrier=write_barrier),
+                *self.judging(
+                    target.product,
+                    target.lane,
+                    product,
+                    Work.MOVE,
+                    write_barrier=write_barrier,
+                    pause_witness=witness if target.lane == "production" and write_barrier is None else None,
+                ),
                 decide,
                 handoff if product.single_instance else take,
                 witness,
@@ -1509,6 +1516,7 @@ class Lanes:
         turned_back: Work | None = None,
         *,
         write_barrier: ControlWriteBarrier | None = None,
+        pause_witness: Witness | None = None,
     ) -> tuple[Callable[[], LaneReading], Callable[[LaneReading, bool], Judgement]]:
         scope = Scope(lane=(product, lane), web_addresses=work.switches_route, storage=work is not Work.MOVE)
 
@@ -1521,9 +1529,27 @@ class Lanes:
                     failure = self.proxy.why_control_health_fails(found.web_address, loaded.container)
                     return replace(found, web_address_failure=failure)
                 return found
-            return self.read(scope, describe=lambda _: description).lane(product, lane)
+            found = self.read(scope, describe=lambda _: description).lane(product, lane)
+            if pause_witness is not None:
+                self.observe_release_pause(found, pause_witness)
+            return found
 
         return read_lane, lambda read, back: judge(read, description, (turned_back or work) if back else work)
+
+    @staticmethod
+    def observe_release_pause(lane: LaneReading, witness: Witness) -> None:
+        route = lane.route
+        if route.sends_visitors_to == BACK_SOON:
+            started = route.back_soon_since
+            if route.back_soon_runs and route.installed_by.partition(" ")[0] == witness.generation and started is not None:
+                witness.observe_pause(True, started)
+        elif (
+            isinstance(route.file, WrittenRoute)
+            and lane.active is not None
+            and is_loaded_as_written(route)
+            and lane.web_address_failure is None
+        ):
+            witness.observe_pause(False, route.file.written_at)
 
     # A check of its own, whatever the step was decided from: read from the routes the proxy has loaded at the moment
     # of the action, and from no stamp or mark. A retire has removed the route by then, and the old instance of a

@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -25,6 +26,7 @@ from launchplane.instance import (
     PageFailure,
     PageState,
     Verdict,
+    WrittenRoute,
     web_address_of,
 )
 from launchplane.judge import Condition
@@ -34,6 +36,7 @@ from launchplane.proxy import CheckFailed
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
+from launchplane.worker import Worker
 from tests.odoo_product import BUILD_A, BUILD_B, TK_UPDATING
 from tests.pretend_host import (
     EARLIER,
@@ -78,6 +81,31 @@ def mount_release_overlays(monkeypatch: pytest.MonkeyPatch, proxy: PretendProxy)
         proxy.host.data_sets[step.destination] = mounted.model_copy(update={"overlay_state": "mounted"})
 
     monkeypatch.setattr(proxy.host, "clone_data_set", make_overlay)
+
+
+def test_release_pause_is_observed_from_the_loaded_back_soon_route_until_the_public_check_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = BUILD_A.model_copy(update={"lane": "production"})
+    lanes, proxy, _ = serving(target)
+    mount_release_overlays(monkeypatch, proxy)
+    address = web_address_of(target.product, target.lane)
+    observed: list[tuple[bool, str | None]] = []
+    record = Mock()
+    record.cancel_asked.return_value = False
+
+    def record_pause(_attempt: int, paused: bool, at: datetime) -> None:
+        route = proxy.read().route_of(address)
+        assert isinstance(route.file, WrittenRoute)
+        assert at == route.file.written_at
+        observed.append((paused, route.sends_visitors_to))
+
+    record.observe_pause.side_effect = record_pause
+    by = Worker(record, lanes, Mock()).witness_of(Mock(id=1, generation=GENERATION), 1, lambda: True, again=False)
+    release = lanes.move(BUILD_B.model_copy(update={"lane": "production"}), GENERATION, 1, by)
+
+    assert observed[1:] == [(True, BACK_SOON), (False, release.container_receiving_visitors)]
+    assert release.outcome is Outcome.SWITCHED
 
 
 def test_successive_overlay_releases_use_distinct_logins_on_the_plain_database(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1455,7 +1483,6 @@ def switched_bot_release(*, earlier_fails: bool) -> tuple[PretendProxy, str, Cal
 # The next attempt's witness is made by the worker from what this request's record kept: what it told, and the parts it
 # stopped and started.
 def next_attempt(told: list[tuple[str, str | None]], *, stopped_part: str = "", started_part: str = "") -> Witness:
-    from launchplane.worker import Worker
 
     events = [Mock(did=did, error=error, command=None) for did, error in told]
     for verb, part in (("stop", stopped_part), ("start", started_part)):

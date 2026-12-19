@@ -78,6 +78,11 @@
                         <t t-set="has_hours" t-value="bool(row.client_id.launchplane_release_calendar_id)"/>
                         <t t-set="no_window" t-value="has_hours and release_schedules[row.id] is None"/>
                         <t t-set="scheduled" t-value="row.id in release_times"/>
+                        <t t-set="pause" t-value="release_pauses.get(row.id, 0)"/>
+                        <p t-if="pause and not row.temporary_hotfix">
+                            The last release paused the site for
+                            <time t-att-datetime="'PT%sS' % pause"><t t-out="pause"/> <t t-if="pause == 1">second</t><t t-else="">seconds</t></time>.
+                        </p>
                         <p t-if="row.temporary_hotfix">This fix is already on your live site. Keep it, or reject it to go back to the version you accepted before. Your current data stays either way.</p>
                         <p t-elif="ready and row.client_id.launchplane_release_any_time">If you accept, this release starts going onto your live site right away.</p>
                         <aside t-elif="not has_hours and ready" class="border-start border-primary border-3 ps-3 mb-3">

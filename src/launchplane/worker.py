@@ -325,6 +325,17 @@ class Worker:
 
         return look
 
+    def pause_observer(self, attempt: int) -> Callable[[bool, datetime], None]:
+        was_paused: bool | None = None
+
+        def observe_pause(paused: bool, at: datetime) -> None:
+            nonlocal was_paused
+            if paused != was_paused:
+                self.record.observe_pause(attempt, paused, at)
+                was_paused = paused
+
+        return observe_pause
+
     def witness_of(self, request: Request, attempt: int, held: Held, *, again: bool) -> Witness:
         def tell(did: str, refusal: str | None) -> None:
             self.record.note(attempt, did, refusal)
@@ -371,6 +382,7 @@ class Worker:
             outside_ready=outside_ready,
             outside_placed=outside_placed,
             moved_backup_task=moved_backup_task(kept),
+            observe_pause=self.pause_observer(attempt),
             capacity_checks=(
                 frozenset(event.did for event in kept.events if not event.error and event.did.startswith(CAPACITY_CHECK))
                 if kept

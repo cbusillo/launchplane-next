@@ -1395,6 +1395,7 @@ def render_review(*, number: int | None = None, reply: Reply | None = None) -> h
         "release_schedules": schedules,
         "release_times": release_times,
         "release_now_times": release_now_times,
+        "release_pauses": {row.id: row._last_release_pause() for row in pending},  # pyright: ignore[reportPrivateUsage]
         "review_limit": REVIEW_LIMIT,
     }
     response = request.render("launchplane.release_review_page", context, status=reply.status if reply else 200)  # pyright: ignore[reportUnknownMemberType]
