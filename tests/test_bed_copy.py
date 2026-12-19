@@ -224,9 +224,10 @@ def test_an_unlabelled_writer_on_the_filestore_refuses_the_whole_copy_and_the_or
         on_scratch(f"docker rm -f {writer}")
 
 
-def lose_next_inventory(holds: ExitStack) -> None:
-    holds.enter_context(armed_for_address("lose-inventory", WEB_ADDRESS))
-    holds.enter_context(armed_for_address("reread-inventory", WEB_ADDRESS))
+def lose_next_inventory(holds: ExitStack, data_set: str) -> None:
+    target = f"{WEB_ADDRESS}/{data_set}"
+    holds.enter_context(armed_for_address("lose-inventory", target))
+    holds.enter_context(armed_for_address("reread-inventory", target))
 
 
 def assert_waiting_for_inventory(number: int) -> None:
@@ -248,7 +249,7 @@ def test_losing_the_final_inventory_reply_rechecks_the_existing_clone() -> None:
             wait_for(lambda: site_status() == "200", seconds=30)
             [mounted] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
             assert mounted["storage_ready"]
-            lose_next_inventory(holds)
+            lose_next_inventory(holds, mounted["data_set"])
         assert_waiting_for_inventory(asked["id"])
     ended = request_ended(asked["id"])
     [clone] = [copy for copy in copies_of(PRODUCT, LANE) if copy["generation"] == asked["generation"]]
@@ -286,14 +287,14 @@ def test_updating_move_rereads_the_clone_after_its_network_exists_and_before_its
                 reached("after-CreateDataSetNetwork")
                 [clone] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
                 assert len(clone["networks"]) == 1 and clone["databases"] == [] and clone["storage_ready"]
-                lose_next_inventory(before_database)
+                lose_next_inventory(before_database, clone["data_set"])
                 on_control(f"rm -f {shlex.quote(odoo_directory() + '/holds/after-CreateDataSetNetwork.reached')}")
                 assert_waiting_for_inventory(asked["id"])
                 assert site_status() == BACK_SOON
                 [waiting] = [pair for pair in copies_of(PRODUCT, LANE) if pair["generation"] == asked["generation"]]
                 assert (waiting["data_set"], waiting["databases"]) == (clone["data_set"], [])
             wait_for(lambda: point_reached("after-Update"), seconds=180)
-            lose_next_inventory(after_update)
+            lose_next_inventory(after_update, clone["data_set"])
             on_control(f"rm -f {shlex.quote(odoo_directory() + '/holds/after-Update.reached')}")
             assert_waiting_for_inventory(asked["id"])
     finally:

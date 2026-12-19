@@ -105,7 +105,7 @@ def lose_inventory(
     def read(
         host: ContainerHost, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead | None = None
     ) -> DataSet:
-        target = working.get()
+        target = f"{working.get()}/{data.data_set}"
         if consume("lose-inventory", target):
             observed = FolderRead("", None, "", error="The bed lost the storage inventory reply.")
         else:

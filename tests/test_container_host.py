@@ -714,27 +714,36 @@ def test_one_unread_folder_keeps_the_other_storage_observation(
 
 
 @pytest.mark.parametrize("batched", [True, False])
-def test_bed_storage_loss_is_unread_and_the_next_observation_can_succeed(
+def test_bed_storage_loss_marks_one_folder_unread_and_only_pauses_its_reread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batched: bool
 ) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
-    data = DataSet(product="shop", lane="testing", data_set="pair", volumes=("pair",), networks=(), databases=())
+    items = [
+        DataSet(product="shop", lane="testing", data_set=name, volumes=(name,), networks=(), databases=())
+        for name in ("clone", "source")
+    ]
     options: dict[str, dict[str, str] | None] = {
-        "pair": {"type": "none", "o": "bind", "device": str(storage.DATA / "pair" / "plain" / "database")}
+        item.data_set: {"type": "none", "o": "bind", "device": str(storage.DATA / item.data_set / "plain" / "database")}
+        for item in items
     }
     owner = "shop/testing"
     seen = overlay_copy.FolderRead(owner, None, "") if batched else None
     monkeypatch.setattr(storage.Storage, "owner", Mock(return_value=owner))
     monkeypatch.setattr(holds, "HOLDS", tmp_path)
+    monkeypatch.setattr(odoo_probe, "pause", holds.consume)
     target = "testing.shop.test"
-    (tmp_path / "lose-inventory").write_text(target)
+    for point in ("lose-inventory", "reread-inventory"):
+        (tmp_path / point).write_text(f"{target}/{items[0].data_set}")
     read = odoo_probe.lose_inventory(ContainerHost.read_folder_data)
 
     with odoo_probe.working.set(target):
-        unread = read(host, data, options, seen)
-        restored = read(host, data, options, seen)
+        unread, sibling = [read(host, item, options, seen) for item in items]
+        assert not unread.storage_ready and unread.storage_error
+        assert sibling.storage_ready and sibling.storage_error is None
+        assert (tmp_path / "reread-inventory").exists()
+        restored = read(host, items[0], options, seen)
 
-    assert not unread.storage_ready and unread.storage_error
+    assert (tmp_path / "reread-inventory.reached").exists()
     assert restored.storage_ready and restored.storage_error is None
 
 
