@@ -107,7 +107,8 @@ class BedHost:
         if self.lock is None or self.lock.poll() is not None:
             raise RuntimeError("The nightly bed lock is no longer held.")
 
-    def confirm_wrappers(self) -> None:
+    @staticmethod
+    def confirm_wrappers() -> None:
         Bed.from_env(dict(os.environ)).verify()
 
     def preflight(self) -> None:
