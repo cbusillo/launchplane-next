@@ -287,7 +287,7 @@ def retire_lanes(api: JourneyAPI, name: str) -> None:
     for lane in sorted(lanes):
         retire_with_its_data(name, lane, running=running)
     settle_requests(api, name)
-    final = read_running(complete=True)
+    final = read_running(complete_parts=True)
     left = [
         item
         for field in ("instances", "data_sets")
