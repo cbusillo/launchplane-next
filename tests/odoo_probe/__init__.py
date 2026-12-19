@@ -123,11 +123,11 @@ def refuse_login_read(read: Callable[[HostLogins, str], list[str]]) -> Callable[
 
 def use_recorded_publisher(reader: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(reader)
-    def open_reader(repository: str, **kwargs: Any) -> Any:  # noqa: ANN401
+    def open_reader(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         try:
             url = (HOLDS / "publisher" / "url").read_text()
         except FileNotFoundError:
-            return reader(repository, **kwargs)
+            return reader(*args, **kwargs)
         return GitHub(base_url=url, timeout=20, http_cache=False, auto_retry=False)
 
     return open_reader
@@ -138,6 +138,7 @@ def install() -> None:
     if running_worker and (HOLDS / "crash-worker").exists():
         raise SystemExit(71)
     git_host.reader = use_recorded_publisher(git_host.reader)
+    git_host.public_reader = use_recorded_publisher(git_host.public_reader)
     HostLogins.read_logins = refuse_login_read(HostLogins.read_logins)  # pyright: ignore[reportAttributeAccessIssue]
     store = import_module("odoo.addons.launchplane.store").RequestStore
     proxy = import_module("launchplane.proxy").TraefikProxy

@@ -22,7 +22,10 @@ WORKFLOW = ".github/workflows/build.yml"
 IMAGE = "ghcr.io/cbusillo/odoo-tenant-tk"
 RUN, LATER_RUN = 45278647986, 45291692474
 PORT = int(os.environ.get("LAUNCHPLANE_RECORDED_GIT_HOST_PORT", "8702"))
-ASKED = re.compile(rf"/repos/{REPOSITORY}/actions/(?:runs/(?P<run>\d+)(?P<artifacts>/artifacts)?|artifacts/(?P<artifact>\d+)/zip)")
+ASKED = re.compile(
+    rf"/repos/{REPOSITORY}/actions/(?:runs/(?P<run>\d+)"
+    r"(?:(?P<artifacts>/artifacts)|/attempts/(?P<attempt>\d+)/jobs)?|artifacts/(?P<artifact>\d+)/zip)"
+)
 SIGNED = re.compile(r"/signed/(?P<artifact>\d+)")
 SIGNATURE = "sig=a-signature-anyone-may-download-with"
 # Builds made on the bed itself, by a run number GitHub never gave: `{"<run>": "<image>@<digest>"}`, read once at the start.
@@ -75,6 +78,27 @@ def bed_builds(path: Path) -> dict[int, dict[str, Any]]:
     return {int(run): made_on_the_bed(int(run), build) for run, build in builds.items()}
 
 
+def publishing_job(run: dict[str, Any], digest: str) -> dict[str, Any]:
+    return (
+        {
+            "id": run["id"],
+            "node_id": "job",
+            "run_id": run["id"],
+            "run_attempt": run["run_attempt"],
+            "head_branch": run["head_branch"],
+            "head_sha": run["head_sha"],
+            "name": "publish-production",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [{"number": 1, "name": f"Production image {digest}", "status": "completed", "conclusion": "success"}],
+            "labels": [],
+        }
+        | dict.fromkeys(("html_url", "runner_id", "runner_name", "runner_group_id", "runner_group_name", "workflow_name"))
+        | dict.fromkeys(("created_at", "started_at", "completed_at"), run["run_started_at"])
+        | dict.fromkeys(("run_url", "url", "check_run_url"), run["url"])
+    )
+
+
 def serve(runs: dict[int, dict[str, Any]], port: int) -> ThreadingHTTPServer:
     manifests = {each["id"]: found["manifest"] for found in runs.values() for each in found["artifacts"]["artifacts"]}
 
@@ -92,8 +116,17 @@ def serve(runs: dict[int, dict[str, Any]], port: int) -> ThreadingHTTPServer:
                 self.send_header("Location", f"/signed/{asked['artifact']}?{SIGNATURE}")
                 self.end_headers()
             elif asked is not None and asked["run"] and int(asked["run"]) in runs:
-                found = runs[int(asked["run"])]["artifacts" if asked["artifacts"] else "run"]
-                self.answer("application/json", json.dumps(found).encode())
+                found = runs[int(asked["run"])]
+                if asked["attempt"]:
+                    run = found["run"]
+                    if int(asked["attempt"]) != run["run_attempt"]:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    job = publishing_job(run, found["manifest"]["image"]["digest"])
+                    reply = {"total_count": 1, "jobs": [job]}
+                else:
+                    reply = found["artifacts" if asked["artifacts"] else "run"]
+                self.answer("application/json", json.dumps(reply).encode())
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
 
