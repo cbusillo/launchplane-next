@@ -32,6 +32,7 @@ fi
 run=$(mktemp -d "$nightly/nightly-run-XXXXXXXX")
 printf 'Nightly full bed suite for %s\n' "$sha" > "$run/asked.md"
 export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/registry.env"
+export LAUNCHPLANE_EXECUTOR_PROOF=1
 unset CHECK_TESTS PYTEST_ADDOPTS
 uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha"
 out="$watch/launchplane-next-$(git rev-parse --short HEAD)-${run:t}"
