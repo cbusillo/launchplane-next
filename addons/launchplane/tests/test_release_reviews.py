@@ -2948,7 +2948,8 @@ class TestReleaseReviews(HttpCase):
         row = records(self.env, MoveRequest).browse(answer.json()["request"])
         generation = str(row.generation)
         accepted = self.store.accepted_release(generation)
-        assert accepted is not None
+        if accepted is None:
+            raise AssertionError("Acceptance did not produce a release.")
         lanes = BedLanes(Mock(), Mock(), self.store)
         backup = Mock(side_effect=RefreshWaiting("Waiting for the backup.", "Launchplane"))
         with cast(TestCase, self).assertRaises(Stopped):
@@ -2958,7 +2959,8 @@ class TestReleaseReviews(HttpCase):
         expected = "https://example.test"
         self.product["public_address"] = expected
         accepted = self.store.accepted_release(generation)
-        assert accepted is not None
+        if accepted is None:
+            raise AssertionError("Acceptance did not produce a release.")
         self.assertEqual(accepted.public_address, expected)
         with cast(TestCase, self).assertRaises(RefreshWaiting):
             lanes.require_release_start(accepted, self.production_source, generation, backup)
