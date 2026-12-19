@@ -11,6 +11,16 @@ if [[ ${control##*/} != lp-control-tb* || ${scratch##*/} != lp-scratch-tb* || $a
     exit 2
 fi
 scratch_port="tcp://$address:2396"
+scratch_ip=$(uv run --locked python - "$scratch" "$address" <<'PYTHON'
+import os
+import sys
+
+from tests.backup_fixture import verify_bed_address
+from tests.bed_dns import BED_DNS_SERVER, DEFAULT_BED_DNS
+
+print(verify_bed_address("scratch", sys.argv[1], sys.argv[2], os.getenv(BED_DNS_SERVER, DEFAULT_BED_DNS)))
+PYTHON
+)
 control_identity=$("$control" 'cat /etc/machine-id')
 printf -v check_control 'cd /opt/launchplane-odoo/deploy/odoo && python3 host_access.py check-prepare %q %q' "$name" "$scratch_port"
 printf -v check_scratch 'test ! -e /var/lib/launchplane-docker-tls/attached && { test ! -e /etc/launchplane-docker-tls/server/reservation || grep -Fxq %q /etc/launchplane-docker-tls/server/reservation; }' "$control_identity $address"
@@ -45,7 +55,6 @@ done
 storage=$(uv run python -c 'from launchplane.storage import DATA; print(DATA)')
 printf -v prepare 'cd /opt/launchplane-odoo/deploy/odoo && umask 077 && python3 host_access.py prepare %q %q %q %q' \
     "$name" "$scratch_port" "$storage" "$days"
-scratch_ip=$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$address")
 printf -v setup_server 'umask 077 && python3 /opt/launchplane-host-access.py prepare-server %q %q %q %q' \
     "$address" "$server_days" "$scratch_ip" "$control_identity"
 server_ca=$("$scratch" "$setup_server")
