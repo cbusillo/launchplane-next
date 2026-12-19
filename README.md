@@ -222,6 +222,8 @@ To apply a bundle, post the serving production request `number` and bundle name 
 
 List destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
 
+When adding a field to a product that already uses a bundle, declare the field and save a new bundle containing both the existing files and the new one. Select that bundle on the serving build before releasing the new build. The serving build receives the files declared by its own release. The new build receives the added file, and Launchplane verifies any newly used destination before opening it.
+
 ## Request a release
 
 To ask to release a product, include `"release_changes":"What changed since production"` in its testing move. Put the name of the release on the first line. A Director agent with product access can open the request directly. Include a `release_source` link to the conversation or issue when useful. A [linked pull request's note](docs/odoo.md#merge-a-change-on-the-bed) supplies the heading when the release points to that change. The review shows the person who asked, when it was sent in the Client's time zone, the reason and the exact verified build. The request alone cannot start a release. The [acceptance rules](#what-cannot-be-undone-and-what-guards-it) apply to the exact build.

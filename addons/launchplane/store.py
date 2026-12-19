@@ -769,8 +769,8 @@ class RequestStore:
             if not description.single_instance or not declared.single_instance:
                 raise Refused("These private settings require a single-instance bot.")
             return description.bot_settings or INITIAL_BOT_SETTINGS
-        if not description.odoo or not description.odoo.production_secrets or declared.odoo != description.odoo:
-            raise Refused("Release the declared Odoo secret fields before changing their private bundle.")
+        if not description.odoo or not description.odoo.production_secrets or not declared.odoo:
+            raise Refused("Release an Odoo build that declares private fields before selecting a bundle.")
         return description.odoo_bundle
 
     @classmethod
@@ -964,8 +964,8 @@ class RequestStore:
         selected = product_description(row["accepted_description"])
         if selected.single_instance and not declared.single_instance:
             return "The product no longer declares a single-instance bot."
-        if selected.odoo and declared.odoo != selected.odoo:
-            return "The product's declared Odoo settings changed. Request the settings again after releasing them."
+        if selected.odoo and not declared.odoo:
+            return "The product no longer declares Odoo."
         return RELEASE_HELD if product["releases_held"] else None
 
     def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:

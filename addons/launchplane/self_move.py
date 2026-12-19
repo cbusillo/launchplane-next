@@ -475,7 +475,7 @@ class BedLanes(Lanes):
                 candidate,
                 description,
                 original,
-                required=odoo_settings and verdict != Verdict.COMMITTED and not witness.cancel_asked(),
+                required=description.odoo_bundle is not None and verdict != Verdict.COMMITTED and not witness.cancel_asked(),
             )
 
             wait, reopened = self.store.release_backup_wait(witness.generation)
