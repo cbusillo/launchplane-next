@@ -3,6 +3,7 @@ from collections.abc import Generator, Iterator
 from contextlib import ExitStack
 
 import pytest
+from _pytest.skipping import evaluate_condition
 
 from tests.backup_fixture import MANAGED_BED
 from tests.bed import odoo_exec, reset_worker_restart_budget, resolve_bed_clients
@@ -33,6 +34,26 @@ def pytest_make_collect_report() -> Generator[None, pytest.CollectReport, pytest
     return report
 
 
+def is_optional_skip(mark: pytest.Mark) -> bool:
+    return mark.args == (True,) and bool(mark.kwargs.get("optional_bed_fixture"))
+
+
+def required_skip_reason(item: pytest.Item) -> str | None:
+    if (mark := next(item.iter_markers("skip"), None)) is not None:
+        return str(mark.kwargs.get("reason", mark.args[0] if mark.args else "unconditional skip"))
+    for mark in item.iter_markers("skipif"):
+        if mark.kwargs.get("optional_bed_fixture"):
+            continue
+        conditions = (mark.kwargs["condition"],) if "condition" in mark.kwargs else mark.args
+        if not conditions:
+            return str(mark.kwargs.get("reason", "unconditional skip"))
+        for condition in conditions:
+            applies, reason = evaluate_condition(item, mark, condition)
+            if applies:
+                return reason
+    return None
+
+
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_makereport(
     item: pytest.Item, call: pytest.CallInfo[None]
@@ -40,13 +61,12 @@ def pytest_runtest_makereport(
     report = yield
     if managed_bed and report.skipped:
         reason = str(call.excinfo.value) if call.excinfo else None
-        optional = any(
-            mark.args == (True,) and mark.kwargs.get("optional_bed_fixture") and mark.kwargs.get("reason") == reason
-            for mark in item.iter_markers("skipif")
-        )
-        if not optional:
+        optional = any(is_optional_skip(mark) and mark.kwargs.get("reason") == reason for mark in item.iter_markers("skipif"))
+        required = required_skip_reason(item) if optional else None
+        if not optional or required is not None:
             report.outcome = "failed"
-            report.longrepr = f"Required test did not run on the managed bed: {report.longreprtext}"
+            detail = report.longreprtext if required is None else required
+            report.longrepr = f"Required test did not run on the managed bed: {detail}"
     return report
 
 

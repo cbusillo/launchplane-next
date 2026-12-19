@@ -213,6 +213,23 @@ def test_a_data_set_is_read_from_its_network_volume_and_database_together() -> N
     ]
 
 
+def test_a_refused_restore_delete_does_not_hide_a_later_successful_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = ContainerHost(RecordingDocker().as_client(), "test")
+    storage_reader = Mock(restore_attempts=Mock(return_value=["refused", "removed"]))
+    monkeypatch.setattr(host, "lane_storage", Mock(return_value=storage_reader))
+    monkeypatch.setattr(host, "read_for_move", Mock(return_value=OnHost([], [], [])))
+    monkeypatch.setattr(host, "fence_file_scrub", Mock())
+    delete = Mock(side_effect=[ContainerHostRefused("the database did not stop"), None])
+    monkeypatch.setattr(host, "delete_data_set", delete)
+    recorded = Mock()
+
+    removed = host.discard_restores("shop", "preview-4", GENERATION, on_result=recorded)
+
+    assert removed == {"removed"}
+    assert [call.args for call in recorded.call_args_list] == [("refused", "the database did not stop"), ("removed", None)]
+    assert delete.call_count == 2
+
+
 def test_an_unstamped_volume_keeps_its_unknown_owner_alongside_a_stamped_network() -> None:
     volume = {"Name": "retained", "Labels": DATA_SET_LABELS}
     stamped = network(True, QUIET_OPTIONS, labels=DATA_SET_LABELS | {"launchplane.generation": GENERATION})
