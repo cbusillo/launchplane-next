@@ -245,6 +245,8 @@ def main() -> int:
     )
     args = parser.parse_args()
     env = os.environ.copy()
+    nightly_reports = env.pop("LAUNCHPLANE_NIGHTLY_REPORTS", None) == "1"
+    command = shard_report_args(args.command, enabled=nightly_reports and not args.revoke)
     env.pop(BED_ADDRESSES, None)
     control = shlex.split(env.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
     scratch = shlex.split(env.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
@@ -272,7 +274,7 @@ def main() -> int:
 
     settings = deployed_settings(control, scratch, env, bed=bed, public_fixtures=args.public_fixtures)
     settings[BED_ADDRESSES] = env.get(BED_ADDRESSES, "")
-    return run_tests(control, env, settings, args.command)
+    return run_tests(control, env, settings, command)
 
 
 def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str], command: list[str]) -> int:
@@ -289,11 +291,7 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
         if command[:1] == ["--"]:
             command = command[1:]
         if command:
-            result = subprocess.run(  # noqa: S603
-                shard_report_args(command, enabled=env.get("LAUNCHPLANE_NIGHTLY_REPORTS") == "1"),
-                env=env | settings | {MANAGED_BED: "1"},
-                check=False,
-            )
+            result = subprocess.run(command, env=env | settings | {MANAGED_BED: "1"}, check=False)  # noqa: S603
             if result.returncode == 0:
                 from tests.bed import read_running
 
