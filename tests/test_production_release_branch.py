@@ -42,7 +42,10 @@ def executable(path: Path, code: str) -> None:
     path.chmod(0o755)
 
 
-def test_only_the_passed_main_commit_reaches_the_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("main_after_pull", ["unchanged", "advanced", "rewritten"])
+def test_only_the_passed_main_commit_reaches_the_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, main_after_pull: str
+) -> None:
     remote = tmp_path / "remote"
     remote.mkdir()
     git(remote, "init", "-b", "main")
@@ -58,6 +61,7 @@ def test_only_the_passed_main_commit_reaches_the_release(tmp_path: Path, monkeyp
     outside = commit(remote, "Outside main")
     git(remote, "branch", "outside", outside)
     git(remote, "switch", "main")
+    ahead = git(remote, "commit-tree", git(remote, "rev-parse", "HEAD^{tree}"), "-p", tip, "-m", "Main advances during pull")
 
     install = tmp_path / "install"
     runner = install / "deploy/odoo/offline-backups/runner"
@@ -108,6 +112,9 @@ case "$1:$*" in
     --config:*)
         if [[ -n ${MOVE_MARKER_AFTER_PULL:-} ]]; then
             git -C "$LAUNCHPLANE_RELEASE_GIT" update-ref refs/heads/bed-suite-passed "$MOVE_MARKER_AFTER_PULL"
+        fi
+        if [[ -n ${MAIN_AFTER_PULL:-} ]]; then
+            git -C "$LAUNCHPLANE_RELEASE_GIT" update-ref refs/heads/main "$MAIN_AFTER_PULL"
         fi
         ;;
     inspect:*launchplane.run-attempt*) printf '%s 42 3\n' "$PASSED" ;;
@@ -201,11 +208,16 @@ printf "LAUNCHPLANE_PRODUCTION_REVISION=%s\n" "$3" > "$LAUNCHPLANE_UPGRADE_DIREC
     monkeypatch.delenv("SIGN_IN_INTERRUPTED")
     executable(production.parent / "upgrade-offline", 'touch "$SELECTED.new"')
     (runner.parent / "public-lookup").unlink()
+    future = {"unchanged": tip, "advanced": ahead, "rewritten": outside}[main_after_pull]
+    monkeypatch.setenv("MAIN_AFTER_PULL", future)
     subprocess.run([release], check=True)  # noqa: S603
     assert visits.read_text().splitlines() == [passed, passed, passed, passed]
+    assert git(remote, "rev-parse", "main") == future
+    if main_after_pull == "rewritten":
+        assert not selected.exists()
+        return
     assert selected.read_text().strip() == passed
     assert not status.exists()
-    assert git(remote, "rev-parse", "main") == tip
     subprocess.run([runner / "upgrade-offline"], check=True)  # noqa: S603
     assert selected.with_suffix(".new").exists()
     assert (runner / "control-backup.py").read_bytes() == (production / "control-backup.py").read_bytes()
