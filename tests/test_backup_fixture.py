@@ -41,7 +41,11 @@ def test_reallocated_bed_refuses_a_stale_row(helper: str, monkeypatch: pytest.Mo
         return f"lp-tb300{role}\n2: eth0 inet 192.0.2.1/24 scope global eth0"
 
     monkeypatch.setattr(backup_fixture, "on_bed", observe)
-    monkeypatch.setattr(backup_fixture, "bed_dns_answers", lambda _server, _name: ["192.0.2.1"])
+
+    def resolve(_server: str, _name: str) -> list[str]:
+        return ["192.0.2.1"]
+
+    monkeypatch.setattr(backup_fixture, "bed_dns_answers", resolve)
     with pytest.raises(ValueError, match="different allocation label"):
         bed(300).verify()
 
