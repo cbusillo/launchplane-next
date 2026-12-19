@@ -109,7 +109,7 @@ class BedHost:
 
     @staticmethod
     def confirm_wrappers() -> None:
-        Bed.from_env(dict(os.environ)).verify()
+        Bed.from_env(dict(os.environ)).verify(control_deploy=odoo_directory())
 
     def preflight(self) -> None:
         if self.remote("hostname", "-s").strip() != self.node:
