@@ -12,6 +12,7 @@ from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
+from cryptography import x509
 from odoo import fields, models, sql_db
 from odoo.exceptions import AccessError, ValidationError
 from odoo.orm.registry import Registry
@@ -23,6 +24,7 @@ import launchplane.host_backup as host_backup
 from launchplane.act import OutsideWriterWaiting
 from launchplane.control_release import PRODUCT
 from launchplane.host_backup import BackupStatus
+from launchplane.host_tls import RENEW_BEFORE, ServerCertificate
 from launchplane.instance import DataSet, InstanceState, web_address_of
 from launchplane.judge import Condition, Standing, WebAddressJudged, Work
 from launchplane.proxy import public_lane_url
@@ -34,6 +36,7 @@ from .. import decisions, event_intake, home, inventory, preview_idle, reports, 
 from .. import models as lane_models
 from ..backups import Backup, BackupHealth, BackupReading
 from ..boundary import process_secrets
+from ..hosts import Host
 from ..inventory import InventoryAnswer, InventoryUnavailable, Snapshot
 from ..moves import Moves
 from ..reports import Product
@@ -42,6 +45,38 @@ from ..store import RequestStore
 
 
 class TestHome(TransactionCase):
+    def test_home_warns_for_the_server_certificate_and_clears_after_renewal(self) -> None:
+        row = self._external_host("release-host")
+        now = datetime.now(UTC)
+        expires_soon = now + timedelta(days=1)
+        expires_later = now + RENEW_BEFORE * 2
+        with TemporaryDirectory() as root:
+            credentials = Path(root) / "current"
+            credentials.mkdir()
+            (credentials / "cert.pem").write_bytes(b"client certificate")
+            (credentials / "executor.pem").write_bytes(b"executor certificate")
+            (credentials.parent / "renewal.json").write_text(json.dumps({"checked": now.isoformat()}))
+            host = Host(row.ids[0], "release-host", "tcp://release-host.test:2376", credentials)
+            with (
+                patch.object(inventory, "host_connection", return_value=host),
+                patch.object(x509, "load_pem_x509_certificate", return_value=SimpleNamespace(not_valid_after_utc=expires_later)),
+                patch.object(x509, "load_der_x509_certificate", return_value=SimpleNamespace(not_valid_after_utc=expires_later)),
+                patch.object(inventory, "server_certificate", return_value=ServerCertificate("", expires_soon, b"issuer")) as server,
+                patch.object(inventory, "read_snapshot", side_effect=InventoryUnavailable("Inventory offline")),
+            ):
+                warnings = self._dashboard().get("certificateWarnings", [])
+                self.assertEqual([warning["host"] for warning in warnings], [host.name])
+                self.assertIn("expires", warnings[0]["problem"])
+                server.return_value = ServerCertificate("", now + timedelta(days=5), b"issuer")
+                self.assertFalse(self._dashboard()["certificateWarnings"])
+                server.return_value = ServerCertificate("", expires_later, b"issuer")
+                (credentials.parent / "renewal.json").write_text(
+                    json.dumps({"checked": now.isoformat(), "error": "Renewal failed.", "due": expires_soon.isoformat()})
+                )
+                self.assertIn("Renewal failed.", self._dashboard()["certificateWarnings"][0]["problem"])
+                (credentials.parent / "renewal.json").write_text(json.dumps({"checked": now.isoformat()}))
+                self.assertFalse(self._dashboard()["certificateWarnings"])
+
     def test_watch_fixtures_show_both_days_without_overriding_production_home(self) -> None:
         with TemporaryDirectory() as temporary:
             day = Path(temporary) / "day"

@@ -304,8 +304,10 @@ worker=$(docker compose ps -q worker)
 port=$(docker compose port odoo 8069)
 if [[ -z $watch_slot ]]; then
     install -m 0644 launchplane-odoo.service /etc/systemd/system/launchplane-odoo.service
+    install -m 0644 launchplane-host-renewal.{service,timer} /etc/systemd/system/
     systemctl daemon-reload
-    systemctl enable launchplane-odoo.service
+    systemctl enable launchplane-odoo.service launchplane-host-renewal.timer
+    systemctl restart launchplane-host-renewal.timer
 fi
 port=${port/#0.0.0.0:/127.0.0.1:}
 curl --connect-timeout 2 --max-time 5 --retry 20 --retry-all-errors --retry-delay 1 -fsS "http://$port/web/health" >/dev/null
@@ -327,13 +329,6 @@ if [[ $production == 1 ]]; then
     test "$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://$port/launchplane/session")" = 401
     ./upgrade-offline --guard docker compose up -d --wait door
     printf 'Launchplane is installed at %s. Its door listens on guest port %s.\n' "$origin" "$((port_base + 8780))"
-else
-    for unit in launchplane-host-renewal.service launchplane-host-renewal.timer; do
-        install -m 0644 "$unit" /etc/systemd/system/
-    done
-    systemctl daemon-reload
-    systemctl enable launchplane-host-renewal.timer
-    systemctl restart launchplane-host-renewal.timer
 fi
 printf 'Odoo is serving on %s from %s.\n' "$port" "$candidate"
 web_name=$(docker inspect --format '{{.Name}}' "$web")

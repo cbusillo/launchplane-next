@@ -20,6 +20,10 @@ def installed_control(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         """if [[ $1 == -u ]]; then
     echo unlocked
 else
+    if [[ -f $MOUNT_ROOT/renewing ]]; then
+        [[ $5 != 0 ]] || exit 75
+        rm "$MOUNT_ROOT/renewing"
+    fi
     echo locked
 fi >> "$MOUNT_ROOT/locks"
 """,
@@ -57,6 +61,7 @@ case "$1:$*" in
     run:*"--entrypoint /venv/bin/python "*)
         printf 'pbs\n' >> "$MOUNT_ROOT/locks"
         if [[ -n ${RESTART_ON_EXEC:-} ]]; then touch "$MOUNT_ROOT/restarted"; fi
+        if [[ -n ${RENEW_DURING_BACKUP:-} ]]; then touch "$MOUNT_ROOT/renewing"; fi
         if [[ -n ${PBS_TASK:-} ]]; then
             if [[ " $* " == *" $PBS_TASK "* ]]; then exit 1; fi
             printf 'PBS task %s\n' "$PBS_TASK"
@@ -192,6 +197,19 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
         assert not (installed_control / "offline-backups/control-backup").exists()
     locks = (installed_control / "locks").read_text().splitlines()
     assert locks[locks.index("pbs") - 1 : locks.index("pbs") + 2] == ["unlocked", "pbs", "locked"]
+
+
+def test_completed_backup_is_rechecked_after_an_overlapping_renewal(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BACKUP_EXIT", "0")
+    monkeypatch.setenv("RENEW_DURING_BACKUP", "1")
+    monkeypatch.setenv("RESTART_ON_EXEC", "1")
+    candidate = "sha256:" + "2" * 64
+
+    result = upgrade("--release", candidate, "2" * 40, "42", str(pbs_control), os.environ["REVISION"])
+
+    assert result.returncode == 75
+    assert "The serving control or its data changed during the release backup." in result.stderr
+    assert "stop door" not in (pbs_control / "calls").read_text()
 
 
 def test_late_pbs_failure_is_observed_on_the_next_nightly_attempt(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:

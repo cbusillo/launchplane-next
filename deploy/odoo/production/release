@@ -36,7 +36,7 @@ install_units() {
     fi
     if [[ ! -f production/git-host.py ]]; then return; fi
     local unit target changed=false
-    for unit in production/launchplane-production-release.{service,timer}; do
+    for unit in production/launchplane-production-release.{service,timer} launchplane-host-renewal.{service,timer}; do
         target=/etc/systemd/system/${unit##*/}
         if ! cmp -s "$unit" "$target"; then
             install -m 0644 "$unit" "$target"
