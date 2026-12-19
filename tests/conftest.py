@@ -47,17 +47,6 @@ def required_skip_reason(item: pytest.Item) -> str | None:
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
-def pytest_runtest_setup(item: pytest.Item) -> Generator[None]:
-    if (
-        managed_bed
-        and any(is_optional_skip(mark) for mark in item.iter_markers("skipif"))
-        and (reason := required_skip_reason(item)) is not None
-    ):
-        pytest.fail(f"Required test did not run on the managed bed: {reason}", pytrace=False)
-    yield
-
-
-@pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_makereport(
     item: pytest.Item, call: pytest.CallInfo[None]
 ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
@@ -65,9 +54,11 @@ def pytest_runtest_makereport(
     if managed_bed and report.skipped:
         reason = str(call.excinfo.value) if call.excinfo else None
         optional = any(is_optional_skip(mark) and mark.kwargs.get("reason") == reason for mark in item.iter_markers("skipif"))
-        if not optional:
+        required = required_skip_reason(item) if optional else None
+        if not optional or required is not None:
             report.outcome = "failed"
-            report.longrepr = f"Required test did not run on the managed bed: {report.longreprtext}"
+            detail = report.longreprtext if required is None else required
+            report.longrepr = f"Required test did not run on the managed bed: {detail}"
     return report
 
 
