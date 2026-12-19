@@ -18,7 +18,7 @@ class BedPass(TypedDict):
 
 
 def check_pass(receipt: BedPass, revision: str, modules: Iterable[str]) -> None:
-    if receipt.keys() != BedPass.__required_keys__:
+    if receipt.keys() != BedPass.__annotations__.keys():
         raise ValueError("The bed receipt does not have the full-pass format.")
     if not re.fullmatch(r"[0-9a-f]{40}", receipt["revision"]) or receipt["revision"] != revision:
         raise ValueError("The bed receipt does not name its tested parent.")
