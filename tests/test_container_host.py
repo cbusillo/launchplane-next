@@ -1,9 +1,14 @@
 import json
+import time
 from collections.abc import Sequence
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from io import StringIO
 from ipaddress import IPv4Address
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from typing import NoReturn, cast
 from unittest.mock import Mock
 
@@ -11,11 +16,14 @@ import pytest
 from docker.errors import APIError, NotFound
 from requests import ReadTimeout, Response
 
-from launchplane import container_host, job_egress
+from launchplane import container_host, job_egress, overlay_copy, storage
+from launchplane.act import INVENTORY_SECONDS
+from launchplane.backup import BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost, PartStopped
 from launchplane.data_set import RULES_AS_READ, RULES_FILE, login_of
 from launchplane.docker_answers import (
     LANE_LABEL,
+    CommandResult,
     ContainerHostError,
     ContainerHostRefused,
     Listed,
@@ -564,6 +572,78 @@ def test_a_server_whose_logins_cannot_be_read_is_read_with_why_and_never_as_havi
     assert server.accepts_connections is True
     assert isinstance(server.unheld_logins, Unread)
     assert 'database "app" does not exist' in server.unheld_logins.why
+
+
+def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    docker = RecordingDocker()
+    host = ContainerHost(docker.as_client(), "test", storage_root=str(storage.DATA), restricted=True)
+    start = time.monotonic()
+    host.inventory_deadline = start + INVENTORY_SECONDS
+    budget = INVENTORY_SECONDS - container_host.ADDRESS_CHECK_RESERVE_SECONDS
+    elapsed = 0.0
+    late_probe = Event()
+
+    def read_storage(_client: object, _container: str, command: list[str]) -> CommandResult:
+        nonlocal elapsed
+        elapsed += budget * 0.6
+        action, _, *arguments = command[3:]
+        captured = StringIO()
+        with redirect_stdout(captured):
+            overlay_copy.main([action, str(tmp_path), *arguments])
+        return CommandResult(0, captured.getvalue().strip())
+
+    def ask_database(database: DataSetDatabase, _held: set[str]) -> DataSetDatabase:
+        if elapsed >= budget:
+            late_probe.wait(timeout=1)
+        return database.model_copy(update={"accepts_connections": True, "unheld_logins": ()})
+
+    volumes: list[dict[str, object]] = []
+    folders = (("serving", "plain", "shop/testing"), ("unowned", "plain", "another/testing"), ("copy", "view", "shop/testing"))
+    for name, view, owner in folders:
+        folder = tmp_path / name
+        (folder / view).mkdir(parents=True)
+        (folder / "owner").write_text(owner)
+        volumes.append(
+            {
+                "Name": name,
+                "Driver": "local",
+                "Labels": DATA_SET_LABELS | {"launchplane.data-set": name},
+                "Options": {"type": "none", "o": "bind", "device": str(storage.DATA / name / view / "database")},
+            }
+        )
+    source = tmp_path / "refresh-fixture"
+    (source / "plain").mkdir(parents=True)
+    facts = BackupFacts(
+        product="shop",
+        lane="production",
+        data_set="original",
+        generation=GENERATION,
+        build="shop:a",
+        settings_revision="fixture",
+        files=False,
+    )
+    (source / "restore.json").write_text(storage.snapshot_record(Snapshot("original", "123", datetime.now(UTC), facts)))
+    (tmp_path / "copy" / "parts").write_text("database")
+    running_database = DataSetDatabase(container=DATABASE, state=InstanceState.RUNNING, networks=())
+    serving = DataSet(
+        product="shop", lane="testing", data_set="serving", volumes=("serving",), networks=(), databases=(running_database,)
+    )
+    unowned = serving.model_copy(update={"data_set": "unowned", "volumes": ("unowned",), "databases": ()})
+    copied = unowned.model_copy(update={"data_set": "copy", "volumes": ("copy",), "copy_of": source.name})
+    monkeypatch.setattr(container_host, "time", SimpleNamespace(monotonic=lambda: start + elapsed))
+    monkeypatch.setattr(container_host, "on_host_from", Mock(return_value=OnHost([], [], [serving, unowned, copied])))
+    monkeypatch.setattr(host, "list_marked", Mock(side_effect=[[], {"Volumes": volumes}]))
+    monkeypatch.setattr(storage, "command_by_name", read_storage)
+    monkeypatch.setattr(host, "asked", ask_database)
+    try:
+        serving_read, unowned_read, copy_read = host.read().data_sets
+    finally:
+        late_probe.set()
+
+    assert serving_read.storage_ready and not unowned_read.storage_ready
+    assert copy_read.storage_ready and copy_read.overlay_state == "mounted" and copy_read.testing_copy
+    assert serving_read.databases[0].accepts_connections
+    assert serving_read.databases[0].unheld_logins == ()
 
 
 def test_a_server_that_does_not_accept_connections_is_not_asked_for_its_logins() -> None:

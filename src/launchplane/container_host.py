@@ -125,11 +125,12 @@ from launchplane.job_egress import (
     routes_for,
 )
 from launchplane.outside_writer import RETURNED_SUFFIX
+from launchplane.overlay_copy import FolderRead, uses_restore_receipt
 from launchplane.secret_scan import CONFIG as SCANNER_CONFIG
 from launchplane.secret_scan import COPY_CONFIG, COPY_MODULE, COPY_SCANNER, GITLEAKS
 from launchplane.sizing import MIB, MILLICPU, SIZE_LABEL, Limit, room_after_reserve
 from launchplane.steps import CloneDataSet, Initialize, OverlayStep, RestoreDataSet, Update
-from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_storage_on
+from launchplane.storage import DATA, OVERLAY_IMAGE, SCRUB_PATH, STORAGE_PATHS, Storage, read_snapshot, read_storage_on
 from launchplane.telling import NOBODY, Said, Witness
 from launchplane.test_settings import TestEndpoint
 
@@ -588,22 +589,32 @@ class ContainerHost:
         listed = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
         options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
         try:
+            if self.restricted and self.inventory_deadline is not None:
+                observed = self.lane_storage().inventory_folders(found)
+                return [self.read_folder_data(item, options, row) for item, row in zip(found, observed, strict=True)]
             return [self.read_folder_data(item, options) for item in found]
         except ContainerHostError as error:
             return [item.model_copy(update={"storage_error": str(error)}) for item in found]
 
-    def read_folder_data(self, data: DataSet, options: dict[str, dict[str, str] | None]) -> DataSet:
+    def read_folder_data(
+        self, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead | None = None
+    ) -> DataSet:
         storage = self.lane_storage()
         source = data.copy_of or data.data_set
-        restored = source.startswith(("refresh-", "preview-")) and storage.restored_snapshot(source) is not None
-        if data.copy_of is None:
-            ready = storage.owner(source) == f"{data.product}/{data.lane}"
-            state = None
+        if observed is None:
+            restored = uses_restore_receipt(source) and storage.restored_snapshot(source) is not None
+            owner = storage.owner(source) if data.copy_of is None else ""
+            state = None if data.copy_of is None else storage.overlay("state", source, data.data_set).strip()
+            observed = FolderRead(owner, state, "")
         else:
-            state = storage.overlay("state", source, data.data_set).strip()
-            ready = state in ("mounted", "plain")
+            restored = read_snapshot(observed.receipt) is not None
+        ready = observed.owner == f"{data.product}/{data.lane}" if data.copy_of is None else observed.state in ("mounted", "plain")
         return data.model_copy(
-            update={"storage_ready": ready and self.volumes_match(data, options), "overlay_state": state, "testing_copy": restored}
+            update={
+                "storage_ready": ready and self.volumes_match(data, options),
+                "overlay_state": observed.state,
+                "testing_copy": restored,
+            }
         )
 
     # A build that names a digest is the image the host has for that digest, whatever the instance's label says.
