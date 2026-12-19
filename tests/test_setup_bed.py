@@ -285,21 +285,23 @@ def test_inventory_report_keeps_findings_and_route_error_for_an_unread_lane(
     lane = {
         "product": "ledger",
         "lane": "testing",
-        "condition": "could not be read",
         "findings": [
-            {"subject": "db", "sentence": "Database readiness was not checked"},
-            {"subject": "db", "sentence": "Login check missed its deadline"},
+            {"subject": "db", "sentence": "Database readiness was not checked", "shown": "wrong"},
+            {"subject": "db", "sentence": "Login check missed its deadline", "shown": "could not be read"},
         ],
     }
     route = {"web_address": "testing.ledger.test", "standing": "could not be read", "error": "The route probe did not finish"}
     body = {"read_at": "2026-12-19T10:00:00Z", "lanes": [lane], "web_addresses": [route]}
-    monkeypatch.setattr(bed, "ask", Mock(return_value=(200, body)))
-    readings = iter((10.0, 10.0, 12.5))
-    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=lambda: next(readings)))
+    unavailable = {"error": "The inventory deadline expired"}
+    monkeypatch.setattr(bed, "ask", Mock(side_effect=[(503, unavailable), (200, body)]))
+    readings = iter((10.0, 10.0, 11.2, 11.3, 13.8))
+    monkeypatch.setattr(bed, "time", SimpleNamespace(monotonic=lambda: next(readings), sleep=Mock()))
 
     assert bed.read_running() == body
     for detail in (
         "2.500",
+        "1.200",
+        unavailable["error"],
         "ledger/testing",
         "Database readiness was not checked",
         "Login check missed its deadline",

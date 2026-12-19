@@ -21,7 +21,7 @@ from uuid import uuid4
 
 import pytest
 
-from launchplane.judge import Condition, Standing
+from launchplane.judge import Shown, Standing
 from launchplane.proxy import PRODUCT_HTTPS_PORT
 from tests.backup_fixture import BED_ADDRESSES, BED_BEARER_FILE, Bed
 from tests.watch import control_data_command
@@ -346,7 +346,7 @@ def report_unread_inventory(body: dict[str, Any], seconds: float) -> None:
     findings = {
         f"{lane['product']}/{lane['lane']}": lane["findings"]
         for lane in body.get("lanes", ())
-        if lane["condition"] == Condition.UNREAD
+        if any(finding["shown"] == Shown.UNREAD for finding in lane["findings"])
     }
     routes = {
         route["web_address"]: route["error"] for route in body.get("web_addresses", ()) if route["standing"] == Standing.UNREAD
@@ -377,6 +377,7 @@ def read_running(*, complete: bool = False, seconds: float = 60) -> dict[str, An
                 return body
             assert status in (200, 503), body
             problem = str(body["host_errors"] if status == 200 else body)
+        _logger.warning("Bed inventory attempt took %.3f s: %s", time.monotonic() - started, problem)
         time.sleep(0.1)
     raise AssertionError(f"Could not read the bed inventory: {problem}")
 
