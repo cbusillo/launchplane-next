@@ -33,7 +33,7 @@ git -C "$source" archive "$revision" deploy/odoo | tar -xf - -C "$previous" --st
 ./upgrade-offline --guard bash -euc "$(cat <<'INSTALL'
     install -d "$2"
     install -m 0755 "$1/deploy/odoo/upgrade-offline" "$2/"
-    install -m 0644 "$1"/deploy/odoo/production/{quiet.yaml,host_files.py,control-backup.py} "$2/"
+    install -m 0644 "$1"/deploy/odoo/production/{quiet.yaml,host_files.py,control-backup.py,bed_pass.py} "$2/"
     install -m 0644 "$1/src/launchplane/git_host.py" "$2/git-host.py"
     rm -rf "$2/previous"
     mv "$3" "$2/previous"
