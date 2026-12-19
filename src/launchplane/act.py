@@ -49,6 +49,7 @@ from launchplane.judge import (
     judge,
     web_addresses_judged,
 )
+from launchplane.odoo import DestinationCheck
 from launchplane.product import Product, ProductError
 from launchplane.proxy import CONTROL_HEALTH_PATH, POLL_SECONDS, CheckFailed, ProxyError, TraefikProxy
 from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
@@ -316,6 +317,10 @@ def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.U
     ran = host.run_once(action, by)
     if ran.succeeded:
         return None
+    if action.private_destination:
+        return steps.UpdateRefused(
+            action.container, f"The private check for {action.private_destination} did not confirm the production destination."
+        )
     prefix = "The testing service check, run in " if action.testing_endpoints else DATA_UPDATE_EXIT
     why = f"{prefix}{action.container}, ended with code {ran.exit_code}."
     return steps.UpdateRefused(action.container, plan.failure_report(why, "\n".join(ran.output.splitlines()[-LOG_TAIL_LINES:])))
@@ -677,6 +682,8 @@ class Lanes:
         forward: Callable[[], str | None] | None = None,
         public_address: str | None = None,
         check_website: bool = True,
+        destination_checks: dict[str, DestinationCheck] | None = None,
+        settings_only: bool = False,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
@@ -732,6 +739,8 @@ class Lanes:
                 rollback_verified=rollback_verified,
                 public_address=public_address,
                 check_website=check_website,
+                destination_checks=destination_checks or {},
+                settings_only=settings_only,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:

@@ -56,9 +56,22 @@ def candidate_step(move: Move, copy: DataSet) -> steps.Action | Stop:
     if candidate is not None:
         step = plan.switch_or_check(replace(move, judged=judged), candidate)
         return replace(step, first_process=True) if isinstance(step, steps.Check) else step
-    if not move.product.update or any(isinstance(each, steps.Update) for each in move.done):
-        return steps.StartInstance(move.target, move.fresh.container, use, move.generation)
-    return steps.Update(move.target, f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}", use, move.product.update, move.generation)
+    completed = {event.private_destination for event in move.done if isinstance(event, steps.Update)}
+    if move.product.update and not move.settings_only and None not in completed:
+        return steps.Update(move.target, f"{move.fresh.container}{MODULE_UPDATE_SUFFIX}", use, move.product.update, move.generation)
+    if odoo := move.product.odoo:
+        for number, (name, check) in enumerate(move.destination_checks.items()):
+            if name not in completed:
+                return steps.Update(
+                    move.target,
+                    f"{move.fresh.container}-destination-{number}",
+                    use,
+                    odoo.verify_production_destination(check),
+                    move.generation,
+                    testing_endpoints=(check.endpoint,) if check.endpoint else (),
+                    private_destination=name,
+                )
+    return steps.StartInstance(move.target, move.fresh.container, use, move.generation)
 
 
 # What the release started on the copy goes first, through the gate, and the copy's server stops. Then the lane comes

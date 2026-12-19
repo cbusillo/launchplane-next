@@ -4,18 +4,53 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 from odoo.tests import TransactionCase
 
+from launchplane.act import Stopped
+from launchplane.container_host import ContainerHost
+from launchplane.instance import LaneBuild
+from launchplane.odoo import DestinationCheck
+from launchplane.product import Product
 from launchplane.record import Refused
 
 from .. import operations
 from ..production_secrets import Entry, store_bundle
+from ..self_move import BedLanes
 
 
 class TestProductionSecrets(TransactionCase):
+    def test_only_changed_destinations_require_a_product_check(self) -> None:
+        declared = DestinationCheck(model="fixture.account", method="action_verify_account")
+        product = Product.model_validate(
+            {
+                "database": {"image": "postgres:18"},
+                "odoo": {
+                    "repository": "fixture/product",
+                    "workflow": "build.yml",
+                    "image": "ghcr.io/fixture/product",
+                    "addons_path": ["/odoo/addons"],
+                    "modules": ["base"],
+                    "attachment": "fixture",
+                    "sha256": "a" * 64,
+                    "production_secrets": ["account", "legacy", "read-key"],
+                    "production_destinations": {"account": declared, "legacy": None},
+                },
+                "odoo_bundle": "next",
+            }
+        )
+        previous = product.model_copy(update={"odoo_bundle": "prior"})
+        target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
+        host = Mock(spec=ContainerHost)
+        old = {"account": b"start", "legacy": b"same", "read-key": b"old"}
+        new = {"account": b"next", "legacy": b"same", "read-key": b"changed"}
+        host.odoo_private_values.side_effect = [old, new, old, new | {"legacy": b"other"}]
+        self.assertEqual(BedLanes.odoo_destination_checks(host, target, product, previous, required=True), {"account": declared})
+        with cast(TestCase, self).assertRaisesRegex(Stopped, "read-only check .* legacy"):
+            BedLanes.odoo_destination_checks(host, target, product, previous, required=True)
+
     def test_replacing_one_value_keeps_the_previous_bundle_and_copies_unchanged_values(self) -> None:
         names = frozenset({"payment-token", "payment-key"})
         with TemporaryDirectory() as folder:

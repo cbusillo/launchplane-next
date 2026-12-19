@@ -213,6 +213,8 @@ class Run:
     size_mark: str | None = None
     bot_settings: str | None = None
     events: bool = False
+    odoo_bundle: str | None = None
+    odoo_secret_names: tuple[str, ...] = ()
 
 
 # `run` is filled in from the product's description by the call that moves the lane.
