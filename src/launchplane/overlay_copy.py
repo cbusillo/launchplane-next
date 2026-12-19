@@ -377,9 +377,12 @@ def prepare_native(overlay: Overlay, owner: str, parts: list[str]) -> None:
 def copy_state(overlay: Overlay) -> str:
     if (overlay.attempt / "sealed").exists():
         parts = parts_of(overlay)
-        receipts = [json.loads(part.receipt.read_text()) for part in parts if part.receipt.is_file()]
-        if parts and len(receipts) == len(parts) and all(receipt["finished"] for receipt in receipts):
-            return "merged"
+        try:
+            receipts = [json.loads(part.receipt.read_text()) for part in parts if part.receipt.is_file()]
+            if parts and len(receipts) == len(parts) and all(receipt["finished"] for receipt in receipts):
+                return "merged"
+        except (ValueError, KeyError, TypeError) as error:
+            raise CopyError("The data set's merge receipt could not be read.") from error
         return "sealed"
     if (overlay.attempt / "plain").is_file():
         return "plain"
@@ -551,6 +554,7 @@ class FolderRead:
     owner: str
     state: str | None
     receipt: str
+    error: str | None = None
 
 
 def folder_owner(folder: Path) -> str:
@@ -576,6 +580,13 @@ def read_folder(directory: Path, source: str, destination: str | None) -> Folder
     if source == destination:
         raise CopyError("The overlay cannot copy a data set onto itself.")
     return FolderRead("", copy_state(Overlay(folder / "plain", directory / destination)), receipt)
+
+
+def read_inventory_folder(directory: Path, source: str, destination: str | None) -> FolderRead:
+    try:
+        return read_folder(directory, source, destination)
+    except (CopyError, OSError, UnicodeError) as error:
+        return FolderRead("", None, "", str(error))
 
 
 def operate_folder(command: str, directory: Path, source: str, destination: str, details: list[str]) -> None:
@@ -624,7 +635,7 @@ def main(arguments: list[str]) -> None:
     directory = Path(root)
     if command == "inventory" and len(details) == 1:
         locations: list[tuple[str, str | None]] = json.loads(details[0])
-        print(json.dumps([asdict(read_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
+        print(json.dumps([asdict(read_inventory_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
         return
     if command in FOLDER_COMMANDS:
         operate_folder(command, directory, source, destination, details)

@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 from launchplane.act import (
     ROUTES_ONLY,
     Cancelled,
+    CouldNotPutBack,
     HostBackupWaiting,
     Lanes,
     NeedsOperator,
@@ -894,26 +895,58 @@ class BedLanes(Lanes):
     ) -> MoveResult:
         if is_control(target.product, target.lane):
             raise Stopped("Launchplane releases through the nightly-qualified production release.")
-        preview = bool(PREVIEW.fullmatch(target.lane))
-        if (
-            preview
-            and witness.cancel_asked()
-            and (result := self.cancel_unregistered_preview(target, generation, attempt, witness)) is not None
-        ):
-            return result
+        if PREVIEW.fullmatch(target.lane):
+            return self.move_preview(target, generation, attempt, witness)
         self.store.check_writer_host(target.product)
         if target.lane == "production":
             accepted = self.store.accepted_release(generation)
             if accepted is None:
                 raise Stopped("Production needs a recorded Client decision bound to its verified backup.")
             return self.moved_backup_only(target, accepted, witness) or self.accepted_move(target, accepted, witness)
-        if (
-            preview
-            and not witness.cancel_asked()
-            and (result := self.prepare_preview(target, generation, attempt, witness)) is not None
-        ):
-            return result
-        return super().move(target, generation, attempt, witness, recover_first=preview and target.published)
+        return super().move(target, generation, attempt, witness)
+
+    def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
+        try:
+            if (
+                witness.cancel_asked()
+                and (result := self.cancel_unregistered_preview(target, generation, attempt, witness)) is not None
+            ):
+                return result
+            self.store.check_writer_host(target.product)
+            if not witness.cancel_asked() and (result := self.prepare_preview(target, generation, attempt, witness)) is not None:
+                return result
+            return super().move(target, generation, attempt, witness, recover_first=target.published)
+        except (Cancelled, CouldNotPutBack) as error:
+            removed, _ = self.discard_preview_restores(target.product, target.lane, generation, witness, putting_back=True)
+            if isinstance(error, Cancelled):
+                error.put_back.data_sets_kept = [name for name in error.put_back.data_sets_kept if name not in removed]
+            raise
+
+    def discard_preview_restores(
+        self, product: str, lane: str, generation: str, by: Witness, *, putting_back: bool = False
+    ) -> tuple[set[str], list[str]]:
+        refusals: list[str] = []
+        if self.scratch.storage is None:
+            return set(), refusals
+        by.hold()
+        if self.gate(by).verdict(web_address_of(product, lane), generation).verdict is Verdict.COMMITTED:
+            return set(), refusals
+
+        def tell_result(name: str, reason: str | None) -> None:
+            deletion = f"delete restored data set {name}"
+            if reason is not None:
+                refusals.append(f"The restored data set {name} was kept: {reason}")
+                by.tell(deletion, reason)
+            else:
+                by.tell(f"{deletion}{TO_PUT_BACK}" if putting_back else deletion, None)
+
+        try:
+            removed: set[str] = self.scratch.discard_restores(product, lane, generation, on_result=tell_result)
+        except ContainerHostRefused as error:
+            refusals.append(str(error))
+            by.tell("read the preview restores", str(error))
+            removed = set()
+        return removed, refusals
 
     def cancel_unregistered_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         address = web_address_of(target.product, target.lane)
@@ -1277,15 +1310,7 @@ class BedLanes(Lanes):
             move = self.release(judged, done, target, product, generation, attempt, witness)
             return own_part_step(move, repairs=True) or put_back_or_what_is_left(judged, generation)
 
-        try:
-            return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
-        except Cancelled as cancelled:
-            if self.scratch.storage is not None:
-                removed = self.scratch.discard_restores(target.product, target.lane, generation)
-                cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
-                for name in sorted(removed):
-                    witness.tell(f"delete restored data set {name}{TO_PUT_BACK}", None)
-            raise
+        return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
 
     @override
     def abandon(self, product: str, lane: str, generation: str) -> str | None:
@@ -1341,7 +1366,11 @@ class BedLanes(Lanes):
                 ):
                     left.append(problem)
                 return left
-        return super().clean_up(product, lane, generation, attempt, by, logins=logins)
+        left = super().clean_up(product, lane, generation, attempt, by, logins=logins)
+        if PREVIEW.fullmatch(lane):
+            _, refusals = self.discard_preview_restores(product, lane, generation, by)
+            left.extend(refusals)
+        return left
 
     def restore_stopped_bot(self, production: Lanes, name: str, generation: str, by: Witness) -> str | None:
         original, _ = self.store.release_recovery(generation)

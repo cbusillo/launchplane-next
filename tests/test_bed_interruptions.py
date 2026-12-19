@@ -164,7 +164,7 @@ def builds_of(lane: Lane) -> list[str]:
 def data_sets_of(lane: Lane) -> list[str]:
     return [
         each["data_set"]
-        for each in read_running(complete=True)["data_sets"]
+        for each in read_running(complete_parts=True)["data_sets"]
         if (each["product"], each["lane"]) == (lane.product, lane.lane)
     ]
 

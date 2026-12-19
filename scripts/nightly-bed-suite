@@ -32,7 +32,9 @@ fi
 run=$(mktemp -d "$nightly/nightly-run-XXXXXXXX")
 printf 'Nightly full bed suite for %s\n' "$sha" > "$run/asked.md"
 export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/registry.env"
-unset CHECK_TESTS
+export LAUNCHPLANE_EXECUTOR_PROOF=1
+unset CHECK_TESTS PYTEST_ADDOPTS
+uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha"
 out="$watch/launchplane-next-$(git rev-parse --short HEAD)-${run:t}"
 if ! OUT_TAG=${run:t} NO_CHECKER=1 LAUNCHPLANE_NIGHTLY_REPORTS=1 uv run python -m tests.bed_booking prox-main /bin/zsh -es -- \
     "$watch/run-check.sh" "$checkout" "$run/asked.md" "$nightly/beds.txt" <<'BOOKED' || [[ ! -s "$out/DONE" ]]; then
@@ -61,7 +63,7 @@ if [[ $(git rev-parse HEAD) != "$sha" ]] || ! git diff --quiet "$sha"; then
     echo "FAILED $sha: the tested checkout changed during qualification."
     exit 1
 fi
-record=$(uv run python -m tests.nightly_results "$out" "$sha" "${run:t}")
+record=$(uv run python -m tests.nightly_results "$out" "$run/collection.json" "$sha" "${run:t}")
 blob=$(printf '%s\n' "$record" | git hash-object -w --stdin)
 tree=$(printf '100644 blob %s\tbed-suite-pass\n' "$blob" | git mktree)
 parents=(-p "$sha")
