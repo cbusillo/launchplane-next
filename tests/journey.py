@@ -18,7 +18,16 @@ from launchplane.guest_backup import Archive
 from launchplane.instance import web_address_of
 from launchplane.odoo import SERVER
 from tests.backup_fixture import people_site, require_clean_bed
-from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, on_scratch, read_page, request_ended
+from tests.bed import (
+    CONTROL_SHELL,
+    LAUNCHPLANE_URL,
+    SCRATCH_SHELL,
+    bed_addresses,
+    on_scratch,
+    read_page,
+    request_ended,
+    resolve_bed_clients,
+)
 from tests.bed_odoo import retire_with_its_data
 from tests.journey_api import JourneyAPI, Receipt, oid, ticket
 from tests.journey_git import FixtureGit, wait_for
@@ -427,7 +436,7 @@ def main() -> None:
         return
     for signum in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(signum, stop_run)
-    with host.booking():
+    with host.booking(), resolve_bed_clients(bed_addresses()):
         if args.retry_package_cleanup:
             retry_package_cleanup(github, settings, args.retry_package_cleanup, receipt)
             return

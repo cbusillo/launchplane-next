@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shlex
 import shutil
@@ -12,7 +13,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from launchplane.guest_backup import HEAVY_TASKS, Archive
-from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, odoo_directory, on_control, on_scratch
+from tests.backup_fixture import Bed
+from tests.bed import CONTROL_SHELL, LAUNCHPLANE_URL, SCRATCH_SHELL, odoo_directory, on_control
 from tests.bed_booking import book_beds
 from tests.journey_api import Receipt
 
@@ -105,16 +107,9 @@ class BedHost:
         if self.lock is None or self.lock.poll() is not None:
             raise RuntimeError("The nightly bed lock is no longer held.")
 
-    def confirm_wrappers(self) -> None:
-        command = "hostname -s; hostname -I"
-        installed = shlex.quote(f"{odoo_directory()}/.env")
-        control = f"if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' {installed} 2>/dev/null; then exit 1; fi; {command}"
-        name = f"lp-tb{self.cc}"
-        for host, proof in ((name, on_control(control)), (f"{name}-host", on_scratch(command))):
-            lines = proof.splitlines()
-            address = socket.gethostbyname(f"{host}.{self.settings['guest_domain']}")
-            if len(lines) != 2 or lines[0] != host or address not in lines[1].split():
-                raise RuntimeError("The assigned helper did not identify the booked bed.")
+    @staticmethod
+    def confirm_wrappers() -> None:
+        Bed.from_env(dict(os.environ)).verify(control_deploy=odoo_directory())
 
     def preflight(self) -> None:
         if self.remote("hostname", "-s").strip() != self.node:
