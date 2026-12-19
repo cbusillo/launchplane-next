@@ -377,9 +377,12 @@ def prepare_native(overlay: Overlay, owner: str, parts: list[str]) -> None:
 def copy_state(overlay: Overlay) -> str:
     if (overlay.attempt / "sealed").exists():
         parts = parts_of(overlay)
-        receipts = [json.loads(part.receipt.read_text()) for part in parts if part.receipt.is_file()]
-        if parts and len(receipts) == len(parts) and all(receipt["finished"] for receipt in receipts):
-            return "merged"
+        try:
+            receipts = [json.loads(part.receipt.read_text()) for part in parts if part.receipt.is_file()]
+            if parts and len(receipts) == len(parts) and all(receipt["finished"] for receipt in receipts):
+                return "merged"
+        except (ValueError, KeyError, TypeError) as error:
+            raise CopyError("The data set's merge receipt could not be read.") from error
         return "sealed"
     if (overlay.attempt / "plain").is_file():
         return "plain"

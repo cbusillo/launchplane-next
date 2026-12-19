@@ -646,7 +646,7 @@ def test_slow_storage_round_trips_leave_time_to_read_the_database(tmp_path: Path
     assert serving_read.databases[0].unheld_logins == ()
 
 
-@pytest.mark.parametrize("failure", ["invalid receipt", "unread folder"])
+@pytest.mark.parametrize("failure", ["invalid receipt", "unread folder", "invalid merge receipt"])
 def test_one_unread_folder_keeps_the_other_storage_observation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
@@ -667,7 +667,15 @@ def test_one_unread_folder_keeps_the_other_storage_observation(
             }
         )
         items.append(DataSet(product="shop", lane="testing", data_set=name, volumes=(name,), networks=(), databases=()))
-    (tmp_path / "refresh-bad" / "restore.json").write_bytes(b"invalid receipt" if failure == "invalid receipt" else bytes([255]))
+    bad = tmp_path / "refresh-bad"
+    if failure == "invalid merge receipt":
+        (bad / "parts").write_text("database")
+        (bad / "sealed").touch()
+        (bad / "database").mkdir()
+        (bad / "database" / "merge.json").write_text("invalid merge receipt")
+        items[0] = items[0].model_copy(update={"copy_of": "healthy"})
+    else:
+        (bad / "restore.json").write_bytes(b"invalid receipt" if failure == "invalid receipt" else bytes([255]))
 
     def read_folders(_client: object, _container: str, command: list[str]) -> CommandResult:
         action, _, *arguments = command[3:]
@@ -675,7 +683,7 @@ def test_one_unread_folder_keeps_the_other_storage_observation(
         try:
             with redirect_stdout(captured):
                 overlay_copy.main([action, str(tmp_path), *arguments])
-        except (OSError, ValueError) as error:
+        except (overlay_copy.CopyError, OSError, ValueError) as error:
             return CommandResult(1, str(error))
         return CommandResult(0, captured.getvalue())
 

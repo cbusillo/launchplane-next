@@ -190,7 +190,8 @@ class Storage:
             try:
                 observations.extend(self.read_inventory_group(group))
             except ContainerHostError as error:
-                observations.extend(FolderRead("", None, "", str(error)) for _ in group)
+                observations.extend(FolderRead("", None, "", str(error)) for _ in found[len(observations) :])
+                break
         return observations
 
     def read_inventory_group(self, group: tuple[DataSet, ...]) -> list[FolderRead]:

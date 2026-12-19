@@ -589,7 +589,10 @@ class ContainerHost:
         listed = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
         options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
         if self.restricted and self.inventory_deadline is not None:
-            observed = self.lane_storage().inventory_folders(found)
+            try:
+                observed = self.lane_storage().inventory_folders(found)
+            except ContainerHostError as error:
+                return [item.model_copy(update={"storage_ready": False, "storage_error": str(error)}) for item in found]
             return [self.read_folder_data(item, options, row) for item, row in zip(found, observed, strict=True)]
         return [self.read_folder_data(item, options) for item in found]
 
