@@ -23,6 +23,7 @@ from tests.backup_fixture import (
     people_site,
     require_clean_bed,
 )
+from tests.nightly_results import shard_report_args
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
@@ -288,7 +289,11 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
         if command[:1] == ["--"]:
             command = command[1:]
         if command:
-            result = subprocess.run(command, env=env | settings | {MANAGED_BED: "1"}, check=False)  # noqa: S603
+            result = subprocess.run(  # noqa: S603
+                shard_report_args(command, enabled=env.get("LAUNCHPLANE_NIGHTLY_REPORTS") == "1"),
+                env=env | settings | {MANAGED_BED: "1"},
+                check=False,
+            )
             if result.returncode == 0:
                 from tests.bed import read_running
 
