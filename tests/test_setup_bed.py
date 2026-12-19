@@ -265,6 +265,35 @@ def test_required_skips_disqualify_setup_but_a_missing_dedicated_fixture_does_no
 
 
 @pytest.mark.parametrize(
+    ("required_mark", "status"),
+    [
+        ("pytest.mark.skipif('True', reason='required fixture unavailable')", pytest.ExitCode.TESTS_FAILED),
+        ("pytest.mark.skip(reason='required fixture unavailable')", pytest.ExitCode.TESTS_FAILED),
+        ("pytest.mark.skipif('False', reason='required fixture unavailable')", pytest.ExitCode.OK),
+    ],
+)
+def test_case_optional_skip_cannot_hide_a_required_module_skip(tmp_path: Path, required_mark: str, status: pytest.ExitCode) -> None:
+    fixture = tmp_path / "test_required_module.py"
+    fixture.write_text(
+        "import pytest\n"
+        "from tests.bed import optional_bed_fixture\n"
+        f"pytestmark = {required_mark}\n"
+        "@optional_bed_fixture(True, reason='dedicated fixture unavailable')\n"
+        "def test_fixture():\n"
+        "    pytest.fail('unavailable fixture ran')\n"
+    )
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "--confcutdir", str(tmp_path), str(fixture)]
+    env = os.environ | {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTEST_ADDOPTS": "",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        MANAGED_BED: "1",
+    }
+    result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)  # noqa: S603
+    assert result.returncode == status, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
     ("allocated", "has_pending", "restores"),
     [
         pytest.param(True, True, True, id="restore-pending-before-deploy"),
@@ -347,32 +376,3 @@ def test_inventory_report_keeps_findings_and_route_error_for_an_unread_lane(
         route["error"],
     ):
         assert detail in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("required_mark", "status"),
-    [
-        ("pytest.mark.skipif('True', reason='required fixture unavailable')", pytest.ExitCode.TESTS_FAILED),
-        ("pytest.mark.skip(reason='required fixture unavailable')", pytest.ExitCode.TESTS_FAILED),
-        ("pytest.mark.skipif('False', reason='required fixture unavailable')", pytest.ExitCode.OK),
-    ],
-)
-def test_case_optional_skip_cannot_hide_a_required_module_skip(tmp_path: Path, required_mark: str, status: pytest.ExitCode) -> None:
-    fixture = tmp_path / "test_required_module.py"
-    fixture.write_text(
-        "import pytest\n"
-        "from tests.bed import optional_bed_fixture\n"
-        f"pytestmark = {required_mark}\n"
-        "@optional_bed_fixture(True, reason='dedicated fixture unavailable')\n"
-        "def test_fixture():\n"
-        "    pytest.fail('unavailable fixture ran')\n"
-    )
-    command = [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "--confcutdir", str(tmp_path), str(fixture)]
-    env = os.environ | {
-        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
-        "PYTEST_ADDOPTS": "",
-        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-        MANAGED_BED: "1",
-    }
-    result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)  # noqa: S603
-    assert result.returncode == status, result.stdout + result.stderr
