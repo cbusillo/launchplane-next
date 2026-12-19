@@ -67,7 +67,6 @@ services:
       <<: *odoo-environment
       LAUNCHPLANE_EXECUTOR_CREDENTIALS: "1"
       LAUNCHPLANE_NOTICE_ORIGIN: ${LAUNCHPLANE_NOTICE_ORIGIN:-}
-      LAUNCHPLANE_PRIVATE_SETTINGS: "1"
     volumes:
       - *tls
       - *config

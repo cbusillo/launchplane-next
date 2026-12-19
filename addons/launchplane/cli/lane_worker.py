@@ -1,5 +1,4 @@
 import logging
-import os
 import signal
 from contextlib import ExitStack
 from pathlib import Path
@@ -56,10 +55,6 @@ def start_processors(processors: tuple[Thread, ...], stopped: Event, shutdown: E
             shutdown.callback(processor.join)
     finally:
         shutdown.callback(stopped.set)
-
-
-def private_settings_enabled() -> bool:
-    return os.getenv("LAUNCHPLANE_PRIVATE_SETTINGS") == "1"
 
 
 class LaneWorker(Command):
@@ -132,14 +127,10 @@ class LaneWorker(Command):
             processors = (
                 Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True),
                 Thread(target=run_housekeeping, args=(registry, stopped), name="housekeeping", daemon=True),
-                *(
-                    (Thread(target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True),)
-                    if private_settings_enabled()
-                    else ()
-                ),
             )
             public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
-            start_processors((*processors, public_checks), stopped, shutdown)
+            private_settings = Thread(target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True)
+            start_processors((*processors, public_checks, private_settings), stopped, shutdown)
             workers: dict[int | None, list[Thread]] = {}
             credentials: dict[tuple[int | None, Path], tuple[int, int, int, int] | None] = {}
             unreachable: set[int] = set()

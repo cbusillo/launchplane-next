@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 from http import HTTPStatus
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from launchplane.container_host import private_files
 from launchplane.instance import BOT_SETTINGS_NAME
+from launchplane.product import ProductError
 from launchplane.record import Refused
 from launchplane.secret_boundary import JsonValue
 
@@ -25,6 +27,7 @@ from .reports import Product
 from .requests import records
 from .store import RequestStore
 
+log = logging.getLogger(__name__)
 MAX_VALUE: Final = 4096
 MAX_BUNDLE: Final = 64 * 1024
 
@@ -63,6 +66,14 @@ def bundle_value(previous: Path | None, name: str, supplied: SecretStr | None) -
     return value
 
 
+def sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def store_bundle(root: Path, entry: Entry, names: frozenset[str]) -> None:
     if not names or entry.values.keys() - names or not entry.values:
         raise Refused("Enter only the values declared for this product.")
@@ -74,19 +85,21 @@ def store_bundle(root: Path, entry: Entry, names: frozenset[str]) -> None:
     values = {name: bundle_value(previous, name, entry.values.get(name)) for name in names}
     if sum(map(len, values.values())) > MAX_BUNDLE:
         raise Refused("The private bundle is too large.")
-    with TemporaryDirectory(dir=root) as staging:
+    with TemporaryDirectory(dir=root, prefix=".") as staging:
         for name, value in values.items():
             descriptor = os.open(Path(staging) / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(value)
                 stream.flush()
                 os.fsync(stream.fileno())
+        sync_directory(Path(staging))
         try:
             Path(staging).rename(destination)
         except OSError:
             if not destination.is_dir():
                 raise
             raise Refused("That bundle name already exists. Choose a new name to keep the earlier values.") from None
+        sync_directory(root)
 
 
 def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> Reply:
@@ -100,7 +113,7 @@ def save_from_session(env: api.Environment, arguments: dict[str, JsonValue]) -> 
         store_bundle(private_files("production") / ".odoo" / entry.product, entry, declared_names(product))
     except ValidationError:
         return Reply(status=422, body={"error": "Enter a bundle name and the product's declared private values."})
-    except Refused as error:
+    except (Refused, ProductError) as error:
         return Reply(status=409, body={"error": str(error)})
     except OSError:
         return Reply(status=503, body={"error": "The worker could not save the private bundle. Check its private directory."})
@@ -120,7 +133,12 @@ async def private_server(registry: Registry, stopped: Event) -> None:
 
 
 def serve_private_settings(registry: Registry, stopped: Event) -> None:
-    asyncio.run(private_server(registry, stopped))
+    while not stopped.is_set() and PRIVATE_SETTINGS_SOCKET.parent.is_dir():
+        try:
+            asyncio.run(private_server(registry, stopped))
+        except OSError:
+            log.warning("The production secrets form could not start its private socket. Retrying.")
+            stopped.wait(15)
 
 
 class ProductionSecrets(http.Controller):
@@ -130,13 +148,18 @@ class ProductionSecrets(http.Controller):
         if not has_browser_session() or not is_director(env):
             return browser_problem("Production secrets", "Only the signed-in Director can enter values.", HTTPStatus.FORBIDDEN)
         product = records(env, Product).browse(number).exists()
-        if not product or not (names := declared_names(product)):
+        try:
+            names = declared_names(product) if product else frozenset()
+        except ProductError as error:
+            return browser_problem("Production secrets", str(error), HTTPStatus.CONFLICT)
+        if not names:
             return browser_problem("Production secrets", "This product has no declared Odoo secrets.", HTTPStatus.NOT_FOUND)
         path = product_form_path(env, number)
         context: dict[str, object] = {
             "product": product.display_name,
             "names": sorted(names),
             "back": path,
+            "action": f"/products/{number}/production-secrets",
             "limit": MAX_VALUE,
             "notice": "",
             "saved": False,

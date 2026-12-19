@@ -4,6 +4,7 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, ValidationError
 
 from launchplane.judge import Work
+from launchplane.product import ProductError
 from launchplane.public_check import public_url
 from launchplane.record import Stands
 
@@ -57,7 +58,10 @@ class Product(models.Model):
         from .production_secrets import declared_names
 
         for product in self:
-            product.has_production_secrets = bool(declared_names(product))
+            try:
+                product.has_production_secrets = bool(declared_names(product))
+            except ProductError:
+                product.has_production_secrets = False
 
     def action_production_secrets(self) -> dict[str, object]:
         from .people import is_director
