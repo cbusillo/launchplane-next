@@ -694,13 +694,13 @@ def test_canonical_page_must_serve_directly_and_matches_the_origin_in_production
         thread.start()
         try:
             if passes:
-                proxy.check_canonical("candidate", server.server_port, f"https://{WEB_ADDRESS}/shop", match_origin=match_origin)
+                proxy.check_canonical("candidate", server.server_port, f"https://{WEB_ADDRESS}/café", match_origin=match_origin)
             else:
                 with pytest.raises(CheckFailed):
-                    proxy.check_canonical("candidate", server.server_port, f"https://{WEB_ADDRESS}/shop", match_origin=match_origin)
+                    proxy.check_canonical("candidate", server.server_port, f"https://{WEB_ADDRESS}/café", match_origin=match_origin)
         finally:
             thread.join()
-    assert received == [("/shop", WEB_ADDRESS, WEB_ADDRESS, "https")]
+    assert received == [("/caf%C3%A9", WEB_ADDRESS, WEB_ADDRESS, "https")]
 
 
 def test_a_nonstandard_port_survives_writing_and_loading_the_route() -> None:

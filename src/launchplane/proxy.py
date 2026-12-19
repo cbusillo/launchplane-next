@@ -14,7 +14,7 @@ from ipaddress import IPv4Address
 from math import ceil
 from pathlib import PurePosixPath
 from typing import Final, Literal, Protocol, Self, cast
-from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
+from urllib.parse import SplitResult, quote, urljoin, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, CookieJar, TCPConnector
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, ValidationError
@@ -1057,7 +1057,7 @@ stdout.buffer.write(response.read(65536))
 """,
                 url.netloc,
                 str(port),
-                url.path,
+                quote(url.path, safe="/!$&'()*+,;=:@%"),
             ],
         )
         if not response.succeeded:
