@@ -1,18 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-bed_pass_revision() {
-    local record revision run total passed skipped failed
-    record=$(git -C "$1" show "$2:bed-suite-pass" 2>/dev/null) || return 1
-    [[ $record != *$'\n'* ]] || return 1
-    read -r revision run total passed skipped failed <<<"$record"
-    [[ $revision =~ ^[0-9a-f]{40}$ && $run =~ ^nightly-run-[[:alnum:]]{8}$ && $failed == 0 ]] || return 1
-    [[ $total =~ ^[1-9][0-9]{0,8}$ && $passed =~ ^[1-9][0-9]{0,8}$ && $skipped =~ ^(0|[1-9][0-9]{0,8})$ ]] || return 1
-    (( passed + skipped == total )) || return 1
-    [[ $(git -C "$1" rev-parse "$2^1" 2>/dev/null) == "$revision" ]] || return 1
-    printf '%s\n' "$revision"
-}
-
-if [[ ${1:-} == --bed-pass-revision ]]; then bed_pass_revision "$2" "$3"; exit; fi
+if [[ ${1:-} == --bed-pass-revision ]]; then
+    exec python3 "$(dirname "$0")/bed_pass.py" "$2" "$3"
+fi
 
 cd "$(dirname "$0")/deploy/odoo"
 umask 077
@@ -46,7 +36,7 @@ install_units() {
     fi
     if [[ ! -f production/git-host.py ]]; then return; fi
     local unit target changed=false
-    for unit in production/launchplane-production-release.{service,timer}; do
+    for unit in production/launchplane-production-release.{service,timer} launchplane-host-renewal.{service,timer}; do
         target=/etc/systemd/system/${unit##*/}
         if ! cmp -s "$unit" "$target"; then
             install -m 0644 "$unit" "$target"
@@ -54,7 +44,7 @@ install_units() {
         fi
     done
     local executable=$PWD/../../production-release
-    for unit in upgrade-offline production/{quiet.yaml,host_files.py,git-host.py,control-backup.py}; do
+    for unit in upgrade-offline production/{quiet.yaml,host_files.py,git-host.py,control-backup.py,bed_pass.py}; do
         if ! cmp -s "$unit" "$runner/${unit##*/}"; then cp -p "$unit" "$runner/${unit##*/}"; fi
     done
     if ! cmp -s production/release "$executable"; then
@@ -78,6 +68,10 @@ release_refs() {
     git ls-remote --refs "$git_url" "$main_ref" "$passed_ref"
 }
 
+fetch_release_refs() {
+    git -C "$source" fetch --no-tags "$git_url" "+$main_ref:$main_ref" "+$passed_ref:$passed_ref"
+}
+
 ref_revision() {
     awk -v ref="$1" '$2 == ref {print $1}' <<<"$2"
 }
@@ -98,11 +92,11 @@ if [[ ! -d $source ]]; then git init --bare -q "$source"; fi
 main=$(ref_revision "$main_ref" "$refs")
 if [[ $(git -C "$source" rev-parse --verify "$main_ref" 2>/dev/null) != "$main" ||
       $(git -C "$source" rev-parse --verify "$passed_ref" 2>/dev/null) != "$marker" ]]; then
-    git -C "$source" fetch --no-tags "$git_url" "+$main_ref:$main_ref" "+$passed_ref:$passed_ref"
+    fetch_release_refs
 fi
 [[ $(git -C "$source" rev-parse "$passed_ref") == "$marker" ]] || exit 0
 main=$(git -C "$source" rev-parse "$main_ref")
-if is_on_main "$marker" "$main" || ! revision=$(bed_pass_revision "$source" "$marker"); then
+if is_on_main "$marker" "$main" || ! revision=$(python3 "$runner/bed_pass.py" "$source" "$marker"); then
     echo "Release waits: marker $marker has no recorded full bed-suite pass for its exact commit." >&2
     install -d -m 0755 "${refusal%/*}"
     touch "$refusal"
@@ -155,7 +149,14 @@ git -C "$source" archive "$revision" deploy/odoo src/launchplane/git_host.py | t
 mv "$stage/src/launchplane/git_host.py" "$stage/deploy/odoo/production/git-host.py"
 refs=$(release_refs)
 if [[ $(ref_revision "$passed_ref" "$refs") != "$marker" ]]; then exit 0; fi
-is_on_main "$revision" "$(ref_revision "$main_ref" "$refs")" || exit 0
+latest_main=$(ref_revision "$main_ref" "$refs")
+[[ $latest_main =~ ^[0-9a-f]{40}$ ]] || exit 0
+if [[ $latest_main != "$main" ]]; then
+    fetch_release_refs
+    [[ $(git -C "$source" rev-parse "$passed_ref") == "$marker" ]] || exit 0
+    latest_main=$(git -C "$source" rev-parse "$main_ref")
+fi
+is_on_main "$revision" "$latest_main" || exit 0
 rm -f "$state/minimum-free"
 result=0
 LAUNCHPLANE_UPGRADE_DIRECTORY="$PWD" "$runner/upgrade-offline" --release "$candidate" "$revision" "$run" "$stage/deploy/odoo" "$current" || result=$?

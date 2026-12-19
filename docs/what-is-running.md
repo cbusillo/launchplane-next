@@ -105,7 +105,7 @@ From the installed directory on control, run `./upgrade-offline --guard python3 
 
 The Hosts card reads Docker and shows the earlier expiry of the client certificate and the server certificate presented by the Docker API endpoint. It reports the check time, visible products and any part that failed or could not be read. Unregistered products are visible to operators. An administrator also sees renewal failures and when to act. Request history remains available if a product host is unreachable. When some hosts answer, `/running` includes their inventory and reports the other failures in `host_errors`.
 
-The timers renew the web and executor client certificates and the server certificate, including their issuers. The card shows the effective expiry and the server issuer's own expiry. Before showing Healthy, it checks the host, the lane worker and the last renewal result. Normal deployment checks the HAProxy configuration before loading it.
+The timers renew the web and executor client certificates and the server certificate, including their issuers. Home and Hosts warn if renewal fails, a client certificate is due for renewal, or the server certificate or its issuer has two days left. This gives the server's seven-day trust rollout time to finish. Refreshing Home clears the warning once the check passes. The Hosts card shows the effective expiry and the server issuer's own expiry. Before showing Healthy, it checks the host, the lane worker and the last renewal result. Normal deployment checks the HAProxy configuration before loading it.
 
 Control keeps one directory per client generation. Both Odoo roles must connect with the replacement before control marks the old generation retired. Scratch checks its denial list first, so a later delivery of an earlier CA bundle leaves denied keys refused. Control exchanges certificate files through a temporary Docker container. Scratch preparation provisions its image. If Docker prunes the image, the next exchange pulls it again or the card names the image Docker could not pull.
 
@@ -116,6 +116,8 @@ HAProxy reloads gracefully during routine renewal, and Docker keeps running. Fre
 ## Choosing the test bed
 
 Use the shell helpers, URLs and credentials supplied by the person who assigned the throwaway bed. Use the same control and scratch pair throughout the watch.
+
+The Studio allocator calls `uv run --locked python -m tests.bed_dns WRAPPER NAME GUEST_IPV4 KEY_DIRECTORY` with each guest's IPv4 read from Proxmox. It retries until the configured DNS service returns that single A record before the helper is written. The helper connects to that IPv4 using the original SSH host key alias. Retire the pair with the existing `bed-down`, which removes the helpers and their host key entries. Use the same `LAUNCHPLANE_BED_DNS_SERVER` for allocation, setup and qualification if overriding the Studio's Tailscale resolver.
 
 Product lanes on scratch answer on HTTPS port 443. A direct request to the bed keeps the lane hostname in `Host` and accepts the bed proxy's locally presented certificate. The control site keeps its separate listener.
 

@@ -267,6 +267,15 @@ def test_an_address_the_inventory_did_not_check_is_unread_and_does_not_mark_a_he
     assert moving.condition is Condition.UNDER_WAY and not moving.findings
 
 
+def test_unread_serving_storage_cannot_look_good_when_the_route_and_database_answer() -> None:
+    error = "The data set's backup receipt could not be read."
+    data = D1.model_copy(update={"storage_ready": False, "storage_error": error})
+    answer = lane_answer(serving(NEW_ON_D1, data_sets=(data,)).judged(None))
+
+    assert answer.condition is Condition.UNREAD
+    assert any(finding.shown is Shown.UNREAD and error in finding.sentence for finding in answer.findings)
+
+
 def test_serving_data_is_absent_only_after_the_routes_are_read() -> None:
     lane = serving(NEW_ON_D1, data_sets=(D1,)).reading()
     assert serving_data_set(lane) == NEW_ON_D1.data_set
