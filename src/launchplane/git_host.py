@@ -183,10 +183,12 @@ def verify_run(client: GitHub[Any], source: Publisher, run: int, *, preview: int
 
 
 def published_build(source: Publisher, run: int, *, preview: int | None = None) -> str:
-    if preview is None and not any(
-        (reader_directory() / name).exists() for name in ("app-id", "installation-id", "private-key.pem")
-    ):
-        return public_build(source, run)
+    if preview is None:
+        try:
+            if not any(reader_directory().iterdir()):
+                return public_build(source, run)
+        except OSError:
+            raise GitHostError("Could not check the reader directory. Check the control guest's reader mount.") from None
     with reader(source.repository) as client:
         return verify_run(client, source, run, preview=preview)
 
@@ -256,9 +258,10 @@ def public_build(source: Publisher, number: int) -> str:
             if run.id != number:
                 raise NotABuild(f"The git host returned a different run for {number}.")
             build = production_build(client, source, run.head_sha, run)
-    except GitHubException, ValidationError:
+    except (GitHubException, ValidationError) as error:
+        reason = f"HTTP {error.response.status_code}" if isinstance(error, RequestFailed) else type(error).__name__
         raise GitHostError(
-            f"Could not read public run {number} of {source.repository}. Check its visibility and reader setup."
+            f"Could not verify public run {number} of {source.repository} ({reason}). Check the run and retry."
         ) from None
     if build is None:
         raise NotABuild(f"Run {number} of {source.repository} has no successful public production image digest.")

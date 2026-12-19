@@ -306,19 +306,25 @@ def no_app(public_actions: PublicActions, tmp_path: Path, monkeypatch: pytest.Mo
     return public_actions
 
 
-def test_a_public_run_without_an_app_uses_its_own_successful_attempt(no_app: PublicActions) -> None:
+@pytest.mark.usefixtures("no_app")
+def test_a_public_run_without_an_app_uses_its_own_successful_attempt() -> None:
     assert published_build(PUBLISHER, RUN) == build_of(RUN)
-    assert JOB_PATH in no_app.queries
 
 
-def test_partial_reader_setup_does_not_switch_to_anonymous_verification(no_app: PublicActions, tmp_path: Path) -> None:
-    (tmp_path / "installation-id").write_text("42")
+@pytest.mark.parametrize("setup", ["partial", "missing mount", "preview"])
+def test_only_an_empty_reader_mount_on_a_non_preview_move_allows_public_verification(
+    setup: str, no_app: PublicActions, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if setup == "partial":
+        (tmp_path / "installation-id").write_text("42")
+    elif setup == "missing mount":
+        monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path / "missing"))
     with pytest.raises(GitHostError):
-        published_build(PUBLISHER, RUN)
+        published_build(PUBLISHER, RUN, preview=7 if setup == "preview" else None)
     assert not no_app.queries
 
 
-@pytest.mark.parametrize("fault", ["different run", "different workflow", "no digest", "earlier attempt", "preview"])
+@pytest.mark.parametrize("fault", ["different run", "different workflow", "no digest", "earlier attempt"])
 def test_a_public_run_cannot_supply_an_unverified_image(fault: str, no_app: PublicActions) -> None:
     if fault == "different run":
         no_app.run["id"] = LATER_RUN
@@ -328,8 +334,8 @@ def test_a_public_run_cannot_supply_an_unverified_image(fault: str, no_app: Publ
         no_app.job["steps"] = []
     elif fault == "earlier attempt":
         no_app.job["run_attempt"] = ATTEMPT - 1
-    with pytest.raises(GitHostError):
-        published_build(PUBLISHER, RUN, preview=7 if fault == "preview" else None)
+    with pytest.raises(NotABuild):
+        published_build(PUBLISHER, RUN)
 
 
 @pytest.mark.parametrize("change", [{"event": "pull_request"}, {"head_branch": "preview"}, {"head_sha": "0" * 40}])

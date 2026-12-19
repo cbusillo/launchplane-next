@@ -62,7 +62,7 @@ The runner accepts an invented Odoo product description as JSON in `LAUNCHPLANE_
 
 ## A build is a publishing run
 
-`POST /lanes/{product}/{lane}/move` with `{"run": <number>}` names a run of the product's workflow. With no reader App files installed, a non-preview move uses the same anonymous verification as [Launchplane's release](../README.md#release-production-launchplane). The named run must be a successful push to `main` from the declared repository and workflow. Its exact attempt must have one successful `publish-production` job for that commit with one successful step named `Production image sha256:<64 lowercase hex digits>`. Publish the digest returned by the push of the declared image. GitHub exposes public job steps anonymously but requires authentication to download the artifact ZIP. A run without the public digest cannot qualify this way.
+`POST /lanes/{product}/{lane}/move` with `{"run": <number>}` names a run of the product's workflow. With an empty reader directory, a non-preview move uses the same anonymous verification as [Launchplane's release](../README.md#release-production-launchplane). The named run must be a successful push to `main` from the declared repository and workflow. Its exact attempt must have one successful `publish-production` job for that commit with one successful step named `Production image sha256:<64 lowercase hex digits>`. Publish the digest returned by the push of the declared image. GitHub exposes public job steps anonymously but requires authentication to download the artifact ZIP. A run without the public digest cannot qualify this way.
 
 With the reader App installed, Launchplane reads the run and its artifacts from the git host and requires all of:
 
@@ -83,7 +83,7 @@ Odoo keeps its existing declaration under `odoo`. Declare the source once. A web
 
 ### Publisher credentials for the addon
 
-For artifact lookups, previews and event intake, mount the existing GitHub App identity. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Keep the files private to the operator and the processes that use them. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A partial App setup fails closed. A literal move and a known-key replay need no App lookup.
+For artifact lookups, previews and event intake, mount the existing GitHub App identity. In the Compose deployment, place its numeric App ID in `deploy/odoo/private/reader/app-id`, numeric installation ID in `installation-id` and signing key in `private-key.pem` in that directory. Keep the files private to the operator and the processes that use them. Each publishing lookup requests Actions read access to the one repository. GitHubKit signs the request and renews installation tokens. A missing directory or partial App setup fails closed. A literal move and a known-key replay need no App lookup.
 
 ### Merge a change on the bed
 
