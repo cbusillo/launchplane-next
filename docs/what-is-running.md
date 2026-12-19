@@ -117,6 +117,8 @@ HAProxy reloads gracefully during routine renewal, and Docker keeps running. Fre
 
 Use the shell helpers, URLs and credentials supplied by the person who assigned the throwaway bed. Use the same control and scratch pair throughout the watch.
 
+The Studio allocator calls `uv run --locked python -m tests.bed_dns WRAPPER NAME GUEST_IPV4 KEY_DIRECTORY` with each guest's IPv4 read from Proxmox. It retries until the configured DNS service returns that single A record before the helper is written. The helper connects to that IPv4 using the original SSH host key alias. Retire the pair with the existing `bed-down`, which removes the helpers and their host key entries. Use the same `LAUNCHPLANE_BED_DNS_SERVER` for allocation, setup and qualification if overriding the Studio's Tailscale resolver.
+
 Product lanes on scratch answer on HTTPS port 443. A direct request to the bed keeps the lane hostname in `Host` and accepts the bed proxy's locally presented certificate. The control site keeps its separate listener.
 
 Run `./scripts/deploy-control` from the checkout to deploy its tracked source to that control. The command prints the serving container names. The standard port is 8701. The control hostnames are `launchplane.shiny` for bed 1, `launchplane-2.shiny` for bed 2, `lp-tb300.shiny` for bed 300 and `lp-tb302.shiny` for bed 302. If the port is bound to loopback, use the Odoo watch or forward it through the assigned helper. For example, run `lp-control-2 -N -L 127.0.0.1:18701:127.0.0.1:8701` in a separate shell and give the tests `http://127.0.0.1:18701`.

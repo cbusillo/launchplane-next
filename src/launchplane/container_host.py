@@ -588,30 +588,36 @@ class ContainerHost:
     def read_storage(self, found: list[DataSet], volumes: object) -> list[DataSet]:
         listed = checked(DOCKER_VOLUME_LIST, volumes, "volume list").volumes or []
         options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
-        try:
-            if self.restricted and self.inventory_deadline is not None:
-                observed = self.lane_storage().inventory_folders(found)
-                return [self.read_folder_data(item, options, row) for item, row in zip(found, observed, strict=True)]
-            return [self.read_folder_data(item, options) for item in found]
-        except ContainerHostError as error:
-            return [item.model_copy(update={"storage_error": str(error)}) for item in found]
+        if self.restricted and self.inventory_deadline is not None:
+            try:
+                observed = self.lane_storage().inventory_folders(found, self.require_inventory_time)
+            except ContainerHostError as error:
+                return [item.model_copy(update={"storage_ready": False, "storage_error": str(error)}) for item in found]
+            return [self.read_folder_data(item, options, row) for item, row in zip(found, observed, strict=True)]
+        return [self.read_folder_data(item, options) for item in found]
 
     def read_folder_data(
         self, data: DataSet, options: dict[str, dict[str, str] | None], observed: FolderRead | None = None
     ) -> DataSet:
-        storage = self.lane_storage()
-        source = data.copy_of or data.data_set
-        if observed is None:
-            restored = uses_restore_receipt(source) and storage.restored_snapshot(source) is not None
-            owner = storage.owner(source) if data.copy_of is None else ""
-            state = None if data.copy_of is None else storage.overlay("state", source, data.data_set).strip()
-            observed = FolderRead(owner, state, "")
-        else:
-            restored = read_snapshot(observed.receipt) is not None
+        try:
+            if observed is None:
+                storage = self.lane_storage()
+                source = data.copy_of or data.data_set
+                restored = uses_restore_receipt(source) and storage.restored_snapshot(source) is not None
+                owner = storage.owner(source) if data.copy_of is None else ""
+                state = None if data.copy_of is None else storage.overlay("state", source, data.data_set).strip()
+                observed = FolderRead(owner, state, "")
+            else:
+                if observed.error is not None:
+                    raise ContainerHostError(observed.error)
+                restored = read_snapshot(observed.receipt) is not None
+        except ContainerHostError as error:
+            return data.model_copy(update={"storage_ready": False, "storage_error": str(error)})
         ready = observed.owner == f"{data.product}/{data.lane}" if data.copy_of is None else observed.state in ("mounted", "plain")
         return data.model_copy(
             update={
                 "storage_ready": ready and self.volumes_match(data, options),
+                "storage_error": None,
                 "overlay_state": observed.state,
                 "testing_copy": restored,
             }
