@@ -1,3 +1,5 @@
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,10 +23,6 @@ def test_wrapper_is_not_published_while_dns_disagrees_with_the_guest(
 
 
 def test_wrapper_dials_the_verified_ipv4_with_the_original_host_key_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import os
-    import subprocess
-    from ipaddress import IPv4Address
-
     name, address = "lp-tb300.shiny", "192.0.2.2"
     ssh = tmp_path / "ssh"
     ssh.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
@@ -40,4 +38,13 @@ def test_wrapper_dials_the_verified_ipv4_with_the_original_host_key_alias(tmp_pa
     arguments = subprocess.check_output([wrapper, "true"], text=True).splitlines()  # noqa: S603
 
     assert f"HostKeyAlias={name}" in arguments
-    assert IPv4Address(arguments[-2].removeprefix("root@")) == IPv4Address(address)
+    assert f"root@{address}" in arguments
+
+
+def test_dns_lookup_refuses_an_address_owned_by_an_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dig = tmp_path / "dig"
+    dig.write_text("#!/bin/sh\nprintf '%s\n' 'lp-tb300.shiny. 5 IN CNAME other.shiny.' 'other.shiny. 5 IN A 192.0.2.2'\n")
+    dig.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.defpath}")
+
+    assert bed_dns.bed_dns_answers("192.0.2.53", "lp-tb300.shiny") == []
