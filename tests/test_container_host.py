@@ -719,10 +719,12 @@ def test_bed_storage_loss_is_unread_and_the_next_observation_can_succeed(
 ) -> None:
     host = ContainerHost(RecordingDocker().as_client(), "test", storage_root=str(storage.DATA), restricted=True)
     data = DataSet(product="shop", lane="testing", data_set="pair", volumes=("pair",), networks=(), databases=())
-    options = {"pair": {"type": "none", "o": "bind", "device": str(storage.DATA / "pair" / "plain" / "database")}}
+    options: dict[str, dict[str, str] | None] = {
+        "pair": {"type": "none", "o": "bind", "device": str(storage.DATA / "pair" / "plain" / "database")}
+    }
     owner = "shop/testing"
     seen = overlay_copy.FolderRead(owner, None, "") if batched else None
-    monkeypatch.setattr(storage.Storage, "owner", lambda _storage, _data_set: owner)
+    monkeypatch.setattr(storage.Storage, "owner", Mock(return_value=owner))
     monkeypatch.setattr(holds, "HOLDS", tmp_path)
     target = "testing.shop.test"
     (tmp_path / "lose-inventory").write_text(target)
