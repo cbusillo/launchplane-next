@@ -11,12 +11,13 @@ from unittest.mock import Mock
 from urllib.parse import urlunsplit
 
 import pytest
+import requests
 
 from tests import backup_fixture, bed, bed_setup
-from tests.backup_fixture import BED_ADDRESSES, BED_ALLOCATION, BED_BEARER_FILE
+from tests.backup_fixture import BED_ALLOCATION, BED_BEARER_FILE
 
 
-def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bed_clients_keep_host_headers_when_name_lookups_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     class EchoHost(BaseHTTPRequestHandler):
         # noinspection PyPep8Naming
         def do_GET(self) -> None:
@@ -39,21 +40,27 @@ def test_timed_bed_requests_keep_host_headers_when_name_lookups_fail(monkeypatch
         monkeypatch.setattr(socket, "getaddrinfo", resolve_numeric_only)
         monkeypatch.setattr(bed, "LAUNCHPLANE_URL", origin("control.invalid"))
         monkeypatch.delenv(BED_BEARER_FILE, raising=False)
-        monkeypatch.setenv(BED_ADDRESSES, json.dumps({"control.invalid": "127.0.0.1", "scratch.invalid": "127.0.0.1"}))
         monkeypatch.setenv("no_proxy", "*")
-        bed.bed_control_opener.cache_clear()
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            assert bed.ask("/requests") == (200, {"host": f"control.invalid:{server.server_port}"})
-            status, _, body = bed.read_page("testing.fixture.test", origin=origin("scratch.invalid"))
-            assert (status, json.loads(body)) == (200, {"host": "testing.fixture.test"})
+            mapping = {"control.invalid": "127.0.0.1", "scratch.invalid": "127.0.0.1"}
+            with bed.resolve_bed_clients(mapping):
+                control = origin("control.invalid")
+                assert bed.ask("/requests") == (200, {"host": f"control.invalid:{server.server_port}"})
+                reply = requests.get(control, timeout=3)
+                assert reply.url == f"{control}/"
+                assert reply.json() == {"host": f"control.invalid:{server.server_port}"}
+                status, _, body = bed.read_page("testing.fixture.test", origin=origin("scratch.invalid"))
+                assert (status, json.loads(body)) == (200, {"host": "testing.fixture.test"})
+                with pytest.raises(socket.gaierror):
+                    bed.read_page("testing.fixture.test", origin=origin("another.invalid"))
             with pytest.raises(socket.gaierror):
-                bed.read_page("testing.fixture.test", origin=origin("another.invalid"))
+                socket.getaddrinfo("control.invalid", server.server_port)
+
         finally:
             server.shutdown()
             thread.join()
-            bed.bed_control_opener.cache_clear()
 
 
 @pytest.mark.parametrize("label", ["00000000-0000-4000-8000-000000000001", ""])
@@ -65,13 +72,13 @@ def test_an_unverified_exported_bed_is_refused_before_connecting(label: str, mon
     monkeypatch.setenv("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch-tb300")
     monkeypatch.setenv("LAUNCHPLANE_SCRATCH_ADDRESS", "lp-tb300-host.shiny")
     monkeypatch.setenv("NO_PROXY", "*")
-    monkeypatch.setenv(BED_ADDRESSES, '{"lp-tb300.shiny": "192.0.2.1"}')
+    monkeypatch.setenv("LAUNCHPLANE_TEST_BED_ADDRESSES", '{"lp-tb300.shiny": "192.0.2.1"}')
     monkeypatch.setattr(bed, "LAUNCHPLANE_URL", "http://lp-tb300.shiny:8701")
     monkeypatch.setattr(backup_fixture, "on_bed", Mock(return_value="00000000-0000-4000-8000-000000000002"))
     connect = Mock(side_effect=RuntimeError("unverified connection"))
     monkeypatch.setattr(socket, "create_connection", connect)
 
-    with pytest.raises(ValueError, match="allocation label"):
+    with pytest.raises(ValueError, match="allocation label"), bed.resolve_bed_clients(bed.bed_addresses()):
         bed.ask("/running")
 
     connect.assert_not_called()

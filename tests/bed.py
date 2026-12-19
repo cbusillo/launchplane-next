@@ -10,12 +10,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
-from typing import Any, Literal
+from typing import Any, Concatenate, Literal
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -23,7 +23,7 @@ import pytest
 
 from launchplane.judge import Shown, Standing
 from launchplane.proxy import PRODUCT_HTTPS_PORT
-from tests.backup_fixture import BED_ADDRESSES, BED_BEARER_FILE, Bed
+from tests.backup_fixture import Bed
 from tests.watch import control_data_command
 
 _logger = logging.getLogger(__name__)
@@ -63,17 +63,41 @@ def on_scratch_with_bytes(command: str, given: bytes) -> str:
 
 
 @cache
-def exported_bed_addresses(bed: Bed) -> dict[str, str]:
+def verified_addresses(bed: Bed) -> dict[str, str]:
     return bed.verify()
 
 
 def bed_addresses() -> dict[str, str]:
-    if (saved := os.getenv(BED_ADDRESSES)) and not os.getenv(BED_BEARER_FILE):
-        addresses: dict[str, str] = json.loads(saved)
-        return addresses
-    if (urlsplit(LAUNCHPLANE_URL).hostname or "").startswith("lp-tb"):
-        return exported_bed_addresses(Bed.from_env(dict(os.environ)))
+    if (urlsplit(os.getenv("LAUNCHPLANE_URL", "")).hostname or "").startswith("lp-tb"):
+        return verified_addresses(Bed.from_env(dict(os.environ)))
     return {}
+
+
+def bed_lookup[**P, T](
+    lookup: Callable[Concatenate[str | bytes | None, P], T], addresses: Mapping[str, str]
+) -> Callable[Concatenate[str | bytes | None, P], T]:
+    def resolve(host: str | bytes | None, *args: P.args, **kwargs: P.kwargs) -> T:
+        address = addresses.get(host.lower().removesuffix("."), host) if isinstance(host, str) else host
+        return lookup(address, *args, **kwargs)
+
+    return resolve
+
+
+@contextmanager
+def resolve_bed_clients(addresses: Mapping[str, str]) -> Generator[None]:
+    if not addresses:
+        yield
+        return
+
+    address_for_name = socket.gethostbyname
+
+    def gethostbyname(host: str) -> str:
+        return addresses.get(host.lower().removesuffix(".")) or address_for_name(host)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(socket, "getaddrinfo", bed_lookup(socket.getaddrinfo, addresses))
+        patch.setattr(socket, "gethostbyname", gethostbyname)
+        yield
 
 
 def dial_bed_address(connection: http.client.HTTPConnection) -> http.client.HTTPConnection:

@@ -13,7 +13,6 @@ from uuid import uuid4
 from launchplane.proxy import PRODUCT_HTTPS_PORT, PROXY_NAME
 from launchplane.storage import DATA
 from tests.backup_fixture import (
-    BED_ADDRESSES,
     BED_ALLOCATION,
     BED_BEARER_FILE,
     DEPLOY,
@@ -247,20 +246,17 @@ def main() -> int:
     env = os.environ.copy()
     nightly_reports = env.pop("LAUNCHPLANE_NIGHTLY_REPORTS", None) == "1"
     command = shard_report_args(args.command, enabled=nightly_reports and not args.revoke)
-    env.pop(BED_ADDRESSES, None)
     control = shlex.split(env.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
     scratch = shlex.split(env.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
-    bed = None
-    if not args.revoke and any(
+    allocated = any(
         "lp-tb" in value or "lp-control-tb" in value or "lp-scratch-tb" in value
         for value in (env.get("LAUNCHPLANE_URL", ""), env.get("LAUNCHPLANE_SCRATCH_ADDRESS", ""), *control, *scratch)
-    ):
-        bed = Bed.from_env(env)
-        env.update(bed.environment())
-        env[BED_ADDRESSES] = json.dumps(bed.verify())
+    )
 
     if args.revoke:
         try:
+            if allocated:
+                Bed.from_env(env).verify()
             revoke_bearer(
                 control,
                 env.get("LAUNCHPLANE_ODOO_DEPLOY", DEPLOY),
@@ -272,9 +268,15 @@ def main() -> int:
                 Path(path).unlink(missing_ok=True)
         return 0
 
+    bed = Bed.from_env(env) if allocated else None
+    addresses = bed.verify() if bed is not None else {}
+    if bed is not None:
+        env.update(bed.environment())
     settings = deployed_settings(control, scratch, env, bed=bed, public_fixtures=args.public_fixtures)
-    settings[BED_ADDRESSES] = env.get(BED_ADDRESSES, "")
-    return run_tests(control, env, settings, command)
+    from tests.bed import resolve_bed_clients
+
+    with resolve_bed_clients(addresses):
+        return run_tests(control, env, settings, command)
 
 
 def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str], command: list[str]) -> int:
@@ -302,8 +304,6 @@ def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str],
             bearer_file = Path(stream.name)
             stream.write(token + "\n")
         settings[BED_BEARER_FILE] = str(bearer_file)
-        settings.pop(BED_ADDRESSES, None)
-        print(f"unset {BED_ADDRESSES}")  # noqa: T201
         for key, value in settings.items():
             print(f"export {key}={shlex.quote(value)}")  # noqa: T201
         print(f'export LAUNCHPLANE_TEST_BEARER="$(cat -- "${BED_BEARER_FILE}")"')  # noqa: T201
