@@ -709,7 +709,7 @@ def switch_or_check(move: Move, candidate: RunningInstance) -> Action | Stop:
     if odoo and odoo.website_path and move.target.lane in {"testing", "production"}:
         production = move.target.lane == "production"
         address = move.public_address if production else f"https://{move.lane.web_address}"
-        url = urlsplit(address)._replace(path=odoo.website_path).geturl() if address else ""
+        url = urlsplit(address)._replace(path=odoo.website_path).geturl() if address else None
         check = replace(check, website_url=url, match_origin=production)
     if not is_checked(candidate, check, move.done):
         return check

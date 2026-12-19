@@ -1676,8 +1676,8 @@ class Lanes:
     @observing()
     def check(self, check: steps.Check, *, with_log: bool) -> Event:
         try:
-            if check.website_url == "":
-                raise CheckFailed("Set the product's Public production address before releasing its declared website page.")
+            if check.match_origin and not check.website_url:
+                raise CheckFailed(steps.PUBLIC_ADDRESS_REQUIRED)
             if check.heartbeat:
                 self.proxy.heartbeat(check.container, check.health_path, check.port, wait=True)
             else:

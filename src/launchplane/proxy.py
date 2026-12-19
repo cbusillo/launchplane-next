@@ -500,17 +500,21 @@ class PageContent(HTMLParser):
             self.text.extend(data.split())
 
 
-def https_origin(address: str) -> str | None:
-    if any(ord(char) <= 32 or char == "\\" for char in address):
-        return None
-    try:
-        url = urlsplit(address)
-    except ValueError:
-        return None
+def https_host(url: SplitResult) -> str | None:
     host = url.hostname
     if host and url.scheme == "https" and url.netloc.lower() in {host, f"{host}:443"}:
         return host
     return None
+
+
+def matches_canonical_origin(expected: SplitResult, href: str) -> bool:
+    if any(ord(char) <= 32 or char == "\\" for char in href):
+        return False
+    try:
+        canonical = urlsplit(href)
+    except ValueError:
+        return False
+    return (host := https_host(expected)) is not None and https_host(canonical) == host
 
 
 def page_identity(body: str) -> tuple[str, tuple[str, ...]]:
@@ -1062,5 +1066,5 @@ stdout.buffer.write(response.read(65536))
         page.feed(response.output)
         if len(page.canonical_links) != 1 or not (href := (page.canonical_links[0] or "").strip()):
             raise CheckFailed(f"{container} must serve exactly one canonical link on {url.path}.")
-        if match_origin and https_origin(href) != https_origin(website_url):
+        if match_origin and not matches_canonical_origin(url, href):
             raise CheckFailed(f"{container} must serve a canonical link for https://{url.hostname} on {url.path}.")

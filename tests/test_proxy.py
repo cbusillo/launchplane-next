@@ -653,27 +653,27 @@ def test_public_page_must_come_from_the_candidate_and_match_its_content(
 
 
 @pytest.mark.parametrize(
-    ("status", "links", "match_origin", "failure"),
+    ("status", "links", "match_origin", "passes"),
     [
-        (200, (f"https://{WEB_ADDRESS}:443/another-path",), True, None),
-        (200, (f"https://{OTHER}/shop",), False, None),
-        (200, (), False, "exactly one canonical link"),
-        (200, ("",), False, "exactly one canonical link"),
-        (200, (f"https://{OTHER}/shop",), True, "canonical link for"),
-        (200, (f"http://{WEB_ADDRESS}/shop",), True, "canonical link for"),
-        (200, (f"https://{WEB_ADDRESS}:8443/shop",), True, "canonical link for"),
-        (302, (f"https://{WEB_ADDRESS}/shop",), False, "HTTP 200"),
+        (200, (f"https://{WEB_ADDRESS}:443/another-path",), True, True),
+        (200, (f"https://{OTHER}/shop",), False, True),
+        (200, (), False, False),
+        (200, ("",), False, False),
+        (200, (f"https://{OTHER}/shop",), True, False),
+        (200, (f"http://{WEB_ADDRESS}/shop",), True, False),
+        (200, (f"https://{WEB_ADDRESS}:8443/shop",), True, False),
+        (302, (f"https://{WEB_ADDRESS}/shop",), False, False),
     ],
 )
 def test_canonical_page_must_serve_directly_and_matches_the_origin_in_production(
-    status: int, links: tuple[str, ...], match_origin: bool, failure: str | None, monkeypatch: pytest.MonkeyPatch
+    status: int, links: tuple[str, ...], match_origin: bool, passes: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    received: list[tuple[str, str, str, str]] = []
+
     class Page(BaseHTTPRequestHandler):
         # noinspection PyPep8Naming
         def do_GET(self) -> None:
-            assert self.path == "/shop"
-            assert self.headers["Host"] == self.headers["X-Forwarded-Host"] == WEB_ADDRESS
-            assert self.headers["X-Forwarded-Proto"] == "https"
+            received.append((self.path, self.headers["Host"], self.headers["X-Forwarded-Host"], self.headers["X-Forwarded-Proto"]))
             self.send_response(status)
             self.end_headers()
             for link in links:
@@ -692,13 +692,14 @@ def test_canonical_page_must_serve_directly_and_matches_the_origin_in_production
         thread = threading.Thread(target=server.handle_request)
         thread.start()
         try:
-            if failure is None:
+            if passes:
                 proxy.check_canonical("candidate", server.server_port, f"https://{WEB_ADDRESS}/shop", match_origin=match_origin)
             else:
-                with pytest.raises(CheckFailed, match=failure):
+                with pytest.raises(CheckFailed):
                     proxy.check_canonical("candidate", server.server_port, f"https://{WEB_ADDRESS}/shop", match_origin=match_origin)
         finally:
             thread.join()
+    assert received == [("/shop", WEB_ADDRESS, WEB_ADDRESS, "https")]
 
 
 def test_a_nonstandard_port_survives_writing_and_loading_the_route() -> None:

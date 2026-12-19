@@ -63,6 +63,7 @@ from launchplane.record import Asked, Interrupted, Refused, Request
 from launchplane.refreshing import Decision
 from launchplane.refreshing import decide as decide_refresh
 from launchplane.steps import (
+    PUBLIC_ADDRESS_REQUIRED,
     Action,
     Cancel,
     CannotPutBack,
@@ -807,6 +808,8 @@ class BedLanes(Lanes):
         self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
     ) -> ReleaseInvitation:
         invitation = accepted.invitation
+        if (odoo := accepted.description.odoo) and odoo.website_path and not accepted.public_address:
+            raise Stopped(PUBLIC_ADDRESS_REQUIRED)
         if not accepted.first_production and (
             serving is None
             or serving.build != accepted.baseline
