@@ -14,7 +14,6 @@ from tests.bed_dns import BED_DNS_SERVER, DEFAULT_BED_DNS, bed_dns_answers
 
 DEPLOY = "/opt/launchplane-odoo/deploy/odoo"
 ALLOCATION = "/etc/launchplane-bed-allocation"
-BED_ADDRESSES = "LAUNCHPLANE_TEST_BED_ADDRESSES"
 BED_ALLOCATION = "LAUNCHPLANE_BED_ALLOCATION"
 BED_BEARER_FILE = "LAUNCHPLANE_TEST_BEARER_FILE"
 MANAGED_BED = "LAUNCHPLANE_MANAGED_BED_TESTS"
@@ -97,7 +96,7 @@ class Bed:
             BED_DNS_SERVER: self.dns_server,
         }
 
-    def verify(self) -> dict[str, str]:
+    def verify(self, *, control_deploy: str | None = None) -> dict[str, str]:
         number = self.number
         if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", self.label):
             raise ValueError(f"Missing or invalid allocation label for bed {number}. Use a fresh allocated bed row.")
@@ -114,7 +113,7 @@ class Bed:
             if label != self.label:
                 raise ValueError(f"{role} {helper} has a missing or different allocation label for bed {number}.")
             name = f"{hostname}.shiny"
-            addresses[name] = verify_bed_address(role, helper, name, self.dns_server)
+            addresses[name] = verify_bed_address(role, helper, name, self.dns_server, control_deploy=control_deploy)
         return addresses
 
     def recover_pending_upgrade(self) -> None:
@@ -126,10 +125,11 @@ class Bed:
         )
 
 
-def verify_bed_address(role: str, helper: str, name: str, server: str) -> str:
+def verify_bed_address(role: str, helper: str, name: str, server: str, *, control_deploy: str | None = None) -> str:
     command = "hostname -s; ip -4 -o addr show dev eth0 scope global"
     if role == "control":
-        command = f"if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' {DEPLOY}/.env 2>/dev/null; then exit 1; fi; " + command
+        environments = shlex.join([f"{directory}/.env" for directory in dict.fromkeys((DEPLOY, control_deploy or DEPLOY))])
+        command = f"if grep -q '^LAUNCHPLANE_PRODUCTION_REVISION=' {environments} 2>/dev/null; then exit 1; fi; {command}"
     proof = on_bed([helper], command).splitlines()
     if len(proof) != 2 or f"{proof[0]}.shiny" != name:
         raise ValueError(f"{role} {helper} did not prove the allocated guest {name}.")
