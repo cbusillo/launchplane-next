@@ -31,7 +31,7 @@ from requests import Response
 import launchplane.container_host as container_host
 import launchplane.git_host as git_host
 import launchplane.instance as instance
-from launchplane.act import HostBackupWaiting, OutsideWriterWaiting, RefreshWaiting, Stopped, Take
+from launchplane.act import Cancelled, HostBackupWaiting, Lanes, OutsideWriterWaiting, RefreshWaiting, Stopped, Take
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -56,7 +56,7 @@ from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
-from launchplane.steps import Outcome, PrepareBuild, RestoreDataSet, RetireOutcome, Switch, Switched
+from launchplane.steps import Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
@@ -2579,6 +2579,41 @@ class TestReleaseReviews(HttpCase):
             with cast(TestCase, self).assertRaises(RefreshWaiting):
                 lanes.new_preview(target, "generation", 2, NOBODY)
         self.assertEqual(copied, [True])
+
+    def test_cancelled_registered_preview_keeps_only_data_that_was_not_discarded(self) -> None:
+        host = Mock()
+        host.discard_restores.return_value = {"private-restore"}
+        lanes = BedLanes(host, Mock(), self.store)
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        witness = replace(NOBODY, cancel_asked=lambda: True)
+        cancelled = Cancelled(PutBack(data_sets_kept=["private-restore", "previous"]))
+        gate = Mock(verdict=Mock(return_value=Mock(verdict=Verdict.ABANDONED)))
+
+        with (
+            patch.object(lanes, "cancel_unregistered_preview", return_value=None),
+            patch.object(self.store, "check_writer_host"),
+            patch.object(lanes, "gate", return_value=gate),
+            patch.object(Lanes, "move", side_effect=cancelled),
+            cast(TestCase, self).assertRaises(Cancelled) as answer,
+        ):
+            lanes.move(target, "generation", 1, witness)
+
+        host.discard_restores.assert_called_once_with(target.product, target.lane, "generation")
+        self.assertEqual(answer.exception.put_back.data_sets_kept, ["previous"])
+
+    def test_fenced_failed_preview_discards_its_restore_but_keeps_a_committed_one(self) -> None:
+        host = Mock()
+        host.discard_restores.return_value = {"private-restore"}
+        lanes = BedLanes(host, Mock(), self.store)
+        gate = Mock(verdict=Mock())
+        preview = (self.proof.product, "preview-42", "generation")
+        with patch.object(lanes, "gate", return_value=gate), patch.object(Lanes, "clean_up", return_value=[]):
+            gate.verdict.return_value = Mock(verdict=Verdict.COMMITTED)
+            lanes.clean_up(*preview, 1, logins=True)
+            host.discard_restores.assert_not_called()
+            gate.verdict.return_value = Mock(verdict=Verdict.NONE)
+            lanes.clean_up(*preview, 1, logins=True)
+            host.discard_restores.assert_called_once_with(*preview)
 
     def test_refresh_switch_holds_the_production_turn_without_locking_the_testing_row_across_host_calls(self) -> None:
         request = self.store.admit(Asked(product=self.proof.product, lane="testing", work=Work.REFRESH), self.env.uid, "overlap")
