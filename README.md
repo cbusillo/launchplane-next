@@ -368,6 +368,8 @@ Restoring a backup onto a Live site loses what was written since it was taken. I
 
 ## The move
 
+[Container labels](docs/what-is-running.md#labels) identify the product, lane and build. After an interruption, the worker reads the host and asks [the gate](docs/the-move.md#the-gate) whether the switch committed. The [loaded routes](docs/the-move.md) show which instance receives visitors.
+
 For a data release, the worker checks a writable overlay inside the product's LXC, merges its changes, and opens the checked build on plain files. See the [release sequence](docs/copying.md) for backup timing, recovery before opening, and storage checks. [Copy decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696) · [Merge-back decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488400940)
 
 After the merge, recovery uses the earlier build on today's data. If that build cannot pass its checks on today's data, keep the site closed and let the Director decide how to recover.
@@ -410,9 +412,9 @@ These are requirements even though the finish-line test does not show them.
 One command, with nobody touching anything:
 
 - sets up a new website product and a new Odoo product from their descriptions
-- sends three changes each from pull request to production
+- takes a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey)
 - gives the Odoo product fresh production data on testing before each acceptance request
-- fails a fourth change on purpose, and production stays on the last good build with its data
+- fails a change on purpose, and production stays on the last good build with its data
 - leaves the status page green before, red during the failure and green after, with nothing cleared by hand
 - keeps an acceptance good across a retry
 
@@ -467,17 +469,15 @@ The host operator supplies the approved testing files. A configured binding in a
 
 **The builder measures, then Chris decides**
 
-- **15.** Whether a container manager such as Dokploy is needed at all, or Docker and a reverse proxy directly are enough. Measure the first move both ways where that is cheap, and report what each needed.
-- **16.** How much disk and memory several previews use at once, and what pausing one actually frees.
+- **Container manager.** Whether a container manager such as Dokploy is needed at all, or Docker and a reverse proxy directly are enough. Measure the first move both ways where that is cheap, and report what each needed.
+- **Preview cost.** How much disk and memory several previews use at once, and what pausing one actually frees.
 
 **The builder proposes in the step that needs it**
 
-- **17.** Beyond the product's integrations and any declared publisher, what belongs in its description and where does it live?
-- **18.** Where does a non-Odoo kind provide its update and checks, and how does Launchplane call them?
-- **19.** How does a running instance expose its fixed product, lane and build identity for Launchplane to read from the host?
-- **20.** How would another publisher prove the source repository and commit? The [current publisher](docs/odoo.md#a-build-is-a-publishing-run) ties the publishing run and commit to the [verified image digest](https://github.com/cbusillo/direction/issues/194#issuecomment-7249237848).
-- **21.** After an interrupted switch, which host facts identify the serving instance and what must Launchplane record to [finish or roll back the move](https://github.com/cbusillo/direction/issues/194#issuecomment-7264022397)?
-- **22.** How the status page shows a failed move separately from a lane's health, and what clears it.
+- **Product description.** Beyond the product's integrations and any declared publisher, what belongs in its description and where does it live?
+- **Updates and checks.** Where does a non-Odoo kind provide its update and checks, and how does Launchplane call them?
+- **Build provenance.** How would another publisher prove the source repository and commit? The [current publisher](docs/odoo.md#a-build-is-a-publishing-run) ties the publishing run and commit to the [verified image digest](https://github.com/cbusillo/direction/issues/194#issuecomment-7249237848).
+- **Failed moves.** How the status page shows a failed move separately from a lane's health, and what clears it.
 
 ## What exists today
 
