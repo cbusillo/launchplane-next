@@ -49,6 +49,7 @@ from launchplane.judge import (
     judge,
     web_addresses_judged,
 )
+from launchplane.odoo import DestinationCheck
 from launchplane.product import Product, ProductError
 from launchplane.proxy import CONTROL_HEALTH_PATH, POLL_SECONDS, CheckFailed, ProxyError, TraefikProxy
 from launchplane.record import RELEASE_HELD, Kept, RecordError, Request, Stands
@@ -312,6 +313,16 @@ def fresh_names(target: LaneBuild) -> FreshNames:
 
 # A lost reply is no answer: only what the command itself answered says the update failed.
 def run_update(host: InstanceHost, action: steps.Update, by: Witness) -> steps.UpdateRefused | None:
+    if action.private_destination:
+        try:
+            confirmed = host.run_once(action, by).succeeded
+        except ContainerHostRefused:
+            confirmed = False
+        if confirmed:
+            return None
+        return steps.UpdateRefused(
+            action.container, f"The private check for {action.private_destination} did not confirm the production destination."
+        )
     ran = host.run_once(action, by)
     if ran.succeeded:
         return None
@@ -675,6 +686,8 @@ class Lanes:
         original_instance: RunningInstance | None = None,
         writes: ReleaseWriteCheck | None = None,
         forward: Callable[[], str | None] | None = None,
+        destination_checks: dict[str, DestinationCheck] | None = None,
+        settings_only: bool = False,
     ) -> MoveResult:
         product = self.operation_product(target.product, generation)
         write_barrier = self.control_barrier(target, generation, backed=backup is not None)
@@ -729,6 +742,8 @@ class Lanes:
                 original=original,
                 original_instance=original_instance,
                 rollback_verified=rollback_verified,
+                destination_checks=destination_checks or {},
+                settings_only=settings_only,
             )
             step = self.protect_first_start(updating.decide(protected, cancel, self.host.inspect_data), witness)
             if not done and cancel is None and move.gate.verdict is Verdict.NONE and not move.lane.route.in_maintenance:

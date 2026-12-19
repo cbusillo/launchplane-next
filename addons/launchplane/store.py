@@ -606,7 +606,7 @@ class RequestStore:
                 raise Refused("The tested backup could not be confirmed for this acceptance.")
             backup_id, testing_data_set = row.id, proof.data_set
         settings = self.production_lane_settings(env, proof.registration)
-        description = self.with_production_bot_settings(description.with_lane_size(settings), settings)
+        description = self.with_production_private_settings(description.with_lane_size(settings), settings)
         return {
             "accepted_backup_id": backup_id,
             "accepted_build": proof.build,
@@ -621,10 +621,12 @@ class RequestStore:
         return lane["settings"] or {}
 
     @staticmethod
-    def with_production_bot_settings(description: Product, settings: dict[str, object]) -> Product:
-        if not description.single_instance:
-            return description
-        return description.model_copy(update={"bot_settings": settings.get("bot_settings")})
+    def with_production_private_settings(description: Product, settings: dict[str, object]) -> Product:
+        if description.single_instance:
+            return description.model_copy(update={"bot_settings": settings.get("bot_settings")})
+        if description.odoo and description.odoo.production_secrets:
+            return description.model_copy(update={"odoo_bundle": settings.get("odoo_bundle")})
+        return description
 
     @staticmethod
     def matches_testing(row: Backup, proof: InvitationBackup) -> bool:
@@ -730,11 +732,14 @@ class RequestStore:
         while source := row["settings_source_id"]:
             cls.checked_data(row)
             if source.ids[0] >= row.ids[0] or source["product_id"] != row["product_id"] or source.build != row.build:
-                raise Refused("The bot settings request does not match its production build.")
+                raise Refused("The settings request does not match its production build.")
             row = source
         return row
 
     def admit_bot_settings(self, name: str, number: int, settings: str, digest: str, actor: int) -> Request:
+        return self.admit_private_settings(name, number, settings, digest, actor, key="bot_settings")
+
+    def admit_private_settings(self, name: str, number: int, settings: str, digest: str, actor: int, *, key: str) -> Request:
         with self.transaction() as env:
             lock_request_key(env, digest)
             product = self.registration(env, name)
@@ -746,12 +751,12 @@ class RequestStore:
                     or prior["asked_by_id"].id != actor
                     or prior["settings_source_id"] != source
                     or not source
-                    or product_description(prior["accepted_description"]).bot_settings != settings
+                    or product_description(prior["accepted_description"]).model_dump().get(key) != settings
                 ):
                     raise Refused("This key belongs to another request. Use a new key.")
                 return as_request(prior)
             if not is_director(env(user=actor, su=False)):
-                raise Refused("Only the signed-in Director can request production bot settings.")
+                raise Refused("Only the signed-in Director can request production settings.")
             review_lock(product)
             lock_lane(env, name, "production")
             if not source or source["product_id"] != product:
@@ -760,9 +765,8 @@ class RequestStore:
             if self.checked_acceptance(source).build != source.build:
                 raise Refused("Resolve the temporary hotfix before changing its private settings.")
             description = product_description(source["accepted_description"])
-            if not description.single_instance or not self.description(product).single_instance:
-                raise Refused("These private settings require a single-instance bot.")
-            if (description.bot_settings or INITIAL_BOT_SETTINGS) == settings:
+            previous = self.previous_private_settings(description, self.description(product), key)
+            if previous == settings:
                 raise Refused("Production already uses these private settings.")
             registration = product.ids[0]
             if (
@@ -787,13 +791,23 @@ class RequestStore:
                     "work": Work.MOVE,
                     "build": source.build,
                     "settings_source_id": source.id,
-                    "accepted_description": description.model_copy(update={"bot_settings": settings}).model_dump(mode="json"),
+                    "accepted_description": description.model_copy(update={key: settings}).model_dump(mode="json"),
                     "asked_by_id": actor,
                     "asked_by": self.gate.clean(env["res.users"].browse(actor)["name"]),
                 }
             )
             records(env, RequestKey).create({"digest": digest, "request_id": request.id})
             return as_request(request)
+
+    @staticmethod
+    def previous_private_settings(description: Product, declared: Product, key: str) -> str | None:
+        if key == "bot_settings":
+            if not description.single_instance or not declared.single_instance:
+                raise Refused("These private settings require a single-instance bot.")
+            return description.bot_settings or INITIAL_BOT_SETTINGS
+        if not description.odoo or not description.odoo.production_secrets or not declared.odoo:
+            raise Refused("Release an Odoo build that declares private fields before selecting a bundle.")
+        return description.odoo_bundle
 
     @classmethod
     def settings_release(cls, row: MoveRequest) -> AcceptedRelease:
@@ -807,16 +821,15 @@ class RequestStore:
             or row.build != original.build
             or not isinstance(asked := row["create_date"], datetime)
         ):
-            raise Refused("The bot settings request no longer matches its production build.")
+            raise Refused("The settings request no longer matches its production build.")
         cls.checked_data(original)
         description = product_description(row["accepted_description"])
         earlier = product_description(original["accepted_description"])
-        if (
-            not earlier.single_instance
-            or not description.bot_settings
-            or description != earlier.model_copy(update={"bot_settings": description.bot_settings})
-        ):
-            raise Refused("The bot settings request must keep the production build and its description.")
+        selected = (
+            {"bot_settings": description.bot_settings} if earlier.single_instance else {"odoo_bundle": description.odoo_bundle}
+        )
+        if not any(selected.values()) or description != earlier.model_copy(update=selected):
+            raise Refused("The settings request must keep the production build and its description.")
         build = str(original.build)
         proof = WebsiteInvitation(product.ids[0], str(row.product), build, asked.replace(tzinfo=UTC))
         return AcceptedRelease(
@@ -966,7 +979,7 @@ class RequestStore:
         if release is None:
             return "Production needs a recorded Client decision."
         if release.settings_change:
-            return self.check_bot_settings_request(row, product)
+            return self.check_private_settings_request(row, product)
         review = records(env, ReleaseReview).browse(release.review_id)
         original = row["rollback_of_id"]
         if original:
@@ -980,11 +993,15 @@ class RequestStore:
             return "A newer accepted release replaced this request."
         return self.release_refusal(product, review)
 
-    def check_bot_settings_request(self, row: MoveRequest, product: ProductRecord) -> str | None:
+    def check_private_settings_request(self, row: MoveRequest, product: ProductRecord) -> str | None:
         if not row["asked_by_id"] or not is_director(row.env(user=row["asked_by_id"].ids[0], su=False)):
             return "Only the Director can change production bot settings."
-        if not self.description(product).single_instance:
+        declared = self.description(product)
+        selected = product_description(row["accepted_description"])
+        if selected.single_instance and not declared.single_instance:
             return "The product no longer declares a single-instance bot."
+        if selected.odoo and not declared.odoo:
+            return "The product no longer declares Odoo."
         return RELEASE_HELD if product["releases_held"] else None
 
     def keep_accepted(self, review: ReleaseReview, proof: ReleaseInvitation, actor: int) -> MoveRequest:
@@ -1859,9 +1876,13 @@ class RequestStore:
             if stands == Stands.DONE and decided == Verdict.COMMITTED:
                 if request["settings_source_id"]:
                     lane: LaneRegistration = request["lane_id"]
-                    lane["settings"] = (lane["settings"] or {}) | {
-                        "bot_settings": product_description(request["accepted_description"]).bot_settings
-                    }
+                    description = product_description(request["accepted_description"])
+                    selected = (
+                        {"bot_settings": description.bot_settings}
+                        if description.single_instance
+                        else {"odoo_bundle": description.odoo_bundle}
+                    )
+                    lane["settings"] = (lane["settings"] or {}) | selected
                 tell_hotfix_client(request)
                 self.mark_first_live_release(request)
             if stands == Stands.DONE and request.work == Work.END_MAINTENANCE:

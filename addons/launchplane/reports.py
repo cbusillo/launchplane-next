@@ -4,6 +4,7 @@ from odoo import api, fields, models
 from odoo.exceptions import AccessError, ValidationError
 
 from launchplane.judge import Work
+from launchplane.product import ProductError
 from launchplane.public_check import public_url
 from launchplane.record import Stands
 
@@ -29,6 +30,7 @@ class Product(models.Model):
     production_use = fields.Selection(PRODUCTION_USES, default=LIVE, required=True, copy=False, groups="base.group_system")  # pyright: ignore[reportArgumentType]
     releases_held = fields.Boolean(string="Hold releases", groups="base.group_system", copy=False)
     backup_binding = fields.Char(string="Host backup binding", groups="base.group_system", copy=False)
+    has_production_secrets = fields.Boolean(compute="_compute_has_production_secrets", groups="base.group_system")
     host_id = fields.Many2one("launchplane.host", ondelete="restrict", groups="base.group_system")
     _unique_name = models.Constraint("unique(name)", "A product name identifies one product.")
     client_id = fields.Many2one(
@@ -50,6 +52,24 @@ class Product(models.Model):
                     raise ValidationError(
                         self.env._("Enter a public HTTPS address without sign-in details, a query, or a fragment.")  # pyright: ignore[reportUnknownMemberType]
                     ) from None
+
+    @api.depends("description")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
+    def _compute_has_production_secrets(self) -> None:
+        from .production_secrets import declared_names
+
+        for product in self:
+            try:
+                product.has_production_secrets = bool(declared_names(product))
+            except ProductError:
+                product.has_production_secrets = False
+
+    def action_production_secrets(self) -> dict[str, object]:
+        from .people import is_director
+
+        self.ensure_one()
+        if not is_director(self.env):
+            raise AccessError(self.env._("Only the Director can enter production secrets."))  # pyright: ignore[reportUnknownMemberType]
+        return {"type": "ir.actions.act_url", "url": f"/products/{self.id}/production-secrets", "target": "self"}
 
     @api.depends("team_id.name")  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
     def _compute_name(self) -> None:

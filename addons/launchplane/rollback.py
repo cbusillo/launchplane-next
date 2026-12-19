@@ -275,7 +275,7 @@ def rollback_proof(
 ) -> dict[str, object]:
     if reading is None:
         description = product_description(target["accepted_description"])
-        description = store.with_production_bot_settings(description, store.production_lane_settings(env, product.ids[0]))
+        description = store.with_production_private_settings(description, store.production_lane_settings(env, product.ids[0]))
         return {
             "accepted_backup_id": target["accepted_backup_id"].id,
             "accepted_build": target.accepted_build,

@@ -207,6 +207,16 @@ When a product's migration leaves retired columns containing old text or binary 
 
 On an allocated throwaway bed, `setup-bed-tests` uses the scratch guest's data folder. For testing refresh, prepare the invented production LXC with its existing pool token and PBS binding. Lanes and Requests show testing-copy status, holds and reasons for waiting. Home reads the host's published scheduled-backup status separately.
 
+## Move production Odoo settings
+
+Declare the private file names under `odoo.production_secrets` in the product description. A signed-in Director can open **Production secrets** on the product and save a named bundle. To replace some files, name the earlier bundle and leave the other fields blank. The form confirms the save without displaying values. The worker keeps the earlier bundle.
+
+To apply a bundle, post the serving production request `number` and bundle name as `settings` to `/lanes/<product>/production/odoo-settings` from a signed-in Director session with a CSRF token and an `Idempotency-Key`. The move keeps the serving build, checks its PBS backup and guest snapshot, and gives the Odoo container read-only files at `/run/launchplane-secrets/<name>`. To put an earlier bundle back, post its name with the production request now serving. Cancel a pending change with a signed-in, CSRF-protected POST to `/requests/<number>/odoo-settings/cancel`.
+
+List destination fields under `odoo.production_destinations`. Each entry names the product's read-only `model` and `method`, with an `endpoint` if the check needs an outbound connection. The method uses the mounted files and returns `True` only when it has confirmed the intended destination. Launchplane runs it on the private candidate data before switching. A changed destination with a missing or failed check leaves the earlier release serving.
+
+When adding a field to a product that already uses a bundle, declare the field and save a new bundle containing both the existing files and the new one. Select that bundle on the serving build before releasing the new build. The serving build receives the files declared by its own release. The new build receives the added file, and Launchplane verifies any newly used destination before opening it.
+
 ## Request a release
 
 To ask to release a product, include `"release_changes":"What changed since production"` in its testing move. Put the name of the release on the first line. A Director agent with product access can open the request directly. Include a `release_source` link to the conversation or issue when useful. A [linked pull request's note](docs/odoo.md#merge-a-change-on-the-bed) supplies the heading when the release points to that change. The review shows the person who asked, when it was sent in the Client's time zone, the reason and the exact verified build. The request alone cannot start a release. The [acceptance rules](#what-cannot-be-undone-and-what-guards-it) apply to the exact build.

@@ -75,6 +75,8 @@ services:
       - *socket
       - ./executor-tls:/run/launchplane/executor-tls:ro
       - ./private/production-settings:/run/launchplane/production-settings:ro
+      - ./private/production-settings/.odoo:/run/launchplane/production-settings/.odoo
+      - operations:/run/launchplane-operations
       - *host_backups
       - ./private/alerts:/run/secrets/launchplane-alerts:ro
       - *reader

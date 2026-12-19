@@ -316,7 +316,7 @@ def cancellation_permission(env: api.Environment, row: MoveRequest, *, director_
     if row["rollback_to_id"]:
         return "" if director_session and is_director(env) else "Only the signed-in Director can cancel a rollback."
     if row.sudo()["settings_source_id"]:
-        return "" if director_session and is_director(env) else "Only the signed-in Director can cancel production bot settings."
+        return "" if director_session and is_director(env) else "Only the signed-in Director can cancel production settings."
     if row.lane == "production" and (not env.is_admin() or not row["release_review_id"]):
         return "Only an administrator can cancel an accepted production release."
     if not env.is_admin():
@@ -375,17 +375,29 @@ def admit_retirement(env: api.Environment, name: str, number: int, digest: str) 
 
 
 class Moves(http.Controller):
-    @http.route("/requests/<int:number>/bot-settings/cancel", type="http", auth="user", methods=["POST"], csrf=True)
-    def cancel_bot_settings(self, number: int) -> http.Response:
+    @http.route(
+        ["/requests/<int:number>/bot-settings/cancel", "/requests/<int:number>/odoo-settings/cancel"],
+        type="http",
+        auth="user",
+        methods=["POST"],
+        csrf=True,
+    )
+    def cancel_private_settings(self, number: int) -> http.Response:
         if not has_browser_session() or not is_director(current.env):
-            return error_response("Only the signed-in Director can cancel production bot settings.", HTTPStatus.FORBIDDEN)
+            return error_response("Only the signed-in Director can cancel production settings.", HTTPStatus.FORBIDDEN)
         return cancel_request(current.env, number, forward=True, director_session=True, settings_only=True)
 
-    @http.route("/lanes/<product>/production/bot-settings", type="http", auth="user", methods=["POST"], csrf=True)
-    def bot_settings(self, product: str, number: str = "", settings: str = "", **other: object) -> http.Response:
+    @http.route(
+        '/lanes/<product>/production/<any("bot-settings", "odoo-settings"):kind>',
+        type="http",
+        auth="user",
+        methods=["POST"],
+        csrf=True,
+    )
+    def private_settings(self, product: str, kind: str, number: str = "", settings: str = "", **other: object) -> http.Response:
         env = current.env
         if not has_browser_session() or not is_director(env):
-            return error_response("Only the signed-in Director can change production bot settings.", HTTPStatus.FORBIDDEN)
+            return error_response("Only the signed-in Director can change production settings.", HTTPStatus.FORBIDDEN)
         key = current.httprequest.headers.get("Idempotency-Key")
         digest = key_digest(key) if key else None
         if (
@@ -408,7 +420,10 @@ class Moves(http.Controller):
             actor = env.uid
             env.cr.rollback()
             store = RequestStore(env.registry, gate, host_id=host.id, default=host.is_default)
-            row = store.admit_bot_settings(product, int(number), settings, digest, actor)
+            if kind == "bot-settings":
+                row = store.admit_bot_settings(product, int(number), settings, digest, actor)
+            else:
+                row = store.admit_private_settings(product, int(number), settings, digest, actor, key="odoo_bundle")
         except (Refused, ProductError, CarriesASecret) as error:
             return error_response(str(error), HTTPStatus.CONFLICT)
         except ContainerHostError, RecordError, DockerException, OSError:
