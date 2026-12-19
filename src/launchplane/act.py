@@ -1540,8 +1540,9 @@ class Lanes:
     def observe_release_pause(lane: LaneReading, witness: Witness) -> None:
         route = lane.route
         if route.sends_visitors_to == BACK_SOON:
-            if route.back_soon_runs and route.installed_by.partition(" ")[0] == witness.generation and route.back_soon_since:
-                witness.observe_pause(True, route.back_soon_since)
+            started = route.back_soon_since
+            if route.back_soon_runs and route.installed_by.partition(" ")[0] == witness.generation and started is not None:
+                witness.observe_pause(True, started)
         elif (
             isinstance(route.file, WrittenRoute)
             and lane.active is not None
