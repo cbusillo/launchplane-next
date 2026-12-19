@@ -184,10 +184,11 @@ class Storage:
     def owner(self, data_set: str) -> str:
         return self.overlay("owner", data_set, "record").strip()
 
-    def inventory_folders(self, found: list[DataSet]) -> list[FolderRead]:
+    def inventory_folders(self, found: list[DataSet], require_time: Callable[[], None]) -> list[FolderRead]:
         observations: list[FolderRead] = []
         for group in batched(found, INVENTORY_FOLDERS_PER_READ, strict=False):
             try:
+                require_time()
                 observations.extend(self.read_inventory_group(group))
             except ContainerHostError as error:
                 observations.extend(FolderRead("", None, "", str(error)) for _ in found[len(observations) :])

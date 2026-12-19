@@ -590,7 +590,7 @@ class ContainerHost:
         options = {volume.name: volume.options for volume in listed if volume.driver == "local"}
         if self.restricted and self.inventory_deadline is not None:
             try:
-                observed = self.lane_storage().inventory_folders(found)
+                observed = self.lane_storage().inventory_folders(found, self.require_inventory_time)
             except ContainerHostError as error:
                 return [item.model_copy(update={"storage_ready": False, "storage_error": str(error)}) for item in found]
             return [self.read_folder_data(item, options, row) for item, row in zip(found, observed, strict=True)]

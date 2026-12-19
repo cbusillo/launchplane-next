@@ -694,6 +694,28 @@ def test_one_unread_folder_keeps_the_other_storage_observation(
     assert healthy.storage_ready and healthy.storage_error is None
 
 
+@pytest.mark.parametrize("failure_before_read", [True, False])
+def test_an_inventory_group_failure_keeps_completed_groups_without_further_reads(
+    monkeypatch: pytest.MonkeyPatch, failure_before_read: bool
+) -> None:
+    items = [
+        DataSet(product="shop", lane="testing", data_set=name, volumes=(), networks=(), databases=())
+        for name in ("first", "second", "third")
+    ]
+    error = ContainerHostError("No more storage observations")
+    observed = json.dumps([{"owner": "shop/testing", "state": None, "receipt": ""}])
+    read = Mock(side_effect=[observed, error])
+    check_time = Mock(side_effect=[None, error if failure_before_read else None])
+    monkeypatch.setattr(storage, "INVENTORY_FOLDERS_PER_READ", 1)
+    reader = storage.Storage.for_location(str(storage.DATA), read)
+
+    first, second, third = reader.inventory_folders(items, check_time)
+
+    assert (first.owner, first.error) == ("shop/testing", None)
+    assert second.error == third.error == str(error)
+    assert read.call_count == (1 if failure_before_read else 2)
+
+
 def test_a_server_that_does_not_accept_connections_is_not_asked_for_its_logins() -> None:
     docker = RecordingDocker()
     database_made(docker)
