@@ -2,6 +2,7 @@ import json
 import secrets
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -31,6 +32,7 @@ from launchplane.git_host import (
     QualifiedBuild,
     main_build,
     publish_preview_comment,
+    published_build,
     qualified_main_build,
     reader,
     verified_manifest,
@@ -202,6 +204,8 @@ def public_actions() -> Iterator[PublicActions]:
         assert request.method == "GET" and "Authorization" not in request.headers
         path = request.url.path
         queries.append(path)
+        if path == f"/repos/{REPOSITORY}/actions/runs/{RUN}":
+            return httpx2.Response(200, json=run)
         if path == RUN_PATH:
             assert request.url.params["head_sha"] == TIP
             return httpx2.Response(200, json={"total_count": 1, "workflow_runs": [run]})
@@ -293,6 +297,39 @@ def test_production_reads_the_published_digest_for_the_exact_attempt_without_a_k
     _, _, queries, client, _, _ = public_actions
     assert main_build(client, PUBLISHER, TIP) == ProductionBuild(RUN, ATTEMPT, build_of(RUN))
     assert queries == [RUN_PATH, JOB_PATH]
+
+
+@pytest.fixture
+def no_app(public_actions: PublicActions, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PublicActions:
+    monkeypatch.setenv("LAUNCHPLANE_READER_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr("launchplane.git_host.public_reader", lambda: nullcontext(public_actions.client))
+    return public_actions
+
+
+def test_a_public_run_without_an_app_uses_its_own_successful_attempt(no_app: PublicActions) -> None:
+    assert published_build(PUBLISHER, RUN) == build_of(RUN)
+    assert JOB_PATH in no_app.queries
+
+
+def test_partial_reader_setup_does_not_switch_to_anonymous_verification(no_app: PublicActions, tmp_path: Path) -> None:
+    (tmp_path / "installation-id").write_text("42")
+    with pytest.raises(GitHostError):
+        published_build(PUBLISHER, RUN)
+    assert not no_app.queries
+
+
+@pytest.mark.parametrize("fault", ["different run", "different workflow", "no digest", "earlier attempt", "preview"])
+def test_a_public_run_cannot_supply_an_unverified_image(fault: str, no_app: PublicActions) -> None:
+    if fault == "different run":
+        no_app.run["id"] = LATER_RUN
+    elif fault == "different workflow":
+        no_app.run["path"] = "unrelated.yml"
+    elif fault == "no digest":
+        no_app.job["steps"] = []
+    elif fault == "earlier attempt":
+        no_app.job["run_attempt"] = ATTEMPT - 1
+    with pytest.raises(GitHostError):
+        published_build(PUBLISHER, RUN, preview=7 if fault == "preview" else None)
 
 
 @pytest.mark.parametrize("change", [{"event": "pull_request"}, {"head_branch": "preview"}, {"head_sha": "0" * 40}])
