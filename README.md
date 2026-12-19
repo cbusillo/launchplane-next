@@ -362,13 +362,13 @@ Restoring a backup onto a Live site loses what was written since it was taken. I
 ## Rules
 
 1. Guard only what cannot be undone. Everything else may fail, says why, and is safe to run again.
-2. Look, don't remember. Each running instance reports which product, lane and build it is. Launchplane reads that from the host.
+2. Look, don't remember. Each running instance reports which product, lane and build it is. Launchplane reads that from the host using the current provider’s [container labels](docs/what-is-running.md#labels).
 3. Every part points to a step of the finish-line test or to a named protection.
 4. One move serves every lane. A check that can stop production has already run on the same build before anyone is asked to accept.
 
 ## The move
 
-[Container labels](docs/what-is-running.md#labels) identify the product, lane and build. After an interruption, the worker reads the host and asks [the gate](docs/the-move.md#the-gate) whether the switch committed. The [loaded routes](docs/the-move.md) show which instance receives visitors.
+[After an interruption](https://github.com/cbusillo/direction/issues/194#issuecomment-7264022397), the worker reads the host and asks [the gate](docs/the-move.md#the-gate) whether the switch committed. The [loaded routes](docs/the-move.md#which-instance-receives-visitors) show which instance receives visitors.
 
 For a data release, the worker checks a writable overlay inside the product's LXC, merges its changes, and opens the checked build on plain files. See the [release sequence](docs/copying.md) for backup timing, recovery before opening, and storage checks. [Copy decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488325696) · [Merge-back decision](https://github.com/cbusillo/direction/issues/194#issuecomment-7488400940)
 
@@ -409,14 +409,18 @@ These are requirements even though the finish-line test does not show them.
 
 ## Finish line
 
-One command, with nobody touching anything:
+The [Journey command](tests/journey.py) runs the following steps without intervention.
 
-- sets up a new website product and a new Odoo product from their descriptions
-- takes a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey)
-- gives the Odoo product fresh production data on testing before each acceptance request
-- fails a change on purpose, and production stays on the last good build with its data
-- leaves the status page green before, red during the failure and green after, with nothing cleared by hand
-- keeps an acceptance good across a retry
+- Set up a new website product and a new Odoo product from their descriptions.
+- Take a pull request through preview, merge, testing and production for each product in [one pass](DIRECTION.md#journey).
+- Give the Odoo product fresh production data on testing before each acceptance request.
+- Roll back to the earlier build on current data.
+
+The finish line also requires these automated checks, which the Journey command does not run.
+
+- After a successful release, fail the next change on purpose. Production stays on the last good build with its data.
+- Verify the status page is green before, red during the failure and green after, with nothing cleared by hand.
+- Retry the same build and verify its acceptance still holds.
 
 The first step is the one exception to the finish line: it proves the tools. Ruff, the type checker, the tests, CI and inspection each catch a deliberate mistake and pass its fix.
 

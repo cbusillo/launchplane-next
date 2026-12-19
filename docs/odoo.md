@@ -247,7 +247,7 @@ The check now begins when the candidate does, so it waits for Odoo to start, whi
 
 The fixture's release was also asked of `f891a17`, held with the candidate started and the update not yet sent. The candidate's bootstrap ended with `psycopg2.errors.UndefinedColumn: column website.lp_greeting does not exist`, Docker started the container again, and the update, run in a container that then stopped under it, ended with code 137: the request ended `failed`, `not updated`, with the original serving. Left alone, the same release switched there, because the update happened to add the column before the bootstrap read it.
 
-How long an interruption is acceptable is not decided (README, open question 2).
+See the [release interruption target](../README.md#decisions-for-the-rebuild) and the [planned window decision](https://github.com/cbusillo/launchplane-next/issues/454#issuecomment-7856613716).
 
 ### Source-control events
 
