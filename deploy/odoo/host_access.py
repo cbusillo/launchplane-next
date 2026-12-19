@@ -452,12 +452,22 @@ def revoke(name: str, token: str) -> None:
         raise RenewalFailed("Name an attached host and revoke its credential as the control administrator.")
     root = CONTROL / "tls" / "hosts" / name
     credential = generation(root, token)
+    current = root / "current"
+    was_current = current.resolve(strict=True) == credential
     with (root / "address").open() as binding:
-        fcntl.flock(binding, fcntl.LOCK_SH)
+        try:
+            fcntl.flock(binding, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.stderr.write(f"Waiting for {name} renewal before revoking generation {token}.\n")
+            fcntl.flock(binding, fcntl.LOCK_SH)
+        if not was_current and current.resolve(strict=True) == credential:
+            raise RenewalFailed(
+                f"Generation {token} became current during renewal. Run revoke again to cut off control access to {name}."
+            )
         address = binding.read().strip()
         mark(credential, "revoked")
         try:
-            deliver_revocation(address, root / "current", credential)
+            deliver_revocation(address, current, credential)
         except RenewalFailed as error:
             report_renewal_failure(root, str(error))
             raise

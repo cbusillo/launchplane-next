@@ -1,6 +1,6 @@
-import fcntl
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TextIO
+from threading import Event
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -9,32 +9,49 @@ import pytest
 from deploy.odoo import host_access
 
 
-def test_revocation_waits_for_renewal_before_marking_a_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("switch", [False, True])
+def test_a_waiting_revocation_cannot_silently_cut_off_a_new_current_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: bool
+) -> None:
     root = tmp_path / "tls/hosts/host"
+    prior = host_access.generation(root, uuid4().hex)
+    prior.mkdir(parents=True)
+    host_access.generation_link(root, prior)
     credential = host_access.generation(root, uuid4().hex)
-    credential.mkdir(parents=True)
+    credential.mkdir()
     (root / "address").write_text("host")
     monkeypatch.setattr(host_access, "CONTROL", tmp_path)
     monkeypatch.setattr(host_access.os, "geteuid", lambda: 0)
     delivered = Mock()
     monkeypatch.setattr(host_access, "deliver_revocation", delivered)
-    acquire = fcntl.flock
+    waiting = Event()
+    renewing = Event()
 
-    def without_waiting(file: TextIO, mode: int) -> None:
-        acquire(file, mode | fcntl.LOCK_NB)
+    def notice(_message: str) -> None:
+        waiting.set()
+
+    diagnostics = Mock()
+    diagnostics.stderr.write.side_effect = notice
+    monkeypatch.setattr(host_access, "sys", diagnostics)
 
     def during_renewal(_address: str, _root: Path) -> None:
-        monkeypatch.setattr(fcntl, "flock", without_waiting)
-        with pytest.raises(BlockingIOError):
-            host_access.revoke("host", credential.name)
+        renewing.set()
+        assert waiting.wait(5)
         assert not (credential / "revoked").exists()
+        if switch:
+            host_access.generation_link(root, credential)
         raise host_access.RenewalFailed("Renewal interrupted")
 
-    attempt = Mock(side_effect=during_renewal)
-    monkeypatch.setattr(host_access, "activate_attachment", attempt)
-    host_access.renew_host("host", "host")
-    attempt.assert_called_once()
-    delivered.assert_not_called()
-    host_access.revoke("host", credential.name)
+    monkeypatch.setattr(host_access, "activate_attachment", during_renewal)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        renewal = worker.submit(host_access.renew_host, "host", "host")
+        assert renewing.wait(5)
+        if switch:
+            with pytest.raises(host_access.RenewalFailed):
+                host_access.revoke("host", credential.name)
+            delivered.assert_not_called()
+            assert not (credential / "revoked").exists()
+        host_access.revoke("host", credential.name)
+        renewal.result()
     assert (credential / "revoked").exists()
     delivered.assert_called_once()
