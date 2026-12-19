@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from importlib.resources import files
+from itertools import batched
 from pathlib import Path, PurePosixPath
 from typing import Final
 
@@ -14,12 +15,12 @@ import requests
 from docker.errors import NotFound
 from docker.models.containers import Container
 from docker.types import Mount
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, attempting, command_by_name
 from launchplane.instance import DataSet, data_volume_name, is_generation
-from launchplane.overlay_copy import MOUNT_OPTIONS, Overlay
+from launchplane.overlay_copy import MOUNT_OPTIONS, FolderRead, Overlay
 from launchplane.steps import CloneDataSet
 
 OVERLAY_IMAGE: Final = "python@sha256:899ff50f6b1ef40ab90e5e2007005f73a36ffc4d40bfcfc47f650a211447dc5c"
@@ -27,7 +28,9 @@ FOLDER_READER: Final = "launchplane-folder-reader"
 DATA: Final = PurePosixPath("/srv/launchplane/data")
 STORAGE_PATHS: Final = "launchplane.storage-paths"
 SCRUB_PATH: Final = "launchplane.scrub-path"
-READS: Final = frozenset({"owner", "state", "kept", "filesystem", "restored", "preview-source", "restore-attempts"})
+READS: Final = frozenset({"owner", "state", "kept", "filesystem", "restored", "preview-source", "restore-attempts", "inventory"})
+INVENTORY_FOLDERS_PER_READ: Final = 64
+FOLDER_READS = TypeAdapter(list[FolderRead])
 
 
 @contextmanager
@@ -180,6 +183,20 @@ class Storage:
 
     def owner(self, data_set: str) -> str:
         return self.overlay("owner", data_set, "record").strip()
+
+    def inventory_folders(self, found: list[DataSet]) -> list[FolderRead]:
+        observations: list[FolderRead] = []
+        for group in batched(found, INVENTORY_FOLDERS_PER_READ, strict=False):
+            locations = [(item.copy_of or item.data_set, item.data_set if item.copy_of is not None else None) for item in group]
+            raw = self.overlay("inventory", "source", "record", json.dumps(locations))
+            try:
+                rows = FOLDER_READS.validate_json(raw)
+            except ValidationError:
+                raise ContainerHostError("The delegated storage returned an invalid folder inventory.") from None
+            if len(rows) != len(group):
+                raise ContainerHostError("The delegated storage did not answer for every requested folder.")
+            observations.extend(rows)
+        return observations
 
     def overlay_options(self, source: str, destination: str, part: str) -> dict[str, str]:
         layer = Overlay(Path(self.directory(source) / "plain" / part), Path(self.directory(destination) / part))

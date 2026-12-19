@@ -9,7 +9,7 @@ import subprocess
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Final, Literal, TypedDict
@@ -546,6 +546,38 @@ RESTORE_COMMANDS: Final = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class FolderRead:
+    owner: str
+    state: str | None
+    receipt: str
+
+
+def folder_owner(folder: Path) -> str:
+    mark = folder / "owner"
+    return mark.read_text() if mark.is_file() and (folder / "plain").is_dir() else ""
+
+
+def restore_marker(marker: Path) -> str:
+    return marker.read_text() if marker.is_file() and not marker.is_symlink() else ""
+
+
+def uses_restore_receipt(source: str) -> bool:
+    return source.startswith(("refresh-", "preview-"))
+
+
+def read_folder(directory: Path, source: str, destination: str | None) -> FolderRead:
+    if not DATA_SET_NAME.fullmatch(source) or (destination is not None and not DATA_SET_NAME.fullmatch(destination)):
+        raise CopyError("The overlay needs valid data set names.")
+    folder = directory / source
+    receipt = restore_marker(folder / "restore.json") if uses_restore_receipt(source) else ""
+    if destination is None:
+        return FolderRead(folder_owner(folder).strip(), None, receipt)
+    if source == destination:
+        raise CopyError("The overlay cannot copy a data set onto itself.")
+    return FolderRead("", copy_state(Overlay(folder / "plain", directory / destination)), receipt)
+
+
 def operate_folder(command: str, directory: Path, source: str, destination: str, details: list[str]) -> None:
     folder = directory / source
     match command, details:
@@ -553,9 +585,7 @@ def operate_folder(command: str, directory: Path, source: str, destination: str,
             mark_owner(folder, owner)
             (folder / "plain" / destination).mkdir(parents=True, exist_ok=True)
         case "owner", []:
-            mark = directory / source / "owner"
-            observed = mark.read_text() if mark.is_file() and (directory / source / "plain").is_dir() else ""
-            print(observed)  # noqa: T201 owner is the guest command's result
+            print(folder_owner(folder))  # noqa: T201 owner is the guest command's result
         case "remove", [owner]:
             remove_data_set(directory / source, owner)
         case "keep", [owner]:
@@ -572,8 +602,7 @@ def operate_restore(command: str, directory: Path, source: str, destination: str
     match command, details:
         case "restored" | "preview-source", []:
             marker = folder / ("restore.json" if command == "restored" else "preview/receipt.json")
-            if marker.is_file() and not marker.is_symlink():
-                print(marker.read_text())  # noqa: T201 the guest command's result
+            print(restore_marker(marker))  # noqa: T201 the guest command's result
         case "restore-attempts", [owner, generation]:
             restore_attempts(directory, owner, generation)
         case "restore-prepare", [owner, generation]:
@@ -593,6 +622,10 @@ def main(arguments: list[str]) -> None:
     if not all(DATA_SET_NAME.fullmatch(name) for name in (source, destination)):
         raise CopyError("The overlay needs valid data set names.")
     directory = Path(root)
+    if command == "inventory" and len(details) == 1:
+        locations: list[tuple[str, str | None]] = json.loads(details[0])
+        print(json.dumps([asdict(read_folder(directory, base, copy)) for base, copy in locations]))  # noqa: T201
+        return
     if command in FOLDER_COMMANDS:
         operate_folder(command, directory, source, destination, details)
         return
