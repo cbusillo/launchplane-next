@@ -329,18 +329,26 @@ class TestReleaseReviews(HttpCase):
         previous.stands = Stands.DONE
         self.client["partner_id"].write({"launchplane_release_calendar_id": self.env.company["resource_calendar_id"].id})
         self._sign_in(self.client)
+        opening = started + timedelta(hours=1)
         with (
             patch.object(release_reviews, "call_operation", self._socket),
             patch.object(release_reviews, "observe", return_value=self.reading),
-            patch.object(ReleaseReview, "_release_at", return_value=started + timedelta(hours=1)),
+            patch.object(ReleaseReview, "_release_at", return_value=opening),
         ):
             page = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        document = document_fromstring(page.content)
-        (notice,) = [item for item in document.findall(".//section/p") if item.find(f"time[@datetime='PT{measured}S']") is not None]
-        self.assertFalse(notice.findall(".//a"))
-        (accept,) = document.findall(".//section/form/button[@value='accept']")
+            previous.release_pause_seconds = 0
+            ordinary = self.url_open("/release-reviews")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        (card,) = document_fromstring(page.content).findall(".//section")
+        (ordinary_card,) = document_fromstring(ordinary.content).findall(".//section")
+        self.assertTrue(card.findall(f"./p/time[@datetime='PT{measured}S']"))
+        (accept,) = card.findall("./form/button[@value='accept']")
         self.assertNotIn("disabled", accept.attrib)
-        self.assertEqual(accept.text_content().strip(), "Accept, release after hours")
+        self.assertTrue(card.findall(f"./p/time[@datetime='{opening.isoformat(timespec='seconds')}']"))
+        for control, attribute in (("a", "href"), ("button", "value"), ("form", "action")):
+            self.assertEqual(
+                [element.get(attribute) for element in card.findall(f".//{control}")],
+                [element.get(attribute) for element in ordinary_card.findall(f".//{control}")],
+            )
 
     def _accept_immediate_release(self) -> None:
         accepted = self._post("accept")
