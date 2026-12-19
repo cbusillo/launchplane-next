@@ -1,4 +1,5 @@
 import logging
+import os
 import signal
 from contextlib import ExitStack
 from pathlib import Path
@@ -57,6 +58,10 @@ def start_processors(processors: tuple[Thread, ...], stopped: Event, shutdown: E
         shutdown.callback(stopped.set)
 
 
+def private_settings_enabled() -> bool:
+    return os.getenv("LAUNCHPLANE_PRIVATE_SETTINGS") == "1"
+
+
 class LaneWorker(Command):
     name = "lane_worker"
 
@@ -101,6 +106,7 @@ class LaneWorker(Command):
             from ..executor import running_executor
             from ..home import run_public_checks
             from ..hosts import discover_hosts
+            from ..production_secrets import serve_private_settings
             from ..self_move import BedLanes
             from ..store import RequestStore
         else:
@@ -109,6 +115,7 @@ class LaneWorker(Command):
             from odoo.addons.launchplane.executor import running_executor
             from odoo.addons.launchplane.home import run_public_checks
             from odoo.addons.launchplane.hosts import discover_hosts
+            from odoo.addons.launchplane.production_secrets import serve_private_settings
             from odoo.addons.launchplane.self_move import BedLanes
             from odoo.addons.launchplane.store import RequestStore
 
@@ -125,6 +132,11 @@ class LaneWorker(Command):
             processors = (
                 Thread(target=run_wakes, args=(registry, stopped), name="source-events", daemon=True),
                 Thread(target=run_housekeeping, args=(registry, stopped), name="housekeeping", daemon=True),
+                *(
+                    (Thread(target=serve_private_settings, args=(registry, stopped), name="private-settings", daemon=True),)
+                    if private_settings_enabled()
+                    else ()
+                ),
             )
             public_checks = Thread(target=run_public_checks, args=(registry, stopped), name="public-checks", daemon=True)
             start_processors((*processors, public_checks), stopped, shutdown)

@@ -8,7 +8,7 @@ from pydantic import Base64Bytes, BaseModel, Field, model_validator
 from launchplane.data_set import DATABASE_NAME
 from launchplane.instance import DataSetUse, LaneBuild, Run
 from launchplane.steps import Update
-from launchplane.test_settings import CREDENTIAL, TestEndpoint, TestingPolicy, TestService, setting_rules
+from launchplane.test_settings import CREDENTIAL, SecretName, TestEndpoint, TestingPolicy, TestService, setting_rules
 from launchplane.workflow import Publisher
 
 # What every build of the kind is, as its shared base makes it: the server, who runs it and where it keeps its files.
@@ -515,6 +515,7 @@ class Odoo(BaseModel, Publisher, extra="forbid", frozen=True):
     modules: list[str] = Field(min_length=1)
     attachment: str
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    production_secrets: tuple[SecretName, ...] = Field(default=(), exclude_if=lambda names: not names)
     # The modules a release to another build updates, on a copy of the lane's data. With none, a release copies nothing.
     update: list[str] = []
     first_start: FirstStart | None = None
