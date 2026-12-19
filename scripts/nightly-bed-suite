@@ -34,7 +34,7 @@ printf 'Nightly full bed suite for %s\n' "$sha" > "$run/asked.md"
 export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/registry.env"
 unset CHECK_TESTS
 out="$watch/launchplane-next-$(git rev-parse --short HEAD)-${run:t}"
-if ! OUT_TAG=${run:t} NO_CHECKER=1 uv run python -m tests.bed_booking prox-main /bin/zsh -es -- \
+if ! OUT_TAG=${run:t} NO_CHECKER=1 LAUNCHPLANE_NIGHTLY_REPORTS=1 uv run python -m tests.bed_booking prox-main /bin/zsh -es -- \
     "$watch/run-check.sh" "$checkout" "$run/asked.md" "$nightly/beds.txt" <<'BOOKED' || [[ ! -s "$out/DONE" ]]; then
 uv run python - "$4" <<'PYTHON'
 from pathlib import Path
@@ -58,29 +58,7 @@ if [[ $(git rev-parse HEAD) != "$sha" ]] || ! git diff --quiet "$sha"; then
     echo "FAILED $sha: the tested checkout changed during qualification."
     exit 1
 fi
-record=$(uv run python - "$out" "$sha" "${run:t}" <<'PYTHON'
-import re
-import sys
-from collections import Counter
-from pathlib import Path
-
-out = Path(sys.argv[1])
-counts = Counter()
-shards = sorted(out.glob("bed-*.args"))
-if len(shards) != 2:
-    raise SystemExit("The nightly did not report both bed shards.")
-for shard in shards:
-    expected = Counter(shard.read_text().splitlines())
-    log = (out / shard.name.replace("bed-", "bed-full-").replace(".args", ".txt")).read_text()
-    results = re.findall(r"^(tests/test_bed_.*?::.*?) (PASSED|SKIPPED)(?: \(.*\))? \[ *[0-9]+%\]$", log, re.M)
-    if expected != Counter(node for node, _ in results):
-        raise SystemExit(f"{shard.name} did not report a pass or allowed skip for every assigned case.")
-    counts.update(outcome for _, outcome in results)
-if not counts["PASSED"]:
-    raise SystemExit("The nightly reported no passing bed cases.")
-print(sys.argv[2], sys.argv[3], counts.total(), counts["PASSED"], counts["SKIPPED"], 0)
-PYTHON
-)
+record=$(uv run python -m tests.nightly_results "$out" "$sha" "${run:t}")
 blob=$(printf '%s\n' "$record" | git hash-object -w --stdin)
 tree=$(printf '100644 blob %s\tbed-suite-pass\n' "$blob" | git mktree)
 parents=(-p "$sha")

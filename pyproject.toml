@@ -33,6 +33,7 @@ dev = [
     "types-lxml>=2026.2.16",
     "lxml>=6.2.1",
     "playwright>=1.65,<2",
+    "pytest-reportlog>=1.0.0",
 ]
 
 [tool.ruff]

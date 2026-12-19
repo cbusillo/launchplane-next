@@ -161,6 +161,22 @@ def test_preparing_attachment_keeps_progress_out_of_shell_exports(
     assert progress in output.err
 
 
+def test_nightly_setup_keeps_report_configuration_out_of_the_test_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shard = tmp_path / "bed-1.args"
+    monkeypatch.setattr(bed_setup.os, "environ", {"LAUNCHPLANE_NIGHTLY_REPORTS": "1"})
+    monkeypatch.setattr(sys, "argv", ["setup-bed-tests", "--", "uv", "run", "pytest", f"@{shard}"])
+    monkeypatch.setattr(bed_setup, "deployed_settings", Mock(return_value={}))
+    run = Mock(return_value=0)
+    monkeypatch.setattr(bed_setup, "run_tests", run)
+
+    assert bed_setup.main() == 0
+    _, environment, _, command = run.call_args.args
+    assert "LAUNCHPLANE_NIGHTLY_REPORTS" not in environment
+    assert command[-1] == f"--report-log={shard.with_suffix('.jsonl')}"
+
+
 def test_setup_command_does_not_inherit_the_exported_bearer_file(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(BED_BEARER_FILE, "/previous/export")
     monkeypatch.setattr(bed_setup, "issue_bearer", Mock(return_value="fresh-fixture-key"))

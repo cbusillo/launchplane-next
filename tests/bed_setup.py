@@ -23,6 +23,7 @@ from tests.backup_fixture import (
     people_site,
     require_clean_bed,
 )
+from tests.nightly_results import shard_report_args
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
 from tests.watch import issue_bearer, revoke_bearer
@@ -244,6 +245,8 @@ def main() -> int:
     )
     args = parser.parse_args()
     env = os.environ.copy()
+    nightly_reports = env.pop("LAUNCHPLANE_NIGHTLY_REPORTS", None) == "1"
+    command = shard_report_args(args.command, enabled=nightly_reports and not args.revoke)
     env.pop(BED_ADDRESSES, None)
     control = shlex.split(env.get("LAUNCHPLANE_CONTROL_SHELL", "lp-control"))
     scratch = shlex.split(env.get("LAUNCHPLANE_SCRATCH_SHELL", "lp-scratch"))
@@ -271,7 +274,7 @@ def main() -> int:
 
     settings = deployed_settings(control, scratch, env, bed=bed, public_fixtures=args.public_fixtures)
     settings[BED_ADDRESSES] = env.get(BED_ADDRESSES, "")
-    return run_tests(control, env, settings, args.command)
+    return run_tests(control, env, settings, command)
 
 
 def run_tests(control: list[str], env: dict[str, str], settings: dict[str, str], command: list[str]) -> int:
