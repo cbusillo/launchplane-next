@@ -22,6 +22,7 @@ from tests.backup_fixture import (
     people_site,
     require_clean_bed,
 )
+from tests.bed_dns import BED_DNS_SERVER
 from tests.nightly_results import shard_report_args
 from tests.odoo_probe.bed_proxmox import BED_ORIGIN, BED_REPORT
 from tests.recorded_git_host import LATER_RUN, RUN, build_of
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROBES = {"LAUNCHPLANE_EXECUTOR_PROOF": "1", "LAUNCHPLANE_FIRST_START_PROBE": "1", "LAUNCHPLANE_PEOPLE_PROOF": "1"}
 FIXTURE_SETTINGS = (
     BED_ALLOCATION,
+    BED_DNS_SERVER,
     "LAUNCHPLANE_FIRST_START_DESCRIPTION",
     "LAUNCHPLANE_RECORDED_GIT_HOST_PORT",
     "LAUNCHPLANE_SCRATCH_PORT",
