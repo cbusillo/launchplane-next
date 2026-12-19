@@ -12,19 +12,21 @@ from odoo.tests import TransactionCase
 from launchplane.act import Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.instance import LaneBuild
-from launchplane.odoo import DestinationCheck
+from launchplane.odoo import DestinationCheck, Odoo
 from launchplane.product import Product
 from launchplane.record import Refused
 
 from .. import operations
 from ..production_secrets import Entry, store_bundle
 from ..self_move import BedLanes
+from ..store import RequestStore
 
 
 class TestProductionSecrets(TransactionCase):
-    def test_only_changed_destinations_require_a_product_check(self) -> None:
+    @staticmethod
+    def production_product() -> Product:
         declared = DestinationCheck(model="fixture.account", method="action_verify_account")
-        product = Product.model_validate(
+        return Product.model_validate(
             {
                 "database": {"image": "postgres:18"},
                 "odoo": {
@@ -41,6 +43,11 @@ class TestProductionSecrets(TransactionCase):
                 "odoo_bundle": "next",
             }
         )
+
+    def test_only_changed_destinations_require_a_product_check(self) -> None:
+        product = self.production_product()
+        odoo = cast(Odoo, product.odoo)
+        declared = odoo.production_destinations["account"]
         previous = product.model_copy(update={"odoo_bundle": "prior"})
         target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
         host = Mock(spec=ContainerHost)
@@ -50,6 +57,31 @@ class TestProductionSecrets(TransactionCase):
         self.assertEqual(BedLanes.odoo_destination_checks(host, target, product, previous, required=True), {"account": declared})
         with cast(TestCase, self).assertRaisesRegex(Stopped, "read-only check .* legacy"):
             BedLanes.odoo_destination_checks(host, target, product, previous, required=True)
+
+    def test_adding_a_destination_can_stage_a_bundle_before_releasing_the_new_field(self) -> None:
+        product = self.production_product()
+        odoo = cast(Odoo, product.odoo)
+        previous_odoo = odoo.model_copy(
+            update={"production_secrets": ("legacy", "read-key"), "production_destinations": {"legacy": None}}
+        )
+        previous = product.model_copy(update={"odoo": previous_odoo, "odoo_bundle": "prior"})
+        self.assertEqual(RequestStore.previous_private_settings(previous, product, "odoo_bundle"), "prior")
+        staged = previous.model_copy(update={"odoo_bundle": "next"})
+        target = LaneBuild(product="fixture", lane="production", build="fixture:unchanged")
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"LAUNCHPLANE_PRODUCTION_SETTINGS_DIR": folder}):
+            root = Path(folder).resolve() / ".odoo" / "fixture"
+            old = Entry.model_validate({"product": "fixture", "bundle": "prior", "values": {"legacy": "same", "read-key": "read"}})
+            new = Entry.model_validate(
+                {"product": "fixture", "bundle": "next", "previous": "prior", "values": {"account": "invented"}}
+            )
+            store_bundle(root, old, frozenset(previous_odoo.production_secrets))
+            store_bundle(root, new, frozenset(odoo.production_secrets))
+            host = ContainerHost(Mock(), "fixture")
+            self.assertEqual(BedLanes.odoo_destination_checks(host, target, staged, previous, required=True), {})
+            self.assertEqual(
+                BedLanes.odoo_destination_checks(host, target, product, staged, required=True),
+                {"account": odoo.production_destinations["account"]},
+            )
 
     def test_replacing_one_value_keeps_the_previous_bundle_and_copies_unchanged_values(self) -> None:
         names = frozenset({"payment-token", "payment-key"})
