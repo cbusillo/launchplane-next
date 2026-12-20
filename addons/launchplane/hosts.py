@@ -21,6 +21,7 @@ from launchplane.host_secrets import HostSecrets
 
 from .people import visible_products
 
+GUEST_CREDENTIALS = Path("/run/launchplane/guest-access")
 HOST_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 log = logging.getLogger(__name__)
 
@@ -55,13 +56,15 @@ class Host:
         )
 
     @property
+    def guest_token_file(self) -> Path:
+        return GUEST_CREDENTIALS / self.name / "proxmox.token"
+
+    @property
     def credential_files(self) -> tuple[Path, ...]:
         files = (self.credentials, self.credentials / "ca.pem", self.credentials.parent / "guest.json")
         if self.guest is None:
             return files
-        ca = self.credentials.parent / "proxmox-ca.pem"
-        token = os.getenv("LAUNCHPLANE_PROXMOX_TOKEN_FILE")
-        return (*files, ca, Path(token)) if token else (*files, ca)
+        return (*files, self.credentials.parent / "proxmox-ca.pem", self.guest_token_file)
 
     def guest_backup(self, host: ContainerHost) -> GuestBackup | None:
         binding = self.guest
@@ -70,17 +73,15 @@ class Host:
         docker = TypeAdapter(dict[str, object]).validate_python(host.system_information())
         if docker.get("Name") != binding.hostname:
             raise ContainerHostError("Docker reports a different hostname from the prepared LXC binding.")
-        token = os.getenv("LAUNCHPLANE_PROXMOX_TOKEN_FILE")
-        if not token:
-            raise ContainerHostError("The executor's Proxmox pool token is missing.")
-        backup = GuestBackup.connect(
-            binding.origin,
-            binding.node,
-            binding.storage,
-            binding.vmid,
-            Path(token),
-            self.credentials.parent / "proxmox-ca.pem",
-        )
+        token = self.guest_token_file
+        try:
+            if token.resolve() != token:
+                raise ContainerHostError(f"The Proxmox token for {self.name} must be a file in the executor guest credentials.")
+            backup = GuestBackup.connect(
+                binding.origin, binding.node, binding.storage, binding.vmid, token, self.credentials.parent / "proxmox-ca.pem"
+            )
+        except (OSError, UnicodeError) as error:
+            raise ContainerHostError(f"The executor could not read the Proxmox token for {self.name}.") from error
         try:
             backup.check_guest(binding.hostname)
         except GuestBackupError:

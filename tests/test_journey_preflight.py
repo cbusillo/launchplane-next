@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests import journey_host
 from tests.journey_host import TAG, TEMPLATE_TAG, BedHost
 
 
@@ -10,6 +11,7 @@ def test_preflight_allows_an_unrelated_guest_but_refuses_an_occupied_spare(monke
     host = object.__new__(BedHost)
     host.node, host.pool = "bed", "beds"
     host.cc, host.scratch, host.guest = 300, 301, 305
+    host.attachment = "fixture-attachment"
     host.template, host.pbs = 290, 200
     host.settings = {"pbs_name": "backup"}
     host.storage, host.datastore, host.namespace = "store", "backups", "fixtures"
@@ -29,6 +31,8 @@ def test_preflight_allows_an_unrelated_guest_but_refuses_an_occupied_spare(monke
     ]
     inventory = Mock(return_value=guests)
     wrappers = Mock()
+    control = Mock()
+    monkeypatch.setattr(journey_host, "on_control", control)
     monkeypatch.setattr(host, "remote", remote)
     monkeypatch.setattr(host, "inventory", inventory)
     monkeypatch.setattr(host, "archives", Mock(return_value=[]))
@@ -37,6 +41,8 @@ def test_preflight_allows_an_unrelated_guest_but_refuses_an_occupied_spare(monke
 
     host.preflight()
     wrappers.assert_called_once()
+    control.reset_mock()
     inventory.return_value = [*guests, {**running, "vmid": host.guest}]
     with pytest.raises(RuntimeError):
         host.preflight()
+    control.assert_not_called()

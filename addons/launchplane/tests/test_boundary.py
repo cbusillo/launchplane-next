@@ -1,4 +1,5 @@
 import json
+import os
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
@@ -18,6 +19,8 @@ from odoo.tests.common import new_test_user  # pyright: ignore[reportUnknownVari
 
 from launchplane.container_host import ContainerHost
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
+from launchplane.docker_answers import ContainerHostError
+from launchplane.guest_backup import GuestBinding
 from launchplane.instance import Verdict
 from launchplane.record import CarriesASecret, Gate, Reply, Stands
 from launchplane.secret_boundary import SECRET_REMOVED
@@ -182,6 +185,48 @@ class TestSavedOutcome(TransactionCase):
         self.assertEqual(serve.call_count, 2)
         restart_window.assert_called_once()
         load_modules.assert_called_once()
+
+    def test_bound_guest_never_falls_back_to_the_control_token_and_sees_rotation(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            control = root / "proxmox.token"
+            control.write_text("fixture-control-token")
+            binding = GuestBinding(origin="https://pve.example.invalid", node="bed", storage="pbs", vmid=301, hostname="guest")
+            target = hosts.Host(1, "guest", "fixture-host", root / "current", guest=binding)
+            host = Mock(spec=ContainerHost)
+            host.system_information.return_value = {"Name": binding.hostname}
+            response = Mock(status_code=200, json=Mock(return_value={"data": {"hostname": binding.hostname}}))
+            with (
+                patch.dict(os.environ, {"LAUNCHPLANE_PROXMOX_TOKEN_FILE": str(control)}),
+                patch.object(hosts, "GUEST_CREDENTIALS", root),
+                patch("requests.Session.request", return_value=response) as request,
+            ):
+                with cast(TestCase, self).assertRaises(ContainerHostError):
+                    target.guest_backup(host)
+                request.assert_not_called()
+
+                token = target.guest_token_file
+                self.assertIn(token, target.credential_files)
+                self.assertNotIn(control, target.credential_files)
+                token.parent.mkdir(parents=True)
+                token.symlink_to(control)
+                with cast(TestCase, self).assertRaises(ContainerHostError):
+                    target.guest_backup(host)
+                request.assert_not_called()
+                token.unlink()
+                missing = lane_worker.credential_stamp(token)
+                for value in ("fixture-guest-token", "rotated-fixture-guest-token"):
+                    replacement = token.with_suffix(".new")
+                    replacement.write_text(value)
+                    replacement.replace(token)
+                    current = lane_worker.credential_stamp(token)
+                    self.assertNotEqual(current, missing)
+                    missing = current
+                    backup = target.guest_backup(host)
+                    if backup is None:
+                        self.fail("The attached guest could not open its own backup session.")
+                    with backup.session:
+                        self.assertIn(value, backup.session.headers["Authorization"])
 
     def test_renewed_host_credentials_close_the_old_worker_and_its_transports(self) -> None:
         with TemporaryDirectory() as directory:

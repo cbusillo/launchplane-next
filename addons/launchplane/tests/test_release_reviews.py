@@ -1711,7 +1711,7 @@ class TestReleaseReviews(HttpCase):
         target = LaneBuild(product=lane.product, lane=lane.lane, build=BUILD)
         guest = Mock()
         guest.check_backup.return_value = self.proof.snapshot
-        guest.heavy_tasks.return_value = [Mock(type="vzdump", id="another-guest")]
+        guest.storage_busy.return_value = True
         guest.snapshot.return_value = None
         lanes = object.__new__(BedLanes)
         lanes.store = self.store
@@ -1732,7 +1732,7 @@ class TestReleaseReviews(HttpCase):
         source = Mock()
         guest = source.open_guest_backup.return_value
         guest.start_backup.return_value = self.proof.snapshot
-        guest.heavy_tasks.return_value = []
+        guest.storage_busy.return_value = False
         guest.snapshot.return_value = None
         guest.check_snapshot.side_effect = GuestBackupError("The fixture snapshot could not be verified.")
         lanes = object.__new__(BedLanes)
@@ -3931,7 +3931,7 @@ class TestReleaseReviews(HttpCase):
             source = Mock()
             guest = source.open_guest_backup.return_value
             guest.start_backup.return_value = self.proof.snapshot
-            guest.heavy_tasks.return_value = []
+            guest.storage_busy.return_value = False
             guest.snapshot.return_value = None
             guest.check_snapshot.side_effect = GuestBackupError("The production snapshot has not been checked.")
             candidate = LaneBuild(product=live.product, lane="production", build=BUILD, settings_revision=live.settings_revision)

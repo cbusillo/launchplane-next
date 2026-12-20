@@ -33,6 +33,7 @@ class BedHost:
         self.cc = int(settings["control"])
         self.scratch = self.cc + 1
         self.guest = int(settings["guest"])
+        self.attachment = f"lp-journey-guest-{self.guest}"
         self.template = int(settings["scratch_template"])
         self.pool = str(settings["pool"])
         self.storage = str(settings["storage"])
@@ -133,8 +134,13 @@ class BedHost:
         if any(task.get("type") in HEAVY_TASKS for task in self.active_tasks()):
             raise RuntimeError("Proxmox is running a storage job. The bed was not changed.")
         self.confirm_wrappers()
-        running = (vmid for vmid, row in guests.items() if row.get("status") == "running")
-        self.receipt.record("host inventory", {"node": self.node, "beds": [self.cc, self.scratch], "running": sorted(running)})
+        install = shlex.quote(odoo_directory())
+        host = self.attachment
+        on_control(
+            f"cd {install} && test -s private/guest-access/{host}/proxmox.token"
+            f" && test ! -e tls/hosts/{host} && test ! -e executor-tls/{host} || "
+            f"{{ echo 'Check the staged Journey guest token and clear any prior attachment for {host}.' >&2; exit 1; }}"
+        )
 
     @contextmanager
     def booking(self) -> Generator[None]:
@@ -183,13 +189,15 @@ class BedHost:
             raise RuntimeError("The documented attachment helper needs one named control wrapper.")
         self.binding_prepared = True
         subprocess.run(  # noqa: S603
-            ["./scripts/prepare-bed-host", CONTROL_SHELL[0], str(scratch), marker, address, "2"],
+            ["./scripts/prepare-bed-host", CONTROL_SHELL[0], str(scratch), self.attachment, address, "2"],
             check=True,
             timeout=180,
         )
-        self.stage_binding(marker)
-        on_control(f"cd {shlex.quote(odoo_directory())} && ./upgrade-offline --guard python3 host_access.py attach {marker}")
-        self.receipt.record("throwaway production attachment", {"vmid": self.guest, "hostname": self.name, "host": marker})
+        self.stage_binding()
+        on_control(
+            f"cd {shlex.quote(odoo_directory())} && ./upgrade-offline --guard python3 host_access.py attach {self.attachment}"
+        )
+        self.receipt.record("throwaway production attachment", {"vmid": self.guest, "hostname": self.name, "host": self.attachment})
 
     def await_address(self, address: str) -> None:
         deadline = monotonic() + 120
@@ -220,8 +228,8 @@ class BedHost:
             sleep(2)
         raise TimeoutError(f"DNS did not confirm temporary guest {self.guest} ({address}) because {waiting}.")
 
-    def stage_binding(self, marker: str) -> None:
-        folder = f"{odoo_directory()}/tls/hosts/{marker}"
+    def stage_binding(self) -> None:
+        folder = f"{odoo_directory()}/tls/hosts/{self.attachment}"
         binding = {"origin": self.origin, "node": self.node, "storage": self.storage, "vmid": self.guest, "hostname": self.name}
         on_control(f"test -d {shlex.quote(folder)} && cat > {shlex.quote(folder + '/guest.json')}", given=json.dumps(binding))
         ca = self.remote("cat", "/etc/pve/pve-root-ca.pem")
@@ -283,21 +291,21 @@ class BedHost:
         name = f"{self.datastore}:ns/{self.namespace}/ct/{self.guest}/{epoch:08X}"
         return not any(task.get("worker_type") == "verify_snapshot" and task.get("worker_id") == name for task in tasks)
 
-    def detach(self, marker: str) -> None:
+    def detach(self) -> None:
         if not self.binding_prepared:
             return
         self.require_booking()
         install = shlex.quote(odoo_directory())
         on_control(
-            f"cd {install} && if test -L tls/hosts/{marker}/current; then "
-            f"./upgrade-offline --guard python3 host_access.py revoke {marker} "
-            f'"$(basename "$(readlink tls/hosts/{marker}/current)")"; fi'
+            f"cd {install} && if test -L tls/hosts/{self.attachment}/current; then "
+            f"./upgrade-offline --guard python3 host_access.py revoke {self.attachment} "
+            f'"$(basename "$(readlink tls/hosts/{self.attachment}/current)")"; fi'
         )
         on_control(
-            f"cd {install} && rm -rf -- tls/hosts/{marker} executor-tls/{marker} && "
-            f"test ! -e tls/hosts/{marker} && test ! -e executor-tls/{marker}"
+            f"cd {install} && rm -rf -- tls/hosts/{self.attachment} executor-tls/{self.attachment} && "
+            f"test ! -e tls/hosts/{self.attachment} && test ! -e executor-tls/{self.attachment}"
         )
-        self.receipt.record("attachment certificate readback", {"attachment": marker, "directories": []})
+        self.receipt.record("attachment certificate readback", {"attachment": self.attachment, "directories": []})
         self.binding_prepared = False
 
     def remove(self) -> None:

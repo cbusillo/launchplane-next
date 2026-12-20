@@ -345,12 +345,14 @@ def pass_for(github: Path, settings: dict[str, Any], bed: BedHost, receipt: Rece
             cleanup.callback(cleanup_call, git.remove_package, errors, "remove fixture package")
             cleanup.callback(cleanup_call, git.close_traces, errors, "close fixture PRs and branches")
             cleanup.callback(cleanup_call, git.restore_starting_files, errors, "restore the protected fixture tree")
-            cleanup.callback(after_settle, lambda: receipt.record("Odoo readback", clear(name, name)), "clear Odoo records")
+            cleanup.callback(
+                after_settle, lambda: receipt.record("Odoo readback", clear(name, bed.attachment)), "clear Odoo records"
+            )
             cleanup.callback(after_settle, bed.remove, "destroy guest and PBS archives")
-            cleanup.callback(after_settle, lambda: bed.detach(name), "remove attachment certificates")
+            cleanup.callback(after_settle, bed.detach, "remove attachment certificates")
             try:
                 bed.create(name, Path(private))
-                accounts = register(name, name, description)
+                accounts = register(name, bed.attachment, description)
                 os.environ["LAUNCHPLANE_TEST_BEARER"] = accounts["bearer"]
                 api = JourneyAPI(receipt, accounts, bed.require_booking)
                 cleanup.callback(api.close)

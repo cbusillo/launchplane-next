@@ -913,7 +913,7 @@ def pve_tasks(tasks: list[dict[str, str | int]], started: list[str]) -> Callable
         if path.endswith("/status"):
             task = next(task for task in tasks if path.endswith(f"/{quote(str(task['upid']), safe='')}/status"))
             return {"type": "vzdump", "id": "301", "status": "stopped", "exitstatus": task["status"]}
-        return []
+        return {} if path.endswith("/config") else []
 
     return proxmox
 

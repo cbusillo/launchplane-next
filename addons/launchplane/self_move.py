@@ -726,12 +726,12 @@ class BedLanes(Lanes):
 
     @staticmethod
     def check_release_storage(guest: GuestBackup, facts: BackupFacts, *, in_maintenance: bool, site_state: str) -> None:
-        if facts.data_set and not in_maintenance and guest.heavy_tasks():
+        if facts.data_set and not in_maintenance and guest.storage_busy():
             raise RefreshWaiting(f"The release is waiting for storage jobs. {site_state}", "Launchplane")
         if not facts.data_set:
             name = facts.snapshot_name
             try:
-                guest.check_snapshot(name, facts, guest.snapshot(name, facts, wait_for_storage=True))
+                guest.check_snapshot(name, facts, guest.snapshot(name, facts))
             except GuestSnapshotPending as error:
                 raise RefreshWaiting(str(error), "Launchplane") from error
 
