@@ -338,6 +338,45 @@ def test_host_card_names_a_worker_which_is_still_stopped_after_restart(renewal_c
         assert product in card["product_names"] and "lane worker is stopped" in card["problem"].lower(), card
 
 
+def test_renewal_replaces_a_staged_client_that_aged_during_executor_failure() -> None:
+    attach()
+    command = """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from uuid import uuid4
+import host_access as tool
+
+root = (Path("tls/hosts") / sys.argv[1]).resolve()
+address = (root / "address").read_text().strip()
+original = (root / "current").resolve()
+staged = tool.generation(root, uuid4().hex)
+tool.mint(staged, root.name, tool.CLIENT_DAYS)
+with patch.object(tool, "prove_roles", side_effect=tool.RenewalFailed("Executor stopped")):
+    try:
+        tool.renew_client(address, root)
+    except tool.RenewalFailed as error:
+        assert str(error) == "Executor stopped"
+    else:
+        raise AssertionError("The failed executor proof must interrupt renewal.")
+assert (root / "current").resolve() == original
+expires = tool.expires
+with patch.object(tool, "expires", side_effect=lambda item: tool.current_time() if item == staged else expires(item)):
+    tool.renew_client(address, root)
+current = (root / "current").resolve()
+assert current not in (original, staged)
+tool.prove_roles(address, root, current)
+for old in (original, staged):
+    assert (old / "retired").is_file() and not tool.executor_key(old).exists()
+"""
+    host = shlex.quote(ATTACHED)
+    on_control(
+        f"cd {DEPLOY} && PYTHONPATH=/opt/launchplane-odoo/src ./upgrade-offline --guard "
+        f"flock -x tls/hosts/{host}/address python3 - {host}",
+        given=command,
+    )
+
+
 @pytest.mark.parametrize("hook", ["mint", "generation_link", "prove_roles", "mark"])
 def test_rollover_reconciles_after_an_interruption(hook: str) -> None:
     attach()

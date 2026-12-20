@@ -531,7 +531,7 @@ def choose_client(address: str, root: Path, active: Path, existing: list[Path]) 
     if not available:
         raise RenewalFailed("The host has no usable client credential.")
     chosen = available[-1]
-    if chosen == active and expires(active) <= current_time() + RENEW_BEFORE:
+    if expires(chosen) <= current_time() + RENEW_BEFORE:
         chosen = generation(root, uuid4().hex)
         mint(chosen, root.name, CLIENT_DAYS)
         available.append(chosen)
