@@ -719,17 +719,19 @@ import runpy, sys
 from datetime import timedelta
 tool = runpy.run_path("/opt/launchplane-host-access.py")
 apply = tool["apply_scratch"]
-timing = {"SERVER_PUBLISH_BEFORE": timedelta(days=31)} if sys.argv[1] == "publish" else {
-    "SERVER_PUBLISH_AHEAD": timedelta(),
-}
-apply.__globals__.update(timing)
+if sys.argv[1] == "publish":
+    apply.__globals__["SERVER_PUBLISH_BEFORE"] = timedelta(days=31)
 apply()
 """
+    on_control("systemctl start launchplane-host-renewal.service")
     peer("python3 - publish", given=command)
+    peer(f"touch -d '8 days ago' {TRUST_QUEUE}/server-ca.pem")
+    apply_trust()
+    peer(f"test -s {shlex.quote(old_server)}/cert.pem.key")
     assert peer(f"readlink -f {SERVER}/current") == old_server
     on_control("systemctl start launchplane-host-renewal.service")
     assert on_control(f"grep -c 'BEGIN CERTIFICATE' {DEPLOY}/tls/hosts/{ATTACHED}/server-ca.pem").strip() == "2"
-    peer("python3 - switch", given=command)
+    apply_trust()
     assert peer(f"readlink -f {SERVER}/current") != old_server
     peer(f"test ! -e {shlex.quote(old_server)}/cert.pem.key")
     assert on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")).strip() == "OK"

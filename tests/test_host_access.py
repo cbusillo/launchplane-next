@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
@@ -55,3 +56,43 @@ def test_a_waiting_revocation_cannot_silently_cut_off_a_new_current_generation(
         renewal.result()
     assert (credential / "revoked").exists()
     delivered.assert_called_once()
+
+
+@pytest.mark.parametrize("elapsed", [timedelta(), timedelta(days=8)])
+def test_server_waits_for_control_and_can_switch_after_a_missed_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed: timedelta
+) -> None:
+    server = tmp_path / "server"
+    active, replacement = (host_access.generation(server, name) for name in sorted([uuid4().hex, uuid4().hex]))
+    for item in (active, replacement):
+        item.mkdir(parents=True)
+        (item / "cert.pem").touch()
+        (item / "issuer.pem").write_bytes(item.name.encode())
+        (item / "cert.pem.key").touch()
+    monkeypatch.setattr(host_access, "SERVER_TLS", server)
+    monkeypatch.setattr(host_access, "TRUST_INBOX", tmp_path)
+    host_access.generation_link(server, active)
+    now = host_access.current_time()
+    monkeypatch.setattr(host_access, "current_time", lambda: now + elapsed)
+    published = tmp_path / host_access.SERVER_CA
+    published.write_bytes(host_access.client_bundle([active, replacement]))
+    control = tmp_path / "control"
+    control.mkdir()
+    trusted = control / host_access.SERVER_CA
+    trusted.write_bytes(host_access.client_bundle([active]))
+    monkeypatch.setattr(host_access, "handoff", Mock(return_value=published.read_bytes()))
+    monkeypatch.setattr(host_access, "validate_bundle", Mock(return_value={b"a": b"a", b"b": b"b"}))
+
+    def confirm(_address: str, _using: Path, file: str, value: bytes) -> None:
+        assert trusted.read_bytes() == published.read_bytes()
+        (tmp_path / file).write_bytes(value)
+
+    monkeypatch.setattr(host_access, "stage_file", confirm)
+    assert not host_access.publish_server_issuers()
+    assert (server / "current").resolve() == active
+    host_access.refresh_server_ca("host", control)
+    (tmp_path / host_access.SERVER_CONFIRMATION).write_bytes(b"previous rollover")
+    assert not host_access.publish_server_issuers()
+    host_access.refresh_server_ca("host", control)
+    assert host_access.publish_server_issuers() == [active]
+    assert (server / "current").resolve() == replacement
