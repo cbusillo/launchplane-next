@@ -36,7 +36,6 @@ APPLY_SECONDS = 35
 HANDOFF_SECONDS = 120
 REVOCATION_SECONDS = 25
 SERVER_PUBLISH_BEFORE = timedelta(days=10)
-SERVER_PUBLISH_AHEAD = timedelta(days=7)
 CLIENT_DAYS = 30
 SERVER_DAYS = 30
 ISSUER_EXTRA_DAYS = 1
@@ -679,13 +678,8 @@ def publish_server_issuers() -> list[Path]:
     if not published.is_file() or published.read_bytes() != bundle:
         atomic(published, bundle)
     candidate = servers[-1]
-    since = datetime.fromtimestamp(published.stat().st_mtime, UTC)
-    if candidate == active:
-        return servers[:-1]
     confirmation = TRUST_INBOX / SERVER_CONFIRMATION
-    margin = SERVER_PUBLISH_BEFORE - SERVER_PUBLISH_AHEAD
-    switch = min(since + SERVER_PUBLISH_AHEAD, expires(active) - margin)
-    if current_time() >= switch and confirmation.is_file() and confirmation.read_bytes() == hashlib.sha256(bundle).digest():
+    if active != candidate and confirmation.is_file() and confirmation.read_bytes() == hashlib.sha256(bundle).digest():
         generation_link(SERVER_TLS, candidate)
         active = candidate
     return servers[: servers.index(active)]

@@ -58,9 +58,9 @@ def test_a_waiting_revocation_cannot_silently_cut_off_a_new_current_generation(
     delivered.assert_called_once()
 
 
-@pytest.mark.parametrize("late_publication", [True, False])
+@pytest.mark.parametrize("elapsed", [timedelta(), timedelta(days=8)])
 def test_server_waits_for_control_and_can_switch_after_a_missed_window(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_publication: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed: timedelta
 ) -> None:
     server = tmp_path / "server"
     active, replacement = (host_access.generation(server, name) for name in sorted([uuid4().hex, uuid4().hex]))
@@ -73,9 +73,7 @@ def test_server_waits_for_control_and_can_switch_after_a_missed_window(
     monkeypatch.setattr(host_access, "TRUST_INBOX", tmp_path)
     host_access.generation_link(server, active)
     now = host_access.current_time()
-    end = now + timedelta(days=2 if late_publication else 10)
-    monkeypatch.setattr(host_access, "expires", Mock(return_value=end))
-    monkeypatch.setattr(host_access, "current_time", lambda: end - timedelta(days=2))
+    monkeypatch.setattr(host_access, "current_time", lambda: now + elapsed)
     published = tmp_path / host_access.SERVER_CA
     published.write_bytes(host_access.client_bundle([active, replacement]))
     control = tmp_path / "control"
