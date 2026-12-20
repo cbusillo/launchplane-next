@@ -449,6 +449,7 @@ check_worker() {
 stage_renewal() {
     git -C offline-backups/release.git archive "$1" src/launchplane/{__init__,host_tls}.py |
         tar -xf - -C "$2" --strip-components=1
+    (cd "$2"; python3 -B -ES -c 'from launchplane.host_tls import RENEW_BEFORE')
 }
 
 stage_production() {

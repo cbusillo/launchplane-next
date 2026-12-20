@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from deploy.odoo.production.host_files import replace
 from tests.test_production_release_branch import commit, executable, git
 
 UPGRADE = Path(__file__).resolve().parents[1] / "deploy/odoo/upgrade-offline"
@@ -200,8 +201,9 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
     assert locks[locks.index("pbs") - 1 : locks.index("pbs") + 2] == ["unlocked", "pbs", "locked"]
 
 
+@pytest.mark.parametrize("cached", [False, True])
 def test_release_and_rollback_renew_with_their_own_threshold_despite_frozen_source(
-    pbs_control: Path, monkeypatch: pytest.MonkeyPatch
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
 ) -> None:
     source = pbs_control / "offline-backups/release.git"
     package = source / "src/launchplane"
@@ -219,6 +221,10 @@ def test_release_and_rollback_renew_with_their_own_threshold_despite_frozen_sour
 
     previous = revision(8)
     candidate = revision(12)
+    if cached:
+        runner = source.parent / "runner"
+        shutil.copytree(staged, runner / "previous")
+        (runner / "serving-revision").write_text(previous)
     revision(1)
     monkeypatch.setenv("PYTHONPATH", str(package.parent))
     monkeypatch.setenv("REVISION", previous)
@@ -231,8 +237,11 @@ def test_release_and_rollback_renew_with_their_own_threshold_despite_frozen_sour
     assert result.returncode == 91, result.stderr
     state = pbs_control / "offline-backups"
     work = state / (state / "pending").read_text().strip()
+    installed = work / "installed"
+    installed.mkdir()
     for tree, expected in (("next", 12), ("previous", 8)):
-        script = work / tree / "host_access.py"
+        replace(work / tree, installed)
+        script = installed / "host_access.py"
         actual = subprocess.check_output([sys.executable, script], text=True)  # noqa: S603
         assert int(actual) == expected
 
