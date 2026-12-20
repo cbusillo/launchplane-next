@@ -454,12 +454,13 @@ def revoke(name: str, token: str) -> None:
     credential = generation(root, token)
     current = root / "current"
     was_current = current.resolve(strict=True) == credential
-    with (root / "address").open() as binding:
-        try:
-            fcntl.flock(binding, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            sys.stderr.write(f"Waiting for {name} renewal before revoking generation {token}.\n")
-            fcntl.flock(binding, fcntl.LOCK_SH)
+    with (root / "address").open() as binding, (root / "revoke.lock").open("a") as serial:
+        for handle, mode in ((binding, fcntl.LOCK_SH), (serial, fcntl.LOCK_EX)):
+            try:
+                fcntl.flock(handle, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.stderr.write(f"Waiting for {name} renewal or revocation before revoking generation {token}.\n")
+                fcntl.flock(handle, mode)
         if not was_current and current.resolve(strict=True) == credential:
             raise RenewalFailed(
                 f"Generation {token} became current during renewal. Run revoke again to cut off control access to {name}."
@@ -467,10 +468,33 @@ def revoke(name: str, token: str) -> None:
         address = binding.read().strip()
         mark(credential, "revoked")
         try:
-            deliver_revocation(address, current, credential)
+            active = current.resolve(strict=True)
+            if credential == active:
+                deliver_pending(address, active, generations(root))
+            else:
+                revoke_other(address, active, credential)
         except RenewalFailed as error:
             report_renewal_failure(root, str(error))
             raise
+
+
+def revoke_other(address: str, active: Path, credential: Path) -> None:
+    using = credential if (active / "revoked").exists() and denies_client(address, active) else active
+    deliver_revocation(address, using, credential)
+
+
+def deliver_pending(address: str, active: Path, existing: list[Path]) -> None:
+    pending: list[str] = []
+    for credential in existing:
+        if credential != active and (credential / "revoked").exists():
+            try:
+                revoke_other(address, active, credential)
+            except RenewalFailed as error:
+                pending.append(str(error))
+    if pending:
+        raise RenewalFailed(" ".join(pending))
+    if (active / "revoked").exists():
+        deliver_revocation(address, active, active)
 
 
 def deliver_revocation(address: str, using: Path, credential: Path) -> None:
@@ -507,9 +531,7 @@ def renew_client(address: str, root: Path) -> None:
     root = root.resolve(strict=True)
     active = (root / "current").resolve(strict=True)
     existing = generations(root)
-    for credential in existing:
-        if (credential / "revoked").exists():
-            deliver_revocation(address, active, credential)
+    deliver_pending(address, active, existing)
     if (active / "revoked").exists():
         raise RenewalFailed("The current Docker client credential is revoked.")
     chosen = choose_client(address, root, active, existing)
@@ -613,10 +635,8 @@ def renew_host(name: str, address: str) -> None:
 def renew_credentials(address: str, root: Path) -> None:
     activate_attachment(address, root)
     active = (root / "current").resolve(strict=True)
-    if (active / "revoked").exists():
-        deliver_revocation(address, active, active)
-        raise RenewalFailed("The current Docker client credential is revoked.")
-    refresh_server_ca(address, root)
+    if not (active / "revoked").exists():
+        refresh_server_ca(address, root)
     renew_client(address, root)
     if not handoff(address, root / "current", "sh", "-c", "test ! -f /inbox/attached || cat /inbox/attached"):
         stage_file(address, root / "current", "attached", root.name.encode())

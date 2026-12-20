@@ -55,3 +55,68 @@ def test_a_waiting_revocation_cannot_silently_cut_off_a_new_current_generation(
         renewal.result()
     assert (credential / "revoked").exists()
     delivered.assert_called_once()
+
+
+@pytest.mark.parametrize("current_first", [True, False])
+def test_concurrent_revocations_deny_both_generations_after_interrupted_rollover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_first: bool
+) -> None:
+    root = tmp_path / "tls/hosts/host"
+    active, spare = (host_access.generation(root, uuid4().hex) for _ in range(2))
+    for item in (active, spare):
+        item.mkdir(parents=True)
+        (item / "cert.pem").touch()
+    host_access.generation_link(root, active)
+    (root / "address").write_text("host")
+    monkeypatch.setattr(host_access, "CONTROL", tmp_path)
+    monkeypatch.setattr(host_access.os, "geteuid", lambda: 0)
+    first, second = (active, spare) if current_first else (spare, active)
+    delivering = Event()
+    attempted = Event()
+    denied: set[Path] = set()
+
+    def notice(_message: str) -> None:
+        attempted.set()
+
+    def refused(_address: str, credential: Path) -> bool:
+        return credential.resolve() in denied
+
+    def deliver(address: str, using: Path, credential: Path) -> None:
+        if credential == first and not delivering.is_set():
+            delivering.set()
+            assert attempted.wait(5)
+            assert not (second / "revoked").exists()
+            assert not denied
+        else:
+            attempted.set()
+        if not refused(address, credential):
+            assert not refused(address, using)
+            denied.add(credential)
+
+    diagnostics = Mock()
+    diagnostics.stderr.write.side_effect = notice
+    monkeypatch.setattr(host_access, "sys", diagnostics)
+    monkeypatch.setattr(host_access, "deliver_revocation", deliver)
+    monkeypatch.setattr(host_access, "denies_client", refused)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(host_access.revoke, "host", first.name)
+        assert delivering.wait(5)
+        host_access.revoke("host", second.name)
+        pending.result()
+    assert denied == {active, spare}
+
+
+def test_timer_retries_pending_denials_before_cutting_off_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    active, spare = (host_access.generation(tmp_path, uuid4().hex) for _ in range(2))
+    for item in (active, spare):
+        item.mkdir(parents=True)
+        (item / "cert.pem").touch()
+        host_access.mark(item, "revoked")
+    host_access.generation_link(tmp_path, active)
+    monkeypatch.setattr(host_access, "activate_attachment", Mock())
+    monkeypatch.setattr(host_access, "denies_client", Mock(return_value=False))
+    delivered = Mock()
+    monkeypatch.setattr(host_access, "deliver_revocation", delivered)
+    with pytest.raises(host_access.RenewalFailed, match="revoked"):
+        host_access.renew_credentials("host", tmp_path)
+    assert [call.args[2] for call in delivered.call_args_list] == [spare, active]
