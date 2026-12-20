@@ -67,6 +67,8 @@ class TestHome(TransactionCase):
                 warnings = self._dashboard().get("certificateWarnings", [])
                 self.assertEqual([warning["host"] for warning in warnings], [host.name])
                 self.assertIn("expires", warnings[0]["problem"])
+                server.return_value = ServerCertificate("", now + timedelta(days=2, hours=12), b"issuer")
+                self.assertIn("expires", self._dashboard()["certificateWarnings"][0]["problem"])
                 server.return_value = ServerCertificate("", now + timedelta(days=5), b"issuer")
                 self.assertFalse(self._dashboard()["certificateWarnings"])
                 server.return_value = ServerCertificate("", expires_later, b"issuer")

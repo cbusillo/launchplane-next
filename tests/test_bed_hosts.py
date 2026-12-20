@@ -670,7 +670,10 @@ timing = {"SERVER_PUBLISH_BEFORE": timedelta(days=31)} if sys.argv[1] == "publis
 apply.__globals__.update(timing)
 apply()
 """
+    on_control("systemctl start launchplane-host-renewal.service")
     peer("python3 - publish", given=command)
+    peer("python3 - switch", given=command)
+    peer(f"test -s {shlex.quote(old_server)}/cert.pem.key")
     assert peer(f"readlink -f {SERVER}/current") == old_server
     on_control("systemctl start launchplane-host-renewal.service")
     assert on_control(f"grep -c 'BEGIN CERTIFICATE' {DEPLOY}/tls/hosts/{ATTACHED}/server-ca.pem").strip() == "2"

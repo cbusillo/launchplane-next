@@ -23,6 +23,7 @@ TRUST_BUNDLE = API_TLS / "ca.pem"
 DENIED = API_TLS / "denied.lst"
 POLICY = API_TLS / "haproxy.cfg"
 SERVER_CA = "server-ca.pem"
+SERVER_CONFIRMATION = "server-ca.confirmed"
 SERVER_TLS = API_TLS / "server"
 CERTIFICATE = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
 GENERATION = re.compile(r"[0-9a-f]{32}")
@@ -558,9 +559,11 @@ def retire_clients(address: str, chosen: Path, existing: list[Path]) -> None:
 def refresh_server_ca(address: str, root: Path) -> None:
     ca = root / SERVER_CA
     bundle = handoff(address, root / "current", "cat", f"/inbox/{SERVER_CA}")
-    validate_bundle(bundle)
+    proposed = validate_bundle(bundle)
     if ca.read_bytes() != bundle:
         atomic(ca, bundle)
+    if len(proposed) > 1:
+        stage_file(address, root / "current", SERVER_CONFIRMATION, hashlib.sha256(bundle).digest())
 
 
 def attached() -> list[tuple[str, str]]:
@@ -677,7 +680,12 @@ def publish_server_issuers() -> list[Path]:
         atomic(published, bundle)
     candidate = servers[-1]
     since = datetime.fromtimestamp(published.stat().st_mtime, UTC)
-    if active != candidate and current_time() >= since + SERVER_PUBLISH_AHEAD:
+    if candidate == active:
+        return servers[:-1]
+    confirmation = TRUST_INBOX / SERVER_CONFIRMATION
+    margin = SERVER_PUBLISH_BEFORE - SERVER_PUBLISH_AHEAD
+    switch = min(since + SERVER_PUBLISH_AHEAD, expires(active) - margin)
+    if current_time() >= switch and confirmation.is_file() and confirmation.read_bytes() == hashlib.sha256(bundle).digest():
         generation_link(SERVER_TLS, candidate)
         active = candidate
     return servers[: servers.index(active)]
