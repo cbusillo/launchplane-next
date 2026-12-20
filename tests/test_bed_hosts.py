@@ -338,6 +338,61 @@ def test_host_card_names_a_worker_which_is_still_stopped_after_restart(renewal_c
         assert product in card["product_names"] and "lane worker is stopped" in card["problem"].lower(), card
 
 
+@pytest.mark.parametrize("aged", ["original", "staged"])
+def test_renewal_recovers_when_a_client_ages_during_executor_failure(aged: str) -> None:
+    attach()
+    command = """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from uuid import uuid4
+import host_access as tool
+
+root = (Path("tls/hosts") / sys.argv[1]).resolve()
+address = (root / "address").read_text().strip()
+original = (root / "current").resolve()
+staged = tool.generation(root, uuid4().hex)
+tool.mint(staged, root.name, tool.CLIENT_DAYS)
+with patch.object(tool, "prove_roles", side_effect=tool.RenewalFailed("Executor stopped")):
+    try:
+        tool.renew_client(address, root)
+    except tool.RenewalFailed as error:
+        assert str(error) == "Executor stopped"
+    else:
+        raise AssertionError("The failed executor proof must interrupt renewal.")
+assert (root / "current").resolve() == original
+aged = sys.argv[2]
+expired = original if aged == "original" else staged
+expires = tool.expires
+handoff = tool.handoff
+
+def authenticated(address, using, *args, **kwargs):
+    if using.resolve() == expired:
+        raise tool.RenewalFailed("Expired client")
+    return handoff(address, using, *args, **kwargs)
+
+with (
+    patch.object(tool, "expires", side_effect=lambda item: tool.current_time() if item == expired else expires(item)),
+    patch.object(tool, "handoff", authenticated),
+):
+    tool.renew_credentials(address, root)
+current = (root / "current").resolve()
+if aged == "staged":
+    assert current not in (original, staged)
+else:
+    assert current == staged
+tool.prove_roles(address, root, current)
+for old in {original, staged} - {current}:
+    assert (old / "retired").is_file() and not tool.executor_key(old).exists()
+"""
+    host = shlex.quote(ATTACHED)
+    on_control(
+        f"cd {DEPLOY} && PYTHONPATH=/opt/launchplane-odoo/src ./upgrade-offline --guard "
+        f"flock -x tls/hosts/{host}/address python3 - {host} {aged}",
+        given=command,
+    )
+
+
 @pytest.mark.parametrize("hook", ["mint", "generation_link", "prove_roles", "mark"])
 def test_rollover_reconciles_after_an_interruption(hook: str) -> None:
     attach()
@@ -664,17 +719,19 @@ import runpy, sys
 from datetime import timedelta
 tool = runpy.run_path("/opt/launchplane-host-access.py")
 apply = tool["apply_scratch"]
-timing = {"SERVER_PUBLISH_BEFORE": timedelta(days=31)} if sys.argv[1] == "publish" else {
-    "SERVER_PUBLISH_AHEAD": timedelta(),
-}
-apply.__globals__.update(timing)
+if sys.argv[1] == "publish":
+    apply.__globals__["SERVER_PUBLISH_BEFORE"] = timedelta(days=31)
 apply()
 """
+    on_control("systemctl start launchplane-host-renewal.service")
     peer("python3 - publish", given=command)
+    peer(f"touch -d '8 days ago' {TRUST_QUEUE}/server-ca.pem")
+    apply_trust()
+    peer(f"test -s {shlex.quote(old_server)}/cert.pem.key")
     assert peer(f"readlink -f {SERVER}/current") == old_server
     on_control("systemctl start launchplane-host-renewal.service")
     assert on_control(f"grep -c 'BEGIN CERTIFICATE' {DEPLOY}/tls/hosts/{ATTACHED}/server-ca.pem").strip() == "2"
-    peer("python3 - switch", given=command)
+    apply_trust()
     assert peer(f"readlink -f {SERVER}/current") != old_server
     peer(f"test ! -e {shlex.quote(old_server)}/cert.pem.key")
     assert on_control(credential(f"{DEPLOY}/tls/hosts/{ATTACHED}/current")).strip() == "OK"

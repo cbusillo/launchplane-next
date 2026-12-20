@@ -30,8 +30,11 @@ previous=$(mktemp -d "$state/enable-XXXXXXXX")
 door_stage=$(mktemp -d "$state/door-XXXXXXXX")
 trap 'rm -rf -- "$previous" "$door_stage"' EXIT
 git -C "$source" archive "$revision" deploy/odoo | tar -xf - -C "$previous" --strip-components=2
+git -C "$source" archive "$revision" src/launchplane/{__init__,host_tls}.py | tar -xf - -C "$previous" --strip-components=1
+(cd "$previous"; python3 -B -ES -c 'from launchplane.host_tls import RENEW_BEFORE')
 ./upgrade-offline --guard bash -euc "$(cat <<'INSTALL'
-    install -d "$2"
+    install -d "$2" launchplane
+    install -m 0644 "$3"/launchplane/{__init__,host_tls}.py launchplane/
     install -m 0755 "$1/deploy/odoo/upgrade-offline" "$2/"
     install -m 0644 "$1"/deploy/odoo/production/{quiet.yaml,host_files.py,control-backup.py,bed_pass.py} "$2/"
     install -m 0644 "$1/src/launchplane/git_host.py" "$2/git-host.py"

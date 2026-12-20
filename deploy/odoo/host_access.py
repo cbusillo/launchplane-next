@@ -23,6 +23,7 @@ TRUST_BUNDLE = API_TLS / "ca.pem"
 DENIED = API_TLS / "denied.lst"
 POLICY = API_TLS / "haproxy.cfg"
 SERVER_CA = "server-ca.pem"
+SERVER_CONFIRMATION = "server-ca.confirmed"
 SERVER_TLS = API_TLS / "server"
 CERTIFICATE = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
 GENERATION = re.compile(r"[0-9a-f]{32}")
@@ -35,7 +36,6 @@ APPLY_SECONDS = 35
 HANDOFF_SECONDS = 120
 REVOCATION_SECONDS = 25
 SERVER_PUBLISH_BEFORE = timedelta(days=10)
-SERVER_PUBLISH_AHEAD = timedelta(days=7)
 CLIENT_DAYS = 30
 SERVER_DAYS = 30
 ISSUER_EXTRA_DAYS = 1
@@ -562,7 +562,7 @@ def choose_client(address: str, root: Path, active: Path, existing: list[Path]) 
     if not available:
         raise RenewalFailed("The host has no usable client credential.")
     chosen = available[-1]
-    if chosen == active and expires(active) <= current_time() + RENEW_BEFORE:
+    if expires(chosen) <= current_time() + RENEW_BEFORE:
         chosen = generation(root, uuid4().hex)
         mint(chosen, root.name, CLIENT_DAYS)
         available.append(chosen)
@@ -589,9 +589,11 @@ def retire_clients(address: str, chosen: Path, existing: list[Path]) -> None:
 def refresh_server_ca(address: str, root: Path) -> None:
     ca = root / SERVER_CA
     bundle = handoff(address, root / "current", "cat", f"/inbox/{SERVER_CA}")
-    validate_bundle(bundle)
+    proposed = validate_bundle(bundle)
     if ca.read_bytes() != bundle:
         atomic(ca, bundle)
+    if len(proposed) > 1:
+        stage_file(address, root / "current", SERVER_CONFIRMATION, hashlib.sha256(bundle).digest())
 
 
 def attached() -> list[tuple[str, str]]:
@@ -641,8 +643,20 @@ def renew_host(name: str, address: str) -> None:
         atomic(root / "renewal.json", json.dumps({"checked": started}).encode())
 
 
+def recover_expired_client(address: str, root: Path) -> None:
+    active = (root / "current").resolve(strict=True)
+    if denied_generation(active) or expires(active) > current_time():
+        return
+    for staged in reversed(generations(root)):
+        if staged != active and not denied_generation(staged) and executor_key(staged).is_file() and accepts(address, staged):
+            generation_link(root, staged)
+            return
+    raise RenewalFailed("The Docker client expired and no staged credential can reach the host.")
+
+
 def renew_credentials(address: str, root: Path) -> None:
     activate_attachment(address, root)
+    recover_expired_client(address, root)
     active = (root / "current").resolve(strict=True)
     if not (active / "revoked").exists():
         refresh_server_ca(address, root)
@@ -705,8 +719,8 @@ def publish_server_issuers() -> list[Path]:
     if not published.is_file() or published.read_bytes() != bundle:
         atomic(published, bundle)
     candidate = servers[-1]
-    since = datetime.fromtimestamp(published.stat().st_mtime, UTC)
-    if active != candidate and current_time() >= since + SERVER_PUBLISH_AHEAD:
+    confirmation = TRUST_INBOX / SERVER_CONFIRMATION
+    if active != candidate and confirmation.is_file() and confirmation.read_bytes() == hashlib.sha256(bundle).digest():
         generation_link(SERVER_TLS, candidate)
         active = candidate
     return servers[: servers.index(active)]
