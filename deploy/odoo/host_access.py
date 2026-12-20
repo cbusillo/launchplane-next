@@ -290,7 +290,7 @@ def proves_retired(address: str, credential: Path) -> bool:
     answer = ping(address, credential)
     if answer.returncode == 0:
         return answer.stdout == b"403"
-    rejected = (b"alert certificate required", b"alert bad certificate", b"alert unknown ca")
+    rejected = (b"alert certificate required", b"alert bad certificate", b"alert unknown ca", b"alert certificate expired")
     return any(reason in answer.stderr.lower() for reason in rejected)
 
 
@@ -479,14 +479,16 @@ def revoke(name: str, token: str) -> None:
 
 
 def revoke_other(address: str, active: Path, credential: Path) -> None:
-    using = active
     receipt = credential / "revoked"
-    if (active / "revoked").exists() and denies_client(address, active):
-        if receipt.read_bytes() and not executor_key(credential).exists():
+    confirmed = receipt.read_bytes() == b"delivered"
+    using = active
+    if (active / "revoked").exists():
+        if confirmed and (not executor_key(credential).exists() or proves_retired(address, credential)):
             return
-        using = credential
+        if denies_client(address, active):
+            using = credential
     deliver_revocation(address, using, credential)
-    if not receipt.read_bytes():
+    if not confirmed:
         atomic(receipt, b"delivered")
 
 

@@ -9,10 +9,7 @@ import pytest
 from deploy.odoo import host_access
 
 
-@pytest.mark.parametrize("current_first", [True, False])
-def test_concurrent_revocations_deny_both_generations_after_interrupted_rollover(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_first: bool
-) -> None:
+def client_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     root = tmp_path / "tls/hosts/host"
     active, spare = (host_access.generation(root, uuid4().hex) for _ in range(2))
     for item in (active, spare):
@@ -22,6 +19,14 @@ def test_concurrent_revocations_deny_both_generations_after_interrupted_rollover
     (root / "address").write_text("host")
     monkeypatch.setattr(host_access, "CONTROL", tmp_path)
     monkeypatch.setattr(host_access.os, "geteuid", lambda: 0)
+    return active, spare
+
+
+@pytest.mark.parametrize("current_first", [True, False])
+def test_concurrent_revocations_deny_both_generations_after_interrupted_rollover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_first: bool
+) -> None:
+    active, spare = client_pair(tmp_path, monkeypatch)
     first, second = (active, spare) if current_first else (spare, active)
     delivering = Event()
     attempted = Event()
@@ -74,28 +79,43 @@ def test_timer_retries_pending_denials_before_cutting_off_current(tmp_path: Path
     assert [call.args[2] for call in delivered.call_args_list] == [spare, active]
 
 
-def test_current_cutoff_retry_does_not_need_an_erased_key_after_confirmed_revocation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("cut_off", [False, True])
+def test_current_cutoff_retry_never_requires_redelivery_of_a_confirmed_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut_off: bool
 ) -> None:
-    root = tmp_path / "tls/hosts/host"
-    active, old = (host_access.generation(root, uuid4().hex) for _ in range(2))
-    for item in (active, old):
-        item.mkdir(parents=True)
-        (item / "cert.pem").touch()
-    host_access.generation_link(root, active)
-    (root / "address").write_text("host")
-    monkeypatch.setattr(host_access, "CONTROL", tmp_path)
-    monkeypatch.setattr(host_access.os, "geteuid", lambda: 0)
+    active, old = client_pair(tmp_path, monkeypatch)
     delivered = Mock()
     monkeypatch.setattr(host_access, "deliver_revocation", delivered)
     host_access.revoke("host", old.name)
     delivered.assert_called_once_with("host", active, old)
-    host_access.mark(old, "retired")
+    if cut_off:
+        key = host_access.executor_key(old)
+        key.parent.mkdir(parents=True)
+        key.touch()
+        monkeypatch.setattr(host_access, "proves_retired", Mock(return_value=True))
+    else:
+        host_access.mark(old, "retired")
     host_access.mark(active, "revoked")
-    monkeypatch.setattr(host_access, "denies_client", Mock(return_value=True))
+    monkeypatch.setattr(host_access, "denies_client", Mock(return_value=cut_off))
     delivered.reset_mock()
     host_access.revoke("host", active.name)
     delivered.assert_called_once_with("host", active, active)
+
+
+@pytest.mark.parametrize("expired_on_peer", [True, False])
+def test_confirmed_denial_recognizes_an_expired_client_but_not_an_expired_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expired_on_peer: bool
+) -> None:
+    active, old = client_pair(tmp_path, monkeypatch)
+    key = host_access.executor_key(old)
+    key.parent.mkdir(parents=True)
+    key.touch()
+    received = Mock()
+    monkeypatch.setattr(host_access, "handoff", received)
+    error = b"tlsv1 alert certificate expired" if expired_on_peer else b"SSL certificate problem: certificate has expired"
+    monkeypatch.setattr(host_access, "ping", Mock(return_value=Mock(returncode=56, stderr=error)))
+    assert host_access.revocation_enforced("host", active, old, current=False) is expired_on_peer
+    received.assert_called_once()
 
 
 @pytest.mark.parametrize("switch", [False, True])
