@@ -338,7 +338,8 @@ def test_host_card_names_a_worker_which_is_still_stopped_after_restart(renewal_c
         assert product in card["product_names"] and "lane worker is stopped" in card["problem"].lower(), card
 
 
-def test_renewal_replaces_a_staged_client_that_aged_during_executor_failure() -> None:
+@pytest.mark.parametrize("aged", ["original", "staged"])
+def test_renewal_recovers_when_a_client_ages_during_executor_failure(aged: str) -> None:
     attach()
     command = """
 from pathlib import Path
@@ -360,19 +361,34 @@ with patch.object(tool, "prove_roles", side_effect=tool.RenewalFailed("Executor 
     else:
         raise AssertionError("The failed executor proof must interrupt renewal.")
 assert (root / "current").resolve() == original
+aged = sys.argv[2]
+expired = original if aged == "original" else staged
 expires = tool.expires
-with patch.object(tool, "expires", side_effect=lambda item: tool.current_time() if item == staged else expires(item)):
-    tool.renew_client(address, root)
+handoff = tool.handoff
+
+def authenticated(address, using, *args, **kwargs):
+    if using.resolve() == expired:
+        raise tool.RenewalFailed("Expired client")
+    return handoff(address, using, *args, **kwargs)
+
+with (
+    patch.object(tool, "expires", side_effect=lambda item: tool.current_time() if item == expired else expires(item)),
+    patch.object(tool, "handoff", authenticated),
+):
+    tool.renew_credentials(address, root)
 current = (root / "current").resolve()
-assert current not in (original, staged)
+if aged == "staged":
+    assert current not in (original, staged)
+else:
+    assert current == staged
 tool.prove_roles(address, root, current)
-for old in (original, staged):
+for old in {original, staged} - {current}:
     assert (old / "retired").is_file() and not tool.executor_key(old).exists()
 """
     host = shlex.quote(ATTACHED)
     on_control(
         f"cd {DEPLOY} && PYTHONPATH=/opt/launchplane-odoo/src ./upgrade-offline --guard "
-        f"flock -x tls/hosts/{host}/address python3 - {host}",
+        f"flock -x tls/hosts/{host}/address python3 - {host} {aged}",
         given=command,
     )
 
