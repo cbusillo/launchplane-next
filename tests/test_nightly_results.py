@@ -84,6 +84,7 @@ def test_nightly_retires_fresh_pairs_after_the_suite_or_a_failed_setup(
     (tmp_path / "scripts" / launcher.name).symlink_to(script)
     beds = tmp_path / "allocated"
     bed_ids = ["322", "324"]
+    # noinspection HttpUrlsUsage
     beds.write_text("".join(f"http://lp-tb{number}.shiny:8701 control scratch address label\n" for number in bed_ids))
     allocation = (
         f'echo "Made beds: {" ".join(bed_ids)} on prox-main; finishing each." >&2; exit 1'

@@ -43,7 +43,7 @@ retire_beds() {
     if [[ -z $ids ]]; then
         ids=$(sed -n 's|^http://lp-tb\(3[0-9][02468]\)\.shiny:8701 .*|\1|p' "$beds")
     fi
-    if [[ -n $ids ]] && ! "$watch/bed-down" ${=ids}; then
+    if [[ -n $ids ]] && ! "$watch/bed-down" "${=ids}"; then
         echo "FAILED $sha: could not retire the beds assigned in $beds. See $allocation_log for allocation details."
         return 1
     fi
