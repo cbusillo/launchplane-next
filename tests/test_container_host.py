@@ -949,6 +949,9 @@ def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_s
     folder.mkdir(parents=True)
     for key in container_host.BOT_INPUTS:
         (folder / key).write_text(f"production-fixture-{key}")
+    overrides = {"DISCORD_BLUE_AGENT_CHANNEL_ID": "17000000000000", "DISCORD_BLUE_OPERATOR_ROLE_NAME": "Fixture Operators"}
+    for key, value in overrides.items():
+        (folder / key).write_text(value)
     testing_values = host.bot_inputs(testing)
     private = host.bot_inputs(production)
     assert not set(private.values()).intersection(testing_values.values())
@@ -967,16 +970,31 @@ def test_production_bot_uses_only_its_own_inputs_and_cannot_restart_with_stale_s
     volumes.get.return_value.attrs = {"Labels": kwargs["labels"], "Driver": kwargs["driver"]}
     monkeypatch.setattr(host, "bot_egress", Mock(return_value="prod-egress"))
     options = host.bot_options(production, host.instance_options(production, "older-bot", None, None))
+    assert {key: options.environment[key] for key in overrides} == overrides
+    assert set(overrides.values()) <= host.secrets_seen()
     earlier = stopped_bot(options)
     monkeypatch.setattr(host.client.containers, "get", Mock(return_value=earlier))
-    changed = "revised-production-fixture"
-    (folder / "AGENT_SESSION_TOKEN").write_text(changed)
-    with pytest.raises(ContainerHostRefused, match="stale bot settings") as error:
+    for key in ("AGENT_SESSION_TOKEN", "DISCORD_BLUE_OPERATOR_ROLE_NAME"):
+        changed = f"revised-{key}"
+        path = folder / key
+        saved = path.read_text()
+        path.write_text(changed)
+        with pytest.raises(ContainerHostRefused, match="stale bot settings") as error:
+            host.start_part(earlier.name)
+        assert changed not in str(error.value)
+        assert host.bot_options(production, options).environment[key] == changed
+        path.write_text(saved)
+    (folder / "DISCORD_BLUE_OPERATOR_ROLE_NAME").unlink()
+    with pytest.raises(ContainerHostRefused, match="stale bot settings"):
         host.start_part(earlier.name)
-    assert changed not in str(error.value)
     assert not earlier.calls
     assert host.bot_inputs(testing) == testing_values
-    assert host.bot_options(production, options).environment["AGENT_SESSION_TOKEN"] == changed
+
+    defaults = stopped_bot(host.bot_options(production, host.instance_options(production, "with-defaults", None, None)))
+    defaults.environment.append("DISCORD_BLUE_OPERATOR_ROLE_NAME=Image Default")
+    monkeypatch.setattr(host.client.containers, "get", Mock(return_value=defaults))
+    host.start_part(defaults.name)
+    assert defaults.status == "running"
 
 
 def test_one_state_volume_cannot_switch_bot_or_server_on_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

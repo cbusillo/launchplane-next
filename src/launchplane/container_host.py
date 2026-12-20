@@ -158,6 +158,7 @@ BOT_INPUTS: Final = (
     "DISCORD_TOKEN",
     "AGENT_SESSION_TOKEN",
 )
+BOT_OPTIONAL_INPUTS: Final = ("DISCORD_BLUE_AGENT_CHANNEL_ID", "DISCORD_BLUE_OPERATOR_ROLE_NAME")
 BOT_IDENTITY: Final = {"DISCORD_TOKEN": "Discord identity", "AGENT_SESSION_TOKEN": "agent-session bridge token"}
 DATABASE_STOP_GRACE_SECONDS: Final = 60
 LOG_TAIL_LINES: Final = 20
@@ -817,14 +818,14 @@ class ContainerHost:
         return self.bot_lane_inputs(target.product, target.lane, target.run.bot_settings)
 
     def bot_lane_inputs(self, product: str, lane: str, settings: str | None) -> dict[str, str]:
-        if lane == "production":
-            bundle = settings or INITIAL_BOT_SETTINGS
-            if not re.fullmatch(BOT_SETTINGS_NAME, bundle):
-                raise ContainerHostRefused("Invalid production bot settings name.")
-            return self.read_private_inputs(product, lane, {key: key for key in BOT_INPUTS}, bundle=bundle)
-        if lane == "testing":
-            return self.read_private_inputs(product, "testing", {key: key for key in BOT_INPUTS})
-        raise ContainerHostRefused("A bot has a testing lane and a production lane only.")
+        if lane not in ("production", "testing"):
+            raise ContainerHostRefused("A bot has a testing lane and a production lane only.")
+        bundle = (settings or INITIAL_BOT_SETTINGS) if lane == "production" else None
+        if bundle is not None and not re.fullmatch(BOT_SETTINGS_NAME, bundle):
+            raise ContainerHostRefused("Invalid production bot settings name.")
+        return self.read_private_inputs(
+            product, lane, {key: key for key in (*BOT_INPUTS, *BOT_OPTIONAL_INPUTS)}, bundle=bundle, optional=BOT_OPTIONAL_INPUTS
+        )
 
     def bot_volume(self, product: str, private: dict[str, str], *, production: bool = False, create: bool = False) -> str:
         name = production_bot_volume(product) if production else bot_testing_volume(product)
@@ -1071,7 +1072,13 @@ class ContainerHost:
         return self.read_private_inputs(target.product, target.lane, references)
 
     def read_private_inputs(
-        self, product: str, lane: str, references: dict[str, str], *, bundle: str | None = None
+        self,
+        product: str,
+        lane: str,
+        references: dict[str, str],
+        *,
+        bundle: str | None = None,
+        optional: tuple[str, ...] = (),
     ) -> dict[str, str]:
         if not all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", value) for value in (product, lane)):
             raise ContainerHostRefused("Invalid product or lane for private inputs.")
@@ -1086,7 +1093,9 @@ class ContainerHost:
                 raise ContainerHostRefused("A credential points outside this lane's private files.")
             try:
                 value = path.read_text().rstrip("\r\n")
-            except OSError, UnicodeError:
+            except (OSError, UnicodeError) as error:
+                if variable in optional and isinstance(error, FileNotFoundError):
+                    continue
                 raise ContainerHostRefused(
                     f"Credential file {reference} could not be read. Put the named key in this lane's private files."
                 ) from None
@@ -1395,7 +1404,7 @@ class ContainerHost:
             guest.bind_data_volume(storage.filesystem())
             if guest.release_archive(facts) is None:
                 raise ContainerHostRefused("Could not confirm the release's PBS backup before the merge.")
-            guest.check_snapshot(snapshot, facts, guest.snapshot(snapshot, facts, wait_for_storage=True))
+            guest.check_snapshot(snapshot, facts, guest.snapshot(snapshot, facts))
         except GuestBackupUnavailable:
             raise
         except (GuestBackupError, OSError) as error:
@@ -1608,7 +1617,10 @@ class ContainerHost:
                         case _:
                             raise ContainerHostRefused(f"Cannot confirm the bot state mount on {container}. Check its volume.")
                     environment = checked(DOCKER_CONTAINER_DETAILS, found.attrs, "bot identity").config.environment or []
-                    if any(variable_value(environment, key) != value for key, value in private.items()):
+                    delivered = found.labels.get(SECRET_VARIABLES_LABEL, "").split(",")
+                    if any(variable_value(environment, key) != value for key, value in private.items()) or any(
+                        key in delivered and key not in private for key in BOT_OPTIONAL_INPUTS
+                    ):
                         raise ContainerHostRefused(f"{container} has stale bot settings. Replace it with the approved build.")
                     if found.attrs.get("Config", {}).get("Entrypoint") != list(FRESH_BOT_START):
                         raise ContainerHostRefused(f"{container} would not start fresh. Replace it with a new move of its build.")

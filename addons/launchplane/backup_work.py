@@ -3,15 +3,12 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
-from docker.errors import DockerException
-
 from launchplane.act import NeedsOperator, RefreshWaiting
 from launchplane.container_host import ContainerHost
-from launchplane.docker_answers import ContainerHostError, ContainerHostRefused
+from launchplane.docker_answers import ContainerHostRefused
 from launchplane.instance import LaneReading, RunningInstance
 from launchplane.judge import is_loaded_as_written
 from launchplane.proxy import TraefikProxy
@@ -23,11 +20,11 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ProductionStorage:
-    address: str
-    root: str
-    credentials: Path
-    role: str = ""
-    attached: Host | None = None
+    attached: Host
+
+    @property
+    def address(self) -> str:
+        return self.attached.address
 
     @classmethod
     def for_product(cls, store: RequestStore, product: str) -> ProductionStorage | None:
@@ -41,8 +38,7 @@ class ProductionStorage:
             # A bot keeps every lane on its own host, where its identity guard sees each copy (README decision 12).
             shared = not registration and store.is_bot(registered)
             if assigned := registration["host_id"] or (registered["host_id"] if shared else None):
-                host = host_connection(assigned)
-                return cls(host.address, host.storage_root, host.credentials, "executor", host)
+                return cls(host_connection(assigned))
         return None
 
     @contextmanager
@@ -50,26 +46,8 @@ class ProductionStorage:
         if self.address == target.address:
             yield target
             return
-        try:
-            host = (
-                self.attached.connect(target.secrets, reading=reading)
-                if self.attached is not None
-                else ContainerHost.connect(
-                    self.address,
-                    self.credentials,
-                    secrets=target.secrets,
-                    storage_root=self.root,
-                    role="inventory" if reading and self.role == "executor" else self.role,
-                )
-            )
-        except (DockerException, OSError) as error:
-            raise ContainerHostError("Could not open the production host. Check its mounted credential.") from error
-        with closing(host.client):
-            try:
-                yield host
-            finally:
-                if host.guest_backup is not None:
-                    host.guest_backup.session.close()
+        with closing(self.attached.connect(target.secrets, reading=reading)) as host:
+            yield host
 
     def proxy(self, host: ContainerHost) -> TraefikProxy:
         address = urlsplit(self.address).hostname
