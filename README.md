@@ -96,7 +96,7 @@ The nightly-qualified build is Launchplane's only ordinary self-release. Use the
 
 From a clean checkout carrying the release tooling, run `sudo ./scripts/enable-production-release` once on the installed guest. The guest reads public GitHub run and job results without a credential. The publishing job records the digest for its successful attempt. Launchplane pulls it by digest and checks the image labels against that run, attempt and commit. The container package `ghcr.io/cbusillo/launchplane-next` needs public visibility after its first publish.
 
-Install the Studio launcher from the clean landed checkout. Outside the nightly window, replace the LaunchAgent's script under its existing lock. The LaunchAgent keeps the same schedule and path.
+Install the Studio launcher from the clean landed checkout. Outside the nightly window, replace the LaunchAgent's script under its existing lock. The LaunchAgent keeps the same schedule and path. Each run that needs qualification uses the installed `bed-up` to allocate two fresh throwaway pairs, checks them under the bed booking and retires them with `bed-down` when the suite ends.
 
 ```sh
 watch=/Volumes/Developer-Artifacts/task-evidence/direction/builder-watch

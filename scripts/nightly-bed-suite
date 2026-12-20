@@ -35,8 +35,31 @@ export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/regi
 unset CHECK_TESTS PYTEST_ADDOPTS LAUNCHPLANE_EXECUTOR_PROOF
 uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha"
 out="$watch/launchplane-next-$(git rev-parse --short HEAD)-${run:t}"
+beds="$run/beds.txt"
+allocation_log="$run/bed-up.log"
+retire_beds() {
+    local ids
+    ids=$(sed -n 's/^Made beds: \([0-9][0-9 ]*\) on prox-main; finishing each\.$/\1/p' "$allocation_log")
+    if [[ -z $ids ]]; then
+        ids=$(sed -n 's|^http://lp-tb\(3[0-9][02468]\)\.shiny:8701 .*|\1|p' "$beds")
+    fi
+    if [[ -n $ids ]] && ! "$watch/bed-down" ${=ids}; then
+        echo "FAILED $sha: could not retire the beds assigned in $beds. See $allocation_log for allocation details."
+        return 1
+    fi
+}
+trap retire_beds EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if ! LP_CHECKOUT=$PWD "$watch/bed-up" 2 > "$beds" 2> "$allocation_log"; then
+    cat "$allocation_log" >&2
+    echo "FAILED $sha: could not allocate fresh beds. See $allocation_log."
+    exit 1
+fi
+cat "$allocation_log" >&2
 if ! OUT_TAG=${run:t} NO_CHECKER=1 LAUNCHPLANE_NIGHTLY_REPORTS=1 uv run python -m tests.bed_booking prox-main /bin/zsh -es -- \
-    "$watch/run-check.sh" "$checkout" "$run/asked.md" "$nightly/beds.txt" <<'BOOKED' || [[ ! -s "$out/DONE" ]]; then
+    "$watch/run-check.sh" "$checkout" "$run/asked.md" "$beds" <<'BOOKED' || [[ ! -s "$out/DONE" ]]; then
 uv run python - "$4" <<'PYTHON'
 from pathlib import Path
 from shlex import split
@@ -58,6 +81,8 @@ BOOKED
     echo "FAILED $sha: $out"
     exit 1
 fi
+trap - EXIT
+retire_beds
 if [[ $(git rev-parse HEAD) != "$sha" ]] || ! git diff --quiet "$sha"; then
     echo "FAILED $sha: the tested checkout changed during qualification."
     exit 1
