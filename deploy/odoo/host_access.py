@@ -531,7 +531,7 @@ def choose_client(address: str, root: Path, active: Path, existing: list[Path]) 
     if not available:
         raise RenewalFailed("The host has no usable client credential.")
     chosen = available[-1]
-    if chosen == active and expires(active) <= current_time() + RENEW_BEFORE:
+    if expires(chosen) <= current_time() + RENEW_BEFORE:
         chosen = generation(root, uuid4().hex)
         mint(chosen, root.name, CLIENT_DAYS)
         available.append(chosen)
@@ -612,8 +612,20 @@ def renew_host(name: str, address: str) -> None:
         atomic(root / "renewal.json", json.dumps({"checked": started}).encode())
 
 
+def recover_expired_client(address: str, root: Path) -> None:
+    active = (root / "current").resolve(strict=True)
+    if denied_generation(active) or expires(active) > current_time():
+        return
+    for staged in reversed(generations(root)):
+        if staged != active and not denied_generation(staged) and executor_key(staged).is_file() and accepts(address, staged):
+            generation_link(root, staged)
+            return
+    raise RenewalFailed("The Docker client expired and no staged credential can reach the host.")
+
+
 def renew_credentials(address: str, root: Path) -> None:
     activate_attachment(address, root)
+    recover_expired_client(address, root)
     active = (root / "current").resolve(strict=True)
     if (active / "revoked").exists():
         deliver_revocation(address, active, active)
