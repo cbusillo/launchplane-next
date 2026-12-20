@@ -446,6 +446,12 @@ check_worker() {
     return 1
 }
 
+stage_renewal() {
+    git -C offline-backups/release.git archive "$1" src/launchplane/{__init__,host_tls}.py |
+        tar -xf - -C "$2" --strip-components=1
+    (cd "$2"; python3 -B -ES -c 'from launchplane.host_tls import RENEW_BEFORE')
+}
+
 stage_production() {
     local needed available bytes
     bytes=$(du -sb -- "$database_path" "$filestore_path" | awk '{size += $1} END {printf "%.0f", size}')
@@ -465,6 +471,8 @@ stage_production() {
             tar -xf - -C "$work/previous" --strip-components=2
     fi
     cp -a "$staged" "$work/next"
+    stage_renewal "$previous" "$work/previous"
+    stage_renewal "$revision" "$work/next"
     cp -a .env private/production-door.conf private/production-sign-in.json "$work/"
     printf '%s %s\n' "$revision" "$run" > "$work/production-release"
 }

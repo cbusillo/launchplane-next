@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_production_release_branch import executable
+from deploy.odoo.production.host_files import replace
+from tests.test_production_release_branch import commit, executable, git
 
 UPGRADE = Path(__file__).resolve().parents[1] / "deploy/odoo/upgrade-offline"
 
@@ -57,7 +58,8 @@ case "$1:$*" in
     inspect:*org.opencontainers.image.revision*) printf '%s\n' "$REVISION" ;;
     inspect:*) printf '%s\n' "$SERVING" ;;
     compose:*"config --format json")
-        printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$SERVING" "$SERVING" ;;
+        selected=${LAUNCHPLANE_ODOO_IMAGE:-$SERVING}
+        printf '{"services":{"odoo":{"image":"%s"},"worker":{"image":"%s"}}}\n' "$selected" "$selected" ;;
     run:*"--entrypoint /venv/bin/python "*)
         printf 'pbs\n' >> "$MOUNT_ROOT/locks"
         if [[ -n ${RESTART_ON_EXEC:-} ]]; then touch "$MOUNT_ROOT/restarted"; fi
@@ -197,6 +199,51 @@ def test_unfinished_pbs_backup_leaves_the_control_site_open(
         assert not (installed_control / "offline-backups/control-backup").exists()
     locks = (installed_control / "locks").read_text().splitlines()
     assert locks[locks.index("pbs") - 1 : locks.index("pbs") + 2] == ["unlocked", "pbs", "locked"]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_release_and_rollback_renew_with_their_own_threshold_despite_frozen_source(
+    pbs_control: Path, monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    source = pbs_control / "offline-backups/release.git"
+    package = source / "src/launchplane"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    staged = source / "deploy/odoo"
+    staged.mkdir(parents=True)
+    (staged / "host_access.py").write_text("from launchplane.host_tls import RENEW_BEFORE\nprint(RENEW_BEFORE)\n")
+    git(source, "init", "-b", "main")
+
+    def revision(threshold: int) -> str:
+        (package / "host_tls.py").write_text(f"RENEW_BEFORE = {threshold}\n")
+        git(source, "add", ".")
+        return commit(source, "Change the renewal threshold")
+
+    previous = revision(8)
+    candidate = revision(12)
+    if cached:
+        runner = source.parent / "runner"
+        shutil.copytree(staged, runner / "previous")
+        (runner / "serving-revision").write_text(previous)
+    revision(1)
+    monkeypatch.setenv("PYTHONPATH", str(package.parent))
+    monkeypatch.setenv("REVISION", previous)
+    monkeypatch.setenv("BACKUP_EXIT", "0")
+    (pbs_control / "private/production-door.conf").touch()
+    executable(pbs_control / "bin/du", "echo 0")
+    executable(pbs_control / "bin/df", "echo Header; echo disk 0 0 9999999999")
+
+    result = upgrade("--release", "sha256:" + "2" * 64, candidate, "42", str(staged), previous)
+    assert result.returncode == 91, result.stderr
+    state = pbs_control / "offline-backups"
+    work = state / (state / "pending").read_text().strip()
+    installed = work / "installed"
+    installed.mkdir()
+    for tree, expected in (("next", 12), ("previous", 8)):
+        replace(work / tree, installed)
+        script = installed / "host_access.py"
+        actual = subprocess.check_output([sys.executable, script], text=True)  # noqa: S603
+        assert int(actual) == expected
 
 
 def test_completed_backup_is_rechecked_after_an_overlapping_renewal(pbs_control: Path, monkeypatch: pytest.MonkeyPatch) -> None:
