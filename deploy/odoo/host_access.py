@@ -479,8 +479,15 @@ def revoke(name: str, token: str) -> None:
 
 
 def revoke_other(address: str, active: Path, credential: Path) -> None:
-    using = credential if (active / "revoked").exists() and denies_client(address, active) else active
+    using = active
+    receipt = credential / "revoked"
+    if (active / "revoked").exists() and denies_client(address, active):
+        if receipt.read_bytes() and not executor_key(credential).exists():
+            return
+        using = credential
     deliver_revocation(address, using, credential)
+    if not receipt.read_bytes():
+        atomic(receipt, b"delivered")
 
 
 def deliver_pending(address: str, active: Path, existing: list[Path]) -> None:
