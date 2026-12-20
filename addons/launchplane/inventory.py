@@ -40,7 +40,7 @@ class InventoryUnavailable(Exception):
 
 
 INVENTORY_ATTEMPTS = 3
-SERVER_WARNING_BEFORE = timedelta(days=2)
+SERVER_WARNING_BEFORE = timedelta(days=3)
 
 
 @dataclass(frozen=True)
