@@ -1000,15 +1000,10 @@ class Lanes:
         previous = self.previous_writer(target.product, target.lane, ran[0], witness) if product.single_instance else None
         recovery = earlier or product
 
-        # Every start of a bot opens a Discord session, and repeated ones can make Discord reset its token. A bot from
-        # before this request that failed its check is not started again by the request.
         def handoff(action: Action, by: Witness) -> Event:
             nonlocal previous
-            if isinstance(action, steps.StartStopped) and action.container in by.failed_bot_restarts:
-                raise NeedsOperator(
-                    f"{action.container} failed its heartbeat after an earlier restart by this request. Starting the bot "
-                    "again opens another Discord session, so the Director checks it first."
-                )
+            if isinstance(action, steps.StartStopped):
+                self.require_restart(action.container, by)
             if isinstance(action, steps.StartInstance | steps.StartStopped):
                 current = self.writer(target.product, target.lane)
                 previous = previous or current
@@ -1104,13 +1099,16 @@ class Lanes:
         parts = self.host.read_for_move((target.product, target.lane)).instances
         return any(part.container == container and part.generation != generation for part in parts)
 
-    # Ending the request, rather than waiting, keeps a retry from starting another candidate before it gets here.
-    def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
-        if previous.container in by.failed_bot_restarts:
+    @staticmethod
+    def require_restart(container: str, by: Witness) -> None:
+        if container in by.failed_bot_restarts:
             raise Stopped(
-                f"{previous.container} failed its heartbeat after an earlier restart by this request, so it was not "
-                "started again. The Director decides how to recover it."
+                f"{container} failed its heartbeat after an earlier restart by this request. Starting the bot again opens "
+                "another Discord session, so the Director checks it first."
             )
+
+    def resume_writer(self, previous: RunningInstance, product: Product, by: Witness) -> None:
+        self.require_restart(previous.container, by)
         if previous.lane is None or self.writer(previous.product, previous.lane):
             raise Stopped("The failed copy is still running. Recovery cannot start another writer.")
         stopped = previous.model_copy(update={"state": InstanceState.STOPPED})

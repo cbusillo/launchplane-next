@@ -18,6 +18,7 @@ from .release_reviews import (
     ReleaseReading,
     ReviewNotReady,
     check_original,
+    last_switch,
     observe,
     publish_review,
     reply_for,
@@ -26,7 +27,7 @@ from .release_reviews import (
 )
 from .reports import Product
 from .requests import MoveRequest, RequestKey, records
-from .reviews import ReleaseReview, existing_decision, review_lock
+from .reviews import REVIEW_REPLACED, ReleaseReview, existing_decision, review_lock
 from .rollback import admit_rollback, observe_hotfix, rejection_key, signed_in_director
 from .store import RequestStore, lock_lane, lock_request_key, try_lane_turn
 
@@ -85,21 +86,19 @@ def keep_hotfix(reading: ReleaseReading, reason: str, digest: str, actor: int) -
         return hotfix_reply(row)
 
 
-def check_client_decision(review: ReleaseReview, *, accepting: bool) -> MoveRequest:
-    if not review.temporary_hotfix:
-        raise Refused("This review does not belong to a temporary hotfix.")
-    if refusal := review._refusal(accepting=accepting):  # pyright: ignore[reportPrivateUsage]
-        raise Refused(refusal)
+def check_client_decision(review: ReleaseReview) -> MoveRequest:
+    if not review.temporary_hotfix or not review._is_current():  # pyright: ignore[reportPrivateUsage]
+        raise Refused(REVIEW_REPLACED)
     return review._request()  # pyright: ignore[reportPrivateUsage]
 
 
 def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, reason: str) -> Reply:
     product = str(review["product_id"].name)
+    row = check_client_decision(review)
     if decision == "reject":
-        row = check_client_decision(review, accepting=False)
         return admit_rollback(env, product, row.ids[0], rejection_key(review), env.uid, rejection=reason)
-    check_client_decision(review, accepting=True)
     actor, number = env.uid, review.ids[0]
+    observed_after = last_switch(review["product_id"])
     store, active = observe_hotfix(env, review)
     with store.transaction() as transaction:
         client = transaction(user=actor, su=False)
@@ -108,11 +107,11 @@ def decide_hotfix(env: api.Environment, review: ReleaseReview, decision: str, re
         review = review_for(client, number)
         if existing_decision(review, actor, decision, reason):
             return reply_for(review)
-        row = check_client_decision(review, accepting=True)
+        row = check_client_decision(review)
         lock_lane(transaction, product, "production")
         if not try_lane_turn(transaction, product, "production"):
             raise ReviewNotReady("Waiting for the production lane worker to finish.", "Lane worker")
-        check_original(row, str(active.generation), str(active.build), "Client")
+        check_original(row, str(active.generation), str(active.build), observed_after, "Client")
         review._save_decision(actor, decision, reason)  # pyright: ignore[reportPrivateUsage]
         return reply_for(review)
 

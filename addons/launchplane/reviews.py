@@ -41,6 +41,8 @@ class ReleaseReview(models.Model):
     reopened_review_id = fields.Many2one("launchplane.release.review", readonly=True, copy=False, ondelete="restrict")
 
     def _is_current(self) -> bool:
+        if self.temporary_hotfix:
+            return self._eligible()
         return self.ids == current_review(self, self["product_id"], self["client_id"]).ids
 
     def _was_rejected(self) -> bool:
@@ -67,9 +69,12 @@ class ReleaseReview(models.Model):
             )
         )
 
-    def _can_review_hotfix(self) -> bool:
-        row = self._request()
-        return row.stands == Stands.DONE and row.release_verdict == "committed" and not self._superseded()
+    def _eligible(self) -> bool:
+        if not self.temporary_hotfix:
+            return self._matches_production_use()
+        switches = [("product_id", "=", self["product_id"].id), ("lane", "=", "production"), ("release_verdict", "=", "committed")]
+        latest = records(self.env, MoveRequest).search(fields.Domain(switches), order="id desc", limit=1)
+        return self._matches_production_use() and latest.stands == Stands.DONE and latest["release_review_id"] == self
 
     def _matches_production_use(self) -> bool:
         current = self["product_id"]["production_use"]
@@ -87,13 +92,11 @@ class ReleaseReview(models.Model):
         if not accepting and records(self.env, MoveRequest).search_count(
             [
                 ("product_id", "=", self["product_id"].id),
-                "|",
-                ("release_review_id", "!=", False),
-                ("rollback_to_id", "!=", False),
+                ("id", ">", self["baseline_id"].id),
                 ("build", "=", self.build),
                 "|",
-                ("release_review_id", "=", False),
-                ("release_review_id.production_use", "!=", PRELAUNCH),
+                ("release_review_id.production_use", "in", [FIRST_LIVE_RELEASE, LIVE]),
+                ("rollback_to_id", "!=", False),
                 "|",
                 ("release_switch_sent", "=", True),
                 ("release_verdict", "=", "committed"),
@@ -164,10 +167,7 @@ def open_rejection_incidents(env: api.Environment, products: list[int] | None = 
 
 def current_review(reviews: ReleaseReview, product: models.BaseModel, client: models.BaseModel) -> ReleaseReview:
     candidates = reviews.search([("product_id", "=", product.id), ("client_id", "=", client.id)])
-    return next(
-        (row for row in candidates if row._matches_production_use() and (not row.temporary_hotfix or row._can_review_hotfix())),  # pyright: ignore[reportPrivateUsage]
-        reviews.browse(),
-    )
+    return next((row for row in candidates if row._eligible()), reviews.browse())  # pyright: ignore[reportPrivateUsage]
 
 
 def client_reviews(env: api.Environment) -> ReleaseReview:

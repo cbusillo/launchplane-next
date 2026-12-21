@@ -17,14 +17,14 @@ from odoo.orm.utils import SUPERUSER_ID
 from psycopg2 import IntegrityError, OperationalError
 from pydantic import HttpUrl, ValidationError
 
-from launchplane.act import Proxy, RefreshWaiting, Stopped
+from launchplane.act import Proxy, Stopped
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError
 from launchplane.git_host import GitHostError, publish_preview_comment, published_build
-from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, WrittenRoute, web_address_of
-from launchplane.judge import Work, is_loaded_as_written
+from launchplane.instance import BACK_SOON, InstanceState, LaneReading, Reading, RunningInstance, web_address_of
+from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.proxy import PREVIEW_ACCESS_LOG, PROXY_NAME, ProxyError, TraefikProxy, lane_visits, logs_visits, public_lane_url
+from launchplane.proxy import PROXY_NAME, ProxyError, TraefikProxy, lane_visits, public_lane_url
 from launchplane.record import Asked, CarriesASecret, Gate, RecordError, Refused, Stands
 from launchplane.running import RunningAnswer
 from launchplane.telling import Witness
@@ -99,12 +99,10 @@ def is_paused_preview(env: api.Environment, product: int, lane: str) -> bool:
 
 
 def check_paused_preview(env: api.Environment, product: int, lane: LaneReading, build: str) -> None:
-    if lane.route.written != BACK_SOON or not is_paused_preview(env, product, lane.lane):
-        return
-    parts = [part for part in lane.instances if not part.is_update]
-    if lane.in_maintenance and len(parts) == 1 and not parts[0].other_image:
-        raise PreviewPaused(parts[0].build != build)
-    raise Refused("Waiting for someone to open the paused preview.")
+    if lane.route.in_maintenance and lane.instances and is_paused_preview(env, product, lane.lane):
+        parts = [part for part in lane.instances if not part.is_update]
+        if len(parts) == 1 and not parts[0].other_image:
+            raise PreviewPaused(parts[0].build != build)
 
 
 @contextmanager
@@ -242,27 +240,6 @@ def confirm_idle_pause(store: RequestStore, host: ContainerHost, proxy: Proxy, p
     last = lane_visits(host.read_log_tail(PROXY_NAME, lines=VISIT_LOG_LINES)).get((product, lane))
     if last is None or last >= cutoff.replace(tzinfo=UTC):
         raise Stopped("The preview's idle interval could not be confirmed. The pause did not start.")
-
-
-def confirm_quiet_production(host: ContainerHost, lane: LaneReading) -> None:
-    route = lane.route
-    if not isinstance(route.file, WrittenRoute) or not is_loaded_as_written(route):
-        raise Stopped("Confirm the Prelaunch route before retirement.")
-    if not logs_visits(route.file, lane.web_address):
-        raise Stopped("Request a new Prelaunch build to enable visit logging before retirement.")
-    cutoff = datetime.now(UTC) - IDLE_AGE
-    if route.file.written_at > cutoff:
-        raise RefreshWaiting(
-            "Waiting for 15 quiet minutes on the current Prelaunch route before retiring production.", "Launchplane"
-        )
-    log = host.read_log_since(PROXY_NAME, cutoff, PREVIEW_ACCESS_LOG)
-    if log is None:
-        raise Stopped("Check proxy visit logging and wait for 15 minutes of history before retiring production.")
-    last = lane_visits(log).get((lane.product, lane.lane))
-    if last is not None and last >= cutoff:
-        raise RefreshWaiting(
-            "Waiting for 15 quiet minutes after the last Prelaunch visit before retiring production.", "Launchplane"
-        )
 
 
 def preview_link(product: str, number: int) -> str:

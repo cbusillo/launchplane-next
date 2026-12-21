@@ -559,6 +559,18 @@ def removals_sent(docker: RecordingDocker, *answers: ExecResult, holders_listed:
     return answered, [call.rsplit("=", 1)[1] for call in database.calls[asked_before + 1 :]]
 
 
+@pytest.mark.parametrize("failure", [ConnectionResetError("reset"), TimeoutError("timeout")])
+def test_a_lost_login_removal_reply_keeps_the_command_unanswered(failure: OSError) -> None:
+    docker = RecordingDocker()
+    host = database_made(docker)
+    database = docker.containers.by_name[DATABASE]
+    database.exec_run = Mock(side_effect=[ROLES, failure])
+    witness = Mock()
+    with pytest.raises(ContainerHostError):
+        host.remove_unheld_logins(DATABASE, witness)
+    witness.sending.return_value.assert_called_once_with(None, str(failure))
+
+
 def test_logins_whose_list_could_not_be_read_are_unread_and_no_removal_is_sent() -> None:
     answered, sent = removals_sent(RecordingDocker(), ExecResult(2, b"psql: could not connect"))
     assert isinstance(answered, Unread) and "could not connect" in answered.why and sent == []

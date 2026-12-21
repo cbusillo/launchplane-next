@@ -16,7 +16,7 @@ from psycopg2 import OperationalError  # pyright: ignore[reportMissingModuleSour
 from psycopg2.extensions import make_dsn  # pyright: ignore[reportMissingModuleSource]
 
 import launchplane.git_host as git_host
-from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck
+from launchplane.act import DATA_UPDATE_EXIT, NeedsOperator, ReleaseWriteCheck, Stopped
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.control_release import PRODUCT as CONTROL_PRODUCT
 from launchplane.control_release import is_control
@@ -172,6 +172,17 @@ def was_review_testing_replaced(review: ReleaseReview) -> bool:
     )
 
 
+def protects_release(row: MoveRequest) -> bool:
+    if (
+        row.lane == "testing"
+        and row.work == Work.MOVE
+        and row.stands == Stands.WAITING
+        and row["product_id"].production_use == PRELAUNCH
+    ):
+        return False
+    return release_bound(row)
+
+
 def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: MoveRequest | None = None) -> tuple[str, str] | None:
     requests = records(env, MoveRequest)
     active = requests.search(
@@ -181,7 +192,7 @@ def routine_move_wait(env: api.Environment, product: ProductRecord, *, current: 
         active -= current
     lock_requests(active)
     blocker = active.filtered(
-        lambda row: row.stands in ("waiting", "working") and release_bound(row) and not waits_for_release_window(row)
+        lambda row: row.stands in ("waiting", "working") and protects_release(row) and not waits_for_release_window(row)
     )[:1]
     if blocker:
         actor = "Lane worker" if blocker.stands == Stands.WORKING else "Release requester"
@@ -223,15 +234,15 @@ def is_testing_held(env: api.Environment, product: int) -> bool:
 
 def check_retirement(product: ProductRecord, current: MoveRequest | None = None) -> None:
     env = product.env
-    lock_testing_admission(env, product)
+    review_lock(product)
     lock_lane(env, str(product.name), "production")
     if product.name == CONTROL_PRODUCT or product.production_use != PRELAUNCH or has_client_release(product):
         raise Refused("Only a Prelaunch production lane can be retired.")
     requests = records(env, MoveRequest)
     production = lane_request_domain(product.ids[0], "production")
     pending = requests.search(production & fields.Domain("stands", "in", [Stands.WAITING, Stands.WORKING]))
-    if pending != (current or requests.browse()) or is_testing_held(env, product.ids[0]):
-        raise Refused("Finish production work and clear any staff testing hold before retirement.")
+    if pending != (current or requests.browse()):
+        raise Refused("Finish production work before retirement.")
     lane = records(env, LaneRegistration).search([("product_id", "=", product.id), ("name", "=", "production")])
     if lane.hold_since:
         raise Refused("Confirm the attached production lane is free of holds.")
@@ -239,7 +250,7 @@ def check_retirement(product: ProductRecord, current: MoveRequest | None = None)
 
 def replace_waiting(active: MoveRequest, work: Work, *, agent: bool) -> MoveRequest:
     waiting = active.filtered(lambda row: row.stands == "waiting" and (row.work == Work.REFRESH) == (work == Work.REFRESH))
-    if agent and waiting.filtered(release_bound):
+    if agent and waiting.filtered(protects_release):
         raise Refused("Release work is waiting. The release requester acts next. Nothing was changed.")
     waiting.record_end(Stands.REPLACED)
     waiting.flush_recordset(["stands"])
@@ -387,13 +398,8 @@ def check_event(
     domain = lane_request_domain(product.ids[0], asked.lane)
     last = requests.search(domain, order="id desc", limit=1)
     if asked.work == Work.RETIRE:
-        if (
-            not active
-            and not observed.route.names
-            and not observed.instances
-            and not observed.background_services
-            and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE))
-        ):
+        vacant = not active and not observed.route.names and not observed.instances and not observed.background_services
+        if vacant and (not last or (last.work == Work.RETIRE and last.stands == Stands.DONE)):
             raise EventUnchanged()
         return
     if publication is None or publication.run != asked.run:
@@ -413,7 +419,9 @@ def check_event(
         if proof and str(proof.run) == str(publication.run):
             raise EventUnchanged()
     if PREVIEW.fullmatch(asked.lane):
-        check_preview_limit(env, product, asked.lane, active=bool(active), last=last)
+        if last.stands == Stands.CANCELLED and (last.run, last.build) == (str(publication.run), publication.build):
+            raise EventUnchanged()
+        check_preview_limit(env, product, asked.lane)
 
 
 def reopen_preview(env: api.Environment, product: str, product_id: int, source: Publisher, lane: str) -> None:
@@ -433,31 +441,30 @@ def reopen_preview(env: api.Environment, product: str, product_id: int, source: 
     )
 
 
-def reserved_previews(env: api.Environment, product_id: int) -> set[str]:
+def affects_reservation(row: MoveRequest) -> bool:
+    if row.stands == Stands.FAILED:
+        return row.release_verdict not in (Verdict.NONE, Verdict.ABANDONED)
+    return row.stands not in (Stands.CANCELLED, Stands.REPLACED)
+
+
+def reserved_previews(env: api.Environment, product_id: int, *, slots: bool = False) -> set[str]:
     registrations = records(env, LaneRegistration).search([("product_id", "=", product_id)])
-    previews = [str(row.name) for row in registrations if PREVIEW.fullmatch(str(row.name))]
-    requests = records(env, MoveRequest).search([("product_id", "=", product_id), ("lane", "in", previews)], order="id desc")
-    latest = {name: rows[0] for name, rows in requests.grouped("lane").items()}
-    return {
-        name for name in previews if name not in latest or latest[name].work != Work.RETIRE or latest[name].stands != Stands.DONE
-    }
+    previews = {str(row.name) for row in registrations if PREVIEW.fullmatch(str(row.name))}
+    requests = records(env, MoveRequest).search([("product_id", "=", product_id), ("lane", "in", list(previews))], order="id desc")
+    for name, history in requests.grouped("lane").items():
+        latest = next((row for row in history if not slots or affects_reservation(row)), None)
+        if not latest or (latest.work == Work.RETIRE and latest.stands == Stands.DONE):
+            previews.discard(name)
+    return previews
 
 
-def check_preview_limit(
-    env: api.Environment, product: ProductRecord, lane: str, *, active: bool | None = None, last: MoveRequest | None = None
-) -> None:
-    requests = records(env, MoveRequest)
-    if active is None:
-        active = bool(requests.search_count(active_lane_request_domain(str(product.name), lane), limit=1))
-    if active:
+def check_preview_limit(env: api.Environment, product: ProductRecord, lane: str) -> None:
+    reserved = reserved_previews(env, product.ids[0], slots=True)
+    if len(reserved - {lane}) < PREVIEW_LIMIT:
         return
-    if last is None:
-        last = requests.search(lane_request_domain(product.ids[0], lane), order="id desc", limit=1)
-    if last and (last.work != Work.RETIRE or last.stands != Stands.DONE):
+    if lane in reserved and records(env, MoveRequest).search_count(lane_request_domain(product.ids[0], lane), limit=1):
         return
-    if len(reserved_previews(env, product.ids[0]) - {lane}) >= PREVIEW_LIMIT:
-        reason = "All five preview slots are in use. One preview needs to close before this one can open."
-        raise Refused(reason)
+    raise Refused("All five preview slots are in use. One preview needs to close before this one can open.")
 
 
 class RequestStore:
@@ -533,20 +540,14 @@ class RequestStore:
             product = self.registration(env, instance.product, registration)
             if not isinstance(instance.generation, str):
                 raise NeedsOperator("The original instance does not identify a registered release.")
-            row = records(env, MoveRequest).search(
-                [
-                    ("product_id", "=", product.id),
-                    ("lane", "=", instance.lane),
-                    ("generation", "=", instance.generation),
-                    ("work", "=", Work.MOVE),
-                ],
-                limit=1,
-            )
-            if not row:
+            row = records(env, MoveRequest).search([("generation", "=", instance.generation)])
+            if not row or (row["product_id"], row.lane, row.work) != (product, instance.lane, Work.MOVE):
                 raise NeedsOperator("The running production release does not belong to this registration. Its data was left alone.")
             saved = row["accepted_description"]
             description = product_description(saved) if saved else self.description(product)
-            if instance.settings_revision != description.settings_revision:
+            if instance.settings_revision != description.settings_revision and (
+                not saved or instance.settings_revision != description.revision(exclude_unset=True)
+            ):
                 raise NeedsOperator("The original instance's released description could not be verified.")
             try:
                 return description.model_copy(update={"sizing": Size.from_mark(instance.size_mark)})
@@ -601,14 +602,20 @@ class RequestStore:
         )
 
     @staticmethod
-    def checked_data(row: MoveRequest) -> str | None:
+    def production_switch(row: MoveRequest, stands: Stands) -> bool:
+        return (row.lane, row.work, row.stands, row.release_verdict) == ("production", Work.MOVE, stands, Verdict.COMMITTED)
+
+    @classmethod
+    def check_source(cls, row: MoveRequest) -> None:
+        if not cls.production_switch(row, Stands.FAILED):
+            cls.checked_data(row)
+
+    @classmethod
+    def checked_data(cls, row: MoveRequest) -> str | None:
         answer: dict[str, Any] = row["answer"] or {}
         data_set = answer.get("data_set")
         if (
-            row.lane != "production"
-            or row.work != Work.MOVE
-            or row.stands != Stands.DONE
-            or row.release_verdict != Verdict.COMMITTED
+            not cls.production_switch(row, Stands.DONE)
             or answer.get("outcome") != Outcome.SWITCHED
             or answer.get("build") != row.build
         ):
@@ -653,7 +660,7 @@ class RequestStore:
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
                 break
-            cls.checked_data(previous)
+            cls.check_source(previous)
             if target != previous:
                 cls.checked_data(target)
             review = cls.review_binding(target)
@@ -663,10 +670,8 @@ class RequestStore:
                 break
             if review["client_id"] != client:
                 break
-            if review.decision == "accept":
+            if target.stands == Stands.DONE and review.decision == "accept":
                 return target
-            if not review.temporary_hotfix:
-                break
             previous = cls.release_baseline(previous, review)
         raise Refused(missing_acceptance)
 
@@ -685,7 +690,7 @@ class RequestStore:
 
     @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
-        cls.checked_data(original)
+        cls.check_source(original)
         original = cls.settings_origin(original)
         review = cls.review_binding(original)
         return cls.checked_acceptance(cls.release_baseline(original, review))
@@ -693,7 +698,7 @@ class RequestStore:
     @classmethod
     def settings_origin(cls, row: MoveRequest) -> MoveRequest:
         while source := row["settings_source_id"]:
-            cls.checked_data(row)
+            cls.check_source(row)
             if source.ids[0] >= row.ids[0] or source["product_id"] != row["product_id"] or source.build != row.build:
                 raise Refused("The bot settings request does not match its production build.")
             row = source
@@ -721,7 +726,7 @@ class RequestStore:
             lock_lane(env, name, "production")
             if not source or source["product_id"] != product:
                 raise Refused("Name the currently serving production request for this product.")
-            self.checked_data(source)
+            self.check_source(source)
             if self.checked_acceptance(source).build != source.build:
                 raise Refused("Resolve the temporary hotfix before changing its private settings.")
             description = product_description(source["accepted_description"])
@@ -729,12 +734,7 @@ class RequestStore:
                 raise Refused("These private settings require a single-instance bot.")
             if (description.bot_settings or INITIAL_BOT_SETTINGS) == settings:
                 raise Refused("Production already uses these private settings.")
-            registration = product.ids[0]
-            if (
-                self.production_changed_since(env, registration, number)
-                or not self.matches_host(source["host_id"].id)
-                or source["lane_id"]["host_id"] != source["host_id"]
-            ):
+            if not self.matches_host(source["host_id"].id) or source["lane_id"]["host_id"] != source["host_id"]:
                 raise Refused("Production changed. Check the serving request before changing its settings.")
             if source.search_count(
                 [("product_id", "=", product.id), ("lane", "=", "production"), ("stands", "in", ["waiting", "working"])],
@@ -772,7 +772,7 @@ class RequestStore:
             or not isinstance(asked := row["create_date"], datetime)
         ):
             raise Refused("The bot settings request no longer matches its production build.")
-        cls.checked_data(original)
+        cls.check_source(original)
         description = product_description(row["accepted_description"])
         earlier = product_description(original["accepted_description"])
         if (
@@ -803,12 +803,9 @@ class RequestStore:
     @staticmethod
     def client_rejected_hotfix(row: MoveRequest) -> bool:
         hotfix: ReleaseReview = row["rollback_of_id"]["release_review_id"]
-        return bool(
-            hotfix.temporary_hotfix
-            and hotfix.decision == "reject"
-            and hotfix["decided_by_id"] == row["asked_by_id"]
-            and hotfix["client_id"] == row["product_id"]["client_id"]
-        )
+        if not hotfix.temporary_hotfix or hotfix.decision != "reject":
+            return False
+        return (hotfix["decided_by_id"], hotfix["client_id"]) == (row["asked_by_id"], row["release_client_id"])
 
     @classmethod
     def resolve_release(cls, row: MoveRequest) -> AcceptedRelease | None:
@@ -821,18 +818,17 @@ class RequestStore:
         original: MoveRequest = row["rollback_of_id"]
         if bool(original) != bool(row["rollback_to_id"]):
             raise Refused("A rollback needs both verified production releases.")
-        if original and not row["asked_by_id"]:
-            raise Refused("The rollback needs a recorded start from the Director.")
         authority: MoveRequest = row["rollback_to_id"] or row
         review = cls.review_binding(authority)
         if not product or (backup and backup["product_id"] != product):
             raise Refused("The accepted backup belongs to a different product.")
         if original and (
-            authority != cls.rollback_target(original)
+            not row["asked_by_id"]
             or original["product_id"] != product
+            or authority["product_id"] != product
             or authority.build != row.build
             or row["release_review_id"]
-            or row["release_client_id"] != product["client_id"]
+            or row["release_client_id"] != review["client_id"]
         ):
             raise Refused("The rollback does not match its earlier Client-accepted release.")
         invited = row.invited_at
@@ -923,8 +919,11 @@ class RequestStore:
         if not product:
             return "Production needs a recorded Client decision."
         review_lock(product)
+        original = row["rollback_of_id"]
         try:
             release = self.resolve_release(row)
+            if original and row["rollback_to_id"] != self.rollback_target(original):
+                return NO_EARLIER_ACCEPTANCE
         except Refused as error:
             return str(error)
         if release is None:
@@ -932,7 +931,6 @@ class RequestStore:
         if release.settings_change:
             return self.check_bot_settings_request(row, product)
         review = records(env, ReleaseReview).browse(release.review_id)
-        original = row["rollback_of_id"]
         if original:
             if not self.client_rejected_hotfix(row) and not is_director(env(user=row["asked_by_id"].ids[0], su=False)):
                 return "The rollback needs a recorded start from the Director or the Client's hotfix rejection."
@@ -1124,27 +1122,29 @@ class RequestStore:
     def prove_preview(self, generation: str, reading: Reading, target: LaneBuild) -> Reading:
         with self.transaction() as env:
             request = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            if not request or not request["lane_id"] or not request["product_id"]:
-                raise NeedsOperator("The preview has no request bound to its original product and lane registration.")
+            key = target.product, target.lane
+            if not request["lane_id"] or not request["product_id"] or (request.product, request.lane) != key:
+                raise Stopped("The original preview registration is gone. Request the preview again.")
             resolved = resolve(env, reading, None)
             owners = lane_owners(resolved.reading, resolved.owners)
-            product, lane = target.product, target.lane
-            key = (product, lane)
-            owner = owners.get(key)
-            if owner is not None and owner != request["product_id"].id:
-                raise NeedsOperator(f"The preview at {lane}.{product}.test belongs to a different product registration.")
-            if key in owners and owner is None:
-                raise NeedsOperator(
-                    f"Scratch cannot prove that the existing resources at {lane}.{product}.test belong to this registration."
-                )
-            found = resolved.reading.lane(product, lane)
+            found = resolved.reading.lane(*key)
+            if key in owners and owners[key] != request["product_id"].id:
+                raise Stopped(f"Cannot confirm ownership of {found.web_address}. Its resources were left in place.")
+            if found.route.in_maintenance and not found.instances:
+                from .preview_idle import is_idle_pause, latest_preview_move
+
+                pause = latest_preview_move(env, request["product_id"].id, target.lane)
+                if not is_idle_pause(pause) or pause.generation != found.route.installed_by.partition(" ")[0]:
+                    raise Stopped("The route is not the last idle pause. Check the preview before retrying.")
+                if pause["lane_id"] != request["lane_id"] or pause["lane_id"].hold_since:
+                    raise Stopped("Check the preview's maintenance hold before moving it.")
             if found.route.names - {BACK_SOON, *(part.container for part in found.instances)}:
-                raise NeedsOperator(f"Scratch cannot identify the preview instance routed at {found.web_address}.")
+                raise Stopped(f"Scratch cannot identify the preview instance routed at {found.web_address}.")
             if any(
                 part.generation == generation and (part.other_image is not None or part.build != target.build)
                 for part in found.instances
             ):
-                raise NeedsOperator(f"The preview at {found.web_address} has a candidate whose image cannot be confirmed.")
+                raise Stopped(f"The preview at {found.web_address} has a candidate whose image cannot be confirmed.")
             return resolved.reading
 
     def admit(
@@ -1594,7 +1594,13 @@ class RequestStore:
     def refresh_hold(self, generation: str) -> bool:
         with self.transaction() as env:
             row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-            return bool(row and row["lane_id"]["hold_since"])
+            return bool(self.refresh_lane(row["lane_id"]).hold_since)
+
+    @staticmethod
+    def refresh_lane(lane: LaneRegistration) -> LaneRegistration:
+        if not lane:
+            raise Stopped("The testing registration is gone. Request a new refresh on the current lane.")
+        return lane
 
     def backup_may_have_closed_production(self, request: Request) -> bool:
         kept = self.read(request.id)
@@ -1636,13 +1642,9 @@ class RequestStore:
 
     @contextmanager
     def before_refresh_switch(self, lane_id: int | None) -> Generator[tuple[bool, dict[str, object]]]:
-        if lane_id is None:
-            raise RecordError("The refresh does not have a registered lane.")
         with self.transaction() as env:
             env.cr.execute("SELECT id FROM launchplane_lane_registration WHERE id = %s FOR UPDATE", [lane_id])  # pyright: ignore[reportUnknownMemberType]
-            lane = records(env, LaneRegistration).browse(lane_id).exists()
-            if not lane:
-                raise RecordError("The testing lane registration changed.")
+            lane = self.refresh_lane(records(env, LaneRegistration).browse(lane_id or ()).exists())
             settings: dict[str, object] = lane["settings"] or {}
             yield bool(lane.hold_since), settings
 
@@ -1888,23 +1890,6 @@ class RequestStore:
         )
         request.replaced_by_id = row
         return row
-
-    @staticmethod
-    def production_changed_since(env: api.Environment, registration: int, number: int) -> bool:
-        return bool(
-            records(env, MoveRequest).search_count(
-                [
-                    ("product_id", "=", registration),
-                    ("lane", "=", "production"),
-                    ("stands", "=", Stands.DONE),
-                    ("id", ">", number),
-                    "|",
-                    ("work", "=", Work.RETIRE),
-                    ("release_verdict", "=", Verdict.COMMITTED),
-                ],
-                limit=1,
-            )
-        )
 
     def cancel(self, request: int, by: int) -> Request | None:
         with self.transaction() as env:

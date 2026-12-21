@@ -172,9 +172,9 @@ def test_a_crash_loop_leaves_the_executor_stopped_and_the_request_explains_who_c
 
 
 @pytest.mark.skipif(not os.getenv("LAUNCHPLANE_EXECUTOR_PROOF"), reason="requires the Odoo worker probe")
-@pytest.mark.parametrize("action", ["cancel", "give-up"])
+@pytest.mark.parametrize("cancel", [True, False])
 @pytest.mark.usefixtures("lane_on_a")
-def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_changed_scratch(action: str) -> None:
+def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_changed_scratch(cancel: bool) -> None:
     product = f"deleted-preview-{uuid4().hex[:8]}"
     register_bed_website(product)
     with launchplane_held():
@@ -183,13 +183,10 @@ def test_a_deleted_preview_registration_does_not_wedge_a_request_that_never_chan
         assert status == 202, kept
         wait_until_stopped_at("before.host.read")
         odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+        if cancel:
+            assert ask(f"/requests/{kept['id']}/cancel", {})[0] == 202
         let_go()
-        location = f"/requests/{kept['id']}"
-        wait_for(lambda: "original product" in (ask(location)[1].get("wait_reason") or ""), seconds=30)
-        assert ask(location)[1]["next_actor"] == "Control administrator"
-        status, answer = ask(f"{location}/{action}", {})
-        assert status == (202 if action == "cancel" else 200), answer
-        assert request_ended(kept["id"])["stands"] == ("cancelled" if action == "cancel" else "failed")
+        assert request_ended(kept["id"])["stands"] == ("cancelled" if cancel else "failed")
 
 
 def preview_restore_fixture(product: str, lane: str, generation: str, work: str) -> None:
@@ -248,10 +245,8 @@ def test_a_deleted_preview_registration_cancels_and_removes_its_restored_pair() 
 """,
             )
             odoo_shell(f'env["launchplane.product"].search([("name", "=", {product!r})]).unlink()\nenv.cr.commit()')
+            assert ask(f"/requests/{kept['id']}/cancel", {})[0] == 202
             let_go()
-            location = f"/requests/{kept['id']}"
-            wait_for(lambda: "original product" in (ask(location)[1].get("wait_reason") or ""), seconds=30)
-            assert ask(f"{location}/cancel", {})[0] == 202
             cancelled = request_ended(kept["id"])
             assert cancelled["stands"] == "cancelled", cancelled
             assert cancelled["answer"]["data_sets_kept"] == [f"ordinary-{generation}"]

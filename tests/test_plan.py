@@ -327,7 +327,7 @@ def test_a_cancel_asked_while_the_proxy_is_down_starts_it_first_since_the_gate_i
     assert decide_move(a_move(judged, (), NO_VERDICT, Product()), Cancel()) == StartProxy()
 
 
-def test_a_background_service_that_does_not_stay_up_under_a_committed_release_stops_it_and_never_answers_failed() -> None:
+def test_a_background_service_that_does_not_stay_up_stops_the_committed_move_with_the_reason() -> None:
     refused = BackgroundServiceRefused("new-background-service", "The background service new-background-service is not running.")
     judged = Given((NEW_ON_D1,), SERVING_NEW, (STOPPED_NEW_BACKGROUND_SERVICE,), (D1,)).judged(Work.MOVE)
     step = decide_move(a_move(judged, (STARTED_NEW_BACKGROUND_SERVICE, refused), COMMITTED_TO_NEW, WITH_DATA))
@@ -590,6 +590,27 @@ def test_a_failed_check_is_not_ended_until_the_login_of_the_instance_it_removed_
 
 def retire_step_with(found: DataSet, delete: str | None = None) -> object:
     return decide_retire(Given(data_sets=(found,)).judged(Work.RETIRE), delete, ())
+
+
+@pytest.mark.parametrize("condition", [{"overlay_state": "mounted"}, {"overlay_state": "sealed"}, {"storage_error": "unreadable"}])
+def test_prelaunch_retirement_never_marks_an_unresolved_overlay_as_kept(condition: dict[str, str]) -> None:
+    pair = data_set_named("candidate", state=None).model_copy(update={"lane": "production", **condition})
+    lane = replace(Given().reading(), lane="production", data_sets=(pair,))
+    step = decide_retire(judge(lane, WITH_DATA, Work.RETIRE), None, (), prelaunch=True)
+    assert isinstance(step, Stop) and not isinstance(step, Wait)
+    assert not replace(lane, data_sets=(pair.model_copy(update={"set_aside": "marker"}),)).is_unopened()
+
+
+def test_prelaunch_retirement_removes_a_stale_route_before_waiting_for_the_proxy_to_drop_it() -> None:
+    previous = OLD.model_copy(update={"lane": "production"})
+    for written in ("new", None):
+        reading = Given(route=("old", written)).reading()
+        lane = replace(reading, lane="production", instances=(previous,))
+        step = decide_retire(judge(lane, Product(), Work.RETIRE), None, (), prelaunch=True)
+        if written:
+            assert isinstance(step, EditRoute) and step.to is None
+        else:
+            assert isinstance(step, AwaitRoute) and step.container is None
 
 
 def test_a_retire_does_not_answer_while_a_running_server_has_a_login_no_container_holds() -> None:

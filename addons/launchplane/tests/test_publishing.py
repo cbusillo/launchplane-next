@@ -11,7 +11,7 @@ from launchplane.git_host import GitHostError, NotABuild
 from launchplane.instance import InstanceState, LaneReading, LaneRoute, LoadedRoute, RouteStatus, RunningInstance
 from launchplane.judge import Work
 from launchplane.product import ProductError
-from launchplane.record import Asked, Gate, Refused
+from launchplane.record import Asked, Gate, Refused, Stands
 from launchplane.secret_boundary import Secrets
 from launchplane.workflow import Publisher
 
@@ -401,6 +401,73 @@ class TestPublishing(TransactionCase):
         self.assertEqual(records(self.env, store.MoveRequest).browse(retired.id).stands, "waiting")
         with self.raises(Refused):
             self.event_move(asked.lane)
+
+    def test_cancelled_first_starts_release_preview_slots_without_bypassing_the_limit_on_retry(self) -> None:
+        for number in range(1, store.PREVIEW_LIMIT + 1):
+            request = self.event_move(f"preview-{number}")
+            self.store.cancel(request.id, self.env.uid)
+        for number in range(1, store.PREVIEW_LIMIT + 1):
+            self.event_move(f"preview-{100 + number}")
+        with self.raises(Refused):
+            self.event_move("preview-1", run=8)
+
+    def test_an_open_cancelled_preview_is_still_checked_for_closure_without_restarting_the_same_publication(self) -> None:
+        first = self.event_move("preview-1")
+        self.store.cancel(first.id, self.env.uid)
+        self.assertIn(first.lane, store.reserved_previews(self.env, self.site.ids[0]))
+        with self.raises(store.EventUnchanged):
+            self.event_move(first.lane)
+        self.assertEqual(self.event_move(first.lane, run=8).run, 8)
+
+    def test_a_source_wake_admits_a_new_preview_before_retrying_unswitched_first_starts(self) -> None:
+        from threading import Event
+        from unittest.mock import MagicMock
+
+        from .. import event_intake
+
+        numbers = range(1, store.PREVIEW_LIMIT + 1)
+        for number in numbers:
+            move = self.event_move(f"preview-{number}")
+            records(self.env, store.MoveRequest).browse(move.id).record_end(Stands.FAILED, {"release_verdict": "none"})
+        git = MagicMock()
+        git.source = Publisher(**self.source)
+        git.testing.return_value = None
+        opened = [git_host.PreviewChange(number, "head", True) for number in (*numbers, 100)]
+        git.previews.return_value = git_host.PreviewChanges(opened, set(), set())
+        git.publication.return_value = git_host.Publication(7, 1, self.image)
+        admitted: list[str] = []
+
+        def deliver(_registry: object, _product: str, _owner: int, _source: Publisher, lane: str, _build: object) -> None:
+            admitted.append(self.event_move(lane).lane)
+
+        with (
+            patch.object(self.env.registry, "cursor", return_value=nullcontext(self.env.cr)),
+            patch.object(git_host, "reader", return_value=nullcontext(MagicMock())),
+            patch.object(event_intake, "EventSource", return_value=git),
+            patch.object(event_intake, "admit_event", side_effect=deliver),
+        ):
+            reason = event_intake.reconcile(self.env.registry, event_intake.Wake(self.source["repository"], 1, "wake"), Event())
+        self.assertTrue(reason)
+        self.assertIn("preview-100", admitted)
+        self.assertEqual(len(admitted), store.PREVIEW_LIMIT)
+
+    def test_a_failed_switch_that_committed_still_occupies_its_preview_slot(self) -> None:
+        first = self.event_move("preview-1")
+        records(self.env, store.MoveRequest).browse(first.id).write({"stands": "failed", "release_verdict": "committed"})
+        for number in range(2, store.PREVIEW_LIMIT + 1):
+            self.event_move(f"preview-{number}")
+        with self.raises(Refused):
+            self.event_move("preview-100")
+
+    def test_cancelling_an_update_keeps_the_serving_previews_slot(self) -> None:
+        first = self.event_move("preview-1")
+        records(self.env, store.MoveRequest).browse(first.id).write({"stands": "done"})
+        update = self.event_move(first.lane, run=8)
+        self.store.cancel(update.id, self.env.uid)
+        for number in range(2, store.PREVIEW_LIMIT + 1):
+            self.event_move(f"preview-{number}")
+        with self.raises(Refused):
+            self.event_move("preview-100")
 
     def test_source_preview_limit_counts_waiting_previews_and_releases_retired_slots(self) -> None:
         from ..requests import MoveRequest
