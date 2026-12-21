@@ -73,7 +73,10 @@ class Product(BaseModel, extra="forbid", frozen=True):
 
     @property
     def settings_revision(self) -> str:
-        facts = self.model_dump(mode="json", exclude={"publisher", "bridge", SIZE_SETTING})
+        return self.revision(exclude_unset=False)
+
+    def revision(self, *, exclude_unset: bool) -> str:
+        facts = self.model_dump(mode="json", exclude={"publisher", "bridge", SIZE_SETTING}, exclude_unset=exclude_unset)
         return sha256(json.dumps([facts, self.testing_settings], sort_keys=True).encode()).hexdigest()
 
     @model_validator(mode="after")

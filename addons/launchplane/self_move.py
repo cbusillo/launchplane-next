@@ -407,7 +407,7 @@ class BedLanes(Lanes):
         with connection.open(self.scratch) as source:
             lanes = Lanes(source, connection.proxy(source), self.store.product)
             address = web_address_of(target.product, target.lane)
-            if self.release_route(lanes, address, witness.generation, first=True)[1] is not Verdict.COMMITTED:
+            if self.release_verdict(lanes, address, witness, first=True) is not Verdict.COMMITTED:
                 return None
             lane = lanes.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
             return await_moved_backup(source, moved, lane, witness)
@@ -454,9 +454,9 @@ class BedLanes(Lanes):
                 moved=moved,
             )
             address = web_address_of(target.product, target.lane)
-            route, verdict = self.release_route(production, address, witness.generation, first=first)
+            verdict = self.release_verdict(production, address, witness, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
-            serving, writes = self.original_release_instance(lane, route, verdict, witness, first=first)
+            serving, writes = self.original_release_instance(lane, verdict, witness, first=first)
             original = self.store.released_product(serving, proof.registration) if serving else None
             description = (
                 description.model_copy(update={"sizing": original.sizing})
@@ -468,7 +468,7 @@ class BedLanes(Lanes):
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
             capture = self.release_capture(witness, wait, reopened=reopened)
-            owns_maintenance = self.owns_maintenance(route, witness)
+            route = lane.route
 
             check_host_backup = release_backup_check(
                 lambda: self.check_release_backup(
@@ -482,7 +482,7 @@ class BedLanes(Lanes):
                     first_database=first and description.database is not None,
                     shared_bot_host=description.single_instance,
                     capture=capture,
-                    in_maintenance=owns_maintenance,
+                    in_maintenance=self.owns_maintenance(route, witness),
                 ),
                 save_wait,
                 # The ready notice follows this request's passing check. Checking again after the outside writer stops
@@ -658,7 +658,6 @@ class BedLanes(Lanes):
     def original_release_instance(
         self,
         lane: LaneReading,
-        route: LaneRoute,
         verdict: Verdict,
         witness: Witness,
         *,
@@ -673,14 +672,14 @@ class BedLanes(Lanes):
             witness.generation, active.container if verdict is Verdict.NONE and active else None
         )
         serving = active
-        if verdict is Verdict.COMMITTED or route.in_maintenance:
+        if verdict is Verdict.COMMITTED or lane.route.in_maintenance:
             candidates = [
                 part
                 for part in lane.instances
                 if part.container == original and part.generation != witness.generation and not part.is_update
             ]
             serving = candidates[0] if len(candidates) == 1 else None
-        if serving is None and verdict is not Verdict.COMMITTED and (route.in_maintenance or not witness.cancel_asked()):
+        if serving is None and verdict is not Verdict.COMMITTED and (lane.route.in_maintenance or not witness.cancel_asked()):
             raise NeedsOperator("The original instance could not be identified for recovery.")
         return serving, writes
 
@@ -696,13 +695,12 @@ class BedLanes(Lanes):
             self.require_invitation_backup(proof)
 
     @staticmethod
-    def release_route(production: Lanes, address: str, generation: str, *, first: bool = False) -> tuple[LaneRoute, Verdict]:
-        route = production.read(ROUTES_ONLY).proxy.route_of(address)
-        if not route.proxy_runs:
-            if first and route.file is None and route.loaded is None:
-                return route, Verdict.NONE
-            raise RefreshWaiting("Production's proxy is not answering.", "Production operator")
-        return route, production.proxy.gate.verdict(address, generation).verdict
+    def release_verdict(production: Lanes, address: str, witness: Witness, *, first: bool = False) -> Verdict:
+        if first:
+            route = production.read(ROUTES_ONLY).proxy.route_of(address)
+            if not route.proxy_runs and route.file is None and route.loaded is None:
+                return Verdict.NONE
+        return production.gate(witness).verdict(address, witness.generation).verdict
 
     def require_release_start(
         self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
