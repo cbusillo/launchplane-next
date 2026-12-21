@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from deploy.odoo.production.bed_pass import BedPass, bed_modules, check_pass
+from deploy.odoo.production.bed_pass import BedPass, bed_modules, check_pass, unique_fields
 from tests.backup_fixture import MANAGED_BED
 
 PASS = [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]
@@ -41,43 +41,57 @@ class FullCollection:
             raise ValueError("The full bed collection contains duplicate cases.")
 
 
+def case_result(node: str, reports: list[tuple[str, str]], skipped: dict[str, str], assignment: Path) -> str | None:
+    if reports == PASS:
+        return None
+    if reports in SKIPS and node in skipped:
+        return skipped[node]
+    raise ValueError(f"{assignment.name}: {node} did not pass or report an allowed skip: {reports}")
+
+
 def shard_results(shard: Path) -> dict[str, str | None]:
     phases: dict[str, list[tuple[str, str]]] = defaultdict(list)
     skipped: dict[str, str] = {}
-    finished = False
+    exit_status: int | None = None
     with shard.with_suffix(".jsonl").open() as stream:
         for line in stream:
             report: dict[str, Any] = json.loads(line)
             if report["$report_type"] == "TestReport":
+                if exit_status is not None:
+                    raise ValueError(f"{shard.name} contains case reports after the session finished.")
                 outcome = "xfail" if "wasxfail" in report else report["outcome"]
                 node = report["nodeid"]
                 phases[node].append((report["when"], outcome))
                 if outcome == "skipped" and (reason := report["longrepr"]):
                     skipped[node] = reason[2].removeprefix("Skipped: ")
             elif report["$report_type"] == "SessionFinish":
-                finished = report["exitstatus"] == 0
+                status = report["exitstatus"]
+                if exit_status is not None or type(status) is not int:
+                    raise ValueError(f"{shard.name} needs one valid pytest session exit status.")
+                exit_status = status
+    results = {node: case_result(node, reports, skipped, shard) for node, reports in phases.items()}
     expected = Counter(shard.read_text().splitlines())
-    if not finished or not expected or expected != Counter(phases.keys()):
+    if not expected or expected != Counter(results.keys()):
         raise ValueError(f"{shard.name} did not complete every assigned case.")
-    results: dict[str, str | None] = {}
-    for node, reports in phases.items():
-        if reports == PASS:
-            results[node] = None
-        elif reports in SKIPS and node in skipped:
-            results[node] = skipped[node]
-        else:
-            raise ValueError(f"{shard.name}: {node} did not pass or report an allowed skip: {reports}")
+    if exit_status != 0:
+        raise ValueError(f"{shard.name} did not finish successfully (pytest exit: {exit_status}).")
     return results
 
 
-def nightly_receipt(out: Path, collection: dict[str, list[str]], revision: str, run: str, modules: Iterable[str]) -> BedPass:
-    shards = sorted(out.glob("bed-*.args"))
-    if len(shards) != 2:
-        raise ValueError("The nightly did not report both bed shards.")
-    first, second = (shard_results(shard) for shard in shards)
-    if first.keys() & second.keys():
-        raise ValueError("Both nightly shards reported the same case.")
-    results = first | second
+def nightly_receipt(
+    out: Path, collection: dict[str, list[str]], revision: str, run: str, modules: Iterable[str], expected_groups: int
+) -> BedPass:
+    assignments = sorted(out.glob("bed-*.args"))
+    if len(assignments) != expected_groups:
+        raise ValueError(f"The nightly planned {expected_groups} bed groups but found {len(assignments)} assignments.")
+    if {file.with_suffix(".jsonl") for file in assignments} != set(out.glob("bed-*.jsonl")):
+        raise ValueError("The nightly needs one report per assigned bed group.")
+    results: dict[str, str | None] = {}
+    for assignment in assignments:
+        group = shard_results(assignment)
+        if repeated := group.keys() & results.keys():
+            raise ValueError(f"{assignment.name} reported the same case as another group: {sorted(repeated)}.")
+        results.update(group)
     receipt: BedPass = {
         "revision": revision,
         "run": run,
@@ -104,7 +118,12 @@ def main() -> None:
     out, collected, revision, run = sys.argv[1:]
     try:
         receipt = nightly_receipt(
-            Path(out), json.loads(Path(collected).read_text()), revision, run, bed_modules(Path.cwd(), revision)
+            Path(out),
+            json.loads(Path(collected).read_text(), object_pairs_hook=unique_fields),
+            revision,
+            run,
+            bed_modules(Path.cwd(), revision),
+            expected_groups=2,
         )
     except (OSError, ValueError) as error:
         sys.exit(str(error))

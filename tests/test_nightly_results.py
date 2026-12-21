@@ -32,23 +32,40 @@ def test_nightly_reports_each_case_and_refuses_omissions_overlap_and_unnamed_ski
     required = "tests/test_bed_example.py::test_required"
     optional = "tests/test_bed_example.py::test_optional"
     first = run_shard(tmp_path, tmp_path / "bed-1.args", [running])
-    second = run_shard(tmp_path, tmp_path / "bed-2.args", [optional, required])
-    assert first.returncode == second.returncode == 0
+    second = run_shard(tmp_path, tmp_path / "bed-2.args", [optional])
+    third = run_shard(tmp_path, tmp_path / "bed-3.args", [required])
+    assert first.returncode == second.returncode == third.returncode == 0
     assert f"{running} PASSED\n" in first.stdout
 
     collection = {running: [], required: [], optional: ["optional fixture absent"]}
     modules = ["tests/test_odoo_running.py", "tests/test_bed_example.py"]
     revision, run = "a" * 40, "nightly-run-12345678"
-    record = nightly_receipt(tmp_path, collection, revision, run, modules)
+    record = nightly_receipt(tmp_path, collection, revision, run, modules, 3)
     assert set(record["passed"]) == {running, required}
     assert record["skipped"] == {optional: "optional fixture absent"}
     with pytest.raises(ValueError, match="one result for every collected case"):
-        nightly_receipt(tmp_path, collection | {"tests/test_odoo_running.py::test_missing": []}, revision, run, modules)
+        nightly_receipt(tmp_path, collection | {"tests/test_odoo_running.py::test_missing": []}, revision, run, modules, 3)
     with pytest.raises(ValueError, match="named optional fixture"):
-        nightly_receipt(tmp_path, collection | {optional: []}, revision, run, modules)
-    assert run_shard(tmp_path, tmp_path / "bed-2.args", [optional, required, running]).returncode == 0
+        nightly_receipt(tmp_path, collection | {optional: []}, revision, run, modules, 3)
+    report = tmp_path / "bed-3.jsonl"
+    report.rename(tmp_path / "preserved.jsonl")
+    with pytest.raises(ValueError, match="one report per assigned bed group"):
+        nightly_receipt(tmp_path, collection, revision, run, modules, 3)
+    (tmp_path / "preserved.jsonl").rename(report)
+    with pytest.raises(ValueError, match="assignments"):
+        nightly_receipt(tmp_path, collection, revision, run, modules, 4)
+    assert run_shard(tmp_path, tmp_path / "bed-2.args", [optional, running]).returncode == 0
     with pytest.raises(ValueError, match="same case"):
-        nightly_receipt(tmp_path, collection, revision, run, modules)
+        nightly_receipt(tmp_path, collection, revision, run, modules, 3)
+
+
+def test_a_failed_group_cannot_qualify_with_a_later_passing_group(tmp_path: Path) -> None:
+    (tmp_path / "test_example.py").write_text("def test_first(): assert False\ndef test_later(): assert True\n")
+    first, later = "test_example.py::test_first", "test_example.py::test_later"
+    assert run_shard(tmp_path, tmp_path / "bed-1.args", [first]).returncode == 1
+    assert run_shard(tmp_path, tmp_path / "bed-2.args", [later]).returncode == 0
+    with pytest.raises(ValueError, match="test_first"):
+        nightly_receipt(tmp_path, {first: [], later: []}, "a" * 40, "nightly-run-12345678", ["test_example.py"], 2)
 
 
 def test_nightly_refuses_a_passing_report_if_an_assigned_case_is_missing(tmp_path: Path) -> None:
@@ -93,7 +110,7 @@ def test_nightly_retires_fresh_pairs_after_the_suite_or_a_failed_setup(
     )
     for helper, command in (
         ("bed-up", f'test "$1" = 2 && test "$LP_CHECKOUT" = "$ZDOTDIR" || exit 1\n{allocation}'),
-        ("bed-down", 'printf "%s\\n" "$@" > "$ZDOTDIR/retired"'),
+        ("bed-down", 'printf "%s\\n" "$@" > "$ZDOTDIR/retired"; echo "retirement finished"'),
     ):
         path = tmp_path / helper
         path.write_text(f"#!/bin/sh\n{command}\n")
@@ -144,7 +161,9 @@ uv() {
         assert (tmp_path / "assigned").read_text() == beds.read_text()
         assert (tmp_path / "runner-env").read_text().strip() == "unset"
     expected_status = 55 if fails_at is None else 143 if fails_at == "interruption" else 1
-    assert result.returncode == expected_status, (tmp_path / "nightly-bed-suite.log").read_text()
+    log = (tmp_path / "nightly-bed-suite.log").read_text()
+    assert result.returncode == expected_status, log
+    assert log.index("retirement finished") < log.index("FAILED fixture:")
 
 
 def test_nightly_splitter_collects_the_same_cases_as_the_probed_shard(monkeypatch: pytest.MonkeyPatch) -> None:
