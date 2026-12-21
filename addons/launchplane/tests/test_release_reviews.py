@@ -28,19 +28,10 @@ from odoo.tools import SQL
 from pydantic import ValidationError as PayloadError
 from requests import Response
 
+import launchplane.act as act
 import launchplane.git_host as git_host
 import launchplane.instance as instance
-from launchplane.act import (
-    Cancelled,
-    CouldNotPutBack,
-    HostBackupWaiting,
-    Lanes,
-    OutsideWriterWaiting,
-    RefreshWaiting,
-    Stopped,
-    Take,
-    Waiting,
-)
+from launchplane.act import Cancelled, CouldNotPutBack, HostBackupWaiting, Lanes, OutsideWriterWaiting, RefreshWaiting, Stopped, Take
 from launchplane.backup import FRESHNESS, BackupFacts, Snapshot
 from launchplane.container_host import ContainerHost
 from launchplane.docker_answers import ContainerHostError, ContainerHostRefused, DockerVolumeSummary, data_sets_from
@@ -2606,7 +2597,7 @@ class TestReleaseReviews(HttpCase):
         ):
             with cast(TestCase, self).assertRaises(Stopped) as stopped:
                 lanes.backup_for_refresh(request, NOBODY)
-            self.assertNotIsInstance(stopped.exception, Waiting)
+            self.assertNotIsInstance(stopped.exception, act.Waiting)
             capture.assert_not_called()
             guest.checked_archives.return_value = [failed, self.proof.snapshot]
             self.assertEqual(lanes.backup_for_refresh(request, NOBODY), self.proof.snapshot)
@@ -2619,11 +2610,11 @@ class TestReleaseReviews(HttpCase):
         self.env["launchplane.lane.registration"].create({"product_id": self.product.id, "name": "testing"})
         with cast(TestCase, self).assertRaises(Stopped) as lost:
             self.store.refresh_hold(request.generation)
-        self.assertNotIsInstance(lost.exception, Waiting)
+        self.assertNotIsInstance(lost.exception, act.Waiting)
         for number in (request.lane_id, None):
             with cast(TestCase, self).assertRaises(Stopped) as stopped, self.store.before_refresh_switch(number):
                 self.fail("A stale request reached the switch.")
-            self.assertNotIsInstance(stopped.exception, Waiting)
+            self.assertNotIsInstance(stopped.exception, act.Waiting)
 
     def test_refresh_without_a_testing_build_ends_unless_staff_hold_the_lane(self) -> None:
         self.product.description = ODOO_DESCRIPTION
@@ -2633,7 +2624,7 @@ class TestReleaseReviews(HttpCase):
         description = self.store.description(self.product)
         with cast(TestCase, self).assertRaises(Stopped) as stopped:
             lanes.check_refresh_source(request, description, empty)
-        self.assertNotIsInstance(stopped.exception, Waiting)
+        self.assertNotIsInstance(stopped.exception, act.Waiting)
         with patch.object(self.store, "refresh_hold", return_value=True), cast(TestCase, self).assertRaises(RefreshWaiting):
             lanes.check_refresh_source(request, description, empty)
 
