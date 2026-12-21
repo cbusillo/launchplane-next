@@ -43,7 +43,7 @@ class ReleaseReview(models.Model):
     def _is_current(self) -> bool:
         if self.temporary_hotfix:
             return self._eligible()
-        return self == current_review(self, self["product_id"], self["client_id"])
+        return self.ids == current_review(self, self["product_id"], self["client_id"]).ids
 
     def _was_rejected(self) -> bool:
         if self.production_use == PRELAUNCH:
@@ -73,7 +73,7 @@ class ReleaseReview(models.Model):
         if not self.temporary_hotfix:
             return self._matches_production_use()
         switches = [("product_id", "=", self["product_id"].id), ("lane", "=", "production"), ("release_verdict", "=", "committed")]
-        latest = records(self.env, MoveRequest).search(switches, order="id desc", limit=1)
+        latest = records(self.env, MoveRequest).search(fields.Domain(switches), order="id desc", limit=1)
         return self._matches_production_use() and latest.stands == Stands.DONE and latest["release_review_id"] == self
 
     def _matches_production_use(self) -> bool:
