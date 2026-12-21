@@ -659,9 +659,9 @@ class TestHome(TransactionCase):
             standing=Standing.WRONG,
         )
 
-        def snapshot(at: datetime) -> Snapshot:
+        def snapshot(read_at: datetime) -> Snapshot:
             answer = RunningAnswer(
-                read_at=at,
+                read_at=read_at,
                 instances=[instance],
                 background_services=[],
                 data_sets=[],

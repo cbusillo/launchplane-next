@@ -3,6 +3,7 @@ import json
 import logging
 from ast import literal_eval
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from os import environ
@@ -112,7 +113,7 @@ def production_targets(env: api.Environment) -> dict[int, Target]:
     )
     default = default_host_record(env)
     for lane in lanes:
-        host = cast(HostRecord, lane["host_id"]) or default
+        host: HostRecord = lane["host_id"] or default
         host_id = host.ids[0] if host else 0
         targets[lane["product_id"].id] = ManagedTarget(f"host:{host_id}", "production", host_id)
     return targets
@@ -139,7 +140,7 @@ def alert_values(row: PublicCheck | None, result: Result, gap: bool, at: datetim
 
 
 def save_public_checks(
-    env: api.Environment, targets: dict[int, Target], results: dict[int, Result], previous_sweep: datetime | None = None
+    env: api.Environment, targets: Mapping[int, Target], results: Mapping[int, Result], previous_sweep: datetime | None = None
 ) -> None:
     model = records(env, PublicCheck)
     latest = latest_public_checks(env, list(results))
@@ -222,7 +223,7 @@ def deliver_production_notice(env: api.Environment, row: PublicCheck, result: Re
     return post_notice(webhook, row["product_id"].display_name, result.outcome, link=link)
 
 
-def send_public_notices(registry: Registry, results: dict[int, Result], stopped: Event) -> None:
+def send_public_notices(registry: Registry, results: Mapping[int, Result], stopped: Event) -> None:
     if not (webhook := read_alert_webhook()):
         return
     origin = environ.get("LAUNCHPLANE_NOTICE_ORIGIN", "")
@@ -251,8 +252,8 @@ def send_public_notices(registry: Registry, results: dict[int, Result], stopped:
 
 def record_production_checks(
     registry: Registry,
-    targets: dict[int, Target],
-    results: dict[int, Result],
+    targets: Mapping[int, Target],
+    results: Mapping[int, Result],
     stopped: Event,
     previous_sweep: datetime | None = None,
 ) -> None:
@@ -276,6 +277,7 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
         order = sorted(public, key=lambda number: last_attempt.get(number, datetime.min.replace(tzinfo=UTC)))
         try:
             results = asyncio.run(check_products({number: public[number] for number in order}))
+        # noinspection PyBroadException
         except Exception:
             _logger.exception("The public production sweep failed.")
             results = {number: Result(Outcome.STUCK, "Public check unavailable") for number in public}
@@ -289,8 +291,8 @@ def sample_public_checks(registry: Registry, stopped: Event, previous_sweep: dat
             break
         with registry.cursor() as cursor:
             env = api.Environment(cursor, SUPERUSER_ID, {})
-            results = read_managed_checks(env, host_id, lanes)
-        record_production_checks(registry, lanes, results, stopped, previous_sweep)
+            managed_results = read_managed_checks(env, host_id, lanes)
+        record_production_checks(registry, lanes, managed_results, stopped, previous_sweep)
 
 
 def sweep_public_checks(registry: Registry, stopped: Event, previous_sweep: datetime | None = None) -> None:
@@ -389,7 +391,7 @@ def managed_check(snapshot: inventory.Snapshot, check: LaneCheck | None, number:
     return ManagedCheck(Outcome.STUCK, LANE_UNVERIFIED, check.at, build)
 
 
-def read_managed_checks(env: api.Environment, host_id: int, lanes: dict[int, Target]) -> dict[int, Result]:
+def read_managed_checks(env: api.Environment, host_id: int, lanes: Mapping[int, Target]) -> dict[int, ManagedCheck]:
     host = records(env, HostRecord).browse(host_id).exists()
     snapshot = None
     observed = Observed()
@@ -399,6 +401,7 @@ def read_managed_checks(env: api.Environment, host_id: int, lanes: dict[int, Tar
             observed = observe(snapshot)
         except ContainerHostError, inventory.InventoryUnavailable:
             snapshot = None
+        # noinspection PyBroadException
         except Exception:
             _logger.exception("The production host check failed for host %s.", host_id)
             snapshot = None
