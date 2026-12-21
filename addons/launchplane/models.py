@@ -12,7 +12,8 @@ from launchplane.judge import Work
 from . import inventory
 from .backups import Backup, BackupHealth, live_backups
 from .hosts import default_host_record
-from .people import visible_products
+from .people import is_director, visible_products
+from .production_actions import production_actions
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, MoveRequest, records
 from .status import owner
@@ -181,6 +182,18 @@ class Lane(models.Model):
     staff_testing = fields.Char(compute="_compute_data_health", depends_context=("uid",))
     backup_status = fields.Char(compute="_compute_data_health", depends_context=("uid",))
     last_backup = fields.Char(compute="_compute_data_health", depends_context=("uid",))
+
+    director_actions = fields.Json(compute="_compute_director_actions", depends_context=("uid",))
+
+    def _compute_director_actions(self) -> None:
+        lanes = (
+            self.filtered(lambda row: row["lane"] == "production" and bool(row["product_id"]))
+            if is_director(self.env)
+            else self.browse()
+        )
+        observed = read_inventory(self.env) if lanes else {}
+        for lane in self:
+            lane.director_actions = production_actions(lane["product_id"], observed) if lane in lanes else False
 
     def _compute_data_health(self) -> None:
         facts = data_health(self["product_id"], inventory.read_snapshot(self.env))

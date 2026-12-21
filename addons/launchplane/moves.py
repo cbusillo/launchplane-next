@@ -2,6 +2,7 @@ import re
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from http import HTTPStatus
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -271,15 +272,21 @@ def admit_accepted(store: RequestStore, review: ReleaseReview, proof: ReleaseInv
 
 
 def cancel_request(
-    env: api.Environment, number: int, *, forward: bool = False, director_session: bool = False, settings_only: bool = False
+    env: api.Environment,
+    number: int,
+    *,
+    forward: bool = False,
+    director_session: bool = False,
+    kind: Literal["settings_source_id", "rollback_to_id"] | None = None,
 ) -> http.Response:
     if not can_operate(env):
         return error_response("An operator is required to cancel a move.", HTTPStatus.FORBIDDEN)
     visible = records(env, MoveRequest).search([("id", "=", number)], limit=1)
     if not visible:
         return error_response(f"Launchplane's record holds no request {number}.", HTTPStatus.NOT_FOUND)
-    if settings_only and not visible.sudo()["settings_source_id"]:
-        return error_response("Name a production bot settings request.", HTTPStatus.UNPROCESSABLE_CONTENT)
+    if kind and not visible.sudo()[kind]:
+        name = "rollback" if kind == "rollback_to_id" else "production bot settings"
+        return error_response(f"Name a {name} request.", HTTPStatus.UNPROCESSABLE_CONTENT)
     if problem := cancellation_permission(env, visible, director_session=director_session):
         return error_response(problem, HTTPStatus.FORBIDDEN)
     if forward:
@@ -355,7 +362,7 @@ class Moves(http.Controller):
     def cancel_bot_settings(self, number: int) -> http.Response:
         if not has_browser_session() or not is_director(current.env):
             return error_response("Only the signed-in Director can cancel production bot settings.", HTTPStatus.FORBIDDEN)
-        return cancel_request(current.env, number, forward=True, director_session=True, settings_only=True)
+        return cancel_request(current.env, number, forward=True, director_session=True, kind="settings_source_id")
 
     @http.route("/lanes/<product>/production/bot-settings", type="http", auth="user", methods=["POST"], csrf=True)
     def bot_settings(self, product: str, number: str = "", settings: str = "", **other: object) -> http.Response:

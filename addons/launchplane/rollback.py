@@ -359,4 +359,4 @@ class Rollbacks(http.Controller):
     def cancel(self, number: int) -> http.Response:
         if not signed_in_director():
             return json_response({"error": "Only the signed-in Director can cancel a rollback."}, HTTPStatus.FORBIDDEN)
-        return cancel_request(current.env, number, forward=True, director_session=True)
+        return cancel_request(current.env, number, forward=True, director_session=True, kind="rollback_to_id")

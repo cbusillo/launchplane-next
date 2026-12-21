@@ -4701,6 +4701,30 @@ class TestReleaseReviews(HttpCase):
             review: ReleaseReview = fixture.original["release_review_id"]
             self.assertFalse(review._superseded())  # pyright: ignore[reportPrivateUsage]
 
+    def test_director_routes_refuse_agents_and_rollback_cancel_checks_the_request_type(self) -> None:
+        release = self._rollback_fixture().original
+        director = self._director()
+        agent = cast(models.BaseModel, new_test_user(self.env, login="production-actions-agent", groups="launchplane.group_agent"))  # pyright: ignore[reportUnknownArgumentType]
+        self._sign_in(agent)
+        for route in (
+            f"/lanes/{release.product}/production/hotfix",
+            f"/lanes/{release.product}/production/rollback",
+            f"/lanes/{release.product}/production/bot-settings",
+            f"/requests/{release.id}/rollback/cancel",
+            f"/requests/{release.id}/bot-settings/cancel",
+        ):
+            with self.subTest(route=route):
+                reply = self.url_open(route, data={"csrf_token": self.csrf_token()})  # pyright: ignore[reportUnknownMemberType]
+                self.assertEqual(reply.status_code, HTTPStatus.FORBIDDEN, reply.text)
+        self._sign_in(director)
+        with patch.object(rollback, "cancel_request", wraps=rollback.cancel_request) as cancel:
+            reply = self.url_open(  # pyright: ignore[reportUnknownMemberType]
+                f"/requests/{release.id}/rollback/cancel", data={"csrf_token": self.csrf_token()}
+            )
+            self.assertEqual(reply.status_code, HTTPStatus.UNPROCESSABLE_CONTENT, reply.text)
+            cancel.assert_called_once()
+        self.assertFalse(release.cancel_asked_at)
+
     def test_rollback_waits_for_testing_and_refuses_even_a_directors_bearer_key(self) -> None:
         fixture = self._rollback_fixture()
         director = self._director()
