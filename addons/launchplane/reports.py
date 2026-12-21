@@ -106,7 +106,6 @@ class Product(models.Model):
 
     def _check_production_use_change(self, target: object) -> None:
         from .people import is_director
-        from .requests import MoveRequest, records
 
         self.invalidate_recordset(["production_use"])
         changed = self.filtered(lambda product: product.production_use != target)
@@ -120,7 +119,21 @@ class Product(models.Model):
             # noinspection PyProtectedMember
             message = self.env._("Choose Prelaunch on an eligible product before requesting its first live release.")  # pyright: ignore[reportUnknownMemberType]
             raise ValidationError(message)
-        if target == PRELAUNCH and records(self.env, MoveRequest).sudo().search_count(
+        if target == PRELAUNCH and has_client_release(changed):
+            # noinspection PyProtectedMember
+            message = self.env._(  # pyright: ignore[reportUnknownMemberType]
+                "Cancel pending Client releases before choosing Prelaunch. A committed Client release keeps this gate."
+            )
+            raise ValidationError(message)
+
+
+def has_client_release(changed: Product) -> bool:
+    from .requests import MoveRequest, records
+
+    return bool(
+        records(changed.env, MoveRequest)
+        .sudo()
+        .search_count(
             [
                 ("product_id", "in", changed.ids),
                 ("lane", "=", "production"),
@@ -132,12 +145,8 @@ class Product(models.Model):
                 ("release_verdict", "=", "committed"),
             ],
             limit=1,
-        ):
-            # noinspection PyProtectedMember
-            message = self.env._(  # pyright: ignore[reportUnknownMemberType]
-                "Cancel pending Client releases before choosing Prelaunch. A committed Client release keeps this gate."
-            )
-            raise ValidationError(message)
+        )
+    )
 
 
 class Team(models.Model):

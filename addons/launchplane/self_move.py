@@ -98,8 +98,8 @@ from .backups import (
     tested_backup,
 )
 from .reports import PRELAUNCH
-from .requests import PREVIEW, MoveRequest, records, with_history
-from .store import RequestStore, is_bot_release, retirement_source
+from .requests import PREVIEW, MoveRequest, records
+from .store import RequestStore, check_retirement
 
 
 class InvitationRefresh(RefreshWaiting):
@@ -156,20 +156,7 @@ def retirement_step(lane: LaneReading, data: str | None, step: Step[RetireResult
     result = step.answer if isinstance(step, Done) and isinstance(step.answer, RetireResult) else None
     if not pair.set_aside and (result or isinstance(step, Initialize)):
         return next_to_stop(lane) or SetAside(data, pair.generation)
-    if result:
-        result.set_aside_generation = pair.generation
     return step
-
-
-def removed_production_route(row: MoveRequest) -> bool:
-    attempts = records(row.env, MoveRequest).search(
-        [("retire_release_id", "=", row["retire_release_id"].id), ("host_id", "=", row["host_id"].id)]
-    )
-    return any(
-        line.action is not None and line.action.to is None and (line.is_own or (attempt.ids == row.ids and line.has_no_answer))
-        for attempt in attempts
-        for line in with_history(attempt).events
-    )
 
 
 class BedLanes(Lanes):
@@ -178,18 +165,17 @@ class BedLanes(Lanes):
         self.store = store
         self.scratch = host
 
-    @contextmanager
-    def retirement_permission(self, name: str, generation: str) -> Generator[tuple[MoveRequest, MoveRequest]]:
+    def retirement_permission(self, name: str, generation: str) -> int:
         try:
             with self.store.transaction() as env:
                 row = records(env, MoveRequest).search([("generation", "=", generation)], limit=1)
-                if not row or row.work != Work.RETIRE or not row["retire_release_id"] or row.delete_data_set:
-                    raise Refused("A Director retirement request is required.")
-                registered = self.store.registration(env, name, row["product_id"].id)
-                original = retirement_source(registered, row["retire_release_id"].id, row["asked_by_id"].id, row)
-                if row["host_id"].id != self.store.host_id or row["host_id"] != original["lane_id"]["host_id"]:
-                    raise Refused("Production changed hosts. Confirm the current release.")
-                yield original, row
+                if not row or row.work != Work.RETIRE or row.lane != "production" or row.delete_data_set:
+                    raise Refused("A Prelaunch retirement request is required.")
+                product = self.store.registration(env, name, row["product_id"].id)
+                check_retirement(product, row)
+                if not self.store.matches_host(row["host_id"].id) or row["host_id"] != row["lane_id"]["host_id"]:
+                    raise Refused("Production changed hosts. Confirm the current lane.")
+                return product.ids[0]
         except Refused as error:
             raise Stopped(str(error)) from error
 
@@ -198,20 +184,24 @@ class BedLanes(Lanes):
             return super().retire(product, lane, delete_data_set, witness)
         if delete_data_set is not None:
             raise Stopped("Production retirement always keeps the data.")
-        with self.retirement_permission(product, witness.generation) as (original, row):
-            registration = original["product_id"].id
-            bot = is_bot_release(original)
-            data = None if bot else self.store.checked_data(original)
-            expected = original.generation or "", original.build or "", data
-            removed = removed_production_route(row)
-        read, judge = self.judging(product, lane, self.store.product(product), Work.RETIRE)
+        registration = self.retirement_permission(product, witness.generation)
+        description = self.store.product(product)
+        read, judge = self.judging(product, lane, description, Work.RETIRE)
         before = read()
-        if before.route.file is None and not removed:
-            raise Stopped("The production route could not be confirmed.")
-        if bot:
-            self.confirm_returned_bot(before, expected)
+        bot = description.single_instance
+        active = before.active
+        data = (
+            active.data_set
+            if active
+            else next((item.data_set for item in before.data_sets if not item.set_aside and not item.release_copy), None)
+        )
+        if bot and not before.is_unopened():
+            self.confirm_returned_bot(before)
         elif before.route.file is not None:
-            self.confirm_rehearsal(before, expected, registration, witness)
+            if not active or active.other_image:
+                raise Stopped("Confirm the serving Prelaunch instance before retirement.")
+            if data:
+                self.require_retirement_copy(registration, active, before, witness)
 
         def decide(judged: Judgement, done: tuple[HostEvent, ...], cancel: Cancel | None) -> Step[RetireResult] | StepBack:
             current = judged.lane
@@ -224,44 +214,28 @@ class BedLanes(Lanes):
 
         return settle(read, judge, decide, partial(self.take_retirement, before, bot), witness)
 
-    def confirm_rehearsal(
-        self, lane: LaneReading, expected: tuple[str, str, str | None], registration: int, witness: Witness
-    ) -> None:
-        active = lane.active
-        if not active or active.other_image or (active.generation, active.build, active.data_set) != expected:
-            raise Stopped("Production does not match the Prelaunch release being retired.")
-        if active.data_set:
-            self.require_retirement_copy(registration, active, lane, witness)
-
-    def confirm_returned_bot(self, lane: LaneReading, expected: tuple[str, str, str | None]) -> None:
+    def confirm_returned_bot(self, lane: LaneReading) -> None:
         if not self.scratch.is_returned(lane.product):
             raise Stopped("Confirm the production bot was returned to its outside writer.")
         if lane.route.file is None:
             return
         active = next((part for part in lane.instances if part.container == lane.route.written), None)
-        if (
-            not active
-            or active.other_image
-            or (active.generation, active.build, active.data_set) != expected
-            or not lane.route.private
-        ):
+        if not active or active.other_image or not lane.route.private:
             raise Stopped("Production does not match the private bot release being retired.")
         volume = production_bot_volume(lane.product)
         if not any(mount.path == BOT_STATE and mount.source == volume for mount in active.mounts):
             raise Stopped("Confirm the production state volume of the bot being retired.")
 
     def take_retirement(self, lane: LaneReading, bot: bool, action: Action, by: Witness) -> HostEvent:
+        if isinstance(action, EditRoute) and not bot:
+            from .preview_idle import confirm_quiet_production
+
+            confirm_quiet_production(self.scratch, lane)
+        self.retirement_permission(lane.product, by.generation)
         if isinstance(action, SetAside):
             self.scratch.mark_set_aside(lane.product, lane.lane, action.data_set, action.generation)
             return action
-        if not isinstance(action, EditRoute):
-            return self.take(action, by)
-        from .preview_idle import confirm_quiet_production
-
-        if not bot:
-            confirm_quiet_production(self.scratch, lane)
-        with self.retirement_permission(lane.product, by.generation):
-            return self.take(action, by)
+        return self.take(action, by)
 
     def require_retirement_copy(self, registration: int, active: RunningInstance, lane: LaneReading, by: Witness) -> None:
         try:
@@ -531,7 +505,6 @@ class BedLanes(Lanes):
         if connection is None:
             raise Stopped("Connect the production backup source before starting this release.")
         first = accepted.first_production
-        first_remainders: frozenset[str] = self.store.ended_first_releases(proof.registration) if first else frozenset()
         taking_over = not witness.outside_placed and not witness.cancel_asked()
         if taking_over and not announced:
             self.end_refused_takeover(accepted, witness.generation)
@@ -552,9 +525,7 @@ class BedLanes(Lanes):
             address = web_address_of(target.product, target.lane)
             route, verdict = self.release_route(production, address, witness.generation, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
-            serving, writes = self.original_release_instance(
-                lane, route, verdict, witness, first_remainders=first_remainders if first else None
-            )
+            serving, writes = self.original_release_instance(lane, route, verdict, witness, first=first)
             original = self.store.released_product(serving, proof.registration) if serving else None
             description = (
                 description.model_copy(update={"sizing": original.sizing})
@@ -609,7 +580,6 @@ class BedLanes(Lanes):
                     witness,
                     backup=(proof.registration, verify),
                     first_production=first,
-                    first_remainders=first_remainders,
                     first_live_release=accepted.first_live_release,
                     check_host_backup=check_host_backup,
                     recover_backup=recovering,
@@ -761,10 +731,10 @@ class BedLanes(Lanes):
         verdict: Verdict,
         witness: Witness,
         *,
-        first_remainders: frozenset[str] | None = None,
+        first: bool = False,
     ) -> tuple[RunningInstance | None, ReleaseWriteCheck]:
-        if first_remainders is not None:
-            if verdict is Verdict.NONE and not lane.is_unopened(witness.generation, set_aside=first_remainders):
+        if first:
+            if verdict is Verdict.NONE and not lane.is_unopened(witness.generation):
                 raise Stopped("Production is no longer empty. Request a new Prelaunch release from its serving build.")
             return None, self.store.release_recovery(witness.generation)[1]
         active = lane.active
@@ -1104,9 +1074,8 @@ class BedLanes(Lanes):
     def empty_prelaunch_source(self, request: Request) -> bool:
         with self.store.transaction() as env:
             product = self.store.registration(env, request.product, request.product_id)
-            if product["production_use"] != PRELAUNCH or self.store.has_completed_production(env, product.ids[0]):
+            if product["production_use"] != PRELAUNCH:
                 return False
-            registration = product.ids[0]
         storage = ProductionStorage.for_product(self.store, request.product)
         if storage is None:
             return False
@@ -1116,7 +1085,7 @@ class BedLanes(Lanes):
                 .read(Scope(lane=(request.product, "production"), storage=False))
                 .lane(request.product, "production")
             )
-            if not lane.is_unopened(set_aside=self.store.ended_first_releases(registration)):
+            if not lane.is_unopened():
                 return False
             self.require_separate_production(source)
             return True

@@ -7,9 +7,7 @@ from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.tools import SQL
 
-from launchplane.instance import Verdict
 from launchplane.judge import Work
-from launchplane.record import Stands
 
 from . import inventory
 from .backups import Backup, BackupHealth, live_backups
@@ -18,7 +16,6 @@ from .people import visible_products
 from .reports import PRELAUNCH, Product
 from .requests import LaneRegistration, MoveRequest, records
 from .status import owner
-from .store import RequestStore
 
 
 def read_inventory(env: api.Environment) -> dict[str, Any]:
@@ -78,23 +75,26 @@ def before_production(products: Product, observed: inventory.Snapshot | None, ba
     attempted = set(moves["product_id"].ids)
     hosts = {row.ids[0]: row["host_id"].id or default for row in candidates if row["host_id"] or row.id in attempted}
     hosts.update({lane["product_id"].id: lane["host_id"].id or default for lane in attached})
-    completed = moves.filtered(lambda move: move.stands == Stands.DONE or move.release_verdict == Verdict.COMMITTED)
-    initial = {row.ids[0] for row in candidates if not row.public_address} - set(completed["product_id"].ids) - backed_up
+    initial = {row.ids[0] for row in candidates if not row.public_address} - backed_up
     if observed is None:
         return initial - hosts.keys()
     body = json.loads(observed.body)
     found = {lane["product"] for lane in body["lanes"] if lane["lane"] == "production"}
-    stored = {data["product"] for data in body["data_sets"] if data["lane"] == "production"}
+    aside = {
+        (data["product"], data["data_set"]) for data in body["data_sets"] if data["lane"] == "production" and data.get("set_aside")
+    }
+    stored = {
+        data["product"]
+        for data in body["data_sets"]
+        if data["lane"] == "production" and not data.get("set_aside") and (data["product"], data.get("copy_of")) not in aside
+    }
     checked = {number for number, reading in observed.testing.items() if reading.proxy_runs}
-    initial -= {row.ids[0] for row in candidates if row.name in stored}
-    initial -= {move["product_id"].id for move in moves if move["host_id"] and move["host_id"].id not in checked}
+    found.update(stored)
+    unchecked = {move["product_id"].id for move in moves if move["host_id"] and move["host_id"].id not in checked}
     empty = initial - hosts.keys()
     absent = {row.ids[0] for row in candidates if row.name not in found} - observed.production_subjects.keys()
-    for number in absent & hosts.keys():
-        host = hosts[number]
-        if host in checked and (number in initial or RequestStore.retired_on(candidates.env, number, host)):
-            empty.add(number)
-    return empty & absent
+    empty.update(number for number, host in hosts.items() if host in checked)
+    return (empty & absent) - unchecked
 
 
 def data_health(products: Product, observed: inventory.Snapshot | None) -> dict[int, DataHealth]:

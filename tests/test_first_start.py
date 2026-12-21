@@ -443,7 +443,13 @@ def test_first_production_leaves_a_failed_odoo_pair_and_starts_fresh(same_reques
     target = BUILD_A.model_copy(update={"lane": "production", "settings_revision": product.settings_revision})
     old_generation = GENERATION if same_request else EARLIER
     old = D1.model_copy(
-        update={"lane": target.lane, "generation": old_generation, "first_start_generation": old_generation, "set_aside": "marker"}
+        update={
+            "lane": target.lane,
+            "generation": old_generation,
+            "first_start_generation": old_generation,
+            "set_aside": "marker",
+            "databases": (),
+        }
     )
     proxy.host.data_sets[old.data_set] = old
     witness = Witness(generation=GENERATION, attempt=1)
@@ -457,8 +463,10 @@ def test_first_production_leaves_a_failed_odoo_pair_and_starts_fresh(same_reques
         assert refused.outcome == Outcome.PUBLIC_CHECK_FAILED and address not in proxy.loaded
         proxy.not_answering.clear()
     else:
+        proxy.host.data_sets[old.data_set] = old.model_copy(update={"set_aside": None})
         with pytest.raises(Stopped):
             lanes.move_with_backup(target, GENERATION, 1, witness, backup=(1, lambda _: None), first_production=True, writes=writes)
+        proxy.host.data_sets[old.data_set] = old
     new = new_generation()
     moved = lanes.move_with_backup(
         target,
@@ -467,7 +475,6 @@ def test_first_production_leaves_a_failed_odoo_pair_and_starts_fresh(same_reques
         Witness(generation=new, attempt=2),
         backup=(1, lambda _: None),
         first_production=True,
-        first_remainders=frozenset({old_generation}),
         writes=writes,
     )
     assert moved.outcome == Outcome.SWITCHED and moved.data_set != old.data_set
