@@ -8,8 +8,10 @@ from .controllers import current
 
 
 def reported_record(model: str, identifier: str) -> models.BaseModel:
-    # noinspection PyProtectedMember
-    number = Filing._parse_submitted_id(identifier)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+    try:
+        number = int(identifier)
+    except (TypeError, ValueError) as error:
+        raise BadRequest() from error
     row = current.env[model].search([("id", "=", number)], limit=1)
     if not row:
         raise NotFound()
