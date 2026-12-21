@@ -475,7 +475,7 @@ def offline_rehearsals(status: Status, owners: dict[tuple[str, str], int | None]
         if any(finding.kind != Kind.NO_VISITORS for finding in check.findings):
             continue
         owner = owners.get((lane.product, lane.lane))
-        if owner and lane.is_unopened():
+        if owner and lane.is_unopened() and all(data.writers_stopped for data in lane.data_sets):
             candidates[owner] = lane
     return candidates
 

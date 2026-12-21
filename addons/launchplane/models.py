@@ -80,16 +80,12 @@ def before_production(products: Product, observed: inventory.Snapshot | None, ba
         return initial - hosts.keys()
     body = json.loads(observed.body)
     found = {lane["product"] for lane in body["lanes"] if lane["lane"] == "production"}
-    aside = {
-        (data["product"], data["data_set"]) for data in body["data_sets"] if data["lane"] == "production" and data.get("set_aside")
-    }
-    stored = {
+    found.update(
         data["product"]
         for data in body["data_sets"]
-        if data["lane"] == "production" and not data.get("set_aside") and (data["product"], data.get("copy_of")) not in aside
-    }
+        if data["lane"] == "production" and not observed.lanes.get((data["product"], "production"))
+    )
     checked = {number for number, reading in observed.testing.items() if reading.proxy_runs}
-    found.update(stored)
     unchecked = {move["product_id"].id for move in moves if move["host_id"] and move["host_id"].id not in checked}
     empty = initial - hosts.keys()
     absent = {row.ids[0] for row in candidates if row.name not in found} - observed.production_subjects.keys()

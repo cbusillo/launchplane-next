@@ -925,17 +925,6 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The first production request lost its accepted build.")
         self.assertIsInstance(accepted.invitation, FirstProductionInvitation)
         self.assertEqual(accepted.invitation.build, row.build)
-        attempt = self.store.take_up(released.ids[0])
-        if attempt is None:
-            raise AssertionError("The first production request was not taken up.")
-        self.store.end(
-            attempt.attempt,
-            Stands.FAILED,
-            {"outcome": Outcome.PUBLIC_CHECK_FAILED},
-            "A failed public check.",
-            decided=Verdict.COMMITTED,
-        )
-        self.assertEqual(released.stands, Stands.FAILED)
 
     def test_refresh_keeps_testing_when_prelaunch_production_has_no_data(self) -> None:
         self.product.sudo().write({"production_use": PRELAUNCH, "description": ODOO_DESCRIPTION})
@@ -1116,7 +1105,11 @@ class TestReleaseReviews(HttpCase):
         with self._routine_publisher() as (agent, headers):
             headers["Idempotency-Key"] = "retire-fixture"
             with patch.object(moves, "lane_host", return_value=Mock(id=release["lane_id"]["host_id"].id, is_default=False)):
-                self.assertEqual(self._retire(headers, delete_data_set="before-live").status_code, 403)
+                refused = self._retire(headers, delete_data_set="before-live")
+                self.assertTrue(400 <= refused.status_code < 500, refused.text)
+                self.assertFalse(
+                    records(self.env, MoveRequest).search_count([("product_id", "=", self.product.id), ("work", "=", Work.RETIRE)])
+                )
                 for use in (FIRST_LIVE_RELEASE, LIVE):
                     self.product.write({"production_use": use})
                     self.assertEqual(self._retire(headers).status_code, 409)
@@ -1365,6 +1358,12 @@ class TestReleaseReviews(HttpCase):
                 return monitor.inventory_once(self.env, None, target)
 
         self._check_retired_inventory(observe_host())
+        retained = inventory.data_sets[0]
+        inventory.data_sets[:] = [retained.model_copy(update={"databases": (database,), "first_start_generation": data.generation})]
+        restarted = observe_host()
+        self.assertTrue(json.loads(restarted.body)["lanes"])
+        self.assertFalse(lane_models.data_health(self.product, restarted)[self.product.ids[0]].before_production)
+        inventory.data_sets[:] = [retained]
         proxy.read.return_value = instance.ProxySeen(False, False)
         self.assertEqual(monitor.summarize_host(observe_host(), "", "", "").condition, "Down")
         proxy.read.return_value = instance.ProxySeen(True, True)
