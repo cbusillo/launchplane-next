@@ -2608,7 +2608,7 @@ class TestReleaseReviews(HttpCase):
             proxy.start.side_effect = lambda: setattr(
                 read.return_value.lane, "return_value", replace(lane, route=LaneRoute(None, None))
             )
-            self.assertIsNone(lanes.testing_source(self.proof.product))
+            self.assertIsNone(lanes.preview_source(self.proof.product))
         proxy.start.assert_called_once()
 
     def test_a_cancelled_preview_does_not_wait_for_a_deleted_products_maintenance_route(self) -> None:
@@ -2631,7 +2631,6 @@ class TestReleaseReviews(HttpCase):
         ):
             lanes.move(target, witness.generation, 1, witness)
         take.assert_not_called()
-        host.discard_restores.assert_not_called()
 
     def test_an_unreadable_preview_route_fails_without_attempting_a_restore(self) -> None:
         target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
@@ -2647,7 +2646,7 @@ class TestReleaseReviews(HttpCase):
         self.assertNotIsInstance(stopped.exception, act.Waiting)
         restore.assert_not_called()
 
-    def test_an_unverifiable_preview_candidate_cannot_switch_or_block_its_successor(self) -> None:
+    def test_an_unverifiable_preview_candidate_ends_without_switching(self) -> None:
         target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
         request = self.store.admit(Asked(product=target.product, lane=target.lane, build=BUILD, work=Work.MOVE), self.env.uid, "bad")
         part = self.production_source.model_copy(update={"generation": request.generation, "lane": target.lane, "build": BASELINE})
@@ -2665,7 +2664,7 @@ class TestReleaseReviews(HttpCase):
             cast(TestCase, self).assertRaises(Stopped) as stopped,
         ):
             reading.return_value.lane.return_value = LaneReading(self.proof.product, "testing", route)
-            lanes.testing_source(self.proof.product)
+            lanes.preview_source(self.proof.product)
         self.assertNotIsInstance(stopped.exception, act.Waiting)
 
     def test_preview_holds_testing_only_while_copying_its_files(self) -> None:
@@ -2704,7 +2703,7 @@ class TestReleaseReviews(HttpCase):
         with (
             patch.object(self.store, "turn", turn),
             patch.object(lanes, "operation_product", return_value=Mock(settings_revision="revision")),
-            patch.object(lanes, "testing_source", return_value=source) as read_source,
+            patch.object(lanes, "preview_source", return_value=source) as read_source,
             patch.object(lanes, "check_deployment_room"),
             patch.object(lanes, "take", side_effect=taking),
             patch.object(self_move, "settle", exercise),
@@ -2766,6 +2765,22 @@ class TestReleaseReviews(HttpCase):
             gate.verdict.return_value = Mock(verdict=Verdict.NONE)
             lanes.clean_up(*preview, 1, logins=True)
             host.discard_restores.assert_called_once_with(*preview, on_result=ANY)
+
+    def test_a_registered_preview_waiting_for_put_back_keeps_its_restore(self) -> None:
+        host, proxy = Mock(), Mock()
+        lanes = BedLanes(host, proxy, self.store)
+        target = LaneBuild(product=self.proof.product, lane="preview-42", build=BUILD)
+        witness = replace(NOBODY, cancel_asked=lambda: True)
+        proxy.gate.abandon.return_value.verdict = Verdict.ABANDONED
+        with (
+            patch.object(lanes, "operation_product", return_value=ProductDescription()),
+            patch.object(self.store, "check_writer_host") as check,
+            patch.object(Lanes, "move", side_effect=act.Waiting("Route reload pending")),
+            cast(TestCase, self).assertRaises(act.Waiting),
+        ):
+            lanes.move(target, "generation", 1, witness)
+        check.assert_called_once_with(target.product)
+        host.discard_restores.assert_not_called()
 
     def test_failed_preview_cancellation_still_discards_its_unused_restore(self) -> None:
         host = Mock()

@@ -813,9 +813,9 @@ class BedLanes(Lanes):
             address = web_address_of(target.product, target.lane)
             if witness.cancel_asked() and self.gate(witness).abandon(address, generation).verdict is Verdict.ABANDONED:
                 try:
+                    self.operation_product(target.product, generation)
+                except ProductError:
                     return self.put_back_preview(target, generation, attempt, witness)
-                except (Stopped, ProductError) as error:
-                    raise CouldNotPutBack(str(error)) from error
             self.store.check_writer_host(target.product)
             if not witness.cancel_asked():
                 lane = self.preview_lane(target, generation, witness)
@@ -873,7 +873,7 @@ class BedLanes(Lanes):
 
     def new_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         product = self.operation_product(target.product, generation)
-        if product.odoo is None or (source := self.testing_source(target.product, witness)) is None:
+        if product.odoo is None or (source := self.preview_source(target.product, witness)) is None:
             return None
         self.check_deployment_room(target.product, target.lane, product, witness)
         self.scratch.discard_restores(target.product, target.lane, generation)
@@ -883,7 +883,7 @@ class BedLanes(Lanes):
             if not isinstance(action, RestoreDataSet):
                 return self.take(action, by)
             with self.store.turn(target.product, "testing") as held:
-                if held is None or self.testing_source(target.product, witness) != source or not held():
+                if held is None or self.preview_source(target.product, witness) != source or not held():
                     raise RefreshWaiting("Testing is changing. The preview will retry from the current checked copy.", "Launchplane")
                 self.scratch.restore_data_set(action)
                 if not held():
@@ -911,7 +911,7 @@ class BedLanes(Lanes):
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
-    def testing_source(self, product: str, witness: Witness = NOBODY) -> Snapshot | None:
+    def preview_source(self, product: str, witness: Witness = NOBODY) -> Snapshot | None:
         from .hosts import lane_host
 
         with self.store.transaction() as env:
@@ -923,12 +923,9 @@ class BedLanes(Lanes):
         data_set = serving_data_set(testing)
         if isinstance(data_set, Unread):
             raise Stopped(str(data_set))
-        if data_set is None:
-            return None
-        try:
+        if data_set is not None:
             return self.scratch.lane_storage().testing_preview(product, self.store.product_registration(product), data_set)
-        except ContainerHostError as error:
-            raise Stopped(str(error)) from error
+        return None
 
     @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
@@ -1192,12 +1189,7 @@ class BedLanes(Lanes):
         return super().end_maintenance(product, lane, witness)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
-        try:
-            self.operation_product(target.product, generation)
-        except ProductError:
-            product = Product()
-        else:
-            return super().move(target, generation, attempt, witness, recover_first=target.published)
+        product = Product()
 
         def next_step(judged: Judgement, done: tuple[HostEvent, ...], _cancel: Cancel | None) -> Step[PutBack] | CannotPutBack:
             lane = judged.lane
@@ -1206,7 +1198,10 @@ class BedLanes(Lanes):
             move = self.release(judged, done, target, product, generation, attempt, witness)
             return own_part_step(move, repairs=True) or put_back_or_what_is_left(judged, generation)
 
-        return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
+        try:
+            return settle(*self.judging(target.product, target.lane, product, Work.MOVE), next_step, self.take, witness)
+        except Stopped as error:
+            raise CouldNotPutBack(str(error)) from error
 
     @override
     def abandon(self, product: str, lane: str, generation: str) -> str | None:

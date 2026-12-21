@@ -127,7 +127,7 @@ class TestPreviewIdle(TransactionCase):
         wake.ended_at = self.cutoff.replace(tzinfo=None) - timedelta(seconds=1)
         self.assertEqual(self._request_pause().work, Work.BEGIN_MAINTENANCE)
 
-    def test_a_missing_paused_instance_can_be_rebuilt_without_reopening_its_route(self) -> None:
+    def test_only_the_current_unheld_idle_route_can_clear_after_its_instance_disappears(self) -> None:
         pause = self._request_pause()
         pause.stands = Stands.DONE
         route = LaneRoute(
@@ -158,11 +158,15 @@ class TestPreviewIdle(TransactionCase):
             lanes.preview_lane(target, witness.generation, witness)
         proxy.edit.assert_not_called()
         pause["lane_id"].write({"hold_since": False})
-        recovered = lanes.preview_lane(target, witness.generation, witness)
-        self.assertIsNone(recovered.route.written)
-        self.assertEqual(proxy.edit.call_args.args[3:5], (route.installed, None))
+        pause.stands = Stands.FAILED
+        with cast(TestCase, self).assertRaises(Stopped):
+            lanes.preview_lane(target, witness.generation, witness)
+        proxy.edit.assert_not_called()
+        pause.stands = Stands.DONE
+        with patch.object(lanes, "new_preview", return_value=Mock()) as rebuild:
+            lanes.move(target, witness.generation, witness.attempt, witness)
+        rebuild.assert_called_once()
         proxy.await_route.assert_called_once_with(address, None)
-        host.delete_data_set.assert_not_called()
 
     def test_a_pause_preserves_the_observed_build_and_only_defers_a_new_publication(self) -> None:
         source = Publisher("fixture/idle", ".github/workflows/build.yml", "example.com/idle")

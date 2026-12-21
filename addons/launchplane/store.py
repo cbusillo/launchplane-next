@@ -1146,9 +1146,12 @@ class RequestStore:
             if key in owners and owners[key] != request["product_id"].id:
                 raise Stopped(f"Cannot confirm ownership of {found.web_address}. Its resources were left in place.")
             if found.route.in_maintenance and not found.instances:
-                stamp = found.route.installed_by.partition(" ")[0]
-                pause = request.search([("generation", "=", stamp)], limit=1)
-                if not pause.preview_idle_before or pause["lane_id"] != request["lane_id"] or pause["lane_id"].hold_since:
+                from .preview_idle import is_idle_pause, latest_preview_move
+
+                pause = latest_preview_move(env, request["product_id"].id, target.lane)
+                if not is_idle_pause(pause) or pause.generation != found.route.installed_by.partition(" ")[0]:
+                    raise Stopped("The route is not the last idle pause. Check the preview before retrying.")
+                if pause["lane_id"] != request["lane_id"] or pause["lane_id"].hold_since:
                     raise Stopped("Check the preview's maintenance hold before moving it.")
             if found.route.names - {BACK_SOON, *(part.container for part in found.instances)}:
                 raise Stopped(f"Scratch cannot identify the preview instance routed at {found.web_address}.")

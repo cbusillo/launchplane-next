@@ -99,9 +99,10 @@ def is_paused_preview(env: api.Environment, product: int, lane: str) -> bool:
 
 
 def check_paused_preview(env: api.Environment, product: int, lane: LaneReading, build: str) -> None:
-    part, paused = preview_part(env, product, lane)
-    if paused and part and not part.other_image:
-        raise PreviewPaused(part.build != build)
+    if lane.route.in_maintenance and lane.instances and is_paused_preview(env, product, lane.lane):
+        parts = [part for part in lane.instances if not part.is_update]
+        if len(parts) == 1 and not parts[0].other_image:
+            raise PreviewPaused(parts[0].build != build)
 
 
 @contextmanager
