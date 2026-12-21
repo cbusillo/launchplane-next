@@ -4501,6 +4501,29 @@ class TestReleaseReviews(HttpCase):
         self.assertEqual(new_review.decision, "reject")
         self.assertEqual(review.decision, "accept")
 
+    def test_reassigned_client_blocks_a_rollback_but_not_its_cleanup(self) -> None:
+        fixture = self._rollback_fixture()
+        director = self._director()
+        with patch.object(rollback, "observe", return_value=fixture.reading):
+            rollback.admit_rollback(self.env, str(self.product.name), fixture.original.ids[0], "repair", director.ids[0])
+        row = records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)])
+        taken = self.store.take_up(row.ids[0])
+        if taken is None:
+            raise AssertionError("The rollback worker did not take the request.")
+        self.product["client_id"] = self.other["partner_id"]
+        generation = str(row.generation)
+        self.assertTrue(self.store.release_permission(generation))
+        lanes = BedLanes(Mock(), Mock(), self.store)
+        storage = Mock()
+        storage.open.return_value = nullcontext(Mock())
+        with (
+            patch.object(ProductionStorage, "for_product", return_value=storage),
+            patch.object(self_move.Lanes, "clean_up", return_value=[]) as cleanup,
+        ):
+            self.assertEqual(lanes.clean_up(str(self.product.name), "production", generation, taken.attempt, logins=True), [])
+        cleanup.assert_called_once()
+        self.assertTrue(self.store.release_permission(generation))
+
     def test_rollback_stops_and_names_the_director_when_the_earlier_build_fails_on_current_data(self) -> None:
         fixture = self._rollback_fixture()
         with cast(TestCase, self).assertRaisesRegex(Refused, escape(NO_EARLIER_ACCEPTANCE)):
