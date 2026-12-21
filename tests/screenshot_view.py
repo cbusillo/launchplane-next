@@ -95,17 +95,20 @@ def say(question, author, text):
     })
 
 
-words = say(questions[1], viewer, "is the draft ready? if so send it monday, but leave out the paper supplier")
-turn = env["launchplane.turn"].create({
-    "harness": "launchplane", "question_id": questions[1].id, "session": str(questions[1].id),
-    "entry": str(words.id), "text": "is the draft ready? if so send it monday, but leave out the paper supplier",
-    "text_sha256": "0" * 64, "said_at": datetime.now().astimezone().isoformat(), "author_id": viewer.id,
-})
+def director_says(question, text):
+    words = say(question, viewer, text)
+    return env["launchplane.turn"].create({
+        "harness": "launchplane", "question_id": question.id, "session": str(question.id), "entry": str(words.id),
+        "text": text, "text_sha256": "0" * 64, "said_at": datetime.now().astimezone().isoformat(), "author_id": viewer.id,
+    })
+
+
+turn = director_says(questions[1], "is the draft ready? if so send it monday, but leave out the paper supplier")
 say(questions[1], seat, "Yes, the draft is ready. I'll leave the paper supplier out.")
 env["launchplane.decision"].with_user(seat).create({
     "question_id": questions[1].id, "reading": "Send it Monday, without the paper supplier.", "turn_id": turn.id,
 })
-say(questions[2], viewer, "How long would the move take?")
+director_says(questions[2], "How long would the move take?")
 env["launchplane.decision"].with_user(viewer)._decide(questions[3], "Rename it")
 env.cr.commit()
 """
