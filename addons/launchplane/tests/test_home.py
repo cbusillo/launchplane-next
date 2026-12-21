@@ -43,6 +43,15 @@ from ..reports import Product
 from ..requests import LaneRegistration, MoveRequest, records
 from ..store import RequestStore
 
+QUESTION = {
+    "subject": "Move the launch to Friday?",
+    "why": "The testers need one more day.",
+    "recommendation": "Move it.",
+    "otherwise": "Launch stays on Thursday.",
+    "yes_label": "Move it",
+    "no_label": "Keep Thursday",
+}
+
 
 class TestHome(TransactionCase):
     def test_home_warns_for_the_server_certificate_and_clears_after_renewal(self) -> None:
@@ -430,9 +439,7 @@ class TestHome(TransactionCase):
 
     def test_only_configured_watch_viewer_can_read_home_without_business_write_access(self) -> None:
         product = self._product("watch-fixture")
-        self.env["launchplane.question"].create(
-            {"subject": "Fixture question", "recommendation": "Example answer", "product_id": product.id}
-        )
+        self.env["launchplane.question"].create(QUESTION | {"product_id": product.id})
         group = self.env.ref("launchplane.group_watch_viewer")
         viewer = self.env["res.users"].create(
             {"name": "Viewer", "login": "home-viewer", "group_ids": [fields.Command.set(group.ids)]}
@@ -788,17 +795,11 @@ class TestHome(TransactionCase):
         product = self._product("with-questions")
         calm = self._product("without-questions")
         questions = records(self.env, decisions.Question).with_user(director)
-        values = {"subject": "Choose the launch date", "recommendation": "Friday", "product_id": product.id}
-        first = questions.create(values)
         agent = self.env["res.users"].create(
             {"name": "Agent", "login": "home-agent", "group_ids": [fields.Command.set(self.env.ref("launchplane.group_agent").ids)]}
         )
-        second = questions.with_user(agent).create(values).with_user(director)
-        step = questions.create({"subject": "Set a date", "recommendation": "Monday", "step": "45"})
-        decision_records = records(self.env, decisions.Decision).with_user(director)
-        records(self.env, decisions.Decision).with_user(agent).create(
-            {"question_id": second.id, "reading": "Friday morning", "ambiguous": True}
-        )
+        first, second = questions.with_user(agent).create([QUESTION | {"product_id": product.id}] * 2).with_user(director)
+        step = questions.with_user(agent).create(QUESTION | {"step": "45"}).with_user(director)
         request = SimpleNamespace(session=SimpleNamespace(uid=director.id), httprequest=SimpleNamespace(headers=Headers()))
         # noinspection PyUnresolvedReferences
         with patch.object(decisions, "http", SimpleNamespace(request=request)):
@@ -807,14 +808,14 @@ class TestHome(TransactionCase):
             self.assertEqual(counts["by_product"], {product.id: {"count": 2, "first": first.id}})
             self.assertCountEqual(questions.search(counts["action"]["domain"]).ids, [first.id, second.id, step.id])
             self.assertNotIn(calm.id, counts["by_product"])
-            result = first.action_answer("Friday at noon.")
-            group = self._dashboard()["questions"]["by_product"][product.id]
-            self.assertEqual(group, {"count": 1, "first": second.id})
-            first.action_change_answer("Friday at two.", result["res_id"])
-            self.assertEqual(decision_records.browse(result["res_id"])["status"], "replaced")
+            first.action_answer_yes()
+            self.assertEqual(self._dashboard()["questions"]["by_product"][product.id], {"count": 1, "first": second.id})
+            second.message_post(body="Which Friday?", message_type="comment", subtype_xmlid="mail.mt_comment")
+            self.assertEqual(self._dashboard()["questions"]["total"], 1)
+            second.with_user(agent).message_post(body="This Friday.", message_type="comment", subtype_xmlid="mail.mt_comment")
             self.assertEqual(self._dashboard()["questions"]["total"], 2)
-            second.action_answer("Friday morning.")
-            step.action_answer("Monday.")
+            second.action_answer_no()
+            step.action_answer_yes()
             self.assertEqual(self._dashboard()["questions"]["total"], 0)
 
     def test_home_question_read_failure_keeps_products_and_an_unknown_count(self) -> None:

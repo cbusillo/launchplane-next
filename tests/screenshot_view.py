@@ -38,6 +38,7 @@ viewer = env["res.users"].create({
     ])],
 })
 env["res.users.settings"]._find_or_create_for_user(viewer).dark_mode_device_dependent = True
+products = []
 for slug, label, outcome in (
     ("example-shop", "Example Shop", Outcome.HEALTHY),
     ("example-repairs", "Example Repairs", Outcome.DOWN),
@@ -54,6 +55,58 @@ for slug, label, outcome in (
         "product_id": product.id, "address": address, "health_path": "/", "outcome": outcome,
         "observed": checked, "checked": checked, "latest": True,
     })
+    products.append(product)
+seat = env["res.users"].create({
+    "name": "Example seat", "login": "example-seat",
+    "group_ids": [Command.set([env.ref("launchplane.group_agent").id])],
+})
+asks = env["launchplane.question"].with_user(seat)
+questions = asks.create([
+    {
+        "product_id": products[1].id, "subject": "Release the fix for the parts search?",
+        "why": "Searching parts by model number finds nothing today. The fix is small and passed on a preview.",
+        "recommendation": "Release it tonight, after the shop closes.", "otherwise": "Staff keep searching by name.",
+        "yes_label": "Release it", "no_label": "Not yet",
+    },
+    {
+        "product_id": products[0].id, "subject": "Send the new price list to the suppliers?",
+        "why": "Three suppliers still quote last year's prices.",
+        "recommendation": "Send it Monday morning. You see the draft first.",
+        "otherwise": "Orders keep arriving at the old prices.", "yes_label": "Send Monday", "no_label": "Hold it",
+    },
+    {
+        "product_id": products[2].id, "subject": "Move the catalog's images to cheaper storage?",
+        "why": "Image storage is most of the catalog's hosting bill.",
+        "recommendation": "Move them over a weekend. Visitors see no change.",
+        "otherwise": "The bill stays the same.", "yes_label": "Move them", "no_label": "Leave them",
+    },
+    {
+        "step": "41", "subject": "Rename the testing bucket?", "why": "Two names confuse the testers.",
+        "recommendation": "Use the short name.", "otherwise": "Both names stay.",
+        "yes_label": "Rename it", "no_label": "Keep both",
+    },
+])
+
+
+def say(question, author, text):
+    return env["mail.message"].create({
+        "model": question._name, "res_id": question.id, "body": text, "message_type": "comment",
+        "subtype_id": env.ref("mail.mt_comment").id, "author_id": author.partner_id.id,
+    })
+
+
+words = say(questions[1], viewer, "is the draft ready? if so send it monday, but leave out the paper supplier")
+turn = env["launchplane.turn"].create({
+    "harness": "launchplane", "question_id": questions[1].id, "session": str(questions[1].id),
+    "entry": str(words.id), "text": "is the draft ready? if so send it monday, but leave out the paper supplier",
+    "text_sha256": "0" * 64, "said_at": datetime.now().astimezone().isoformat(), "author_id": viewer.id,
+})
+say(questions[1], seat, "Yes, the draft is ready. I'll leave the paper supplier out.")
+env["launchplane.decision"].with_user(seat).create({
+    "question_id": questions[1].id, "reading": "Send it Monday, without the paper supplier.", "turn_id": turn.id,
+})
+say(questions[2], viewer, "How long would the move take?")
+env["launchplane.decision"].with_user(viewer)._decide(questions[3], "Rename it")
 env.cr.commit()
 """
 
@@ -206,7 +259,14 @@ def capture_fixture(origin: str, view: str, ready: str, output: Path, password: 
                     )
                     if not reply.ok or not reply.json().get("result", {}).get("uid"):
                         raise RuntimeError("The screenshot fixture could not sign in to Odoo.")
-                    capture_view(context.new_page(), origin, view, ready, output / f"{view}-{variant}.png", dark=variant == "dark")
+                    capture_view(
+                        context.new_page(),
+                        origin,
+                        view,
+                        ready,
+                        output / f"{view.replace('/', '-')}-{variant}.png",
+                        dark=variant == "dark",
+                    )
                 finally:
                     context.close()
         finally:
@@ -220,7 +280,7 @@ def main() -> None:
     parser.add_argument("--ready", help="CSS selector that signals a view has rendered")
     args = parser.parse_args()
     view = HOME if args.view.casefold() == "home" else args.view
-    if not re.fullmatch(r"launchplane-[a-z0-9-]+", view):
+    if not re.fullmatch(r"launchplane-[a-z0-9-]+(/[0-9]+)?", view):
         parser.error("Use Home or a launchplane-* view name from its /odoo/ URL.")
     ready = args.ready or (".lp_home_product" if view == HOME else ".o_action")
     args.output.mkdir(parents=True, exist_ok=True)

@@ -2,10 +2,12 @@ from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
 from http import HTTPStatus
-from typing import Any, Literal, Self, cast
+from typing import Any, NamedTuple, Self, cast
 
+from markupsafe import Markup
 from odoo import api, fields, http, models
 from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.tools import SQL, format_date, html2plaintext
 from pydantic import BaseModel, ConfigDict, Field
 
 from launchplane.record import CarriesASecret
@@ -17,8 +19,10 @@ from .requests import records
 
 DIRECTOR = "launchplane.group_director"
 CAPTURE = "launchplane.group_turn_capture"
-QUESTION_FIELDS = {"subject", "recommendation", "product_id", "step"}
-PROPOSAL_FIELDS = {"reading", "alternatives", "ambiguous"}
+QUESTION_FIELDS = {"subject", "why", "recommendation", "otherwise", "yes_label", "no_label", "product_id", "step"}
+PROPOSAL_FIELDS = {"question_id", "reading", "turn_id"}
+TURNS = [("you", "Needs you"), ("seat", "With a seat"), ("answered", "Answered")]
+REFUSED_MESSAGE = "This message looks like it contains a secret. Send it again without the secret."
 
 
 def is_director_session(env: api.Environment) -> bool:
@@ -33,17 +37,6 @@ def _director_session(env: api.Environment) -> None:
         return
     # noinspection PyProtectedMember
     raise AccessError(env._("Only the Director can answer or confirm a decision in a signed-in session."))  # pyright: ignore[reportUnknownMemberType]
-
-
-def _open(record: models.BaseModel, *, target: str = "current") -> dict[str, Any]:
-    # noinspection PyProtectedMember
-    return {
-        "type": "ir.actions.act_window",
-        "res_model": record._name,  # pyright: ignore[reportPrivateUsage]
-        "res_id": record.id,
-        "views": [(False, "form")],
-        "target": target,
-    }
 
 
 def _hash(value: str) -> str:
@@ -86,6 +79,7 @@ class Turn(models.Model):
     answered_entry = fields.Char()
     answered_text = fields.Text()
     author_id = fields.Many2one("res.users", ondelete="restrict")
+    question_id = fields.Many2one("launchplane.question", ondelete="restrict", index="btree_not_null")
 
     _source = models.Constraint("unique(harness, session, entry)", "This source entry is already recorded.")
 
@@ -131,263 +125,287 @@ class Turn(models.Model):
         return turn, False
 
 
+class Turns(NamedTuple):
+    waiting_on: str
+    clock: int
+    floor: int
+
+
+def whose_turn(director: int | None, reply: int | None, reading: int | None, answered: int | None) -> Turns:
+    director, reply, reading = director or 0, reply or 0, reading or 0
+    if answered:
+        if director > max(answered, reply, reading):
+            return Turns("seat", director, director)
+        if reading > max(answered, director):
+            return Turns("you", reading, max(answered, director))
+        return Turns("answered", answered, max(answered, director))
+    if director > max(reply, reading):
+        return Turns("seat", director, director)
+    return Turns("you", max(reply, reading), director)
+
+
+# Message ids order the conversation: a decision and a seat's reading each log a line.
+LATEST_MESSAGES = """
+SELECT q.id,
+       (SELECT max(m.id) FROM mail_message m
+         WHERE m.model = 'launchplane.question' AND m.res_id = q.id AND m.message_type = 'comment'
+           AND m.author_id IS DISTINCT FROM u.partner_id),
+       (SELECT max(m.id) FROM mail_message m
+         WHERE m.model = 'launchplane.question' AND m.res_id = q.id AND m.message_type = 'comment'
+           AND m.author_id = u.partner_id),
+       (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'proposed'),
+       (SELECT max(d.message_id) FROM launchplane_decision d WHERE d.question_id = q.id AND d.state = 'decided')
+  FROM launchplane_question q
+  JOIN res_users u ON u.id = q.create_uid
+ WHERE %s IS NULL OR q.id = ANY(%s)
+"""
+
+
+def plain_text(body: object) -> str:
+    if isinstance(body, Markup):
+        return html2plaintext(body, include_references=False)
+    return body if isinstance(body, str) else ""
+
+
 class Question(models.Model):
     _name = "launchplane.question"
+    _inherit = "mail.thread"
     _description = "Question for the Director"
     _rec_name = "subject"
+    _mail_post_access = "read"
 
-    subject = fields.Char(required=True)
-    recommendation = fields.Text(required=True, groups=f"{DIRECTOR},launchplane.group_agent")
+    subject = fields.Char("Question", required=True)
+    why = fields.Text(required=True)
+    recommendation = fields.Text("Recommended", required=True, groups=f"{DIRECTOR},launchplane.group_agent")
+    otherwise = fields.Text("If not", required=True)
+    yes_label = fields.Char(required=True)
+    no_label = fields.Char(required=True)
     product_id = fields.Many2one("launchplane.product", ondelete="restrict")
     step = fields.Char()
     decision_ids = fields.One2many("launchplane.decision", "question_id")
     current_id = fields.Many2one("launchplane.decision", compute="_compute_current", ondelete="restrict")
+    answer = fields.Text(related="current_id.reading")
+    waiting_on = fields.Selection(TURNS, compute="_compute_turn", search="_search_waiting_on")  # pyright: ignore[reportArgumentType]
+    since = fields.Datetime(compute="_compute_turn")
+    reading_id = fields.Many2one("launchplane.decision", compute="_compute_turn", ondelete="restrict")
+    reading = fields.Text("I took that as", related="reading_id.reading")
+    reading_words = fields.Text("You wrote", related="reading_id.turn_id.text", groups=DIRECTOR)
+    source = fields.Char(compute="_compute_source")
 
     _scope = models.Constraint(
         "CHECK ((product_id IS NOT NULL) <> (step IS NOT NULL AND btrim(step) <> ''))",
         "Link the question to one product or one step.",
     )
 
-    @api.depends("decision_ids.state", "decision_ids.successor_ids.state")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
-    @api.depends_context("uid")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    def _turns(self, ids: list[int] | None) -> dict[int, Turns]:
+        if ids == []:
+            return {}
+        for model in ("mail.message", "launchplane.decision", "launchplane.question"):
+            self.env[model].flush_model()
+        query = SQL(LATEST_MESSAGES, ids, ids)
+        rows = cast(list[tuple[int, int | None, int | None, int | None, int | None]], self.env.execute_query(query))  # pyright: ignore[reportUnknownMemberType]
+        return {row[0]: whose_turn(*row[1:]) for row in rows}
+
+    def _decisions(self, state: str) -> list[Decision]:
+        rows = records(self.env, Decision).sudo().browse(self["decision_ids"].ids)
+        return sorted((row for row in rows if row.state == state), key=lambda row: row["message_id"].id)
+
+    @api.depends("message_ids", "decision_ids.state", "decision_ids.message_id")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    def _compute_turn(self) -> None:
+        turns = self._turns([row_id for row_id in self.ids if row_id])
+        clocks = [turn.clock for turn in turns.values() if turn.clock]
+        dates = {message.id: message["date"] for message in self.env["mail.message"].sudo().browse(clocks)}
+        for question in self:
+            turn = turns.get(question.ids[0]) or whose_turn(None, None, None, None)
+            readings = [row for row in question._decisions("proposed") if row["message_id"].id > turn.floor]
+            question.waiting_on = turn.waiting_on
+            question.since = dates[turn.clock] if turn.clock else question["create_date"]
+            question["reading_id"] = readings[-1] if readings else False
+
+    def _search_waiting_on(self, operator: str, value: object) -> fields.Domain:
+        if operator not in ("in", "not in", "=", "!="):
+            return NotImplemented
+        wanted = {value} if isinstance(value, str) else set(cast(list[str], value))
+        matching = [question for question, turn in self._turns(None).items() if turn.waiting_on in wanted]
+        return fields.Domain("id", "not in" if operator in ("not in", "!=") else "in", matching)
+
+    @api.depends("decision_ids.state")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
     def _compute_current(self) -> None:
         for question in self:
-            decisions = records(self.env, Decision).browse(question["decision_ids"].ids)
-            question["current_id"] = next((row for row in decisions if row.status == "decided"), False)
+            decided = question._decisions("decided")
+            question["current_id"] = decided[-1].sudo(False) if decided else False
+
+    @api.depends("create_uid", "create_date")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
+    def _compute_source(self) -> None:
+        for question in self:
+            created = question["create_date"]
+            asked = format_date(self.env, created, date_format="MMM d") if created else ""
+            number = f"Q{question.ids[0]}" if question.ids[0] else ""
+            question.source = ", ".join(filter(None, [question.sudo()["create_uid"]["name"], number, asked]))
 
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
         if any(set(values) - QUESTION_FIELDS for values in vals_list):
             # noinspection PyProtectedMember
-            raise AccessError(self.env._("Only the question, recommendation and scope can be submitted."))  # pyright: ignore[reportUnknownMemberType]
-        return super(Question, self.with_context({})).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
+            raise AccessError(self.env._("Only the question, its reasons, the two answers and the scope can be submitted."))  # pyright: ignore[reportUnknownMemberType]
+        # The source line says who asked and when; Odoo's creation log would read the company as the seat.
+        quiet = self.with_context({"mail_create_nolog": True, "mail_create_nosubscribe": True})  # pyright: ignore[reportUnknownMemberType]
+        return super(Question, quiet).create(vals_list)  # pyright: ignore[reportUnknownMemberType]
 
-    def action_open_answer(self) -> dict[str, Any]:
-        _director_session(self.env)
+    # noinspection PyMethodOverriding
+    def message_post(self, **kwargs: object) -> models.BaseModel:
+        post = super().message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        if kwargs.get("message_type") != "comment":
+            return cast(models.BaseModel, post(**kwargs))
         self.ensure_one()
-        self.check_access("read")
-        wizard = records(self.env, Answer).create({"question_id": self.id, "current_id": self["current_id"].id})
-        # noinspection PyProtectedMember
-        title = self.env._("Answer question %s", self.id)  # pyright: ignore[reportUnknownMemberType]
-        return _open(wizard, target="new") | {"name": title}
-
-    def action_answer(self, answer: object) -> dict[str, Any]:
-        _director_session(self.env)
-        return _open(self._answer(answer, None))
-
-    def action_change_answer(self, answer: object, current_id: int) -> dict[str, Any]:
-        _director_session(self.env)
-        if not current_id:
+        if kwargs.keys() & {"author_id", "email_from"}:
             # noinspection PyProtectedMember
-            raise UserError(self.env._("Select the decision being changed."))  # pyright: ignore[reportUnknownMemberType]
-        return _open(self._answer(answer, current_id))
-
-    def _check_current(self, current_id: int | None) -> None:
-        self.ensure_one()
-        self.check_access("read")
-        self.env.cr.execute("SELECT id FROM launchplane_question WHERE id = %s FOR NO KEY UPDATE", (self.id,))  # pyright: ignore[reportUnknownMemberType]
-        self.invalidate_recordset(["current_id", "decision_ids"])
-        if (self["current_id"].id or None) != current_id:
-            # noinspection PyProtectedMember
-            raise UserError(self.env._("The current decision changed. Reopen the question before answering."))  # pyright: ignore[reportUnknownMemberType]
-
-    def _answer(self, answer: object, current_id: int | None) -> models.BaseModel:
-        self._check_current(current_id)
-        if not isinstance(answer, str) or not answer.strip() or "\0" in answer:
-            # noinspection PyProtectedMember
-            raise ValidationError(self.env._("Enter an answer as plain text."))  # pyright: ignore[reportUnknownMemberType]
+            raise AccessError(self.env._("A message on a question is always from the person who sends it."))  # pyright: ignore[reportUnknownMemberType]
+        text = plain_text(kwargs.get("body"))
         try:
-            turn = (
-                records(self.env, Turn)
-                .sudo()
-                .create(
-                    {
-                        "harness": "launchplane",
-                        "session": str(self.id),
-                        "entry": str(current_id or "first"),
-                        "text": answer,
-                        "text_sha256": _hash(answer),
-                        "said_at": datetime.now(UTC).isoformat(),
-                        "author_id": self.env.uid,
-                        "answered_entry": str(self.id),
-                        "answered_text": f"{self.subject}\n\n{self.recommendation}",
-                    }
-                )
-            )
-        except CarriesASecret as error:
-            raise UserError(str(error)) from None
+            if self.env.uid == self.sudo()["create_uid"].id:
+                if transcript_matches(text, ""):
+                    raise CarriesASecret(REFUSED_MESSAGE)
+                # A seat posts the way Odoo's chatter does: as itself, once its access to the question is checked.
+                seat_post = super(Question, self.sudo()).message_post  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+                return cast(models.BaseModel, seat_post(**kwargs))
+            _director_session(self.sudo(False).env)
+            with self.env.cr.savepoint():
+                message = cast(models.BaseModel, post(**kwargs))
+                if text:
+                    self._keep_words(message, text)
+            return message
+        except CarriesASecret:
+            raise UserError(REFUSED_MESSAGE) from None
         except SecretScanUnavailable:
             # noinspection PyProtectedMember
-            message = self.env._("The transcript could not be checked for secrets. Retry when the scanner is available.")  # pyright: ignore[reportUnknownMemberType]
-            raise UserError(message) from None
+            unchecked = self.env._("The message could not be checked for secrets. Send it again when the scanner is available.")  # pyright: ignore[reportUnknownMemberType]
+            raise UserError(unchecked) from None
+
+    def _keep_words(self, message: models.BaseModel, text: str) -> None:
+        said: datetime = message["date"]
+        records(self.env, Turn).sudo().create(
+            {
+                "harness": "launchplane",
+                "question_id": self.ids[0],
+                "session": str(self.ids[0]),
+                "entry": str(message.ids[0]),
+                "text": text,
+                "text_sha256": _hash(text),
+                "said_at": said.replace(tzinfo=UTC).isoformat(),
+                "author_id": self.env.uid,
+            }
+        )
+
+    def _log(self, line: str) -> int:
+        thread: Any = self.sudo()
+        return thread._message_log(body=line, author_id=self.env.user["partner_id"].id).id
+
+    def _check_can_update_message_content(self, messages: models.BaseModel) -> None:
         # noinspection PyProtectedMember
-        return records(self.env, Decision)._new_answer(self.ids[0], turn.ids[0], len(answer), current_id)  # pyright: ignore[reportPrivateUsage]
+        raise UserError(self.env._("Messages on a question are kept as written. Send a new message instead."))  # pyright: ignore[reportUnknownMemberType]
+
+    def _from_page(self, key: str) -> int | bool:
+        value: object = self.env.context.get(key)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        return value if isinstance(value, int) else False
+
+    def _lock_for_answer(self) -> None:
+        _director_session(self.env)
+        self.ensure_one()
+        self.check_access("read")
+        self.env.cr.execute("SELECT id FROM launchplane_question WHERE id = %s FOR NO KEY UPDATE", (self.ids[0],))  # pyright: ignore[reportUnknownMemberType]
+        self.invalidate_recordset(["current_id", "reading_id", "waiting_on"])
+        if (self["current_id"].id or False) != self._from_page("current_id"):
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("The answer changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+
+    def action_answer_yes(self) -> bool:
+        self._lock_for_answer()
+        records(self.env, Decision)._decide(self, str(self.yes_label))  # pyright: ignore[reportPrivateUsage]
+        return True
+
+    def action_answer_no(self) -> bool:
+        self._lock_for_answer()
+        records(self.env, Decision)._decide(self, str(self.no_label))  # pyright: ignore[reportPrivateUsage]
+        return True
+
+    def action_confirm_reading(self) -> bool:
+        self._lock_for_answer()
+        reading = records(self.env, Decision).browse(self["reading_id"].ids)
+        if not reading or reading.id != self._from_page("reading_id"):
+            # noinspection PyProtectedMember
+            raise UserError(self.env._("The seat's reading changed while this page was open. Reopen the question."))  # pyright: ignore[reportUnknownMemberType]
+        records(self.env, Decision)._decide(self, str(reading.reading), reading)  # pyright: ignore[reportPrivateUsage]
+        return True
+
+    def action_not_quite(self) -> bool:
+        _director_session(self.env)
+        # noinspection PyProtectedMember
+        self.message_post(body=self.env._("Not quite."), message_type="comment", subtype_xmlid="mail.mt_comment")  # pyright: ignore[reportUnknownMemberType]
+        return True
 
 
 class Decision(models.Model):
     _name = "launchplane.decision"
     _description = "Director decision"
-    _rec_name = "question_id"
+    _rec_name = "reading"
 
     question_id = fields.Many2one("launchplane.question", required=True, ondelete="restrict")
-    reading = fields.Text()
-    alternatives = fields.Text(groups=f"{DIRECTOR},launchplane.group_agent")
-    ambiguous = fields.Boolean()
+    reading = fields.Text("Answer", required=True)
+    turn_id = fields.Many2one("launchplane.turn", "His words", groups=f"{DIRECTOR},launchplane.group_agent", ondelete="restrict")
     state = fields.Selection([("proposed", "Proposed"), ("decided", "Decided")], required=True, default="proposed")  # pyright: ignore[reportArgumentType]
     confirmed_by = fields.Many2one("res.users", ondelete="restrict")
     confirmed_at = fields.Datetime()
-    predecessor_id = fields.Many2one("launchplane.decision", ondelete="restrict")
-    successor_ids = fields.One2many("launchplane.decision", "predecessor_id")
-    successor_id = fields.Many2one("launchplane.decision", "Replaced by", compute="_compute_status", ondelete="restrict")
-    status = fields.Selection(
-        [("proposed", "Proposed"), ("needs_confirming", "Needs confirming"), ("decided", "Decided"), ("replaced", "Replaced")],  # pyright: ignore[reportArgumentType]
-        compute="_compute_status",
-    )
-    turn_id = fields.Many2one("launchplane.turn", groups=DIRECTOR, ondelete="restrict")
-    span_start = fields.Integer(groups=DIRECTOR)
-    span_end = fields.Integer(groups=DIRECTOR)
-    quote = fields.Text(compute="_compute_quote", groups=DIRECTOR)
-    proposal_version = fields.Char(compute="_compute_version", groups=DIRECTOR)
+    predecessor_id = fields.Many2one("launchplane.decision", "Replaces", ondelete="restrict")
+    message_id = fields.Many2one("mail.message", ondelete="restrict")
 
     _first = models.UniqueIndex("(question_id) WHERE state = 'decided' AND predecessor_id IS NULL")
     _successor = models.UniqueIndex("(predecessor_id) WHERE state = 'decided' AND predecessor_id IS NOT NULL")
 
-    @api.depends("state", "ambiguous", "successor_ids.state")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
-    @api.depends_context("uid")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
-    def _compute_status(self) -> None:
-        for row in self:
-            successors = self.browse(row["successor_ids"].ids)
-            successor = next((next_row for next_row in successors if next_row.state == "decided"), False)
-            row["successor_id"] = successor
-            if row.state == "decided":
-                row.status = "replaced" if successor else "decided"
-            else:
-                row.status = "needs_confirming" if row.ambiguous else "proposed"
-
-    @api.depends("turn_id", "span_start", "span_end")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
-    def _compute_quote(self) -> None:
-        for row in self:
-            row.quote = str(row["turn_id"]["text"])[row.span_start : row.span_end] if row["turn_id"] else False
-
-    @api.depends("reading", "alternatives", "ambiguous")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
-    def _compute_version(self) -> None:
-        for row in self:
-            row.proposal_version = _hash(repr((row.reading, row.alternatives, row.ambiguous)))
-
     @api.model_create_multi
     def create(self, vals_list: list[dict[str, Any]]) -> Self:
-        if any(set(values) - (PROPOSAL_FIELDS | {"question_id"}) for values in vals_list):
+        if any(set(values) - PROPOSAL_FIELDS for values in vals_list):
             # noinspection PyProtectedMember
-            raise AccessError(self.env._("Only the question and proposed reading can be submitted."))  # pyright: ignore[reportUnknownMemberType]
-        question_ids = [values.get("question_id") for values in vals_list]
-        if not all(type(question_id) is int for question_id in question_ids):
+            raise AccessError(self.env._("A seat submits only the question, its reading and the turn it read."))  # pyright: ignore[reportUnknownMemberType]
+        rows = self.browse()
+        for values in vals_list:
+            question = self._question_read(values)
+            turn = self.env["launchplane.turn"].sudo().browse(values.get("turn_id") or []).exists()
+            if not turn or turn["question_id"] not in (question, question.browse()):
+                # noinspection PyProtectedMember
+                raise ValidationError(self.env._("Name the turn that holds the Director's words for this question."))  # pyright: ignore[reportUnknownMemberType]
+            reading = str(values.get("reading") or "")
+            if transcript_matches(reading, ""):
+                raise UserError(REFUSED_MESSAGE)
             # noinspection PyProtectedMember
-            raise ValidationError(self.env._("Select a numbered question for the proposal."))  # pyright: ignore[reportUnknownMemberType]
-        questions = records(self.env, Question).browse(cast(list[int], question_ids))
-        questions.check_access("read")
-        return super(Decision, self.with_context({})).create([values | {"state": "proposed"} for values in vals_list])  # pyright: ignore[reportUnknownMemberType]
+            message = question._log(self.env._("I took that as: %s", reading))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+            proposed = values | {"state": "proposed", "message_id": message}
+            rows |= super(Decision, self.with_context({})).create([proposed])  # pyright: ignore[reportUnknownMemberType]
+        return rows
 
-    def write(self, vals: dict[str, Any]) -> Literal[True]:
-        self.check_access("write")
-        if set(vals) - PROPOSAL_FIELDS or any(row.state != "proposed" or row["create_uid"].id != self.env.uid for row in self):
+    def _question_read(self, values: dict[str, Any]) -> Question:
+        question_id = values.get("question_id")
+        if type(question_id) is not int:
             # noinspection PyProtectedMember
-            raise AccessError(self.env._("Only the author can edit their proposed reading."))  # pyright: ignore[reportUnknownMemberType]
-        return super().write(vals)
+            raise ValidationError(self.env._("Select a numbered question for the reading."))  # pyright: ignore[reportUnknownMemberType]
+        question = records(self.env, Question).browse(question_id)
+        question.check_access("read")
+        return question
 
-    def _decision_values(self, turn_id: int, start: int, end: int, current_id: int | None) -> dict[str, Any]:
-        return {
+    def _decide(self, question: Question, reading: str, proposal: Self | None = None) -> Self:
+        values: dict[str, object] = {
             "state": "decided",
-            "turn_id": turn_id,
-            "span_start": start,
-            "span_end": end,
-            "predecessor_id": current_id or False,
+            "reading": reading,
+            "predecessor_id": question["current_id"].id or False,
             "confirmed_by": self.env.uid,
             "confirmed_at": fields.Datetime.now(),  # pyright: ignore[reportUnknownMemberType]
+            # noinspection PyProtectedMember
+            "message_id": question._log(self.env._("Answered: %s", reading)),  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         }
-
-    def _new_answer(self, question_id: int, turn_id: int, end: int, current_id: int | None) -> models.BaseModel:
-        values = self._decision_values(turn_id, 0, end, current_id)
-        return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question_id})  # pyright: ignore[reportUnknownMemberType]
-
-    def action_open_confirm(self) -> dict[str, Any]:
-        _director_session(self.env)
-        self.ensure_one()
-        self.check_access("read")
-        wizard = records(self.env, Answer).create(
-            {
-                "question_id": self["question_id"].id,
-                "proposal_id": self.id,
-                "current_id": self["question_id"]["current_id"].id,
-                "version": self.proposal_version,
-            }
-        )
-        return _open(wizard, target="new")
-
-    def action_confirm(self, turn_id: int, start: int, end: int, version: str, current_id: int | None = None) -> dict[str, Any]:
-        _director_session(self.env)
-        self.ensure_one()
-        self.check_access("read")
-        # noinspection PyProtectedMember
-        records(self.env, Question).browse(self["question_id"].ids)._check_current(current_id)  # pyright: ignore[reportPrivateUsage]
-        if self.state != "proposed" or version != self.proposal_version:
-            # noinspection PyProtectedMember
-            raise UserError(self.env._("The proposal changed. Reopen it before confirming the reading."))  # pyright: ignore[reportUnknownMemberType]
-        turn = self.env["launchplane.turn"].browse(turn_id).exists()
-        if not turn or not 0 <= start < end <= len(str(turn["text"])) or not str(turn["text"])[start:end].strip():
-            # noinspection PyProtectedMember
-            raise ValidationError(self.env._("Select a non-empty span of the captured turn in Unicode code points."))  # pyright: ignore[reportUnknownMemberType]
-        super(Decision, self.sudo()).write(self._decision_values(turn_id, start, end, current_id))
-        return _open(self)
-
-
-class Answer(models.TransientModel):
-    _name = "launchplane.answer"
-    _description = "Answer a question"
-
-    question_id = fields.Many2one("launchplane.question", required=True, ondelete="restrict")
-    question_number = fields.Integer(related="question_id.id", compute_sudo=False)
-    product_id = fields.Many2one(related="question_id.product_id", compute_sudo=False)
-    step = fields.Char(related="question_id.step", compute_sudo=False)
-    recommendation = fields.Text(related="question_id.recommendation", compute_sudo=False, groups=DIRECTOR)
-    current_id = fields.Many2one("launchplane.decision", ondelete="restrict")
-    proposal_id = fields.Many2one("launchplane.decision", ondelete="restrict")
-    version = fields.Char()
-    answer = fields.Char(trim=False)
-    reading = fields.Text(related="proposal_id.reading")
-    alternatives = fields.Text(related="proposal_id.alternatives", groups=DIRECTOR)
-    turn_id = fields.Many2one("launchplane.turn", groups=DIRECTOR, ondelete="restrict")
-    source = fields.Text(related="turn_id.text", groups=DIRECTOR)
-    context_text = fields.Text(related="turn_id.answered_text", groups=DIRECTOR)
-    span_start = fields.Integer(groups=DIRECTOR)
-    span_end = fields.Integer(groups=DIRECTOR)
-    preview = fields.Text(compute="_compute_preview", groups=DIRECTOR)
-
-    @api.onchange("turn_id")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
-    def _clear_span(self) -> None:
-        for row in self:
-            row.span_start = 0
-            row.span_end = 0
-
-    @api.depends("source", "span_start", "span_end")  # pyright: ignore[reportUntypedFunctionDecorator, reportUnknownMemberType]
-    def _compute_preview(self) -> None:
-        for row in self:
-            row.preview = str(row.source)[row.span_start : row.span_end] if row.source else False
-
-    def action_save(self) -> dict[str, Any]:
-        _director_session(self.env)
-        self.ensure_one()
-        question = records(self.env, Question).browse(self["question_id"].ids)
-        current_id: int | None = self["current_id"].id or None
-        if self["proposal_id"]:
-            proposal = records(self.env, Decision).browse(self["proposal_id"].ids)
-            version = self.version
-            if not self["turn_id"] or not isinstance(version, str) or not version:
-                # noinspection PyProtectedMember
-                raise ValidationError(self.env._("Select the captured turn and reopen any stale proposal."))  # pyright: ignore[reportUnknownMemberType]
-            return proposal.action_confirm(self["turn_id"].id, self.span_start, self.span_end, version, current_id)
-        if current_id:
-            return question.action_change_answer(self.answer, current_id)
-        return question.action_answer(self.answer)
+        if proposal:
+            super(Decision, proposal.sudo()).write(values)
+            return proposal
+        return super(Decision, self.sudo().with_context({})).create(values | {"question_id": question.ids[0]})  # pyright: ignore[reportUnknownMemberType]
 
 
 capture_route = partial(http.route, auth="bearer", bearer_scope="launchplane.capture")  # pyright: ignore[reportArgumentType]

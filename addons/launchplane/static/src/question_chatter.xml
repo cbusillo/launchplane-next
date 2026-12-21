@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <!-- A question has one way to write: a reply the seat reads. -->
+    <t t-name="launchplane.QuestionChatter" t-inherit="mail.Chatter" t-inherit-mode="extension">
+        <xpath expr="//button[hasclass('o-mail-Chatter-sendMessage')]" position="before">
+            <button t-if="this.state.thread.model === 'launchplane.question'" class="o-mail-Chatter-reply btn text-nowrap"
+                    t-att-class="this.state.composerType === 'message' ? 'btn-secondary active' : 'btn-primary'"
+                    t-att-disabled="!this.state.thread.canPostMessage" t-on-click="() => this.toggleComposer('message')">
+                Reply
+            </button>
+        </xpath>
+        <xpath expr="//button[hasclass('o-mail-Chatter-sendMessage')]" position="attributes">
+            <attribute name="t-if">this.state.thread.model !== 'launchplane.question'</attribute>
+        </xpath>
+        <xpath expr="//button[hasclass('o-mail-Chatter-sendInternal')]" position="attributes">
+            <attribute name="t-if">this.state.thread.model !== 'launchplane.question'</attribute>
+        </xpath>
+        <xpath expr="//button[hasclass('o-mail-Chatter-logNote')]" position="attributes">
+            <attribute name="t-if">this.state.thread.model !== 'launchplane.question'</attribute>
+        </xpath>
+    </t>
+</templates>

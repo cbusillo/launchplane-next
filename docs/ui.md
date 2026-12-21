@@ -15,6 +15,19 @@ The home screen is a dashboard, not a to-do list.
 
 The accepted mockup is revision 4 on the [Launchplane home mockups](https://claude.ai/artifact/2kB77Fh5Um8dHU6g2zRBny#artboard-A4Bad) canvas. Rows 1 to 4 there show what was tried and rejected.
 
+## A question for the Director
+
+The question page follows the shape the Director tried on December 21, 2026:
+
+- The product, the question as the title, why it matters, **Recommended:** and **If not:**.
+- Two buttons named by the seat, side by side and wrapping on a phone.
+- When the seat has a reading of what he wrote, his words, the reading, **That's right** and **Not quite** take the buttons' place.
+- After he writes back, one line says the question returns when the seat replies. After an answer, **You answered:** and links to change it.
+- A small gray line with the seat, the question number and the date.
+- The conversation below with one **Reply** button. This page has no note, activity or planned activities. An XML extension of the chatter template hides the other buttons for this model only. It adds no JavaScript.
+
+**Needs you**, **With a seat** and **Answered** are native lists that show product, question and since when. On a phone they show cards.
+
 ## Rules
 
 1. **Color only where there is news.** A healthy cell is a small dot and a label; a healthy screen is quiet. Severity colors:
