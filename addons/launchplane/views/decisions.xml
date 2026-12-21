@@ -30,7 +30,7 @@
     <record id="view_question_form" model="ir.ui.view">
         <field name="model">launchplane.question</field>
         <field name="arch" type="xml">
-            <form create="false" edit="false" delete="false" duplicate="false">
+            <form create="false" edit="false" delete="false" duplicate="false" disable_autofocus="1">
                 <field name="waiting_on" invisible="1"/>
                 <field name="current_id" invisible="1"/>
                 <field name="reading_id" invisible="1"/>
@@ -110,7 +110,9 @@
         <field name="domain">[('waiting_on', '=', 'answered')]</field>
         <field name="path">launchplane-answered</field>
     </record>
-    <menuitem id="menu_needs_you" parent="menu_launchplane" action="action_needs_you" groups="group_director" sequence="2"/>
-    <menuitem id="menu_with_a_seat" parent="menu_launchplane" action="action_with_a_seat" groups="group_director" sequence="3"/>
-    <menuitem id="menu_answered" parent="menu_launchplane" action="action_answered" groups="group_director" sequence="3"/>
+    <menuitem id="menu_questions" name="Questions" parent="menu_launchplane" groups="group_director" sequence="2">
+        <menuitem id="menu_needs_you" action="action_needs_you" sequence="1"/>
+        <menuitem id="menu_with_a_seat" action="action_with_a_seat" sequence="2"/>
+        <menuitem id="menu_answered" action="action_answered" sequence="3"/>
+    </menuitem>
 </odoo>

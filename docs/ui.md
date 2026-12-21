@@ -26,7 +26,9 @@ The question page follows the shape the Director tried on December 21, 2026:
 - A small gray line with the seat, the question number and the date.
 - The conversation below with one **Reply** button. This page has no note, activity or planned activities. An XML extension of the chatter template hides the other buttons for this model only. It adds no JavaScript.
 
-**Needs you**, **With a seat** and **Answered** are native lists that show product, question and since when. On a phone they show cards.
+One **Questions** menu holds **Needs you**, **With a seat** and **Answered**. Odoo's top bar opens a menu with entries as a dropdown, so Needs you is its first entry and Home links straight to it. Each is a native list showing product, question and since when. On a phone they show cards.
+
+The page focuses no button when it opens. Odoo's read-only forms otherwise focus the first primary button, which draws its focus ring before anyone touches it.
 
 ## Rules
 
