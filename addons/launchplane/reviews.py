@@ -87,13 +87,11 @@ class ReleaseReview(models.Model):
         if not accepting and records(self.env, MoveRequest).search_count(
             [
                 ("product_id", "=", self["product_id"].id),
-                "|",
-                ("release_review_id", "!=", False),
-                ("rollback_to_id", "!=", False),
+                ("id", ">", self["baseline_id"].id),
                 ("build", "=", self.build),
                 "|",
-                ("release_review_id", "=", False),
-                ("release_review_id.production_use", "!=", PRELAUNCH),
+                ("release_review_id.production_use", "in", [FIRST_LIVE_RELEASE, LIVE]),
+                ("rollback_to_id", "!=", False),
                 "|",
                 ("release_switch_sent", "=", True),
                 ("release_verdict", "=", "committed"),
