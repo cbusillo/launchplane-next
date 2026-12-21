@@ -80,18 +80,13 @@ class Carries(Protocol):
     def copy(self, product: str, lane: str, generation: str, witness: Witness, /) -> steps.CopyResult: ...
 
 
-# How a call came out, before it is written. `verdict` is the gate's verdict the call itself ended on: committed for a
-# switch finished, abandoned for a cancel put back or one that could not be. With none the ending is no release, and is
-# written only once the gate has confirmed that. `left_open` is a call that learned nothing to end on.
 @dataclass(frozen=True)
 class Ending:
     stands: Stands
     answer: BaseModel | None = None
     error: str | None = None
     verdict: Verdict = Verdict.NONE
-    left_open: bool = False
-    needs_operator: bool = False
-    waiting_for: str | None = None
+    wait: Exception | None = None
     # A database server refused to remove a login. The request ends on that, and the removal is not sent again.
     write_refused: bool = False
 
@@ -390,33 +385,36 @@ class Worker:
             ),
         )
 
-    # One round of any request: the call, then for a move the gate's word on its ending, then the record. A move's ending
-    # that is no release is written once the attempt is fenced with no verdict and, where it failed, what the release made
-    # is cleaned up and read to be gone. False is another round: the record holds a cancel the gate had not decided, and now has.
+    def fenced_ending(self, request: Request, attempt: int, witness: Witness, ending: Ending) -> Ending:
+        if ending.wait:
+            return ending
+        lane = (request.product, request.lane, request.generation, attempt)
+        try:
+            verdict = self.lanes.fence(*lane).verdict
+            if verdict is Verdict.NONE and ending.stands is Stands.FAILED:
+                return self.cleaned_up(request.id, ending, lane, witness)
+        except STOPPED as error:
+            why = f"{ending.error or 'It was done.'} It is not ended yet: {error}"
+            return replace(ending, wait=error, error=why)
+        if verdict is Verdict.COMMITTED and ending.stands is Stands.FAILED:
+            return replace(ending, verdict=verdict)
+        if verdict is not Verdict.NONE and not ending.write_refused:
+            why = f"The gate answers {verdict} for this release, so it is not ended on: {ending.error or 'done'}"
+            return replace(ending, wait=Waiting(why), error=why)
+        return replace(ending, verdict=verdict)
+
     def ended_or_left_open(self, request: Request, attempt: int, witness: Witness, again: bool) -> bool:
         came_to = self.ending_of(request, attempt, witness, again)
-        if came_to.left_open:
+        if came_to.verdict is Verdict.NONE and request.work.switches_route:
+            came_to = self.fenced_ending(request, attempt, witness, came_to)
+        if wait := came_to.wait:
             self.record.leave_open(
-                attempt, came_to.error or "", needs_operator=came_to.needs_operator, waiting_for=came_to.waiting_for
+                attempt,
+                came_to.error or "",
+                needs_operator=isinstance(wait, NeedsOperator),
+                waiting_for=wait.actor if isinstance(wait, RefreshWaiting) else None,
             )
             return True
-        if came_to.verdict is Verdict.NONE and request.work.switches_route:
-            lane = (request.product, request.lane, request.generation, attempt)
-            try:
-                fenced = self.lanes.fence(*lane).verdict
-                if fenced is Verdict.NONE and came_to.stands is Stands.FAILED:
-                    came_to = self.cleaned_up(request.id, came_to, lane, witness)
-            except STOPPED as error:
-                return self.left_open(
-                    attempt,
-                    f"{came_to.error or 'It was done.'} It is not ended yet: {error}",
-                    needs_operator=isinstance(error, NeedsOperator),
-                    waiting_for=error.actor if isinstance(error, RefreshWaiting) else None,
-                )
-            came_to = replace(came_to, verdict=fenced)
-            if fenced is not Verdict.NONE and not came_to.write_refused:
-                why = f"The gate answers {fenced} for this release, so it is not ended on: {came_to.error or 'done'}"
-                return self.left_open(attempt, why)
         kept = self.record.read(request.id) if (came_to.stands, came_to.answer) == (Stands.FAILED, None) else None
         error = came_to.error if kept is None else f"{came_to.error}{kept.commands_said()}"
         # The account is built here and nowhere else, once cleaning up has written its lines.
@@ -452,16 +450,11 @@ class Worker:
         try:
             too_late = self.lanes.abandon(request.product, request.lane, request.generation)
         except HOST_UNREAD as error:
-            return self.left_open(attempt, f"A cancel is on record and the gate could not be asked about it: {error}")
+            self.record.leave_open(attempt, f"A cancel is on record and the gate could not be asked about it: {error}")
+            return True
         if too_late is not None:
             self.record.refuse_cancel(request.id, too_late)
         return False
-
-    # No ending is written. The request is taken up again by itself, after a while and
-    # ahead of newer work on its lane, which stays this worker's until then.
-    def left_open(self, attempt: int, why: str, *, needs_operator: bool = False, waiting_for: str | None = None) -> bool:
-        self.record.leave_open(attempt, why, needs_operator=needs_operator, waiting_for=waiting_for)
-        return True
 
     def ending_of(self, request: Request, attempt: int, witness: Witness, again: bool) -> Ending:
         try:
@@ -480,18 +473,10 @@ class Worker:
         except CouldNotPutBack as error:
             return Ending(Stands.FAILED, error=str(error), verdict=Verdict.ABANDONED)
         except STOPPED as error:
-            # A call that could not reach the host, was told to wait, or ran out of steps has learned nothing to end on.
-            # A refusal the host answered with is an answer.
-            unsure = isinstance(error, (Waiting, *HOST_UNREAD)) and not isinstance(error, ContainerHostRefused)
-            why = str(error) if unsure else f"{request.attempted()} stopped, and is safe to ask again: {error}"
-            return Ending(
-                Stands.FAILED,
-                error=why,
-                left_open=unsure,
-                needs_operator=isinstance(error, NeedsOperator),
-                waiting_for=error.actor if isinstance(error, RefreshWaiting) else None,
-                write_refused=isinstance(error, LoginRemovalRefused),
-            )
+            if isinstance(error, (Waiting, *HOST_UNREAD)) and not isinstance(error, ContainerHostRefused):
+                return Ending(Stands.FAILED, error=str(error), wait=error)
+            why = f"{request.attempted()} stopped: {error}"
+            return Ending(Stands.FAILED, error=why, write_refused=isinstance(error, LoginRemovalRefused))
         # Neither is the request's own failure: it stays working, and is taken up again as interrupted.
         except Interrupted, RecordError:
             raise
@@ -502,7 +487,7 @@ class Worker:
                 cleaned(request.attempted(), secrets),
                 cleaned(traceback.format_exc(), secrets),
             )
-            why = f"{request.attempted()} failed in a way Launchplane does not know, and is safe to ask again: {error!r}"
+            why = f"{request.attempted()} failed in a way Launchplane does not know: {error!r}"
             return Ending(Stands.FAILED, error=why)
         if isinstance(answer, RetireResult):
             return retirement_ending(answer, request.delete_data_set, self.record.read(request.id))

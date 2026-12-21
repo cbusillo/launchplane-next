@@ -1061,14 +1061,9 @@ class BedLanes(Lanes):
                 removed = self.scratch.discard_restores(product, lane, generation)
                 if cancelled is not None:
                     cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
-        self.check_refreshed_route(request, result, witness)
-        return result
-
-    def check_refreshed_route(self, request: Request, result: MoveResult, witness: Witness) -> None:
-        if result.outcome == Outcome.PUBLIC_CHECK_FAILED:
-            raise NeedsOperator(result.error or "Testing's new route has not yet passed its public check.")
         if result.outcome == Outcome.SWITCHED:
             self.confirm_refresh(request, result, witness)
+        return result
 
     def check_refresh_source(self, request: Request, description: Product, reading: LaneReading) -> None:
         self.check_hold(request, self.store.refresh_hold(request.generation))
@@ -1110,12 +1105,12 @@ class BedLanes(Lanes):
         lane = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane)
         active = lane.active
         if active is None or active.data_set != result.data_set:
-            raise NeedsOperator("Testing's new route could not be confirmed before retiring displaced data.")
+            raise Stopped(f"Testing's new route could not be confirmed. The displaced data set {name} was kept.")
         found = lane.data_set(name)
         if found is None:
             return
         if any(part.data_set == name for part in (*lane.instances, *lane.background_services)):
-            raise NeedsOperator("A part still uses the displaced testing data. Retiring it is next.")
+            raise Stopped(f"A part still uses the displaced testing data set {name}. It was kept.")
         witness.hold()
         try:
             storage = self.scratch.lane_storage()
@@ -1127,21 +1122,23 @@ class BedLanes(Lanes):
                 self.refuse_to_take_from_visitors(DeleteDataSet(found))
                 self.scratch.delete_data_set(found, automatic=True)
         except ContainerHostError as error:
-            raise NeedsOperator(f"Testing serves its new data. Displaced data could not be retired or secured: {error}") from error
+            raise Stopped(
+                f"Testing serves its new data. Displaced data set {name} could not be retired or secured: {error}"
+            ) from error
 
     def confirm_refresh(self, request: Request, result: MoveResult, witness: Witness) -> None:
         lane = self.scratch.read_for_move((request.product, request.lane))
         pair = next((each for each in lane.data_sets if each.data_set == result.data_set), None)
         if pair is None or pair.generation != request.generation or request.product_id is None:
-            raise NeedsOperator("Could not identify the testing copy that received visitors.")
+            raise Stopped("Could not identify the testing copy that received visitors.")
         storage = self.scratch.lane_storage()
         replica = storage.restored_snapshot(pair.data_set)
         if replica is None or not replica.received or replica.facts.registration != request.product_id:
-            raise NeedsOperator("Could not verify which replica supplied the testing copy that received visitors.")
+            raise Stopped("Could not verify which replica supplied the testing copy that received visitors.")
         if not (self.store.can_use_replica(request.product_id, replica) or self.store.restore_failed(request.product_id, replica)):
-            raise NeedsOperator("The replica that supplied the testing copy no longer has a verified receipt.")
-        self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
+            raise Stopped("The replica that supplied the testing copy no longer has a verified receipt.")
         self.finish_displaced(request, result, witness)
+        self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
         registration = request.product_id

@@ -29,10 +29,11 @@ from launchplane.instance import (
     WrittenRoute,
     web_address_of,
 )
-from launchplane.judge import Condition
+from launchplane.judge import Condition, Work
 from launchplane.plan import FreshNames, Move, lane_data_set
 from launchplane.product import BackgroundService, Database, Product
 from launchplane.proxy import CheckFailed
+from launchplane.record import Stands
 from launchplane.steps import CloneDataSet, Outcome, Stop, Update
 from launchplane.telling import NOBODY, Witness
 from launchplane.test_settings import TestingPolicy as Policy
@@ -777,12 +778,23 @@ def test_failed_release_check_reopens_only_the_checked_previous_instance(fallbac
         )
 
     if fallback in {"unbound", "storage"}:
-        with pytest.raises(NeedsOperator):
-            release()
+        request = Mock(work=Work.MOVE, product=target.product, lane=target.lane, build=target.build, generation=GENERATION)
+        record = Mock()
+        worker = Worker(record, lanes, Mock())
+
+        def recover(*_args: object) -> steps.MoveResult:
+            return release()
+
+        with patch.object(lanes, "move", side_effect=recover):
+            assert worker.ended_or_left_open(request, 1, first(), again=False)
+        record.end.assert_not_called()
+        assert record.leave_open.call_args.kwargs["needs_operator"]
         assert proxy.loaded_to(initial.web_address) == BACK_SOON
         assert old not in checked
         assert proxy.gate.verdict(initial.web_address, GENERATION).verdict is Verdict.COMMITTED
-        return
+        proxy.host.data_sets.clear()
+        bound = proxy.host.instances[old]
+        interrupted = True
 
     if fallback == "interrupted":
         with pytest.raises(LaunchplaneKilled):
@@ -1496,14 +1508,55 @@ def next_attempt(told: list[tuple[str, str | None]], *, stopped_part: str = "", 
         return worker.witness_of(Mock(id=1, generation=GENERATION), 2, lambda: True, again=True)
 
 
-def test_a_switched_bot_release_restarts_its_earlier_bot_once_and_then_waits_for_the_director() -> None:
+def assert_failed_switch(lanes: Lanes, target: LaneBuild, by: Witness) -> None:
+    request = Mock(work=Work.MOVE, product=target.product, lane=target.lane, build=target.build, generation=by.generation)
+    record = Mock()
+    record.read.return_value = None
+    worker = Worker(record, lanes, Mock())
+    assert worker.ended_or_left_open(request, by.attempt, by, again=True)
+    assert not record.leave_open.called, record.leave_open.call_args
+    record.end.assert_called_once()
+    assert record.end.call_args.kwargs["decided"] is Verdict.COMMITTED
+    assert record.end.call_args.args[1] is Stands.FAILED
+    assert record.end.call_args.args[3]
+
+
+def test_a_crashing_service_ends_the_switch_and_allows_another_build() -> None:
+    lanes, proxy, old = serving(product=Product(background_service=BackgroundService(command=["work"])))
+    proxy.host.background_services_that_stop.add(BUILD_B.build)
+    assert_failed_switch(lanes, BUILD_B, first())
+    assert proxy.loaded_to(WEB_ADDRESS) != old
+    assert lanes.move(BUILD_A, LATER, 3).outcome is Outcome.SWITCHED
+
+
+@pytest.mark.parametrize("problem", ["settings", "missing", "stopped"])
+def test_failure_on_resuming_a_switch_ends_the_request_without_touching_the_lane(problem: str) -> None:
+    lanes, proxy, old = serving(product=Product())
+    if problem == "missing":
+        del proxy.host.instances[old]
+    elif problem == "settings":
+        lanes.read_product = Mock(return_value=selected_testing_service())
+    else:
+        proxy.host.instances[old] = proxy.host.instances[old].model_copy(update={"state": STOPPED})
+    assert_failed_switch(lanes, BUILD_A, Witness(generation=EARLIER, attempt=2))
+    assert not proxy.host.actions
+
+
+def test_a_switched_bot_release_ends_after_one_failed_restart() -> None:
     proxy, old, release = switched_bot_release(earlier_fails=True)
     told: list[tuple[str, str | None]] = []
     with pytest.raises(Waiting):
         release(1, Witness(generation=GENERATION, attempt=1, tell=lambda did, error: told.append((did, error))))
     assert proxy.host.actions.count(f"start {old}") == 1
-    with pytest.raises(NeedsOperator, match="Discord session"):
-        release(2, next_attempt(told, stopped_part=old, started_part=old))
+    lanes = lanes_on(proxy)
+    target = BUILD_A.model_copy(update={"lane": "production", "build": "bot:two"})
+    retry = next_attempt(told, stopped_part=old, started_part=old)
+
+    def recover(*_args: object) -> steps.MoveResult:
+        return release(2, retry)
+
+    with patch.object(lanes, "move", side_effect=recover):
+        assert_failed_switch(lanes, target, retry)
     assert proxy.host.actions.count(f"start {old}") == 1
     assert proxy.host.instances[old].state is STOPPED
 
@@ -1529,7 +1582,7 @@ def test_an_earlier_bot_left_running_before_its_check_is_still_restarted_only_on
 
     with pytest.raises(Waiting):
         release(2, replace(next_attempt([], stopped_part=old, started_part=old), tell=keep))
-    with pytest.raises(NeedsOperator, match="Discord session"):
+    with pytest.raises(Stopped):
         release(3, next_attempt(told, stopped_part=old, started_part=old))
     assert proxy.host.actions.count(f"start {old}") == 1
 

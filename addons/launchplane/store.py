@@ -601,14 +601,20 @@ class RequestStore:
         )
 
     @staticmethod
-    def checked_data(row: MoveRequest) -> str | None:
+    def production_switch(row: MoveRequest, stands: Stands) -> bool:
+        return (row.lane, row.work, row.stands, row.release_verdict) == ("production", Work.MOVE, stands, Verdict.COMMITTED)
+
+    @classmethod
+    def check_source(cls, row: MoveRequest) -> None:
+        if not cls.production_switch(row, Stands.FAILED):
+            cls.checked_data(row)
+
+    @classmethod
+    def checked_data(cls, row: MoveRequest) -> str | None:
         answer: dict[str, Any] = row["answer"] or {}
         data_set = answer.get("data_set")
         if (
-            row.lane != "production"
-            or row.work != Work.MOVE
-            or row.stands != Stands.DONE
-            or row.release_verdict != Verdict.COMMITTED
+            not cls.production_switch(row, Stands.DONE)
             or answer.get("outcome") != Outcome.SWITCHED
             or answer.get("build") != row.build
         ):
@@ -653,7 +659,7 @@ class RequestStore:
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
                 break
-            cls.checked_data(previous)
+            cls.check_source(previous)
             if target != previous:
                 cls.checked_data(target)
             review = cls.review_binding(target)
@@ -663,10 +669,8 @@ class RequestStore:
                 break
             if review["client_id"] != client:
                 break
-            if review.decision == "accept":
+            if target.stands == Stands.DONE and review.decision == "accept":
                 return target
-            if not review.temporary_hotfix:
-                break
             previous = cls.release_baseline(previous, review)
         raise Refused(missing_acceptance)
 
@@ -685,7 +689,7 @@ class RequestStore:
 
     @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
-        cls.checked_data(original)
+        cls.check_source(original)
         original = cls.settings_origin(original)
         review = cls.review_binding(original)
         return cls.checked_acceptance(cls.release_baseline(original, review))
@@ -693,7 +697,7 @@ class RequestStore:
     @classmethod
     def settings_origin(cls, row: MoveRequest) -> MoveRequest:
         while source := row["settings_source_id"]:
-            cls.checked_data(row)
+            cls.check_source(row)
             if source.ids[0] >= row.ids[0] or source["product_id"] != row["product_id"] or source.build != row.build:
                 raise Refused("The bot settings request does not match its production build.")
             row = source
@@ -721,7 +725,7 @@ class RequestStore:
             lock_lane(env, name, "production")
             if not source or source["product_id"] != product:
                 raise Refused("Name the currently serving production request for this product.")
-            self.checked_data(source)
+            self.check_source(source)
             if self.checked_acceptance(source).build != source.build:
                 raise Refused("Resolve the temporary hotfix before changing its private settings.")
             description = product_description(source["accepted_description"])
@@ -772,7 +776,7 @@ class RequestStore:
             or not isinstance(asked := row["create_date"], datetime)
         ):
             raise Refused("The bot settings request no longer matches its production build.")
-        cls.checked_data(original)
+        cls.check_source(original)
         description = product_description(row["accepted_description"])
         earlier = product_description(original["accepted_description"])
         if (

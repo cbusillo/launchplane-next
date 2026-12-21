@@ -506,9 +506,6 @@ def background_service_step(move: Move, serving: RunningInstance, use: DataSetUs
     return AwaitBackgroundService(own.container) if watched else Retire(own.container)
 
 
-# Around the instance that serves: first no background service of another instance, since only one of a lane runs at a
-# time, then its own, and only then no other instance. Then the answer. A committed release has one answer, so what
-# would fail another move stops this one where it is, to be taken up again.
 def public_failure(move: Move, serving: RunningInstance) -> Step[MoveResult] | None:
     if failure := move.lane.web_address_failure:
         if failure.unconfirmed:
