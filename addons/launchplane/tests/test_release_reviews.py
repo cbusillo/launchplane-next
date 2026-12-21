@@ -4494,6 +4494,13 @@ class TestReleaseReviews(HttpCase):
             self.assertNotEqual(new_review, review)
             self.assertFalse(new_review.decision)
 
+        self._sign_in(self.client)
+        with patch.object(release_reviews, "call_operation", self._socket):
+            rejected = self._post("reject", number=new_review.ids[0], reason="Keep the restored build")
+        self.assertEqual(rejected.status_code, 200, rejected.text)
+        self.assertEqual(new_review.decision, "reject")
+        self.assertEqual(review.decision, "accept")
+
     def test_rollback_stops_and_names_the_director_when_the_earlier_build_fails_on_current_data(self) -> None:
         fixture = self._rollback_fixture()
         with cast(TestCase, self).assertRaisesRegex(Refused, escape(NO_EARLIER_ACCEPTANCE)):
