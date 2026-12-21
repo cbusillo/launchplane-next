@@ -667,12 +667,11 @@ def completed(model: MoveRequest, product: Product, lane: str, generation: str) 
             ("product_id", "=", product.id),
             ("lane", "=", lane),
             ("generation", "=", generation),
-            ("stands", "=", Stands.DONE.value),
             ("work", "in", [Work.MOVE.value, Work.REFRESH.value]),
         ],
         limit=1,
     )
-    if not row:
+    if not row or (row.stands != Stands.DONE and not RequestStore.failed_switch(row)):
         raise Refused(f"The serving {lane} build has no completed move record.")
     return row
 

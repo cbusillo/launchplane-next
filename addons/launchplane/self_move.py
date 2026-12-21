@@ -1078,14 +1078,9 @@ class BedLanes(Lanes):
                 removed = self.scratch.discard_restores(product, lane, generation)
                 if cancelled is not None:
                     cancelled.put_back.data_sets_kept = [name for name in cancelled.put_back.data_sets_kept if name not in removed]
-        self.check_refreshed_route(request, result, witness)
-        return result
-
-    def check_refreshed_route(self, request: Request, result: MoveResult, witness: Witness) -> None:
-        if result.outcome == Outcome.PUBLIC_CHECK_FAILED:
-            raise NeedsOperator(result.error or "Testing's new route has not yet passed its public check.")
         if result.outcome == Outcome.SWITCHED:
             self.confirm_refresh(request, result, witness)
+        return result
 
     def check_refresh_source(self, request: Request, description: Product, reading: LaneReading) -> None:
         self.check_hold(request, self.store.refresh_hold(request.generation))
@@ -1133,7 +1128,7 @@ class BedLanes(Lanes):
         if found is None:
             return
         if any(part.data_set == name for part in (*lane.instances, *lane.background_services)):
-            raise NeedsOperator("A part still uses the displaced testing data. Retiring it is next.")
+            raise NeedsOperator("A part still uses the displaced testing data. It was kept.")
         witness.hold()
         try:
             storage = self.scratch.lane_storage()
@@ -1158,8 +1153,8 @@ class BedLanes(Lanes):
             raise NeedsOperator("Could not verify which replica supplied the testing copy that received visitors.")
         if not (self.store.can_use_replica(request.product_id, replica) or self.store.restore_failed(request.product_id, replica)):
             raise NeedsOperator("The replica that supplied the testing copy no longer has a verified receipt.")
-        self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
         self.finish_displaced(request, result, witness)
+        self.store.checked_replica(request.product_id, replica, build=result.build, data_set=result.data_set)
 
     def backup_for_refresh(self, request: Request, witness: Witness) -> Snapshot:
         registration = request.product_id

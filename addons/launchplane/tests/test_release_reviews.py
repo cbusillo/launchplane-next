@@ -56,7 +56,7 @@ from launchplane.proxy import route_text
 from launchplane.record import RELEASE_HELD, Asked, Gate, Held, Interrupted, RecordError, Refused, Stands, key_digest, put_back_told
 from launchplane.secret_boundary import JsonValue
 from launchplane.sizing import SIZE_SETTING
-from launchplane.steps import Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Switch, Switched
+from launchplane.steps import MoveResult, Outcome, PrepareBuild, PutBack, RestoreDataSet, RetireOutcome, Switch, Switched
 from launchplane.telling import NOBODY, Witness
 from launchplane.worker import Worker, of_every_attempt
 
@@ -936,6 +936,89 @@ class TestReleaseReviews(HttpCase):
             decided=Verdict.COMMITTED,
         )
         self.assertIn(str(released.generation), self.store.ended_first_releases(self.product.ids[0]))
+
+    def test_switched_refresh_failures_free_testing_without_certifying_the_copy(self) -> None:
+        for problem in ("public", "copy", "source", "receipt", "route", "busy", "delete"):
+            with self.subTest(problem=problem), self.env.cr.savepoint():
+                row = self._testing_request(BUILD, refresh=True)
+                taken = self.store.take_up(row.ids[0])
+                if taken is None:
+                    raise AssertionError("The refresh could not start.")
+                request = requests.as_request(row)
+                lanes = object.__new__(BedLanes)
+                lanes.store = self.store
+                host = lanes.scratch = Mock()
+                host.secrets_seen.return_value = frozenset()
+                storage = host.lane_storage.return_value
+                storage.is_kept.return_value = False
+                storage.restored_snapshot.return_value = None if problem == "source" else self.proof.snapshot
+                pair = Mock(data_set="new", generation=request.generation)
+                host.read_for_move.return_value.data_sets = [] if problem == "copy" else [pair]
+                if problem == "delete":
+                    host.delete_data_set.side_effect = ContainerHostError("fixture delete failed")
+                gate = Mock()
+                gate.verdict.return_value.verdict = gate.fence.return_value.verdict = Verdict.COMMITTED
+                result = MoveResult(
+                    product=request.product,
+                    lane=request.lane,
+                    build=BUILD,
+                    web_address="testing.example",
+                    outcome=Outcome.PUBLIC_CHECK_FAILED if problem == "public" else Outcome.SWITCHED,
+                    error="fixture public failure" if problem == "public" else None,
+                    container_receiving_visitors="replacement",
+                    data_set="new",
+                )
+                reading = Mock()
+                lane = reading.lane.return_value
+                lane.active.build = BUILD
+                lane.active.data_set = "old" if problem == "route" else "new"
+                lane.instances = [lane.active]
+                lane.background_services = [Mock(data_set="old")] if problem == "busy" else []
+                with (
+                    patch.object(lanes, "gate", return_value=gate),
+                    patch.object(lanes, "read", return_value=reading),
+                    patch.object(lanes, "operation_product", return_value=self.store.description(self.product)),
+                    patch.object(lanes, "restore_copy", return_value=result),
+                    patch.object(lanes, "refuse_to_take_from_visitors"),
+                    patch.object(self.store, "displaced_data", return_value="old"),
+                    patch.object(self.store, "refresh_hold", return_value=False),
+                    patch.object(self.store, "can_use_replica", return_value=problem != "receipt"),
+                    patch.object(self.store, "restore_failed", return_value=False),
+                    patch.object(self.store, "checked_replica") as certify,
+                ):
+                    worker = Worker(self.store, lanes, host)
+                    worker.ended_or_left_open(request, taken.attempt, NOBODY, again=False)
+                row.invalidate_recordset()
+                self.assertEqual((row.stands, row.release_verdict), (Stands.FAILED, Verdict.COMMITTED))
+                self.assertTrue(row.error)
+                self.assertEqual(host.delete_data_set.call_count, int(problem == "delete"))
+                host.discard_restores.assert_not_called()
+                certify.assert_not_called()
+                with cast(TestCase, self).assertRaises(Refused):
+                    release_reviews.completed(row, self.product, "testing", request.generation)
+
+    def test_a_failed_serving_release_can_be_rolled_back_to_the_verified_build(self) -> None:
+        fixture = self._rollback_fixture()
+        fixture.original.record_end(Stands.FAILED, {"answer": False})
+        director = self._director()
+        with patch.object(rollback, "observe", return_value=fixture.reading):
+            reply = rollback.admit_rollback(self.env, str(self.product.name), fixture.original.ids[0], "repair", director.ids[0])
+        self.assertEqual(reply.status, 202)
+        row = records(self.env, MoveRequest).search([("rollback_of_id", "=", fixture.original.id)])
+        self.assertEqual(row["rollback_to_id"], fixture.target)
+        self.assertIsNotNone(self.store.accepted_release(str(row.generation)))
+
+    def test_a_failed_serving_release_allows_a_fix_and_is_never_the_hotfix_fallback(self) -> None:
+        fixture = self._rollback_fixture()
+        fixture.original.record_end(Stands.FAILED, {"answer": False})
+        reading = fixture.reading
+        director = self._director()
+        with cast(TestCase, self).assertRaises(Refused):
+            self.store.checked_data(fixture.original)
+        self.assertEqual(release_reviews.review_baseline(self.env, self.product, reading, False), fixture.original)
+        reply = hotfix.keep_hotfix(reading, "Repair", "hotfix", director.ids[0])
+        self.assertEqual(reply.status, 202)
+        self.assertEqual(self.store.checked_acceptance(fixture.original), fixture.target)
 
     def test_refresh_keeps_testing_when_prelaunch_production_has_no_data(self) -> None:
         self.product.sudo().write({"production_use": PRELAUNCH, "description": ODOO_DESCRIPTION})

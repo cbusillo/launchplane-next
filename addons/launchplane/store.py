@@ -636,6 +636,15 @@ class RequestStore:
         )
 
     @staticmethod
+    def failed_switch(row: MoveRequest) -> bool:
+        return (
+            row.lane == "production"
+            and row.work == Work.MOVE
+            and row.stands == Stands.FAILED
+            and row.release_verdict == Verdict.COMMITTED
+        )
+
+    @staticmethod
     def checked_data(row: MoveRequest) -> str | None:
         answer: dict[str, Any] = row["answer"] or {}
         data_set = answer.get("data_set")
@@ -688,7 +697,9 @@ class RequestStore:
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
                 break
-            cls.checked_data(previous)
+            failed = target == previous and cls.failed_switch(previous)
+            if not failed:
+                cls.checked_data(previous)
             if target != previous:
                 cls.checked_data(target)
             review = cls.review_binding(target)
@@ -698,10 +709,8 @@ class RequestStore:
                 break
             if review["client_id"] != client:
                 break
-            if review.decision == "accept":
+            if not failed and review.decision == "accept":
                 return target
-            if not review.temporary_hotfix:
-                break
             previous = cls.release_baseline(previous, review)
         raise Refused(missing_acceptance)
 
@@ -720,7 +729,8 @@ class RequestStore:
 
     @classmethod
     def rollback_target(cls, original: MoveRequest) -> MoveRequest:
-        cls.checked_data(original)
+        if not cls.failed_switch(original):
+            cls.checked_data(original)
         original = cls.settings_origin(original)
         review = cls.review_binding(original)
         return cls.checked_acceptance(cls.release_baseline(original, review))

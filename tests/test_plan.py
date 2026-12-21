@@ -327,7 +327,7 @@ def test_a_cancel_asked_while_the_proxy_is_down_starts_it_first_since_the_gate_i
     assert decide_move(a_move(judged, (), NO_VERDICT, Product()), Cancel()) == StartProxy()
 
 
-def test_a_background_service_that_does_not_stay_up_under_a_committed_release_stops_it_and_never_answers_failed() -> None:
+def test_a_background_service_that_does_not_stay_up_stops_the_committed_move_with_the_reason() -> None:
     refused = BackgroundServiceRefused("new-background-service", "The background service new-background-service is not running.")
     judged = Given((NEW_ON_D1,), SERVING_NEW, (STOPPED_NEW_BACKGROUND_SERVICE,), (D1,)).judged(Work.MOVE)
     step = decide_move(a_move(judged, (STARTED_NEW_BACKGROUND_SERVICE, refused), COMMITTED_TO_NEW, WITH_DATA))
