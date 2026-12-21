@@ -697,7 +697,7 @@ class RequestStore:
             target = previous["rollback_to_id"] or previous
             if not target["release_review_id"]:
                 break
-            failed = target == previous and cls.failed_switch(previous)
+            failed = not previous["rollback_to_id"] and cls.failed_switch(previous)
             if not failed:
                 cls.checked_data(previous)
             if target != previous:
