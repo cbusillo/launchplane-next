@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from itertools import chain, repeat
 from unittest.mock import Mock, patch
 
 import pytest
@@ -422,17 +423,8 @@ def test_an_unknown_error_on_a_switched_lane_gets_one_fresh_read_even_after_an_e
     worker, record = switch_worker(lanes)
     failure = RuntimeError("unexpected read failure")
     target = lanes.move(BUILD_B, GENERATION, 1).container_receiving_visitors
-    read = proxy.read
-    reads = 0
-
-    def read_again() -> ProxySeen:
-        nonlocal reads
-        reads += 1
-        if reads == 1 or persistent:
-            raise failure
-        return read()
-
-    with patch.object(proxy, "read", side_effect=read_again):
+    replies = failure if persistent else chain([failure], repeat(proxy.read()))
+    with patch.object(proxy, "read", side_effect=replies) as reading:
         by = worker.witness_of(WORKING, 2, lambda: True, again=True)
         worker.ended_or_left_open(WORKING, 2, by, again=True)
     record.leave_open.assert_not_called()
@@ -440,7 +432,7 @@ def test_an_unknown_error_on_a_switched_lane_gets_one_fresh_read_even_after_an_e
     assert record.end.call_args.kwargs["decided"] is Verdict.COMMITTED
     _, stands, answer, error = record.end.call_args.args
     if persistent:
-        assert reads == 2
+        assert reading.call_count == 2
         assert stands is Stands.FAILED and str(failure) in error
     else:
         assert stands is Stands.DONE and answer["container_receiving_visitors"] == target
@@ -452,35 +444,34 @@ def test_rechecking_a_switch_keeps_the_changes_from_both_passes_in_order() -> No
     worker, record = switch_worker(lanes)
     attempt = Attempt(id=1, number=1, began_at=SINCE, ended_at=None, ended=None)
     kept = WORKING.model_copy(update={"attempts": [attempt], "events": []})
+    record.read.return_value = kept
     read = proxy.read
-    interrupted = False
+    fence = proxy.gate.fence
 
     def lose_read() -> ProxySeen:
-        nonlocal interrupted
-        if not interrupted and proxy.gate.of(GENERATION).committed:
-            interrupted = True
+        if not kept.events and proxy.gate.of(GENERATION).committed:
             _, did, sent = record.about_to.call_args.args
             _, _, outcome, error = record.complete.call_args.args
             kept.events.append(Event(id=1, at=SINCE, attempt=1, did=did, action=sent, outcome=outcome, error=error))
             raise RuntimeError("unexpected failure after the switch")
         return read()
 
-    def stop_proxy(_request: int) -> Kept:
-        if len(kept.events) == 1:
-            proxy.running = False
-        return kept
+    def stop_after_fence(address: str, generation: str, number: int) -> GateAnswer:
+        verdict = fence(address, generation, number)
+        proxy.running = False
+        return verdict
 
     def note(number: int, did: str, error: str | None) -> None:
-        if interrupted:
+        if kept.events:
             kept.events.append(Event(id=len(kept.events) + 1, at=SINCE, attempt=number, did=did, error=error))
 
-    record.read.side_effect = stop_proxy
     record.note.side_effect = note
-    with patch.object(proxy, "read", side_effect=lose_read):
+    with patch.object(proxy, "read", side_effect=lose_read), patch.object(proxy.gate, "fence", side_effect=stop_after_fence):
         by = worker.witness_of(WORKING, 1, lambda: True, again=False)
         worker.ended_or_left_open(WORKING, 1, by, again=False)
     _, stands, answer, _ = record.end.call_args.args
     assert stands is Stands.DONE
+    assert len(kept.events) >= 2
     assert answer["did"][:2] == [event.did for event in kept.events[:2]]
 
 
