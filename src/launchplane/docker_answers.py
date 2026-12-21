@@ -44,6 +44,7 @@ RELEASE_COPY_LABEL: Final = "launchplane.release-copy"
 GATEWAY_MODE_OPTION: Final = "com.docker.network.bridge.gateway_mode_ipv4"
 QUIET_GATEWAY_MODE: Final = "isolated"
 MOST_READS: Final = 3
+NO_REPLY: Final = (DockerException, requests.RequestException, ConnectionError, TimeoutError)
 
 type DockerState = Literal["created", "running", "paused", "restarting", "removing", "exited", "dead"]
 type Part = Literal["web", "update", "background-service", "database", "copier", "initializer"]
@@ -93,13 +94,18 @@ def observing() -> Generator[None]:
         raise ContainerHostError(str(error)) from error
 
 
+def refused_read(error: APIError) -> bool:
+    request = error.response.request if error.response is not None else None
+    return request is not None and request.method == "GET"
+
+
 @contextmanager
 def attempting(action: str, address: str) -> Generator[None]:
     try:
         yield
     except APIError as error:
         raise ContainerHostRefused(f"{action} on {address} was refused: {error}") from error
-    except (DockerException, requests.RequestException) as error:
+    except NO_REPLY as error:
         raise ContainerHostError(f"{action} on {address} failed: {error}") from error
 
 
@@ -111,14 +117,14 @@ def sent(by: Witness, verb: Verb, container: str, *, already: bool = False) -> G
         yield
     except APIError as error:
         # Docker's client reads a container back once Docker has made it. A refusal of that read is no answer to the make.
-        if verb == "make" and error.response is not None and error.response.request.method == "GET":
+        if verb == "make" and refused_read(error):
             answered(None, str(error))
             raise ContainerHostError(
                 f"Docker was sent the make of {container} and did not describe what it made: {error}"
             ) from error
         answered(Said.REFUSED, str(error))
         raise
-    except (DockerException, requests.RequestException) as error:
+    except NO_REPLY as error:
         answered(None, str(error))
         raise
     answered(Said.ALREADY if already else Said.CHANGED, None)
@@ -510,7 +516,12 @@ class CommandResult:
 
 
 def command_result(container: Container, command: list[str]) -> CommandResult:
-    result = container.exec_run(command)
+    try:
+        result = container.exec_run(command)
+    except APIError as error:
+        if not refused_read(error):
+            raise
+        raise ContainerHostError(f"Docker could not read the result of {command[0]} in {container.name}: {error}") from error
     exit_code, output = result.exit_code, result.output
     if exit_code is None or not isinstance(output, bytes):
         raise ContainerHostError(f"Running {command[0]} in {container.name} returned before the command finished.")

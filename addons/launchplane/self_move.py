@@ -23,6 +23,7 @@ from launchplane.act import (
     Take,
     Waiting,
     settle,
+    taken_and_told,
 )
 from launchplane.backup import BackupFacts, Snapshot
 from launchplane.bot_handoff import (
@@ -66,6 +67,7 @@ from launchplane.steps import (
     Cancel,
     CannotPutBack,
     DeleteDataSet,
+    EditRoute,
     FreshNames,
     Initialize,
     MaintenanceResult,
@@ -407,7 +409,7 @@ class BedLanes(Lanes):
         with connection.open(self.scratch) as source:
             lanes = Lanes(source, connection.proxy(source), self.store.product)
             address = web_address_of(target.product, target.lane)
-            if self.release_route(lanes, address, witness.generation, first=True)[1] is not Verdict.COMMITTED:
+            if self.release_verdict(lanes, address, witness, first=True) is not Verdict.COMMITTED:
                 return None
             lane = lanes.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
             return await_moved_backup(source, moved, lane, witness)
@@ -454,9 +456,9 @@ class BedLanes(Lanes):
                 moved=moved,
             )
             address = web_address_of(target.product, target.lane)
-            route, verdict = self.release_route(production, address, witness.generation, first=first)
+            verdict = self.release_verdict(production, address, witness, first=first)
             lane = production.read(Scope(lane=(target.product, target.lane), storage=False)).lane(target.product, target.lane)
-            serving, writes = self.original_release_instance(lane, route, verdict, witness, first=first)
+            serving, writes = self.original_release_instance(lane, verdict, witness, first=first)
             original = self.store.released_product(serving, proof.registration) if serving else None
             description = (
                 description.model_copy(update={"sizing": original.sizing})
@@ -468,7 +470,7 @@ class BedLanes(Lanes):
             wait, reopened = self.store.release_backup_wait(witness.generation)
             save_wait = partial(self.store.record_release_backup_wait, witness.attempt)
             capture = self.release_capture(witness, wait, reopened=reopened)
-            owns_maintenance = self.owns_maintenance(route, witness)
+            route = lane.route
 
             check_host_backup = release_backup_check(
                 lambda: self.check_release_backup(
@@ -482,7 +484,7 @@ class BedLanes(Lanes):
                     first_database=first and description.database is not None,
                     shared_bot_host=description.single_instance,
                     capture=capture,
-                    in_maintenance=owns_maintenance,
+                    in_maintenance=self.owns_maintenance(route, witness),
                 ),
                 save_wait,
                 # The ready notice follows this request's passing check. Checking again after the outside writer stops
@@ -658,7 +660,6 @@ class BedLanes(Lanes):
     def original_release_instance(
         self,
         lane: LaneReading,
-        route: LaneRoute,
         verdict: Verdict,
         witness: Witness,
         *,
@@ -673,14 +674,14 @@ class BedLanes(Lanes):
             witness.generation, active.container if verdict is Verdict.NONE and active else None
         )
         serving = active
-        if verdict is Verdict.COMMITTED or route.in_maintenance:
+        if verdict is Verdict.COMMITTED or lane.route.in_maintenance:
             candidates = [
                 part
                 for part in lane.instances
                 if part.container == original and part.generation != witness.generation and not part.is_update
             ]
             serving = candidates[0] if len(candidates) == 1 else None
-        if serving is None and verdict is not Verdict.COMMITTED and (route.in_maintenance or not witness.cancel_asked()):
+        if serving is None and verdict is not Verdict.COMMITTED and (lane.route.in_maintenance or not witness.cancel_asked()):
             raise NeedsOperator("The original instance could not be identified for recovery.")
         return serving, writes
 
@@ -696,13 +697,12 @@ class BedLanes(Lanes):
             self.require_invitation_backup(proof)
 
     @staticmethod
-    def release_route(production: Lanes, address: str, generation: str, *, first: bool = False) -> tuple[LaneRoute, Verdict]:
-        route = production.read(ROUTES_ONLY).proxy.route_of(address)
-        if not route.proxy_runs:
-            if first and route.file is None and route.loaded is None:
-                return route, Verdict.NONE
-            raise RefreshWaiting("Production's proxy is not answering.", "Production operator")
-        return route, production.proxy.gate.verdict(address, generation).verdict
+    def release_verdict(production: Lanes, address: str, witness: Witness, *, first: bool = False) -> Verdict:
+        if first:
+            route = production.read(ROUTES_ONLY).proxy.route_of(address)
+            if not route.proxy_runs and route.file is None and route.loaded is None:
+                return Verdict.NONE
+        return production.gate(witness).verdict(address, witness.generation).verdict
 
     def require_release_start(
         self, accepted: AcceptedRelease, serving: RunningInstance | None, generation: str, check_host_backup: Callable[[], None]
@@ -808,14 +808,19 @@ class BedLanes(Lanes):
 
     def move_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
         try:
-            if (
-                witness.cancel_asked()
-                and (result := self.cancel_unregistered_preview(target, generation, attempt, witness)) is not None
-            ):
-                return result
+            address = web_address_of(target.product, target.lane)
+            if witness.cancel_asked() and self.gate(witness).abandon(address, generation).verdict is Verdict.ABANDONED:
+                try:
+                    self.operation_product(target.product, generation)
+                except MissingProductRegistration:
+                    return self.put_back_preview(target, generation, attempt, witness)
+                except ProductError as error:
+                    raise CouldNotPutBack(str(error)) from error
             self.store.check_writer_host(target.product)
-            if not witness.cancel_asked() and (result := self.prepare_preview(target, generation, attempt, witness)) is not None:
-                return result
+            if not witness.cancel_asked():
+                lane = self.preview_lane(target, generation, witness)
+                if lane.is_unopened(generation) and (result := self.new_preview(target, generation, attempt, witness)):
+                    return result
             return super().move(target, generation, attempt, witness, recover_first=target.published)
         except (Cancelled, CouldNotPutBack) as error:
             removed, _ = self.discard_preview_restores(target.product, target.lane, generation, witness, putting_back=True)
@@ -849,40 +854,27 @@ class BedLanes(Lanes):
             removed = set()
         return removed, refusals
 
-    def cancel_unregistered_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
-        address = web_address_of(target.product, target.lane)
-        if self.gate(witness).abandon(address, generation).verdict is not Verdict.ABANDONED:
-            return None
-        try:
-            self.operation_product(target.product, generation)
-        except MissingProductRegistration:
-            return self.put_back_preview(target, generation, attempt, witness)
-        except ProductError as error:
-            raise NeedsOperator(str(error)) from error
-        return None
-
-    def prepare_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
-        route = self.preview_route(target, generation)
-        if route.file is None and route.loaded is None:
-            return self.new_preview(target, generation, attempt, witness)
-        return None
-
-    def preview_route(self, target: LaneBuild, generation: str) -> LaneRoute:
+    def preview_lane(self, target: LaneBuild, generation: str, witness: Witness) -> LaneReading:
         reading = self.read(
             Scope(lane=(target.product, target.lane)),
             select=partial(self.store.prove_preview, generation, target=target),
         )
-        route = reading.proxy.route_of(web_address_of(target.product, target.lane))
+        lane = reading.lane(target.product, target.lane)
+        route = lane.route
         if isinstance(route.file, Unread):
-            raise Waiting(str(route.file))
-        return route
+            raise Stopped(str(route.file))
+        if route.in_maintenance and not lane.instances and not witness.cancel_asked():
+            self.gate(witness)
+            action = EditRoute(lane.web_address, None, route.installed, BACK_SOON)
+            if not isinstance(taken_and_told(action, self.take, witness, back=False), EditRoute):
+                raise Stopped("The preview route changed. Retry the move.")
+            self.proxy.await_route(lane.web_address, None)
+            return replace(lane, route=LaneRoute(None, None))
+        return lane
 
     def new_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult | None:
         product = self.operation_product(target.product, generation)
-        if product.odoo is None:
-            return None
-        source = self.testing_source(target.product)
-        if source is None:
+        if product.odoo is None or (source := self.preview_source(target.product, witness)) is None:
             return None
         self.check_deployment_room(target.product, target.lane, product, witness)
         self.scratch.discard_restores(target.product, target.lane, generation)
@@ -892,7 +884,7 @@ class BedLanes(Lanes):
             if not isinstance(action, RestoreDataSet):
                 return self.take(action, by)
             with self.store.turn(target.product, "testing") as held:
-                if held is None or self.testing_source(target.product) != source or not held():
+                if held is None or self.preview_source(target.product, witness) != source or not held():
                     raise RefreshWaiting("Testing is changing. The preview will retry from the current checked copy.", "Launchplane")
                 self.scratch.restore_data_set(action)
                 if not held():
@@ -920,23 +912,21 @@ class BedLanes(Lanes):
 
         return settle(*self.judging(target.product, target.lane, product, Work.REFRESH), decide, take, witness)
 
-    def testing_source(self, product: str) -> Snapshot | None:
+    def preview_source(self, product: str, witness: Witness = NOBODY) -> Snapshot | None:
         from .hosts import lane_host
 
         with self.store.transaction() as env:
             host = lane_host(env, product, "testing")
         if host is not None and host.address != self.scratch.address:
-            raise Waiting("Place this preview on the testing host to use its checked data.")
+            raise Stopped("Place this preview on the testing host to use its checked data.")
+        self.gate(witness)
         testing = self.read(Scope(lane=(product, "testing"), storage=False)).lane(product, "testing")
         data_set = serving_data_set(testing)
         if isinstance(data_set, Unread):
-            raise Waiting(str(data_set))
-        if data_set is None:
-            return None
-        try:
+            raise Stopped(str(data_set))
+        if data_set is not None:
             return self.scratch.lane_storage().testing_preview(product, self.store.product_registration(product), data_set)
-        except ContainerHostError as error:
-            raise Waiting(str(error)) from error
+        return None
 
     @override
     def refresh(self, request: Request, attempt: int, witness: Witness = NOBODY) -> MoveResult:
@@ -944,9 +934,9 @@ class BedLanes(Lanes):
         if lane != "testing" or is_control(product, lane):
             raise Stopped("Only a product testing lane can refresh from a replica.")
         description = self.operation_product(product, generation)
+        verdict = self.gate(witness).verdict(web_address_of(product, lane), generation).verdict
         reading = self.read(Scope(lane=(product, lane), storage=False)).lane(product, lane)
         active = reading.active
-        verdict = self.gate(witness).verdict(reading.web_address, generation).verdict
         if verdict is not Verdict.COMMITTED:
             self.scratch.discard_restores(product, lane, generation)
         needs_source = verdict is Verdict.NONE and not witness.cancel_asked()
@@ -990,12 +980,12 @@ class BedLanes(Lanes):
         if description.odoo is None:
             raise Stopped("This product does not declare how to scrub a restored data set.")
         if isinstance(observed := serving_data_set(reading), Unread):
-            raise RefreshWaiting(str(observed), "Testing operator")
+            raise Stopped(str(observed))
         if reading.route.in_maintenance:
-            raise RefreshWaiting("Testing is in maintenance. End maintenance to refresh it.", "Testing operator")
+            raise Stopped("End testing maintenance before requesting another refresh.")
         active = reading.active
         if active is None or not active.build or request.build not in (None, active.build):
-            raise RefreshWaiting("Testing needs the requested verified build before its data can be refreshed.", "Testing operator")
+            raise Stopped("Deploy the requested build to testing before requesting another refresh.")
 
     def empty_prelaunch_source(self, request: Request) -> bool:
         with self.store.transaction() as env:
@@ -1067,8 +1057,8 @@ class BedLanes(Lanes):
         with self.production_pbs(request.product) as guest:
             found = [copy for copy in guest.checked_archives(registration) if copy.is_from_production(production)]
             for copy in found:
-                if copy.facts.generation == request.generation:
-                    self.require_fresh_refresh_copy(copy, at)
+                if copy.facts.generation == request.generation and copy.needs_refresh_at(at):
+                    raise Stopped("This refresh's production copy is more than 24 hours old. Request a new testing refresh.")
             copies = [copy for copy in found if not copy.needs_refresh_at(at)]
             for copy in copies:
                 self.store.record_replica(registration, copy)
@@ -1078,7 +1068,7 @@ class BedLanes(Lanes):
             if recheck is not None:
                 return recheck
             if any(copy.facts.generation == request.generation for copy in copies):
-                raise RefreshWaiting("This refresh's checked PBS archive failed its restore.", "Storage operator")
+                raise Stopped("This refresh's PBS archive failed its restore. Request a new testing refresh.")
             self.request_refresh_archive(request, production, guest, witness)
         raise RefreshWaiting("Waiting for a fresh checked PBS archive. Testing still serves its previous data.", "Storage operator")
 
@@ -1114,11 +1104,6 @@ class BedLanes(Lanes):
             if isinstance(result, str):
                 witness.hold()
                 self.store.record_release_backup_task(witness.attempt, result)
-
-    @staticmethod
-    def require_fresh_refresh_copy(copy: Snapshot, at: datetime) -> None:
-        if copy.needs_refresh_at(at):
-            raise Stopped("This refresh's production copy is more than 24 hours old. Request a new testing refresh.")
 
     @staticmethod
     def check_hold(request: Request, held: bool) -> None:
@@ -1161,7 +1146,7 @@ class BedLanes(Lanes):
                 raise RefreshWaiting("Production is being changed. Waiting to check testing's data source.", "Lane worker")
             active = self.read(Scope(lane=(request.product, request.lane), storage=False)).lane(request.product, request.lane).active
             if active is None or active.data_set is None:
-                raise Waiting("The current testing data could not be identified before switching.")
+                raise Stopped("The current testing data could not be identified before switching. Check testing and retry.")
             if replica is None:
                 raise Stopped("The testing copy's production source could not be confirmed.")
             if not replica.is_from_production(self.production_for_testing(request.product)):
@@ -1195,6 +1180,8 @@ class BedLanes(Lanes):
         if lane == "production":
             raise Stopped("Reopen production through the gated release recovery.")
         self.store.check_writer_host(product)
+        if PREVIEW.fullmatch(lane):
+            self.preview_lane(LaneBuild(product=product, lane=lane, build=""), witness.generation, witness)
         return super().end_maintenance(product, lane, witness)
 
     def put_back_preview(self, target: LaneBuild, generation: str, attempt: int, witness: Witness) -> MoveResult:
@@ -1203,7 +1190,7 @@ class BedLanes(Lanes):
         def next_step(judged: Judgement, done: tuple[HostEvent, ...], _cancel: Cancel | None) -> Step[PutBack] | CannotPutBack:
             lane = judged.lane
             if BACK_SOON in lane.route.names and lane.route.installed_by.partition(" ")[0] == generation:
-                raise NeedsOperator("Restore the preview registration before bringing its original data back from maintenance.")
+                return CannotPutBack("The preview registration is gone. Its original data stays in maintenance.")
             move = self.release(judged, done, target, product, generation, attempt, witness)
             return own_part_step(move, repairs=True) or put_back_or_what_is_left(judged, generation)
 
