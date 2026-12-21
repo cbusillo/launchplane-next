@@ -4739,6 +4739,23 @@ class TestReleaseReviews(HttpCase):
             self.assertFalse(actions["settings"])
             self.assertFalse(lane.with_user(self.client)["director_actions"])
 
+            review = fixture.original["release_review_id"]
+            review.write(
+                {
+                    "temporary_hotfix": True,
+                    "changes": "Checkout stopped answering.",
+                    "asked_by_id": fixture.original["asked_by_id"].id,
+                }
+            )
+            review["testing_id"].write({"release_changes": "Add pickup dates"})
+            fixture.target["release_review_id"].write({"changes": "Add pickup dates"})
+            lane.invalidate_recordset(["director_actions"])
+            current = lane["director_actions"]["current"]["name"]
+            earlier = lane["director_actions"]["earlier"]["name"]
+            self.assertTrue(current.startswith("Add pickup dates"))
+            self.assertTrue(earlier.startswith("Add pickup dates"))
+            self.assertNotEqual(current, earlier)
+
     def test_director_routes_refuse_agents_and_rollback_cancel_checks_the_request_type(self) -> None:
         release = self._rollback_fixture().original
         director = self._director()

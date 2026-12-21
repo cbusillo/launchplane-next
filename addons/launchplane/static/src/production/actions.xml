@@ -3,7 +3,7 @@
         <t t-set="actions" t-value="this.actions"/>
         <t t-set="state" t-value="this.state"/>
         <t t-set="hasStarts" t-value="actions &amp;&amp; (actions.earlier.number || actions.tested.number || actions.settings)"/>
-        <section t-if="actions &amp;&amp; (actions.current.number || actions.pending.length)" class="lp_production_actions mt-3" aria-label="Production">
+        <section t-if="actions" class="lp_production_actions mt-3" aria-label="Production">
             <h2 class="h4" t-if="hasStarts || actions.pending.length">Production actions</h2>
             <div t-if="state.result" class="alert py-2" t-att-class="state.result.failed ? 'alert-warning' : 'alert-info'" role="status">
                 <h3 class="h6 d-inline" t-out="state.result.operation"/>

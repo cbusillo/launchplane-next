@@ -1,4 +1,5 @@
 import re
+from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -47,24 +48,50 @@ def rollback_build(product: Product, source: MoveRequest) -> MoveRequest:
         return source.browse()
 
 
+def build_id(build: str) -> str:
+    digest = build.partition("@")[2]
+    return digest.removeprefix("sha256:")[:12] if digest else build
+
+
 def saved_version_name(row: MoveRequest) -> str:
     review = row["release_review_id"]
-    note = note_title(review.changes or row.release_changes or "")
+    testing: MoveRequest = review["testing_id"]
+    if review.temporary_hotfix:
+        version = testing if testing and testing.build == row.build else row
+        note = note_title(version.release_changes)
+        link = version.release_source
+    else:
+        note = note_title(review.changes or row.release_changes or "")
+        link = review.source_link or row.release_source
     if note and note != SECRET_REMOVED:
         return note
 
     build = str(row.build or "")
     image, _, digest = build.partition("@")
     _, _, tag = image.rsplit("/", 1)[-1].partition(":")
-    link = review.source_link or row.release_source
     commit = re.fullmatch(r"https?://[^?#]+/commit/([0-9a-f]{7,40})/?(?:[?#].*)?", link or "")
     if commit:
         return commit[1][:8]
     if match := re.fullmatch(r"(?:sha-)?([0-9a-f]{7,40})", tag):
         return match[1][:8]
     if tag and tag != "latest":
-        return tag
-    return f"Build {digest.removeprefix('sha256:')[:12]}" if digest else image
+        return f"{tag} ({build_id(build)})" if digest else tag
+    return f"Build {build_id(build)}" if digest else image
+
+
+def distinguish_versions(versions: list[dict[str, Any]]) -> None:
+    builds: dict[str, set[str]] = defaultdict(set)
+    for version in versions:
+        if version:
+            builds[version["name"]].add(version["build"])
+    for version in versions:
+        if not version or len(builds[version["name"]]) < 2:
+            continue
+        name, build = version["name"], version["build"]
+        identity = build_id(build)
+        if any(other != build and build_id(other) == identity for other in builds[name]):
+            identity = build
+        version["name"] = f"{name} ({identity})"
 
 
 def eastern_time(row: MoveRequest, at: datetime) -> str:
@@ -131,33 +158,35 @@ def production_actions(product: Product, inventory: dict[str, Any]) -> dict[str,
     )
     key = (str(product.name), "testing")
     proven_testing = next((row["serving_build"] for row in inventory["lanes"] if (row["product"], row["lane"]) == key), None)
-    return {
-        "current": move_label(source),
-        "tested": move_label(tested)
-        if accepted
+    hotfix = (
+        accepted
         and description
         and tested
         and product.production_use == LIVE
         and proven_testing == tested.build
         and tested.build != source.build
-        else {},
-        "earlier": move_label(earlier),
+    )
+    current = move_label(source)
+    target = move_label(earlier)
+    candidate = move_label(tested) if hotfix else {}
+    waiting = [
+        {
+            "number": row.ids[0],
+            "kind": "rollback" if row["rollback_to_id"] else "bot-settings" if row["settings_source_id"] else "hotfix",
+            "target": move_label(row["rollback_to_id"] or row) if not row["settings_source_id"] else {},
+            "wait": row.wait_reason or "",
+            "actor": row.next_actor or "",
+            "cancel_requested": bool(row.cancel_asked_at),
+        }
+        for row in pending
+    ]
+    distinguish_versions([current, target, candidate, *(move["target"] for move in waiting)])
+    return {
+        "current": current,
+        "tested": candidate,
+        "earlier": target,
         "settings": settings,
         "rollback_pauses": bool(earlier_description.get("database")),
         "hotfix_pauses": bool(description and description.database),
-        "pending": [
-            {
-                "number": row.ids[0],
-                "kind": "rollback" if row["rollback_to_id"] else "bot-settings" if row["settings_source_id"] else "hotfix",
-                "target": move_label(row["rollback_to_id"])
-                if row["rollback_to_id"]
-                else move_label(row)
-                if not row["settings_source_id"]
-                else {},
-                "wait": row.wait_reason or "",
-                "actor": row.next_actor or "",
-                "cancel_requested": bool(row.cancel_asked_at),
-            }
-            for row in pending
-        ],
+        "pending": waiting,
     }
