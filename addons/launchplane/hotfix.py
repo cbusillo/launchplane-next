@@ -36,7 +36,15 @@ def hotfix_reply(row: MoveRequest, *, replayed: bool = False) -> Reply:
     return Reply(
         status=200 if replayed else 202,
         location=f"/requests/{row.id}",
-        body={"request": row.ids[0], "review": row["release_review_id"].id, "build": row.build, "stands": row.stands},
+        body={
+            "request": row.ids[0],
+            "review": row["release_review_id"].id,
+            "build": row.build,
+            "stands": row.stands,
+            "wait_reason": row.wait_reason or None,
+            "next_actor": row.next_actor or None,
+            "error": row.error or None,
+        },
     )
 
 

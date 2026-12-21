@@ -60,8 +60,10 @@ def production_actions(product: Product, inventory: dict[str, Any]) -> dict[str,
             ("lane", "=", "production"),
             ("stands", "in", ["waiting", "working"]),
             "|",
+            "|",
             ("rollback_to_id", "!=", False),
             ("settings_source_id", "!=", False),
+            ("release_review_id.temporary_hotfix", "=", True),
         ],
         order="id desc",
     )
@@ -70,14 +72,14 @@ def production_actions(product: Product, inventory: dict[str, Any]) -> dict[str,
     return {
         "current": move_label(source),
         "tested": move_label(tested)
-        if product.production_use == LIVE and proven_testing == tested.build and tested.build != source.build
+        if source and tested and product.production_use == LIVE and proven_testing == tested.build and tested.build != source.build
         else {},
         "earlier": move_label(earlier),
         "settings": settings,
         "pending": [
-            move_label(row)
-            | {
-                "kind": "rollback" if row["rollback_to_id"] else "bot-settings",
+            {
+                "number": row.ids[0],
+                "kind": "rollback" if row["rollback_to_id"] else "bot-settings" if row["settings_source_id"] else "hotfix",
                 "wait": row.wait_reason or "",
                 "actor": row.next_actor or "",
                 "cancel_requested": bool(row.cancel_asked_at),

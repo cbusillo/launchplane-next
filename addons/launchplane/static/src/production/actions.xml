@@ -49,8 +49,8 @@
                 <a t-attf-href="/odoo/launchplane-requests/#{move.number}">Request <t t-esc="move.number"/></a>
                 <p class="mb-2" t-if="move.wait" t-esc="move.wait"/>
                 <p class="mb-2" t-if="move.actor">Next <t t-esc="move.actor"/></p>
-                <p t-if="move.cancel_requested || state.cancelled[move.number]" class="mb-1">Cancellation requested.</p>
-                <button t-else="" type="button" class="btn btn-secondary" t-att-disabled="state.busy" t-on-click="() => this.confirm(move.kind, move)">
+                <p t-if="move.kind !== 'hotfix' &amp;&amp; (move.cancel_requested || state.cancelled[move.number])" class="mb-1">Cancellation requested.</p>
+                <button t-elif="move.kind !== 'hotfix'" type="button" class="btn btn-secondary" t-att-disabled="state.busy" t-on-click="() => this.confirm(move.kind, move)">
                     <t t-if="move.kind === 'rollback'">Cancel rollback</t>
                     <t t-else="">Cancel settings change</t>
                 </button>

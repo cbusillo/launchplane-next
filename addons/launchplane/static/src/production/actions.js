@@ -88,11 +88,11 @@ class ProductionActions extends Component {
             const request = /^\/requests\/(\d+)$/.exec(response.headers.get("Location"))?.[1];
             this.state.result = {
                 number: request ?? pending?.number,
-                text: answer.error || answer.wait_reason || (pending
+                text: answer.error || answer.wait_reason || answer.waiting || (pending
                     ? answer.stands === "cancelled" ? _t("Cancelled. The site keeps its build and settings.") : _t("Waiting for the worker to stop the request.")
                     : answer.stands === "waiting" ? _t("Waiting for the production worker.") : _t("Open the request for its current status.")),
                 actor: answer.next_actor,
-                failed: !response.ok,
+                failed: !response.ok || Boolean(answer.error) || answer.stands === "failed",
             };
             if (pending && response.ok) {
                 this.state.cancelled[pending.number] = true;
