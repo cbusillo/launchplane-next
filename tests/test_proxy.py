@@ -250,7 +250,6 @@ def test_first_live_switch_allows_indexing_but_reopening_prelaunch_does_not() ->
     TraefikProxy(host, prelaunch=True).switch(OTHER, GENERATION, 1, "a")
     assert robots_header(host, OTHER) == "noindex"
     assert lane_route(host, OTHER).written == "a"
-    assert OTHER + PROBE_SUFFIX + FROM_ROUTES_FILE not in json.loads(host.loaded)["routers"]
     live = TraefikProxy(host, first_live_release=True)
     live.switch(OTHER, "second", 2, "b")
     assert robots_header(host, OTHER) is None

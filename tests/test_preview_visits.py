@@ -28,6 +28,6 @@ def test_existing_preview_routes_remain_readable_after_visit_logging_is_added() 
 
 def test_a_prelaunch_route_with_visit_logging_remains_readable_for_retirement() -> None:
     production = web_address_of("fixture", "production")
-    route = route_body(production, "site", production, 80, True, noindex=True)
+    route = route_body(production, "site", production, 80, True, noindex=True, visit_log=True)
     found = written_route_from_file(route, production, datetime.now(UTC))
     assert isinstance(found, WrittenRoute) and found.container == "site"

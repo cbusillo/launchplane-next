@@ -173,7 +173,12 @@ def was_review_testing_replaced(review: ReleaseReview) -> bool:
 
 
 def protects_release(row: MoveRequest) -> bool:
-    if row.lane == "testing" and row.stands == Stands.WAITING and row["product_id"].production_use == PRELAUNCH:
+    if (
+        row.lane == "testing"
+        and row.work == Work.MOVE
+        and row.stands == Stands.WAITING
+        and row["product_id"].production_use == PRELAUNCH
+    ):
         return False
     return release_bound(row)
 

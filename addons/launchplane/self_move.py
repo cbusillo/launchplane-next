@@ -179,7 +179,7 @@ class BedLanes(Lanes):
                 raise Stopped("Confirm every production bot container has stopped before retirement.")
             if current.route.file is not None and current.route.installed != before.route.installed:
                 raise Stopped("The production route changed before retirement.")
-            return decide_retire(judged, None, done, cancel)
+            return decide_retire(judged, None, done, cancel, prelaunch=True)
 
         return settle(read, judge, decide, partial(self.take_retirement, product), witness)
 

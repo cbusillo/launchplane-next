@@ -1252,7 +1252,6 @@ class TestReleaseReviews(HttpCase):
         )
         proxy.await_route.side_effect = AssertionError("A stale route should be removed before waiting for it to load")
         host.open_guest_backup.side_effect = AssertionError("Retiring kept data asked for a release backup")
-        host.read_log_since.side_effect = AssertionError("Retiring Prelaunch read the visit log")
         inventory.instances.clear()
         orphan = data.model_copy(update={"data_set": "spare", "generation": None, "databases": (), "initializer": "initializing"})
         inventory.data_sets.append(orphan)

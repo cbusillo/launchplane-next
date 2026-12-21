@@ -813,16 +813,16 @@ def decide_move(move: Move, cancel: Cancel | None = None) -> Step[MoveResult] | 
 
 # Once a cancel was asked, a data set named for deleting is kept, also where the rest is too late to put back.
 def decide_retire(
-    judged: Judgement, delete_data_set: str | None, done: tuple[Event, ...], cancel: Cancel | None = None
+    judged: Judgement, delete_data_set: str | None, done: tuple[Event, ...], cancel: Cancel | None = None, *, prelaunch: bool = False
 ) -> Step[RetireResult] | StepBack:
     if (unread := unread_route(judged.lane, "retired", done)) is not None:
         return unread
     if is_turned_back(cancel):
         return retire_step_back(judged, delete_data_set)
     named = judged.lane.data_set(delete_data_set)
-    if named and named.first_start_state() is FirstStartState.SET_ASIDE:
+    if named and judged.lane.keeps_data(named):
         return Stop(f"The data set {named.data_set} is set aside and kept. This request leaves the lane in place.")
-    return retire_step(judged, None if cancel else delete_data_set, done)
+    return retire_step(judged, None if cancel else delete_data_set, done, prelaunch=prelaunch)
 
 
 # The first thing a retire changes is the route, and nothing it removes after that can be put back.
@@ -851,26 +851,26 @@ def retire_step_back(judged: Judgement, delete_data_set: str | None) -> StepBack
     )
 
 
-def retire_data(lane: LaneReading, data: DataSet) -> Action | Stop | None:
-    if lane.lane != "production":
+def retire_data(lane: LaneReading, data: DataSet, *, prelaunch: bool) -> Action | Stop | None:
+    if not prelaunch:
         return resolve_first_start(data, LaneBuild(product=lane.product, lane=lane.lane, build=""))
     if data.initializer:
         return Retire(data.initializer)
     for database in data.databases:
         if database.state != InstanceState.STOPPED:
             return StopDatabase(database.container)
-    if data.storage_error or data.overlay_state in ("mounted", "sealed"):
+    if not data.overlay_offline:
         return Stop(f"Confirm the overlay for {data.data_set} is offline before retiring it.")
     if data.set_aside:
         return None
     return SetAside(data.data_set, data.generation if isinstance(data.generation, str) else None)
 
 
-def retire_step(judged: Judgement, delete_data_set: str | None, done: tuple[Event, ...]) -> Step[RetireResult]:
+def retire_step(judged: Judgement, delete_data_set: str | None, done: tuple[Event, ...], *, prelaunch: bool) -> Step[RetireResult]:
     lane = judged.lane
     route, web_address = lane.route, lane.web_address
     step = loading_step(judged)
-    if step and not (lane.lane == "production" and route.written and isinstance(step, AwaitRoute)):
+    if step and not (prelaunch and route.written and isinstance(step, AwaitRoute)):
         return step
     if (written := route.written) is not None:
         return EditRoute(web_address, None, route.installed, written)
@@ -893,7 +893,7 @@ def retire_step(judged: Judgement, delete_data_set: str | None, done: tuple[Even
     if named is not None:
         return DeleteDataSet(named)
     for kept in lane.data_sets:
-        if resolution := retire_data(lane, kept):
+        if resolution := retire_data(lane, kept, prelaunch=prelaunch):
             return resolution
     route_removed_to = next((event.was for event in done if isinstance(event, EditRoute)), None)
     deleted = next((event.found.data_set for event in done if isinstance(event, DeleteDataSet)), None)
