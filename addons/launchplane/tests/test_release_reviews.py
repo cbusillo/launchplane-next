@@ -28,7 +28,6 @@ from odoo.tools import SQL
 from pydantic import ValidationError as PayloadError
 from requests import Response
 
-import launchplane.container_host as container_host
 import launchplane.git_host as git_host
 import launchplane.instance as instance
 from launchplane.act import Cancelled, CouldNotPutBack, HostBackupWaiting, Lanes, OutsideWriterWaiting, RefreshWaiting, Stopped, Take
@@ -76,7 +75,7 @@ from ..requests import AttemptRecord, MoveRequest, client_time, records
 from ..reviews import RELEASE_REJECTED, ReleaseReview
 from ..self_move import BedLanes, InvitationRefresh, release_backup_check
 from ..snapshot_retention import prune_snapshots
-from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, lock_requests, set_testing_hold, try_lane_turn
+from ..store import NO_EARLIER_ACCEPTANCE, RequestStore, is_testing_held, lock_requests, set_testing_hold, try_lane_turn
 from .test_boundary import reader_key
 
 BUILD = f"fixture@sha256:{'a' * 64}"
@@ -1182,7 +1181,7 @@ class TestReleaseReviews(HttpCase):
             headers=headers | {"Content-Type": "application/json"},
         )
 
-    def test_agent_retirement_keeps_live_production_data_and_holds_protected(self) -> None:
+    def test_agent_resets_only_prelaunch_production_without_displacing_a_testing_hold(self) -> None:
         self.product.with_user(self._director()).write({"production_use": PRELAUNCH})
         release = self._served_rehearsal()
         client = {"Authorization": f"Bearer {reader_key(self.env, self.client.ids[0])}"}
@@ -1200,8 +1199,6 @@ class TestReleaseReviews(HttpCase):
                     self.assertEqual(self._retire(headers).status_code, 409)
                 self.product.write({"production_use": PRELAUNCH})
                 set_testing_hold(self.env, self.product, True)
-                self.assertEqual(self._retire(headers).status_code, 409)
-                set_testing_hold(self.env, self.product, False)
                 review = release["release_review_id"]
                 review.write({"production_use": FIRST_LIVE_RELEASE})
                 self.assertEqual(self._retire(headers).status_code, 409)
@@ -1211,6 +1208,7 @@ class TestReleaseReviews(HttpCase):
                 self.assertEqual(response.headers["Location"], self._retire(headers).headers["Location"])
                 request = records(self.env, MoveRequest).browse(response.json()["id"])
                 self.assertEqual(request["asked_by_id"], agent)
+                self.assertTrue(is_testing_held(self.env, self.product.ids[0]))
 
     def _served_rehearsal(self) -> MoveRequest:
         release = self._queue_prelaunch_release()
@@ -1248,14 +1246,13 @@ class TestReleaseReviews(HttpCase):
             lanes.retire, name, "production", witness=Witness(generation=str(request.generation), attempt=taken.attempt)
         )
         address = instance.web_address_of(name, "production")
-        mounted = instance.Mount(source=instance.production_bot_volume(name), path=container_host.BOT_STATE)
         stopped = self.production_source.model_copy(
             update={
                 "build": BUILD,
                 "generation": release.generation,
                 "data_set": None,
                 "state": InstanceState.STOPPED,
-                "mounts": (mounted,),
+                "mounts": (),
             }
         )
         inventory = instance.OnHost([stopped], [], [])
@@ -1286,13 +1283,12 @@ class TestReleaseReviews(HttpCase):
         host.retire_instance.side_effect = remove_instance
         result = retire()
         self.assertEqual(result.outcome, RetireOutcome.RETIRED)
-        host.read_log_since.assert_not_called()
         host.open_guest_backup.assert_not_called()
         host.delete_data_set.assert_not_called()
         self.assertFalse(inventory.instances)
         self.assertIsNone(proxy.read().route_of(address).file)
 
-    def test_retirement_rechecks_use_and_backup_then_keeps_the_data_for_a_new_rehearsal(self) -> None:
+    def test_retirement_keeps_every_data_set_even_when_the_route_is_broken_and_pbs_is_offline(self) -> None:
         director = self._director()
         self.product.with_user(director).write({"production_use": PRELAUNCH})
         release = self._served_rehearsal()
@@ -1337,72 +1333,34 @@ class TestReleaseReviews(HttpCase):
                     active.container, now - timedelta(hours=1), route_text(address, active.container, prelaunch=True)
                 )
             },
-            {address: LoadedRoute(active.container, RouteStatus.ENABLED)},
+            {address: LoadedRoute("old-target", RouteStatus.ENABLED)},
         )
-        copies = host.open_guest_backup.return_value.checked_archives
-        copies.return_value = []
-        backup = host.open_guest_backup.return_value.start_backup
-        backup.return_value = None
-        with cast(TestCase, self).assertRaises(RefreshWaiting):
-            retire()
-        backup.assert_called_once()
-        proxy.edit.assert_not_called()
-        snapshot = self.proof.snapshot
-        copies.return_value = [
-            replace(
-                snapshot,
-                name="retirement",
-                created=snapshot.created - timedelta(days=2),
-                facts=snapshot.facts.model_copy(update={"build": BUILD, "data_set": data.data_set}),
-            )
-        ]
-        host.read_log_since.return_value = json.dumps({"RequestHost": address, "StartUTC": now.isoformat()})
-        with cast(TestCase, self).assertRaises(RefreshWaiting):
-            retire()
-        leftover = data.model_copy(update={"data_set": "failed", "copy_of": data.data_set, "release_copy": True, "databases": ()})
-        inventory.data_sets.append(leftover)
-        with cast(TestCase, self).assertRaises(RefreshWaiting):
-            retire()
-        offline = data.model_copy(update={"set_aside": "retained", "databases": ()})
-        retired = LaneReading(name, "production", LaneRoute(None, None), data_sets=(offline, leftover))
-        self.assertTrue(retired.is_unopened())
-        self.assertFalse(replace(retired, data_sets=(data.model_copy(update={"set_aside": "retained"}),)).is_unopened())
-        backup.assert_called_once()
-        for unsafe in ({"copy_of": "other"}, {"overlay_state": "mounted"}, {"overlay_state": "sealed"}):
-            inventory.data_sets[-1] = leftover.model_copy(update=unsafe)
-            self.assertFalse(replace(retired, data_sets=(offline, inventory.data_sets[-1])).is_unopened())
-            with TestCase.assertRaises(cast(TestCase, self), Stopped) as blocked:
-                retire()
-            self.assertNotIsInstance(blocked.exception, RefreshWaiting)
-        inventory.data_sets.pop()
-
-        def hold_while_reading(*_args: object, **_kwargs: object) -> str:
-            set_testing_hold(self.env, self.product, True)
-            return ""
-
-        with patch.object(host, "read_log_since", side_effect=hold_while_reading), cast(TestCase, self).assertRaises(Stopped):
-            retire()
-        set_testing_hold(self.env, self.product, False)
-        proxy.edit.assert_not_called()
-        host.read_log_since.return_value = ""
+        proxy.await_route.side_effect = AssertionError("A stale route should be removed before waiting for it to load")
+        host.open_guest_backup.side_effect = AssertionError("Retiring kept data asked for a release backup")
+        inventory.instances.clear()
+        orphan = data.model_copy(update={"data_set": "spare", "generation": None, "databases": (), "initializer": "initializing"})
+        inventory.data_sets.append(orphan)
 
         def remove_route(*_args: object, **_kwargs: object) -> None:
             proxy.read.return_value = instance.ProxySeen(True, True)
 
         proxy.edit.side_effect = remove_route
 
-        def remove_instance(_container: str, _by: Witness) -> None:
-            inventory.instances.clear()
+        def remove_instance(container: str, _by: Witness) -> None:
+            self.assertEqual(container, orphan.initializer)
+            inventory.data_sets[1] = orphan.model_copy(update={"initializer": None})
 
         def stop_database(container: str) -> None:
             self.assertEqual(container, database.container)
             stopped = database.model_copy(update={"state": InstanceState.STOPPED})
-            inventory.data_sets[:] = [data.model_copy(update={"databases": (stopped,)})]
+            inventory.data_sets[0] = data.model_copy(update={"databases": (stopped,)})
 
         def mark(volume_name: str, *, labels: dict[str, str]) -> Mock:
-            self.assertTrue(inventory.data_sets[0].writers_stopped)
             volume = DockerVolumeSummary.model_validate({"Name": volume_name, "Labels": labels})
-            inventory.data_sets[:] = data_sets_from([], [], [volume], {})
+            [marked] = data_sets_from([], [], [volume], {})
+            index = next(i for i, pair in enumerate(inventory.data_sets) if pair.data_set == marked.data_set)
+            self.assertTrue(inventory.data_sets[index].writers_stopped)
+            inventory.data_sets[index] = marked
             return Mock(attrs={"Labels": labels})
 
         host.retire_instance.side_effect = remove_instance
@@ -1422,15 +1380,10 @@ class TestReleaseReviews(HttpCase):
             raise AssertionError("The interrupted retirement could not resume.")
         host.stop_database.side_effect = stop_database
         retry_witness = Witness(generation=str(retry.generation), attempt=resumed.attempt)
-        with (
-            patch.object(host.open_guest_backup.return_value, "checked_archives", return_value=[]),
-            cast(TestCase, self).assertRaisesRegex(Stopped, "backup"),
-        ):
-            lanes.retire(name, "production", witness=retry_witness)
-        host.mark_set_aside.assert_not_called()
         result = lanes.retire(name, "production", witness=retry_witness)
         proxy.edit.assert_called_once()
-        self.assertEqual(result.kept_data_sets, [data.data_set])
+        self.assertCountEqual(result.kept_data_sets, [data.data_set, orphan.data_set])
+        self.assertTrue(all(pair.set_aside for pair in inventory.data_sets))
         host.delete_data_set.assert_not_called()
         store.end(resumed.attempt, Stands.DONE, result.model_dump(mode="json"), None)
         empty = LaneReading(name, "production", LaneRoute(None, None), data_sets=tuple(inventory.data_sets))
@@ -1442,6 +1395,10 @@ class TestReleaseReviews(HttpCase):
             with patch.object(Host, "connect", return_value=host), patch.object(monitor, "TraefikProxy", return_value=proxy):
                 return monitor.inventory_once(self.env, None, target)
 
+        unowned = observe_host()
+        self.assertTrue(json.loads(unowned.body)["lanes"])
+        self.assertFalse(lane_models.data_health(self.product, unowned)[self.product.ids[0]].before_production)
+        inventory.data_sets.pop()
         self._check_retired_inventory(observe_host())
         retained = inventory.data_sets[0]
         inventory.data_sets[:] = [retained.model_copy(update={"databases": (database,), "first_start_generation": data.generation})]
@@ -2309,6 +2266,19 @@ class TestReleaseReviews(HttpCase):
                 self.assertTrue(cancellation_permission(self.env(user=agent.ids[0], su=False), row))
                 row.stands = Stands.CANCELLED
                 row.flush_recordset(["stands"])
+
+    def test_a_new_prelaunch_release_can_replace_queued_testing_work_without_touching_production(self) -> None:
+        self.product.with_user(self._director()).write({"production_use": PRELAUNCH})
+        records(self.env, ReleaseReview).browse(self.number).decision = "reject"
+        with self._routine_publisher() as (_, headers):
+            pending = self._testing_request(BASELINE)
+            response = self._run_move(headers, release_changes="Check the revised layout")
+            self.assertEqual(response.status_code, 202, response.text)
+            replacement = records(self.env, MoveRequest).browse(response.json()["id"])
+            self.assertEqual(pending.stands, Stands.REPLACED)
+            self.assertEqual(pending["replaced_by_id"], replacement)
+            self.assertTrue(self.store.take_up(replacement.ids[0]))
+            self.assertEqual(self._run_move(headers, run=456, release_changes="Working").status_code, 409)
 
     def test_an_agent_release_does_not_replace_another_waiting_release(self) -> None:
         with self._routine_publisher() as (_, headers):

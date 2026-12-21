@@ -592,6 +592,27 @@ def retire_step_with(found: DataSet, delete: str | None = None) -> object:
     return decide_retire(Given(data_sets=(found,)).judged(Work.RETIRE), delete, ())
 
 
+@pytest.mark.parametrize("condition", [{"overlay_state": "mounted"}, {"overlay_state": "sealed"}, {"storage_error": "unreadable"}])
+def test_prelaunch_retirement_never_marks_an_unresolved_overlay_as_kept(condition: dict[str, str]) -> None:
+    pair = data_set_named("candidate", state=None).model_copy(update={"lane": "production", **condition})
+    lane = replace(Given().reading(), lane="production", data_sets=(pair,))
+    step = decide_retire(judge(lane, WITH_DATA, Work.RETIRE), None, (), prelaunch=True)
+    assert isinstance(step, Stop) and not isinstance(step, Wait)
+    assert not replace(lane, data_sets=(pair.model_copy(update={"set_aside": "marker"}),)).is_unopened()
+
+
+def test_prelaunch_retirement_removes_a_stale_route_before_waiting_for_the_proxy_to_drop_it() -> None:
+    previous = OLD.model_copy(update={"lane": "production"})
+    for written in ("new", None):
+        reading = Given(route=("old", written)).reading()
+        lane = replace(reading, lane="production", instances=(previous,))
+        step = decide_retire(judge(lane, Product(), Work.RETIRE), None, (), prelaunch=True)
+        if written:
+            assert isinstance(step, EditRoute) and step.to is None
+        else:
+            assert isinstance(step, AwaitRoute) and step.container is None
+
+
 def test_a_retire_does_not_answer_while_a_running_server_has_a_login_no_container_holds() -> None:
     assert retire_step_with(LEFT_ON_D1) == RemoveLogins("database-d1")
 

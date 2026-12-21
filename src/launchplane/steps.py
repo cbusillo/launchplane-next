@@ -391,7 +391,7 @@ class StopPart:
 @dataclass(frozen=True)
 class SetAside:
     data_set: str
-    generation: str
+    generation: str | None
 
 
 @dataclass(frozen=True)

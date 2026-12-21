@@ -206,6 +206,7 @@ def route_text(
         identified,
         events=events,
         noindex=noindex,
+        visit_log=not prelaunch,
         private=private,
         bridge=bridge,
     )
@@ -221,13 +222,9 @@ def probe_rule(web_address: str, events: bool) -> str:
     return f"{host_and_header} && !PathPrefix(`/websocket`)" if events else host_and_header
 
 
-def tracks_visits(web_address: str, *, prelaunch: bool) -> bool:
+def tracks_visits(web_address: str, *, legacy_prelaunch: bool) -> bool:
     lane = lane_at_address(web_address)
-    return bool(lane and (PREVIEW.fullmatch(lane[1]) or (prelaunch and lane[1] == "production")))
-
-
-def logs_visits(route: WrittenRoute, address: str) -> bool:
-    return f'"{address}{PROBE_SUFFIX}"' in route.text
+    return bool(lane and (PREVIEW.fullmatch(lane[1]) or (legacy_prelaunch and lane[1] == "production")))
 
 
 def lane_visits(log: str) -> dict[tuple[str, str], datetime]:
@@ -274,7 +271,7 @@ def route_body(
         "service": service,
     }
     log_visits = (
-        not private and visit_log and tracks_visits(web_address, prelaunch=noindex and identified and container != BACK_SOON)
+        not private and visit_log and tracks_visits(web_address, legacy_prelaunch=noindex and identified and container != BACK_SOON)
     )
     if log_visits:
         router["observability"] = {"accessLogs": True}
@@ -373,7 +370,7 @@ def check_probe_route(
     if (
         len(main) != 1
         or main[0].private
-        or not tracks_visits(address, prelaunch=True)
+        or not tracks_visits(address, legacy_prelaunch=True)
         or router.rule != probe_rule(address, events)
         or container_behind(router, services) != (main[0].container, main[0].port)
     ):

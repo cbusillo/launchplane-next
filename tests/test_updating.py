@@ -518,14 +518,37 @@ def test_first_database_release_switches_only_after_the_guest_backup_check() -> 
     assert moved.data_set
 
 
+def rehearsal_data(target: LaneBuild, rehearsal: str) -> dict[str, DataSet]:
+    if rehearsal == "empty":
+        return {}
+    old = data_set_named("earlier", state=None).model_copy(
+        update={
+            "product": target.product,
+            "lane": target.lane,
+            "generation": EARLIER,
+            "other_generations": (None, LATER),
+            "set_aside": "marker",
+        }
+    )
+    kept = {old.data_set: old}
+    if rehearsal == "with copy":
+        kept["offline"] = old.model_copy(
+            update={"data_set": "offline", "set_aside": None, "copy_of": old.data_set, "release_copy": True, "other_generations": ()}
+        )
+    return kept
+
+
+@pytest.mark.parametrize("rehearsal", ["empty", "set aside", "with copy"])
 @pytest.mark.parametrize("failure", ["private", "cancel", "public", "public after writes"])
-def test_first_database_release_can_restart_after_a_failed_check_without_losing_writes(failure: str) -> None:
+def test_first_database_release_can_restart_after_a_failed_check_without_losing_writes(failure: str, rehearsal: str) -> None:
     proxy = PretendProxy(PretendHost())
     proxy.host.unopened_generations.add(GENERATION)
     product = Product(database=Database(image="postgres:18"))
     lanes = lanes_on(proxy, product)
     target = first_database_release_target(product)
     address = web_address_of(target.product, target.lane)
+    kept = rehearsal_data(target, rehearsal)
+    proxy.host.data_sets.update(kept)
     canceled = False
 
     def fail(container: str) -> None:
@@ -547,7 +570,7 @@ def test_first_database_release_can_restart_after_a_failed_check_without_losing_
         with pytest.raises(Waiting):
             lanes.move_with_backup(target, GENERATION, 1, first(), backup=(11, lambda _: None), first_production=True, writes=writes)
         assert proxy.loaded_to(address) == BACK_SOON
-        assert proxy.host.data_sets
+        assert proxy.host.data_sets.keys() - kept.keys()
         return
 
     def release(witness: Witness) -> steps.MoveResult:
@@ -566,13 +589,14 @@ def test_first_database_release_can_restart_after_a_failed_check_without_losing_
             lanes.clean_up(target.product, target.lane, GENERATION, 1, first(), logins=True, first_production=True)
         else:
             assert result.outcome == Outcome.PUBLIC_CHECK_FAILED
-    assert address not in proxy.loaded and not proxy.host.data_sets
+    assert address not in proxy.loaded and proxy.host.data_sets == kept
     proxy.while_checking = lambda _: None
     proxy.not_answering.clear()
     restarted = lanes.move_with_backup(
         target, LATER, 2, Witness(generation=LATER, attempt=2), backup=(11, lambda _: None), first_production=True, writes=writes
     )
-    assert restarted.outcome == Outcome.SWITCHED
+    assert restarted.outcome == Outcome.SWITCHED and restarted.data_set not in kept
+    assert all(proxy.host.data_sets[name] == pair for name, pair in kept.items())
 
 
 @pytest.mark.parametrize("first_live_release", [False, True])
