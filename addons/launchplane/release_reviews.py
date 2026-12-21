@@ -212,10 +212,12 @@ def prepare_review(env: api.Environment, product: Product, build: str, changes: 
 
 
 def last_switch(product: Product) -> int:
-    scope = fields.Domain("product_id", "=", product.id) & fields.Domain("lane", "=", "production")
-    switched = fields.Domain("release_verdict", "=", Verdict.COMMITTED)
-    retired = fields.Domain("work", "=", Work.RETIRE) & fields.Domain("stands", "=", Stands.DONE)
-    return records(product.env, MoveRequest).search(scope & (switched | retired), order="id desc", limit=1).id or 0
+    scope = fields.Domain([("product_id", "=", product.id), ("lane", "=", "production")])
+    scope &= fields.Domain(
+        ["|", ("release_verdict", "=", Verdict.COMMITTED), "&", ("work", "=", Work.RETIRE), ("stands", "=", Stands.DONE)]
+    )
+    latest = records(product.env, MoveRequest).search(scope, order="id desc", limit=1)
+    return next(iter(latest.ids), 0)
 
 
 def check_original(row: MoveRequest, generation: str, build: str, observed_after: int, actor: str) -> None:

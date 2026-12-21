@@ -2815,6 +2815,7 @@ class TestReleaseReviews(HttpCase):
         route = LaneRoute(LoadedRoute(restored.container, RouteStatus.ENABLED), written)
         lane = LaneReading(restored.product, "production", route, instances=(restored,))
         attached = Mock(address="tcp://scratch.example", id=0, is_default=True)
+        attached.connect.return_value.secrets_seen.return_value = frozenset()
         source = Mock()
         source.open.return_value = nullcontext(Mock())
         observed = Mock()
@@ -2831,9 +2832,16 @@ class TestReleaseReviews(HttpCase):
             reading = release_reviews.observe(self.env, self.product, BASELINE)
         review = release_reviews.publish_review(self.env, self.product, reading, "Repair after restore")
         self.assertEqual(review["baseline_id"], original)
-        self._checked_release(review, proof, "replacement")
-        with cast(TestCase, self).assertRaises(ReviewNotReady):
+        replacement = self._checked_release(review, proof, "replacement")
+        with cast(TestCase, self).assertRaises(ReviewNotReady) as stale:
             release_reviews.publish_review(self.env, self.product, reading, "Stale observation")
+        self.assertEqual(stale.exception.actor, "Release requester")
+        original.record_end(Stands.DONE)
+        fixture.original.record_end(Stands.DONE)
+        self.env.flush_all()
+        older = snapshot_retention.older_releases(replacement, fixture.original | original)
+        self.assertNotIn(original.generation, older)
+        self.assertNotIn(fixture.original.generation, older)
 
     def test_review_publication_rechecks_after_production_changes_and_sends_no_notice(self) -> None:
         row = self._testing_request(BUILD)
