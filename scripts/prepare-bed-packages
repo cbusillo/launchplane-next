@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+case "${1##*/}" in
+    lp-scratch-tb*) ;;
+    *) echo 'Use the assigned throwaway scratch helper.' >&2; exit 2 ;;
+esac
+"$1" '
+    set -eu
+    if ! dpkg-query -W haproxy socat >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends haproxy socat >&2
+    fi
+'

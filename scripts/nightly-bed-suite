@@ -35,6 +35,8 @@ out="$watch/launchplane-next-$(git rev-parse --short HEAD)-${run:t}"
 finish_run() {
     local result=$?
     trap - EXIT
+    if [[ -n ${unit_pid:-} ]]; then wait "$unit_pid" || true; fi
+    if [[ -n ${inspection_pid:-} ]]; then wait "$inspection_pid" || true; fi
     if (( result )); then
         echo "FAILED $sha: $out (exit $result; run files in $run)"
     fi
@@ -48,16 +50,29 @@ export LAUNCHPLANE_BED_REGISTRY_ENV="$HOME/.config/launchplane-next-builder/regi
 unset CHECK_TESTS PYTEST_ADDOPTS LAUNCHPLANE_EXECUTOR_PROOF
 
 uv run python -m tests.nightly_results --collect "$run/collection.json" "$sha" || exit $?
-unit_status=0
-lockf "$watch/.unit-db.lock" env LAUNCHPLANE_TEST_DATABASE=postgresql://postgres:test@127.0.0.1:55432/postgres \
-    uv run pytest -p no:cacheprovider -q > "$run/unit-full.txt" 2>&1 || unit_status=$?
-inspection_status=0
-lockf -t 600 "$watch/.inspect.lock" /bin/sh -c './scripts/inspect || true' > "$run/inspect.txt" 2>&1 || inspection_status=$?
-if grep -q "^UNKNOWN: Another inspection" "$run/inspect.txt"; then
-    inspection_status=1
-fi
+(
+    lockf "$watch/.unit-db.lock" env LAUNCHPLANE_TEST_DATABASE=postgresql://postgres:test@127.0.0.1:55432/postgres \
+        uv run pytest -p no:cacheprovider -q > "$run/unit-full.txt" 2>&1
+) &
+unit_pid=$!
+(
+    lockf -t 600 "$watch/.inspect.lock" /bin/sh -c './scripts/inspect || true' > "$run/inspect.txt" 2>&1
+    if grep -q "^UNKNOWN: Another inspection" "$run/inspect.txt"; then exit 1; fi
+) &
+inspection_pid=$!
+timings="$nightly/bed-durations.txt"
+timing_input="$timings"
+if [[ ! -r $timing_input ]]; then timing_input="$watch/bed-durations.txt"; fi
+bed_status=0
 uv run python -m tests.nightly_beds prox-main "$watch/keys/bed_ed25519" "$run/collection.json" "$out" \
-    --qualify "$sha" "${run:t}" > "$run/receipt.json" || exit $?
+    --qualify "$sha" "${run:t}" --durations "$timing_input" > "$run/receipt.json" || bed_status=$?
+unit_status=0
+inspection_status=0
+wait "$unit_pid" || unit_status=$?
+unit_pid=
+wait "$inspection_pid" || inspection_status=$?
+inspection_pid=
+if (( bed_status )); then exit "$bed_status"; fi
 if (( unit_status )); then
     echo "The unit suite failed. See $run/unit-full.txt."
     exit "$unit_status"
@@ -81,5 +96,8 @@ receipt=$(git -c user.name='Launchplane nightly' -c user.email='launchplane-nigh
 if ! "$github/git-push-as-bot" --worktree "$checkout" origin "$receipt:$ref"; then
     echo "The passed marker was not published."
     exit 1
+fi
+if ! cp "$out/durations.txt" "$timings.new" || ! mv "$timings.new" "$timings"; then
+    echo "The passed run could not refresh the scheduling timings."
 fi
 echo "PASSED $sha: $out"

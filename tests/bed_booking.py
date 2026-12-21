@@ -7,6 +7,7 @@ import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
+from threading import Event
 
 LOCK = "/run/lock/lp-throwaway-beds.lock"
 
@@ -61,6 +62,7 @@ def run_while_booked(
     output: int | None = None,
     heartbeat: bool = False,
     timeout: float | None = None,
+    cancelled: Event | None = None,
 ) -> int:
     assert lock.stdin is not None
     if lock.poll() is not None:
@@ -79,6 +81,8 @@ def run_while_booked(
     ) as run:
         try:
             while lock.poll() is None:
+                if cancelled is not None and cancelled.is_set():
+                    raise BookingLost("The bed run stopped while this command was running.")
                 try:
                     result = run.wait(timeout=1)
                 except subprocess.TimeoutExpired:

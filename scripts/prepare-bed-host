@@ -38,13 +38,8 @@ install_file() {
     "$helper" "$remote" < "$source"
 }
 
-"$scratch" '
-    set -eu
-    if ! dpkg-query -W haproxy socat >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends haproxy socat >&2
-    fi
-    install -d -m 0700 /etc/launchplane-docker-tls /var/lib/launchplane-docker-tls
-'
+./scripts/prepare-bed-packages "$scratch"
+"$scratch" 'install -d -m 0700 /etc/launchplane-docker-tls /var/lib/launchplane-docker-tls'
 install_file "$scratch" /opt/launchplane-host-access.py deploy/odoo/host_access.py
 install_file "$scratch" /etc/systemd/system/launchplane-docker-tls.service deploy/odoo/launchplane-docker-tls.service
 for unit in launchplane-host-trust.service launchplane-host-trust.timer; do

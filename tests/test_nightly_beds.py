@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
 from subprocess import PIPE, Popen
+from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
@@ -13,7 +14,7 @@ from tests import backup_fixture, bed_host, nightly_beds
 from tests.backup_fixture import Bed
 from tests.bed_booking import run_while_booked
 from tests.bed_host import Guest
-from tests.nightly_beds import Allocation, Group, read_group_plan
+from tests.nightly_beds import Allocation, Booking, Group, historical_durations, longest_first, read_group_plan, run_queue
 from tests.nightly_results import FullCollection, group_plan_file
 
 
@@ -41,11 +42,12 @@ def test_host_retires_a_failed_allocation_and_preserves_the_booking_for_another_
 ) -> None:
     failed = Mock(spec=bed_host.Pair(300))
     failed.allocate.side_effect = RuntimeError("allocating interrupted")
-    succeeding = Mock(spec=bed_host.Pair(300))
+    pair = bed_host.Pair(300)
+    succeeding = Mock(spec=pair, control=pair.control, label=pair.label)
     succeeding.allocate.return_value = {"control": 300}
     monkeypatch.setattr(bed_host, "free_pair", Mock(return_value=300))
     monkeypatch.setattr(bed_host, "Pair", Mock(side_effect=[failed, succeeding]))
-    monkeypatch.setattr(bed_host.sys, "stdin", StringIO("allocate\nping\nallocate\nretire\n"))
+    monkeypatch.setattr(bed_host.sys, "stdin", StringIO(f"allocate\nping\nallocate\nretire {pair.control} {pair.label}\n"))
     monkeypatch.setattr(bed_host.signal, "signal", Mock())
     monkeypatch.setattr(bed_host.signal, "alarm", Mock())
     bed_host.serve()
@@ -97,7 +99,12 @@ def test_an_independent_group_runs_after_a_failed_group_and_the_run_stays_failed
     monkeypatch.setattr(nightly_beds, "exercise_group", test)
     groups = [Group("first", ["case-1"]), Group("second", ["case-2"])]
     assert not nightly_beds.run_groups("bed-host", tmp_path / "identity", tmp_path / "run", groups)
-    assert [call.args[1] for call in operations.call_args_list] == ["allocate", "retire", "allocate", "retire"]
+    assert [call.args[1] for call in operations.call_args_list] == [
+        "allocate",
+        "retire 300 first",
+        "allocate",
+        "retire 300 second",
+    ]
     assert [call.args[1] for call in test.call_args_list] == ["first-bed", "second-bed"]
     assert not list((tmp_path / "run").glob("group-*/connection-*"))
 
@@ -135,3 +142,54 @@ def test_the_suite_process_sends_its_own_booking_heartbeat() -> None:
         assert exit_status == 0
         assert lock.stdout.readline().strip() == "ping"
         lock.stdin.close()
+
+
+def test_queue_ranks_groups_by_the_sum_of_the_previous_case_phases(tmp_path: Path) -> None:
+    timings = tmp_path / "durations.txt"
+    timings.write_text("19.50s call     slow-a\n6.00s setup    slow-b\n3.00s teardown slow-a\n10.00s call quick\n")
+    short = Group("short", ["quick"])
+    heavy = Group("heavy", ["slow-a", "slow-b"])
+    measurements = historical_durations(timings)
+    assert measurements == {"slow-a": 22.5, "slow-b": 6.0, "quick": 10.0}
+    assert longest_first([short, heavy], measurements) == [heavy, short]
+
+
+def test_booking_failure_cancels_the_other_live_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    both_running = Barrier(2, timeout=5)
+    lease = Booking(Mock(spec=Popen))
+    stopped: list[str] = []
+
+    def run(_lease: Booking, _identity: Path, _output: Path, number: int, group: Group) -> bool:
+        both_running.wait()
+        if number == 1:
+            raise nightly_beds.BookingLost("lost the host")
+        assert _lease.cancelled.wait(5)
+        stopped.append(group.name)
+        return False
+
+    monkeypatch.setattr(nightly_beds, "run_one", run)
+    groups = [Group("first", ["first-case"]), Group("second", ["second-case"])]
+    with pytest.raises(nightly_beds.BookingLost):
+        run_queue(lease, tmp_path / "identity", tmp_path, groups, workers=2)
+    assert stopped == ["second"]
+
+
+def test_capacity_counts_only_pairs_that_have_yet_to_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    between_one_and_two = bed_host.RESERVE_KIB + bed_host.PAIR_BUDGET_KIB * 3 // 2
+    monkeypatch.setattr(bed_host, "available_memory", Mock(return_value=between_one_and_two))
+    monkeypatch.setattr(bed_host, "guest_config", Mock(return_value={"template": 1, "tags": bed_host.TEMPLATE_TAG}))
+    bed_host.ensure_capacity(1)
+    with pytest.raises(bed_host.CapacityUnavailable):
+        bed_host.ensure_capacity(2)
+
+
+def test_waiting_for_headroom_does_not_consume_a_group_or_an_allocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    lease = Booking(Mock(spec=Popen))
+    reply = {"label": "allocated"}
+    requests = Mock(side_effect=[{"busy": "needs more available memory"}, reply])
+    monkeypatch.setattr(Booking, "request", requests)
+    pause = Mock()
+    monkeypatch.setattr(lease.cancelled, "wait", pause)
+    assert lease.allocate() == reply
+    assert [call.args for call in requests.call_args_list] == [("allocate",), ("allocate",)]
+    pause.assert_called_once()

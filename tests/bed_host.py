@@ -19,9 +19,13 @@ DATASETS = "guests/lp-beds"
 ALLOCATION_PROPERTY = "org.launchplane:allocation"
 LABEL = "/etc/launchplane-bed-allocation"
 BED_TAG = "lp-throwaway"
+SEED_TAG = "lp-run-template"
+ACTIVE_PAIRS = 2
 TEMPLATE_TAG = "lp-template"
-MINIMUM_FREE_KIB = 20 * 1024 * 1024
-BOOKING_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGALRM)
+RESERVE_KIB = 12 * 1024 * 1024
+PAIR_BUDGET_KIB = 8 * 1024 * 1024
+RETIREMENT_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+BOOKING_SIGNALS = (*RETIREMENT_SIGNALS, signal.SIGALRM)
 HOOK = "local:snippets/lp-bed-zfs-zone.sh"
 PUBLIC_KEY = "/etc/ssh/ssh_host_ed25519_key.pub"
 
@@ -55,10 +59,23 @@ def tags(config: dict[str, Any]) -> set[str]:
     return {tag for tag in str(config.get("tags", "")).split(";") if tag}
 
 
-def ensure_capacity() -> None:
-    available = next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:"))
-    if int(available) < MINIMUM_FREE_KIB:
-        raise RuntimeError("The host has less than the 20 GiB available required to allocate a bed.")
+class CapacityUnavailable(RuntimeError):
+    pass
+
+
+def available_memory() -> int:
+    lines = Path("/proc/meminfo").read_text().splitlines()
+    return int(next(line.split()[1] for line in lines if line.startswith("MemAvailable:")))
+
+
+def ensure_capacity(additional: int) -> None:
+    available = available_memory()
+    required = RESERVE_KIB + additional * PAIR_BUDGET_KIB
+    if available < required:
+        raise CapacityUnavailable(
+            f"The host has {available / 1024**2:.1f} GiB available and needs {required / 1024**2:.1f} GiB "
+            f"to admit {additional} additional bed pair(s) with its reserve."
+        )
     for template in (CONTROL_TEMPLATE, SCRATCH_TEMPLATE):
         config = guest_config(template)
         if config.get("template") != 1 or TEMPLATE_TAG not in tags(config):
@@ -70,7 +87,7 @@ def scratch_dataset(guest: int) -> str:
 
 
 def free_pair() -> int:
-    ensure_capacity()
+    ensure_capacity(1)
     guests, datasets = hosts_in_use(), datasets_in_use()
     for number in PAIR_NUMBERS:
         if all(guest not in guests and scratch_dataset(guest) not in datasets for guest in (number, number + 1)):
@@ -110,6 +127,7 @@ def ready_guest(number: int, hostname: str, *services: str) -> Guest:
 class Pair:
     control: int
     label: str = field(default_factory=lambda: str(uuid4()))
+    seed: bool = False
 
     def __post_init__(self) -> None:
         if self.control not in PAIR_NUMBERS or str(UUID(self.label)) != self.label:
@@ -132,10 +150,21 @@ class Pair:
 
     def clone(self, template: int, guest: int, *options: str) -> None:
         vmid = str(guest)
-        host_call("pct", "clone", str(template), vmid, "--hostname", self.hostname(guest), "--description", self.description)
-        host_call("pct", "set", vmid, "--tags", BED_TAG, "--cpuunits", "25", "--onboot", "0", *options)
+        host_call(
+            "pct",
+            "clone",
+            str(template),
+            vmid,
+            "--hostname",
+            self.hostname(guest),
+            "--description",
+            self.description,
+            "--full",
+            "1" if self.seed else "0",
+        )
+        host_call("pct", "set", vmid, "--tags", SEED_TAG if self.seed else BED_TAG, "--cpuunits", "25", "--onboot", "0", *options)
 
-    def allocate(self) -> dict[str, object]:
+    def allocate(self, templates: tuple[int, int] = (CONTROL_TEMPLATE, SCRATCH_TEMPLATE)) -> dict[str, object]:
         host_call(
             "zfs",
             "create",
@@ -149,8 +178,8 @@ class Pair:
             f"{ALLOCATION_PROPERTY}={self.label}",
             self.dataset,
         )
-        self.clone(CONTROL_TEMPLATE, self.control)
-        self.clone(SCRATCH_TEMPLATE, self.scratch, "--hookscript", HOOK)
+        self.clone(templates[0], self.control)
+        self.clone(templates[1], self.scratch, "--hookscript", HOOK)
         if "lxc.mount.entry: /dev/zfs" not in host_call("pct", "config", str(self.scratch)):
             raise RuntimeError(f"CT {self.scratch} is missing its delegated ZFS device.")
         for guest in (self.control, self.scratch):
@@ -163,13 +192,14 @@ class Pair:
     def configure(self, control: Guest, scratch: Guest) -> None:
         for guest in (control, scratch):
             guest_call(guest.number, "sh", "-ec", f"umask 077; cat > {LABEL}", given=self.label + "\n")
-        guest_call(
-            control.number,
-            "sh",
-            "-ec",
-            "cat >> /etc/hosts",
-            given=f"\n{scratch.address} {scratch.hostname}.shiny\n",
-        )
+        if not self.seed:
+            guest_call(
+                control.number,
+                "sh",
+                "-ec",
+                "cat >> /etc/hosts",
+                given=f"\n{scratch.address} {scratch.hostname}.shiny\n",
+            )
         guest_call(
             scratch.number,
             "python3",
@@ -179,12 +209,37 @@ class Pair:
         guest_call(scratch.number, "systemctl", "reload", "docker")
         guest_call(scratch.number, "zfs", "list", "-H", "-o", "name", self.dataset)
 
+    def seal(self) -> None:
+        for guest in (self.control, self.scratch):
+            self.check_owned(guest, guest_config(guest))
+            guest_call(
+                guest,
+                "sh",
+                "-ec",
+                f"""
+test -z "$(docker ps -aq)"
+test -z "$(docker volume ls -q)"
+test ! -e /opt/launchplane-odoo/deploy/odoo/.env
+test ! -e /root/.docker/config.json
+systemctl stop docker.socket docker.service containerd.service
+rm -f {LABEL} /etc/ssh/ssh_host_* /var/lib/dbus/machine-id /var/lib/systemd/random-seed /var/lib/docker/engine-id
+rm -f /var/lib/dhcp/*.leases /var/lib/dhcp/*.leases~
+truncate -s 0 /etc/machine-id
+""",
+            )
+            host_call("pct", "stop", str(guest))
+            host_call("pct", "template", str(guest))
+            if guest_config(guest).get("template") != 1:
+                raise RuntimeError(f"CT {guest} did not become a stopped run template.")
+
     def check_owned(self, guest: int, config: dict[str, Any]) -> None:
+        expected_tags = {SEED_TAG, TEMPLATE_TAG} if self.seed else {BED_TAG, SEED_TAG, TEMPLATE_TAG}
         if (
             str(config.get("description", "")).removesuffix("\n") != self.description
             or config.get("hostname") != self.hostname(guest)
-            or config.get("template")
-            or tags(config) - {BED_TAG, TEMPLATE_TAG}
+            or (not self.seed and config.get("template"))
+            or tags(config) - expected_tags
+            or (self.seed and config.get("template") and SEED_TAG not in tags(config))
         ):
             raise RuntimeError(f"Refusing to retire CT {guest}: allocation ownership could not be proved.")
 
@@ -216,7 +271,7 @@ class Pair:
 
 @contextmanager
 def finish_retirement() -> Generator[None]:
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, BOOKING_SIGNALS)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, RETIREMENT_SIGNALS)
     try:
         yield
     finally:
@@ -242,41 +297,89 @@ def commands() -> Iterator[str]:
         yield command.rstrip("\n")
 
 
+def make_pair(active: dict[int, Pair], templates: tuple[int, int]) -> None:
+    try:
+        number = free_pair()
+    except CapacityUnavailable as error:
+        if not active:
+            raise
+        emit({"busy": str(error)})
+        return
+    pair = Pair(number)
+    active[pair.control] = pair
+    sys.stderr.write(f"Allocating bed {pair.control} ({pair.label}) under the booking.\n")
+    try:
+        emit(pair.allocate(templates))
+    except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        pair.retire()
+        active.pop(pair.control)
+        emit({"failed": str(error)})
+
+
+def retire_pair(active: dict[int, Pair], number: int, label: str) -> None:
+    pair = active.get(number)
+    if pair is not None and pair.label != label:
+        raise RuntimeError("Refusing a retirement for a different allocation under this booking.")
+    if pair is None:
+        if active:
+            raise RuntimeError("Refusing to retire a pair outside this booking's active allocations.")
+        pair = Pair(number, label)
+    pair.retire()
+    active.pop(number, None)
+    sys.stderr.write(f"Verified bed {pair.control} retired.\n")
+    emit("retired")
+
+
 def serve() -> None:
     for sig in BOOKING_SIGNALS:
         signal.signal(sig, interrupted)
-    pair: Pair | None = None
+    active: dict[int, Pair] = {}
+    seed: Pair | None = None
+    templates = (CONTROL_TEMPLATE, SCRATCH_TEMPLATE)
     sys.stdout.write("booked\n")
     sys.stdout.flush()
     try:
         for command in commands():
-            match command:
-                case "ping":
+            match command.split():
+                case ["ping"]:
                     continue
-                case "allocate" if pair is None:
-                    allocated = Pair(free_pair())
-                    pair = allocated
-                    sys.stderr.write(f"Allocating bed {allocated.control} ({allocated.label}) under the booking.\n")
-                    try:
-                        emit(allocated.allocate())
-                    except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                        pair = None
-                        allocated.retire()
-                        emit({"failed": str(error)})
-                case "retire" if pair is not None:
-                    retiring, pair = pair, None
-                    retiring.retire()
-                    sys.stderr.write(f"Verified bed {retiring.control} retired.\n")
-                    emit("retired")
-                case request if pair is None and request.startswith("retire "):
-                    _, number, label = request.split()
-                    Pair(int(number), label).retire()
+                case ["seed"] if not active and seed is None:
+                    ensure_capacity(ACTIVE_PAIRS)
+                    seed = Pair(free_pair(), seed=True)
+                    sys.stderr.write(f"Preparing image template {seed.control} ({seed.label}).\n")
+                    emit(seed.allocate())
+                case ["seal"] if seed is not None and templates == (CONTROL_TEMPLATE, SCRATCH_TEMPLATE):
+                    seed.seal()
+                    ensure_capacity(ACTIVE_PAIRS)
+                    templates = (seed.control, seed.scratch)
+                    emit("sealed")
+                case ["allocate"] if len(active) < ACTIVE_PAIRS and (seed is None or templates[0] == seed.control):
+                    make_pair(active, templates)
+                case ["retire", number, label] if active or seed is None:
+                    retire_pair(active, int(number), label)
+                case ["retire-seed", number, label] if not active and seed is None:
+                    Pair(int(number), label, seed=True).retire()
                     emit("retired")
                 case _:
                     raise RuntimeError("The booking does not allow that bed operation.")
     finally:
-        if pair is not None:
+        signal.alarm(0)
+        with finish_retirement():
+            retire_run(active, seed)
+
+
+def retire_run(active: dict[int, Pair], seed: Pair | None) -> None:
+    problems: list[Exception] = []
+    for pair in active.values():
+        try:
             pair.retire()
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            problems.append(error)
+    if problems:
+        raise ExceptionGroup("Could not retire all throwaway pairs.", problems)
+    if seed is not None:
+        seed.retire()
+        sys.stderr.write(f"Verified run template {seed.control} retired.\n")
 
 
 if __name__ == "__main__":

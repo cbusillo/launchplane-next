@@ -5,12 +5,15 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from collections import Counter
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Lock
 from types import FrameType
 from typing import Any
 
@@ -18,7 +21,7 @@ from deploy.odoo.production.bed_pass import bed_modules, unique_fields
 from tests.backup_fixture import Bed, allocated_control_url
 from tests.bed_booking import BookingLost, book_beds, run_while_booked
 from tests.bed_dns import write_guest_wrapper
-from tests.bed_host import Guest, Pair
+from tests.bed_host import ACTIVE_PAIRS, Guest, Pair
 from tests.nightly_results import group_plan_file, nightly_receipt
 
 BACKUP_MODULE = "tests/test_bed_backup.py"
@@ -33,6 +36,31 @@ class Allocation:
     @classmethod
     def from_reply(cls, reply: dict[str, Any]) -> Allocation:
         return cls(reply["label"], Guest(**reply["control"]), Guest(**reply["scratch"]))
+
+
+@dataclass(frozen=True)
+class Booking:
+    lock: subprocess.Popen[str]
+    wire: Lock = field(default_factory=Lock)
+    allocator: Lock = field(default_factory=Lock)
+    cancelled: Event = field(default_factory=Event)
+
+    def request(self, command: str) -> Any:  # noqa: ANN401 the reply depends on the operation
+        with self.wire:
+            return exchange(self.lock, command)
+
+    def allocate(self) -> dict[str, Any]:
+        with self.allocator:
+            waiting = False
+            while not self.cancelled.is_set():
+                reply: dict[str, Any] = self.request("allocate")
+                if not (reason := reply.get("busy")):
+                    return reply
+                if not waiting:
+                    sys.stderr.write(f"Waiting to allocate the next bed: {reason}\n")
+                    waiting = True
+                self.cancelled.wait(5)
+            raise BookingLost("The bed run stopped before allocating the next group.")
 
 
 @contextmanager
@@ -84,7 +112,7 @@ def make_bed(folder: Path, identity: Path, allocation: Allocation) -> Bed:
     )
 
 
-def capture_guest_status(lock: subprocess.Popen[str], bed: Bed, folder: Path) -> None:
+def capture_guest_status(lease: Booking, bed: Bed, folder: Path) -> None:
     fields = "__REALTIME_TIMESTAMP,_SYSTEMD_UNIT,PRIORITY"
     for role, helper, services in (
         ("control", bed.control, "docker.service launchplane-host-renewal.service"),
@@ -97,7 +125,9 @@ def capture_guest_status(lock: subprocess.Popen[str], bed: Bed, folder: Path) ->
         )
         with (folder / f"{role}-services.log").open("w") as stream:
             try:
-                run_while_booked(lock, [helper, command], output=stream.fileno(), heartbeat=True, timeout=40)
+                run_while_booked(
+                    lease.lock, [helper, command], output=stream.fileno(), heartbeat=True, timeout=40, cancelled=lease.cancelled
+                )
             except (OSError, subprocess.TimeoutExpired) as error:
                 stream.write(f"Guest diagnostics did not complete: {error}\n")
 
@@ -107,25 +137,25 @@ class Group:
     name: str
     cases: list[str]
 
-    def run(self, lock: subprocess.Popen[str], identity: Path, output: Path, number: int) -> int:
+    def run(self, lease: Booking, identity: Path, output: Path, number: int) -> int:
         assignment = output / f"bed-{number}.args"
         assignment.write_text("\n".join(self.cases) + "\n")
         folder = output / f"group-{number}"
         folder.mkdir()
         (folder / "name").write_text(self.name + "\n")
-        reply = exchange(lock, "allocate")
+        reply = lease.allocate()
         if problem := reply.get("failed"):
             return record_failure(folder, problem)
+        allocation = Allocation.from_reply(reply)
         try:
-            allocation = Allocation.from_reply(reply)
             (folder / "allocation.json").write_text(json.dumps({"number": allocation.control.number, "label": allocation.label}))
             with TemporaryDirectory(dir=folder, prefix="connection-") as connection:
                 bed = make_bed(Path(connection), identity, allocation)
-                return exercise_group(lock, bed, folder, assignment)
+                return exercise_group(lease, bed, folder, assignment)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return record_failure(folder, str(error))
         finally:
-            if exchange(lock, "retire") != "retired":
+            if lease.request(f"retire {allocation.control.number} {allocation.label}") != "retired":
                 raise BookingLost(f"The booking did not confirm retirement for {self.name}.")
 
 
@@ -134,7 +164,7 @@ def record_failure(folder: Path, problem: str) -> int:
     return 1
 
 
-def exercise_group(lock: subprocess.Popen[str], bed: Bed, folder: Path, assignment: Path) -> int:
+def exercise_group(lease: Booking, bed: Bed, folder: Path, assignment: Path) -> int:
     command = [
         "./scripts/setup-bed-tests",
         "--",
@@ -152,27 +182,116 @@ def exercise_group(lock: subprocess.Popen[str], bed: Bed, folder: Path, assignme
     env = dict(os.environ) | bed.environment() | {"LAUNCHPLANE_NIGHTLY_REPORTS": "1"}
     try:
         with (folder / "pytest.log").open("w") as stream:
-            return run_while_booked(lock, command, env=env, output=stream.fileno(), heartbeat=True)
+            return run_while_booked(
+                lease.lock,
+                command,
+                env=env,
+                output=stream.fileno(),
+                heartbeat=True,
+                cancelled=lease.cancelled,
+            )
     finally:
-        if lock.poll() is None:
-            capture_guest_status(lock, bed, folder)
+        if lease.lock.poll() is None and not lease.cancelled.is_set():
+            capture_guest_status(lease, bed, folder)
 
 
-def run_groups(host: str, identity: Path, output: Path, groups: list[Group]) -> bool:
+def make_template(lease: Booking, identity: Path, output: Path) -> None:
+    allocation = Allocation.from_reply(lease.request("seed"))
+    (output / "template.json").write_text(json.dumps({"number": allocation.control.number, "label": allocation.label}))
+    with TemporaryDirectory(dir=output, prefix="template-connection-") as connection:
+        bed = make_bed(Path(connection), identity, allocation)
+        with (output / "template.log").open("w") as log:
+            result = run_while_booked(
+                lease.lock,
+                [sys.executable, "-m", "tests.bed_seed"],
+                output=log.fileno(),
+                env=dict(os.environ) | bed.environment(),
+                heartbeat=True,
+            )
+    if result or lease.request("seal") != "sealed":
+        raise RuntimeError(f"Could not prepare the run's image template. See {output / 'template.log'}.")
+
+
+def run_one(lease: Booking, identity: Path, output: Path, number: int, group: Group) -> bool:
+    sys.stderr.write(f"Bed group {number}: {group.name}\n")
+    status = group.run(lease, identity, output, number)
+    if status:
+        sys.stderr.write(f"Bed group {number} failed with exit {status}. See {output / f'group-{number}'}.\n")
+    return status == 0
+
+
+def run_queue(lease: Booking, identity: Path, output: Path, groups: list[Group], workers: int) -> bool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs = [pool.submit(run_one, lease, identity, output, number, group) for number, group in enumerate(groups, start=1)]
+        try:
+            outcomes = [job.result() for job in as_completed(jobs)]
+        except BaseException:
+            lease.cancelled.set()
+            for job in jobs:
+                job.cancel()
+            raise
+    return all(outcomes)
+
+
+def run_groups(host: str, identity: Path, output: Path, groups: list[Group], *, full: bool = False) -> bool:
     output.mkdir(mode=0o700)
-    passed = True
+    start = time.monotonic()
     with booking(host) as lock:
-        for number, group in enumerate(groups, start=1):
-            sys.stderr.write(f"Bed group {number}: {group.name}\n")
-            status = group.run(lock, identity, output, number)
-            if status:
-                sys.stderr.write(f"Bed group {number} failed with exit {status}. See {output / f'group-{number}'}.\n")
-                passed = False
+        lease = Booking(lock)
+        if full:
+            make_template(lease, identity, output)
+            sys.stderr.write(f"Image template ready after {time.monotonic() - start:.1f} seconds.\n")
+        passed = run_queue(lease, identity, output, groups, ACTIVE_PAIRS if full else 1)
+    sys.stderr.write(f"Bed setup, tests and verified retirement took {time.monotonic() - start:.1f} seconds.\n")
     return passed
+
+
+def historical_durations(path: Path | None) -> dict[str, float]:
+    readings: dict[str, float] = {}
+    if path is None or not path.is_file():
+        return readings
+    for line in path.read_text().splitlines():
+        if match := re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)s\s+(?:setup|call|teardown)\s+(.+?)\s*", line):
+            seconds, node = match.groups()
+            readings[node] = readings.get(node, 0.0) + float(seconds)
+    return readings
+
+
+def longest_first(groups: Iterable[Group], durations: dict[str, float]) -> list[Group]:
+    return sorted(groups, key=lambda group: -sum(durations.get(case, 30.0) for case in group.cases))
+
+
+def save_durations(output: Path) -> None:
+    with (output / "durations.txt").open("w") as stream:
+        for report in sorted(output.glob("bed-*.jsonl")):
+            with report.open() as events:
+                for line in events:
+                    entry: dict[str, Any] = json.loads(line)
+                    if entry["$report_type"] == "TestReport":
+                        stream.write(f"{entry['duration']:.2f}s {entry['when']} {entry['nodeid']}\n")
+
+
+def write_receipt(output: Path, collection: dict[str, list[str]], revision: str, run: str, group_count: int) -> None:
+    receipt = nightly_receipt(output, collection, revision, run, bed_modules(Path.cwd(), revision), group_count)
+    backups = {node for node in collection if node.partition("::")[0] == BACKUP_MODULE}
+    if not backups or not backups <= set(receipt["passed"]):
+        raise ValueError("Every collected backup case must pass.")
+    try:
+        save_durations(output)
+    except OSError as error:
+        sys.stderr.write(f"Could not save group timings: {error}\n")
+    sys.stdout.write(json.dumps(receipt, sort_keys=True) + "\n")
 
 
 def interrupted(number: int, _frame: FrameType | None) -> None:
     raise SystemExit(128 + number)
+
+
+def recover(host: str, pair: Pair, *, template: bool) -> None:
+    verb = "retire-seed" if template else "retire"
+    with booking(host) as lock:
+        if exchange(lock, f"{verb} {pair.control} {pair.label}") != "retired":
+            raise BookingLost("Could not verify retirement.")
 
 
 def main() -> int:
@@ -185,18 +304,17 @@ def main() -> int:
     mode.add_argument("--group", action="append", help="Run a named group without producing a qualification receipt.")
     mode.add_argument("--qualify", nargs=2, metavar=("REVISION", "RUN"))
     mode.add_argument("--retire", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
+    mode.add_argument("--retire-template", nargs=2, metavar=("BED_NUMBER", "ALLOCATION_ID"))
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--durations", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, interrupted)
     try:
-        if args.retire:
-            number, label = args.retire
-            pair = Pair(int(number), label)
-            with booking(args.host) as lock:
-                if exchange(lock, f"retire {pair.control} {pair.label}") != "retired":
-                    raise BookingLost("Could not verify retirement.")
+        if recovery := args.retire or args.retire_template:
+            number, label = recovery
+            recover(args.host, Pair(int(number), label), template=bool(args.retire_template))
             return 0
         if not (args.identity and args.collection and args.output):
             parser.error("Provide the identity path, collected cases and output directory.")
@@ -206,15 +324,13 @@ def main() -> int:
         if len(set(names)) != len(names) or set(names) - planned.keys() or not names:
             parser.error("Choose distinct groups named by the full bed collection.")
         groups = [Group(name, planned[name]) for name in (reversed(names) if args.reverse else names)]
-        if not run_groups(args.host, args.identity, args.output, groups):
+        if args.qualify:
+            groups = longest_first(groups, historical_durations(args.durations))
+        if not run_groups(args.host, args.identity, args.output, groups, full=bool(args.qualify)):
             return 1
         if args.qualify:
             revision, run = args.qualify
-            receipt = nightly_receipt(args.output, collection, revision, run, bed_modules(Path.cwd(), revision), len(groups))
-            backups = {node for node in collection if node.partition("::")[0] == BACKUP_MODULE}
-            if not backups or not backups <= set(receipt["passed"]):
-                raise ValueError("Every collected backup case must pass.")
-            sys.stdout.write(json.dumps(receipt, sort_keys=True) + "\n")
+            write_receipt(args.output, collection, revision, run, len(groups))
     except (RuntimeError, ValueError, OSError) as error:
         parser.exit(1, f"{error}\n")
     return 0
