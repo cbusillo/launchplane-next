@@ -36,11 +36,14 @@ class ProductionActions extends Component {
         const operation = pending
             ? title
             : this.pendingTitle({ kind, target: kind === "rollback" ? this.actions.earlier : tested });
+        const keepLabel = kind === "bot-settings"
+            ? _t("Keep the current settings")
+            : _t("Keep the current version");
         this.dialog.add(ConfirmationDialog, {
             title,
             body,
             confirmLabel: title,
-            cancelLabel: _t("Go back"),
+            cancelLabel: pending ? _t("Go back") : keepLabel,
             cancel: () => undefined,
             confirm: () => this.submit(url, starting ? data : {}, pending, operation),
         });
@@ -61,7 +64,9 @@ class ProductionActions extends Component {
             : _t("“%s” is live now. Launchplane will put “%s” on the live site before the Client decides.", current.name, next.name);
         const pause = (rollback ? rollback_pauses : hotfix_pauses)
             ? _t("Visitors may see the back soon page while Launchplane switches builds.")
-            : _t("Visitors may see the back soon page if the new build fails its public check.");
+            : rollback
+                ? _t("Visitors may see the back soon page if it fails its public check.")
+                : _t("Visitors may see the back soon page if the new build fails its public check.");
         return [rollback ? _t("Roll back") : _t("Start hotfix"), `${change} ${pause}`];
     }
 
