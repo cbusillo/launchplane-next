@@ -860,7 +860,7 @@ def retire_data(lane: LaneReading, data: DataSet, *, prelaunch: bool) -> Action 
         if database.state != InstanceState.STOPPED:
             return StopDatabase(database.container)
     if not data.overlay_offline:
-        return Stop(f"Confirm the overlay for {data.data_set} is offline before retiring it.")
+        return Stop(f"Confirm storage for {data.data_set} is readable and its overlay is offline before retrying retirement.")
     if data.set_aside:
         return None
     return SetAside(data.data_set, data.generation if isinstance(data.generation, str) else None)

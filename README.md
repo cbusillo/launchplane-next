@@ -240,7 +240,7 @@ An Agent or administrator can reset Prelaunch production. Post `{}` to `/lanes/<
 
 A hold on production, other production work or a committed Client release prevents retirement. A hold on testing protects testing and stays in place. An Agent can replace a queued Prelaunch testing move with a newer request. A move already running keeps its turn.
 
-Retirement removes the route and application containers, stops initializers and databases, and sets the data aside without deleting it. Retirement never waits for visitors or a backup. Check that nobody is using the rehearsal before requesting retirement. To rehearse again, request a Prelaunch release from testing. It starts with fresh data and needs the usual checked release backup and snapshot.
+Retirement removes the route and application containers, stops initializers and databases, and sets the data aside without deleting it. Retirement never waits for visitors or a backup. If storage is unreadable, the storage operator restores access. If an overlay is mounted or sealed, the host operator checks the interrupted move and lets [merge recovery](docs/copying.md) finish before retrying retirement. Keep the original files and the overlay intact. To rehearse again, request a Prelaunch release from testing. It starts with fresh data and needs the usual checked release backup and snapshot.
 
 Between rehearsals, Data Sets still lists the retained data. When the assigned host confirms that only the retired data remains offline, Launchplane leaves the site out of the lane and address checks. A confirmed empty Prelaunch host needs no retirement, even if an earlier release succeeded. A new release request for the same build still gets a fresh first release. Live production never qualifies.
 
